@@ -65,10 +65,17 @@ _TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # A harness's own frame around a tool's output.
 _FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
 _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no such|cannot|unavailable|timed out", re.I)
-# Quoted paths are redacted whole; unquoted paths end at a quote, bracket or separator, and uncertain tails are withheld.
-_QUOTED_HOST_PATH = re.compile(r"(['\"`])/(?=[\w.@+~-])[^'\"`\n]*\1")
+# Quoted paths are redacted whole per delimiter; unquoted paths end at a quote, bracket or separator, and uncertain tails are withheld.
+_QUOTED_HOST_PATHS = (
+    (re.compile(r"'/(?=[\w.@+~-])(?:\\.|[^'\\\n])*'"), "'<path>'"),
+    (re.compile(r'"/(?=[\w.@+~-])(?:\\.|[^"\\\n])*"'), '"<path>"'),
+    (re.compile(r"`/(?=[\w.@+~-])(?:\\.|[^`\\\n])*`"), "`<path>`"),
+)
 _HOST_PATH = re.compile(r"(?<![\w.:/-])/(?=[\w.@+~-])[^:;,|'\"`()\[\]<>]*")
-_PATH_REMAINS = re.compile(r"<path>(?:[,;|]\S|[:;,|'\"`()\[\]]\s*\S*/|[(\[][^|\n]*?(?:/|<path>))")
+_PATH_REMAINS = re.compile(
+    r"<path>(?:[,;|(\[]\S|['\"`](?:[^\s,.;:)\]]|[,.;:)\]]+\S)|[:;,|'\"`()\[\]]\s*\S*/|[(\[][^|\n]*?(?:/|<path>))"
+)
+_CONTRACTION = re.compile(r"(?<=[A-Za-z])'(?=[A-Za-z])")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 
@@ -248,6 +255,20 @@ def tool_calls(lines: Iterable[str]) -> Iterator[Call]:
             yield Call(name, _command(parameters), _text(info.get("output")), step["state"] == "ERROR")
 
 
+def _redact_paths(line: str) -> tuple[str, bool]:
+    """Redact quoted and unquoted host paths in one line; return ``(cleaned, uncertain)``."""
+    text = line
+    for pattern, replacement in _QUOTED_HOST_PATHS:
+        text = pattern.sub(replacement, text)
+    text = _HOST_PATH.sub("<path>", text)
+    # A line with a quoted absolute path whose delimiter still appears outside ``<path>`` may carry a path suffix.
+    stripped = _CONTRACTION.sub("", text)
+    unbalanced = any(
+        f"{quote}/" in line and quote in stripped.replace(f"{quote}<path>{quote}", "") for quote in ("'", '"', "`")
+    )
+    return text, unbalanced or _PATH_REMAINS.search(text) is not None
+
+
 def public_error(text: str) -> str:
     """The lines that name a tool's error (else its last ones), short and fit for the public panel.
 
@@ -255,9 +276,10 @@ def public_error(text: str) -> str:
     """
     lines = [line.strip() for line in text.splitlines() if line.strip() and not _FRAME.match(line.strip())]
     shown = [line for line in lines if _ERROR_LINE.search(line)][:2] or lines[-3:]
-    redacted = redact_text(" | ".join(shown)) or ""
-    cleaned = _HOST_PATH.sub("<path>", _QUOTED_HOST_PATH.sub(r"\1<path>\1", redacted))
-    unsafe = scan_text(cleaned) or _PATH_REMAINS.search(cleaned)
+    redacted = [redact_text(line) or "" for line in shown]
+    parts = [_redact_paths(line) for line in redacted]
+    cleaned = " | ".join(part for part, _ in parts)
+    unsafe = any(uncertain for _, uncertain in parts) or bool(scan_text(cleaned))
     return "[withheld: the error text did not pass the privacy scan]" if unsafe else cleaned[:MAX_ERROR_CHARS]
 
 
@@ -367,8 +389,7 @@ def _rows(batch_state: Path, name: str, schema: str) -> History:
 def read_runs(batch_state: Path) -> History:
     rows, bad, lost = _rows(batch_state, RUNS_FILE, RUN_SCHEMA)
     good = [row for row in rows if parse_time(row.get("finished_at")) and isinstance(row.get("cells"), list)]
-    return History(sorted(good, key=lambda row: parse_time(row["finished_at"]) or datetime.min),
-                   bad + len(rows) - len(good), lost or (bool(rows) and rows[-1] not in good))
+    return History(good, bad + len(rows) - len(good), lost or (bool(rows) and rows[-1] not in good))
 
 
 def results(run: Mapping[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
@@ -452,9 +473,12 @@ def record_run(batch_state: Path, run: Mapping[str, Any], *, notify: Notify) -> 
         _cases, events = replay(read_runs(batch_state).runs)
         told = {row["run_id"] for row in _rows(batch_state, NOTICES_FILE, NOTICE_SCHEMA).runs}
         for run_id, changed in events.items():
-            if changed and run_id not in told and notify(str(changed[0]["owner"]), _message(changed), f"tool-readiness-{run_id}"):
-                _append(dir_fd, NOTICES_FILE, [{"schema": NOTICE_SCHEMA, "event": "notified", "run_id": run_id,
-                                                "occurred_at": _utc(datetime.now(UTC))}])
+            if not changed or run_id in told:
+                continue
+            if not notify(str(changed[0]["owner"]), _message(changed), f"tool-readiness-{run_id}"):
+                break
+            _append(dir_fd, NOTICES_FILE, [{"schema": NOTICE_SCHEMA, "event": "notified", "run_id": run_id,
+                                            "occurred_at": _utc(datetime.now(UTC))}])
     return {name: [row["case_id"] for row in events[run["run_id"]] if row["event"] == event]
             for name, event in (("opened", "observed"), ("resolved", "resolved"))}
 
@@ -601,6 +625,20 @@ def _no_room(launched: CommandResult) -> bool:
         launched.returncode == _REFUSED and _PEER_FULL.search(_refusal(launched)) is not None)
 
 
+def _refused_before_start(read_record: Callable[[str], Mapping[str, Any]], task_id: str) -> Mapping[str, Any] | None:
+    """The matching task record when it proves no worker or scope started; otherwise None."""
+    try:
+        record = read_record(task_id)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if (isinstance(record, Mapping) and record.get("task_id") == task_id
+            and record.get("status") == "failed" and record.get("pid") is None
+            and record.get("provider_pgid") is None and record.get("launch_mode") is None
+            and isinstance(record.get("never_started_reason"), str) and bool(record.get("never_started_reason"))):
+        return record
+    return None
+
+
 def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *, slug: str,
              pulls: Sequence[PullRequest], command: Command, read_record: Callable[[str], Mapping[str, Any]],
              settings: RunSettings) -> dict[str, Any]:
@@ -631,6 +669,9 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
                 return unmeasured(ADMISSION, _refusal(launched))
             if not launched.returncode:
                 launched = command(argv, 300.0)
+                if launched.returncode == 1 and (refused := _refused_before_start(read_record, task_id)) is not None:
+                    result = unmeasured("launch_refused", str(refused.get("error") or _refusal(launched)))
+                    continue
                 if launched.returncode not in {0, _REFUSED, _DEFERRED, _DISK_FULL}:
                     return unmeasured(UNSETTLED, _refusal(launched))
         if _no_room(launched):

@@ -81,6 +81,12 @@ def test_error_text_carries_no_host_path() -> None:
     assert spaced == "Error: Cannot find module '<path>' required"
     quoted_punct = tr.public_error("Error: Cannot find module '/srv/private, area (1)/secret.js' required")
     assert quoted_punct == "Error: Cannot find module '<path>' required"
+    # Node module-resolution diagnostics with embedded quotes of another or the same delimiter.
+    assert tr.public_error("Cannot find module '/srv/private/foo\"bar/secret.js'") == "Cannot find module '<path>'"
+    assert tr.public_error("Cannot find module '/srv/private/foo`bar/secret.js'") == "Cannot find module '<path>'"
+    assert tr.public_error("Cannot find module \"/srv/private/O'Brien/secret.js\"") == 'Cannot find module "<path>"'
+    assert "withheld" in tr.public_error("Cannot find module '/srv/private/O'Brien/secret.js'")
+    assert "withheld" in tr.public_error("Cannot find module '/srv/private/O' Brien'")
     assert "withheld" in tr.public_error("cannot open /srv/a,private/secret.txt")
     assert "withheld" in tr.public_error("cannot open /home/ops/a, b/secret.txt")
     assert "withheld" in tr.public_error("cannot open /home/ops/my,secret-host-name")
@@ -144,23 +150,40 @@ def test_case_opens_once_survives_not_run_and_clears_on_pass(tmp_path: Path) -> 
     assert [body.splitlines()[1].split()[0] for body in sent] == ["OPEN", "CLEARED"]
 
 
-def test_every_undelivered_case_message_is_sent_again_unchanged(tmp_path: Path) -> None:
-    """Defect class: one failed Fleet publish, of an opening or a recovery, leaves the owner uninformed for good."""
+def test_every_undelivered_case_message_is_sent_again_in_order(tmp_path: Path) -> None:
+    """Defect class: a failed Fleet publish loses a notice or delivers a recovery before the opening it resolves."""
     sent: list[tuple[str, str]] = []
+    fail_keys: set[str] = {"tool-readiness-r1"}
 
-    def record(number: int, status: str, delivered: bool) -> None:
-        tr.record_run(tmp_path, _run(number, github=status),
-                      notify=lambda _to, body, key: sent.append((key, body.splitlines()[1].split()[0])) is None and delivered)
+    def notify(_to: str, body: str, key: str) -> bool:
+        sent.append((key, body.splitlines()[1].split()[0]))
+        return key not in fail_keys
 
-    record(1, tr.FAIL, False)
-    record(2, tr.PASS, False)
-    assert sent == [("tool-readiness-r1", "OPEN")] * 2 + [("tool-readiness-r2", "CLEARED")]
+    tr.record_run(tmp_path, _run(1, github=tr.FAIL), notify=notify)
+    # Even when r2's publish would succeed, r1 failing stops the drain so CLEARED never overtakes OPEN.
+    tr.record_run(tmp_path, _run(2, github=tr.PASS), notify=notify)
+    assert sent == [("tool-readiness-r1", "OPEN"), ("tool-readiness-r1", "OPEN")]
     sent.clear()
-    record(3, tr.PASS, True)
+    fail_keys.clear()
+    tr.record_run(tmp_path, _run(3, github=tr.PASS), notify=notify)
     assert sent == [("tool-readiness-r1", "OPEN"), ("tool-readiness-r2", "CLEARED")]
     sent.clear()
-    record(4, tr.PASS, True)
+    tr.record_run(tmp_path, _run(4, github=tr.PASS), notify=notify)
     assert sent == []
+
+
+def test_overlapping_runs_appended_out_of_timestamp_order_keep_published_transitions_stable(tmp_path: Path) -> None:
+    """Defect class: an earlier-finished run appended after a later one reorders replay and sends a duplicate OPEN."""
+    sent: list[tuple[str, str]] = []
+
+    def notify(_to: str, body: str, key: str) -> bool:
+        sent.append((key, body.splitlines()[1].split()[0]))
+        return True
+
+    tr.record_run(tmp_path, _run(2, github=tr.FAIL), notify=notify)
+    tr.record_run(tmp_path, _run(1, github=tr.FAIL), notify=notify)
+    assert sent == [("tool-readiness-r2", "OPEN")]
+    assert _open(tmp_path) == [CASE]
 
 
 def test_a_failure_stored_just_before_a_crash_still_reaches_its_owner(tmp_path: Path) -> None:
@@ -258,7 +281,7 @@ def test_a_full_peer_is_waited_for_like_a_full_server(tmp_path: Path) -> None:
     assert slept == [] and {row["reason"] for row in tools.values()} == {"launch_refused"}
 
 
-@pytest.mark.parametrize("codes", [{"wait": [124]}, {"launch": [124]}, {"wait": [2]}])
+@pytest.mark.parametrize("codes", [{"wait": [124]}, {"launch": [124]}, {"launch": [1]}, {"wait": [2]}])
 def test_nothing_is_launched_after_a_canary_whose_end_is_not_proven(tmp_path: Path, codes: dict[str, list[int]]) -> None:
     """Defect class: a slow canary is still running when the next one starts, and its half-written log is judged."""
     launches = 0
@@ -274,6 +297,36 @@ def test_nothing_is_launched_after_a_canary_whose_end_is_not_proven(tmp_path: Pa
                        pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")], read_record=lambda _task: {})
     reasons = [{row["reason"] for row in cell["tools"].values()} for cell in run["cells"] if cell["model"]]
     assert launches == 1 and reasons[0] == {tr.UNSETTLED} and set().union(*reasons[1:]) == {"window_closed"}
+
+
+def test_pre_start_launch_refusal_continues_to_remaining_seats(tmp_path: Path) -> None:
+    """Defect class: a recorded pre-start launch refusal (exit 1) halts the whole run and drops unrelated seats."""
+    (tmp_path / "log").write_text("", encoding="utf-8")
+    launched: list[str] = []
+
+    def command(argv, _timeout):
+        if "wait" in argv[4:5] or "--dry-run" in argv:
+            return CommandResult(0, "", "")
+        task_id = argv[argv.index("--task-id") + 1]
+        launched.append(task_id)
+        if len(launched) == 1:
+            return CommandResult(1, "", "dispatcher: failed to spawn worker: worker memory cap config invalid")
+        return CommandResult(0, "", "")
+
+    def read_record(task_id: str) -> dict:
+        if task_id == launched[0]:
+            return {"task_id": task_id, "status": "failed", "pid": None, "provider_pgid": None, "launch_mode": None,
+                    "never_started_reason": "placement", "error": "worker_memory_cap_unverified: invalid cap"}
+        return {"task_id": task_id, "status": "done", "log_paths": {"stdout": str(tmp_path / "log")}}
+
+    run = tr.run_check(tr.load_config(), {"main": "main", "peer-1": "peer"}, slug="o/r", command=command,
+                       pulls=[tr.PullRequest(7, "claude"), tr.PullRequest(6, "codex")],
+                       read_record=read_record, only=["recon-claude"])
+    assert len(launched) == 2
+    by_server = {cell["server"]: cell["tools"]["fleet"] for cell in run["cells"]}
+    assert by_server["main"] == {"status": tr.NOT_RUN, "reason": "launch_refused",
+                                 "error": "worker_memory_cap_unverified: invalid cap"}
+    assert by_server["peer-1"]["reason"] == "tool_never_called"
 
 
 def test_a_server_keeps_its_label_when_another_one_is_added(monkeypatch: pytest.MonkeyPatch) -> None:
