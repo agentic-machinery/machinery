@@ -251,10 +251,11 @@ def test_selector_keeps_locality_and_worktree_refusals(checkouts, monkeypatch):
     refusal(storage.resolve_store('sources', worker, env={}), 'worktree_local_store')
 
 
-def _format_proc_mounts(mounts: dict[str, str]) -> bytes:
+def _format_proc_mounts(mounts: dict[str, str] | list[tuple[str, str]]) -> bytes:
     """Format a synthetic Linux /proc/self/mounts table with procfs octal escapes."""
+    items = mounts.items() if isinstance(mounts, dict) else mounts
     lines: list[bytes] = []
-    for mountpoint, fstype in mounts.items():
+    for mountpoint, fstype in items:
         escaped = (
             mountpoint.replace('\\', '\\134')
             .replace(' ', '\\040')
@@ -391,34 +392,48 @@ def test_changed_store_or_mounts_are_never_served_from_stale_locality(checkouts,
 
 
 def test_mount_change_during_a_scan_is_not_remembered(checkouts, mount_table):
-    """Defect class: a type seen while the mount table changed is cached for the settled table.
+    """Defect class: a stale filesystem type seen while the mount table changed is returned or cached.
 
     A local bind mount covers a network store's directory while the watched fd is read, then
-    goes away. Nothing about the file changes, so only the mount-change signal tells.
+    goes away. The affected lookup must discard the obsolete snapshot, retry, and refuse the
+    exposed network store; continuous mount churn must fail closed as unknown.
     """
     primary, worker = checkouts
-    db = make_db(primary / 'data' / 'vesum.db')
+    make_db(primary / 'data' / 'vesum.db')
 
     def unmount_bind():
+        mount_table.during_read = None
         mount_table.set_mount(str(primary.resolve()), 'nfs', notify=True)
 
     mount_table.set_mount(str(primary.resolve()), 'ext4')
     mount_table.during_read = unmount_bind
-    assert storage.resolve_store('vesum', worker, env={}).path == db
-    mount_table.during_read = None
     refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
     assert mount_table.watched_reads == 2
+    assert mount_table.psutil.calls == 0
+
+    # Non-cacheable directory probes also discard obsolete snapshots and retry.
+    mount_table.set_mount(str(primary.resolve()), 'ext4', notify=True)
+    mount_table.during_read = unmount_bind
+    assert storage.store_locality(primary) == 'network'
+    assert mount_table.watched_reads == 4
+
+    # Continuous churn across all bounded retry attempts fails closed.
+    mount_table.set_mount(str(primary.resolve()), 'ext4', notify=True)
+    mount_table.during_read = mount_table.change
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_unknown')
+    mount_table.during_read = None
+    assert mount_table.watched_reads == 4 + storage._MOUNTS_SCAN_MAX_ATTEMPTS
     assert mount_table.psutil.calls == 0
 
 
 def test_mount_change_seen_by_another_lookup_during_a_scan_is_not_remembered(checkouts, mount_table, tmp_path):
     """Defect class: a concurrent lookup consumes the mount-change signal while a scan runs.
 
-    The other lookup clears the cache; the scan that overlapped the change must not then
-    store its type, or the settled network mount is served as local from then on.
+    The other lookup clears the cache; the scan that overlapped the change must discard its
+    obsolete result, retry against the settled table, and refuse the exposed network mount.
     """
     primary, worker = checkouts
-    db = make_db(primary / 'data' / 'vesum.db')
+    make_db(primary / 'data' / 'vesum.db')
     elsewhere = make_db(tmp_path / 'elsewhere.db')
 
     def unmount_bind_seen_elsewhere():
@@ -428,8 +443,74 @@ def test_mount_change_seen_by_another_lookup_during_a_scan_is_not_remembered(che
 
     mount_table.set_mount(str(primary.resolve()), 'ext4')
     mount_table.during_parse = unmount_bind_seen_elsewhere
-    assert storage.resolve_store('vesum', worker, env={}).path == db
     refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    assert mount_table.psutil.calls == 0
+
+
+def test_ancestor_rename_with_unchanged_mtime_and_quiet_watch_revalidates_cache(
+    checkouts, mount_table, monkeypatch,
+):
+    """Defect class: renaming a mount ancestor preserves path and mtime with a quiet watch, serving a stale cache hit."""
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    db_path = str(db.resolve())
+    real_stat = os.stat
+    real_info = real_stat(db_path)
+    active_dev = real_info.st_dev
+
+    def fake_stat(target, *args, **kwargs):
+        info = real_stat(target, *args, **kwargs)
+        if str(target) == db_path:
+            values = list(info)
+            values[2] = active_dev
+            return os.stat_result(values)
+        return info
+
+    monkeypatch.setattr(os, 'stat', fake_stat)
+    mount_table.set_mount(str(primary.resolve()), 'ext4')
+    assert storage.resolve_store('vesum', worker, env={}).path == db
+    # Constant file st_dev still hits cache (e.g. mixed-device overlayfs).
+    assert storage.resolve_store('vesum', worker, env={}).path == db
+    assert mount_table.watched_reads == 1
+
+    # Ancestor directory rename swaps in a network mount with the same path and mtime_ns
+    # without emitting POLLPRI (notify=False). The file's st_dev changes to the new superblock.
+    active_dev = real_info.st_dev + 999
+    mount_table.set_mount(str(primary.resolve()), 'nfs4', notify=False)
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    assert mount_table.watched_reads == 2
+    assert mount_table.psutil.calls == 0
+
+
+def test_stacked_mounts_at_same_pathname_use_visible_covering_filesystem(checkouts, mount_table):
+    """Defect class: a local mount row listed before a covering network mount at the same path admits network storage."""
+    primary, worker = checkouts
+    db = make_db(primary / 'data' / 'vesum.db')
+    mount_root = str(primary.resolve())
+
+    # Local ext4 covered by an NFS mount at the exact same pathname must refuse as network.
+    mount_table.mounts_path.write_bytes(_format_proc_mounts([
+        ('/', 'ext4'),
+        (mount_root, 'ext4'),
+        (mount_root, 'nfs4'),
+    ]))
+    mount_table.change()
+    refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    assert storage.store_locality(db) == 'network'
+    assert storage.is_network_filesystem_path(db) is True
+
+    # Conversely, autofs/rootfs covered by a local ext4 mount at the same pathname admits local.
+    mount_table.mounts_path.write_bytes(_format_proc_mounts([
+        ('/', 'rootfs'),
+        ('/', 'ext4'),
+        (mount_root, 'autofs'),
+        (mount_root, 'ext4'),
+    ]))
+    mount_table.change()
+    assert storage.resolve_store('vesum', worker, env={}).path == db
+    assert storage.store_locality(db) == 'local'
+    assert storage.is_network_filesystem_path(db) is False
     assert mount_table.psutil.calls == 0
 
 
@@ -449,8 +530,9 @@ def test_unwatchable_mount_table_falls_back_to_uncached_disk_partitions(checkout
     # A read error on an already-open watch also closes the watch, clears cache, and falls back uncached.
     mount_table.watchable = True
     mount_table.psutil.mounts[str(primary.resolve())] = 'ext4'
-    key = (str(db.resolve()), os.stat(db.resolve()).st_mtime_ns)
-    storage._FILE_FS_TYPES[key] = 'ext4'
+    info = os.stat(db.resolve())
+    key = (str(db.resolve()), info.st_mtime_ns)
+    storage._FILE_FS_TYPES[key] = (info.st_dev, 'ext4')
     mount_table.read_error = OSError('simulated procfs read failure')
     mount_table.change()
     assert storage.resolve_store('vesum', worker, env={}).path == db
@@ -511,7 +593,8 @@ def test_mtab_swap_and_restore_cannot_poison_watched_linux_cache(checkouts, monk
         refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
         assert watched_reads == 1
         assert poisoned_psutil.calls == 0
-        assert storage._FILE_FS_TYPES.get((str(db.resolve()), os.stat(db.resolve()).st_mtime_ns)) == 'nfs4'
+        info = os.stat(db.resolve())
+        assert storage._FILE_FS_TYPES.get((str(db.resolve()), info.st_mtime_ns)) == (info.st_dev, 'nfs4')
     finally:
         storage._close_mounts_watch()
 

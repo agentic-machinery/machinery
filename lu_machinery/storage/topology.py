@@ -464,8 +464,9 @@ def _path_looks_like_network(path: Path) -> bool:
 # that overlapped a change is not kept. Where the table cannot be watched,
 # nothing is cached and lookups fall back to psutil.disk_partitions().
 # Cleared when full.
-_FILE_FS_TYPES: dict[tuple[str, int], str] = {}
+_FILE_FS_TYPES: dict[tuple[str, int], tuple[int, str]] = {}
 _FILE_FS_TYPES_MAX = 64
+_MOUNTS_SCAN_MAX_ATTEMPTS = 3
 _MOUNTS_LOCK = threading.Lock()
 _PROC_MOUNTS_PATH = "/proc/self/mounts"
 _PROC_MOUNTS_ESCAPE_RE = re.compile(rb"\\([0-3][0-7]{2})")
@@ -582,46 +583,20 @@ def _read_psutil_mounts() -> list[tuple[str, str]] | None:
     return [(part.mountpoint, part.fstype or "") for part in parts]
 
 
-def _fs_type_for_path(path: Path) -> str | None:
-    """Return filesystem type for *path* from ``/proc/self/mounts`` or ``psutil``."""
-    key: tuple[str, int] | None = None
+def _stat_regular_file(path: Path) -> tuple[tuple[str, int], int] | None:
+    """Return ``((resolved_path, mtime_ns), st_dev)`` for a regular file, else ``None``."""
     try:
         path_s = str(path.resolve()) if path.exists() else str(path)
         info = os.stat(path_s)
         if stat.S_ISREG(info.st_mode):
-            key = (path_s, info.st_mtime_ns)
+            return (path_s, info.st_mtime_ns), info.st_dev
     except (OSError, RuntimeError, ValueError):
         pass
+    return None
 
-    generation: int | None = None
-    raw_mounts: bytes | None = None
-    with _MOUNTS_LOCK:
-        generation = _mounts_generation_now()
-        if key is not None and generation is not None:
-            cached = _FILE_FS_TYPES.get(key)
-            if cached is not None:
-                return cached
-        if generation is not None:
-            if _mounts_watch is None:
-                _FILE_FS_TYPES.clear()
-                generation = None
-            else:
-                try:
-                    raw_mounts = _read_mounts_fd(_mounts_watch)
-                except OSError:
-                    _close_mounts_watch()
-                    _FILE_FS_TYPES.clear()
-                    generation = None
 
-    if raw_mounts is not None:
-        entries = _parse_proc_mounts(raw_mounts)
-    else:
-        generation = None  # Never cache a fallback scan.
-        psutil_entries = _read_psutil_mounts()
-        if psutil_entries is None:
-            return None
-        entries = psutil_entries
-
+def _match_mount_fs_type(path: Path, entries: Iterable[tuple[str, str]]) -> tuple[str, str | None]:
+    """Return ``(resolved_path, fstype)`` for the visible covering mount in *entries*."""
     best: str | None = None
     best_len = -1
     path_s = str(path.resolve()) if path.exists() else str(path)
@@ -631,17 +606,61 @@ def _fs_type_for_path(path: Path) -> str | None:
             continue
         if (
             (path_s == mount or path_s.startswith(mount.rstrip("/") + "/"))
-            and len(mount) > best_len
+            and len(mount) >= best_len
         ):
             best = fstype.lower()
             best_len = len(mount)
-    if key is not None and generation is not None and best and key[0] == path_s:
+    return path_s, best
+
+
+def _fs_type_for_path(path: Path) -> str | None:
+    """Return filesystem type for *path* from ``/proc/self/mounts`` or ``psutil``."""
+    for _ in range(_MOUNTS_SCAN_MAX_ATTEMPTS):
+        file_meta = _stat_regular_file(path)
+        key = file_meta[0] if file_meta is not None else None
+        file_dev = file_meta[1] if file_meta is not None else None
+
+        generation: int | None = None
+        raw_mounts: bytes | None = None
         with _MOUNTS_LOCK:
-            if _mounts_generation_now() == generation:
+            generation = _mounts_generation_now()
+            if key is not None and file_dev is not None and generation is not None:
+                cached = _FILE_FS_TYPES.get(key)
+                if cached is not None and cached[0] == file_dev:
+                    return cached[1]
+            if generation is not None:
+                if _mounts_watch is None:
+                    _FILE_FS_TYPES.clear()
+                    generation = None
+                else:
+                    try:
+                        raw_mounts = _read_mounts_fd(_mounts_watch)
+                    except OSError:
+                        _close_mounts_watch()
+                        _FILE_FS_TYPES.clear()
+                        generation = None
+
+        if raw_mounts is None:
+            psutil_entries = _read_psutil_mounts()
+            if psutil_entries is None:
+                return None
+            _, best = _match_mount_fs_type(path, psutil_entries)
+            return best
+
+        entries = _parse_proc_mounts(raw_mounts)
+        path_s, best = _match_mount_fs_type(path, entries)
+        post_meta = _stat_regular_file(path) if key is not None else None
+        with _MOUNTS_LOCK:
+            if _mounts_generation_now() != generation:
+                continue  # Mount table changed during scan; discard and retry.
+            if key is not None and (post_meta != (key, file_dev) or key[0] != path_s):
+                continue  # File or mount identity changed during scan; discard and retry.
+            if key is not None and file_dev is not None and best:
                 if len(_FILE_FS_TYPES) >= _FILE_FS_TYPES_MAX:
                     _FILE_FS_TYPES.clear()
-                _FILE_FS_TYPES[key] = best
-    return best
+                _FILE_FS_TYPES[key] = (file_dev, best)
+        return best
+    return None
 
 
 def is_network_filesystem_path(path: Path) -> bool:
