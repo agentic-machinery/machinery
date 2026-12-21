@@ -71,7 +71,7 @@ _FULL_ISO_DATE_RE = re.compile(rf"^{_ISO_DATE_BODY}$", re.IGNORECASE)
 _QUERY_PARAM_RE = re.compile(r"(?:[?&]|^)(?P<param>[A-Za-z_][A-Za-z0-9_]*)=(?P<val>[^\s&#\"';,)]*)")
 _ALLOW_DIRECTIVE_RE = re.compile(r"#\s*allow-fixed-date\s*:\s*\S+", re.IGNORECASE)
 
-_CLOCK_NAMES = frozenset({"_utcnow", "_now", "freeze_time", "freezegun"})
+_CLOCK_NAMES = frozenset({"freeze_time", "freezegun"})
 _CLOCK_TARGET_SEGMENTS = frozenset({"now", "today", "utcnow", "_now", "_utcnow", "datetime", "time"})
 _DT_CTOR_NAMES = frozenset({"datetime.datetime", "datetime.date"})
 _DT_FROMISO_NAMES = frozenset({"datetime.datetime.fromisoformat", "datetime.date.fromisoformat"})
@@ -231,7 +231,25 @@ def _is_patch_call_name(node: ast.expr) -> bool:
 
 def _string_targets_clock(value: str) -> bool:
     parts = [part for part in value.split(".") if part]
-    return any(part in _CLOCK_TARGET_SEGMENTS for part in parts)
+    return bool(parts) and parts[-1] in _CLOCK_TARGET_SEGMENTS
+
+
+def _call_patches_clock(call: ast.Call) -> bool:
+    """Return True when a ``patch`` / ``monkeypatch.setattr`` call replaces a clock attribute."""
+    attr_arg: ast.expr | None = None
+    target_arg: ast.expr | None = None
+    for kw in call.keywords:
+        if kw.arg in {"name", "attribute"}:
+            attr_arg = kw.value
+        elif kw.arg == "target":
+            target_arg = kw.value
+    if attr_arg is None and len(call.args) >= 2 and isinstance(call.args[1], ast.Constant) and isinstance(call.args[1].value, str):
+        attr_arg = call.args[1]
+    if attr_arg is not None:
+        return isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str) and _string_targets_clock(attr_arg.value)
+    if target_arg is None and call.args:
+        target_arg = call.args[0]
+    return isinstance(target_arg, ast.Constant) and isinstance(target_arg.value, str) and _string_targets_clock(target_arg.value)
 
 
 def _node_patches_clock(node: ast.AST) -> bool:
@@ -251,18 +269,8 @@ def _node_patches_clock(node: ast.AST) -> bool:
                 return True
             if any(alias.name in _CLOCK_NAMES for alias in sub.names):
                 return True
-        if isinstance(sub, ast.Call) and _is_patch_call_name(sub.func):
-            target_args: list[ast.expr] = list(sub.args[:2])
-            for kw in sub.keywords:
-                if kw.arg in {"target", "name", "attribute"}:
-                    target_args.append(kw.value)
-            for arg in target_args:
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and _string_targets_clock(arg.value):
-                    return True
-                if isinstance(arg, ast.Attribute) and arg.attr in _CLOCK_TARGET_SEGMENTS:
-                    return True
-                if isinstance(arg, ast.Name) and arg.id in _CLOCK_TARGET_SEGMENTS:
-                    return True
+        if isinstance(sub, ast.Call) and _is_patch_call_name(sub.func) and _call_patches_clock(sub):
+            return True
     return False
 
 
@@ -696,7 +704,7 @@ def _scan_source(source: str, rel: str) -> tuple[list[DateFinding], str | None]:
         return [], None
     try:
         tree = ast.parse(source, filename=rel)
-    except SyntaxError as exc:
+    except (SyntaxError, RecursionError, MemoryError) as exc:
         return [], f"{rel}: cannot parse: {exc}"
     scanner = _Scanner(source, tree)
     try:
