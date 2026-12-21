@@ -403,7 +403,7 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
 ) -> None:
     """Defect class: resume starts a takeover for a task that did not hand off, violates terminal, or double-launches."""
     tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
-    _write_task_record(tasks_dir, "w-good-stop")
+    _write_task_record(tasks_dir, "w-good-stop", job_kind="mechanical")
     _write_task_record(tasks_dir, "w-still-running")
     _write_task_record(tasks_dir, "w-no-handoff")
     _write_task_record(tasks_dir, "w-head-mismatch")
@@ -574,6 +574,8 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     assert len(resumed["dispatched"]) == 1
     assert resumed["dispatched"][0]["source_task_id"] == "w-good-stop"
     assert resumed["dispatched"][0]["state"] == "dispatched"
+    # A listed-only model cannot resume if the takeover drops the predecessor's job kind.
+    assert calls[0][calls[0].index("--job-kind") + 1] == "mechanical"
     assert calls[0][calls[0].index("--branch") + 1] == "claude/w-good-stop"
     assert calls[0][calls[0].index("--expected-head") + 1] == HEAD_A
     assert calls[0][calls[0].index("--claude-account") + 1] == "a"

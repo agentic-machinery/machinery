@@ -657,6 +657,7 @@ def _validate_pause_target(tid: Any, raw: Any) -> dict[str, Any]:
         "branch",
         "agent",
         "model",
+        "job_kind",
         "effort",
         "claude_account",
         "codex_account",
@@ -1085,6 +1086,7 @@ def _build_pause_targets(
             "branch": branch,
             "agent": rec.get("agent") if isinstance(rec.get("agent"), str) else None,
             "model": rec.get("model") if isinstance(rec.get("model"), str) else None,
+            "job_kind": rec.get("job_kind"),
             "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else "high",
             "claude_account": _recorded_account_label(rec.get("claude_account")),
             "codex_account": _recorded_account_label(rec.get("codex_account")),
@@ -2275,6 +2277,8 @@ def resume_pause(
                 "--initiator",
                 CTO_SENDER,
             ]
+            if target.get("job_kind"):
+                argv.extend(["--job-kind", target["job_kind"]])
             for owned in target.get("owned_paths") or []:
                 if isinstance(owned, str) and owned:
                     argv.extend(["--owned-path", owned])
