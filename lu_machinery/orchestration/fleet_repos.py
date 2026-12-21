@@ -95,6 +95,9 @@ class FleetRepo:
     admission_policy: str | None = None
     credits_map: str | None = None
     transfer_complete: bool = False
+    external: bool = False
+    review_risk: str | None = None
+    verdict_recorder: bool = False
 
     @property
     def owner(self) -> str:
@@ -206,7 +209,8 @@ def monitor_declarations(path: Path) -> dict[str, object]:
     from lu_machinery.config_layer.loader import is_packaged_config, read_runtime_yaml
 
     rows = read_runtime_yaml(path)["repos"] if is_packaged_config(path) else repository_registry(path)
-    return {key: body["monitor"] for key, body in rows.items() if "monitor" in body}
+    return {key: body.get("monitor", {"visible": False}) for key, body in rows.items()
+            if "monitor" in body or body.get("external")}
 
 
 class MissingFleetCheckout(FleetRepoError):
@@ -289,6 +293,9 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
             role=str(role),
             default=default,
             security_alerts=security_alerts,
+            external=body.get("external", False),
+            review_risk=body.get("review_risk"),
+            verdict_recorder=body.get("verdict_recorder", False),
             repository_id=repository_id,
             visibility=visibility,
             alternate_github=alternate_github,
@@ -671,7 +678,14 @@ def resolve_fleet_repo(
                     f"--repo {repo.key} cannot resolve sibling checkout from non-Git state root {primary}; "
                     f"set LU_REPOS_ROOT or LU_PRIMARY_REPO_ROOT ({exc})"
                 ) from exc
-        checkout = (sibling_base / repo.local_name).resolve()
+        sibling = sibling_base / repo.local_name
+        if repo.external and sibling.is_symlink():
+            raise FleetRepoError("external checkout must be a physical sibling")
+        checkout = sibling.resolve()
+        if repo.external and require_checkout and (
+            not (checkout / ".git").is_dir() or (checkout / ".git").is_symlink()
+        ):
+            raise MissingFleetCheckout("external repository requires a primary sibling checkout")
     if require_checkout and not (checkout / ".git").exists() and not checkout.is_dir():
         raise _missing_checkout_error(
             repo,
@@ -720,6 +734,15 @@ def _canonical_repository_match(value: str) -> tuple[str, FleetRepo | None]:
     if re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", spelling):
         return spelling, None
     raise FleetRepoError("PR repository must be owner/name")
+
+
+def repository_review_risk(value: str) -> str | None:
+    """Return a registered risk floor for a key or slug, leaving unknown targets unchanged."""
+    catalog = _bundled_catalog()
+    try:
+        return resolve_fleet_repo_by_slug(value, repos=catalog).review_risk
+    except FleetRepoError:
+        return None
 
 
 def canonical_repository(value: str) -> str:

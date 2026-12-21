@@ -667,6 +667,12 @@ def _validate_fleet_repos(data: Any, file_path: Path) -> None:
     repos = _require_dict(root["repos"], file_path, "repos")
     if not repos:
         _fail(file_path, "repos", "must declare at least one repository")
+    from lu_machinery.common.git_credentials import validated_repository_rows
+
+    try:
+        repos = validated_repository_rows(repos)
+    except ValueError as exc:
+        _fail(file_path, "repos", str(exc))
     for key, entry in repos.items():
         row = _require_dict(entry, file_path, f"repos.{key}")
         _require_str(row.get("github"), file_path, f"repos.{key}.github")

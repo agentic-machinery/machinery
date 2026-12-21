@@ -500,10 +500,17 @@ def test_every_registered_row_requires_exactly_its_repository_merge_gates(monkey
     # A transferred row resolves only through a host selector; the test owns one, never the host's.
     selected = {key: repo.github.lower() for key, repo in registered.items() if repo.alternate_github}
     monkeypatch.setattr(git_credentials, "load_selector", lambda **_kwargs: git_credentials.SelectorState(selected, "d" * 64))
-    # A newly registered repository has no recorded gates until someone reads them from GitHub.
-    assert set(recorded) == set(registered)
+    # Every registered repository has exactly one landing authority. Upstream maintainers
+    # own external merges, so no external row may acquire fleet merge gates.
+    external = {key for key, repo in registered.items() if repo.external}
+    assert set(recorded).isdisjoint(external)
+    assert set(recorded) | external == set(registered)
     wrong = {}
     for key, repo in registered.items():
+        if key in external:
+            assert "pr-merge" not in raw_registry[key]["publisher_verbs"]
+            assert "required_workflow" not in raw_registry[key]
+            continue
         row = recorded[key]
         lists = [row.get(name) if isinstance(row, dict) else None for name in ("checks", "pull_request")]
         if not (
@@ -971,6 +978,31 @@ def setup_record(monkeypatch, tmp_path, **kwargs):
         lambda *_args, **_kwargs: [{"filename": "lu_machinery/common/unit.py", "status": "modified"}],
     )
     return result
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+@pytest.mark.parametrize("with_status", [False, True])
+def test_external_verdict_only_writes_upstream_status_when_enabled(monkeypatch, tmp_path, with_status):
+    """A trusted external verdict must be usable without control of the upstream's status checks."""
+    from dataclasses import replace
+
+    from lu_machinery.orchestration import fleet_repos
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    catalog = recorder.load_fleet_repos()
+    catalog["unit"] = replace(catalog["unit"], external=True, verdict_recorder=with_status, review_risk="critical")
+    monkeypatch.setattr(fleet_repos, "_bundled_catalog", lambda: catalog)
+    # Neither a missing request nor an explicit low risk can waive the row's critical sign-off.
+    if with_status:
+        write_task(tasks, review_risk="low")
+    with pytest.raises(recorder.RecordError, match="SECURITY_APPROVAL_REFUSED: critical review"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert not comments and calls == {"posts": 0, "statuses": 0}
+    write_task(tasks, reply=attested_approval())
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["status"] == ("posted" if with_status else "external-comment-only")
+    assert calls == {"posts": 1, "statuses": int(with_status)}
+    assert sweep.lookup_verdict(comments, SHA, "fleet", low_tier=False).state == "APPROVED"
 
 
 def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatch, tmp_path, capsys):

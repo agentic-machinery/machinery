@@ -436,7 +436,9 @@ def check_private_input(spec: TaskSpec, repo_key: str) -> None:
         if not private_payload and _is_private_repo(entry):
             raise ValueError("savant_repository_refused: private repositories require a private data class")
     private = {key: item for key, item in repos.items() if _is_private_repo(item)}
-    roots = [git.resolve_repo(key)[0] for key in private]
+    # A non-target sibling need not be checked out to protect its declared path.
+    roots = [(git.repos_root() / item["local_name"]).resolve() if item.get("external")
+             else git.resolve_repo(key)[0] for key, item in private.items()]
     if not private_payload:
         if git.resolve_repo(repo_key)[0] in roots:
             return _handle_private_input(spec, "private input is not permitted for this agent")
