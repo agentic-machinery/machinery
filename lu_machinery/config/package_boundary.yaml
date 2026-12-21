@@ -225,6 +225,9 @@ packages:
   shared:
     reason: Helpers both sides import.
     role: shared
+  signals:
+    reason: Signal handling registry, bounded loop, and action ledger (#3112).
+    role: machinery
   storage:
     reason: operator classification
     role: machinery
