@@ -27,6 +27,7 @@ from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import site_deps, store
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.host_context import CONTEXT_ENV, HostContext, HostContextError, load_host_context
+from lu_machinery.lib.git_identity import git_identity_env
 
 # A worker's scratch lives at /var/tmp/<task-id>, exported as LU_TASK_SCRATCH. A write worker's TMPDIR is that
 # scratch: the supervisor creates it before launch and settlement removes it once the provider is proven gone,
@@ -379,4 +380,8 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         env["LU_INBOX_WORKER"] = f"{spec.task_id}-{run_nonce}"
         env["SESSION_HANDOFF_AGENT"] = identity.slot
         env["SESSION_EPIC"] = identity.session_epic
-    return sanitize_dispatcher_env(env, agent=spec.agent, provider=spec.provider)
+    env = sanitize_dispatcher_env(env, agent=spec.agent, provider=spec.provider)
+    if spec.mode == "workspace-write":
+        # Dispatch v2 launches providers with this env, outside the legacy runner's identity setup.
+        env.update(git_identity_env(spec.agent, spec.model))
+    return env
