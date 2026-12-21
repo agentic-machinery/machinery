@@ -313,7 +313,7 @@ def test_recorded_approval_is_success_without_a_second_seat(low_review, tmp_path
     tasks, comments, statuses, files, _admit = low_review
     path = tasks / "review-one.json"
     task = json.loads(path.read_text())
-    task.update(repository=repository, model="claude-opus-5-5", agent="claude")
+    task.update(repository=repository, model="claude-opus-5-6", agent="claude")
     path.write_text(json.dumps(task))
     original = recorder.pr_review_facts(None)
     monkeypatch.setattr(recorder, "pr_review_facts", lambda *_, **__: replace(original, repository=repository))

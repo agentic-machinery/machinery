@@ -33,7 +33,7 @@ CURRENT_SOL = current_sol()
 EARLY = "1" * 40
 APPROVED = "2" * 40
 CANDIDATE = "3" * 40
-SEATS = {"openai": (CURRENT_SOL, "codex"), "anthropic": ("claude-opus-5-5", "claude")}
+SEATS = {"openai": (CURRENT_SOL, "codex"), "anthropic": ("claude-opus-5-6", "claude")}
 
 
 def started(minute):

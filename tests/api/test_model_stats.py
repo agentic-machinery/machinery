@@ -1930,7 +1930,7 @@ def test_aliases_map_to_the_model_they_ran_only_when_unambiguous(tmp_path):
     """Defect class: a harness alias shown as a separate model, mapped to a version it may not have run, or a
     routed catalog model missing from the page because it ran nothing in the window."""
     batch_state, tasks = _state(tmp_path)
-    _record(tasks, "opus-observed", agent="claude", model="claude-opus-5-5", finished_at=_at(3))
+    _record(tasks, "opus-observed", agent="claude", model="claude-opus-5-6", finished_at=_at(3))
     _record(tasks, "opus-alias", agent="claude", model="opus", finished_at=_at(2))
     _record(tasks, "sonnet-alias-early", agent="claude", model="sonnet", finished_at=_at(5))
     _record(tasks, "sonnet-observed", agent="claude", model="claude-sonnet-5-5", finished_at=_at(3))
@@ -1945,14 +1945,14 @@ def test_aliases_map_to_the_model_they_ran_only_when_unambiguous(tmp_path):
 
     seen = {(r["model"], r["role"]): (r["identity"], r["tasks"]) for r in window["models"]}
     assert seen == {
-        ("claude-opus-5-5", "write"): ("catalog", 2), ("claude-opus-5-5", "review"): ("catalog", 1),
+        ("claude-opus-5-6", "write"): ("catalog", 2), ("claude-opus-5-6", "review"): ("catalog", 1),
         ("claude-sonnet-5-5", "write"): ("catalog", 1), ("sonnet", "write"): ("alias", 1),
         ("auto", "write"): ("harness_choice", 1), ("unknown", "write"): ("unreported", 1),
         ("gemini-4-hydrogen", "write"): ("catalog", 1),
     }
-    assert [(a["model"], a["identity"]) for a in window["authors"]] == [("claude-opus-5-5", "catalog")]
+    assert [(a["model"], a["identity"]) for a in window["authors"]] == [("claude-opus-5-6", "catalog")]
     idle = window["idle_catalog_models"]
-    assert idle and not {"gemini-4-hydrogen", "claude-opus-5-5"} & set(idle)
+    assert idle and not {"gemini-4-hydrogen", "claude-opus-5-6"} & set(idle)
     assert all(stats.identity(model) == "catalog" for model in idle)
 
 
@@ -2088,7 +2088,7 @@ def test_pinned_astra_rows_counted_separately(tmp_path, monkeypatch):
 
 def _findings_review(tasks: Path, task_id: str, correctness: str, findings: list[tuple[str, str]], **fields) -> None:
     """A review of record whose reply is a ``code-review-findings.v1`` object with (priority, path) findings."""
-    _record(tasks, task_id, **{"mode": "read-only", "agent": "claude", "model": "opus",
+    _record(tasks, task_id, **{"mode": "read-only", "agent": "claude", "model": "claude-opus-5-5",
                                "resolved_model": "claude-opus-5-5", "resolved_model_known": True,
                                "review_profile": "code", "review_risk": "medium", "repo": "machinery",
                                "review_author_model": "grok-4.7", **fields})
@@ -4943,7 +4943,7 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
 
     null_adj = {
         "PD-01": {
-            "judge_model": "claude-opus-5-5", "judge_family": "anthropic",
+            "judge_model": "claude-opus-5-6", "judge_family": "anthropic",
             "case_sha256": case_sha, "findings_sha256": negated_sha, "matches": {"D1": None},
         }
     }

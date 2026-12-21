@@ -2855,7 +2855,7 @@ def test_inherited_security_finding_omitted_from_the_latest_reply_blocks(monkeyp
         marker = prior["body"].rsplit("\n", 1)[1]
         prior["body"] = recorder.build_comment(
             sha=OTHER, task_id="review-zero", started="2026-09-23T11:00:00.000001+00:00",
-            verdict="CHANGES_REQUESTED", model="claude-opus-5-5", family="anthropic", reply="",
+            verdict="CHANGES_REQUESTED", model="claude-opus-5-6", family="anthropic", reply="",
             withheld_findings=1,
         )
         assert prior["body"].endswith(marker)
