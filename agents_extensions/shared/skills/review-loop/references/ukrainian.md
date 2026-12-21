@@ -55,8 +55,9 @@ each id in the packet's coverage set. Each row has four string fields.
   `Antonenko`, `Grinchenko`, `Wikipedia`, `slovnyk`, or Cyrillic equivalents), a Sources tool name,
   structured POS tags (`noun:anim:...`), `rule <N>`, `§ <N>`, page citations (`page <N>`, `p. <N>`,
   `pp. <N>`, `с. <N>`, `стор. <N>`), `soft-group`/`hard-group`, `source:`/`citation:`/`reference:`
-  markers, Cyrillic dictionary/rule/tag terms, or a Ukrainian word paired with a gloss — must be a
-  literal excerpt of captured output. Put source excerpts in `sources`.
+  markers, Cyrillic dictionary/rule/tag terms, or a Ukrainian word paired with a gloss — must occur
+  literally in captured output, or else each of its sentences must use one of the fixed result forms
+  below. Put literal source excerpts in `sources`.
 - `sources` contains semicolon-separated excerpts, or `none`. Keep words, punctuation, quote marks,
   Markdown emphasis marks and backticks as captured. For an approval, each excerpt must be literal
   captured Sources output.
@@ -110,7 +111,8 @@ For a bound attempt, include an `evidence` array on the row. Every item `evidenc
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
 entry quotes captured Sources output from that receipt. For an unbound review, omit
 `evidence` unless you know the captured receipt id. Query text, call counts, uncaptured
-outputs and paraphrases do not support claims. Source-claim checks also apply to UNKNOWN
+outputs and free-form paraphrases outside the fixed result forms above do not support claims;
+`sources` excerpts and `evidence` `quote` strings are always literal. Source-claim checks also apply to UNKNOWN
 rows in an APPROVED mixed reply. In that case, an unsupported source claim in an UNKNOWN
 row refuses the whole reply (`UKRAINIAN_CLAIMS_UNSUPPORTED`).
 

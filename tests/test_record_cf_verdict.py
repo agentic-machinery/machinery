@@ -5978,15 +5978,31 @@ def test_result_forms_read_codex_exec_and_agy_streams_as_each_provider_writes_th
     assert claims(codex_words, "verify_words found вода.") == 0
     assert claims(codex_words, "verify_words found книга.") == 1
 
-    def agy(output):
+    def agy(output, *, tool="verify_words", args=arguments, step_index=4):
         return json.dumps({"event": "step_update", "step_update": {
-            "state": "DONE", "step_index": 4, "tool_name": "call_mcp_tool",
+            "state": "DONE", "step_index": step_index, "tool_name": "call_mcp_tool",
             "tool_info": {"name": "call_mcp_tool", "output": output, "parameters": {
-                "ServerName": "sources", "ToolName": "verify_words", "Arguments": arguments}}}}, ensure_ascii=False) + "\n"
+                "ServerName": "sources", "ToolName": tool, "Arguments": args}}}}, ensure_ascii=False) + "\n"
 
-    agy_words = agy(json.dumps(mcp_result, ensure_ascii=False))
-    assert claims(agy_words, "verify_words found вода.") == 0
-    assert claims(agy_words, "verify_words found книга.") == 1
+    for raw_args in (arguments, json.dumps(arguments, ensure_ascii=False)):
+        agy_words = agy(json.dumps(mcp_result, ensure_ascii=False), args=raw_args)
+        assert claims(agy_words, "verify_words found вода.") == 0
+        assert claims(agy_words, "verify_words found книга.") == 1
+    # AGY JSON-text arguments also work for check_russian_shadow and check_text (#3003 review F17).
+    shadow_ok = json.dumps({"content": [{"type": "text", "text": json.dumps({"matches_russian": False, "confidence": 0.0})}], "isError": False})
+    agy_shadow = agy(shadow_ok, tool="check_russian_shadow", args=json.dumps({"word": "вода"}, ensure_ascii=False))
+    assert claims(agy_shadow, "check_russian_shadow returned no Russian match for вода.") == 0
+    assert claims(agy_shadow, "check_russian_shadow returned no Russian match for книга.") == 1
+    agy_clean_text = agy(json.dumps({"content": [{"type": "text", "text": _check_text_json()}], "isError": False}),
+                         tool="check_text", args=json.dumps({"text": REV5E_INTERFACE_TEXT}, ensure_ascii=False), step_index=5)
+    assert claims(agy_clean_text, "check_text returned no problems or suspicions.") == 0
+    # A check_text call whose arguments are unavailable or non-JSON is still accounted for, so its problems still refuse.
+    for bad_args in (None, "{not-json"):
+        agy_dirty_no_args = agy(
+            json.dumps({"content": [{"type": "text", "text": _check_text_json(REV5E_BIOGRAPHY_PROBLEMS)}], "isError": False}),
+            tool="check_text", args=bad_args, step_index=6,
+        )
+        assert claims(agy_clean_text + agy_dirty_no_args, "check_text returned no problems or suspicions.") == 1
     # The envelope is read once: an MCP error result kept as text has no results.
     assert claims(agy(json.dumps({**mcp_result, "isError": True}, ensure_ascii=False)), "verify_words found вода.") == 1
 
@@ -6151,16 +6167,44 @@ def test_list_markers_are_not_claims(explanation):
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
 def test_claim_units_split_in_linear_time_on_long_whitespace():
-    """Defect class (#3003 review F3): splitting a cited clause into units and sentences backtracks over
-    long whitespace runs, so an untrusted reply costs quadratic time before its verdict can be recorded.
+    """Defect class (#3003 review F3, F18): splitting a cited clause into units and sentences backtracks or
+    copies quadratically over long whitespace runs. Asserts deterministic anchor, match-count and allocation
+    bounds independent of wall-clock scheduling.
     """
-    from lu_machinery.review.review_contract import _cited_fact_clauses
+    import tracemalloc
 
-    for text in ("VESUM" + " " * 40_000 + "x", "VESUM\n" + " \t" * 20_000 + "x", "VESUM." + " " * 40_000 + "x",
-                 "VESUM" + "\n " * 20_000 + "- x", "VESUM" + "\n" * 40_000 + "x"):
-        started = time.monotonic()
-        _cited_fact_clauses(text, sources=False)
-        assert time.monotonic() - started < 1.0
+    from lu_machinery.review.review_contract import _SENTENCE_END, _UNIT_BREAK, _cited_fact_clauses
+
+    # Warm up cached citation regex compilation before measuring splitter allocations.
+    _cited_fact_clauses("VESUM", sources=False)
+    # Neither splitter may match starting on leading whitespace before its anchor token (prevents O(N^2) retries).
+    assert _UNIT_BREAK.match(" \t\r\n\n") is None
+    assert _SENTENCE_END.match(" \t. x") is None
+
+    cases = (
+        ("VESUM" + " " * 40_000 + "x", 0, 0, ("VESUM" + " " * 40_000 + "x",)),
+        ("VESUM\n" + " \t" * 20_000 + "x", 0, 0, ("VESUM\n" + " \t" * 20_000 + "x",)),
+        ("VESUM." + " " * 40_000 + "x", 0, 1, ("VESUM.", "x")),
+        ("VESUM" + "\n " * 20_000 + "- x", 1, 0, ("VESUM", "x")),
+        ("VESUM" + "\n" * 40_000 + "x", 1, 0, ("VESUM", "x")),
+    )
+    was_tracing = tracemalloc.is_tracing()
+    try:
+        for text, expected_unit_breaks, expected_sentence_ends, expected_parts in cases:
+            assert len(list(_UNIT_BREAK.finditer(text))) == expected_unit_breaks
+            assert len(list(_SENTENCE_END.finditer(text))) == expected_sentence_ends
+            if not was_tracing:
+                tracemalloc.start()
+            tracemalloc.reset_peak()
+            groups = _cited_fact_clauses(text, sources=False)
+            _, peak = tracemalloc.get_traced_memory()
+            if not was_tracing:
+                tracemalloc.stop()
+            assert len(groups) == 1 and groups[0][1] == expected_parts
+            assert peak <= 8 * len(text), f"peak allocation {peak} bytes for {len(text)}-char input"
+    finally:
+        if not was_tracing and tracemalloc.is_tracing():
+            tracemalloc.stop()
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
