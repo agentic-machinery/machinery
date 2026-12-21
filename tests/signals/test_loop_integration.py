@@ -1152,3 +1152,99 @@ def test_round1_review_regressions_cursor_retry_circuit_hysteresis_idle_tx_and_u
             assert esc_rows[1]["metadata"]["delivery_outcome"] == "accepted"
     finally:
         esc_release.set()
+
+    # 10. F18 (reopen cycle): A reopened case MUST use a fresh Fleet Comms escalation key
+    # containing the durable reopened event ID so it never reuses the pre-reopen receipt!
+    from lu_machinery.fleet_comms.authority import AuthorityService
+    from lu_machinery.signals.notify import FleetCommsNotifier
+
+    plane_dir = tmp_path / "f18_reopen_plane"
+    with AuthorityService(root=plane_dir) as svc:
+        svc.create_channel("cto", subscribers=("claude-cto",))
+        svc.create_channel("monitor", subscribers=("codex-monitor",))
+    real_fleet = FleetCommsNotifier(sender="signal-loop", plane_root=plane_dir)
+
+    reg_ro = replace(_slice1_registry("telemetry-completeness"))
+    ro_spec = replace(reg_ro.signals[0], hysteresis=replace(reg_ro.signals[0].hysteresis, min_consecutive_ticks=1))
+    reg_ro = replace(reg_ro, signals=(ro_spec,))
+    ro_val = [0.20]
+    det_ro = lambda sp, **_kw: DetectorOutput(  # noqa: E731
+        sp.id,
+        (
+            SignalReading(
+                "unknown-share:reopen_key_test",
+                ReadingStatus.BREACHED,
+                "telemetry_unknown_share_high",
+                metric_name="unknown_share:reopen_key_test",
+                metric_value=ro_val[0],
+            ),
+        ),
+    )
+    # Open at t0, then escalate to CTO (stage 2) at t0 + 25h.
+    run_tick(
+        reg_ro,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "f18_ro",
+        fleet_notifier=real_fleet,
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"telemetry-completeness": det_ro},
+        now_fn=lambda: t0,
+    )
+    run_tick(
+        reg_ro,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "f18_ro",
+        fleet_notifier=real_fleet,
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"telemetry-completeness": det_ro},
+        now_fn=lambda: t0 + timedelta(hours=25),
+    )
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        ro_case = active_case_for_subject(
+            conn, signal_id="telemetry-completeness", subject="unknown-share:reopen_key_test"
+        )
+        assert ro_case is not None and ro_case.escalation_stage == 2
+        accept_known_bug(
+            conn,
+            case_id=ro_case.case_id,
+            spec=ro_spec,
+            actor="codex-monitor",
+            owner="monitor",
+            workaround="Manual monitoring while upstream emitter fix lands.",
+            review_by=t0.date() + timedelta(days=14),
+            return_metric="unknown_share:reopen_key_test",
+            return_threshold=0.25,
+            registry_version=reg_ro.version_sha256,
+            today=t0.date() + timedelta(days=1),
+            now=t0 + timedelta(hours=26),
+        )
+        conn.commit()
+    # Cross threshold (0.40 > 0.25) at t0 + 27h -> reopens AND immediately re-escalates stage 2 (27h >= 24h)
+    # with a fresh :ro<event_id>:s2 idempotency key and a NEW durable Fleet Comms message receipt!
+    ro_val[0] = 0.40
+    s_ro = run_tick(
+        reg_ro,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "f18_ro",
+        fleet_notifier=real_fleet,
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"telemetry-completeness": det_ro},
+        now_fn=lambda: t0 + timedelta(hours=27),
+    )
+    assert s_ro.cases_reopened == 1
+    assert s_ro.escalations_sent == 1
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        cto_escs = [
+            r
+            for r in fetch_action_rows(conn, signal_id="telemetry-completeness")
+            if r["subject"] == "unknown-share:reopen_key_test"
+            and r["event"] == "escalated"
+            and r["metadata"].get("stage") == 2
+        ]
+        assert len(cto_escs) == 2
+        assert cto_escs[0]["metadata"]["idempotency_key"] != cto_escs[1]["metadata"]["idempotency_key"]
+        assert ":ro" in cto_escs[1]["metadata"]["idempotency_key"]
+        assert cto_escs[0]["evidence_ref"] != cto_escs[1]["evidence_ref"]

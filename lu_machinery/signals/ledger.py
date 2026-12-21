@@ -284,6 +284,9 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
         escalation_stage = 0
         failed_escalation_attempts = 0
         failed_by_stage: dict[int, int] = {}
+        failed_events: list[tuple[int, datetime]] = []
+        post_ack_escalated = False
+        reopen_cycle_id = 0
         action_attempts = 0
         failed_verifications = 0
         last_acted_at: datetime | None = None
@@ -318,9 +321,14 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
                 escalation_stage = 0
                 failed_escalation_attempts = 0
                 failed_by_stage = {}
+                failed_events = []
+                post_ack_escalated = False
+                row_id = row.get("id")
+                reopen_cycle_id = int(row_id) if isinstance(row_id, int) and row_id > 0 else reopen_cycle_id + 1
             elif ev == "acknowledged":
                 status = "acknowledged"
                 ack_by = str(row["actor"])
+                post_ack_escalated = False
                 if isinstance(meta.get("follow_through_deadline_at"), str):
                     ack_deadline = _utc(datetime.fromisoformat(meta["follow_through_deadline_at"]))
             elif ev == "accepted":
@@ -351,19 +359,23 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
                 if meta.get("verified_ok") is False:
                     failed_verifications += 1
             elif ev == "escalated":
-                # F10: only advance escalation_stage on accepted delivery; track failed attempts per stage.
+                # F10: only advance escalation_stage on accepted delivery; track failed attempts per stage & timestamp.
                 stage = meta.get("stage")
                 if meta.get("delivery_ok") is False:
                     failed_escalation_attempts += 1
                     if isinstance(stage, int):
                         failed_by_stage[stage] = failed_by_stage.get(stage, 0) + 1
+                        failed_events.append((stage, ts))
                 else:
                     if isinstance(stage, int):
                         escalation_stage = max(escalation_stage, stage)
                         failed_by_stage.pop(stage, None)
+                        failed_events = [entry for entry in failed_events if entry[0] != stage]
                     else:
                         escalation_stage += 1
                     failed_escalation_attempts = 0
+                    if str(row.get("reason_code") or "") == "ack_follow_through_expired":
+                        post_ack_escalated = True
             elif ev == "notified":
                 last_notified_at = ts
 
@@ -387,6 +399,9 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             escalation_stage=escalation_stage,
             failed_escalation_attempts=failed_escalation_attempts,
             failed_escalation_attempts_by_stage=tuple(sorted(failed_by_stage.items())),
+            failed_escalation_events=tuple(failed_events),
+            post_ack_escalated=post_ack_escalated,
+            reopen_cycle_id=reopen_cycle_id,
             action_attempts=action_attempts,
             failed_verifications=failed_verifications,
             last_acted_at=last_acted_at,

@@ -292,6 +292,9 @@ class CaseState:
     escalation_stage: int = 0
     failed_escalation_attempts: int = 0
     failed_escalation_attempts_by_stage: tuple[tuple[int, int], ...] = ()
+    failed_escalation_events: tuple[tuple[int, datetime], ...] = ()
+    post_ack_escalated: bool = False
+    reopen_cycle_id: int = 0
     action_attempts: int = 0
     failed_verifications: int = 0
     last_acted_at: datetime | None = None
@@ -301,7 +304,11 @@ class CaseState:
     pending_intent_key: str | None = None
     observed_metric_name: str | None = None
 
-    def failed_attempts_for_stage(self, stage: int) -> int:
+    def failed_attempts_for_stage(self, stage: int, *, since: datetime | None = None) -> int:
+        if since is not None:
+            return sum(1 for stg, ts in self.failed_escalation_events if stg == stage and ts >= since)
+        if self.failed_escalation_events:
+            return sum(1 for stg, _ts in self.failed_escalation_events if stg == stage)
         for stg, count in self.failed_escalation_attempts_by_stage:
             if stg == stage:
                 return count

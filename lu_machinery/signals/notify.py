@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Protocol
@@ -215,19 +215,23 @@ def resolve_lane_recipient(owner_lane: str) -> tuple[str, str]:
 def _pick_highest_due_escalation(
     case: CaseState,
     candidates_desc: list[tuple[int, str, str, bool]],
+    *,
+    retry_since: datetime | None = None,
 ) -> EscalationDecision:
     """Select the highest currently-due escalation stage with per-stage retry tracking (F10).
 
     Selecting the highest due stage first guarantees a newly due failover destination
     (for example CTO at 10m, owner email at 30m, or hourly missed-target at 60m+) is
     never suppressed or skipped because an earlier destination exhausted its retries.
+    When ``retry_since`` is provided, retry exhaustion is bounded to the current window
+    so a temporary delivery outage cannot permanently silence a final escalation stage.
     """
     if not candidates_desc:
         return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
     stage, target, reason_code, missed_target = candidates_desc[0]
     if case.escalation_stage >= stage:
         return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
-    if case.failed_attempts_for_stage(stage) < _MAX_FAILED_ESCALATION_RETRIES:
+    if case.failed_attempts_for_stage(stage, since=retry_since) < _MAX_FAILED_ESCALATION_RETRIES:
         return EscalationDecision(True, stage, target, reason_code, missed_target=missed_target)
     return EscalationDecision(False, case.escalation_stage, "none", "stage_retries_exhausted")
 
@@ -255,16 +259,30 @@ def evaluate_escalation(
     if case.status == "acknowledged":
         if case.follow_through_deadline_at is not None and now < case.follow_through_deadline_at:
             return EscalationDecision(False, case.escalation_stage, "none", "acknowledged_within_deadline")
-        # Follow-through deadline expired without resolution -> escalate to owner/CTO.
+        # Follow-through deadline expired without resolution -> escalate to owner/CTO with bounded retry windows.
         missed = spec.level == "act-now" and elapsed_s >= _ACT_NOW_MISSED_TARGET_S
-        next_stage = max(case.escalation_stage + 1, 3)
         if missed:
             base = 3 if spec.escalate_owner_immediately else 5
-            next_stage = max(next_stage, base + int((elapsed_s - _ACT_NOW_MISSED_TARGET_S) // 3600))
+            hour_bucket = int((elapsed_s - _ACT_NOW_MISSED_TARGET_S) // 3600)
+            next_stage = max(case.escalation_stage + 1, base + hour_bucket) if not case.post_ack_escalated else base + hour_bucket
+            retry_since = case.first_observed_at + timedelta(seconds=_ACT_NOW_MISSED_TARGET_S + hour_bucket * 3600)
+            return _pick_highest_due_escalation(
+                case,
+                [(next_stage, "owner_channel", "ack_follow_through_expired", True)],
+                retry_since=retry_since,
+            )
+        if case.post_ack_escalated:
+            return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+        anchor = case.follow_through_deadline_at or case.first_observed_at
+        window_s = 3600 if spec.level == "act-now" else 86400
+        bucket = int(max(0.0, (now - anchor).total_seconds()) // window_s)
+        retry_since = anchor + timedelta(seconds=bucket * window_s)
+        next_stage = max(case.escalation_stage + 1, 3)
         target = "owner_channel" if spec.level == "act-now" else "cto"
         return _pick_highest_due_escalation(
             case,
-            [(next_stage, target, "ack_follow_through_expired", missed)],
+            [(next_stage, target, "ack_follow_through_expired", False)],
+            retry_since=retry_since,
         )
 
     if spec.level == "act-now":
@@ -293,15 +311,22 @@ def evaluate_escalation(
         due.append((1, "owner_lane", "act_now_initial_lane", False))
         return _pick_highest_due_escalation(case, due)
 
-    # this-week ladder: escalate_after_s -> owner lane -> 1 day -> CTO -> 36h -> owner channel.
+    # this-week ladder: escalate_after_s -> owner lane -> 1 day -> CTO -> 36h -> owner channel
+    # (final stage refreshes its bounded retry budget at each subsequent daily escalation window).
     due = []
+    retry_since_tw: datetime | None = None
     if elapsed_s >= _THIS_WEEK_OWNER_DELAY_S:
         due.append((3, "owner_channel", "this_week_escalate_owner", False))
+        day_num = int(elapsed_s // 86400)
+        retry_since_tw = max(
+            case.first_observed_at + timedelta(seconds=_THIS_WEEK_OWNER_DELAY_S),
+            case.first_observed_at + timedelta(days=day_num),
+        )
     if elapsed_s >= _THIS_WEEK_CTO_DELAY_S:
         due.append((2, "cto", "this_week_escalate_cto_1d", False))
     if elapsed_s >= spec.escalate_after_s:
         due.append((1, "owner_lane", "this_week_escalate_lane", False))
-    return _pick_highest_due_escalation(case, due)
+    return _pick_highest_due_escalation(case, due, retry_since=retry_since_tw)
 
 
 class FleetCommsNotifier:
@@ -504,6 +529,13 @@ def ping_external_heartbeat(
         method=method.upper(),
         headers={"User-Agent": HEARTBEAT_USER_AGENT},
     )
+    # F6: recheck remaining deadline immediately before issuing network I/O so TLS/opener setup
+    # cannot push a HEAD/GET request past the tick deadline.
+    if deadline_monotonic is not None:
+        remaining_before_open = deadline_monotonic - monotonic_fn()
+        if remaining_before_open <= 0:
+            return False, "heartbeat_deadline_exceeded"
+        effective_timeout = min(timeout_s, remaining_before_open)
     try:
         with opener.open(req, timeout=effective_timeout) as resp:
             status = int(getattr(resp, "status", 200))

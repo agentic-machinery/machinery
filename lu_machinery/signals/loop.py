@@ -272,9 +272,10 @@ def _send_escalation(
     timeout_s: float,
 ) -> bool:
     """Deliver one bounded escalation step and append ``escalated`` + ``notified`` rows."""
-    # F18: keep idempotency_key stable per (case_id, stage) across retries so Fleet Comms
-    # deduplicates any late-finishing delivery after a caller timeout and returns the existing receipt.
-    idempotency_key = f"signal-esc:{case.case_id}:s{decision_stage}"
+    # F18: include the durable reopened event ID so reopened cases get a fresh key, while keeping
+    # the key stable across retries for the same stage within that cycle so Fleet Comms deduplicates.
+    cycle_part = f":ro{case.reopen_cycle_id}" if case.reopen_cycle_id > 0 else ""
+    idempotency_key = f"signal-esc:{case.case_id}{cycle_part}:s{decision_stage}"
     # F7: end any open read transaction before blocking network delivery.
     conn.commit()
 

@@ -701,3 +701,131 @@ def test_escalation_failover_proceeds_after_earlier_stage_failures() -> None:
     assert d65.target == "owner_channel"
     assert d65.missed_target is True
 
+    # F10 (this-week): 3 failed SMTP deliveries at 36h exhaust that window (37h),
+    # then resume with a fresh retry budget at subsequent daily windows (48h, 72h, 168h).
+    tw_spec = reg.by_id("telemetry-completeness")
+    assert tw_spec is not None
+    tw_rows: list[dict[str, Any]] = [
+        {
+            "case_id": "telemetry-completeness:occ-tw-f10",
+            "case_ref": "SIG-F10000000002",
+            "signal_id": tw_spec.id,
+            "subject": "unknown-share:lead_time_p50_s",
+            "occurrence_id": "occ-tw-f10",
+            "event": "observed",
+            "actor": "signal-loop",
+            "metadata": {"owner": tw_spec.owner},
+            "occurred_at": t0,
+        }
+    ]
+    for offset_min in (0, 5, 10):
+        tw_rows.append(
+            {
+                "case_id": "telemetry-completeness:occ-tw-f10",
+                "case_ref": "SIG-F10000000002",
+                "signal_id": tw_spec.id,
+                "subject": "unknown-share:lead_time_p50_s",
+                "occurrence_id": "occ-tw-f10",
+                "event": "escalated",
+                "actor": "signal-loop",
+                "metadata": {"stage": 3, "target": "owner_channel", "delivery_ok": False},
+                "occurred_at": t0 + timedelta(hours=36, minutes=offset_min),
+            }
+        )
+    tw_case = reconstruct_cases_from_rows(tw_rows)["telemetry-completeness:occ-tw-f10"]
+    d37 = evaluate_escalation(spec=tw_spec, case=tw_case, now=t0 + timedelta(hours=37))
+    assert d37.should_notify is False and d37.reason_code == "stage_retries_exhausted"
+    for resume_hour in (48, 72, 168):
+        d_res = evaluate_escalation(spec=tw_spec, case=tw_case, now=t0 + timedelta(hours=resume_hour))
+        assert d_res.should_notify is True and d_res.stage == 3 and d_res.target == "owner_channel"
+
+    # F10 (expired acknowledgement on this-week): bounded retry within window, refreshes next day, stops after delivery.
+    ack_rows: list[dict[str, Any]] = [
+        {
+            "case_id": "telemetry-completeness:occ-ack-f10",
+            "case_ref": "SIG-F10000000003",
+            "signal_id": tw_spec.id,
+            "subject": "unknown-share:lead_time_p50_s",
+            "occurrence_id": "occ-ack-f10",
+            "event": "observed",
+            "actor": "signal-loop",
+            "metadata": {"owner": tw_spec.owner},
+            "occurred_at": t0,
+        },
+        {
+            "case_id": "telemetry-completeness:occ-ack-f10",
+            "case_ref": "SIG-F10000000003",
+            "signal_id": tw_spec.id,
+            "subject": "unknown-share:lead_time_p50_s",
+            "occurrence_id": "occ-ack-f10",
+            "event": "acknowledged",
+            "actor": "codex-monitor",
+            "metadata": {"follow_through_deadline_at": (t0 + timedelta(hours=4)).isoformat()},
+            "occurred_at": t0 + timedelta(minutes=10),
+        },
+    ]
+    for offset_min in (0, 5, 10):
+        ack_rows.append(
+            {
+                "case_id": "telemetry-completeness:occ-ack-f10",
+                "case_ref": "SIG-F10000000003",
+                "signal_id": tw_spec.id,
+                "subject": "unknown-share:lead_time_p50_s",
+                "occurrence_id": "occ-ack-f10",
+                "event": "escalated",
+                "actor": "signal-loop",
+                "reason_code": "ack_follow_through_expired",
+                "metadata": {"stage": 3, "target": "cto", "delivery_ok": False},
+                "occurred_at": t0 + timedelta(hours=4, minutes=offset_min),
+            }
+        )
+    ack_case = reconstruct_cases_from_rows(ack_rows)["telemetry-completeness:occ-ack-f10"]
+    assert evaluate_escalation(spec=tw_spec, case=ack_case, now=t0 + timedelta(hours=5)).reason_code == "stage_retries_exhausted"
+    d_ack_next = evaluate_escalation(spec=tw_spec, case=ack_case, now=t0 + timedelta(hours=28))
+    assert d_ack_next.should_notify is True and d_ack_next.reason_code == "ack_follow_through_expired"
+    # Once delivered, expired ack stops re-firing every tick.
+    ack_rows.append(
+        {
+            "case_id": "telemetry-completeness:occ-ack-f10",
+            "case_ref": "SIG-F10000000003",
+            "signal_id": tw_spec.id,
+            "subject": "unknown-share:lead_time_p50_s",
+            "occurrence_id": "occ-ack-f10",
+            "event": "escalated",
+            "actor": "signal-loop",
+            "reason_code": "ack_follow_through_expired",
+            "metadata": {"stage": 3, "target": "cto", "delivery_ok": True},
+            "occurred_at": t0 + timedelta(hours=28),
+        }
+    )
+    ack_done = reconstruct_cases_from_rows(ack_rows)["telemetry-completeness:occ-ack-f10"]
+    assert evaluate_escalation(spec=tw_spec, case=ack_done, now=t0 + timedelta(hours=29)).should_notify is False
+
+
+def test_heartbeat_skips_network_request_if_setup_consumes_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: heartbeat issues HTTP HEAD request after TLS/opener setup exhausts tick deadline (F6)."""
+    import urllib.request
+
+    opened = 0
+
+    class _CountingOpener:
+        def open(self, *_args: Any, **_kwargs: Any) -> Any:
+            nonlocal opened
+            opened += 1
+            raise AssertionError("opener.open must not be called after deadline expired during setup")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _CountingOpener())
+    clock_samples = iter([9.99, 10.02])
+    ok, detail = ping_external_heartbeat(
+        url="https://heartbeat.example.invalid/ping-secret",
+        method="HEAD",
+        timeout_s=5.0,
+        deadline_monotonic=10.00,
+        monotonic_fn=lambda: next(clock_samples, 10.02),
+    )
+    assert ok is False
+    assert detail == "heartbeat_deadline_exceeded"
+    assert opened == 0
+
