@@ -1743,7 +1743,7 @@ def _result_segment_holds(
                 for view in _result_views(call, "matches"):
                     matches = view["matches"]
                     # The result lists every word it checked; a provider stream can cut the arguments (review F15).
-                    args = call.get("arguments")
+                    args = _result_arguments(call.get("arguments"))
                     fallback_words = args.get("words") if isinstance(args, Mapping) else None
                     words = view.get("words", fallback_words)
                     if not isinstance(matches, Mapping) or not isinstance(words, list) or not all(
@@ -1768,9 +1768,9 @@ def _result_segment_holds(
             verdicts = [
                 view["matches_russian"]
                 for call in calls
-                if isinstance(call.get("arguments"), Mapping)
-                and isinstance(call["arguments"].get("word"), str)
-                and _result_word_key(call["arguments"]["word"]) == key
+                if isinstance((args := _result_arguments(call.get("arguments"))), Mapping)
+                and isinstance(args.get("word"), str)
+                and _result_word_key(args["word"]) == key
                 for view in _result_views(call, "matches_russian")
             ]
             if not verdicts or any(verdict is not False for verdict in verdicts):
@@ -1836,8 +1836,8 @@ def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]
     return True
 
 
-def _captured_arguments(value: Any) -> Any:
-    """Decode JSON-text tool arguments (as AGY retains them) into a mapping when possible (#3003 review F17)."""
+def _result_arguments(value: Any) -> Any:
+    """Decode JSON-text tool arguments (as AGY retains them) for result-form matching only (#3003 review F17, F20)."""
     if isinstance(value, Mapping):
         return value
     if isinstance(value, str):
@@ -2034,7 +2034,7 @@ def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple
         captured.append({
             "receipt_id": f"step-{step.get('step_index')}",
             "tool": params.get("ToolName"),
-            "arguments": _captured_arguments(params.get("Arguments")),
+            "arguments": params.get("Arguments"),
             "result": None if failed else _captured_output(info.get("output")),
             "structured": () if failed else _structured_result_views(info.get("output")),
         })
@@ -2055,7 +2055,7 @@ def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple
             captured.append({
                 "receipt_id": f"runtime-{index}",
                 "tool": re.sub(r"^mcp(?:__sources__|_sources_)", "", name),
-                "arguments": _captured_arguments(call.get("arguments")),
+                "arguments": call.get("arguments"),
                 "result": _captured_output(call.get("result")),
                 "structured": _structured_result_views(call["result"]) if "result" in call else (),
             })

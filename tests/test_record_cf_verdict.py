@@ -5988,6 +5988,15 @@ def test_result_forms_read_codex_exec_and_agy_streams_as_each_provider_writes_th
         agy_words = agy(json.dumps(mcp_result, ensure_ascii=False), args=raw_args)
         assert claims(agy_words, "verify_words found вода.") == 0
         assert claims(agy_words, "verify_words found книга.") == 1
+    # Literal `sources` excerpt eligibility stays unchanged from main for AGY JSON-text arguments (#3003 review F20).
+    agy_json_args_words = agy(json.dumps(mcp_result, ensure_ascii=False), args=json.dumps(arguments, ensure_ascii=False))
+    literal_sources_reply = "VERDICT: APPROVE\n```json\n" + json.dumps(
+        {"summary": "Looks good.", "sources": "Found: 1/2"}, ensure_ascii=False,
+    ) + "\n```\n"
+    _, literal_result = validate_ukrainian_reply_claims(
+        literal_sources_reply, tool_events=captured_sources_events(agy_json_args_words),
+    )
+    assert literal_result.claims_unsupported == 1
     # AGY JSON-text arguments also work for check_russian_shadow and check_text (#3003 review F17).
     shadow_ok = json.dumps({"content": [{"type": "text", "text": json.dumps({"matches_russian": False, "confidence": 0.0})}], "isError": False})
     agy_shadow = agy(shadow_ok, tool="check_russian_shadow", args=json.dumps({"word": "вода"}, ensure_ascii=False))
@@ -6196,12 +6205,14 @@ def test_claim_units_split_in_linear_time_on_long_whitespace():
             if not was_tracing:
                 tracemalloc.start()
             tracemalloc.reset_peak()
+            baseline, _ = tracemalloc.get_traced_memory()
             groups = _cited_fact_clauses(text, sources=False)
             _, peak = tracemalloc.get_traced_memory()
             if not was_tracing:
                 tracemalloc.stop()
             assert len(groups) == 1 and groups[0][1] == expected_parts
-            assert peak <= 8 * len(text), f"peak allocation {peak} bytes for {len(text)}-char input"
+            delta = peak - baseline
+            assert delta <= 8 * len(text), f"peak delta {delta} bytes for {len(text)}-char input"
     finally:
         if not was_tracing and tracemalloc.is_tracing():
             tracemalloc.stop()
