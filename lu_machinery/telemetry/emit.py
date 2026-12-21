@@ -8,6 +8,7 @@ writes the bounded, visibility-partitioned ``telemetry-event.v2`` log under
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import logging
 import math
@@ -15,7 +16,7 @@ import os
 import re
 import stat
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -1175,7 +1176,22 @@ def _public_children(record: Mapping[str, Any], batch_state: Path) -> frozenset[
     return frozenset(public)
 
 
-def emit_settlement(record: Mapping[str, Any], batch_state: Path, *, export_otlp: bool = True) -> str:
+_suppress_otlp_export: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_suppress_otlp_export", default=False,
+)
+
+
+@contextlib.contextmanager
+def without_otlp_export() -> Iterator[None]:
+    """Suppress OTLP task-span export during a subsequent settlement event write."""
+    token = _suppress_otlp_export.set(True)
+    try:
+        yield
+    finally:
+        _suppress_otlp_export.reset(token)
+
+
+def emit_settlement(record: Mapping[str, Any], batch_state: Path) -> str:
     """Write the settlement event of a terminal task record into ``batch_state``'s event log. Never raises."""
     try:
         event = settlement_event(record, public_children=_public_children(record, batch_state))
@@ -1183,7 +1199,7 @@ def emit_settlement(record: Mapping[str, Any], batch_state: Path, *, export_otlp
         _logger.warning("telemetry settlement event not built: %s", type(exc).__name__)
         return "error"
     result = emit_v2(event, batch_state)
-    if export_otlp:
+    if not _suppress_otlp_export.get():
         _export_task_spans(record)
     return result
 

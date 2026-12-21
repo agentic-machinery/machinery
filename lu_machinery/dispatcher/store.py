@@ -610,7 +610,11 @@ def _record_settlement_event(path: Path, record: dict, *, export_otlp: bool = Tr
     try:
         from lu_machinery.telemetry import emit
 
-        emit.emit_settlement(record, path.parent.parent, export_otlp=export_otlp)
+        if export_otlp:
+            emit.emit_settlement(record, path.parent.parent)
+        else:
+            with emit.without_otlp_export():
+                emit.emit_settlement(record, path.parent.parent)
     except Exception as exc:
         logging.getLogger(__name__).warning("telemetry settlement event not written: %s", type(exc).__name__)
 
