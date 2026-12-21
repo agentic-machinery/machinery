@@ -379,7 +379,10 @@ class CanonicalPublicRepository:
             return None
         if entry is not None and gate.normalize_repository(entry[0].repo.github) == destination:
             # Keep the registered-destination rule at the row's baked github slug: exactly one public row.
-            return self if str(entry[1].get("role", "")).startswith("public-") else None
+            row = entry[1]
+            if row.get("external"):
+                return self if row.get("visibility") == "public" else None
+            return self if str(row.get("role", "")).startswith("public-") else None
         # Any other spelling, a moved row's active alternate slug included, proves neither live public
         # visibility nor the push receiver, so like an unregistered destination it may only exclude
         # the history of a verified public fork parent.
@@ -746,6 +749,37 @@ def isolate_scanner(repository: Repository) -> None:
         os.environ.pop(name, None)
 
 
+def _check_external_update(repository: Repository, remote: str, url: str, dest: str,
+                           updates: list[tuple[bytes, str, str, str]]) -> None:
+    """Only one contribution branch can leave an external checkout, via its own canonical route."""
+    rows = gate.external_repositories()
+    if not rows:
+        return
+    config = repository.config()
+    origins = [value for key, value in config if key == "remote.origin.url"]
+    if dest not in rows and not any(value and destination(value) in rows for value in origins):
+        return
+    from lu_machinery.common.git_credentials import canonical_origins
+
+    row = rows.get(dest)
+    if (row is None or len(origins) != 1 or origins[0] not in canonical_origins(row)
+            or any(key == "remote.origin.pushurl" for key, _ in config)
+            or url not in canonical_origins(row) or not trusted_route(repository, remote, url)):
+        raise gate.PublishBlocked("OPSEC: external push must match its registered origin.")
+    if not updates:
+        return
+    local, current, target, previous = updates[0]
+    default = repository.run("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if (len(updates) != 1 or local == DELETE or not target.startswith("refs/heads/")
+            or target in {"refs/heads/main", "refs/heads/master"}
+            or default.returncode not in (0, 1)
+            or default.stdout.strip() == target.replace("refs/heads/", "refs/remotes/origin/", 1).encode()
+            or target != repository.text("symbolic-ref", "HEAD").strip()
+            or current != repository.text("rev-parse", "--verify", "HEAD^{commit}").strip()
+            or (previous.strip("0") and repository.run("merge-base", "--is-ancestor", previous, current).returncode)):
+        raise gate.PublishBlocked("OPSEC: external push requires one current contribution branch.")
+
+
 def scan_push(
     arguments: list[str],
     data: bytes,
@@ -777,6 +811,7 @@ def scan_push(
     isolate_scanner(repository)
     reason = environment.get(gate.OVERRIDE, "")
     dest = destination(url)
+    _check_external_update(repository, remote, url, dest, updates)
     if gate.is_private(dest):
         if trusted_route(repository, remote, url):
             return  # Nothing public is sent, so the override is neither used nor claimed.

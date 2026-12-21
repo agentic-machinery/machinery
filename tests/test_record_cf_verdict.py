@@ -973,6 +973,20 @@ def setup_record(monkeypatch, tmp_path, **kwargs):
     return result
 
 
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+def test_external_verdict_records_review_without_writing_upstream_status(monkeypatch, tmp_path):
+    """A trusted external verdict must be usable without control of the upstream's status checks."""
+    from dataclasses import replace
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    catalog = recorder.load_fleet_repos()
+    catalog["unit"] = replace(catalog["unit"], external=True)
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["status"] == "external-comment-only"
+    assert calls == {"posts": 1, "statuses": 0}
+    assert sweep.lookup_verdict(comments, SHA, "fleet", low_tier=False).state == "APPROVED"
+
+
 def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatch, tmp_path, capsys):
     from dataclasses import replace
 

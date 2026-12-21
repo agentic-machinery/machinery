@@ -95,6 +95,7 @@ class FleetRepo:
     admission_policy: str | None = None
     credits_map: str | None = None
     transfer_complete: bool = False
+    external: bool = False
 
     @property
     def owner(self) -> str:
@@ -123,6 +124,9 @@ class FleetRepo:
     def authorized_visibility(self) -> str | None:
         """The visibility authorization reads: the declared ``visibility`` (bound to ``repository_id`` on a
         dual-slug row), else the role's ``public-`` or ``private-`` prefix, else None (neither)."""
+        # A public upstream is not consent to publish our contribution activity.
+        if self.external:
+            return "private"
         if self.visibility is not None:
             return self.visibility
         return next((name for name in ("public", "private") if self.role.startswith(f"{name}-")), None)
@@ -206,7 +210,12 @@ def monitor_declarations(path: Path) -> dict[str, object]:
     from lu_machinery.config_layer.loader import is_packaged_config, read_runtime_yaml
 
     rows = read_runtime_yaml(path)["repos"] if is_packaged_config(path) else repository_registry(path)
-    return {key: body["monitor"] for key, body in rows.items() if "monitor" in body}
+    declared = {key: body["monitor"] for key, body in rows.items() if "monitor" in body}
+    # Live presentation settings cannot unhide a contribution target.
+    for key, row in repository_registry(path).items():
+        if row.get("external"):
+            declared[key] = {"visible": False}
+    return declared
 
 
 class MissingFleetCheckout(FleetRepoError):
@@ -294,6 +303,7 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
             alternate_github=alternate_github,
             credits_map=credits_map,
             transfer_complete=transfer_complete,
+            external=body.get("external", False),
             **product_files,
         )
     if defaults != 1:
@@ -358,7 +368,7 @@ def canonical_repo_key(key: str, repos: Mapping[str, FleetRepo] | None = None) -
     catalog = repos if repos is not None else load_fleet_repos()
     if any(not isinstance(candidate, str) or not candidate.isascii() or not candidate.strip() for candidate in catalog):
         raise FleetRepoError("fleet_repos catalog contains non-ASCII key")
-    known = ", ".join(sorted(catalog))
+    known = ", ".join(sorted(key for key, row in catalog.items() if not row.external))
     if not isinstance(key, str) or not key.isascii() or not key.strip():
         raise FleetRepoError(f"unknown --repo ''; allowlisted: {known}")
     if key in catalog:
@@ -671,7 +681,14 @@ def resolve_fleet_repo(
                     f"--repo {repo.key} cannot resolve sibling checkout from non-Git state root {primary}; "
                     f"set LU_REPOS_ROOT or LU_PRIMARY_REPO_ROOT ({exc})"
                 ) from exc
-        checkout = (sibling_base / repo.local_name).resolve()
+        sibling = sibling_base / repo.local_name
+        if repo.external and sibling.is_symlink():
+            raise FleetRepoError("external checkout must be a physical sibling")
+        checkout = sibling.resolve()
+        if repo.external and require_checkout and (
+            not (checkout / ".git").is_dir() or (checkout / ".git").is_symlink()
+        ):
+            raise MissingFleetCheckout("external repository requires a primary sibling checkout")
     if require_checkout and not (checkout / ".git").exists() and not checkout.is_dir():
         raise _missing_checkout_error(
             repo,

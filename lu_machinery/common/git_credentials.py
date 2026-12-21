@@ -35,7 +35,7 @@ from typing import Any
 import yaml
 
 from lu_machinery.common import profile
-from lu_machinery.opsec.prepublish import PublishBlocked, real_gh
+from lu_machinery.opsec.prepublish import PublishBlocked, real_gh, with_external_repos
 
 _PACKAGED_CONFIG = Path(__file__).resolve().parents[1] / "config" / "fleet_repos.yaml"
 CONFIG = _PACKAGED_CONFIG
@@ -301,6 +301,76 @@ def _read_host_selector_bytes(selector_path: Path) -> bytes:
     return raw
 
 
+def _external_row(key: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """Validate a contribution target before it can supply a path or a credential scope."""
+    visibility = entry.get("visibility")
+    slug = entry.get("github")
+    local = entry.get("local_name")
+    if (
+        entry.get("external") is not True
+        or not _is_valid_visibility(visibility)
+        or not isinstance(slug, str) or not _is_valid_slug(slug)
+        or slug.lower().endswith(".git")
+        or not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key)
+        or not isinstance(local, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", local)
+        or entry.get("transport", "https") not in ("https", "ssh")
+        or entry.get("default", False) is not False
+        or entry.get("security_alerts", False) is not False
+        or entry.get("verdict_recorder", False) is not False
+        or entry.get("role", "external") != "external"
+        or ("repository_id" in entry and not _is_valid_repository_id(entry["repository_id"]))
+        or entry.keys() - {
+            "external", "github", "local_name", "role", "repository_id", "visibility", "transport",
+            "default", "security_alerts", "verdict_recorder", "monitor",
+        }
+    ):
+        raise ValueError("invalid external repository declaration")
+    monitor = entry.get("monitor", {"visible": False})
+    if not isinstance(monitor, dict) or set(monitor) != {"visible"} or monitor["visible"] is not False:
+        raise ValueError("external repositories must be hidden")
+    # A project's GitHub visibility is independent of permission to disclose our work on it.
+    return {
+        **entry, "role": "external", "transport": entry.get("transport", "https"),
+        "security_alerts": False, "verdict_recorder": False, "monitor": monitor,
+    }
+
+
+def merge_external_repos(
+    rows: dict[str, dict[str, Any]], path: Path, info: os.stat_result, reserved: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Apply the selector's host integrity checks and the registry schema before admitting any row."""
+    from lu_machinery.config_layer.schemas import validate_config
+
+    try:
+        if info.st_mode & stat.S_IRWXO:
+            raise ValueError
+        _, raw = trusted_selector_bytes({**os.environ, SELECTOR_ENV: str(path)})
+        after = path.lstat()
+        if not os.path.samestat(after, info) or after.st_ctime_ns != info.st_ctime_ns:
+            raise ValueError
+        data = yaml.load(raw.decode("utf-8"), Loader=_UniqueSafeLoader)
+        validate_config("fleet_repos.yaml", data, path)
+        if data["version"] != 1:
+            raise ValueError
+        merged = dict(rows)
+        for key, entry in data["repos"].items():
+            row = _external_row(key, entry)
+            for other, existing in (*merged.items(), *reserved.items()):
+                slugs = {str(existing.get(field, "")).casefold() for field in ("github", "alternate_github")}
+                if (
+                    other.strip().casefold() == key.casefold()
+                    or str(existing.get("local_name", "")).strip().casefold() == row["local_name"].casefold()
+                    or row["github"].casefold() in slugs
+                    or ("repository_id" in row and existing.get("repository_id") == row["repository_id"])
+                ):
+                    raise ValueError
+            merged[key] = row
+        return merged
+    except Exception:
+        # Schema and YAML diagnostics can contain private names, local paths and source excerpts.
+        raise ValueError("invalid or untrusted external repository overlay") from None
+
+
 @cache
 def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
     """Cache registry row types; each reader requires the fields it uses.
@@ -377,7 +447,7 @@ def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
             if alt_folded in seen_slugs:
                 raise ValueError("invalid fleet repository registry")
             seen_slugs.add(alt_folded)
-    return repos
+    return with_external_repos(repos, path)
 
 
 def baked_slugs(repository: Mapping[str, Any]) -> tuple[str, ...]:

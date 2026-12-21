@@ -171,6 +171,25 @@ def _minimal_checkout_has_profile() -> bool:
 
 
 _PACKAGED_CATALOG_PATH = _PACKAGE / "config" / "fleet_repos.yaml"
+_EXTERNAL_CATALOG_PATH = Path("/etc/machinery/external-repos.yaml")
+
+
+def with_external_repos(rows: dict, base_path: Path) -> dict:
+    """The host file is optional. A profile or checkout cannot substitute its own external rows."""
+    if any("external" in row for row in rows.values()):
+        raise ValueError("external repositories require the host overlay")
+    try:
+        info = _EXTERNAL_CATALOG_PATH.lstat()
+    except FileNotFoundError:
+        return rows
+    except OSError:
+        raise ValueError("external repository overlay unavailable") from None
+    # Minimal workflow checkouts have neither the host file nor its full dependency set.
+    from lu_machinery.common.git_credentials import merge_external_repos
+
+    # A profile can omit a packaged row. Its aliases and checkout are still reserved.
+    reserved = {} if base_path == _PACKAGED_CATALOG_PATH else _catalog_rows(_PACKAGED_CATALOG_PATH)
+    return merge_external_repos(rows, _EXTERNAL_CATALOG_PATH, info, reserved)
 
 
 def _catalog_path() -> Path:
@@ -186,7 +205,7 @@ def _catalog_path() -> Path:
     return config_path("fleet_repos", default=default)
 
 
-def _load_catalog_from_path(path: Path) -> dict:
+def _catalog_rows(path: Path) -> dict:
     import yaml
 
     class UniqueLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
@@ -208,6 +227,13 @@ def _load_catalog_from_path(path: Path) -> dict:
         ):
             raise ValueError
         return repos
+    except Exception:
+        raise PublishBlocked("OPSEC: repository allowlist unavailable; write refused.") from None
+
+
+def _load_catalog_from_path(path: Path) -> dict:
+    try:
+        return with_external_repos(_catalog_rows(path), path)
     except Exception:
         raise PublishBlocked("OPSEC: repository allowlist unavailable; write refused.") from None
 
@@ -256,6 +282,12 @@ def normalize_repository(value: str, host: str = "github.com") -> str:
     return "unknown"
 
 
+def external_repositories() -> dict[str, dict]:
+    """Only trusted rows restrict external writes, regardless of the caller's profile."""
+    return {normalize_repository(row["github"]): row for row in _packaged_catalog().values()
+            if row.get("external") is True}
+
+
 def is_private(destination: str) -> bool:
     """Grant the exemption only to a normalized, configured private repository at its active slug.
 
@@ -270,7 +302,8 @@ def is_private(destination: str) -> bool:
         return False
     for key, row in _packaged_catalog().items():
         visibility = row.get("visibility") or ("private" if str(row.get("role", "")).startswith("private-") else None)
-        if visibility != "private" or row.get("default"):
+        # A third party's private repository still requires scanning and typed writes.
+        if visibility != "private" or row.get("default") or row.get("external"):
             continue
         slug = row.get("github")
         if not isinstance(slug, str):
