@@ -263,6 +263,24 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="ops-journal-incidents.v1",
     ),
     RouteContract(
+        "/api/ops/v1/tool-readiness",
+        "exact",
+        "http",
+        "Whether each agent role has the tools its job needs on each server (#3073): one row per server, seat and tool "
+        "with pass, fail or not_run, the error text, the change since that cell was last measured and since when its "
+        "case is open. not_run measured nothing and is never a pass. status is unknown when no run is stored or the "
+        "store or its newest run is unreadable, and stale once two daily runs are missing.",
+        f"The append-only runs {_rel('ops', 'tool_readiness.py')} writes in batch_state "
+        "(tool-readiness/), from one short real task per seat and server each day.",
+        "Read per request; no cache. Observation age is exposed in snapshot headers.",
+        ("index.html", "operators", "agents", "weekly retro"),
+        "Complements the launch-time tool checks: those refuse one task, this shows every role each day. Error text is "
+        "redacted, stripped of host paths and withheld when the privacy scan flags it.",
+        "low; read-only and allow-listed",
+        "keep",
+        response_schema_version="ops-tool-readiness.v1",
+    ),
+    RouteContract(
         "/artifacts",
         "prefix",
         "http",
@@ -728,7 +746,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "dates, issue details, URLs, and recent merges are withheld.",
         "medium if a stale, partial, or uncovered collection is mistaken for complete live progress",
         "Keep as the projects and milestones progress and history reading. The opt-in view=monitor adds the ordered "
-        "public project catalog even when pending, applies presentation visibility, and reports typed configuration errors.",
+        "public project catalog even when pending, applies presentation visibility, and reports typed configuration errors. "
+        "It also adds project_status (project-status.v1): goal, done, in progress, blocked and pace for KubeDojo from stored "
+        "collections only, each reading with its state, reason, source, observation time and expiry.",
         response_schema_version="milestones.v1",
     ),
     RouteContract(
@@ -1066,10 +1086,11 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "index.html",
         "/machinery",
         "Daily Monitor brief: needs your answer, blocked work, limits running out, 24h delivered work, and one-line "
-        "machinery trouble above folded Alerts, Coordinators, Disk and Repository main CI / live workers detail tables.",
+        "machinery trouble above folded Alerts, Coordinators, Disk, Tools and Repository main CI / live workers detail "
+        "tables.",
         "GET /api/monitor/brief/v1 and GET /api/journal?since=24h&limit=100&view=monitor after first paint, plus "
-        "on-demand folded detail reads from GET /api/ops/v1/alerts, /api/session-streams/v1/coordinators, and "
-        "/api/ops/v1/disk when opened or reporting a problem.",
+        "on-demand folded detail reads from GET /api/ops/v1/alerts, /api/session-streams/v1/coordinators, "
+        "/api/ops/v1/disk and /api/ops/v1/tool-readiness when opened or reporting a problem.",
         "HTTP reads every 30 seconds; a local one-second monotonic clock advances every reading's age and turns expired "
         "readings stale without reload while preserving focus, selection, scroll and opened disclosures.",
         ("humans", "operators"),
@@ -1086,6 +1107,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "and issue age), then one card per visible fleet project with open goals, native done/total progress bars, "
         "overdue and blocked work first, stale-data warnings, a 14-day completed UTC activity strip (issues closed and "
         "PRs merged in CSS bars with accessible daily counts), up to three recent public merges, and planning details below; "
+        "the KubeDojo card starts with its current goal, done, in progress, blocked and pace; "
         "private repositories show counts only.",
         "GET /api/milestones and GET /api/fleet/model-stats/planning with view=monitor. A selected project requests "
         "GET /api/journal or GET /api/git/pull-requests with view=monitor when configured for those sources.",

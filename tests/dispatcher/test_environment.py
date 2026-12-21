@@ -16,6 +16,7 @@ import pytest
 from lu_machinery import host_context
 from lu_machinery.common.git_credentials import SELECTOR_ENV
 from lu_machinery.dispatcher import agy_sandbox, environment, git, scope, site_deps, store, worker, write_boundary
+from lu_machinery.dispatcher.providers import opencode
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
 from tests.dispatcher.conftest import await_file as await_file
 from tests.dispatcher.conftest import prior_worktree as prior_worktree
@@ -74,6 +75,46 @@ def test_already_admitted_overflow_turn_keeps_its_identity_and_child_linkage(tmp
     spec = TaskSpec(task, "codex", "stub", None, "workspace-write", tmp_path, tmp_path / "p", tmp_path / "r",
                     options={"orchestrator_stream": stream, "orchestrator_run_nonce": "existing"})
     assert environment.child_env(spec)["SESSION_HANDOFF_AGENT"] == "codex-infra"
+
+
+@pytest.mark.parametrize(("agent", "model", "name", "email_slug"), [
+    ("agy", "gemini-4-neon-high", "Gemini", "gemini"),
+    ("agy", "claude-opus-5-5-high", "Claude", "claude"),
+    ("claude", "claude-opus-5-5", "Claude", "claude"),
+    ("codex", "gpt-6.2-sol", "OpenAI", "openai"),
+    ("cursor", "claude-opus-5-5", "Claude", "claude"),
+    ("cursor", "unresolvable", "LU Unknown", "unknown"),
+    ("grok", "grok-4.7", "Grok", "grok"),
+    ("opencode", "google-ais/gemma-4-31b-it", "DeepSeek", "deepseek"),
+])
+def test_dispatched_worker_commit_does_not_lose_family_identity(tmp_path, monkeypatch, agent, model, name, email_slug):
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    run_git(primary, "init", "--template=")
+    run_git(primary, "config", "--local", "user.name", "LU Unattributed")
+    run_git(primary, "config", "--local", "user.email", "unattributed@local.invalid")
+    run_git(primary, "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "Base")
+    worktree = primary / ".worktrees" / "dispatch" / agent / "identity"
+    run_git(primary, "worktree", "add", "--detach", str(worktree))
+
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Parent Worker")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "parent@local.invalid")
+    prompt = tmp_path / "prompt"
+    prompt.write_text("Fixture task", encoding="utf-8")
+    # OpenCode's pinned DeepSeek endpoint can differ from the requested model.
+    provider = "deepseek" if agent == "opencode" else None
+    spec = TaskSpec("identity", agent, model, "high", "workspace-write", worktree, prompt, tmp_path / "r", provider=provider)
+    env = worker._provider_env(spec)
+    if agent == "opencode":
+        env = opencode.build(spec, env).env
+    subprocess.run(
+        ["git", "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "Worker commit"],
+        env=env, cwd=worktree, capture_output=True, check=True, timeout=30,
+    )
+
+    identity = f"{name} <{email_slug}@local.invalid>"
+    assert run_git(worktree, "log", "-1", "--format=%an <%ae>%n%cn <%ce>").splitlines() == [identity, identity]
 
 
 @pytest.mark.parametrize(("agent", "provider"), PROVIDERS)

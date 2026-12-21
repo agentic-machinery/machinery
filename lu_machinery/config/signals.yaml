@@ -1,0 +1,626 @@
+# Signal registry (schema signal-registry.v1, #3112 slice 1).
+# Public repository: NO numeric thresholds, NO private alert rules, NO hostnames,
+# NO credentials, and NO private infrastructure recovery procedures belong here.
+# Thresholds and private alert overlays are supplied at runtime via the private
+# infrastructure repository (LU_CONFIG_DIR or --overlay).
+schema_version: signal-registry.v1
+global_mode: propose
+max_actions_per_tick: 10
+tick_deadline_s: 210
+detector_deadline_s: 25
+direct_alert_cooldown_s: 1800
+
+signals:
+  - id: monitor-api-unhealthy
+    source: {kind: api, ref: "GET /api/health"}
+    detector: lu_machinery.signals.detectors.alerts:detect_monitor_health
+    level: act-now
+    opaque_category: availability
+    owner: infra
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: propose
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 4, cooldown_s: 600, attempts: 2}
+    hysteresis: {min_consecutive_ticks: 2}
+    freshness: {max_age_s: 120}
+    verify: {clears_within_s: 600}
+    escalate_after_s: 600
+    runbook: docs/runbooks/signals.md#monitor-api-unhealthy
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: route, ref: /api/health}
+      - {kind: alert, ref: LuApiProbeDown}
+      - {kind: alert, ref: LuApiProbeSlow}
+      - {kind: alert, ref: MonitorApiErrors}
+      - {kind: alert, ref: MonitorApiSlowRoute}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:monitor_health_degraded"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:monitor_health_unreachable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:monitor_healthy"}
+      - {kind: ui_predicate, ref: "machinery.js:pageAsOf"}
+      - {kind: ui_predicate, ref: "index.html:sectionMetaFooter"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefMachinery"}
+      - {kind: ui_predicate, ref: "index.html:renderChips"}
+      - {kind: ui_predicate, ref: "index.html:paintBrief"}
+      - {kind: ui_predicate, ref: "index.html:refreshBrief"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderServers"}
+
+  - id: retro-decisions-overdue
+    source: {kind: ledger, ref: "lu_machinery.retro_ledger validate --as-of <date>"}
+    detector: lu_machinery.signals.detectors.retro:detect_overdue_decisions
+    level: this-week
+    opaque_category: governance
+    owner: cto
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: propose
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 6, cooldown_s: 3600, attempts: 2}
+    hysteresis: {min_consecutive_ticks: 1}
+    verify: {clears_within_s: 86400}
+    escalate_after_s: 86400
+    runbook: docs/runbooks/signals.md#retro-decisions-overdue
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: route, ref: /api/cto/retros}
+      - {kind: watcher, ref: "lu_machinery.retro_ledger:fn:validate"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:no_overdue_decisions"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:retro_decision_overdue"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:retro_dir_unreadable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:retro_ledger_invalid"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.retro:retro_missed"}
+      - {kind: ui_predicate, ref: "retros.html:retroDecisionSummary"}
+      - {kind: ui_predicate, ref: "retros.html:renderDocuments"}
+      - {kind: ui_predicate, ref: "retros.html:renderDecisionRows"}
+      - {kind: ui_predicate, ref: "retros.html:renderDecisions"}
+      - {kind: ui_predicate, ref: "retros.html:renderLead"}
+      - {kind: ui_predicate, ref: "retros.html:renderDetail"}
+      - {kind: ui_predicate, ref: "retros.html:renderRetros"}
+
+  - id: telemetry-completeness
+    source: {kind: api, ref: "GET /api/telemetry/v1/process-report + /api/telemetry/v1/errors?window=7d"}
+    detector: lu_machinery.signals.detectors.telemetry:detect_telemetry_completeness
+    level: this-week
+    opaque_category: telemetry
+    owner: monitor
+    parent: monitor-api-unhealthy
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: propose
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 6, cooldown_s: 3600, attempts: 2}
+    hysteresis: {min_consecutive_ticks: 2}
+    freshness: {max_age_s: 900}
+    verify: {clears_within_s: 3600}
+    escalate_after_s: 14400
+    threshold_keys:
+      - telemetry.unknown_share_max
+      - telemetry.unrecorded_settlement_causes_max
+    runbook: docs/runbooks/signals.md#telemetry-completeness
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: route, ref: /api/telemetry}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:monitor_telemetry_unreachable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_complete"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_errors_malformed"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_measure_missing_source"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_measure_unavailable"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_metrics_missing"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_payload_malformed"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_settlement_cause_unrecorded"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:telemetry_unknown_share_high"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.telemetry:threshold_unconfigured"}
+      - {kind: alert, ref: PublicTelemetryEmitOrDropActive}
+      - {kind: alert, ref: PublicTelemetryEventsMissing}
+      - {kind: alert, ref: PublicTelemetryEventsStale}
+      - {kind: alert, ref: PublicTelemetryScrapeDown}
+      - {kind: alert, ref: TokenDataStale}
+      - {kind: alert, ref: TokenWasteShareHigh}
+      - {kind: ui_predicate, ref: "telemetry.html:renderObservabilityBox"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTestsResult"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTriggersSubpanel"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTaskCapacitySubpanel"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTrace"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderTasks"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderReportingFaultsSection"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderRawBreakdownDetails"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderErrors"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderCapacityMeter"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderServerCard"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderDeployCheck"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderProcessReport"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderChips"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderLogCompletenessNote"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderEntryDetails"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderWorkRow"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderRefusedRow"}
+
+  - id: operator-cli-signed-out
+    source: {kind: api, ref: "GET /api/ops/v1/alerts (CliHealthSignedOut)"}
+    detector: lu_machinery.signals.detectors.alerts:detect_operator_cli_signed_out
+    level: act-now
+    opaque_category: auth
+    owner: infra
+    parent: monitor-api-unhealthy
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: propose
+    egress_owner: signal-loop
+    escalate_owner_immediately: true
+    security_sensitive: true
+    limits: {max_actions_per_hour: 4, cooldown_s: 1800, attempts: 2}
+    hysteresis: {min_consecutive_ticks: 2}
+    freshness: {max_age_s: 120}
+    verify: {clears_within_s: 1800}
+    escalate_after_s: 0
+    runbook: docs/runbooks/signals.md#operator-cli-signed-out
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: alert, ref: CliHealthSignedOut}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:all_clis_signed_in"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:cli_signed_out"}
+      - {kind: ui_predicate, ref: "machinery.js:signInCell"}
+      - {kind: ui_predicate, ref: "index.html:renderPaceSignInFlag"}
+
+  - id: review-verdict-unrecorded
+    source: {kind: ledger, ref: "finished review tasks vs recorded PR verdicts (propose-only; never act in slice 1)"}
+    detector: null
+    level: this-week
+    opaque_category: governance
+    owner: cto
+    handler: manual
+    manual_reason: "Slice 1 keeps review verdict recording out of the handler loop; root cause belongs in settlement."
+    mode: observe
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 4, cooldown_s: 1800, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 2}
+    verify: {clears_within_s: 1800}
+    escalate_after_s: 3600
+    runbook: docs/runbooks/signals.md#review-verdict-unrecorded
+    review_by: 2027-02-15
+    surfaces:
+      - {kind: ui_predicate, ref: "machinery.js:reviewLabel"}
+
+  - id: backup-and-wal-health
+    source: {kind: alert, ref: "Alertmanager backup, WAL archive, and evidence-store rules"}
+    detector: null
+    level: act-now
+    opaque_category: backup
+    owner: infra
+    handler: manual
+    manual_reason: "Owned by Alertmanager in slice 1; private recovery steps live in the private infrastructure repository."
+    mode: observe
+    egress_owner: alertmanager
+    lost_data_risk: true
+    limits: {max_actions_per_hour: 4, cooldown_s: 1800, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 2}
+    verify: {clears_within_s: 3600}
+    escalate_after_s: 1800
+    runbook: docs/runbooks/signals.md#backup-and-wal-health
+    review_by: 2027-02-20
+    surfaces:
+      - {kind: alert, ref: BackupSuccessOverdue}
+      - {kind: alert, ref: ControlPlanePgBackupTelemetryStale}
+      - {kind: alert, ref: ControlPlanePgRepo2BackupOverdue}
+      - {kind: alert, ref: ControlPlanePgRepo2FullBackupOverdue}
+      - {kind: alert, ref: ControlPlanePgRepoArchiveBehind}
+      - {kind: alert, ref: ControlPlanePgRepoUnhealthy}
+      - {kind: alert, ref: ControlPlanePgWalArchiveFailing}
+      - {kind: alert, ref: ControlPlanePgWalArchiveLagging}
+      - {kind: alert, ref: EvidenceStoreCheckFailed}
+      - {kind: alert, ref: EvidenceStoreCheckStale}
+      - {kind: alert, ref: EvidenceStoreCopyFailed}
+      - {kind: alert, ref: EvidenceStoreUnexpectedBucket}
+      - {kind: alert, ref: EvidenceStoreUsageJump}
+      - {kind: alert, ref: LitestreamReplicaLag}
+      - {kind: alert, ref: OffsiteBackupFreshnessUnknown}
+      - {kind: alert, ref: OffsiteBackupOverdue}
+      - {kind: alert, ref: OffsiteBackupRunFailed}
+      - {kind: alert, ref: OffsitePrimaryCapacityCritical}
+      - {kind: alert, ref: OffsitePrimaryCapacityWarning}
+      - {kind: alert, ref: OffsiteSecondaryCoverageStale}
+
+  - id: security-and-secrets-health
+    source: {kind: alert, ref: "Alertmanager certificate, listener, secret-inventory, and security-alert rules"}
+    detector: null
+    level: act-now
+    opaque_category: security
+    owner: infra
+    handler: manual
+    manual_reason: "Owned by Alertmanager in slice 1; operator-only security response stays manual."
+    mode: observe
+    egress_owner: alertmanager
+    escalate_owner_immediately: true
+    security_sensitive: true
+    limits: {max_actions_per_hour: 4, cooldown_s: 1800, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 1}
+    verify: {clears_within_s: 3600}
+    escalate_after_s: 0
+    runbook: docs/runbooks/signals.md#security-and-secrets-health
+    review_by: 2027-02-25
+    surfaces:
+      - {kind: alert, ref: CertExpirySoon}
+      - {kind: alert, ref: ListenerEvidenceUnavailable}
+      - {kind: alert, ref: NonLoopbackListener}
+      - {kind: alert, ref: RemoteHostListenerEvidenceUnavailable}
+      - {kind: alert, ref: SecretAgeUnknown}
+      - {kind: alert, ref: SecretFileUnsafe}
+      - {kind: alert, ref: SecretInventoryUntrackedFile}
+      - {kind: alert, ref: SecretRetiredStillPresent}
+      - {kind: alert, ref: SecretRotationDue}
+      - {kind: alert, ref: SecretRotationOverdue}
+      - {kind: alert, ref: SecretStalenessSourceDown}
+      - {kind: alert, ref: SecretStalenessTextfileStale}
+      - {kind: alert, ref: SecurityAlertsOpen}
+      - {kind: alert, ref: SecurityAlertsSourceDown}
+      - {kind: alert, ref: SecurityAlertsTextfileStale}
+      - {kind: alert, ref: ShutDownUnitBecameActive}
+      - {kind: alert, ref: SourcesSelectionVerificationFailed}
+      - {kind: alert, ref: SourcesSelectionVerificationMissing}
+      - {kind: alert, ref: SourcesSelectionVerificationStale}
+
+  - id: host-capacity-and-disk
+    source: {kind: alert, ref: "Alertmanager host capacity, disk census, memory/CPU pressure, and temp hygiene rules"}
+    detector: null
+    level: act-now
+    opaque_category: capacity
+    owner: infra
+    handler: manual
+    manual_reason: "Owned by Alertmanager in slice 1 pending CPU admission baseline (#2960)."
+    mode: observe
+    egress_owner: alertmanager
+    limits: {max_actions_per_hour: 4, cooldown_s: 1800, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 2}
+    verify: {clears_within_s: 3600}
+    escalate_after_s: 1800
+    runbook: docs/runbooks/signals.md#host-capacity-and-disk
+    review_by: 2027-03-01
+    surfaces:
+      - {kind: route, ref: /api/ops/v1/disk}
+      - {kind: route, ref: /api/ops/v1/load-samples}
+      - {kind: route, ref: /api/ops/v1/test-slots}
+      - {kind: alert, ref: CappedScopeOomKill}
+      - {kind: alert, ref: CgroupCapOomKill}
+      - {kind: alert, ref: DiskAlmostFull}
+      - {kind: alert, ref: DiskCensusCategoryGrowth}
+      - {kind: alert, ref: DiskCensusCategoryOverLimit}
+      - {kind: alert, ref: DiskCensusIncomplete}
+      - {kind: alert, ref: DiskCensusStale}
+      - {kind: alert, ref: DiskCritical}
+      - {kind: alert, ref: HostCpuPressure}
+      - {kind: alert, ref: HostMemoryPressure}
+      - {kind: alert, ref: HostOomKill}
+      - {kind: alert, ref: LokiDailyIntakeNearCap}
+      - {kind: alert, ref: LokiDiskUsageOverBudget}
+      - {kind: alert, ref: LokiDiskUsageTelemetryStale}
+      - {kind: alert, ref: LokiIngestionRateLimited}
+      - {kind: alert, ref: OomEvidenceUnavailable}
+      - {kind: alert, ref: OomKillUnclassified}
+      - {kind: alert, ref: RemoteHostDiskAlmostFull}
+      - {kind: alert, ref: RemoteHostDiskCritical}
+      - {kind: alert, ref: RemoteHostMemoryPressure}
+      - {kind: alert, ref: StateRootDiskGrowth*}
+      - {kind: alert, ref: StateRootUsageCollectionDown}
+      - {kind: alert, ref: StateRootUsageTelemetryStale}
+      - {kind: alert, ref: TempHygieneStale}
+      - {kind: alert, ref: TempHygieneUnreadable}
+      - {kind: alert, ref: TempRootBytesHigh}
+      - {kind: ui_predicate, ref: "index.html:diskRow"}
+      - {kind: ui_predicate, ref: "index.html:diskFilesystem"}
+      - {kind: ui_predicate, ref: "index.html:renderDisk"}
+
+  - id: service-and-scrape-availability
+    source: {kind: alert, ref: "Alertmanager service, systemd, scrape, log-burst, and cluster readiness signals"}
+    detector: null
+    level: act-now
+    opaque_category: availability
+    owner: infra
+    handler: manual
+    manual_reason: "Owned by Alertmanager and error_digest in slice 1; baseline journal error rates before automation."
+    mode: observe
+    egress_owner: alertmanager
+    limits: {max_actions_per_hour: 4, cooldown_s: 1800, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 2}
+    verify: {clears_within_s: 1800}
+    escalate_after_s: 1800
+    runbook: docs/runbooks/signals.md#service-and-scrape-availability
+    review_by: 2027-03-05
+    surfaces:
+      - {kind: route, ref: /api/ops/v1/alerts}
+      - {kind: route, ref: /api/ops/v1/incidents}
+      - {kind: route, ref: /api/cluster/readiness}
+      - {kind: route, ref: /api/occupancy}
+      - {kind: alert, ref: AlloyScrapeDown}
+      - {kind: alert, ref: GoatCounterExporterStale}
+      - {kind: alert, ref: GoatCounterSiteZeroVisits}
+      - {kind: alert, ref: GoatCounterSourceDown}
+      - {kind: alert, ref: LokiRulerEvaluationFailed}
+      - {kind: alert, ref: LokiScrapeDown}
+      - {kind: alert, ref: RemoteHostLogHeartbeatProbeFailed}
+      - {kind: alert, ref: RemoteHostLogShippingStopped}
+      - {kind: alert, ref: RemoteHostPatchingTelemetryStale}
+      - {kind: alert, ref: RemoteHostRebootRequired}
+      - {kind: alert, ref: RemoteHostSystemdUnitCrashLooping}
+      - {kind: alert, ref: RemoteHostSystemdUnitFailed}
+      - {kind: alert, ref: RemoteHostTargetDown}
+      - {kind: alert, ref: RemoteHostUnattendedUpgradeFailed}
+      - {kind: alert, ref: ScorecardSourceDown}
+      - {kind: alert, ref: ServiceLogErrorBurst}
+      - {kind: alert, ref: SystemdUnitCrashLooping}
+      - {kind: alert, ref: SystemdUnitFailed}
+      - {kind: alert, ref: TeacherApiProbeDown}
+      - {kind: alert, ref: TeacherApiScrapeDown}
+      - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_collect_for_publish"}
+      - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_deliver"}
+      - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_publish_run"}
+      - {kind: ui_predicate, ref: "index.html:alertRow"}
+      - {kind: ui_predicate, ref: "index.html:renderAlerts"}
+
+  - id: scheduled-job-overdue
+    source: {kind: timer, ref: "Packaged systemd timers and scheduled intake/rehearsal jobs"}
+    detector: null
+    level: this-week
+    opaque_category: ops
+    owner: infra
+    handler: manual
+    manual_reason: "Timer family registered for CI coverage in slice 1; automated timer retries deferred to slice 2."
+    mode: observe
+    egress_owner: alertmanager
+    limits: {max_actions_per_hour: 4, cooldown_s: 3600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 2}
+    verify: {clears_within_s: 3600}
+    escalate_after_s: 7200
+    runbook: docs/runbooks/signals.md#scheduled-job-overdue
+    review_by: 2027-03-08
+    surfaces:
+      - {kind: route, ref: /api/news}
+      - {kind: route, ref: /api/releases/v1}
+      - {kind: alert, ref: ReleaseRehearsalFailed}
+      - {kind: alert, ref: ReleaseRehearsalMissed}
+      - {kind: alert, ref: SreWatchTimerMissed}
+      - {kind: alert, ref: ThroughputReportTimerMissed}
+      - {kind: timer, ref: "learn-ukrainian-context-guard:missed"}
+      - {kind: timer, ref: "learn-ukrainian-context-guard:outcome"}
+      - {kind: timer, ref: "learn-ukrainian-git-maintenance:missed"}
+      - {kind: timer, ref: "learn-ukrainian-git-maintenance:outcome"}
+      - {kind: timer, ref: "learn-ukrainian-merge-queue-keeper:missed"}
+      - {kind: timer, ref: "learn-ukrainian-merge-queue-keeper:outcome"}
+      - {kind: timer, ref: "learn-ukrainian-opencode-retention:missed"}
+      - {kind: timer, ref: "learn-ukrainian-opencode-retention:outcome"}
+      - {kind: timer, ref: "learn-ukrainian-project-state-reporter:missed"}
+      - {kind: timer, ref: "learn-ukrainian-project-state-reporter:outcome"}
+      - {kind: timer, ref: "learn-ukrainian-quota-history:missed"}
+      - {kind: timer, ref: "learn-ukrainian-quota-history:outcome"}
+      - {kind: timer, ref: "learn-ukrainian-reconcile:missed"}
+      - {kind: timer, ref: "learn-ukrainian-reconcile:outcome"}
+      - {kind: timer, ref: "learn-ukrainian-worktree-gc:missed"}
+      - {kind: timer, ref: "learn-ukrainian-worktree-gc:outcome"}
+      - {kind: watcher, ref: "lu_machinery.intake.runner:fn:run_intake"}
+      - {kind: ui_predicate, ref: "news.html:renderChips"}
+      - {kind: ui_predicate, ref: "releases.html:summarizeRelease"}
+      - {kind: ui_predicate, ref: "releases.html:showPipeline"}
+
+  - id: fleet-coordination-and-watchers
+    source: {kind: watcher, ref: "Existing Fleet Comms, coordinator_watch, bottleneck_alerts, stalled_work, and PR/CI health"}
+    detector: null
+    level: this-week
+    opaque_category: ops
+    owner: cto
+    handler: manual
+    manual_reason: "Existing authorized watchers remain authoritative in slice 1 until tested handover."
+    mode: observe
+    egress_owner: existing-watcher
+    limits: {max_actions_per_hour: 6, cooldown_s: 1800, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 2}
+    verify: {clears_within_s: 3600}
+    escalate_after_s: 7200
+    runbook: docs/runbooks/signals.md#fleet-coordination-and-watchers
+    review_by: 2027-03-12
+    surfaces:
+      - {kind: route, ref: /api/session-streams/v1/coordinators}
+      - {kind: route, ref: /api/fleet/operations}
+      - {kind: route, ref: /api/fleet/deliveries}
+      - {kind: route, ref: /api/ops/v1/tool-readiness}
+      - {kind: ui_predicate, ref: "index.html:renderTools"}
+      - {kind: route, ref: /api/git/pull-requests}
+      - {kind: route, ref: /api/issues/upkeep}
+      - {kind: route, ref: /api/state/owner-waits/v1}
+      - {kind: route, ref: /api/worktrees}
+      - {kind: alert, ref: CfRunnerStuck}
+      - {kind: alert, ref: CiRecoveriesOver3PerDay}
+      - {kind: alert, ref: CliHealthBehind}
+      - {kind: alert, ref: CliHealthCheckFailed}
+      - {kind: alert, ref: CliHealthTextfileStale}
+      - {kind: alert, ref: CtoNoLiveCli}
+      - {kind: alert, ref: DriverKeeperCollectErrors}
+      - {kind: alert, ref: DriverKeeperCtoInboxWait}
+      - {kind: alert, ref: DriverKeeperCtoInboxWaitLong}
+      - {kind: alert, ref: DriverKeeperHealthStale}
+      - {kind: alert, ref: DriverKeeperLaneAlert}
+      - {kind: alert, ref: DriverKeeperStale}
+      - {kind: alert, ref: DriverPaneNoLiveCli}
+      - {kind: alert, ref: DriverTextfileStale}
+      - {kind: alert, ref: FleetCommsCollectionFailed}
+      - {kind: alert, ref: FleetCommsNewDeadLetters}
+      - {kind: alert, ref: FleetCommsNewFailedDeliveries}
+      - {kind: alert, ref: FleetCommsNewFailedJobs}
+      - {kind: alert, ref: GitHubActionsRunQueuedTooLong}
+      - {kind: alert, ref: LuFleetRepositoryGrowth}
+      - {kind: alert, ref: LuPaceStale}
+      - {kind: alert, ref: MergeQueueStalled}
+      - {kind: alert, ref: PRBacklogRising3Days}
+      - {kind: alert, ref: PRNeedsOwner}
+      - {kind: watcher, ref: "lu_machinery.fleet_comms.coordinator_watch:fn:_publish_authority_message"}
+      - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:fn:_scan_finalization_attention"}
+      - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:fn:scan_bottlenecks_at_inbox_checkpoint"}
+      - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:fn:route"}
+      - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:held_turn_lease"}
+      - {kind: ui_predicate, ref: "machinery.js:freshnessCell"}
+      - {kind: ui_predicate, ref: "machinery.js:readingCell"}
+      - {kind: ui_predicate, ref: "machinery.js:ciLabel"}
+      - {kind: ui_predicate, ref: "machinery.js:monitorCatalogNotice"}
+      - {kind: ui_predicate, ref: "machinery.js:prChips"}
+      - {kind: ui_predicate, ref: "machinery.js:prSnapshotExpired"}
+      - {kind: ui_predicate, ref: "comms.html:renderDeadLetterTable"}
+      - {kind: ui_predicate, ref: "comms.html:renderUnresolved"}
+      - {kind: ui_predicate, ref: "comms.html:renderChips"}
+      - {kind: ui_predicate, ref: "fleet.html:renderWorkers"}
+      - {kind: ui_predicate, ref: "fleet.html:renderRecent"}
+      - {kind: ui_predicate, ref: "fleet.html:renderDecisions"}
+      - {kind: ui_predicate, ref: "fleet.html:renderComms"}
+      - {kind: ui_predicate, ref: "fleet.html:queuedCell"}
+      - {kind: ui_predicate, ref: "fleet.html:tokenCell"}
+      - {kind: ui_predicate, ref: "fleet.html:activityCell"}
+      - {kind: ui_predicate, ref: "fleet.html:oldestCell"}
+      - {kind: ui_predicate, ref: "fleet.html:stateCell"}
+      - {kind: ui_predicate, ref: "fleet.html:renderChips"}
+      - {kind: ui_predicate, ref: "fleet.html:expireWorkerReadings"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefBlocked"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefDelivered"}
+      - {kind: ui_predicate, ref: "index.html:renderRepoStatus"}
+      - {kind: ui_predicate, ref: "index.html:coordinatorRowCells"}
+      - {kind: ui_predicate, ref: "index.html:renderCoordinators"}
+      - {kind: ui_predicate, ref: "model-stats.html:writeRow"}
+      - {kind: ui_predicate, ref: "model-stats.html:reviewRow"}
+      - {kind: ui_predicate, ref: "model-stats.html:neverStarted"}
+      - {kind: ui_predicate, ref: "model-stats.html:recommend"}
+      - {kind: ui_predicate, ref: "model-stats.html:jobs"}
+      - {kind: ui_predicate, ref: "model-stats.html:accuracy"}
+      - {kind: ui_predicate, ref: "model-stats.html:authorLabels"}
+      - {kind: ui_predicate, ref: "model-stats.html:risks"}
+      - {kind: ui_predicate, ref: "model-stats.html:renderLevels"}
+      - {kind: ui_predicate, ref: "model-stats.html:renderCoverage"}
+      - {kind: ui_predicate, ref: "model-stats.html:renderQualityCode"}
+      - {kind: ui_predicate, ref: "model-stats.html:renderQualityRefusals"}
+      - {kind: ui_predicate, ref: "model-stats.html:paintModelAge"}
+      - {kind: ui_predicate, ref: "model-stats.html:setUnavailableState"}
+      - {kind: ui_predicate, ref: "model-stats.html:render"}
+      - {kind: ui_predicate, ref: "projects.html:renderTable"}
+      - {kind: ui_predicate, ref: "projects.html:milestoneFreshness"}
+      - {kind: ui_predicate, ref: "projects.html:historyFreshness"}
+      - {kind: ui_predicate, ref: "projects.html:analyzePlanning"}
+      - {kind: ui_predicate, ref: "projects.html:dueDisplay"}
+      - {kind: ui_predicate, ref: "projects.html:repoExpired"}
+      - {kind: ui_predicate, ref: "projects.html:goalStatusGap"}
+      - {kind: ui_predicate, ref: "projects.html:readyCheckLabel"}
+      - {kind: ui_predicate, ref: "projects.html:readyStatusBadge"}
+      - {kind: ui_predicate, ref: "projects.html:renderGoalBlockerSummary"}
+      - {kind: ui_predicate, ref: "projects.html:renderGoalItem"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectActivity"}
+      - {kind: ui_predicate, ref: "projects.html:renderDeliveredLine"}
+      - {kind: ui_predicate, ref: "projects.html:renderBlockedLine"}
+      - {kind: ui_predicate, ref: "projects.html:renderCanStartLine"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectCard"}
+      - {kind: ui_predicate, ref: "projects.html:renderSourceAges"}
+      - {kind: ui_predicate, ref: "projects.html:renderFreshnessBanner"}
+      - {kind: ui_predicate, ref: "projects.html:blockerAge"}
+      - {kind: ui_predicate, ref: "projects.html:renderTopBlockers"}
+      - {kind: ui_predicate, ref: "projects.html:renderReadyNow"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectsOverview"}
+      - {kind: ui_predicate, ref: "projects.html:countChip"}
+      - {kind: ui_predicate, ref: "projects.html:renderProjectChips"}
+      - {kind: ui_predicate, ref: "projects.html:projectSourceValue"}
+      - {kind: ui_predicate, ref: "projects.html:updatePlanningDom"}
+      - {kind: ui_predicate, ref: "projects.html:renderGoalProgress"}
+      - {kind: ui_predicate, ref: "pull-requests.html:renderSummaryStrip"}
+      - {kind: ui_predicate, ref: "pull-requests.html:renderPrs"}
+      - {kind: ui_predicate, ref: "routing.html:recentNote"}
+      - {kind: ui_predicate, ref: "routing.html:recentState"}
+      - {kind: ui_predicate, ref: "routing.html:admissionSplit"}
+      - {kind: ui_predicate, ref: "routing.html:laneRow"}
+      - {kind: ui_predicate, ref: "routing.html:renderFlow"}
+      - {kind: ui_predicate, ref: "routing.html:decisionRow"}
+      - {kind: ui_predicate, ref: "routing.html:renderDecisions"}
+      - {kind: ui_predicate, ref: "routing.html:paintAges"}
+      - {kind: ui_predicate, ref: "routing.html:chips"}
+
+  - id: subscription-allowance-and-usage
+    source: {kind: watcher, ref: "Account Watch allowance forecast and subscription/credit headroom surfaces"}
+    detector: null
+    level: this-week
+    opaque_category: capacity
+    owner: cto
+    handler: manual
+    manual_reason: "account_watch.py remains authoritative in slice 1; empty-queue escalation connects in slice 2."
+    mode: observe
+    egress_owner: existing-watcher
+    limits: {max_actions_per_hour: 4, cooldown_s: 3600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 2}
+    verify: {clears_within_s: 7200}
+    escalate_after_s: 7200
+    runbook: docs/runbooks/signals.md#subscription-allowance-and-usage
+    review_by: 2027-03-18
+    surfaces:
+      - {kind: route, ref: /api/runtime/subscriptions}
+      - {kind: route, ref: /api/ai-accounts/v1}
+      - {kind: route, ref: /api/state/routing-budget}
+      - {kind: route, ref: /api/state/pace/v1}
+      - {kind: route, ref: /api/credits}
+      - {kind: alert, ref: SubscriptionPoolDrainPlanStale}
+      - {kind: alert, ref: SubscriptionPoolMetricsMissing}
+      - {kind: alert, ref: SubscriptionPoolRunsOutBeforeReset}
+      - {kind: alert, ref: SubscriptionPoolStatusUnknown}
+      - {kind: alert, ref: UsageCacheStale}
+      - {kind: alert, ref: UsageFleetAvailabilityLow}
+      - {kind: alert, ref: UsagePoolReadingStale}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:dispatch_failed"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:ledger_fault"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:overspend"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:queue_empty_expiring_allowance"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:stale_reading"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:warn_48h"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:waste"}
+      - {kind: ui_predicate, ref: "machinery.js:formatHeadroomCell"}
+      - {kind: ui_predicate, ref: "machinery.js:subscriptionChips"}
+      - {kind: ui_predicate, ref: "index.html:formatLimitLine"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefLimits"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefPace"}
+      - {kind: ui_predicate, ref: "subscriptions.html:routingSummary"}
+      - {kind: ui_predicate, ref: "subscriptions.html:renderLimitRow"}
+      - {kind: ui_predicate, ref: "subscriptions.html:weeklyResetCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:planCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:dispatchPaceCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:subscriptionRows"}
+      - {kind: ui_predicate, ref: "subscriptions.html:apiRows"}
+      - {kind: ui_predicate, ref: "subscriptions.html:poolVerdictParts"}
+      - {kind: ui_predicate, ref: "subscriptions.html:poolPaceCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:poolSessionCell"}
+      - {kind: ui_predicate, ref: "subscriptions.html:tickLimitAges"}
+
+exempt_surfaces:
+  - {kind: alert, ref: Watchdog, reason: "Dead-man heartbeat fires continuously by design; not an actionable incident."}
+  - {kind: watcher, ref: "lu_machinery.fleet.account_watch:auto_start", reason: "Informational auto-start audit notice from account_watch, not a fault signal."}
+  - {kind: watcher, ref: "lu_machinery.fleet.account_watch:pacing_handoff", reason: "Preventive handoff notice to running jobs before projected allowance exhaustion."}
+  - {kind: route, ref: /, reason: "Dashboard SPA HTML entrypoint, not a signal producer."}
+  - {kind: route, ref: "/{path:path}", reason: "Static dashboard SPA fallback route, not a signal producer."}
+  - {kind: route, ref: /favicon.ico, reason: "Static browser icon asset."}
+  - {kind: route, ref: /api, reason: "API root index listing, not a signal producer."}
+  - {kind: route, ref: /artifacts, reason: "Static artifact download mount."}
+  - {kind: route, ref: /files, reason: "Static file download mount."}
+  - {kind: route, ref: /api/rules, reason: "Read-only rule text projection, not an operational signal."}
+  - {kind: route, ref: /api/orient, reason: "Agent orientation packet assembly, not an alert surface."}
+  - {kind: route, ref: /api/monitor/brief/v1, reason: "Operator summary brief projection; underlying signals are registered at source."}
+  - {kind: route, ref: /api/knowledge, reason: "Read-only documentation and knowledge lookup."}
+  - {kind: route, ref: /api/state/manifest, reason: "Static API route and page contract manifest."}
+  - {kind: route, ref: /api/milestones, reason: "GitHub milestone display projection, not a fault signal."}
+  - {kind: route, ref: /api/journal, reason: "Append-only human/project journal feed, not an alert surface."}
+  - {kind: route, ref: /api/session/current, reason: "Session identity echo for active drivers."}
+  - {kind: route, ref: /api/observer/presence, reason: "UI observer presence heartbeat for page refresh."}
+  - {kind: route, ref: /api/issues/map, reason: "Issue dependency map projection."}
+  - {kind: route, ref: /api/issues/streams, reason: "Issue-stream membership lookup."}
+  - {kind: route, ref: /api/epics/v1, reason: "Mutating remote epic lease protocol; lease health is monitored via DriverKeeper alerts."}
+  - {kind: route, ref: /api/session-streams, reason: "Session-stream read projection; coordinator health is covered on /api/session-streams/v1/coordinators."}
+  - {kind: route, ref: "/api/session-streams/v1/coordinators/{coordinator_id}", reason: "Per-coordinator detail drill-down of /api/session-streams/v1/coordinators."}
+  - {kind: route, ref: /api/fleet, reason: "Fleet overview prefix; operations and deliveries are covered on dedicated routes."}
+  - {kind: route, ref: /api/fleet/seats, reason: "Seat roster lookup, not a fault signal."}
+  - {kind: route, ref: "/api/fleet/messages/{message_id}/body", reason: "On-demand message body retrieval."}
+  - {kind: route, ref: "/api/fleet/messages/{message_id}/thread", reason: "On-demand message thread retrieval."}
+  - {kind: route, ref: /api/fleet/model-stats, reason: "Historical model-stats analytics projection."}
+  - {kind: route, ref: /api/fleet/model-stats/planning, reason: "Historical model-stats planning projection."}
+  - {kind: route, ref: /api/fleet/projects/v1, reason: "Project catalog listing."}
+  - {kind: route, ref: /api/fleet/projects/v1/report, reason: "Project status display report."}
+  - {kind: route, ref: /api/fleet/workers/v1, reason: "Live worker inventory display; stalled work is covered by stalled_work watcher."}
+  - {kind: route, ref: /api/comms, reason: "Legacy comms prefix; Fleet Comms faults are covered by FleetComms* alerts."}
+  - {kind: route, ref: /api/delegate, reason: "Delegate task status prefix; worker faults are covered by telemetry and watchers."}
+  - {kind: route, ref: /api/delegate/active, reason: "Active delegate listing; worker faults are covered by telemetry and watchers."}
+  - {kind: route, ref: /api/coordination, reason: "Coordination advisory status prefix."}
+  - {kind: route, ref: /api/runtime, reason: "Runtime inspection prefix; subscriptions and accounts are covered explicitly."}
+  - {kind: route, ref: /api/runtime/routing, reason: "Read-only routing policy projection."}
+  - {kind: route, ref: "/api/runtime/acp/conversations/{conversation_id}/transcript", reason: "On-demand ACP transcript viewer."}
+  - {kind: route, ref: /api/git, reason: "Git inspection prefix; PR state is covered on /api/git/pull-requests."}

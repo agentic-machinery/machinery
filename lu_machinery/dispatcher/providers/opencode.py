@@ -25,6 +25,7 @@ from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
+from lu_machinery.lib.git_identity import git_identity_env
 from lu_machinery.orchestration import dispatch_isolation
 
 _LOG = logging.getLogger(__name__)
@@ -1183,6 +1184,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         argv += ["--title", "OpenAI API run", "--agent", _GEMINI_AGENT]
     if spec.mode == "workspace-write":
         argv.append("--auto")
+        # A pinned endpoint can select a different model from the task's requested model.
+        child_env.update(git_identity_env(spec.agent, wire_route))
         sources_entry = _workspace_sources_entry(spec)
         permission = _sources_permission(*sources_tool_sets())
         if is_gemini_endpoint(selected) or openai_route:

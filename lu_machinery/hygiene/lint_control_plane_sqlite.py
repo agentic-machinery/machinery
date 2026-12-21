@@ -70,6 +70,13 @@ _ALLOWLIST: tuple[tuple[str, str, int], ...] = (
         'connection = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)',
         1,
     ),
+    # Pre-existing read-only Fleet Comms open from #2964 (43d455ea2), unmasked when
+    # #3148 stopped scanning an empty configured_roots fixture in tests.
+    (
+        _mp("telemetry/coordinator_shift_report.py"),
+        'conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)',
+        1,
+    ),
 )
 
 _WRITE_OWNERSHIP = re.compile(r"write[-_]ownership")
@@ -94,9 +101,25 @@ def _allowlist_lookup() -> dict[tuple[str, str], int]:
     return {(path, snippet): max_count for path, snippet, max_count in _ALLOWLIST}
 
 
+def _default_root() -> Path:
+    """Checkout to check when ``--repo`` / ``repo_root`` is omitted.
+
+    A checkout working directory (``pyproject.toml`` or ``.git`` beside
+    ``lu_machinery/`` or ``scripts/``) wins over an inherited ``LU_PRODUCT_ROOT``
+    pointing at another repository or primary checkout.
+    """
+
+    cwd = Path.cwd().resolve()
+    if ((cwd / "pyproject.toml").is_file() or (cwd / ".git").exists()) and (
+        (cwd / "lu_machinery").is_dir() or (cwd / "scripts").is_dir()
+    ):
+        return cwd
+    return product_root().resolve()
+
+
 def iter_scan_paths(repo_root: Path | None = None, only: Iterable[Path] | None = None) -> list[Path]:
     """Scope files; ``only`` narrows to those files, using the same scope rules as repo-wide."""
-    root = (repo_root or product_root()).resolve()
+    root = (repo_root or _default_root()).resolve()
     found = (
         [path for scan_root in _SCAN_ROOTS for path in (root / scan_root).rglob("*.py")]
         if only is None
@@ -164,7 +187,7 @@ def _call_snippet(lines: list[str], line_index: int) -> str:
 
 def find_control_plane_connects(repo_root: Path | None = None, only: Iterable[Path] | None = None) -> list[Finding]:
     """Return direct control-plane ``sqlite3.connect`` findings outside the seam."""
-    root = (repo_root or product_root()).resolve()
+    root = (repo_root or _default_root()).resolve()
     findings: list[Finding] = []
     for path in iter_scan_paths(root, only):
         rel = _rel(path, root)
@@ -268,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.repo is None:
-        args.repo = product_root()
+        args.repo = _default_root()
     selected = None
     if args.paths or args.changed_from:
         selected = list(args.paths)

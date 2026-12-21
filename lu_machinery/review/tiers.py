@@ -19,6 +19,7 @@ from typing import Any, Literal
 import yaml
 
 from lu_machinery.common import json_depth
+from lu_machinery.orchestration.fleet_repos import repository_review_risk
 from lu_machinery.orchestration.integration_sweep import pr_file_paths
 from lu_machinery.review.security_paths import effective_review_risk, is_security_sensitive_change
 
@@ -241,6 +242,16 @@ def classify_pr_files(
                     return "ukrainian-content"
             except DeployPathsError:
                 return "high"
+        # Dispatch, recording and readiness all take their independence rules
+        # from this tier. Critical adds a sign-off to High's cross-family review.
+        if repository and result in {"trivial", "low", "medium"}:
+            floor = repository_review_risk(repository)
+            if floor in {"high", "critical"}:
+                return "high"
+            if floor == "medium":
+                return "medium"
+            if floor == "low" and result == "trivial":
+                return "low"
         return result
     except (OSError, UnicodeError, ValueError, TypeError, yaml.YAMLError):
         return "high"
@@ -342,6 +353,8 @@ def main(argv: list[str] | None = None) -> int:
     tier = classify_pr_files(rows, repository=args.repository)
     try:
         risk = effective_review_risk(tier, pr_file_paths(rows))
+        if args.repository and repository_review_risk(args.repository) == "critical":
+            risk = "critical"
     except ValueError:
         risk = "critical"  # An incomplete file list cannot rule out security paths.
     review = REVIEW_REQUIRED[tier]

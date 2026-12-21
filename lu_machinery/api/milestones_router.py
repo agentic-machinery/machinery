@@ -23,6 +23,7 @@ from .git_hygiene_router import confirmed_public_by_key
 from .monitor_context import MonitorContext, get_ctx
 from .opsec_sanitize import sanitize_text
 from .panel_values import snapshot_headers, timestamp
+from .project_status import project_status
 from .state_helpers import cache_get_stored, ctx_scoped_ttl_key, schedule_cache_refresh
 
 router = APIRouter()
@@ -338,6 +339,8 @@ def _history_repository(
     landed_24h_total = 0
     seen_numbers: set[int] = set()
     merges: list[tuple[datetime, int, dict[str, Any]]] = []
+    # Closures per milestone an issue is in now, by day; None once a row's milestone cannot be read.
+    by_milestone: dict[int, dict[str, int]] | None = {}
 
     for row in rows:
         row_number = _count(row.get("number"))
@@ -383,6 +386,14 @@ def _history_repository(
             day_str = closed_dt.date().isoformat()
             if day_str in day_set:
                 issues_by_day[day_str] += 1
+                milestone = row.get("milestone")
+                if milestone is not None and by_milestone is not None:
+                    number = _count(milestone.get("number")) if isinstance(milestone, dict) else None
+                    if not number:
+                        by_milestone = None
+                        continue
+                    counts = by_milestone.setdefault(number, {})
+                    counts[day_str] = counts.get(day_str, 0) + 1
 
     entry["days"] = [
         {"date": day, "covered": True, "issues_closed": issues_by_day[day], "prs_merged": prs_by_day[day]}
@@ -396,6 +407,8 @@ def _history_repository(
         entry["landed_status"] = "withheld"
         entry["landed_recently"] = []
     else:
+        # Internal: the goal status reads it; _history_with_age drops it from every served row.
+        entry["_milestone_days"] = by_milestone
         merges.sort(key=lambda item: (item[0], item[1]), reverse=True)
         recent_24h = [item[2] for item in merges if item[0] >= cutoff_24h]
         if len(recent_24h) >= LANDED_RECENTLY_LIMIT:
@@ -533,7 +546,7 @@ def _history_with_age(
     snap_stale = snap_age > HISTORY_FRESHNESS_BOUND_SECONDS or day_changed
     repos = []
     for raw_row in snapshot.get("repositories") or []:
-        row = _redact_history_row(raw_row, confirmed=confirmed)
+        row = {k: v for k, v in _redact_history_row(raw_row, confirmed=confirmed).items() if k != "_milestone_days"}
         row_age = age(row["observed_at"])
         repos.append({
             **row,
@@ -640,27 +653,37 @@ def stored_milestones(ctx: MonitorContext, *, schedule_refresh: bool = True) -> 
     return _with_age(cast(dict[str, Any], stored[0]), history=history_payload, confirmed=confirmed)
 
 
+def monitor_view(ctx: MonitorContext, payload: dict[str, Any]) -> dict[str, Any]:
+    """The Projects page's form of :func:`stored_milestones`; reads stored collections only."""
+    monitor = monitor_projects()
+    observed = monitor.repository_rows(payload["repositories"], "milestones")
+    observed_by_key = {row["monitor_key"]: row for row in observed if "monitor_key" in row}
+    named = [
+        observed_by_key.get(project.key, {
+            "key": project.key, "monitor_key": project.key, "name": project.name, "private": False,
+            "status": "unknown", "reason": "milestone_source_unavailable", "milestones": [],
+        })
+        for project in monitor.named.values()
+    ]
+    history = payload["history"]
+    stored_history = cache_get_stored(ctx_scoped_ttl_key(ctx, "milestones_history"))
+    return {
+        **payload, "monitor": monitor.catalog(),
+        "repositories": named + [row for row in observed if "monitor_key" not in row],
+        "history": {**history, "repositories": monitor.repository_rows(history["repositories"], "milestones")},
+        "project_status": project_status(
+            ctx, payload, stored_history[0] if stored_history is not None else None, monitor, now=_utc_now(),
+            goal_bound_s=FRESHNESS_BOUND_SECONDS, history_bound_s=HISTORY_FRESHNESS_BOUND_SECONDS,
+        ),
+    }
+
+
 @router.get("")
 def milestones(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) -> JSONResponse:
     """Serve one snapshot and its hourly history key, refreshing off-loop via single-flight TTL caches."""
     payload = stored_milestones(ctx)
     if view == "monitor":
-        monitor = monitor_projects()
-        observed = monitor.repository_rows(payload["repositories"], "milestones")
-        observed_by_key = {row["monitor_key"]: row for row in observed if "monitor_key" in row}
-        named = [
-            observed_by_key.get(project.key, {
-                "key": project.key, "monitor_key": project.key, "name": project.name, "private": False,
-                "status": "unknown", "reason": "milestone_source_unavailable", "milestones": [],
-            })
-            for project in monitor.named.values()
-        ]
-        history = payload["history"]
-        payload = {
-            **payload, "monitor": monitor.catalog(),
-            "repositories": named + [row for row in observed if "monitor_key" not in row],
-            "history": {**history, "repositories": monitor.repository_rows(history["repositories"], "milestones")},
-        }
+        payload = monitor_view(ctx, payload)
     if payload["status"] == "pending":
         return JSONResponse(
             payload,

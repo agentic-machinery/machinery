@@ -331,6 +331,18 @@ then fail closed. The step runs after every other job, so a verdict recorded
 while the queue run was testing still counts. The job's token reads
 `contents`, `pull-requests` and `statuses`, nothing more.
 
+GitHub [rebuilds the temporary branch](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#how-merge-queues-work)
+when it removes a PR ahead of another. The old run can finish after the rebuild,
+as in [run 50644906888](https://github.com/agentic-machinery/machinery/actions/runs/50644906888).
+Before checking the old chain, the gate requires positive evidence to report
+`superseded`. The complete queue must contain a different `headCommit` outside
+that chain for the same open last PR against the same branch, and no entry
+may use the event SHA. An absent or unbuilt entry alone proves nothing.
+An event SHA already in the target branch's history is reported as
+`already landed`. Both outcomes exit successfully without a review verdict.
+The replacement has its own [merge group SHA and checks](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group).
+If only a predecessor landed, every remaining member still needs verification.
+
 The review status itself is not a required check. GitHub evaluates required
 checks on the merge-group commit, which never carries the PR head's status, so
 a required `fleet/cross-family-review` would hold every candidate until the

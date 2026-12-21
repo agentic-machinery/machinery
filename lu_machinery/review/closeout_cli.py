@@ -504,6 +504,7 @@ def _checkout_repository(repo_root: Path) -> str:
 def _resolve_on_authority(args: argparse.Namespace) -> int:
     from lu_machinery.fleet_comms import peer_relay
 
+    is_coordinator = peer_relay.placed_coordinator()
     state = _load_state(args.state_file)
     target_args = _target_args_from_state(state)
     if (target_args.get("mode") not in {"pr", "branch"} or state.get("target") is None
@@ -511,6 +512,8 @@ def _resolve_on_authority(args: argparse.Namespace) -> int:
             or any((args.task_root, args.language_lane,
                     args.data_egress_policy, args.isolation_required))):
         raise CloseoutStateError("relay_review_options_unsupported: an own-branch cross-family PR review is required")
+    if is_coordinator and target_args.get("pr") is None:
+        raise CloseoutStateError("relay_review_options_unsupported: placed coordinator resolution requires a PR target")
     target = _target_from_dict(state["target"])
     repository = args.repository
     if repository is None:
@@ -520,15 +523,20 @@ def _resolve_on_authority(args: argparse.Namespace) -> int:
         repository = _checkout_repository(Path(root))
     fields = {
         "repo": repository, "head": target.head_sha, "pr": target_args.get("pr"),
-        "branch": target_args.get("branch"), "author_model": args.author_model,
+        "author_model": args.author_model,
         "profile": args.review_profile.strip().casefold(), "risk": args.risk, "domain": args.domain.strip().casefold(),
         "first_seat_model": args.first_seat_model,
         "claude_account": args.claude_account, "owned_path": args.owned_path,
         "subject_seat": args.subject_seat, "subject_family": args.subject_family,
         "required_capability": args.required_capability,
     }
+    if not is_coordinator:
+        fields["branch"] = target_args.get("branch")
     try:
-        code, output = peer_relay.review_call("review-resolve", fields)
+        if is_coordinator:
+            code, output = peer_relay.coordinator_call("turn-review-resolve", fields)
+        else:
+            code, output = peer_relay.review_call("review-resolve", fields)
         result = json_depth.loads(output, max_depth=64)
         if not isinstance(result, dict):
             raise ValueError("relay_review_reply_invalid")

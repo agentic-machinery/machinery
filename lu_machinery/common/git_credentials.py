@@ -314,11 +314,57 @@ def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
     except Exception:  # PyYAML also raises RecursionError, KeyError, ValueError, IndexError, AttributeError
         raise ValueError("invalid fleet repository registry") from None
     repos = registry.get("repos") if isinstance(registry, dict) else None
-    if not isinstance(repos, dict) or not repos:
+    return validated_repository_rows(repos)
+
+
+# This is the schema's contribution ceiling. A row can remove any of these capabilities.
+_CONTRIBUTION_VERBS = ("push-branch", "pr-create", "pr-edit", "pr-comment", "issue-comment", "pr-ready")
+
+
+def _contribution_defaults(key: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize once for credentials, dispatch, review and the typed publisher."""
+    from lu_machinery.orchestration.fleet_repos import parse_monitor_project
+    from lu_machinery.review.model_catalog import VALID_RISKS
+
+    row = {
+        "local_name": key, "transport": "https", "role": f"{entry.get('visibility')}-external",
+        "security_alerts": False, "verdict_recorder": False, "monitor": {"visible": False},
+        "draft_until_approval": True, "review_risk": "critical", "publisher_verbs": list(_CONTRIBUTION_VERBS),
+        **entry,
+    }
+    verbs = row["publisher_verbs"]
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key)
+        or not _is_valid_slug(row.get("github")) or row["github"].lower().endswith(".git")
+        or not _is_valid_visibility(row.get("visibility"))
+        or not isinstance(row["local_name"], str)
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", row["local_name"])
+        or row["role"] != f"{row['visibility']}-external"
+        or row["transport"] not in ("https", "ssh")
+        or row.get("default", False) is not False
+        or any(type(row[field]) is not bool for field in ("security_alerts", "verdict_recorder", "draft_until_approval"))
+        or not isinstance(row["review_risk"], str) or row["review_risk"] not in VALID_RISKS
+        or not isinstance(verbs, list) or any(verb not in _CONTRIBUTION_VERBS for verb in verbs)
+        or len(set(verbs)) != len(verbs)
+        or row.keys() - {
+            "external", "github", "local_name", "role", "repository_id", "visibility", "transport", "default",
+            "security_alerts", "verdict_recorder", "monitor", "publisher_verbs", "draft_until_approval", "review_risk",
+        }
+    ):
+        raise ValueError(f"invalid external repository declaration for {key!r}")
+    parse_monitor_project(row["monitor"], 0)
+    return row
+
+
+def validated_repository_rows(raw: object) -> dict[str, dict[str, Any]]:
+    """Validate identities before any reader uses a row as a checkout or publication authority."""
+    if not isinstance(raw, dict) or not raw:
         raise ValueError("invalid fleet repository registry")
+    repos: dict[str, dict[str, Any]] = dict(raw)
     seen_slugs: set[str] = set()
     seen_ids: set[int] = set()
-    for key, entry in repos.items():
+    for key in repos:
+        entry = repos[key]
         if (
             not isinstance(key, str)
             or not key.isascii()
@@ -331,6 +377,12 @@ def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
         ):
             raise ValueError("invalid fleet repository registry")
 
+        if type(entry.get("external", False)) is not bool:
+            raise ValueError("external must be a boolean")
+        if entry.get("external"):
+            entry = repos[key] = _contribution_defaults(key, entry)
+        elif {"publisher_verbs", "draft_until_approval", "review_risk"} & entry.keys():
+            raise ValueError("contribution settings require external: true")
         role = entry.get("role", "")
         if role is not None and not isinstance(role, str):
             raise ValueError("invalid fleet repository registry")
@@ -377,6 +429,13 @@ def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
             if alt_folded in seen_slugs:
                 raise ValueError("invalid fleet repository registry")
             seen_slugs.add(alt_folded)
+    for key, row in repos.items():
+        if row.get("external") and any(
+            other != key and (other.strip().casefold() == key.casefold()
+                              or item.get("local_name", "").strip().casefold() == row["local_name"].casefold())
+            for other, item in repos.items()
+        ):
+            raise ValueError("ambiguous external repository key or checkout")
     return repos
 
 

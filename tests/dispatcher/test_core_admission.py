@@ -2450,3 +2450,63 @@ def test_supervisor_oom_preserves_receipt_refusal_on_provider_exit_zero_and_keep
     assert rec_fail["provider_terminal_failure"] is True
     assert rec_fail["kill_reason"] == "worker_memory_cap_oom"
 
+
+def test_optional_model_reason_is_accepted_recorded_and_keeps_advisory_binding_unchanged_when_omitted(
+    tmp_path, hermetic_monitor, request, monkeypatch, capsys,
+):
+    """Defect class: --model-reason is rejected before rollout, silently dropped from task records or dry-run plans,
+    enforced prematurely when omitted, or alters existing advisory bindings when omitted (#3103 Step 1)."""
+    from lu_machinery.dispatcher import checks, cli, host_admission
+    from lu_machinery.fleet import credit_lane
+
+    roots = request.getfixturevalue("configured_roots")
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setattr(
+        git, "resolve_repo", lambda _: (roots.product, dict(key="public", github="example/public")),
+    )
+    monkeypatch.setattr(git, "worktree_plan", lambda *a: (tmp_path, "codex/worker", "a" * 40))
+    monkeypatch.setattr(git, "create_worktree", lambda *a, **k: None)
+    monkeypatch.setattr(checks, "check_resources", lambda _: None)
+    monkeypatch.setattr(credit_lane, "dispatch_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "_meter_budget", lambda *_a, **_k: (None, None, None))
+    spawned: list[dict] = []
+
+    def start(spec, record, prompt, _hard_timeout):
+        store.create(record, prompt)
+        record.update(pid=os.getpid(), process_start=worker._identity(os.getpid()))
+        store.replace(record)
+        spawned.append(record)
+
+    monkeypatch.setattr(worker, "start", start)
+    base = ["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--prompt", "Inspect the parser."]
+
+    assert cli.main([*base, "--dry-run", "--model-reason", "caller-pin"]) == 0
+    plan_with = json.loads(capsys.readouterr().out)
+    assert plan_with["model_reason"] == "caller-pin"
+
+    assert cli.main([*base, "--dry-run"]) == 0
+    plan_without = json.loads(capsys.readouterr().out)
+    assert "model_reason" not in plan_without
+
+    assert cli.main([*base, "--task-id", "adm-reason-with", "--model-reason", "caller-pin"]) == 0
+    capsys.readouterr()
+    assert cli.main([*base, "--task-id", "adm-reason-without"]) == 0
+    capsys.readouterr()
+
+    by_id = {record["task_id"]: record for record in spawned}
+    assert by_id["adm-reason-with"]["model_reason"] == "caller-pin"
+    assert by_id["adm-reason-with"]["options"]["model_reason"] == "caller-pin"
+    assert "model_reason" not in by_id["adm-reason-without"]
+    assert "model_reason" not in by_id["adm-reason-without"]["options"]
+
+    # Absent --model-reason stays suppressed from vars(args) so advisory bindings remain unchanged.
+    parsed_without = cli.build_parser().parse_args([*base, "--task-id", "worker"])
+    parsed_with = cli.build_parser().parse_args([*base, "--task-id", "worker", "--model-reason", "caller-pin"])
+    assert not hasattr(parsed_without, "model_reason")
+    assert parsed_with.model_reason == "caller-pin"
+    bound_without, _, digest_without = checks.advisory_binding(parsed_without, b"Inspect the parser.")
+    bound_with, _, digest_with = checks.advisory_binding(parsed_with, b"Inspect the parser.")
+    assert "model_reason" not in bound_without
+    assert bound_with["model_reason"] == "caller-pin"
+    assert digest_without != digest_with

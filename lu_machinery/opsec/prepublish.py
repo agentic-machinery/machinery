@@ -207,6 +207,12 @@ def _load_catalog_from_path(path: Path) -> dict:
             or not all(isinstance(key, str) and isinstance(row, dict) for key, row in repos.items())
         ):
             raise ValueError
+        # Minimal scanner checkouts without contribution settings need only PyYAML.
+        if any({"external", "publisher_verbs", "draft_until_approval", "review_risk"} & row.keys()
+               for row in repos.values()):
+            from lu_machinery.common.git_credentials import validated_repository_rows
+
+            return validated_repository_rows(repos)
         return repos
     except Exception:
         raise PublishBlocked("OPSEC: repository allowlist unavailable; write refused.") from None
@@ -256,6 +262,19 @@ def normalize_repository(value: str, host: str = "github.com") -> str:
     return "unknown"
 
 
+def external_repositories() -> dict[str, dict]:
+    """A profile cannot lift a restriction on a packaged destination."""
+    packaged = _packaged_catalog()
+    rows = {normalize_repository(row["github"]): row for row in packaged.values() if row.get("external")}
+    for row in catalog().values():
+        if row.get("external"):
+            dest = normalize_repository(row["github"])
+            if dest in rows and row != rows[dest]:
+                raise PublishBlocked("OPSEC: conflicting external repository policies.")
+            rows[dest] = row
+    return rows
+
+
 def is_private(destination: str) -> bool:
     """Grant the exemption only to a normalized, configured private repository at its active slug.
 
@@ -270,7 +289,7 @@ def is_private(destination: str) -> bool:
         return False
     for key, row in _packaged_catalog().items():
         visibility = row.get("visibility") or ("private" if str(row.get("role", "")).startswith("private-") else None)
-        if visibility != "private" or row.get("default"):
+        if visibility != "private" or row.get("default") or row.get("external"):
             continue
         slug = row.get("github")
         if not isinstance(slug, str):

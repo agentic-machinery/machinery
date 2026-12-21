@@ -228,9 +228,12 @@ The daily improvement loop's data pack (#1880, #1938):
   no cause), the share of
   delivered tasks with a complete stage split (unknown while the window holds runs the reader cannot classify), and
   worker outcomes (done, no_deliverable, failed, timeout and the other terminal statuses). Each metric's
-  `definition` names its source and what counts as unknown. Merge-queue ejections (failure-only events, no
-  denominator) and rework after merge (no recorded source) are listed under `gaps`. A missing ledger or event log
-  is a withheld metric with a reason, never an empty week.
+  `definition` names its source and what counts as unknown (for `lead_time_p50_s`, the delivering run's
+  `delivery_prs`, falling back to a unique `workspace-write` `opened_prs` run when the task settled before
+  merge). Rework after merge (no recorded source) is listed under `gaps`; `merge_queue_ejections` was removed
+  with a recorded reason under `removed_metrics` because `merge_queue_reentry_rate` covers merge-queue stability
+  with a complete `pr.landed` queue-timeline denominator and includes `failed_merge_group_attempts` in its
+  detail. A missing ledger or event log is a withheld metric with a reason, never an empty week.
 - **Sources.** Telemetry metrics read the event log. First-pass approval and worker outcomes read the durable
   model-stats ledgers, which mix private repositories, so only the trusted caller (`--scope all` or the local
   Monitor caller) gets them. Everyone else gets `null` with `trusted_scope_only`.
@@ -264,8 +267,9 @@ ch. 15, *Postmortem Culture*):
   denominator, or `/7` for merges per day) paired with merge-queue re-entry
   (`merge_queue_reentry_rate`); first-pass review approval (`first_pass_approval_rate`) paired
   with review rounds (`review_rounds_per_merged_pr`); and worker done rate (`worker_done_rate`)
-  paired with `lead_time_p50_s` or `ci_failure_rate`. `rework_after_merge` and
-  `merge_queue_ejections` remain `gaps`, and recovery time (time-to-restore) is not yet a report
+  paired with `lead_time_p50_s` or `ci_failure_rate`. `rework_after_merge` remains in `gaps` (no
+  recorded source), `merge_queue_ejections` was removed in favour of `merge_queue_reentry_rate`
+  (recorded under `removed_metrics`), and recovery time (time-to-restore) is not yet a report
   series, so none of those is a target or counter-metric until a recorded source and denominator
   exist.
 - **Daily check:** Every day read the rolling 7-day process report and 24-hour errors/capacity,

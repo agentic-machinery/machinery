@@ -83,6 +83,15 @@
       </div>
     </details>
   </section>
+  <section class="wide stacked brief-fold" id="tools">
+    <details id="tools-disclosure" data-fold-key="tools">
+      <summary>Tools each role can use <span class="age" id="tools-age"></span></summary>
+      <div class="brief-fold-body">
+        <p id="tools-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+        <div id="tools-content">Open to load the daily tool check…</div>
+      </div>
+    </details>
+  </section>
   <section class="wide brief-fold" id="repo-status">
     <details id="repo-status-disclosure" data-fold-key="repo-status">
       <summary>Repository main CI &amp; live workers <span class="age" id="repo-status-age"></span></summary>
@@ -972,6 +981,32 @@ function renderDisk(disk) {
   return blocks.join("") + (disk.unreported_servers ? `<p class="warn">${disk.unreported_servers} more server(s) run no disk census: unknown.</p>` : "");
 }
 
+const TOOL_STATUS = {pass: ["ok", "works"], fail: ["bad", "fails"], not_run: ["warn", "not measured"]};
+const TOOL_CHANGE = {broke: "broke since the last result", recovered: "works again", unchanged: "no change", first_result: "first result", not_measured: "not measured"};
+
+function renderTools(check) {
+  if (check.status === "unknown") return unknown(check.reason_code);
+  const cells = Array.isArray(check.cells) ? check.cells : [];
+  const counts = check.counts || {};
+  const order = {fail: 0, not_run: 1, pass: 2};
+  const groups = new Map();  // one row for the tools of a seat that share result, change, case time and reason
+  for (const cell of cells) {
+    const why = [cell.reason ? String(cell.reason).replaceAll("_", " ") : "", cell.error || ""].filter(Boolean).join(": ");
+    const key = JSON.stringify([cell.server, cell.seat, cell.status, cell.change, cell.case_open_since, why]);
+    if (groups.has(key)) groups.get(key).tools.push(cell.tool);
+    else groups.set(key, {...cell, why, tools: [cell.tool]});
+  }
+  const rows = [...groups.values()].sort((a, b) => (order[a.status] ?? 0) - (order[b.status] ?? 0)).map(cell => {
+    const [cls, label] = TOOL_STATUS[cell.status] || ["warn", "unknown"];
+    return `<tr><td>${escapeHtml(cell.role)}<br><span class="muted">${escapeHtml(cell.seat)}</span></td><td>${escapeHtml(cell.server)}</td><td>${escapeHtml(cell.tools.join(", "))}</td>`
+      + `<td class="${cls}">${label}</td><td>${escapeHtml(TOOL_CHANGE[cell.change] || "unknown")}</td>`
+      + `<td>${cell.case_open_since ? escapeHtml(utc(cell.case_open_since)) : "—"}</td><td>${escapeHtml(cell.why || "—")}</td></tr>`;
+  }).join("");
+  return (check.status === "stale" ? '<p class="bad">Stale: two daily checks are missing, so the results below are old.</p>' : "")
+    + `<p>${escapeHtml(counts.fail ?? "?")} fail, ${escapeHtml(counts.not_run ?? "?")} not measured, ${escapeHtml(counts.pass ?? "?")} work.</p>`
+    + `<div class="table-wrap"><table><thead><tr><th>Role</th><th>Server</th><th>Tool</th><th>Result</th><th>Change</th><th>Open since</th><th>Detail</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
 function renderChips(brief, reading = null, now = Date.now(), journalState = null) {
   if (!brief) return "";
   const out = [];
@@ -1009,6 +1044,7 @@ const FOLD_PANELS = {
   alerts: {label: "Alerts", url: "/api/ops/v1/alerts", render: renderAlerts, reading: null, loaded: false, busy: false, lastHtml: ""},
   coordinators: {label: "Coordinators", url: "/api/session-streams/v1/coordinators", render: renderCoordinators, reading: null, loaded: false, busy: false, lastHtml: ""},
   disk: {label: "Disk", url: "/api/ops/v1/disk", render: renderDisk, reading: null, loaded: false, busy: false, lastHtml: ""},
+  tools: {label: "Tool check", url: "/api/ops/v1/tool-readiness", render: renderTools, reading: null, loaded: false, busy: false, lastHtml: ""},
 };
 const manualFoldState = new Map();
 let briefReading = null;
@@ -1125,7 +1161,7 @@ function recordFoldDisclosureToggle(event) {
   if (details.open) manualFoldState.set(key, true);
   else if (details.dataset.hasProblem === "1") manualFoldState.set(key, false);
   else manualFoldState.delete(key);
-  if (details.open && Object.hasOwn(FOLD_PANELS, key) && !FOLD_PANELS[key].loaded) loadFoldPanel(key);
+  if (details.open && Object.hasOwn(FOLD_PANELS, key) && (!FOLD_PANELS[key].loaded || key === "tools")) loadFoldPanel(key);
 }
 
 async function loadFoldPanel(key) {
@@ -1309,6 +1345,7 @@ async function refreshBrief() {
     syncFoldDisclosure("alerts", brief.machinery?.alerts?.problem === true);
     syncFoldDisclosure("coordinators", brief.blocked?.sources?.coordinators?.problem === true);
     syncFoldDisclosure("disk", brief.machinery?.disk?.problem === true);
+    syncFoldDisclosure("tools", false);  // opened by hand only; while open it is read again here
     syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true);
     // After first paint, populate the 24h Journal via the existing authorized read,
     // throttled to at most once per Journal freshness bound (no extra timer loop).
@@ -1354,7 +1391,7 @@ async function refreshBrief() {
 }
 
 function openFoldById(key) {
-  if (!["alerts", "coordinators", "disk", "repo-status"].includes(key)) return;
+  if (!["alerts", "coordinators", "disk", "tools", "repo-status"].includes(key)) return;
   manualFoldState.set(key, true);
   const details = document.getElementById(`${key}-disclosure`);
   syncFoldDisclosure(key, details?.dataset?.hasProblem === "1");

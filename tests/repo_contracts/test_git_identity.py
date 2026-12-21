@@ -17,6 +17,8 @@ from tests.launcher_sandbox import launcher_environment
 REPO = Path(__file__).resolve().parents[2]
 CASES = [
     ("agy", None, "Gemini"),
+    ("agy", "claude-opus-5-5-high", "Claude"),
+    ("agy", "unresolvable", "LU Unknown"),
     ("gemini", None, "Gemini"),
     ("codex", None, "OpenAI"),
     ("terra", None, "OpenAI"),
@@ -24,6 +26,9 @@ CASES = [
     ("kimi", None, "Kimi"),
     ("glm", None, "GLM"),
     ("opencode", None, "GLM"),
+    ("opencode", "openrouter/deepseek/deepseek-v4.1-flash", "DeepSeek"),
+    ("opencode", "google/gemini-4-neon", "Gemini"),
+    ("opencode", "openai/gpt-6.2-sol", "OpenAI"),
     ("deepseek", None, "DeepSeek"),
     ("grok", None, "Grok"),
     ("grok-build", None, "Grok"),

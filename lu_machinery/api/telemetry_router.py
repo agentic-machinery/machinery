@@ -672,6 +672,8 @@ _CODE_COPY: dict[str, tuple[str, str, str | None]] = {
     "outside_owned_paths": ("Finished without a valid deliverable", "Edited files outside owned paths", "Keep changes inside owned paths or request a path grant."),
     "worktree_dirty_or_unknown": ("Finished without a valid deliverable", "Worktree left uncommitted changes", "Commit or clean worktree residue before settling."),
     "work_not_pushed_or_unknown": ("Finished without a valid deliverable", "Commits were not pushed to the remote branch", "Check push logs and push the branch."),
+    "placement_commits_missing": ("Finished without a valid deliverable", "Placed write run produced no commit bundle", None),
+    "placement_no_deliverable": ("Finished without a valid deliverable", "Placed run finished without a deliverable", None),
     "missing_final_message": ("Finished without a valid deliverable", "Worker exited without a final report", None),
     "orchestrator_blocked": ("Coordinator stopped blocked", "Coordinator reported a blocker", None),
     "orchestrator_handoff": ("Coordinator ended its turn before delivering", "Coordinator handed off before delivering", "Check whether the successor continued this work."),

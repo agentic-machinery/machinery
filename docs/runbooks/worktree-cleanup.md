@@ -591,7 +591,8 @@ called, so review, rescue and renamed copies are found too:
 After those deletions the job runs `branch_sweep` in archive-only mode on each
 repository, from the same pull-request read: an agent branch with no pull request
 (by name or by tip), worktree or live task, at least seven days old, is bundled and
-receipted, then only its local ref is removed. `branch_sweep`'s own `delete-*`
+receipted, then only its local ref is removed. A branch whose configured
+upstream was deleted counts as having none. `branch_sweep`'s own `delete-*`
 verdicts are listed in the receipt, never applied by the timer. Each repository's
 receipt carries `classes` (row counts as `origin:` or `local:` plus
 `<action>/<proof or refusal>`) and `archive` (counts by verdict, archived and
@@ -872,8 +873,14 @@ Each run performs the following in every repository it sweeps (`--repo-root`, or
    tip is reachable from some other `refs/remotes/origin/*` ref. Its own
    remote ref does not count. A git error during that check is not
    containment, and an unproven scratch ref is kept;
-5. deletes local branches whose upstream is gone, or that were never tracked,
-   on the same containment evidence (`salvage/` refs are preserved);
+5. deletes local branches whose upstream is gone, that were never tracked, or
+   that track `origin/main`, on the same containment evidence (`salvage/` refs
+   and branches a running task names are preserved; while a worktree has a
+   paused rebase, merge or bisect, every branch of that repository stays).
+   Known limit: a `git switch` to such a branch that is still writing files
+   during the deletion is not seen, and its worktree ends on a missing branch
+   ("No commits yet"). No commit is lost: take the branch's `head_sha` from the
+   receipt and run `git branch <name> <head_sha>`;
 6. archives expired no-PR agent branches through `branch_sweep` (bundle first,
    local ref only);
 7. preserves and reports unproven gone branches and orphaned worktree
@@ -1099,8 +1106,20 @@ Claude executable/first argument, native executable under `claude/versions/`, or
 Node running Claude Code's `claude-code/cli.js` entrypoint without a matching
 registry entry prevents absence proof, including for confirmed v2 thread-handoff
 predecessors. Access denied on unrelated processes and later data argument paths
-containing `claude` do not block absence proof. Unknown entries remain preserved; session age never
-authorizes deletion. Deep-tree recursion errors are reported per entry and do
+containing `claude` do not block absence proof. Unknown entries remain preserved; a named session's age never
+authorizes deletion.
+
+Newer Claude versions name the folder `s/<12 digits>`, which nothing ties to a
+session. Such a folder goes only when nothing was written to it for seven days
+(`too_recent` until then), no process names it or holds anything in it open
+(`live_session`), and every running Claude process started after its last write
+(`unknown_session` otherwise). The holder check is the temp sweep's own: without
+`LU_TMP_SWEEP_HOLDER_PROBE` in the cleanup's environment some processes cannot
+be read, and every such folder stays as `holders_unknown`. Reads do not count, since a scanner moves every access time. Every
+report lists the folder with its size until then. A session resumed after a
+week without a write can find its old scratch gone.
+
+Deep-tree recursion errors are reported per entry and do
 not abort the remaining hygiene run. Registry JSON parse failures, including
 excessive nesting, prevent absence proof. Lease JSON parse failures are recorded
 as errors and preserve sessions without a positive live match as `unknown_session`;

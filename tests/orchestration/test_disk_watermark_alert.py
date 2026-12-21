@@ -6,6 +6,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -46,7 +47,7 @@ def _run(tmp_path: Path, used: float, publish: _Recorder, stamp: str) -> str:
 def test_alerts_once_per_crossing_and_rearms_after_falling_below(tmp_path: Path) -> None:
     publish = _Recorder()
 
-    assert "below the reap watermark" in _run(tmp_path, 84.0, publish, "2026-10-16T01:00:00Z")
+    assert "below the notice level" in _run(tmp_path, 79.9, publish, "2026-10-16T01:00:00Z")
     assert publish.calls == []  # below: nothing to say
 
     assert "reported to the cto channel" in _run(tmp_path, 85.0, publish, "2026-10-16T02:00:00Z")
@@ -61,13 +62,152 @@ def test_alerts_once_per_crossing_and_rearms_after_falling_below(tmp_path: Path)
     assert len(publish.calls) == 1
 
     assert "re-armed" in _run(tmp_path, 84.9, publish, "2026-10-16T06:00:00Z")
-    assert not (tmp_path / "state" / watermark.STATE_NAME).exists()
+    assert json.loads((tmp_path / "state" / watermark.STATE_NAME).read_text())["state"] == "notice"
     assert len(publish.calls) == 1
 
     _run(tmp_path, 88.0, publish, "2026-10-16T07:00:00Z")
     assert len(publish.calls) == 2
     assert publish.calls[1][1].startswith("lu-disk-watermark:")
     assert publish.calls[1][1] != key
+
+
+def test_the_disk_is_reported_at_80_and_again_at_85_percent(tmp_path: Path) -> None:
+    """Defect class (#3080): the disk filled from 80 to 85 percent with nobody told."""
+    publish = _Recorder()
+    for hour, used in ((1, 80.0), (2, 82.0), (3, 85.0), (4, 86.0)):
+        _run(tmp_path, used, publish, f"2026-12-20T0{hour}:00:00Z")
+    assert ["notice level of 80%" in text for text, _ in publish.calls] == [True, False]
+    assert "reap watermark of 85%" in publish.calls[1][0]
+
+    assert "alerts re-armed" in _run(tmp_path, 79.0, publish, "2026-12-20T05:00:00Z")
+    _run(tmp_path, 81.0, publish, "2026-12-20T06:00:00Z")
+    assert len(publish.calls) == 3
+
+
+def _census(tmp_path: Path, monkeypatch, at: float, sizes: dict[str, float], other: float | None = None) -> None:
+    """Install one census run, a minute old: its settings file and the textfile it wrote.
+
+    ``other`` is the size of a category on a second disk; ``/proc`` stands in for it, a device of its own.
+    """
+    monkeypatch.setattr(watermark, "time", SimpleNamespace(time=lambda: at + 60))
+    monkeypatch.setattr(adm, "worktrees_disk_path", lambda: Path("/"))
+    prom = tmp_path / "census.prom"
+    prom.write_text(
+        f'lu_disk_census_last_run_timestamp_seconds{{server="host-a"}} {at}\n'
+        + "".join(
+            f'lu_disk_census_category_bytes{{category="{name}",filesystem="root",server="host-a"}} {gib * _GIB}\n'
+            for name, gib in sizes.items()
+        )
+        + ("" if other is None else
+           f'lu_disk_census_category_bytes{{category="dumps",filesystem="other",server="host-a"}} {other * _GIB}\n')
+    )
+    settings = tmp_path / "census.json"
+    settings.write_text(json.dumps({
+        "schema": "disk-census.settings.v1", "server": "host-a", "prom_out": str(prom),
+        "filesystems": [{"name": "root", "path": "/", "categories": [
+            {"name": name, "paths": [f"/srv/{name}"]} for name in ("records", "scratch", "caches", "tools")
+        ]}, {"name": "other", "path": "/proc", "categories": [{"name": "dumps", "paths": ["/proc/dumps"]}]}],
+    }))
+    settings.chmod(0o600)
+    monkeypatch.setenv("LU_DISK_CENSUS_SETTINGS", str(settings))
+
+
+def test_the_alert_names_the_directories_that_grew_most(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a full-disk alert that does not say what filled the disk."""
+    publish, hour = _Recorder(), 3600
+    _census(tmp_path, monkeypatch, 1_000_000, {"records": 10, "scratch": 5, "caches": 9, "tools": 1})
+    _run(tmp_path, 70.0, publish, "t1")
+    _census(tmp_path, monkeypatch, 1_000_000 + 6 * hour, {"records": 12, "scratch": 13.5, "caches": 8, "tools": 1})
+    _run(tmp_path, 81.0, publish, "t2")
+
+    text = publish.calls[0][0]
+    assert "Largest growth in the last day:\n- scratch +8.5 GiB in 6 h, now 13.5 GiB (/srv/scratch)\n- records +2.0 GiB" in text
+    assert "caches" not in text and "tools" not in text  # shrank, unchanged
+
+    # A day later only runs inside the window remain, so the history cannot grow without bound.
+    _census(tmp_path, monkeypatch, 1_000_000 + 48 * hour, {"records": 12, "scratch": 1, "caches": 8, "tools": 1})
+    _run(tmp_path, 81.0, publish, "t3")
+    assert len(json.loads((tmp_path / "state" / watermark.GROWTH_NAME).read_text())["samples"]) == 1
+
+
+@pytest.mark.parametrize(("full", "expected"), [
+    ("/", "Largest growth in the last day:\n- records +2.0 GiB"),
+    ("/proc", "Largest growth in the last day:\n- dumps +40.0 GiB"),
+    ("/sys", "Largest growth: unknown, the disk census has no figures for this filesystem."),
+])
+def test_growth_is_named_only_for_the_disk_that_is_full(tmp_path: Path, monkeypatch, full: str, expected: str) -> None:
+    """Defect class (#3080): a category on another disk named as the cause of this disk's alert."""
+    publish = _Recorder()
+    _census(tmp_path, monkeypatch, 1_000_000, {"records": 10}, other=10)
+    _run(tmp_path, 70.0, publish, "t1")
+    _census(tmp_path, monkeypatch, 1_003_600, {"records": 12}, other=50)
+    monkeypatch.setattr(adm, "worktrees_disk_path", lambda: Path(full))
+    _run(tmp_path, 81.0, publish, "t2")
+
+    text = publish.calls[0][0]
+    assert expected in text
+    assert [name for name in ("records", "dumps") if name in text] == [n for n in ("records", "dumps") if n in expected]
+
+
+@pytest.mark.parametrize(("runs", "expected"), [
+    # The oldest run finished nothing on this disk; a later one did.
+    ([{}, {"records": 5}, {"records": 12}], "- records +7.0 GiB in 1 h"),
+    # The oldest run finished one category of two.
+    ([{"caches": 1}, {"caches": 1, "records": 5}, {"caches": 1, "records": 12}], "- records +7.0 GiB in 1 h"),
+    # The newest run did not finish the category that may have grown.
+    ([{"caches": 1, "records": 5}, {"caches": 1}], "- unknown for records, scratch, tools: no two complete"),
+    ([{}, {"records": 12}], "Largest growth: unknown until a second census run."),
+    ([{"records": 5}, {}], "Largest growth: unknown, the disk census has no figures"),
+])
+def test_a_partial_census_is_never_reported_as_no_growth(tmp_path: Path, monkeypatch, runs, expected: str) -> None:
+    """Defect class (#3080): an unfinished category read as "none" while it was filling the disk."""
+    publish = _Recorder()
+    for hour, sizes in enumerate(runs):
+        _census(tmp_path, monkeypatch, 1_000_000 + hour * 3600, sizes, other=10)
+        _run(tmp_path, 81.0 if hour == len(runs) - 1 else 70.0, publish, "t")
+    assert expected in publish.calls[0][0] and "- none" not in publish.calls[0][0]
+
+
+@pytest.mark.parametrize("damage", ["missing", "no-run", "bad-history"])
+def test_an_unreadable_census_never_stops_the_alert(tmp_path: Path, monkeypatch, damage: str) -> None:
+    """Defect class (#3080): the growth detail failing and taking the disk alert down with it."""
+    _census(tmp_path, monkeypatch, 1_000_000, {"records": 10})
+    if damage == "missing":
+        (tmp_path / "census.prom").unlink()
+    elif damage == "no-run":
+        (tmp_path / "census.prom").write_text("")
+    else:
+        (tmp_path / "state").mkdir()
+        (tmp_path / "state" / watermark.GROWTH_NAME).write_text('{"samples": [{"at": "soon"}]}')
+    publish = _Recorder()
+    _run(tmp_path, 86.0, publish, "t1")
+    assert "Largest growth: unknown" in publish.calls[0][0] and "reap watermark of 85%" in publish.calls[0][0]
+
+
+def test_growth_returns_after_a_damaged_history(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): one damaged row made every later run report unknown growth."""
+    (tmp_path / "state").mkdir()
+    history = tmp_path / "state" / watermark.GROWTH_NAME
+    damaged = ['"x"', '{"at": "soon"}', '{"at": 999000}', '{"at": 999000, "bytes": {"root/records": "big"}}',
+               f'{{"at": 999000, "bytes": {{"root/records": 1{"0" * 400}}}}}']
+    history.write_text(f'{{"samples": [{", ".join(damaged)}]}}')
+    publish = _Recorder()
+    _census(tmp_path, monkeypatch, 1_000_000, {"records": 10})
+    _run(tmp_path, 70.0, publish, "t1")
+    _census(tmp_path, monkeypatch, 1_003_600, {"records": 12})
+    _run(tmp_path, 81.0, publish, "t2")
+    assert "Largest growth in the last day:\n- records +2.0 GiB in 1 h" in publish.calls[0][0]
+
+
+def test_a_census_that_stopped_is_not_reported_as_current_growth(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): growth from days ago named as the cause of today's alert."""
+    publish = _Recorder()
+    for at, gib in ((1_000_000, 10), (1_003_600, 12)):
+        _census(tmp_path, monkeypatch, at, {"records": gib})
+        _run(tmp_path, 70.0, publish, "t1")
+    monkeypatch.setattr(watermark, "time", SimpleNamespace(time=lambda: 1_003_600 + 72 * 3600))
+    _run(tmp_path, 81.0, publish, "t2")
+    assert "unknown, the last disk census is 72 h old" in publish.calls[0][0] and "records" not in publish.calls[0][0]
 
 
 def test_a_failed_publish_keeps_the_disk_unreported_so_the_next_run_retries(tmp_path: Path) -> None:

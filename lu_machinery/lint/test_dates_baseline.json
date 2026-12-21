@@ -1,0 +1,173 @@
+{
+  "schema": "test-dates-baseline.v1",
+  "entries": [
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "_agreement",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_archived_review_cannot_borrow_newer_run_result_or_follow_symlink",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_archived_review_cannot_borrow_newer_run_result_or_follow_symlink",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 1
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_hand_counted_model_agent_and_window_denominators",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_hand_counted_model_agent_and_window_denominators",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 1
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_hand_counted_model_agent_and_window_denominators",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 2
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_incomplete_ledger_and_window_boundaries_are_visible",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_incomplete_ledger_and_window_boundaries_are_visible",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 1
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_muse_reviews_tokens_and_missing_delivery_evidence",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_muse_reviews_tokens_and_missing_delivery_evidence",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 1
+    },
+    {
+      "path": "tests/api/test_agent_success_metrics.py",
+      "kind": "kwarg",
+      "scope": "test_review_scores_aggregate_by_reviewer_and_author_model",
+      "fingerprint": "3d478ed6239481ef6c96a4d6812a8e5d56afabb022f5bd465a9a1835595113dd",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/api/test_journal_router.py",
+      "kind": "dict-param",
+      "scope": "test_journal_available_with_entries_and_ordering_and_paging_passthrough",
+      "fingerprint": "eb74f32518a117cd891313213321f40fcb12a3a62474b1197f371a279801c874",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/api/test_journal_router.py",
+      "kind": "query-param",
+      "scope": "<module>",
+      "fingerprint": "07fb31e45babf496871ac6cf0907d86f2e1beda6b73e4327d3b376fdec373381",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/api/test_journal_router.py",
+      "kind": "query-param",
+      "scope": "<module>",
+      "fingerprint": "35460f31456599a1e27e4acc3364635680b5351a0f643f2729b13eed0e88c429",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/ci/test_flake_ledger.py",
+      "kind": "kwarg",
+      "scope": "test_queue_runs_that_reused_a_green_run_are_not_missing_evidence",
+      "fingerprint": "d09bba5b3bfe4cafa523d63c51eb42fdbb574e3dc6876ad93adad4c49a83c1a3",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/dispatcher/test_write_boundary.py",
+      "kind": "query-param",
+      "scope": "<module>",
+      "fingerprint": "2050f53380e02fff5e72f35b88f6af553113f1f0329429bb71db39f65d071a0a",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/fleet_comms/test_exchange_rows.py",
+      "kind": "kwarg",
+      "scope": "test_queued_delivery_omits_claim_and_terminal_times_and_matches_normalizers",
+      "fingerprint": "094f21fff28f837098aaefc6d4118659d582d12c59d254177d8f4823a924efa7",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/review/test_model_catalog_roles.py",
+      "kind": "dict-param",
+      "scope": "test_approval_audit_samples_first_endpoint_approvals_once_per_head",
+      "fingerprint": "5b7684d5da0ea726856c5d2f13034b26f3b780bb804fbbe0bbf4c9ac7d210b91",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/review/test_model_catalog_roles.py",
+      "kind": "dict-param",
+      "scope": "test_approval_audit_samples_first_endpoint_approvals_once_per_head",
+      "fingerprint": "5b7684d5da0ea726856c5d2f13034b26f3b780bb804fbbe0bbf4c9ac7d210b91",
+      "occurrence": 1
+    },
+    {
+      "path": "tests/telemetry/test_process_report.py",
+      "kind": "kwarg",
+      "scope": "test_coordinator_shifts_distinguish_known_zero_absent_cache_and_incomplete_counters",
+      "fingerprint": "50c76b7add33f931ca5493c535fed102f58f6660f81c12af0b7331e4fcb60988",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/telemetry/test_process_report.py",
+      "kind": "kwarg",
+      "scope": "test_coordinator_shifts_utc_boundaries_duplicate_receipts_and_receipt_states",
+      "fingerprint": "50c76b7add33f931ca5493c535fed102f58f6660f81c12af0b7331e4fcb60988",
+      "occurrence": 0
+    },
+    {
+      "path": "tests/telemetry/test_process_report.py",
+      "kind": "kwarg",
+      "scope": "test_coordinator_shifts_utc_boundaries_duplicate_receipts_and_receipt_states",
+      "fingerprint": "50c76b7add33f931ca5493c535fed102f58f6660f81c12af0b7331e4fcb60988",
+      "occurrence": 1
+    },
+    {
+      "path": "tests/telemetry/test_process_report.py",
+      "kind": "kwarg",
+      "scope": "test_coordinator_shifts_utc_boundaries_duplicate_receipts_and_receipt_states",
+      "fingerprint": "50c76b7add33f931ca5493c535fed102f58f6660f81c12af0b7331e4fcb60988",
+      "occurrence": 2
+    },
+    {
+      "path": "tests/telemetry/test_process_report.py",
+      "kind": "kwarg",
+      "scope": "test_coordinator_shifts_utc_boundaries_duplicate_receipts_and_receipt_states",
+      "fingerprint": "be429ef820b865226bb3680eb36013eb6f6bd55540f3a0a54984993e1ff9bbdb",
+      "occurrence": 0
+    }
+  ]
+}
