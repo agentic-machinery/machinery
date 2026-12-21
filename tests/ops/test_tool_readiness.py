@@ -596,20 +596,34 @@ def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path)
                                       "error": "dispatcher: required checks failed"}
 
 
+@pytest.mark.parametrize(
+    ("kind", "expected_name", "hidden_text"),
+    [
+        ("runtime", "RuntimeError", "authority unavailable"),
+        ("sqlite", "OperationalError", "database is locked"),
+    ],
+)
 def test_publish_returns_false_and_logs_exception_type_on_failure(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    kind: str,
+    expected_name: str,
+    hidden_text: str,
 ) -> None:
-    """Defect class: narrowing BLE001 in _publish lets authority delivery errors abort notice retry tracking."""
+    """Defect class: narrowing BLE001 in _publish lets authority delivery or sqlite3 errors abort notice retry tracking."""
+    import sqlite3
+
     from lu_machinery.fleet_comms import authority
 
     def _boom() -> object:
+        if kind == "sqlite":
+            raise sqlite3.OperationalError("database is locked")
         raise RuntimeError("authority unavailable")
 
     monkeypatch.setattr(authority, "open_authority_service", _boom)
 
     assert tr._publish("owner", "body", "key-1") is False
     err = capsys.readouterr().err
-    assert "RuntimeError" in err
-    assert "authority unavailable" not in err
+    assert expected_name in err
+    assert hidden_text not in err
 

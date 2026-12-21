@@ -98,6 +98,13 @@ def test_ci_gate_adds_no_new_job_and_wires_both_ratchets() -> None:
     assert "lu_machinery.lint.state_path_literals" in ruff_runs
     assert "lu_machinery.release_cut check-changelog" in ruff_runs
 
+    ruff_ratchet_step = next(
+        step for step in ruff_steps
+        if isinstance(step, dict) and "lu_machinery.lint.ruff_ratchet" in str(step.get("run", ""))
+    )
+    assert "continue-on-error" not in ruff_ratchet_step
+    assert "if" not in ruff_ratchet_step
+
     waits_job = jobs["test-waits"]
     assert isinstance(waits_job, dict)
     waits_steps = waits_job["steps"]
@@ -106,6 +113,12 @@ def test_ci_gate_adds_no_new_job_and_wires_both_ratchets() -> None:
     assert "origin/main:lu_machinery/lint/test_dates_baseline.json" in waits_runs
     assert "lu_machinery.lint.lint_test_waits" in waits_runs
     assert "lu_machinery.lint.lint_test_dates" in waits_runs
+    dates_step = next(
+        step for step in waits_steps
+        if isinstance(step, dict) and "lu_machinery.lint.lint_test_dates" in str(step.get("run", ""))
+    )
+    assert "continue-on-error" not in dates_step
+    assert "if" not in dates_step
 
 
 def test_pre_commit_config_declares_only_pre_commit_stage_and_matching_hooks() -> None:
