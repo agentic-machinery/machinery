@@ -1044,7 +1044,7 @@ jobs:
           fi
           case "$py_root" in
             /usr|/usr/*) ;;
-            /opt/hostedtoolcache/*|/home/*/.local/share/uv/python/*)
+            /opt/hostedtoolcache/*|/home/*/.local/share/uv/python/*|/home/runner/work/_temp/uv-python-dir/*|"$RUNNER_TEMP/uv-python-dir"/*)
               if [ ! -d "$py_root" ] || [ -L "$py_root" ]; then
                 echo "::warning::the growth report could not be made"
                 exit 0

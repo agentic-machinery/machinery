@@ -419,6 +419,30 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     assert not summary.exists()
     assert not outside_target.exists()
 
+    # Defect class (F9): hosted runners install managed CPython under $RUNNER_TEMP/uv-python-dir.
+    # The wrapper must allow that runtime directory while still excluding _runner_file_commands.
+    hosted_py = runner_temp / "uv-python-dir" / "cpython-3.14-test" / "bin" / "python"
+    hosted_py.parent.mkdir(parents=True)
+    hosted_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hosted_py.chmod(0o755)
+    (path_bin / "python").unlink()
+    (path_bin / "python").symlink_to(hosted_py)
+    venv_python.write_text(
+        "#!/bin/sh\n"
+        f"if [ -e \"{summary}\" ] || [ -e /run ] || [ -e /var/run/docker.sock ]; then exit 2; fi\n"
+        f"if [ ! -f \"{hosted_py}\" ]; then exit 3; fi\n"
+        "echo hosted-uv-python-dir-ok\n",
+        encoding="utf-8",
+    )
+    venv_python.chmod(0o755)
+    hosted = show()
+    assert hosted.returncode == 0, hosted.stdout + hosted.stderr
+    assert hosted.stderr == ""
+    _token, hosted_inner, hosted_after = stop_window(hosted.stdout)
+    assert "hosted-uv-python-dir-ok" in hosted_inner
+    assert hosted_after == []
+    assert not summary.exists()
+
 
 def test_progress_recording_io_error_does_not_fail_pytest_outcomes(tmp_path: Path) -> None:
     """Defect class: an OSError opening or flushing progress.jsonl aborts pytest outcome hooks."""
