@@ -379,3 +379,55 @@ def test_control_plane_sqlite_lint_allowlists_remaining_direct_opens() -> None:
 
     violations = lint_control_plane_sqlite.find_unallowlisted_connects()
     assert violations == [], f"unallowlisted control-plane sqlite opens: {violations}"
+
+
+def test_pre_commit_lints_read_worktree_not_primary_product_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3148 AC-02): pre-commit lints skip or mis-root worktrees when LU_PRODUCT_ROOT is primary."""
+    from lu_machinery.ci import subprocess_timeout_guard
+    from lu_machinery.hygiene import lint_control_plane_sqlite, lint_tmp_paths
+
+    primary = tmp_path / "primary"
+    (primary / "scripts" / "ci").mkdir(parents=True)
+    (primary / "pyproject.toml").write_text("[project]\nname = 'fixture'\n", encoding="utf-8")
+    (primary / "scripts" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    (primary / "services.sh").write_text("# clean\n", encoding="utf-8")
+
+    worktree = primary / ".worktrees" / "dispatch" / "fixture" / "task"
+    (worktree / "scripts" / "ci").mkdir(parents=True)
+    (worktree / "pyproject.toml").write_text("[project]\nname = 'fixture'\n", encoding="utf-8")
+    (worktree / "services.sh").write_text("# clean\n", encoding="utf-8")
+    (worktree / "scripts" / "bad_rm.sh").write_text('rm -rf "$HOME"\n', encoding="utf-8")
+    (worktree / "scripts" / "bad_sql.py").write_text(
+        'import sqlite3\ndef open_write_ownership():\n    return sqlite3.connect("batch_state/tasks/write-ownership.sqlite3")\n',
+        encoding="utf-8",
+    )
+    (worktree / "scripts" / "bad_tmp.py").write_text('PATH = "/tmp/unmanaged"\n', encoding="utf-8")
+    timeout_script = worktree / "scripts" / "ci" / "uses_subproc.py"
+    timeout_script.write_text('import subprocess\nsubprocess.run(["echo", "hi"])\n', encoding="utf-8")
+    # Compute the worktree allowlist key so the worktree's own allowlist suppresses the call,
+    # while primary has NO allowlist entry (proving the worktree allowlist is read, not primary's).
+    hit = subprocess_timeout_guard.timeout_less_calls(timeout_script)[0]
+    (worktree / "scripts" / "ci" / "subprocess_timeout_allowlist.txt").write_text(
+        f"{hit.allowlist_key('scripts/ci/uses_subproc.py')}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(primary))
+    monkeypatch.chdir(worktree)
+
+    assert lint_raw_rm_rf.find_raw_rm_rf() == [("scripts/bad_rm.sh:1", 'rm -rf "$HOME"')]
+    assert lint_raw_rm_rf.main([]) == 1
+
+    assert len(lint_control_plane_sqlite.find_unallowlisted_connects()) == 1
+    assert lint_control_plane_sqlite.main(["scripts/bad_sql.py"]) == 1
+
+    assert lint_tmp_paths.find_literal_tmp_paths() == [("scripts/bad_tmp.py", 1)]
+    assert lint_tmp_paths.main(["scripts/bad_tmp.py"]) == 1
+
+    assert subprocess_timeout_guard.main(["scripts/ci/uses_subproc.py"]) == 0
+    # Neutral cwd falls back to LU_PRODUCT_ROOT (primary), where no allowlist entry exists.
+    (primary / "scripts" / "ci" / "uses_subproc.py").write_text(
+        'import subprocess\nsubprocess.run(["echo", "hi"])\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    assert subprocess_timeout_guard.main([str(primary / "scripts" / "ci" / "uses_subproc.py")]) == 1

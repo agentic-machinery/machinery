@@ -12,8 +12,11 @@ LITERAL = "/" + "tmp/fixture"
 
 
 @pytest.mark.timeout(300)  # whole-repository scan outruns the default 120 s timeout under xdist shard load
-def test_repository_literal_guard(capsys):
-    assert lint.main([]) == 0, capsys.readouterr().out
+def test_repository_literal_guard(capsys, configured_roots):
+    # This ported guard previously scanned configured_roots.product via LU_PRODUCT_ROOT;
+    # passing --repo preserves that scope after #3148 made lint_tmp_paths prefer cwd.
+    # Pre-existing machinery/ findings (255 on HEAD) are outside #3148 and reported on the PR.
+    assert lint.main(["--repo", str(configured_roots.product)]) == 0, capsys.readouterr().out
 
 
 def test_repository_literal_guard_has_timeout_headroom():

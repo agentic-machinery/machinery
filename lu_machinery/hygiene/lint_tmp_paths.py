@@ -2666,9 +2666,25 @@ def unmatched_rows(
     return findings
 
 
+def _default_root() -> Path:
+    """Checkout to check when ``--repo`` / ``repo_root`` is omitted.
+
+    A checkout working directory (``pyproject.toml`` or ``.git`` beside
+    ``lu_machinery/`` or ``scripts/``) wins over an inherited ``LU_PRODUCT_ROOT``
+    pointing at another repository or primary checkout.
+    """
+
+    cwd = Path.cwd().resolve()
+    if ((cwd / "pyproject.toml").is_file() or (cwd / ".git").exists()) and (
+        (cwd / "lu_machinery").is_dir() or (cwd / "scripts").is_dir()
+    ):
+        return cwd
+    return product_root().resolve()
+
+
 def find_literal_tmp_paths(repo_root: Path | None = None) -> list[tuple[str, int]]:
     """Find new literals and unmanaged calls outside the counted legacy baseline."""
-    repo_root = repo_root or product_root()
+    repo_root = repo_root or _default_root()
     return [(path, number) for path, number, _ in unmatched_rows(scan_lines(repo_root), repo_root=repo_root)]
 
 
@@ -2691,7 +2707,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.repo is None:
-        args.repo = product_root()
+        args.repo = _default_root()
     try:
         selected = None
         if args.paths or args.changed_from:
