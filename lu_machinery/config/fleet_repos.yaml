@@ -10,7 +10,25 @@
 #
 # `worktree_registry` (optional) names the repository's own worktree registry; see kube-dojo.
 #
-# `verdict_recorder` (required, boolean) says whether the repository's PRs carry
+# `external` (boolean, default false) declares a contribution target. See
+# docs/runbooks/external-repositories.md. External rows require `github` and
+# `visibility` (public or private), cannot be the default or a transfer alias,
+# and use these per-row defaults, applied by the registry validator:
+# - `local_name`: the row key, a single directory under the sibling checkout root.
+#   Use ASCII letters, digits, underscores and hyphens, starting with a letter or digit.
+# - `transport`: https (ssh also supported). Visibility determines the external role.
+# - `publisher_verbs`: [push-branch, pr-create, pr-edit, pr-comment, issue-comment, pr-ready].
+#   Set a distinct subset (including []) to narrow access. pr-comment includes
+#   the recorder's typed verdict. No row grants labels, admin, queue or merge.
+# - `draft_until_approval`: true. Set false to allow a ready PR without a verdict.
+# - `verdict_recorder`: false for a typed PR comment alone. True also publishes
+#   the review status to the reviewed SHA. The maintainer still owns landing.
+# - `review_risk`: critical. One of low, medium, high or critical. A higher
+#   requested risk or a security-sensitive path still raises the review floor.
+# - `security_alerts`: false. Set true to include the repository in alert scans.
+# - `monitor`: {visible: false}. To opt in use the complete display block below.
+#
+# For fleet-owned rows, `verdict_recorder` (required, boolean) says whether the repository's PRs carry
 # review verdicts from scripts/review/record_cf_verdict.py. When true,
 # `python -m scripts.publish pr-merge` refuses a head without a recorded
 # exact-head cross-family APPROVE; when false, a head with no recorded verdict
@@ -24,7 +42,7 @@
 # (the publisher refuses a head with any failing check). A repository with a merge queue names one
 # workflow: merge closeout binds the single merge-group run of it. tests/review/fixtures/
 # fleet_repo_workflows.yaml records each repository's gates as read from GitHub, and
-# tests/test_record_cf_verdict.py refuses a row (the ci.yml default included) that names others.
+# tests/test_record_cf_verdict.py refuses a fleet-owned row (the ci.yml default included) that names others.
 # A row with `direct_checks` retains conditional PR workflows here for repair rounds.
 # Its event maps bind effective required statuses to producers for direct closeout.
 # Only a proven path exclusion can account for an absent conditional run.

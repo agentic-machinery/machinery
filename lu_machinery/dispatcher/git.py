@@ -375,7 +375,13 @@ def resolve_repo(key: str | None = None) -> tuple[Path, dict]:
         return main_checkout_root(product_root()).resolve(), item
     if not item.get("local_name", "").strip():
         raise ValueError("repository registry entry requires a local name")
-    return (repos_root() / item["local_name"]).resolve(), item
+    sibling = repos_root() / item["local_name"]
+    if item.get("external"):
+        if sibling.is_symlink() or (sibling / ".git").is_symlink() or not (sibling / ".git").is_dir():
+            raise ValueError("external repository requires a primary sibling checkout")
+        if verification_origin(sibling) not in canonical_origins(item):
+            raise ValueError("external checkout origin does not match the registered repository")
+    return sibling.resolve(), item
 
 
 def publish_start(repo: Path, repository: dict, branch: str, task_id: str, *, label: str = "publish branch") -> tuple[str, str]:
