@@ -4003,6 +4003,7 @@ class _ReviewGitHub:
     active: str
     stored: str
     selector: dict[str, str] | None
+    external: bool = False
 
 
 def _review_github(repository: str) -> _ReviewGitHub:
@@ -4022,7 +4023,7 @@ def _review_github(repository: str) -> _ReviewGitHub:
         active = resolve_payload_fleet_repo(repository, repos=repos)
     except FleetRepoError as exc:
         raise RecordError(f"review repository unresolved: {exc}") from None
-    return _ReviewGitHub(active.active_github, active.repo.github, active.selector_receipt())
+    return _ReviewGitHub(active.active_github, active.repo.github, active.selector_receipt(), active.repo.external)
 
 
 def _review_repository_root(repository: str, root: Path) -> Path:
@@ -5767,17 +5768,21 @@ def record(
         )
         # The task id can be long; the pending reason must survive the 140-character limit.
         description = description[: 140 - len(pending_reason)] + pending_reason
-        try:
-            post_commit_status(
-                repository=github.active,
-                head_sha=sha,
-                state=state,
-                context=DEFAULT_STATUS_CONTEXT,
-                description=description,
-            )
-            status = "posted"
-        except Exception as exc:
-            status = f"failed: {exc}"
+        if github.external:
+            # The verified PR comment is the record. Only upstream owns its status checks.
+            status = "external-comment-only"
+        else:
+            try:
+                post_commit_status(
+                    repository=github.active,
+                    head_sha=sha,
+                    state=state,
+                    context=DEFAULT_STATUS_CONTEXT,
+                    description=description,
+                )
+                status = "posted"
+            except Exception as exc:
+                status = f"failed: {exc}"
         # After the status, so a marker problem never stands between the verdict and its status.
         publication_marker = _store_publication(
             task_root, repository=github.stored, number=number, comment=posted_comment if posted else existing or {},
@@ -6273,7 +6278,7 @@ def main(argv: list[str] | None = None) -> int:
         "    (label one blocking finding of a published review; see finding-outcome --help)\n"
         f"  {RECORDER_COMMAND} show-verdict --task-id review-unit --pr 1\n"
         "    (read back a recorded verdict's reviewer effort and per-finding outcomes; see show-verdict --help)\n"
-        "Outputs: GitHub review comment and commit status; JSON publication receipt on stdout.\n"
+        "Outputs: GitHub review comment and commit status (comment only for external repositories), JSON receipt on stdout.\n"
         "Exit codes: 0: recorded; 1: refused or status publication failed; 2: primary bootstrap refused.\nRelated: #9297, #9951",
     )
     parser.add_argument("--task-id", required=True, help="Completed branch-pinned review task id")
@@ -6309,7 +6314,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"CF verdict refused: {exc}")
         return 1
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["status"] == "posted" else 1
+    return 0 if result["status"] in {"posted", "external-comment-only"} else 1
 
 
 if __name__ == "__main__":

@@ -671,6 +671,13 @@ def _validate_fleet_repos(data: Any, file_path: Path) -> None:
         row = _require_dict(entry, file_path, f"repos.{key}")
         _require_str(row.get("github"), file_path, f"repos.{key}.github")
         _require_str(row.get("local_name"), file_path, f"repos.{key}.local_name")
+        if "external" in row:
+            from lu_machinery.common.git_credentials import validate_external_row
+
+            try:
+                validate_external_row(key, row)
+            except ValueError as exc:
+                _fail(file_path, f"repos.{key}.external", str(exc))
         if "credits_map" in row and row["credits_map"] is not None:
             credits_map = _require_str(row["credits_map"], file_path, f"repos.{key}.credits_map")
             if (

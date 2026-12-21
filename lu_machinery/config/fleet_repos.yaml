@@ -10,7 +10,13 @@
 #
 # `worktree_registry` (optional) names the repository's own worktree registry; see kube-dojo.
 #
-# `verdict_recorder` (required, boolean) says whether the repository's PRs carry
+# `external: true` marks a contribution target with explicit visibility. The
+# default is false. External rows default to hidden in Monitor, no security
+# alerts and no verdict status. A typed approval comment is required for
+# pr-ready even at Trivial tier. Only the maintainer lands the PR.
+# See docs/runbooks/external-repositories.md.
+#
+# For fleet-owned rows, `verdict_recorder` (required, boolean) says whether the repository's PRs carry
 # review verdicts from scripts/review/record_cf_verdict.py. When true,
 # `python -m scripts.publish pr-merge` refuses a head without a recorded
 # exact-head cross-family APPROVE; when false, a head with no recorded verdict
@@ -219,6 +225,27 @@ repos:
     transport: https
     role: private-project
     visibility: private
+    verdict_recorder: false
+    security_alerts: false
+    monitor: {visible: false}
+  # External rows accept contributions only. Upstream maintainers own landing and checks.
+  nadir-geoai:
+    github: dmarton42/NADIR_geoai
+    local_name: NADIR_geoai
+    transport: https
+    role: private-external
+    visibility: private
+    external: true
+    verdict_recorder: false
+    security_alerts: false
+    monitor: {visible: false}
+  slovko:
+    github: lang-uk/slovko-website
+    local_name: slovko-website
+    transport: https
+    role: public-external
+    visibility: public
+    external: true
     verdict_recorder: false
     security_alerts: false
     monitor: {visible: false}

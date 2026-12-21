@@ -301,6 +301,31 @@ def _read_host_selector_bytes(selector_path: Path) -> bytes:
     return raw
 
 
+def validate_external_row(key: str, entry: dict[str, Any]) -> None:
+    """Check contribution authority before using a row for dispatch or credentials."""
+    if type(entry.get("external", False)) is not bool:
+        raise ValueError("external must be a boolean")
+    if not entry.get("external"):
+        return
+    visibility = entry.get("visibility")
+    local = entry.get("local_name")
+    slug = entry.get("github")
+    if (
+        not _is_valid_visibility(visibility)
+        or not isinstance(slug, str) or not _is_valid_slug(slug)
+        or slug.lower().endswith(".git")
+        or not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key)
+        or not isinstance(local, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", local)
+        or entry.get("transport", "ssh") not in ("https", "ssh")
+        or entry.get("default", False) is not False
+        or entry.get("security_alerts", False) is not False
+        or entry.get("verdict_recorder", False) is not False
+        or "alternate_github" in entry
+        or entry.get("role", f"{visibility}-external") != f"{visibility}-external"
+    ):
+        raise ValueError("invalid external repository declaration")
+
+
 @cache
 def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
     """Cache registry row types; each reader requires the fields it uses.
@@ -330,6 +355,18 @@ def repository_registry(path: Path) -> dict[str, dict[str, Any]]:
             or type(entry.get("default", False)) is not bool
         ):
             raise ValueError("invalid fleet repository registry")
+
+        validate_external_row(key, entry)
+        if entry.get("external"):
+            if any(
+                other != key and isinstance(row, dict)
+                and str(row.get("local_name", "")).strip().casefold() == entry["local_name"].casefold()
+                for other, row in repos.items()
+            ):
+                raise ValueError("duplicate external checkout name")
+            entry.setdefault("security_alerts", False)
+            entry.setdefault("verdict_recorder", False)
+            entry.setdefault("monitor", {"visible": False})
 
         role = entry.get("role", "")
         if role is not None and not isinstance(role, str):

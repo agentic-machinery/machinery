@@ -207,6 +207,9 @@ def _load_catalog_from_path(path: Path) -> dict:
             or not all(isinstance(key, str) and isinstance(row, dict) for key, row in repos.items())
         ):
             raise ValueError
+        # Sparse workflows can classify destinations without importing the credential module.
+        if any(type(row.get("external", False)) is not bool for row in repos.values()):
+            raise ValueError
         return repos
     except Exception:
         raise PublishBlocked("OPSEC: repository allowlist unavailable; write refused.") from None
@@ -256,6 +259,24 @@ def normalize_repository(value: str, host: str = "github.com") -> str:
     return "unknown"
 
 
+def external_repositories() -> dict[str, dict]:
+    """Profile selection cannot remove contribution restrictions on a packaged destination."""
+    from lu_machinery.common.git_credentials import validate_external_row
+
+    rows = {}
+    packaged = _packaged_catalog()
+    try:
+        catalogs = [packaged] if _catalog_path() == _PACKAGED_CATALOG_PATH else [catalog(), packaged]
+        for declarations in catalogs:
+            for key, row in declarations.items():
+                if row.get("external"):
+                    validate_external_row(key, row)
+                    rows[normalize_repository(row["github"])] = row
+    except (ValueError, OSError):
+        raise PublishBlocked("OPSEC: external repository allowlist unavailable; write refused.") from None
+    return rows
+
+
 def is_private(destination: str) -> bool:
     """Grant the exemption only to a normalized, configured private repository at its active slug.
 
@@ -270,7 +291,8 @@ def is_private(destination: str) -> bool:
         return False
     for key, row in _packaged_catalog().items():
         visibility = row.get("visibility") or ("private" if str(row.get("role", "")).startswith("private-") else None)
-        if visibility != "private" or row.get("default"):
+        # Contributions must pass the public scan even for a private upstream.
+        if visibility != "private" or row.get("default") or row.get("external"):
             continue
         slug = row.get("github")
         if not isinstance(slug, str):

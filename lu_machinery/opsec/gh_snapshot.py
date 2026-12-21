@@ -284,7 +284,7 @@ def parse(argv: list[str], grammar):
     return found, positional
 
 
-def repository(cwd, environment, explicit=None, reader=subprocess.run):
+def repository(cwd, environment, explicit=None, reader=subprocess.run, *, normalize_origin=normalize_repository):
     """Explicit selection wins over GH_REPO, then the unambiguous Git origin."""
     selected = explicit or environment.get("GH_REPO")
     if selected:
@@ -300,7 +300,7 @@ def repository(cwd, environment, explicit=None, reader=subprocess.run):
             timeout=5,
         )
         return (
-            normalize_repository(result.stdout.strip())
+            normalize_origin(result.stdout.strip())
             if result.returncode == 0 and result.stdout.isascii()
             else "unknown"
         )

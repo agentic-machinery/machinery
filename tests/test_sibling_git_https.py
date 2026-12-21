@@ -513,7 +513,7 @@ def test_transport_default_and_invalid_value(tmp_path, monkeypatch):
 
 
 def test_registry_opts_in_exactly_the_private_sibling(https_world, tmp_path, monkeypatch):
-    """Pin the shipped registry: one https entry, and its derived canonical URL."""
+    """Catch transport drift across the shipped registry and incorrect private sibling URLs."""
     real_registry = yaml.safe_load(_REAL_REGISTRY.read_text(encoding="utf-8"))["repos"]
     assert {key for key, body in real_registry.items() if body.get("transport") == "https"} == {
         "infra-private",
@@ -523,6 +523,8 @@ def test_registry_opts_in_exactly_the_private_sibling(https_world, tmp_path, mon
         "mnq-orb",
         "ukrainian-llm-eval",
         "willow",
+        "nadir-geoai",
+        "slovko",
     }
     assert {key: body.get("transport") for key, body in real_registry.items()} == {
         "public": "ssh",
@@ -534,6 +536,8 @@ def test_registry_opts_in_exactly_the_private_sibling(https_world, tmp_path, mon
         "mnq-orb": "https",
         "ukrainian-llm-eval": "https",
         "willow": "https",
+        "nadir-geoai": "https",
+        "slovko": "https",
     }
     shipped = load_fleet_repos()["infra-private"]
     monkeypatch.setattr(sg, "_REGISTRY_PATH", _REAL_REGISTRY)

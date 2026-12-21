@@ -100,3 +100,6 @@ repos:
     merge_queue: false
     checks: []
     pull_request: []
+  # Fleet never lands these contributions or infers upstream workflow requirements.
+  nadir-geoai: {landing: maintainer}
+  slovko: {landing: maintainer}

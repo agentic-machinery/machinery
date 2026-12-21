@@ -154,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
          "requires a regular brief directly in the calling task's artifacts directory."),
         ("prompt", None, "Literal prompt; '-' reads stdin (one source required)"),
         ("effort", None, "Provider effort, e.g. high (default: high for Savant, otherwise provider default)"),
-        ("repo", None, "fleet_repos.yaml key, e.g. machinery (required for read-only --pr; otherwise defaults to public primary)"),
+        ("repo", None, "Fleet registry key, e.g. machinery. Required for read-only --pr, otherwise defaults to public primary. External writes require --owned-path."),
         ("base", "origin/main", "Starting Git ref (default: origin/main)"),
         ("branch", None, "Review source or publish branch; unpinned writes require a remote tip, e.g. codex/fix (default: base)"),
         ("pinned-head", None, "Exact review commit (default: branch or base)"),
@@ -1097,6 +1097,8 @@ def _dispatch(args) -> int:
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
     repo, info = target or git.resolve_repo(args.repo)
     raw_owned_paths = list(args.owned_path or ())
+    if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
+        raise ValueError("external repository writes require --owned-path")
     # The same repository-scoped paths feed advisory binding, bounded admission, the sparse checkout
     # and the task record. Hooks and settlement read them from the record.
     args.owned_path, generated = scope.with_generated_outputs(args.owned_path, info.get("key"))

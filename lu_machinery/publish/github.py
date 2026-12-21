@@ -736,7 +736,7 @@ def _confirm_enqueued(gh_repo, number, head, dest, temp, readers, cwd, environme
     )
 
 
-def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment):
+def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment, *, external_ready=False):
     """Refuse a head the merge-queue keeper would not land on its recorded verdicts (#12020).
 
     An earlier recorder posted ``fleet/cross-family-review`` success after one seat,
@@ -765,7 +765,17 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment):
     from lu_machinery.review.tiers import UNREVIEWED_STATES, classify_pr_files
 
     # The setting is explicit per repository; an absent, ambiguous or non-boolean one is unverifiable.
-    entry = _fleet_catalog_entry(dest, environment)
+    if external_ready:
+        rows = gate._packaged_catalog()
+        active = _fleet_catalog_row(dest, env=environment, repos=_catalog_fleet_repos(rows))
+        if active is None:
+            rows = gate.catalog()
+            active = _fleet_catalog_row(dest, env=environment, repos=_catalog_fleet_repos(rows))
+        if active is None or not active.repo.external:
+            raise gate.PublishBlocked("External PR registry changed during readiness check.")
+        entry = active, {"verdict_recorder": False, **rows[active.repo.key]}
+    else:
+        entry = _fleet_catalog_entry(dest, environment)
     recorder = entry[1].get("verdict_recorder") if entry else None
     if type(recorder) is not bool:
         raise gate.PublishBlocked("OPSEC: merge refused: the repository's verdict_recorder setting is unverifiable.")
@@ -816,6 +826,8 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment):
         )
     if state == NEEDS_SEAT:
         raise gate.PublishBlocked("OPSEC: merge refused: a Ukrainian review seat has not approved this head.")
+    if external_ready and state != "APPROVED":
+        raise gate.PublishBlocked("External PR requires recorded independent approval of its current head.")
     if tier == "trivial" and state in UNREVIEWED_STATES:
         # Trivial needs required CI only (review policy section 2): no review of this head is on record.
         state = "needs-CF"
@@ -1586,6 +1598,7 @@ def _catalog_fleet_repos(raw_catalog=None):
             visibility=visibility,
             alternate_github=alt_slug,
             transfer_complete=transfer_complete,
+            external=row.get("external", False),
         )
     if defaults != 1:
         raise gate.PublishBlocked("OPSEC: repository allowlist malformed; write refused.")
@@ -2899,6 +2912,8 @@ def _transfer_endpoint(value, environment):
     privacy = None
     if isinstance(role, str):
         privacy = "private" if role.startswith("private-") else "public" if role.startswith("public-") else None
+    if row.get("external") or canonical in gate.external_repositories():
+        raise _transfer_refused("External repositories cannot participate in issue transfers")
     if not canonical.startswith("github.com/") or privacy is None:
         raise _transfer_refused(f"the registry row for {alias} has no github.com repository or no public-/private- role")
     repository_name = canonical.split("/", 1)[1]
@@ -3522,6 +3537,8 @@ def _repo_admin_row(verb, key):
     row = repos.get(key)
     if row is None:
         raise _repo_refused(verb, f"{key} is not a repository key in {_FLEET_REPOS}")
+    if row.external or any(gate.normalize_repository(slug) in gate.external_repositories() for slug in row.slugs):
+        raise _repo_refused(verb, "External repository administration is maintainer-owned")
     if not row.has_alternate_slug or row.repository_id is None:
         raise _repo_refused(verb, f"the registry row {key} names no alternate_github and repository_id")
     if verb == "repo-create":
@@ -6397,6 +6414,58 @@ def _read_through_broker(operation, repo, fields, *, paginate, slurp, cwd, env, 
     return subprocess.CompletedProcess(["write_boundary", "call", "github-read"], code, out, err)
 
 
+def _external_target(verb, fields, dest, cwd, environment):
+    """Keep contribution authority on one repository and out of administrative verbs."""
+    rows = gate.external_repositories()
+    if not rows:
+        return None
+    from lu_machinery.opsec.git_push import destination
+
+    target = rows.get(dest)
+    origin = repository(cwd, {k: v for k, v in environment.items() if k != "GH_REPO"}, normalize_origin=destination)
+    if origin in rows and origin != dest:
+        raise gate.PublishBlocked("External checkout cannot publish to another destination.")
+    if target is None:
+        if dest != "unknown" and "github.com/" + dest.split("/", 1)[1] in rows:
+            raise gate.PublishBlocked("External repository requires github.com.")
+        return None
+    if verb == "pr-create":
+        if not fields.get("draft") or ":" in fields["head"] or fields["head"] == fields["base"]:
+            raise gate.PublishBlocked("External PRs must start as drafts from a same-repository branch.")
+    elif verb not in {"pr-ready", "pr-edit", "pr-comment", "issue-comment"} and not (
+        verb == CF_VERDICT_RECORD_VERB and type(fields.get("body")) is CfVerdictRecord
+    ):
+        raise gate.PublishBlocked("External repository operation refused. Only maintainers may merge or enqueue.")
+    if {"milestone", "add_labels", "remove_labels"} & fields.keys():
+        raise gate.PublishBlocked("External repository labels and milestones are maintainer-owned.")
+    return target
+
+
+def _external_ready(dest, number, reader, cwd, environment):
+    """Require the review of record even at Trivial tier and re-read the head after the review reads."""
+    slug = dest.split("/", 1)[1]
+
+    def draft_head():
+        try:
+            pr = _repo_admin_get(reader, f"repos/{slug}/pulls/{number}", cwd, environment)
+            if (not pr or pr["state"] != "open" or pr["draft"] is not True
+                    or type(pr["number"]) is not int or pr["number"] != number):
+                raise ValueError
+            if any(not _same_slug(pr[side]["repo"]["full_name"], slug) for side in ("base", "head")):
+                raise ValueError
+            head = pr["head"]["sha"]
+            if not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{40}", head):
+                raise ValueError
+            return head
+        except (ValueError, KeyError, TypeError):
+            raise gate.PublishBlocked("External PR must be a verifiable open same-repository draft.") from None
+
+    head = draft_head()
+    _refuse_incomplete_seats(dest, number, head, reader, cwd, environment, external_ready=True)
+    if draft_head() != head:
+        raise gate.PublishBlocked("External PR head moved during review verification.")
+
+
 @github_client.rate_limited_command
 def publish(
     verb: str,
@@ -6456,6 +6525,7 @@ def publish(
     if dest != "unknown":
         environment["GH_HOST"] = dest.split("/", 1)[0]
     gh_repo = dest.split("/", 1)[1] if dest != "unknown" else ""
+    external = _external_target(verb, fields, dest, cwd, environment)
     if verb == "repo-fork" and (
         environment["GH_HOST"] != "github.com" or any(part in {".", ".."} for part in gh_repo.split("/"))
     ):
@@ -6728,7 +6798,7 @@ def publish(
                     readiness_runner, dest, gh_repo, fields["milestone"], cwd, environment,
                     injected=runner is not None,
                 )
-            elif "body" in fields:
+            elif "body" in fields and not external:
                 pr_milestone = _resolve_linked_issue_milestone(
                     readiness_runner, dest, gh_repo, fields["body"], cwd, environment,
                     injected=runner is not None, issue_cache=issue_cache,
@@ -7104,6 +7174,8 @@ def publish(
                 recovery.consume(path, dest, number, head, action, evidence)
             elif verb == "run-rerun":
                 argv.append("--failed")
+        if external and verb == "pr-ready":
+            _external_ready(dest, fields["number"], readiness_runner, cwd, environment)
         applying_milestone = pr_milestone is not None
         capture_created = parent_epic is not None or applying_milestone
         result = subprocess.CompletedProcess(argv, 0, "" if text else b"", "" if text else b"") if already_queued else _send(
