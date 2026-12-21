@@ -2077,6 +2077,9 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
         "❯ draft with unicode prompt\n  ctx: 200K/1000K (20%)",
         f"{rule}\n❯ \n  second line of multiline draft\n{rule}\n  ctx: 200K/1000K (20%)",
         f"{rule}\n❯ \n\n  third line after blank newline\n{rule}\n  ctx: 200K/1000K (20%)",
+        f"{rule}\n❯ \n{rule}\n  more draft text after divider\n{rule}\n  ctx: 200K/1000K (20%)",
+        f"{rule}\n❯ first line of draft\n{rule}\n>\n{rule}\n  ctx: 200K/1000K (20%)",
+        f"{rule}\n❯ draft line 1\n" + "\n".join(f"  line {n}" for n in range(2, 16)) + f"\n{rule}\n>\n{rule}\n  ctx: 200K/1000K (20%)",
         f"{rule}\n❯ first line of draft\n>\n{rule}\n  ctx: 200K/1000K (20%)",
         ">\n  unbordered multiline continuation\n  ctx: 200K/1000K (20%)",
         "plain output with no prompt line\n  ctx: 200K/1000K (20%)",
@@ -2085,6 +2088,10 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
         h.pane("cto").text = pane_text
         h.advance(5)
         h.tick("cto")
+        assert h.state["cto"]["inbox_wake"]["idle"] is False
+        assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+        h.advance(5)
+        h.tick("cto")  # two consecutive ticks on the draft shape still emit zero send-keys
         assert h.state["cto"]["inbox_wake"]["idle"] is False
         assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
         h.pane("cto").text = f"{rule}\n❯ \n{rule}\n  ctx: 200K/1000K (20%)\n\n"

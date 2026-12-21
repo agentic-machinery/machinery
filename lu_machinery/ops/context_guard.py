@@ -144,10 +144,12 @@ AGENT_COMMANDS = {"claude": "claude", "codex": "codex"}
 CLAUDE_PCT_RE = re.compile(r"ctx: ([0-9.]+)K/([0-9.]+)K \((\d+)%\)")
 CODEX_PCT_RE = re.compile(r"Context (\d+)% used")
 CLAUDE_BUSY_RE = re.compile(r"esc to interrupt|ing… \(")
-# An idle Claude Code input prompt line (`>` or `❯`) and its box border rules (`─`/`━`/`═`).
+# An idle Claude Code input prompt line (`>` or `❯`) and box border/divider rules (`─`/`━`/`═`).
 # Alternation (rather than a non-ASCII character class) avoids Semgrep's parser issue.
 CLAUDE_PROMPT_LINE_RE = re.compile(r"^\s*(?:>|❯)(.*)$")
-CLAUDE_RULE_LINE_RE = re.compile(r"^\s*(?:─|━|═){10,}\s*$")
+CLAUDE_BORDERED_PROMPT_RE = re.compile(r"^\s*❯\s*$")
+CLAUDE_RULE_LINE_RE = re.compile(r"^(?:─|━|═){10,}\s*$")
+CLAUDE_DIVIDER_LINE_RE = re.compile(r"^\s*(?:─|━|═){3,}\s*$")
 # A response line, optionally behind the CLI's response bullet. The guard's own
 # prompt quotes the token mid-sentence, so its echo never starts a line with it.
 # Alternation, not a class of these marks: a class makes Semgrep's redos analyzer
@@ -1003,17 +1005,42 @@ class Guard:
         if CLAUDE_BUSY_RE.search(tail_8) is not None or any(marker in tail_8 for marker in EXIT_DIALOG):
             return False
         tail_lines = lines[-12:]
+        offset = len(lines) - len(tail_lines)
+        divider_indices = [i for i, line in enumerate(tail_lines) if CLAUDE_DIVIDER_LINE_RE.match(line) is not None]
+        if divider_indices:
+            # Bordered Claude Code input box: defer whenever boundaries are ambiguous or span more than one row.
+            if len(divider_indices) != 2:
+                return False
+            top_rule, bottom_rule = divider_indices
+            if bottom_rule != top_rule + 2:
+                return False
+            top_line, bottom_line = tail_lines[top_rule], tail_lines[bottom_rule]
+            if (
+                CLAUDE_RULE_LINE_RE.match(top_line) is None
+                or top_line.rstrip() != bottom_line.rstrip()
+                or len(tail_lines) - 1 - bottom_rule > 4
+            ):
+                return False
+            if CLAUDE_BORDERED_PROMPT_RE.match(tail_lines[top_rule + 1]) is None:
+                return False
+            if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[bottom_rule + 1 :]):
+                return False
+            # Defer if an earlier rule in the capture already opens a bordered prompt (tall draft scrolled top border).
+            prefix_end = offset + top_rule
+            for idx in range(prefix_end - 1):
+                if (
+                    CLAUDE_RULE_LINE_RE.match(lines[idx]) is not None
+                    and CLAUDE_PROMPT_LINE_RE.match(lines[idx + 1]) is not None
+                ):
+                    return False
+            return True
         for idx in range(len(tail_lines) - 1, -1, -1):
             match = CLAUDE_PROMPT_LINE_RE.match(tail_lines[idx])
             if match is None:
                 continue
             if match.group(1).strip() != "" or idx + 1 >= len(tail_lines):
                 return False
-            has_top_rule = idx > 0 and CLAUDE_RULE_LINE_RE.match(tail_lines[idx - 1]) is not None
-            next_line = tail_lines[idx + 1]
-            if has_top_rule:
-                return CLAUDE_RULE_LINE_RE.match(next_line) is not None
-            return CLAUDE_PCT_RE.search(next_line) is not None
+            return CLAUDE_PCT_RE.search(tail_lines[idx + 1]) is not None
         return False
 
     @staticmethod
