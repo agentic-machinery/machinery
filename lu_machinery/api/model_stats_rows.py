@@ -2083,7 +2083,7 @@ def _outcome_lines(path: Path, counts: Counter[str]) -> list[dict[str, Any]]:
 
 
 class OutcomeConflict(ValueError):
-    """The finding already has another label: a finding takes one label."""
+    """The finding already has another label, or a different or absent ``finding_class`` than requested."""
 
 
 def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str, Any]],
@@ -2091,8 +2091,9 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
     """Append, under ``rows.lock``, each entry the outcome ledger does not hold yet; the count added.
 
     A label line is one per (review task, repository, PR, finding, head, started_at), the repository by its identity
-    across a transfer: the same label again adds nothing and keeps the first line and its evidence, and another label
-    raises OutcomeConflict before anything is written. A label that release 0.1.84 does not admit also appends an
+    across a transfer: the same label again adds nothing and keeps the first line and its evidence (omitting
+    ``finding_class`` on a retry is a no-op), while another label — or the same label with an added or different
+    ``finding_class`` — raises OutcomeConflict before anything is written. A label that release 0.1.84 does not admit also appends an
     occupying line bound to that same head and start, with no reviewer. That writer then refuses a different label
     for the run and attributes none; the line is not an outcome. An unbound line would share one legacy key across
     runs, so a later run of the same finding would not be protected.
