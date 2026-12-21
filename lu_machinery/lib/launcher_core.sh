@@ -139,8 +139,7 @@ Options:
   -h, --help                 Show this help and exit.
   --model MODEL              Provider model. Claude driver default: claude-opus-5-5[1m].
                              Gemini default: ${LC_GEMINI_DRIVER_MODEL} (only certified driver id).
-                             Claude interactive: omit to use
-                             the project settings model.
+                             Claude interactive default: claude-opus-5-5.
   --effort LEVEL             Session effort when supported (Claude Code/AGY --effort).
                              Gemini selects the matching model
                              variant; its driver requires medium and forbids forwarded
@@ -162,8 +161,7 @@ Environment:
   LU_RULES_SEAT              Rules core seat: core or content (default: content for a
                              curriculum driver lane, else core). Exported to the session.
   LAUNCHER_MODEL             Default model when --model is omitted (Claude driver:
-                             claude-opus-5-5[1m]; empty
-                             for Claude interactive = the project settings model).
+                             claude-opus-5-5[1m]; interactive: claude-opus-5-5).
   LAUNCHER_EFFORT            Default effort when --effort is omitted (Claude driver: high;
                              empty for Claude interactive = last session).
   LAUNCHER_HARNESS           Default harness when --harness is omitted.
@@ -546,12 +544,13 @@ launcher_defaults() {
   case "$LC_PROVIDER" in
     claude)
       # Driver seats the orchestrator on Opus 5.5 with the 1M window (operator
-      # 2026-09-22); effort defaults to high below. Interactive leaves model to
-      # project settings and effort to the session selection.
+      # 2026-09-22); effort defaults to high below. Interactive pins Opus 5.5 too,
+      # so a resumed session or saved setting cannot select a retired model
+      # (#2643), and leaves effort to the session selection.
       if [ "$LC_MODE" = driver ]; then
         LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5[1m]}"
       else
-        LC_MODEL="${LAUNCHER_MODEL:-}"
+        LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5}"
       fi
       LC_HARNESS="${LAUNCHER_HARNESS:-claude-code}"
       ;;
@@ -725,9 +724,11 @@ launcher_parse() {
 }
 
 launcher_normalize_model() {
-  # Claude omits --model unless asked (interactive and driver). Short aliases
-  # normalize to roster identifiers when a model is provided.
-  case "$LC_PROVIDER:$LC_MODEL" in
+  # Short aliases normalize to roster identifiers. Claude Code ignores alias
+  # case, accepts a [1m] suffix, and runs opusplan's execution turns on Sonnet.
+  case "$LC_PROVIDER:${LC_MODEL,,}" in
+    claude:sonnet\[*|claude:opusplan*) LC_MODEL='claude-sonnet-5-5' ;;
+    claude:default) LC_MODEL='claude-opus-5-5' ;;
     claude:fable) LC_MODEL='claude-fable-5-1' ;;
     claude:fable-5) LC_MODEL='claude-fable-5' ;;
     claude:sonnet) LC_MODEL='claude-sonnet-5-5' ;;

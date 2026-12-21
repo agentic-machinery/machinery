@@ -225,6 +225,16 @@ def test_every_security_path_class_is_refused(path):
 
 
 @pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize("model", [HAIKU, "haiku", "Haiku[1m]"])
+def test_adapter_holds_a_native_haiku_alias_to_the_helper_gate(tmp_path, model):
+    """#2643 defect class: the runtime checks the caller's spelling, not the model that spelling runs."""
+    with pytest.raises(admission.MechanicalAdmissionRefused, match="catalog-eligible"):
+        claude.ClaudeAdapter().build_invocation(
+            prompt="Inspect the code", mode="read-only", cwd=tmp_path, model=model, task_id=None, session_id=None,
+            tool_config={})
+
+
+@pytest.mark.usefixtures('configured_roots')
 def test_resolved_substitution_cannot_bypass_gate():
     with pytest.raises(admission.MechanicalAdmissionRefused, match="catalog-eligible"):
         resolve_and_admit(("claude",), mode="read-only", model="claude-opus-5-5",

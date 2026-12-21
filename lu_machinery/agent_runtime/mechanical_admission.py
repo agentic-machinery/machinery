@@ -25,6 +25,14 @@ class MechanicalAdmissionRefused(ValueError):
     """A mechanical-only model was requested outside its catalog authority."""
 
 
+def _concrete_pin(model: str) -> str:
+    """The model a native Claude alias (``haiku``, ``Haiku[1m]``) runs, else ``model`` itself."""
+    from lu_machinery.agent_runtime.model_pause import _NATIVE_CLAUDE_ALIASES, _newest_claude
+
+    alias = model.strip().casefold().split("[", 1)[0].strip()
+    return (_newest_claude(alias) if alias in _NATIVE_CLAUDE_ALIASES else None) or model
+
+
 def is_opaque_readonly_recon(
     models: Iterable[str | None], *, mode: str, task_family: str | None, task_role: str | None,
 ) -> bool:
@@ -61,7 +69,7 @@ def refuse_mechanical_task(
     security and explicit Ukrainian language work stay excluded.
     Identity and eligible task families come from catalog roles, never model ids.
     """
-    pins = tuple(model for model in models if model)
+    pins = tuple(_concrete_pin(model) for model in models if model)
     if not pins:
         return
     catalog = load_model_catalog()

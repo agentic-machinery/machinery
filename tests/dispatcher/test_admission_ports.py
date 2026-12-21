@@ -595,6 +595,25 @@ def test_pause_lifts_by_itself_after_until(headroom_box):
     assert headroom_box.dispatch() == 0
 
 
+def _commit(repo):
+    for args in (("add", "uv.lock"), ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x")):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, timeout=10)
+
+
+def _helper_repo(box, monkeypatch):
+    """A public repository whose planned worktree does not exist yet and starts at its one commit."""
+    box.policy({})
+    repo = box.root / "repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text("version = 1\n")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=10)
+    _commit(repo)
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=10).strip()
+    monkeypatch.setattr(git, "resolve_repo", lambda *_a: (repo, {"key": "public", "github": "example/repo"}))
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (repo / "planned", "fixture", head))
+    return repo
+
+
 _HELPER_WRITE = ("--mode", "workspace-write", "--worktree", "--owned-path", "uv.lock")
 
 
@@ -612,6 +631,8 @@ _HELPER_WRITE = ("--mode", "workspace-write", "--worktree", "--owned-path", "uv.
     pytest.param(("--review-profile", "code", "--risk", "low"), "holds no review", id="review"),
     pytest.param((*_HELPER_WRITE, "--research-task-family", "routine_mechanical", "--research-role", "implementation"),
                  None, id="routine-mechanical"),
+    pytest.param(("--owned-path", "uv.lock", "--research-task-family", "routine_mechanical"), None,
+                 id="routine-mechanical-read"),
     pytest.param(("--owned-path", "uv.lock", "--research-task-family", "mechanical_classification", "--research-role",
                   "classification", "--verify-command", "true"), None, id="classification"),
     pytest.param((*_HELPER_WRITE, "--research-task-family", "bounded_implementation", "--research-role",
@@ -621,20 +642,41 @@ _HELPER_WRITE = ("--mode", "workspace-write", "--worktree", "--owned-path", "uv.
 ])
 def test_dispatch_admits_haiku_for_typed_helper_work_only(headroom_box, monkeypatch, capsys, model, flags, refusal):
     """#2643: dispatch launched Haiku for untyped work because the helper-only gate was never called there."""
-    box = headroom_box
-    box.policy({})
-    repo = box.root / "repo"
-    repo.mkdir()
-    (repo / "uv.lock").write_text("version = 1\n")
-    for args in (("init", "-q"), ("add", "uv.lock"),
-                 ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "base")):
-        subprocess.run(["git", "-C", str(repo), *args], check=True, timeout=10)
-    monkeypatch.setattr(git, "resolve_repo", lambda *_a: (repo, {"key": "public", "github": "example/repo"}))
-    result = box.dispatch(*flags, "--dry-run", agent="claude", model=model)
+    _helper_repo(headroom_box, monkeypatch)
+    result = headroom_box.dispatch(*flags, "--dry-run", agent="claude", model=model)
     output = capsys.readouterr()
     assert result == (0 if refusal is None else 2), output.err
     assert refusal is None or refusal in output.err
-    assert box.launches == [] or refusal is None
+    assert headroom_box.launches == [] or refusal is None
+
+
+def test_an_advisor_envelope_does_not_widen_what_haiku_may_do(headroom_box, monkeypatch, capsys):
+    """#2643 defect class: a valid envelope admits a helper-only model to an excluded role."""
+    from lu_machinery.dispatcher import checks
+
+    _helper_repo(headroom_box, monkeypatch)
+    envelope = SimpleNamespace(owned_paths=["uv.lock"], state_record=lambda *_a, **_k: {})
+    monkeypatch.setattr(checks.advisory, "load_envelope", lambda *_a, **_k: envelope)
+    flags = ("--owned-path", "uv.lock", "--research-task-family", "mechanical_classification", "--advisory-task", "envelope")
+    assert headroom_box.dispatch(*flags, "--research-role", "driver", "--dry-run", agent="claude", model="haiku") == 2
+    assert "MECHANICAL_TASK_REFUSED" in capsys.readouterr().err
+    assert headroom_box.dispatch(
+        *flags, "--research-role", "classification", "--dry-run", agent="claude", model="haiku") == 0
+
+
+def test_helper_content_is_read_from_the_commit_the_task_starts_at(headroom_box, monkeypatch, capsys):
+    """#2643 defect class: the gate reads the primary checkout while Haiku runs on another commit."""
+    repo = _helper_repo(headroom_box, monkeypatch)
+    (repo / "uv.lock").write_text("назва = 1\n")
+    _commit(repo)
+    start = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=10).strip()
+    subprocess.run(["git", "-C", str(repo), "reset", "-q", "--hard", "HEAD~1"], check=True, timeout=10)
+    flags = (*_HELPER_WRITE, "--research-task-family", "routine_mechanical", "--dry-run")
+    assert headroom_box.dispatch(*flags, agent="claude", model="haiku") == 0
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (repo / "planned", "fixture", start))
+    capsys.readouterr()
+    assert headroom_box.dispatch(*flags, agent="claude", model="haiku") == 2
+    assert "without Cyrillic" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("defect", [None, "missing_pair", "trial_pair", "input", "head", "role", "label", "write"])

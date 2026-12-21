@@ -43,7 +43,7 @@ def _write_task_record(tasks_dir: Path, task_id: str, **overrides: Any) -> Path:
         "status": "running",
         "mode": "workspace-write",
         "agent": "claude",
-        "model": "claude-haiku-5-5",
+        "model": "claude-opus-5-5",
         "effort": "high",
         "claude_account": "a",
         "repo": "machinery",

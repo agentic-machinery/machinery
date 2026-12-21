@@ -1484,6 +1484,8 @@ def _dispatch(args) -> int:
                 )
     if args.pinned_head and not re.fullmatch(r"[0-9a-fA-F]{40}", args.pinned_head):
         raise ValueError("pinned head must be a full commit SHA")
+    with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+        helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
     takeover_base = None
     if placed:
         from lu_machinery.dispatcher import agy_sandbox
@@ -1643,9 +1645,9 @@ def _dispatch(args) -> int:
                   args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
                   args.subject_family))
     # A read-only review resolves its subjects from owned paths, and a bounded or advisory task has them sealed
-    # by its envelope; any other read-only task cannot write them, so owned paths there mean the mode was
+    # by its envelope or helper admission; any other read-only task cannot write them, so owned paths there mean the mode was
     # forgotten (#12141).
-    if args.mode == "read-only" and args.owned_path and not (review or binding or advisory_fields):
+    if args.mode == "read-only" and args.owned_path and not (review or binding or advisory_fields or helper_admitted):
         raise ValueError("--owned-path on a read-only task that is not a review: a task that writes needs "
                          "--mode workspace-write; owned paths on a read-only task only name a review's subjects")
     if args.subject_seat or args.subject_family or (args.mode == "read-only" and args.owned_path):

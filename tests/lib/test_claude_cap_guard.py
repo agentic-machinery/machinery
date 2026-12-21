@@ -326,7 +326,7 @@ def test_explicit_driver_opus_is_admitted(name, lane, via_env, launch_with_usage
 
 @pytest.mark.rules_core_absent
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh", "start-claude-cto.sh"))
-@pytest.mark.parametrize("model", ("sonnet", "claude-sonnet-5-5"))
+@pytest.mark.parametrize("model", ("sonnet", "claude-sonnet-5-5", "Sonnet[1m]", "opusplan"))
 @pytest.mark.parametrize("via_env", (False, True))
 def test_retired_sonnet_never_launches(name, model, via_env, launch_with_usage) -> None:
     """#2643 defect class: a launcher alias or environment pin still starts retired Sonnet."""

@@ -13,7 +13,7 @@ import yaml
 
 from lu_machinery.agent_runtime import bounded_advisory as advisory
 from lu_machinery.agent_runtime.mechanical_admission import MechanicalAdmissionRefused, refuse_mechanical_task
-from lu_machinery.agent_runtime.retired_seat_admission import worktree_trees
+from lu_machinery.agent_runtime.retired_seat_admission import CommitTree, worktree_trees
 from lu_machinery.ai_agent_bridge.routing_guard import (
     SAVANT_MODEL,
     SAVANT_PROVIDER,
@@ -337,9 +337,7 @@ def advisory_binding(args, prompt: bytes) -> tuple[dict, str, str]:
 
 
 def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
-    """Apply the bounded-worker and helper-only policy before creating a worktree or starting a provider."""
-    from lu_machinery.dispatcher.admission import review_typed
-
+    """Apply the legacy bounded-worker policy before creating a worktree or starting a provider."""
     try:
         model = canonical_model_id(_normalize_native_claude_alias(args.agent, model))
         requirement = advisory.bounded_requirement(
@@ -350,13 +348,6 @@ def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
         if task is not None and (not task.strip() or task.strip() == args.task_id or requirement is None):
             raise advisory.AdvisoryRefused(advisory.FLAG_CONFLICT, "--advisory-task must name another task for a bounded worker")
         if requirement is None:
-            # A helper-only model has no default work: unclassified and excluded tasks stop here (#2643).
-            refuse_mechanical_task(
-                (model,), mode=args.mode, task_family=args.research_task_family, task_role=args.research_role,
-                paths=[*args.owned_path, *args.research_owned_path], review=review_typed(vars(args)) or bool(args.risk),
-                language_lane=bool(args.language_lane), research_track=args.research_track,
-                task_prompt=prompt.decode("utf-8", "surrogateescape"), trees=lambda: worktree_trees(repo),
-            )
             return {}
         bound, prompt_sha, binding = advisory_binding(args, prompt)
         if task is None:
@@ -376,8 +367,33 @@ def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
         return {"advisory_envelope": envelope.state_record(
             requirement, args=bound, prompt_sha256=prompt_sha, repo_root=repo, execution=None,
         )}
-    except (advisory.AdvisoryRefused, MechanicalAdmissionRefused) as exc:
+    except advisory.AdvisoryRefused as exc:
         raise ValueError(str(exc)) from None
+
+
+def check_helper_admission(args, model: str, repo: Path, worktree: Path, start: str, prompt: bytes) -> bool:
+    """Whether ``model`` is a helper-only model, admitted for this typed task (#2643).
+
+    A helper-only model has no default work, and neither a driver brief nor an advisor envelope widens what it
+    may do. Owned content is read where the task will run: the reused worktree, or the planned start commit.
+    """
+    from lu_machinery.dispatcher.admission import review_typed
+
+    catalog = load_model_catalog()
+    identity = canonical_model_id(_normalize_native_claude_alias(args.agent, model), catalog)
+    if identity is None or "mechanical_only" not in catalog["models"][identity]["roles"]:
+        return False
+    try:
+        refuse_mechanical_task(
+            (identity,), mode=args.mode, task_family=args.research_task_family, task_role=args.research_role,
+            paths=[*args.owned_path, *args.research_owned_path], review=review_typed(vars(args)) or bool(args.risk),
+            language_lane=bool(args.language_lane), research_track=args.research_track,
+            task_prompt=prompt.decode("utf-8", "surrogateescape"),
+            trees=lambda: worktree_trees(worktree) if worktree.is_dir() else [CommitTree(repo, start)],
+        )
+    except MechanicalAdmissionRefused as exc:
+        raise ValueError(str(exc)) from None
+    return True
 
 
 def check_advisory_role(args, agent: str, model: str) -> dict:

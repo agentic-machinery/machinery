@@ -342,12 +342,12 @@ author's family is excluded and both remaining members approve; a proposal by an
 no member's family needs two members; a split goes to the operator. Council membership is
 approval authority only: it changes no review ladder, reviewer exclusion or routing row.
 
-**Claude interactive default: Opus 5.5 from project settings (#2643):**
+**Claude interactive default: Opus 5.5 (#2643):**
 
 - **Routine interactive sessions**: the product repository's `agents_extensions/shared/settings.json`
   sets `model: claude-opus-5-5`. Interactive
-  `start-claude.sh` injects no model unless explicitly requested; settings and
-  resumed-session model resolution remain Claude Code's responsibility.
+  `start-claude.sh` passes `--model claude-opus-5-5` unless another model is requested, so a
+  resumed session or saved setting cannot select a retired model.
   An explicit interactive `--model opus` is admitted below the 99% weekly stop.
   The settings do not select a default `agent`. Choose a named
   agent explicitly for its reserved seat; stream launchers select their driver agent.

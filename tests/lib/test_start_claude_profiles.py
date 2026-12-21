@@ -41,12 +41,13 @@ def _stub_claude(tmp_path: Path) -> Path:
     return bin_dir
 
 
-def test_claude_interactive_keeps_tui_model_unless_explicit() -> None:
+def test_claude_interactive_pins_opus_unless_explicit() -> None:
+    """#2643 defect class: an omitted model lets a resumed session or saved setting start retired Sonnet."""
     default = run_launcher("start-claude.sh")
     fable = run_launcher("start-claude.sh", "--model", "fable")
     assert default.returncode == 0
     assert fable.returncode == 0
-    assert "would exec claude --model" not in default.stdout
+    assert "would exec claude --model claude-opus-5-5" in default.stdout
     assert "--effort" not in default.stdout
     assert "would exec claude " in default.stdout
     assert "would exec claude --model claude-fable-5-1" in fable.stdout
@@ -58,8 +59,7 @@ def test_claude_interactive_keeps_tui_model_unless_explicit() -> None:
 def test_claude_interactive_injects_effort_when_explicit() -> None:
     result = run_launcher("start-claude.sh", "--effort", "high")
     assert result.returncode == 0, result.stderr
-    assert "would exec claude --effort high" in result.stdout
-    assert "would exec claude --model" not in result.stdout
+    assert "would exec claude --model claude-opus-5-5 --effort high" in result.stdout
 
     both = run_launcher("start-claude.sh", "--model", "fable", "--effort", "xhigh")
     assert both.returncode == 0, both.stderr
