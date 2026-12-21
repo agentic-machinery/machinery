@@ -71,6 +71,13 @@ the owner the way your harness file says ([Claude](claude.md), [Codex](codex.md)
    that path before starting other work. Before going quiet, queue long work on every
    pool on the same terms. Name blockers and report caps that idle a pool as defects.
    Verify starts from live evidence.
+   **Placement.** Before every dispatch read both servers' `load_1m`, `cpus` and memory
+   (`/api/telemetry/v1/servers`) and live workers per server (`/api/fleet/workers/v1`). Omit
+   `--server`: the dispatcher prefers an eligible peer and refuses an overloaded one. Pin a host only
+   when the job needs it and name the reason in the brief; main-only today are orchestrator turns,
+   `--branch`/`--pr` takeovers, private-repository work and host operations on main. Never copy
+   `--server` from an old task's options. Start heavy workers (site builds, test suites) at least
+   90 seconds apart, and only while the target host's `load_1m` is below its `cpus` (unknown: wait).
 6. **Residuals.** Quote open-issue and residual counts from `gh`. Take duplicates, issues
    already fixed and issues without a stream epic from `/api/issues/upkeep`. Check its
    `generated_at`: an old reading gives leads to verify, never counts. Dispatch a ready item

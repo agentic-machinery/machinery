@@ -233,6 +233,13 @@ The owner's rules for the CTO seat's briefs and dispatches. Lanes follow them to
 - Run every dispatch through the scratch table helper. It builds each `dispatch.py dispatch` argv from a
   table and logs stdout and stderr per task. Grep the log for `run_nonce=`, `SUBSTITUTE` and
   `queued behind`, and record the actual substituted identity.
+- Before every dispatch read both servers' `load_1m`, `cpus` and memory (`/api/telemetry/v1/servers`) and
+  live workers per server (`/api/fleet/workers/v1`). Omit `--server`: the dispatcher prefers an eligible
+  peer and refuses an overloaded one (`lu_machinery/dispatcher/placement.py`). Pin a host only when the job
+  needs it and name the reason in the brief; main-only today are orchestrator turns, `--branch`/`--pr`
+  takeovers, private-repository work and host operations on main. Never copy `--server` from an old task's
+  options. Start heavy workers (site builds, test suites) at least 90 seconds apart, and only while the
+  target host's `load_1m` is below its `cpus` (unknown: wait).
 - Omit `--claude-account` and `--codex-account` unless a current order names an exception; then also pass
   `--account-reason`. Unpinned, the dispatcher runs on the eligible account furthest behind pace
   (`lu_machinery/dispatcher/pool_pace.py`) and records its inputs as the task's `account_choice`. When
