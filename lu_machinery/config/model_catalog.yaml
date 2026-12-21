@@ -82,10 +82,7 @@ policy:
       Wave 1 CF SCORECARD 2026-08-23 (operator/CTO GO, provisional): letter grades
       are advisory labels on existing quality_tiers — not a parallel ranking and
       not a reviewed_on refresh. Retired claude-fable-5 historical grade S+ (frontier_authority).
-      Fable 5.1 is parked: not routed by default, explicit pin only;
-      reintroduction or a successor model is an operator decision (OO-58, #11327).
-      Operator decision 2026-10-21: explicit pin only, never routed or selected
-      by a resolver, substitution or ladder; no advisory, approval or review role.
+      All Fable models are retired, including explicit pins.
       gpt-5.6-sol = A / hard advisory (frontier_authority). grok-4.7/4.6 ≥B, NOT C
       (keep frontier_practical; do not demote). Retired Kimi historical scorecard:
       strong root-cause / densest useful CI nits. AGY gemini-3.7-flash-high = fast
@@ -129,7 +126,7 @@ review_scheduler:
   # model's catalog `roles`. A review, critique or approval of record (delegate
   # review dispatch, bridge review, recorded verdict) needs a `review` role; an
   # ACP ask, consult or discussion needs a `review` or `consult` role. A model
-  # holding only coding or orchestration roles (claude-fable-5-1) is refused
+  # holding only coding or orchestration roles (claude-sonnet-5-6) is refused
   # on every seat and transport; a retired model holds no role.
   activity_roles:
     review:
@@ -162,7 +159,7 @@ review_scheduler:
   lesson_content_paths:
     kube-dojo/kube-dojo.github.io: ["src/content/docs/**", "src/data/daily/**"]
   # Operator decisions 2026-10-02 (#9538), 2026-10-05 (#9769): a listed risk is
-  # performed only by these models, on any catalogued review route (Opus 5.5
+  # performed only by these models, on any catalogued review route (Opus 5.6
   # natively; no Claude model through Cursor, #10464). This is an eligibility gate: ladders, explicit
   # pins, custom ladders and delegate review admission all apply it.
   # At critical risk, the resolver and admission require critical_review.
@@ -428,7 +425,7 @@ models:
     weaknesses: [not_independent_from_openai_authors, four_times_sol_price, review_qualification_pending]
     notes: >-
       Project decision ASTRA63-COUNCIL-1211 (2026-12-11, #2542): GPT-6.3 Astra is the
-      OpenAI advisor, approval-council member (with claude-opus-5-5 and
+      OpenAI advisor, approval-council member (with claude-opus-5-6 and
       gemini-4-neon-high), and model for tough problems and design work. Operator
       decision ASTRA-WRITER-1212 (2026-12-12, #2630) adds workspace-write for complex
       or accountable coding and content writing. GPT-6.2 Sol keeps everyday coding,
@@ -453,7 +450,7 @@ models:
     family: openai
     tier: frontier_authority
     lifecycle: active
-    # Request-only (operator 2026-11-17), like claude-fable-5-2: no seat, ladder,
+    # Request-only (operator 2026-11-17), explicit pin only: no seat, ladder,
     # endpoint, council, substitution or default routes it. Its one role is outside
     # review_scheduler.activity_roles, so it holds no review, advisory, approval or
     # implementation role and is never a review of record. Effort high only; xhigh
@@ -465,7 +462,7 @@ models:
     strengths: [frontier_technical_judgment, security_review_depth]
     weaknesses: [not_independent_from_openai_authors, four_times_sol_price, review_qualification_pending]
     notes: >-
-      Operator orders 2026-11-17: Astra 6.2 joins the Fable 5.2 pin-only tier and
+      Operator orders 2026-11-17: Astra 6.2 is request-only and
       stays request-only; its use is security review. Extra pinned read-only
       reviewer on a security-sensitive PR: dispatch --agent codex --model
       gpt-6.2-astra --effort high --mode read-only --base <head sha>. Its findings
@@ -634,8 +631,8 @@ models:
     family: anthropic
     tier: frontier_authority
     lifecycle: retired
-    replaced_by: claude-fable-5-1
-    roles: [architecture, critical_review, long_horizon_coding]
+    replaced_by: claude-opus-5-6
+    roles: [historical_record_resolution]
     transports: []
     strengths: [highest_anthropic_capability, long_horizon_work]
     weaknesses: [stricter_refusal_surface, cursor_fallback_no_zdr]
@@ -647,62 +644,50 @@ models:
   claude-fable-5-1:
     family: anthropic
     tier: frontier_authority
-    lifecycle: active
-    # #9583: no architecture/advisory or review role; launchable model only.
-    # Historical alias retained; explicit pins use only the native Claude CLI.
+    lifecycle: retired
+    replaced_by: claude-opus-5-6
     aliases: [claude-fable-5-1-thinking-high]
-    roles: [long_horizon_coding, orchestration]
-    transports: [native_claude]
+    roles: [historical_record_resolution]
+    transports: []
     strengths: [highest_anthropic_capability, long_horizon_work, always_on_thinking]
     weaknesses: [stricter_refusal_surface, cursor_fallback_no_zdr]
-    notes: >-
-      Fable 5.1 is parked for explicit pins only. No resolver, substitution or
-      ladder selects it (operator decision 2026-10-21). Fable 5.1 holds no
-      advisory, approval, review or critique role (#9583). Opus 5.5 /
-      GPT-6.3 Astra advise (council with Neon High, #2391, #2542); Opus 5.5 /
-      Sol 6.2 / Neon High review. It succeeds claude-fable-5 as a launchable Claude
-      model only. Thinking is always on (never send
-      thinking: disabled). Effort decision topology (operator 2026-09-09): default
-      high (API default; start here — do not port Opus/xhigh habits); medium/low
-      for routine interactive work (low often beats prior-gen xhigh/max; medium
-      ≈ Fable 5 cheaper); xhigh for hard multi-file or long autonomous turns;
-      max almost never. Long deliverables stay at high unless a
-      measured quality gain says otherwise; at xhigh/max leave output-budget room.
-      Quirks: high+ on simple tasks over-gathers (lower effort, do not prompt
-      around it); low searches less (bump for retrieval-heavy named products);
-      effort does not shorten visible output. Keep verification scaffolding —
-      the Opus 5 guidance to delete it does not apply. claude-fable-5 is retired
-      with no executable routes; historical attribution remains unchanged. Full prose:
-      agents_extensions/shared/rules/fleet-shared-doctrine.md § Effort.
     sources:
       - https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-fable-5-1
   claude-fable-5-2:
     family: anthropic
     tier: frontier_authority
-    lifecycle: active
-    # #9583: no architecture/advisory or review role; launchable model only.
-    # Explicit pin only (C-4965); no resolver, ladder or default routes it.
-    roles: [long_horizon_coding, orchestration]
-    transports: [native_claude]
+    lifecycle: retired
+    replaced_by: claude-opus-5-6
+    roles: [historical_record_resolution]
+    transports: []
     strengths: [long_horizon_work, always_on_thinking]
     weaknesses: [no_zero_data_retention, forced_tool_choice_unsupported]
-    notes: >-
-      Operator order C-4965 (2026-11-09): Fable 5.2 is prepared for use by explicit
-      pin only and is not routed by default until the operator decides after
-      evaluation. Probe 2026-11-09 (Claude Code 2.1.321, account a):
-      claude -p --model claude-fable-5-2 succeeded with modelUsage key
-      claude-fable-5-2. Like claude-fable-5-1 (#9583) it holds no advisory,
-      approval, review or critique role and is not a last resort for any of them.
-      claude-fable-5-1 stays active alongside it. Thinking is always on and the
-      API default effort is high; it requires 30-day data retention (no ZDR).
     sources:
       - https://platform.claude.com/docs/en/models/fable-5-2/overview
   claude-opus-5-5:
+    family: anthropic
+    tier: frontier_authority
+    lifecycle: fallback
+    routing_wire_ids: {native_claude: claude-opus-5-5}
+    runtime_model_ids: [claude-opus-5-5-high]
+    roles: [orchestration]
+    transports: [native_claude]
+    strengths: [agentic_coding, code_review_precision]
+    weaknesses: [thinking_cannot_be_disabled]
+    notes: CTO default and explicit fallback only. Retained for historical receipts.
+    sources:
+      - https://platform.claude.com/docs/en/about-claude/models/overview
+  claude-opus-5-6:
+    default_effort: high
+    routine_effort: medium
+    routine_tasks: [routine_claude, everyday_code, bounded_implementation, readonly_recon, bounded_investigation,
+                    routine_mechanical, mechanical_classification, english_prose, scouting]
+    efforts: [low, medium, high, xhigh, max]
     routing_wire_ids:
-      native_claude: claude-opus-5-5
+      native_claude: claude-opus-5-6
       # The endpoint bucket is agy; models have no separate bucket field.
       # No Claude/GPT pool is claimed here.
-      agy: claude-opus-5-5-high
+      agy: claude-opus-5-6-high
     family: anthropic
     tier: frontier_authority
     lifecycle: active
@@ -710,35 +695,30 @@ models:
       - orchestration
       - architecture
       - agentic_coding
+      - implementation
+      - bounded_implementation
+      - english_prose
+      - routine_mechanical
+      - mechanical_classification
+      - readonly_recon
       - standard_review
       - critical_review
       - security_review
       - ukrainian_review
     transports: [native_claude, agy]
-    strengths: [agentic_coding_at_medium_effort, code_review_precision, grounded_analysis, visual_input_reading]
-    weaknesses: [thinking_cannot_be_disabled, longer_turns_at_xhigh_max, broader_refusal_classifiers]
+    strengths: [agentic_coding, code_review_precision, grounded_analysis]
+    weaknesses: [thinking_cannot_be_disabled, overcaution]
     notes: >-
-      Opus 5.5 is the Claude authority seat for architecture, hard coding, deep
-      code review and Ukrainian authoring. The Claude CTO launcher accepts
-      Opus 5.5 on the epics lane, and the Claude stream-driver launcher
-      defaults to it at high effort.
-      Opus 5.5 / Sol 6.2 / Neon High review; Opus 5.5 / GPT-6.3 Astra take
-      advice and design input; designated approval is the council of Opus 5.5,
-      GPT-6.3 Astra and Neon High (operator-expectations.md item 12; #9583, #9616,
-      #2391, #2542). Effort: API default is medium (not high); medium on
-      Opus 5.5 beats Opus 5 @ high on coding and knowledge work. Orchestrating runs
-      at high; medium/low for routine turns; xhigh for hard debugging and the
-      curriculum/linguistic review skills that pin effort: xhigh; max almost never.
-      Each level thinks more per turn than on Opus 5 — lower effort before prompting
-      for brevity. Thinking is always on (thinking: disabled and budget_tokens 400);
-      forced tool_choice any/tool 400s. Full prose: fleet-shared-doctrine § Effort.
+      High for review, hard or security code, advice, design and North Stars.
+      Medium for everyday and bounded code, scouting, routine prose and mechanical fixes.
+      Adaptive thinking is always on.
     sources:
       - https://platform.claude.com/docs/en/about-claude/models/overview
   claude-opus-5:
     family: anthropic
     tier: frontier_authority
     lifecycle: retired
-    replaced_by: claude-opus-5-5
+    replaced_by: claude-opus-5-6
     roles: [historical_record_resolution]
     transports: []
     strengths: [deep_reasoning, long_horizon_agentic, high_precision_and_recall_code_review]
@@ -746,7 +726,7 @@ models:
     notes: >-
       Anthropic authority-tier seat. Operator 2026-08-06: formal CF eligible when pinned
       on the sealed claude endpoint (sealed review-pr was removed in #8520).
-      Advisory consultations remain non-binding for designated approval authority (Opus 5.5 + Sol 6.2, #9583, #9616).
+      Advisory consultations remain non-binding for designated approval authority (Opus 5.6 + Sol 6.2, #9583, #9616).
       Kimi: web, UI and backend coding only — no Ukrainian-language content, no
       reviews, consults, design or rules.
       Effort ladder low..max; use high for advisory and xhigh only for a documented hard turn.
@@ -754,12 +734,12 @@ models:
       rate-limit bucket from the Opus 4.x pool.
     sources:
       - https://platform.claude.com/docs/en/about-claude/models/overview
-  # Historical Opus 4.8 identity; live callers use Opus 5.5.
+  # Historical Opus 4.8 identity; live callers use Opus 5.6.
   claude-opus-4-8:
     family: anthropic
     tier: frontier_authority
     lifecycle: retired
-    replaced_by: claude-opus-5-5
+    replaced_by: claude-opus-5-6
     roles: [historical_record_resolution]
     transports: []
     strengths: [production_judgment, adversarial_review, reliable_long_horizon_coding]
@@ -788,11 +768,25 @@ models:
       - https://platform.claude.com/docs/en/models/overview
       - https://platform.claude.com/docs/en/models/haiku-5-5/overview
       - https://platform.claude.com/docs/en/about-claude/pricing
+  claude-sonnet-5-6:
+    default_effort: medium
+    family: anthropic
+    tier: frontier_practical
+    lifecycle: active
+    efforts: [low, medium, high, xhigh, max]
+    routing_wire_ids: {native_claude: claude-sonnet-5-6}
+    roles: [implementation, bounded_implementation, english_prose, orchestration]
+    transports: [native_claude]
+    strengths: [everyday_coding, bounded_implementation, english_prose]
+    weaknesses: [not_for_security_sensitive_code, not_for_ukrainian_curriculum_content, overcaution]
+    notes: Routine worker at medium, stream coordinator at high. Adaptive thinking is always on.
+    sources:
+      - https://platform.claude.com/docs/en/models/overview
   claude-sonnet-5-5:
     family: anthropic
     tier: frontier_practical
     lifecycle: retired
-    replaced_by: claude-opus-5-5
+    replaced_by: claude-opus-5-6
     runtime_model_ids: [claude-sonnet-5-5-high]
     roles: [historical_record_resolution]
     transports: []
@@ -806,7 +800,7 @@ models:
     family: anthropic
     tier: frontier_practical
     lifecycle: retired
-    replaced_by: claude-opus-5-5
+    replaced_by: claude-opus-5-6
     roles: [historical_record_resolution]
     transports: []
     strengths: [speed_intelligence_balance, complex_instruction_following]
@@ -892,11 +886,11 @@ models:
       ID use high, the AGY wire default. Pass the exact selector in each
       dispatch for supplemental work. NEON-SOLTIER-1120 (operator 2026-11-20):
       native formal review admits Neon High for code and infra at every risk
-      tier, including critical and security paths, as a peer of Opus 5.5 and
+      tier, including critical and security paths, as a peer of Opus 5.6 and
       Sol 6.2, in the least-used review rotation at every risk tier
-      (REVIEW-ROTATION-GROK-1127). Neon is also a peer of Opus 5.5 and Sol 6.2
+      (REVIEW-ROTATION-GROK-1127). Neon is also a peer of Opus 5.6 and Sol 6.2
       for hard coding, security-sensitive code authoring and stream driving;
-      designated approval is the Opus 5.5, GPT-6.3 Astra and Neon High council
+      designated approval is the Opus 5.6, GPT-6.3 Astra and Neon High council
       (#2391, #2542). Neon High writes fresh-build
       lessons (UK-WRITER-NEON-1121) and reviews Ukrainian with the Sources MCP
       and VESUM. ACP consultation pins Neon High.
@@ -1437,7 +1431,7 @@ models:
     family: anthropic
     tier: compatibility
     lifecycle: retired
-    replaced_by: claude-opus-5-5
+    replaced_by: claude-opus-5-6
     aliases: [claude-sonnet-4-6, claude-sonnet-4-6-thinking]
     roles: [historical_record_resolution]
     transports: []
@@ -1449,7 +1443,7 @@ models:
     family: anthropic
     tier: compatibility
     lifecycle: retired
-    replaced_by: claude-opus-5-5
+    replaced_by: claude-opus-5-6
     aliases: [claude-opus-4-6-thinking]
     roles: [historical_record_resolution]
     transports: []
@@ -1462,8 +1456,8 @@ review_candidates:
   grok-4.7-native: {role: legacy_reviewers, seat: xai_reviewer, route_name: native, field: candidate}
   openai_frontier: {role: openai_frontier_coder, seat: openai_frontier, route_name: native, field: candidate}
   openai_frontier_b: {role: openai_frontier_coder, seat: openai_frontier, route_name: native_b, field: candidate}
-  claude-opus-5-5: {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: candidate}
-  claude-opus-5-5-agy: {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: agy, field: candidate}
+  claude-opus-5-6: {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: candidate}
+  claude-opus-5-6-agy: {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: agy, field: candidate}
   gemini-4-neon-high: {role: legacy_reviewers, seat: google_bounded, route_name: native, field: candidate}
   gemini-4-neon-high-b: {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: candidate}
 
@@ -1475,28 +1469,25 @@ review_candidates:
 # Parallel escalate ladder (user 2026-07-22): practical default + authority deep.
 orchestrator_seats:
   claude:
-    model_id: {role: anthropic_authority_reviewer}
+    model_id: {role: routine_claude, seat: anthropic_worker}
     effort: high
     escalate_model_id: {role: openai_frontier_coder}
     escalate_effort: high
     escalate_when: deep_single_shot_execution
     note: >-
-      Opus 5.5 is the Claude authority seat and executes advanced
+      Opus 5.6 is the Claude authority seat and executes advanced
       work in architecture, hard coding and deep code review. The Claude CTO
-      launcher accepts Opus 5.5 on the epics lane. The Claude stream-driver
-      launcher defaults to Opus 5.5 at high effort. Opus 5.5 /
-      Sol 6.2 / Neon High review and handle Ukrainian work; Opus 5.5 / GPT-6.3 Astra
-      take advice and design input; designated approval is the council of Opus 5.5,
+      launcher keeps its separate legacy default on the epics lane. The Claude stream-driver
+      launcher uses Sonnet 5.6 at high effort. Opus 5.6 /
+      Sol 6.2 / Neon High review and handle Ukrainian work; Opus 5.6 / GPT-6.3 Astra
+      take advice and design input; designated approval is the council of Opus 5.6,
       GPT-6.3 Astra and Neon High (#9583, #9616, #2391, #2542). Orchestration alone does not
       confer approval authority. Claude driver sessions stay dispatch-heavy,
       never inline-heavy.
       Escalation for driver/coding execution stays CROSS-FAMILY to GPT-6.2 Sol @ high;
       consequential advice, architecture and council escalation resolve openai_advisor
       (gpt-6.3-astra @ high, falling back to gpt-6.2-sol @ high when unavailable, never
-      Astra 6.2). Claude is an escalation TARGET, not an escalator. Driving default is
-      `high` (Opus 5.5 API default is medium; step down to medium/low for routine turns;
-      xhigh for hard turns and pinned curriculum/linguistic review skills; max almost never)
-      — see fleet-shared-doctrine § Effort guidance.
+      Astra 6.2). Claude is an escalation TARGET, not an escalator.
   codex:
     model_id: {role: openai_frontier_coder}
     effort: high
@@ -1546,7 +1537,7 @@ formal_cf_defaults:
     escalate_model_id: {role: openai_frontier_coder}
     escalate_effort: high
   claude:
-    # Opus 5.5 is the only Claude reviewer; Fable holds no review role (#9583).
+    # Opus 5.6 is the only Claude reviewer; Fable holds no review role (#9583).
     model_id: {role: anthropic_authority_reviewer}
     effort: high
     escalate_model_id: {role: anthropic_authority_reviewer}
@@ -1694,7 +1685,7 @@ seats:
         - openai
         excluded_author_families_by_profile: {code: [google], infra: [google]}
   anthropic_authority:
-    model_id: claude-opus-5-5
+    model_id: claude-opus-5-6
     bindings:
     - legacy_review_candidate
     - design_approval
@@ -1702,7 +1693,7 @@ seats:
     decision_reference: agents_extensions/shared/rules/operator-expectations.md#12
     routes:
       native:
-        legacy_name: claude-opus-5-5
+        legacy_name: claude-opus-5-6
         effort: high
         route: claude
         transport: native_claude
@@ -1717,17 +1708,28 @@ seats:
         - sealed_evidence
         - browser
       agy:
-        legacy_name: claude-opus-5-5-agy
+        legacy_name: claude-opus-5-6-agy
         effort: high
         route: agy
         transport: agy
-        transport_fallback_for: claude-opus-5-5
+        transport_fallback_for: claude-opus-5-6
         invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
         capabilities:
         - code_review
+  anthropic_worker:
+    model_id: claude-sonnet-5-6
+    bindings: [routine_work]
+    priority: 100
+    decision_reference: agents_extensions/shared/rules/model-assignment.md
+    routes:
+      native:
+        route: claude
+        transport: native_claude
+        effort: medium
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort medium
   mechanical_worker:
     model_id: claude-haiku-5-5
     bindings: [mechanical_work]
@@ -1779,14 +1781,17 @@ seats:
         effort: high
         invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model {wire_id} --effort high
 roles:
+  routine_claude:
+    routes: [anthropic_worker/native, anthropic_authority/native]
+    required_model_roles: [implementation, bounded_implementation, english_prose, orchestration]
   routine_mechanical:
-    seat: mechanical_worker
+    routes: [mechanical_worker/native, anthropic_authority/native]
     required_model_roles: [routine_mechanical]
   mechanical_classification:
-    seat: mechanical_worker
+    routes: [mechanical_worker/native, anthropic_authority/native]
     required_model_roles: [mechanical_classification]
   readonly_recon:
-    routes: [mechanical_worker/native, bounded_worker/native]
+    routes: [mechanical_worker/native, bounded_worker/native, anthropic_authority/native]
   openai_advisor:
     seat: openai_advisor
     required_model_roles:

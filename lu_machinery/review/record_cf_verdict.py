@@ -3900,7 +3900,15 @@ def reviewer_identity(
         raise RecordError("reviewer agent malformed")
     cursor = agent == "cursor"
     native_grok = agent in {"grok", "grok-build"}
-    reported = task.get("resolved_model") if cursor or native_grok else task.get("model")
+    # Native Claude stream receipts bind the main thread to modelUsage.
+    # Older publications predate that field and keep their original identity.
+    claude_stream = agent == "claude" and any(
+        key in task for key in ("resolved_model", "resolved_model_known", "resolved_model_source")
+    )
+    reported = task.get("resolved_model") if cursor or native_grok or claude_stream else task.get("model")
+    if claude_stream and (task.get("resolved_model_known") is not True
+                          or task.get("resolved_model_source") != "claude-stream-json"):
+        raise RecordError("native Claude reviewer model unattested: modelUsage runtime report required")
     if cursor and task.get("resolved_model_known") is not True:
         raise RecordError("Cursor reviewer model unknown")
     source = task.get("resolved_model_source")

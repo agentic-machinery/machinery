@@ -96,7 +96,7 @@ def _refusal(**kwargs) -> ClaudeCodeExecutableRefusal:
 
 def test_host_claude_code_meeting_the_opus_floor_is_pinned_by_real_path(host):
     executable = host.install("2.1.280 (Claude Code)", name="2.1.280")
-    metadata = acpx_module._require_host_claude_code(model="claude-opus-5-5", adapter_label="X")
+    metadata = acpx_module._require_host_claude_code(model="claude-opus-5-6", adapter_label="X")
     assert metadata["claude_code_executable"] == str(executable.resolve())
     assert metadata["claude_code_version"] == "2.1.280"
     assert metadata["claude_code_version_floor"] == "2.1.280"
@@ -105,7 +105,7 @@ def test_host_claude_code_meeting_the_opus_floor_is_pinned_by_real_path(host):
 
 def test_too_old_host_claude_code_is_a_typed_readable_refusal_for_opus_only(host):
     host.install("2.1.279 (Claude Code)", name="2.1.279")
-    refusal = _refusal(model="claude-opus-5-5")
+    refusal = _refusal(model="claude-opus-5-6")
     assert isinstance(refusal, AcpxShadowRefusalError)
     assert refusal.reason == "too_old"
     assert refusal.failure_code == "acp_adapter_incompatible"
@@ -120,7 +120,7 @@ def test_too_old_host_claude_code_is_a_typed_readable_refusal_for_opus_only(host
 )
 def test_unparseable_version_is_typed_never_a_value_error(host, version_line):
     host.install(version_line)
-    refusal = _refusal(model="claude-opus-5-5")
+    refusal = _refusal(model="claude-opus-5-6")
     assert refusal.reason == "unparseable"
     assert refusal.failure_code == "acp_adapter_incompatible"
 
@@ -244,7 +244,7 @@ def _group_writable_ancestors(host) -> None:
 def test_private_primary_group_write_is_accepted(host):
     executable = host.install()
     _group_writable_ancestors(host)
-    metadata = acpx_module._require_host_claude_code(model="claude-opus-5-5", adapter_label="X")
+    metadata = acpx_module._require_host_claude_code(model="claude-opus-5-6", adapter_label="X")
     assert metadata["claude_code_executable"] == str(executable.resolve())
 
 
@@ -331,7 +331,7 @@ def test_foreign_owner_is_rejected(host, monkeypatch):
 # --- launch env, sealed review and refusal before spawn (conditions 1, 2) --
 
 
-def _build(tmp_path, *, model="claude-opus-5-5", sealed=None):
+def _build(tmp_path, *, model="claude-opus-5-6", sealed=None):
     tool_config = {
         "acpx_discussion": True,
         "target_agent": "claude",
@@ -369,7 +369,7 @@ def test_launch_env_pins_the_host_executable_over_caller_values(worktree_dir, mo
     monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "low")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-secret")
     monkeypatch.setenv("LU_CLAUDE_ACP_HOST", "/caller/claude")
-    env = build_agent_env(provider="acpx-claude-shadow", model="claude-opus-5-5", overrides=plan.env_overrides)
+    env = build_agent_env(provider="acpx-claude-shadow", model="claude-opus-5-6", overrides=plan.env_overrides)
     assert env["CLAUDE_CODE_EXECUTABLE"] == "/repo/claude_acp_exec.sh"
     assert env["LU_CLAUDE_ACP_HOST"] == "/installed/claude/versions/2.1.296"
     assert env["LU_CLAUDE_ACP_HOST_IDENTITY"] == "1:2:3:4:5"
@@ -410,7 +410,7 @@ def test_too_old_host_refuses_the_opus_launch_before_any_plan(worktree_dir, host
     host.install("2.1.279 (Claude Code)", name="2.1.279")
 
     with pytest.raises(ClaudeCodeExecutableRefusal, match=r"older than 2\.1\.280") as raised:
-        _build(tmp_path, model="claude-opus-5-5")
+        _build(tmp_path, model="claude-opus-5-6")
     assert raised.value.reason == "too_old"
     with pytest.raises(AcpxShadowRefusalError, match="claude-sonnet-5-5"):
         _build(tmp_path, model="claude-sonnet-5-5")
@@ -575,7 +575,7 @@ def test_claude_acp_adapter_refuses_boundary_tool_config(worktree_dir, monkeypat
             prompt="ping",
             mode="read-only",
             cwd=tmp_path,
-            model="claude-opus-5-5",
+            model="claude-opus-5-6",
             task_id="t-claude",
             session_id=None,
             tool_config={
@@ -1344,7 +1344,7 @@ def test_launcher_refusals_name_no_absolute_host_path(launcher_checkouts, monkey
 def test_host_refusals_and_post_run_text_name_no_absolute_host_path(host, tmp_path, monkeypatch):
     messages = []
     executable = host.install("2.1.279 (Claude Code)", name="2.1.279")
-    messages.append(str(_refusal(model="claude-opus-5-5")))
+    messages.append(str(_refusal(model="claude-opus-5-6")))
     executable = host.install("no version here", name="2.1.300")
     messages.append(str(_refusal(model=None)))
     executable.chmod(0o777)

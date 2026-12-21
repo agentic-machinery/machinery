@@ -600,6 +600,12 @@ def _resolve_role(
                 exclusions.append("route_near_cap")
         wire_id = model["routing_wire_ids"][route["transport"]]
         argv = shell_split(_expanded_route(seat, route, catalog["models"])["invocation"])
+        # Keep a single transport identity per seat. Routine work on the same
+        # model uses its catalog effort in both the receipt and the command.
+        effort = route["effort"]
+        if role in model.get("routine_tasks", ()):
+            effort = model["routine_effort"]
+            argv[argv.index("--effort") + 1] = effort
         if purpose == "launch":
             if argv and argv[0] == ".venv/bin/python":
                 resolved_python = _launch_project_interpreter()
@@ -626,7 +632,7 @@ def _resolve_role(
             route=route["route"],
             transport=route["transport"],
             wire_id=wire_id,
-            effort=route["effort"],
+            effort=effort,
             argv=tuple(argv),
             legacy_label=route.get("legacy_name"),
             decision_reference=seat["decision_reference"],

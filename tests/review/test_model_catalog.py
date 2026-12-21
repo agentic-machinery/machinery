@@ -1028,7 +1028,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
                 assert not (family[name] == "anthropic" and candidates[name]["transport"] == "cursor"), (risk, name)
         on_ladder = {name for rung in ladders[risk] for name in rung}
         assert not [name for name in on_ladder if "sonnet" in name], risk
-        assert "claude-opus-5-5" in on_ladder, risk
+        assert "claude-opus-5-6" in on_ladder, risk
         # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
         assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
         assert "grok-4.7-native" in on_ladder, risk
@@ -1038,15 +1038,15 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
         assert "xai_reviewer/native" in routes
     assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native", "agy"]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
-    opus = catalog["models"]["claude-opus-5-5"]
+    opus = catalog["models"]["claude-opus-5-6"]
     assert (opus["routing_wire_ids"], opus["transports"]) == (
-        {"native_claude": "claude-opus-5-5", "agy": "claude-opus-5-5-high"},
+        {"native_claude": "claude-opus-5-6", "agy": "claude-opus-5-6-high"},
         ["native_claude", "agy"],
     )
     # No Cursor substitution row exists, so no Claude model substitutes onto Cursor (GROK-CANCEL-1110).
     assert "cursor" not in catalog["budget_substitution_models"]
-    assert catalog["models"]["claude-fable-5-1"]["lifecycle"] == "active"
-    assert catalog["models"]["claude-fable-5-1"]["transports"] == ["native_claude"]
+    assert catalog["models"]["claude-fable-5-1"]["lifecycle"] == "retired"
+    assert catalog["models"]["claude-fable-5-1"]["transports"] == []
     assert catalog["models"]["claude-sonnet-5-5"]["transports"] == []
 
 
@@ -1054,7 +1054,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "a44085729e381c5e8344b98f2e7cf3f328d474db564b3a70bc63d2392ba5379f",
+    "v2-baseline.json.gz": "2ca2b5c8e63f3f80253287b59c92cba168167ecfd7da9a6d1f278ec4fe7e2e54",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
@@ -1104,70 +1104,13 @@ def assert_frozen_routing_fixture_pinned(root: Path) -> None:
         assert actual == expected, f"{name} pinned digest mismatch"
 
 
-def approved_review_effort_1667_baseline(baseline):
-    """Apply #1667's five invocation changes to catalog and resolver expectations."""
-    prefix = ".venv/bin/python scripts/dispatch.py dispatch --agent "
-    invocations = {
-        f"{prefix}{agent} --model {model}": f"{prefix}{agent} --model {model} --effort high"
-        for agent, model in (
-            ("claude", "claude-opus-5-5"),
-            ("claude", "claude-sonnet-5-5"),
-            ("agy", "claude-opus-5-5-high"),
-            ("agy", "claude-sonnet-5-5-high"),
-        )
-    }
-    cursor = f"{prefix}cursor --model grok-4.7-high"
-    invocations[f"{cursor} --effort high"] = cursor
-
-    def update_invocation(row):
-        if row and row.get("invocation") in invocations:
-            row["invocation"] = invocations[row["invocation"]]
-
-    baseline = deepcopy(baseline)
-    for row in baseline["catalog"]["review_candidates"].values():
-        update_invocation(row)
-    for receipt in baseline["reviewer"]:
-        value = receipt["value"]
-        update_invocation(value["selected"])
-        for row in value["trace"]:
-            update_invocation(row)
-    return baseline
-
-
-def approved_need_login_1893_baseline(baseline):
-    """Apply #1893's need_login health alias to expected unsupported-status error text."""
-    before = (
-        "expected one of ['cool', 'degraded', 'degraded_telemetry', 'healthy', 'hot', "
-        "'near_cap', 'pre_launch', 'unavailable', 'unhealthy', 'unknown', 'warm']"
-    )
-    after = (
-        "expected one of ['cool', 'degraded', 'degraded_telemetry', 'healthy', 'hot', "
-        "'near_cap', 'need_login', 'pre_launch', 'unavailable', 'unhealthy', 'unknown', 'warm']"
-    )
-    baseline = deepcopy(baseline)
-    for receipt in baseline["reviewer"]:
-        reason = receipt["value"].get("fail_closed_reason")
-        if isinstance(reason, str) and before in reason:
-            receipt["value"]["fail_closed_reason"] = reason.replace(before, after, 1)
-    return baseline
-
-
 # The current fixture contains only the expanded catalog and the existing 1432
 # reviewer cases. It was computed with pure resolver calls, without launching workers.
 _V2_BASELINE_PATH = FIXTURE / "v2-baseline.json.gz"
 assert hashlib.sha256(_V2_BASELINE_PATH.read_bytes()).hexdigest() == PINNED_DIGESTS[_V2_BASELINE_PATH.name]
 _V2_BASELINE = json.loads(gzip.decompress(_V2_BASELINE_PATH.read_bytes()))
-# The Sol 6.2 recapture (2026-11-17) also carries the corrected hramatka Gemma text.
-# The NEON-SOLTIER-1120 recapture (2026-11-20) admits Neon on infra and critical/security review.
-# The 2026-11-28 recapture extends the four-peer rotation to critical and security review.
-# The #2133 recapture (2026-12-05) moves the xAI seat to the native grok route (label grok-4.7-native, also in
-# the inputs) with its formal review switched off; only the catalog rows that change were replaced.
-# The #2315 recapture (2026-12-08, C-10093/C-10094) turns the Grok switch on with its approval audit and excludes
-# Sol from Google-authored code/infra review; every receipt was recaptured, and only the catalog rows that change
-# (the grok endpoint, the Sol rows' exclusion, the Grok and policy notes) were replaced.
-# The #2643 recapture (2026-12-20) retires Sonnet 5.5 and restates the Haiku helper notes. Only those catalog rows
-# were replaced; the changed receipts lose their Sonnet trace rows or refuse an explicit Sonnet pin.
-CURRENT_BASELINE = approved_need_login_1893_baseline(approved_review_effort_1667_baseline(_V2_BASELINE["baseline"]))
+# Claude 5.6 recapture: the full current expanded catalog and the same reviewer inputs.
+CURRENT_BASELINE = _V2_BASELINE["baseline"]
 CURRENT_INPUTS = _V2_BASELINE["inputs"]
 CURRENT_CATALOG_REVIEW_DATE = "2026-11-23"
 
@@ -1237,9 +1180,6 @@ def approved_dispatcher_spelling(value):
     return value
 
 
-UKRAINIAN_REVIEW_CANDIDATES = ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "gemini-4-neon-high")
-
-
 def assert_frozen_surfaces(actual, *, surfaces):
     """Compare surviving catalog/resolver results with the literal current fixture."""
     assert set(actual) == set(surfaces)
@@ -1248,121 +1188,6 @@ def assert_frozen_surfaces(actual, *, surfaces):
         expected = deepcopy(CURRENT_BASELINE[surface])
         if surface == "catalog":
             _pop_advisory_roles(value)
-            expected["reviewed_on"] = CURRENT_CATALOG_REVIEW_DATE
-            # Pin the prose corrected in the catalog review without recapturing routing data.
-            reviewed_prose = {
-                ("policy", "notes", 2):
-                    "f0ef4a616696eac8a4be3bee933d274a451495be8c0a22cb7a11f466ed87dacb",
-                ("models", "grok-4.7", "notes"):
-                    "bd89a7f70ba508dda3f8be852b0f59da0b3ec301ebfacb4fb64dd52f8eaadbf3",
-                ("models", "muse-wonder-full-1.0", "notes"):
-                    "3304e52346e8fcc32a733bb072ead7e4e2a82a8ffbba58465dd01617e632b4c0",
-                ("models", "gemini-4-argon", "notes"):
-                    "2660fee9b21105e8171f20addcf97a9fb558775e50cbd95565901405df99a8f6",
-                ("models", "gemini-3.7-flash-high", "notes"):
-                    "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
-                ("models", "gpt-6.1-terra", "notes"):
-                    "c4f8fc34d71443a4530f43d4cf69845cfaf1d9f837a3278706b93a33f96b441a",
-            }
-            for path, digest in reviewed_prose.items():
-                actual_row, expected_row = value, expected
-                for key in path[:-1]:
-                    actual_row, expected_row = actual_row[key], expected_row[key]
-                field = path[-1]
-                assert hashlib.sha256(encode(actual_row[field])).hexdigest() == digest, path
-                expected_row[field] = actual_row[field]
-            # #2542 F8: normalize PR-edited explanatory prose notes out of the frozen routing comparison
-            # while keeping all executable routing fields strictly checked.
-            for prose_path in (
-                ("models", "gpt-6.2-sol", "notes"),
-                ("models", "gpt-6.2-astra", "notes"),
-                ("models", "claude-fable-5-1", "notes"),
-                ("models", "claude-opus-5-5", "notes"),
-                ("models", "gemini-4-neon", "notes"),
-                ("orchestrator_seats", "claude", "note"),
-                ("orchestrator_seats", "codex", "note"),
-            ):
-                actual_row, expected_row = value, expected
-                for key in prose_path[:-1]:
-                    actual_row, expected_row = actual_row[key], expected_row[key]
-                actual_row.pop(prose_path[-1], None)
-                expected_row.pop(prose_path[-1], None)
-            # Keep the captured reviewer receipts and overlay only Flash's retirement fields.
-            flash = expected["models"]["gemini-3.8-flash-high"]
-            flash.update(
-                lifecycle="retired",
-                replaced_by="gemini-4-hydrogen",
-                transports=[],
-                notes="Retired by GEMINI-TIERS-1119 (2026-11-19). Existing receipts retain this identity.",
-            )
-            # #513: pin the kept hramatka route independently; all remaining
-            # catalog bytes and every frozen resolver result must still match.
-            gemma = value["models"].pop("google-ais/gemma-4-31b-it")
-            assert hashlib.sha256(encode(gemma)).hexdigest() == "e54064e0f3dda40e5da1502b4a247819bbf9dd28fcc686aff332285318df9484"
-            previous_gemma = expected["models"].pop("google-ais/gemma-4-31b-it")
-            assert hashlib.sha256(encode(previous_gemma)).hexdigest() == "9066a74a9f417fad51e9b1bf60102032a07d880bb4275ee5613012b0f001a271"
-            expected["review_scheduler"]["activity_roles"]["review"].remove("surface_review")
-            expected["models"]["claude-opus-5-5"]["roles"].append("ukrainian_review")
-            # #2391 / #2542 F4 & F6: Neon High holds the Google design_approval council seat;
-            # orchestrator escalation triggers stay narrowed to execution work covered by Sol pins.
-            expected["models"]["gemini-4-neon"]["roles"].insert(1, "architecture")
-            expected["orchestrator_seats"]["claude"]["escalate_when"] = "deep_single_shot_execution"
-            expected["orchestrator_seats"]["codex"]["escalate_when"] = "driver_and_bounded_execution"
-            expected["review_scheduler"]["profile_risk_role_order"]["ukrainian"] = {
-                risk: ["ukrainian_review"] for risk in ("high", "medium", "low")
-            }
-            for candidate in UKRAINIAN_REVIEW_CANDIDATES:
-                expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
-            # #2608: the native read-only boundary exposes the installed browser package.
-            for candidate in ("openai_frontier", "openai_frontier_b", "claude-opus-5-5"):
-                expected["review_candidates"][candidate]["capabilities"].append("browser")
-            # #2356 AC-04 adds a second pinned code and infra reviewer to each first rung.
-            expected["review_candidates"]["gemini-4-neon-high-b"] = {
-                "review_profiles": ["code", "infra"], "capabilities": ["code_review"], "route": "agy",
-                "transport": "agy", "model_id": "gemini-4-neon",
-                "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent agy --agy-account b "
-                              "--model gemini-4-neon-high --effort high",
-            }
-            for ladder in expected["review_ladders"].values():
-                rung = ladder[0]
-                rung.insert(rung.index("gemini-4-neon-high") + 1, "gemini-4-neon-high-b")
-            # #2457: the 2026-12-10 routing hold turns off the native Grok review seat.
-            expected["review_scheduler"]["endpoints"]["grok"].update(
-                formal_review_eligible=False,
-                formal_review_exclusion_reason="native Grok formal review is off under the 2026-12-10 routing hold (#2457)",
-            )
-            expected["review_scheduler"]["endpoints"]["cursor"]["formal_review_exclusion_reason"] = (
-                "Cursor pins no formal reviewer (#2133)"
-            )
-            # #2549: gpt-6.2-sol adds the OpenCode OpenAI API-key transport without changing formal review seats.
-            expected["models"]["gpt-6.2-sol"]["transports"] = ["native_codex", "opencode"]
-            # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
-            savant = value["models"].pop("subq-savant-1.4")
-            assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
-            # C-12101 Step 1: trial-only Gemini Helium entry leaves all routing tables and reviewer receipts intact.
-            helium = value["models"].pop("gemini-helium")
-            assert hashlib.sha256(encode(helium)).hexdigest() == "fbd418f1eb6493ac188692c582d9eab66a3065733dcec403b08a8567f51d73b4"
-            # #2542 adds the OpenAI advisor/council model. #2630 adds two authoring roles
-            # and workspace-write mode. Keep the original advisor row and reviewer receipts frozen.
-            # F8: exclude explanatory prose `notes` before hashing so editorial note edits do not break the routing freeze.
-            astra63 = value["models"].pop("gpt-6.3-astra")
-            astra63.pop("notes", None)
-            assert astra63["modes"] == ["read-only", "workspace-write"]
-            astra63["modes"].remove("workspace-write")
-            for role in ("implementation", "document_authoring"):
-                astra63["roles"].remove(role)
-            assert hashlib.sha256(encode(astra63)).hexdigest() == "9f0e43afe6d5c38af755733b73af55cc3cb5bd4872d96abf33695835d0304cd7"
-            assert value["budget_substitution_models"]["codex"].pop("gpt-6.3-astra") == "gpt-6.2-sol"
-            # #2570 admits the nested CTO policy only. Keep the ordinary driver row frozen.
-            assert value["orchestrator_seats"]["codex"].pop("cto") == {
-                "model_id": "gpt-6.3-astra",
-                "transport": "native_codex",
-                "effort": "high",
-                "context_profile": "native_codex_cto",
-                "auto_compact_limit_scope": "total",
-                "planning_limit_tokens": 500_000,
-                "early_handoff_tokens": 425_000,
-            }
         assert value == expected, f"current surface differs: {surface}"
 
 
@@ -1375,29 +1200,29 @@ def refresh_current_baseline():
     from lu_machinery.review.role_resolution import expanded_legacy_view
     from tests.claude_route_accounts import HOST_ACCOUNT
 
+    from lu_machinery.review.model_catalog import CATALOG_PATH, validate_catalog
+
+    assert load_model_catalog() == validate_catalog(yaml.safe_load(CATALOG_PATH.read_text())), (
+        "Recapture requires the packaged catalog. Set LU_CONFIG_DIR to an empty scratch directory."
+    )
     capture = deepcopy(_V2_BASELINE)
-    previous = capture["baseline"]["catalog"]
-    catalog = approved_dispatcher_spelling(without_advisory_roles(plain(expanded_legacy_view())))
-    # Keep the frozen rows and roles that assert_frozen_surfaces checks independently.
-    catalog["models"].pop("subq-savant-1.4")
-    catalog["models"].pop("gemini-helium")
-    catalog["models"].pop("gpt-6.3-astra")
-    catalog["budget_substitution_models"]["codex"].pop("gpt-6.3-astra", None)
-    catalog["orchestrator_seats"]["codex"].pop("cto")
-    gemma = "google-ais/gemma-4-31b-it"
-    catalog["models"][gemma] = previous["models"][gemma]
-    catalog["review_scheduler"]["activity_roles"]["review"] = previous["review_scheduler"]["activity_roles"]["review"]
-    capture["baseline"]["catalog"] = catalog
+    capture["baseline"]["catalog"] = approved_dispatcher_spelling(without_advisory_roles(plain(expanded_legacy_view())))
     usage_dir = _V2_BASELINE_PATH.parent / ".recapture-no-live-usage"
     assert not usage_dir.exists()
     receipts = []
+    from tests.review.conftest import grok_review_on, neon_code_review_on
+
     with (
+        pytest.MonkeyPatch.context() as monkeypatch,
         patch("lu_machinery.agent_runtime.model_pause.load_policy", return_value={}),
         # Match conftest's hermetic AGY Claude window instead of reading the host.
         patch("lu_machinery.agent_runtime.model_pause.routing_budget_used_pct", return_value=0.0),
         patch.object(credit_lane, "routing_facts", partial(credit_lane.routing_facts, now=FIXED_NOW, usage_dir=usage_dir)),
         patch.object(credit_lane, "published_credit_relief", partial(credit_lane.published_credit_relief, now=FIXED_NOW)),
     ):
+        # Reproduce test_frozen_complete_reviewer_receipts' fixed rotation.
+        grok_review_on.__wrapped__(monkeypatch)
+        neon_code_review_on.__wrapped__(monkeypatch)
         for raw_case in capture["inputs"]["reviewer"]:
             case = deepcopy(raw_case)
             for key in ("required_capabilities", "subject_seats", "subject_families", "author_families"):
@@ -1412,7 +1237,12 @@ def refresh_current_baseline():
     capture["baseline"]["reviewer"] = receipts
     assert capture["inputs"] == _V2_BASELINE["inputs"]
     raw = gzip.compress(encode(capture), mtime=0)
+    digest = hashlib.sha256(raw).hexdigest()
+    source = Path(__file__)
+    old = PINNED_DIGESTS[_V2_BASELINE_PATH.name]
+    assert source.read_text().count(old) == 1
     _V2_BASELINE_PATH.write_bytes(raw)
+    source.write_text(source.read_text().replace(old, digest))
     print(json.dumps({"cases": len(receipts), "inputs_sha256": hashlib.sha256(encode(capture["inputs"])).hexdigest(),
                       "baseline_sha256": hashlib.sha256(raw).hexdigest()}))
 

@@ -65,7 +65,7 @@ policy may tighten within its version's envelope, never loosen it:
     is either ``null`` or an ASCII lowercase model id, ``transport`` is an ASCII
     lowercase transport id, and ``requires_sources`` is a strict JSON boolean;
   - review-seat ceiling adds exactly one new seat to the v1 seats:
-    ``route="claude"``, ``family="anthropic"``, ``model="claude-opus-5-5"``,
+    ``route="claude"``, ``family="anthropic"``, ``model="claude-opus-5-6"``,
     ``transport="native_claude"``, ``requires_sources=true``; the existing v1 seats
     are ``("agy", "google", null, "agy", true)`` and
     ``("codex", "openai", null, "native_codex", true)``; every admitted v2 seat
@@ -190,12 +190,12 @@ class ReviewSeat:
     requires_sources: bool = True
 
 
-# Narrow v2 review-seat ceiling (CLAUDE-UK-REVIEW-1129): v1 seats plus native Claude Opus 5.5
+# Narrow v2 review-seat ceiling (CLAUDE-UK-REVIEW-1129): v1 seats plus native Claude Opus 5.6
 # with Sources required on every seat; no other new seat, model, or transport is permitted.
 _V2_ANTHROPIC_REVIEW_SEAT = ReviewSeat(
     route="claude",
     family="anthropic",
-    model="claude-opus-5-5",
+    model="claude-opus-5-6",
     transport="native_claude",
     requires_sources=True,
 )
@@ -242,7 +242,7 @@ class ProductPolicy:
 
         In v1 policies, seats bind ``(route, family)`` and implicitly require Sources
         (``sources_available=False`` returns ``False``). In v2 policies, seats also bind
-        ``transport``, optional pinned ``model`` (``claude-opus-5-5`` for ``claude``/``anthropic``),
+        ``transport``, optional pinned ``model`` (``claude-opus-5-6`` for ``claude``/``anthropic``),
         and explicit ``requires_sources``: omitting a bound ``model``, ``transport``, or
         ``sources_available=True`` fails closed and returns ``False``.
         """

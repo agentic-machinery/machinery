@@ -1,6 +1,6 @@
-"""OO-58 amendment: parked Fable pins and a single shared usage allowance.
+"""OO-58 amendment: retired Fable pins and a single shared usage allowance.
 
-Defect classes: default routing spends on Fable, retirement blocks an explicit
+Defect classes: default routing spends on Fable, retirement permits an explicit
 Fable pin, or a second transport escapes the shared meter's reserve.
 
 The live Grok/Cursor pool retired with Grok (GROK-CANCEL-1110), so the catalog
@@ -91,23 +91,23 @@ def test_all_default_seats_and_harness_tables_exclude_fable():
     import json
 
     catalog = load_model_catalog()
+    assert catalog["models"]["claude-opus-5-5"]["lifecycle"] == "fallback"
     for spec in AGENTS.values():
         assert "fable" not in str(spec.get("default_model", "")).lower()
     for section in ("seats", "roles", "execution_routing", "review_candidates", "review_scheduler",
                     "orchestrator_seats", "formal_cf_defaults", "review_ladders", "budget_substitution_models"):
-        assert "fable" not in json.dumps(catalog[section]).lower(), section
+        routes = json.dumps(catalog[section]).lower()
+        for forbidden in ("fable", "claude-opus-5-5", "claude-sonnet-5-5"):
+            assert forbidden not in routes, (section, forbidden)
     fallback = yaml.safe_load((machinery_path("config/agent_fallback_substitutions.yaml")).read_text())
     assert "fable" not in json.dumps(fallback).lower()
 
 
 @pytest.mark.parametrize("transport", ["native_claude", "cursor"])
-def test_explicit_fable_pin_requires_native_claude_transport(transport):
-    """A parked pin must not advertise execution through the refusing Cursor adapter."""
-    if transport == "native_claude":
-        assert require_execution_model(FABLE, transport=transport) == FABLE
-    else:
-        with pytest.raises(ModelCatalogError, match="transport"):
-            require_execution_model(FABLE, transport=transport)
+def test_explicit_fable_pin_is_refused_on_every_transport(transport):
+    """Retired models cannot run even on their original native transport."""
+    with pytest.raises(ModelCatalogError, match="retired"):
+        require_execution_model(FABLE, transport=transport)
 
 
 def test_reviewer_capacity_and_ranking_read_shared_allowance(monkeypatch):

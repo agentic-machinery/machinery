@@ -65,7 +65,7 @@ def test_one_holder_edit_moves_all_consumer_references(seat, new_id):
     result = validate_catalog(raw)
     baseline = validate_catalog(raw_catalog())
     if seat == "anthropic_authority":
-        baseline["review_candidates"]["claude-opus-5-5"]["review_profiles"].remove("ukrainian")
+        baseline["review_candidates"]["claude-opus-5-6"]["review_profiles"].remove("ukrainian")
         assert not {old_id, new_id} & set(result["budget_substitution_models"].get("cursor", {}))
 
     # No migration caller rebinds a role, ladder, endpoint or default.
@@ -447,7 +447,7 @@ def test_cursor_auto_selectors_share_canonical_family(selector):
 @pytest.mark.usefixtures('configured_roots')
 @pytest.mark.parametrize("field", ["pin", "pin_slug", "model", "model_id", "writer_model_id"])
 @pytest.mark.parametrize("selector", ["auto", "DEFAULT", "cursor:auto", "cursor/default"])
-@pytest.mark.parametrize("reported", ["Grok 4.7 256K High", "claude-opus-5-5", None])
+@pytest.mark.parametrize("reported", ["Grok 4.7 256K High", "claude-opus-5-6", None])
 def test_explicit_auto_selector_keeps_cursor_despite_runtime_telemetry(field, selector, reported):
     metadata = {"family": "cursor", field: selector, "resolved_model": reported}
     assert model_families.normalize_lineage_family(metadata) is model_families.Family.CURSOR
@@ -485,12 +485,12 @@ def test_agy_route_fallback_and_other_family_controls(token, expected):
 @pytest.mark.parametrize(
     "mixed,expected",
     [
-        (f"claude-opus-5-5:{CURRENT_SOL}", "openai"),
-        (f"{CURRENT_SOL}:claude-opus-5-5", "openai"),
-        ("claude-opus-5-5:gemini-3.1-pro-high", "google"),
+        (f"claude-opus-5-6:{CURRENT_SOL}", "openai"),
+        (f"{CURRENT_SOL}:claude-opus-5-6", "openai"),
+        ("claude-opus-5-6:gemini-3.1-pro-high", "google"),
         (f"gemini-3.1-pro-high:{CURRENT_SOL}", "google"),
         ("deepseek-v4.1-flash:gemini-3.1-pro-high", "deepseek"),
-        ("grok-4.7:claude-opus-5-5", "anthropic"),
+        ("grok-4.7:claude-opus-5-6", "anthropic"),
     ],
 )
 def test_agy_does_not_change_existing_mixed_concrete_token_precedence(mixed, expected):
@@ -499,7 +499,7 @@ def test_agy_does_not_change_existing_mixed_concrete_token_precedence(mixed, exp
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("model,family", [("claude-opus-5-5", "anthropic"), (CURRENT_SOL, "openai")])
+@pytest.mark.parametrize("model,family", [("claude-opus-5-6", "anthropic"), (CURRENT_SOL, "openai")])
 def test_agy_decoration_does_not_override_conflicting_lineage_or_author_family(model, family):
     from lu_machinery.review.reviewer_resolver import resolve_author_family
 

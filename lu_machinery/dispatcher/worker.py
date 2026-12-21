@@ -2602,6 +2602,8 @@ def _record_provider_findings(record: dict, parsed: ParsedResult) -> None:
     """
     from lu_machinery.telemetry.emit import emit_event
 
+    if refused := getattr(parsed, "claude_refusal_models", ()):
+        record["claude_refusal_models"] = sorted(set(record.get("claude_refusal_models", ())).union(refused))
     if reasons := getattr(parsed, "exec_rejection_reasons", ()):
         record["codex_exec_rejection_reasons"] = list(reasons)
     if failures := parsed.mcp_failures:

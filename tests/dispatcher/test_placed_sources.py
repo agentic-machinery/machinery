@@ -17,7 +17,7 @@ from tests.dispatcher.test_placement_faults import launch as launch
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import build_host_layout
 
-_MODELS = {"agy": "gemini-4-neon-high", "codex": CURRENT_SOL, "claude": "claude-opus-5-5"}
+_MODELS = {"agy": "gemini-4-neon-high", "codex": CURRENT_SOL, "claude": "claude-opus-5-6"}
 
 
 def test_missing_peer_binding_cannot_silently_drop_sources(launch, tmp_path, configured_roots, protocol_server, monkeypatch):

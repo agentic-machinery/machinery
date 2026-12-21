@@ -42,8 +42,9 @@ CURRENT_SOL = current_sol()
 
 @pytest.mark.parametrize("seat,route,launcher,agent,model,effort", [
     ("openai_frontier", "native", "lu_machinery.dispatch", "codex", CURRENT_SOL, "high"),
-    ("anthropic_authority", "agy", "lu_machinery.dispatch", "agy", "claude-opus-5-5", "high"),
-    ("anthropic_authority", "native", "lu_machinery.dispatch", "claude", "claude-opus-5-5", "high"),
+    ("anthropic_authority", "agy", "lu_machinery.dispatch", "agy", "claude-opus-5-6", "high"),
+    ("anthropic_authority", "native", "lu_machinery.dispatch", "claude", "claude-opus-5-6", "high"),
+    ("anthropic_worker", "native", "lu_machinery.dispatch", "claude", "claude-sonnet-5-6", "medium"),
     ("mechanical_worker", "native", "lu_machinery.dispatch", "claude", "claude-haiku-5-5", "high"),
     ("bounded_worker", "native", "lu_machinery.dispatch", "codex", "gpt-6-luna", "high"),
     ("google_bounded", "native", "lu_machinery.dispatch", "agy", "gemini-4-neon-high", "high"),
@@ -72,10 +73,10 @@ def test_runtime_model_ids_require_nonempty_strings(value):
         validate_catalog(catalog)
 
 
-@pytest.mark.parametrize("runtime", ["claude-opus-5-5-fast", "claude-opus-5-5-FAST", "claude-opus-fast-high", "claude_opus_5_5_fast"])
+@pytest.mark.parametrize("runtime", ["claude-opus-5-6-fast", "claude-opus-5-6-FAST", "claude-opus-fast-high", "claude_opus_5_5_fast"])
 def test_review_runtime_model_ids_reject_fast_variants(runtime):
     catalog = deepcopy(load_model_catalog())
-    catalog["models"]["claude-opus-5-5"]["runtime_model_ids"] = [runtime]
+    catalog["models"]["claude-opus-5-6"]["runtime_model_ids"] = [runtime]
     with pytest.raises(ModelCatalogError, match="must not admit fast review variants"):
         validate_catalog(catalog)
 
@@ -97,15 +98,15 @@ def test_runtime_substitution_matches_only_requested_model_ids(requested, runtim
 @pytest.mark.parametrize("roles", [[], ["not-a-role"], ["document_authoring"]])
 def test_candidate_suitability_roles_must_be_nonempty_and_held(roles):
     catalog = deepcopy(load_model_catalog())
-    catalog["review_candidates"]["claude-opus-5-5"]["suitability_roles"] = roles
+    catalog["review_candidates"]["claude-opus-5-6"]["suitability_roles"] = roles
     with pytest.raises(ModelCatalogError, match="suitability_roles"):
         validate_catalog(catalog)
 
 
-@pytest.mark.parametrize("primary", ["unknown", "openai_frontier", "claude-opus-5-5-agy"])
+@pytest.mark.parametrize("primary", ["unknown", "openai_frontier", "claude-opus-5-6-agy"])
 def test_transport_fallback_must_reference_primary_of_same_model(primary):
     catalog = deepcopy(load_model_catalog())
-    catalog["review_candidates"]["claude-opus-5-5-agy"]["transport_fallback_for"] = primary
+    catalog["review_candidates"]["claude-opus-5-6-agy"]["transport_fallback_for"] = primary
     with pytest.raises(ModelCatalogError, match="transport_fallback_for"):
         validate_catalog(catalog)
 
@@ -124,7 +125,7 @@ def test_retired_models_cannot_retain_any_transport(model_id):
 @pytest.mark.parametrize(("model", "transport", "message"), [
     ("cursor:grok-4.5-high", "cursor", "is retired"),
     ("claude-opus-4.6", "native_claude", "not in the model catalog"),
-    ("claude-opus-5-5", "native_codex", "no admitted native_codex transport"),
+    ("claude-opus-5-6", "native_codex", "no admitted native_codex transport"),
     ("gemini-4-hydrogen-medium", "native_gemini", "no admitted native_gemini transport"),
 ])
 def test_execution_defaults_refused_by_catalog_identity_and_transport(model, transport, message):
@@ -159,7 +160,7 @@ def test_retired_sonnet_cannot_reenter_a_review_ladder_or_seat(risk):
     with pytest.raises(ModelCatalogError, match="unknown candidate"):
         validate_catalog(broken)
     broken = deepcopy(load_model_catalog())
-    broken["review_candidates"]["claude-opus-5-5"]["model_id"] = "claude-sonnet-5-5"
+    broken["review_candidates"]["claude-opus-5-6"]["model_id"] = "claude-sonnet-5-5"
     with pytest.raises(ModelCatalogError, match="retired"):
         validate_catalog(broken)
 
@@ -234,10 +235,10 @@ def test_runtime_registry_defaults_resolve_to_catalog_model_or_alias():
         "deepseek-v4.1-flash": "deepseek-v4.1-flash",
         "unattested-harness": None,
         "unknown": None,
-        "claude-opus-5-5-high": "claude-opus-5-5",
+        "claude-opus-5-6-high": "claude-opus-5-6",
         "Composer 2.5": None,
         "claude-sonnet-5-5-high": "claude-sonnet-5-5",
-        "Claude Opus 5.5 300K High": None,
+        "Claude Opus 5.6 300K High": None,
         "Grok 4.7  High": None,
         "Claude Fable 5.1 300K High": None,
         "Claude Fable 5.1 300K Medium": None,
@@ -248,17 +249,14 @@ def test_runtime_registry_defaults_resolve_to_catalog_model_or_alias():
 
 
 def test_fable_holds_no_review_or_advisory_role():
-    """#9583 roles still bar review/advice while OO-58 parks the active model.
-
-    C-4965 adds Fable 5.2 under the same roles as an explicit pin only.
-    """
+    """Retirement bars every Fable role and transport, even for explicit pins."""
     catalog = load_model_catalog()
     for model_id in ("claude-fable-5-1", "claude-fable-5-2"):
         fable = catalog["models"][model_id]
-        assert fable["lifecycle"] == "active"
-        assert fable["transports"] == ["native_claude"]
-        assert "replaced_by" not in fable
-        assert fable["roles"] == ["long_horizon_coding", "orchestration"]
+        assert fable["lifecycle"] == "retired"
+        assert fable["transports"] == []
+        assert fable["replaced_by"] == "claude-opus-5-6"
+        assert fable["roles"] == ["historical_record_resolution"]
         assert all(c["model_id"] != model_id for c in catalog["review_candidates"].values())
         assert model_id not in catalog["review_scheduler"]["endpoints"]["claude"]["models"]
         assert model_id not in catalog["formal_cf_defaults"]["claude"]["family_models"]
@@ -318,12 +316,10 @@ def test_fable_is_refused_every_review_and_consult_activity(model, activity):
     """#9583: activity admission reads the catalog roles, so every Fable spelling is refused."""
 
     refusal = activity_role_refusal(model, activity)
-    expected = "holds no review, critique or approval role" if activity == "review" else "holds no ACP ask, consult or discussion role"
-    assert refusal and expected in refusal
-    assert f"review_scheduler.activity_roles.{activity}" in refusal
+    assert refusal and "retired" in refusal
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", CURRENT_SOL, "gemini-4-neon-high"])
+@pytest.mark.parametrize("model", ["claude-opus-5-6", CURRENT_SOL, "gemini-4-neon-high"])
 @pytest.mark.parametrize("activity", ["review", "consult"])
 def test_opus_sol_and_reviewers_are_admitted_every_activity(model, activity):
 
@@ -386,17 +382,18 @@ def test_unknown_activity_and_unknown_model():
 
     assert activity_role_refusal("not-a-catalog-model", "review") is None
     with pytest.raises(ValueError, match="unknown activity"):
-        activity_role_refusal("claude-opus-5-5", "approve")
-    for mode, model in (("workspace-write", "auto"), ("read-only", "grok-4.7-build"), ("read-only", "claude-opus-5-5")):
+        activity_role_refusal("claude-opus-5-6", "approve")
+    for mode, model in (("workspace-write", "auto"), ("read-only", "grok-4.7-build"), ("read-only", "claude-opus-5-6")):
         with pytest.raises(ValueError, match=r"cursor_auto_outside_coding_task|CURSOR_MODEL_NOT_APPROVED|CURSOR_CLAUDE_REFUSED"):
             check_model_admission("cursor", model, mode, {}, b"")
     check_model_admission("cursor", "grok-4.7-high", "read-only", {}, b"")
     check_model_admission("claude", "opus", "read-only", {}, b"")
-    check_model_admission("claude", "fable", "read-only", {}, b"")
+    with pytest.raises(ValueError, match="retired"):
+        check_model_admission("claude", "fable", "read-only", {}, b"")
     check_model_admission("codex", f"{CURRENT_SOL}-high", "read-only", {}, b"")
-    check_model_admission("agy", "claude-opus-5-5-high", "read-only", {}, b"")
+    check_model_admission("agy", "claude-opus-5-6-high", "read-only", {}, b"")
     for pin in (
-        "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-3", "claude-opus-5-6[1m]",
+        "claude-opus-5-7", "claude-sonnet-5-7", "claude-fable-5-3", "claude-opus-5-7[1m]",
         "gpt-6-luna-garbage", "gpt-6-luna-highest", "grok-4.7-build-fast",
     ):
         with pytest.raises(ValueError, match=re.escape(unknown_model_refusal(pin))):
@@ -445,23 +442,23 @@ def test_unknown_google_ais_gemma_stays_refused_under_the_routing_override(monke
         (lambda c: c["review_scheduler"]["activity_roles"]["review"].append("typo_review"), "which no model holds"),
         (
             lambda c: (
-                c["review_candidates"]["claude-opus-5-5"].update(
-                    model_id="claude-fable-5-1",
-                    invocation=c["review_candidates"]["claude-opus-5-5"]["invocation"].replace(
-                        "claude-opus-5-5", "claude-fable-5-1"
+                c["review_candidates"]["claude-opus-5-6"].update(
+                    model_id="claude-sonnet-5-6",
+                    invocation=c["review_candidates"]["claude-opus-5-6"]["invocation"].replace(
+                        "claude-opus-5-6", "claude-sonnet-5-6"
                     ),
                 ),
-                c["review_candidates"]["claude-opus-5-5-agy"].pop("transport_fallback_for"),
+                c["review_candidates"]["claude-opus-5-6-agy"].pop("transport_fallback_for"),
             ),
-            r"review_candidates\.claude-opus-5-5: model 'claude-fable-5-1'.*holds no review",
+            r"review_candidates\.claude-opus-5-6: model 'claude-sonnet-5-6'.*holds no review",
         ),
         (
-            lambda c: c["review_scheduler"]["endpoints"]["claude"]["models"].append("claude-fable-5-1"),
-            r"review_scheduler\.endpoints\.claude\.models: model 'claude-fable-5-1'.*holds no review",
+            lambda c: c["review_scheduler"]["endpoints"]["claude"]["models"].append("claude-sonnet-5-6"),
+            r"review_scheduler\.endpoints\.claude\.models: model 'claude-sonnet-5-6'.*holds no review",
         ),
         (
-            lambda c: c["review_scheduler"]["risk_reviewer_models"]["high"].append("claude-fable-5-1"),
-            r"review_scheduler\.risk_reviewer_models\.high: model 'claude-fable-5-1'.*holds no review",
+            lambda c: c["review_scheduler"]["risk_reviewer_models"]["high"].append("claude-sonnet-5-6"),
+            r"review_scheduler\.risk_reviewer_models\.high: model 'claude-sonnet-5-6'.*holds no review",
         ),
         (
             lambda c: c["models"][CURRENT_SOL]["roles"].remove("bounded_advisory_envelope"),
@@ -482,7 +479,7 @@ def test_catalog_rejects_a_high_ladder_seat_outside_risk_reviewer_models():
     broken = deepcopy(load_model_catalog())
     broken["review_scheduler"]["risk_reviewer_models"]["high"].remove("grok-4.7")
     with pytest.raises(
-        ModelCatalogError, match=rf"review_ladders\.high candidate 'grok-4\.7-native'.*performed only by {re.escape(CURRENT_SOL)}, claude-opus-5-5, gemini-4-neon"
+        ModelCatalogError, match=rf"review_ladders\.high candidate 'grok-4\.7-native'.*performed only by {re.escape(CURRENT_SOL)}, claude-opus-5-6, gemini-4-neon"
     ):
         validate_catalog(broken)
 
@@ -491,11 +488,11 @@ def test_risk_reviewer_models_names_sol_and_opus_at_high():
     """The high-risk model allowlist contains all four rotation peers."""
     catalog = load_model_catalog()
     assert catalog["review_scheduler"]["risk_reviewer_models"] == {
-        "high": [CURRENT_SOL, "claude-opus-5-5", "gemini-4-neon", "grok-4.7"],
+        "high": [CURRENT_SOL, "claude-opus-5-6", "gemini-4-neon", "grok-4.7"],
     }
     assert risk_reviewer_refusal("gemini-4-neon-high", "high", catalog) is None
     assert risk_reviewer_refusal("grok-4.7", "high", catalog) is None
-    assert risk_reviewer_refusal("claude-opus-5-5-high", "high", catalog) is None
+    assert risk_reviewer_refusal("claude-opus-5-6-high", "high", catalog) is None
     assert risk_reviewer_refusal(CURRENT_SOL, "HIGH", catalog) is None
     assert "performed only by" in risk_reviewer_refusal("claude-sonnet-5-5", "high", catalog)
     for risk in ("medium", "low"):
@@ -537,7 +534,7 @@ def test_catalog_rejects_learner_content_as_a_code_closeout_profile():
 
 def test_catalog_rejects_unknown_candidate_model_reference():
     broken = deepcopy(load_model_catalog())
-    broken["review_candidates"]["claude-opus-5-5"]["model_id"] = "missing-model"
+    broken["review_candidates"]["claude-opus-5-6"]["model_id"] = "missing-model"
     with pytest.raises(ModelCatalogError, match="unknown model"):
         validate_catalog(broken)
 
@@ -551,7 +548,7 @@ def test_catalog_rejects_missing_risk_ladder():
 
 def test_catalog_rejects_candidate_transport_not_supported_by_model():
     broken = deepcopy(load_model_catalog())
-    broken["review_candidates"]["claude-opus-5-5"]["transport"] = "native_codex"
+    broken["review_candidates"]["claude-opus-5-6"]["transport"] = "native_codex"
     with pytest.raises(ModelCatalogError, match="is not listed"):
         validate_catalog(broken)
 
@@ -725,7 +722,7 @@ def test_is_cursor_auto_selector(model: str | None, expected: bool):
         ("composer-2.5[fast=true]", "cursor_model_not_approved"),
         ("composer-2.5[arbitrary=value]", "cursor_model_not_approved"),
         ("grok-4.7-fast", "cursor_model_not_approved"),
-        ("claude-opus-5-5", "cursor_model_not_approved"),
+        ("claude-opus-5-6", "cursor_model_not_approved"),
     ],
 )
 def test_cursor_non_dispatch_model_refusal_is_typed(model: str | None, code: str, monkeypatch):
@@ -948,21 +945,21 @@ def test_catalog_refuses_a_direct_bounded_worker_route():
         ("gpt-6-luna-high", "gpt-6-luna"),
         ("gemini-3.8-flash", "gemini-3.8-flash-high"),
         ("gemini-3.8-flash-low", "gemini-3.8-flash-high"),
-        ("claude-opus-5-5[1m]", "claude-opus-5-5"),
-        ("claude-opus-5-6", None),
-        ("claude-sonnet-5-6", None),
+        ("claude-opus-5-6[1m]", "claude-opus-5-6"),
+        ("claude-opus-5-7", None),
+        ("claude-sonnet-5-7", None),
         ("claude-fable-5-3", None),
-        ("claude-opus-5-6[1m]", None),
-        ("claude-opus-5-5-thinking-xhigh", "claude-opus-5-5"),
+        ("claude-opus-5-7[1m]", None),
+        ("claude-opus-5-6-thinking-xhigh", "claude-opus-5-6"),
         ("gpt-6-luna-highest", None),
         ("grok-4.7-build", "grok-4.7"),
         ("grok-4.7-build-fast", None),
         ("grok-4.7-cursor-fallback", None),
-        ("claude-opus-5-5-agy", None),
+        ("claude-opus-5-6-agy", None),
         ("claude-sonnet-5-5-agy", None),
         (f"{CURRENT_SOL}-high", CURRENT_SOL),
         ("claude-fable-5-1-thinking-high", "claude-fable-5-1"),
-        ("claude-opus-5-5-high", "claude-opus-5-5"),
+        ("claude-opus-5-6-high", "claude-opus-5-6"),
         ("claude-fable-5-2", "claude-fable-5-2"),
         ("claude-fable-5-2[1m]", "claude-fable-5-2"),
         ("not-a-model", None),
@@ -1002,7 +999,7 @@ def test_retired_model_refusal_names_id_and_replacement(model, retired_id):
     assert refusal == f"model {model!r} is retired in the model catalog ({retired_id}); use {CURRENT_SOL}"
 
 
-@pytest.mark.parametrize("model", [None, "", CURRENT_SOL, f"{CURRENT_SOL}-high", "gpt-6-luna", "claude-opus-5-5", "auto"])
+@pytest.mark.parametrize("model", [None, "", CURRENT_SOL, f"{CURRENT_SOL}-high", "gpt-6-luna", "claude-opus-5-6", "auto"])
 def test_retired_model_refusal_admits_non_retired_ids(model):
     assert retired_model_refusal(model) is None
 
@@ -1010,8 +1007,8 @@ def test_retired_model_refusal_admits_non_retired_ids(model):
 @pytest.mark.parametrize(
     ("model", "prefix", "kind"),
     [
-        ("claude-opus-5-6", "claude-opus-5", "retired"),
-        ("claude-sonnet-5-6", "claude-sonnet-5", "retired"),
+        ("claude-opus-5-7", "claude-opus-5", "retired"),
+        ("claude-sonnet-5-7", "claude-sonnet-5", "retired"),
         ("claude-fable-5-3", "claude-fable-5", "retired"),
         ("gemma-4-26b-a4b-it", "google-ais/gemma-4-31b-it", "active"),
         ("google-ais/gemma-4-26b-a4b-it", "google-ais/gemma-4-31b-it", "active"),
@@ -1058,20 +1055,20 @@ def test_catalog_identity_resolves_longest_id_and_preserves_retirement(model, ca
 @pytest.mark.parametrize("model", ["claude-fable-5", "claude-sonnet-5-5", "unknown-model"])
 def test_reviewer_invocation_cannot_hide_a_retired_pin_behind_active_metadata(flag, model):
     catalog = deepcopy(load_model_catalog())
-    catalog["review_candidates"]["claude-opus-5-5"]["invocation"] = "dispatch.py " + flag.format(model)
+    catalog["review_candidates"]["claude-opus-5-6"]["invocation"] = "dispatch.py " + flag.format(model)
     with pytest.raises(ModelCatalogError, match="invocation model does not match"):
         validate_catalog(catalog)
 
 
 @pytest.mark.parametrize("invocation", [
-    "dispatch.py --model claude-opus-5-5 --to-model=claude-fable-5",
-    "dispatch.py -m claude-fable-5 --model=claude-opus-5-5",
+    "dispatch.py --model claude-opus-5-6 --to-model=claude-fable-5",
+    "dispatch.py -m claude-fable-5 --model=claude-opus-5-6",
     "dispatch.py --model",
     "dispatch.py --model=",
 ])
 def test_reviewer_invocation_checks_every_model_token(invocation):
     catalog = deepcopy(load_model_catalog())
-    catalog["review_candidates"]["claude-opus-5-5"]["invocation"] = invocation
+    catalog["review_candidates"]["claude-opus-5-6"]["invocation"] = invocation
     with pytest.raises(ModelCatalogError, match="invocation model does not match"):
         validate_catalog(catalog)
 
@@ -1079,8 +1076,8 @@ def test_reviewer_invocation_checks_every_model_token(invocation):
 @pytest.mark.parametrize("flag", ["--model '{}'", "--model={}", "-m {}", "--to-model {}", "--to-model={}"])
 def test_reviewer_invocation_accepts_matching_catalog_aliases(flag):
     catalog = deepcopy(load_model_catalog())
-    catalog["review_candidates"]["claude-opus-5-5"]["invocation"] = "dispatch.py " + flag.format(
-        "claude-opus-5-5-high"
+    catalog["review_candidates"]["claude-opus-5-6"]["invocation"] = "dispatch.py " + flag.format(
+        "claude-opus-5-6-high"
     )
     validate_catalog(catalog)
 
@@ -1091,13 +1088,13 @@ def test_reviewer_invocation_accepts_matching_catalog_aliases(flag):
     ".venv/bin/python scripts/dispatch.py dispatch",
 ])
 @pytest.mark.parametrize("flag", ["--model", "-m"])
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-fable-5"])
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-fable-5"])
 def test_python_module_selection_is_not_a_model_pin(prefix, flag, model):
     catalog = deepcopy(load_model_catalog())
-    catalog["review_candidates"]["claude-opus-5-5"]["invocation"] = (
+    catalog["review_candidates"]["claude-opus-5-6"]["invocation"] = (
         f"{prefix} --agent claude {flag} {model}"
     )
-    if model == "claude-opus-5-5":
+    if model == "claude-opus-5-6":
         validate_catalog(catalog)
     else:
         with pytest.raises(ModelCatalogError, match="invocation model does not match"):
@@ -1106,7 +1103,7 @@ def test_python_module_selection_is_not_a_model_pin(prefix, flag, model):
 
 def test_reviewer_invocation_rejects_malformed_shell_quoting():
     catalog = deepcopy(load_model_catalog())
-    catalog["review_candidates"]["claude-opus-5-5"]["invocation"] = "dispatch.py --model 'claude-opus-5-5"
+    catalog["review_candidates"]["claude-opus-5-6"]["invocation"] = "dispatch.py --model 'claude-opus-5-6"
     with pytest.raises(ModelCatalogError, match="invocation is malformed"):
         validate_catalog(catalog)
 
@@ -1134,8 +1131,8 @@ def test_catalog_cli_help_explains_lookup_and_side_effects(monkeypatch, capsys):
 @pytest.mark.parametrize(("model", "retired_id", "successor"), [
     ("gpt-6-sol", "gpt-6-sol", CURRENT_SOL),
     ("gpt-5.6-sol", "gpt-5.6-sol", CURRENT_SOL),
-    ("claude-fable-5", "claude-fable-5", "claude-fable-5-1"),
-    ("claude-fable-5[1m]", "claude-fable-5", "claude-fable-5-1"),
+    ("claude-fable-5", "claude-fable-5", "claude-opus-5-6"),
+    ("claude-fable-5[1m]", "claude-fable-5", "claude-opus-5-6"),
 ])
 def test_catalog_cli_retired_model_prints_only_refusal(model, retired_id, successor):
     result = subprocess.run(
@@ -1150,7 +1147,7 @@ def test_catalog_cli_retired_model_prints_only_refusal(model, retired_id, succes
     )
 
 
-@pytest.mark.parametrize("model", [CURRENT_SOL, "claude-opus-5-5", "unknown-model"])
+@pytest.mark.parametrize("model", [CURRENT_SOL, "claude-opus-5-6", "unknown-model"])
 def test_catalog_cli_non_retired_model_exits_silently(model):
     result = subprocess.run(
         [sys.executable, "-m", "lu_machinery.review.model_catalog", "--check-retired-model", model],
@@ -1181,7 +1178,7 @@ def test_catalog_cli_non_retired_model_exits_silently(model):
 def test_catalog_rejects_retired_and_rule_excluded_executable_references(model, reference):
     catalog = deepcopy(load_model_catalog())
     if reference == "candidate":
-        catalog["review_candidates"]["claude-opus-5-5"]["model_id"] = model
+        catalog["review_candidates"]["claude-opus-5-6"]["model_id"] = model
     elif reference == "endpoint":
         catalog["review_scheduler"]["endpoints"]["claude"]["models"].append(model)
     elif reference == "default":
@@ -1209,7 +1206,7 @@ def test_deepseek_flash_catalog_class_is_opencode_execution_only():
     for reference in ("candidate", "default", "escalation", "family", "endpoint", "substitution_source", "substitution_target"):
         changed = deepcopy(catalog)
         if reference == "candidate":
-            changed["review_candidates"]["claude-opus-5-5"]["model_id"] = model
+            changed["review_candidates"]["claude-opus-5-6"]["model_id"] = model
         elif reference == "default":
             changed["formal_cf_defaults"]["claude"]["model_id"] = model
         elif reference == "escalation":
@@ -1260,7 +1257,7 @@ def test_argon_formal_code_review_is_refused_before_routing_or_launch(monkeypatc
 
 @pytest.mark.parametrize(
     ("agent", "model"),
-    [("agy", "gemini-4-argon-low"), ("claude", "claude-fable-5-2"), ("agy", "gemini-4-hydrogen-low"),
+    [("agy", "gemini-4-argon-low"), ("claude", "claude-sonnet-5-6"), ("agy", "gemini-4-hydrogen-low"),
      ("agy", "gemini-4-hydrogen-medium"), ("agy", "gemini-4-hydrogen-xhigh")],
 )
 def test_work_only_model_is_refused_a_review_typed_dispatch_before_launch(agent, model):
@@ -1317,14 +1314,14 @@ def test_unpinned_agy_review_runs_the_formal_review_default_not_the_work_model(m
     checks.check_model_admission("agy", formal, "read-only", review, b"review the change")
     with pytest.raises(ValueError, match="holds no review"):
         checks.check_model_admission("agy", work, "read-only", review, b"review the change")
-    checks.check_model_admission("claude", "claude-opus-5-5", "read-only", review, b"review the change")
+    checks.check_model_admission("claude", "claude-opus-5-6", "read-only", review, b"review the change")
     with pytest.raises(ValueError, match="is retired in the model catalog"):
         checks.check_model_admission("claude", "claude-sonnet-5-5", "read-only", review, b"review the change")
     attempt = {
         "mode": "read-only", "review_dispatch": True, "review_attempt": True,
         "review_profile": "ukrainian", "claude_account": HOST_ACCOUNT,
     }
-    (opus,) = target_admission.resolve_and_admit(("claude",), model="claude-opus-5-5", **attempt)
+    (opus,) = target_admission.resolve_and_admit(("claude",), model="claude-opus-5-6", **attempt)
     assert opus.recipient == "claude"
     with pytest.raises(target_admission.ReviewAdmissionRefused, match="is retired in the model catalog"):
         target_admission.resolve_and_admit(("claude",), model="claude-sonnet-5-5", **attempt)
@@ -1334,14 +1331,14 @@ def test_unpinned_agy_review_runs_the_formal_review_default_not_the_work_model(m
     with pytest.raises(ValueError, match="UKRAINIAN_REVIEW_SEAT_REFUSED"):
         checks.check_model_admission("cursor", "grok-4.7-high", "read-only", review, b"review the change")
     checks.check_model_admission(
-        "claude", "claude-opus-5-5", "read-only",
+        "claude", "claude-opus-5-6", "read-only",
         {"review_profile": "code", "language_lane": "False"}, b"review the change",
     )
     (ordinary_claude,) = target_admission.resolve_and_admit(
-        ("claude",), model="claude-opus-5-5",
+        ("claude",), model="claude-opus-5-6",
         **{**attempt, "review_profile": "code", "language_lane": "False"},
     )
-    assert ordinary_claude.model == "claude-opus-5-5"
+    assert ordinary_claude.model == "claude-opus-5-6"
 
 
 
@@ -1404,11 +1401,11 @@ def test_live_claude_caller_defaults_are_active_catalog_models(monkeypatch):
     assert isinstance(live_ladder, tuple) and live_ladder
     for model in (CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL, ClaudeAdapter.default_model, *live_ladder):
         assert catalog["models"][model]["lifecycle"] == "active"
-    assert CLAUDE_ACP_MODEL == ClaudeAdapter.default_model == "claude-opus-5-5"
-    assert CLAUDE_ACP_OPUS_MODEL == "claude-opus-5-5"
+    assert CLAUDE_ACP_MODEL == ClaudeAdapter.default_model == "claude-opus-5-6"
+    assert CLAUDE_ACP_OPUS_MODEL == "claude-opus-5-6"
     assert captured["agent_name"] == "claude"
-    assert captured["preferred_model"] == "claude-opus-5-5"
-    assert live_ladder == ("claude-opus-5-5",)
+    assert captured["preferred_model"] == "claude-opus-5-6"
+    assert live_ladder == ("claude-opus-5-6",)
     assert "claude-sonnet-5-5" not in live_ladder
 
 
@@ -1416,7 +1413,7 @@ def test_primary_cannot_follow_last_resort_even_if_quality_is_equal():
     catalog = deepcopy(load_model_catalog())
     catalog["review_candidates"]["openai_frontier"]["last_resort"] = True
     for risk in catalog["review_ladders"]:
-        catalog["review_ladders"][risk] = [["openai_frontier"], ["claude-opus-5-5"]]
+        catalog["review_ladders"][risk] = [["openai_frontier"], ["claude-opus-5-6"]]
     with pytest.raises(ModelCatalogError, match="improves quality in a later rung"):
         validate_catalog(catalog)
 
@@ -1424,7 +1421,7 @@ def test_primary_cannot_follow_last_resort_even_if_quality_is_equal():
 @pytest.mark.parametrize("risk", ["critical", "high", "medium", "low"])
 def test_a_candidate_cannot_repeat_in_any_code_review_ladder(risk):
     catalog = deepcopy(load_model_catalog())
-    catalog["review_ladders"][risk].append(["claude-opus-5-5"])
+    catalog["review_ladders"][risk].append(["claude-opus-5-6"])
     with pytest.raises(ModelCatalogError, match="repeats candidate"):
         validate_catalog(catalog)
 
@@ -1447,7 +1444,7 @@ def test_driver_brief_population_follows_catalog_capabilities():
         ("gemini-4-argon-xhigh", "not an AGY selector"),
         ("gemini-4-carbon-max", "is retired in the model catalog"),
         ("gemini-4-hydrogen-max", "not an AGY selector"),
-        ("claude-opus-5-5-low", "not an AGY selector"),
+        ("claude-opus-5-6-low", "not an AGY selector"),
     ],
 )
 def test_agy_admission_refuses_unattestable_catalog_variants(model, reason):

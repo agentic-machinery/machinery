@@ -115,7 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} grant-paths TASK --run-nonce NONCE --owned-path tests/fix.py "
         "--reason 'Approved fixture change' --approval-ref message-id\n"
         f"  .venv/bin/python {_DISPATCH} retain-worktree TASK --set\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-5 --mode orchestrator "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-sonnet-5-6 --effort high --mode orchestrator "
         "--stream epic:1122 --initiator claude-cto --prompt-file turn.md --worktree\n"
         "Outputs: task JSON, prompt, result and logs; new branch/worktree on dispatch.\n"
         "Exit codes: 0 success, 1 terminal failure, 2 invalid/refused request,\n"
@@ -132,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model muse-wonder-full-1.0 "
         "--prompt 'Explain X' --contributor-mode on --dry-run\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent grok --model grok-4.7 --effort high --prompt 'Explain X'\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-5 --mode workspace-write "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
         "Outputs: task ID and nonce; task JSON, prompt, result, logs and dispatch worktree.\n"
@@ -153,7 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required). An AGY brokered PR review "
          "requires a regular brief directly in the calling task's artifacts directory."),
         ("prompt", None, "Literal prompt; '-' reads stdin (one source required)"),
-        ("effort", None, "Provider effort, e.g. high (default: high for Savant, otherwise provider default)"),
+        ("effort", None, "Provider effort, e.g. high (defaults: Claude by task, Savant high, otherwise provider default)"),
         ("repo", None, "Fleet registry key, e.g. machinery. Required for read-only --pr, otherwise defaults to public primary. External writes require --owned-path."),
         ("base", "origin/main", "Starting Git ref (default: origin/main)"),
         ("branch", None, "Review source or publish branch; unpinned writes require a remote tip, e.g. codex/fix (default: base)"),
@@ -215,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--advisor",
         choices=("opus",),
-        help="Ask for the Opus 5.5 advisor on a workspace-write Claude Haiku 5.5 run; "
+        help="Ask for the Opus 5.6 advisor on a workspace-write Claude Haiku 5.5 run; "
         "any other run never gets it (default: omitted)",
     )
     dispatch.add_argument(
@@ -925,6 +925,8 @@ def _dispatch(args) -> int:
     )
     role = ("reviewer" if reviewer else "coordinator" if orchestrator is not None
             else "research" if args.mode == "read-only" else "worker")
+    if agent == "claude" and args.effort is None:
+        args.effort = providers.load("claude").default_effort(args.model, role, args.research_task_family)
     start_binding: dict[str, str] = {}
     block = None
     with record_refusal(args, agent, StartRefusal.SETUP):
@@ -1214,7 +1216,7 @@ def _dispatch(args) -> int:
     @functools.cache
     def launch_bindings() -> dict[str, str]:
         bindings = dict(start_binding)
-        if short:
+        if short or agent in {"claude", "agy"}:
             bindings["owned_path"] = json.dumps(args.owned_path)
         if bound_inputs:
             bindings["inputs"] = json.dumps(bound_inputs, separators=(",", ":"), sort_keys=True)

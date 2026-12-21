@@ -14,7 +14,7 @@ the fallback table; never block on one lane.
 Every agent that commits to a branch adds its model family to the branch's author families, and
 `check_branch_author_families` (`lu_machinery/dispatcher/checks.py`) and the resolver decide which
 reviewers stay eligible for code and infra on a mixed branch; never pick one yourself. The Ukrainian review profile
-(`agents_extensions/shared/skills/review-loop/references/ukrainian.md`) uses Sources-enabled Gemini, Sol and native Opus 5.5. Keep a single author family on a Ukrainian content branch so the required independent approvals remain available.
+(`agents_extensions/shared/skills/review-loop/references/ukrainian.md`) uses Sources-enabled Gemini, Sol and native Opus 5.6. Keep a single author family on a Ukrainian content branch so the required independent approvals remain available.
 
 ### Live capacity (binding every implement dispatch and review settle)
 

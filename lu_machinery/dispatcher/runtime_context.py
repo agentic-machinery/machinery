@@ -532,6 +532,10 @@ def build(
         body = prompt(spec, body, placed_tasks=placed_tasks)
     else:
         body = report_instruction(spec).encode() + body
+    if spec.agent in {"claude", "agy"}:
+        body = rules_core.claude_prompt(
+            body.decode("utf-8"), spec.model, mode=spec.mode, owned_paths=spec.options.get("owned_path", "[]"),
+        ).encode("utf-8")
     argv = list(invocation.argv)
     dry_run = spec.options.get("dry_run") == "True"
     if spec.agent == "claude":

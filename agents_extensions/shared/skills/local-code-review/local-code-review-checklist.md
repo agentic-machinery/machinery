@@ -171,7 +171,7 @@ curl -s 'http://localhost:8765/api/state/routing-budget?fresh_codexbar=true' \
   > /tmp/routing-snapshot.json
 
 .venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" resolve-reviewer \
-  --author-model "<the author's actual model/seat, e.g. claude-opus-5-5, gpt-6.2-sol, grok-4.7>" \
+  --author-model "<the author's actual model/seat, e.g. claude-opus-5-6, gpt-6.2-sol, grok-4.7>" \
   --review-profile "<same profile as Step 2>" \
   --risk "<same risk as Step 2>" \
   --domain "<code|infra>" \
@@ -209,7 +209,7 @@ to nothing selectable. Disambiguate it one of two ways:
 
 ```bash
 # Composite form: "<harness>:<concrete-model>"
---author-model "cursor:claude-opus-5-5"
+--author-model "cursor:claude-opus-5-6"
 
 # Or an explicit, validated author-family override (e.g. from session logs)
 --author-model "cursor" --author-family "anthropic"

@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT/scripts/lib/launcher_core.sh"
 
-# Model/effort: driver defaults to claude-opus-5-5[1m] at high effort.
+# Model/effort: driver defaults to claude-sonnet-5-6 at high effort.
 # All Claude launches stop at 99% weekly used.
 # LU_CLAUDE_CAP_OVERRIDE=1 bypasses only the 99% stop, with a warning.
 # LU_MONITOR_LOOPBACK configures telemetry; unknown usage warns and allows launch.

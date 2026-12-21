@@ -163,7 +163,7 @@ def test_entry_refuses_anything_but_the_cto_seat_on_a_canonical_stream(task_stor
     for target, name in ((git, "create_worktree"), (worker, "start"), (host_admission, "reserve")):
         monkeypatch.setattr(target, name, lambda *_a, _name=name, **_k: pytest.fail(f"{_name} ran before refusal"))
     task_id = [] if "--task-id" in flags else ["--task-id", "turn-1"]
-    code = cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", *task_id,
+    code = cli.main(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", *task_id,
                      "--prompt", "drive", *flags])
     assert code == 2
     assert reason in capsys.readouterr().err
@@ -179,7 +179,7 @@ def test_entry_refuses_a_caller_inside_a_dispatched_task(task_store, cto_seat, m
 
     monkeypatch.setenv(marker, value)
     monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("spawned"))
-    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--task-id", "turn-1",
+    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--task-id", "turn-1",
                      "--prompt", "drive", "--mode", "orchestrator", "--stream", STREAM,
                      "--initiator", "claude-cto"]) == 2
     assert "only the CTO seat" in capsys.readouterr().err
@@ -202,7 +202,7 @@ def test_entry_refuses_a_turn_without_a_turn_id_its_own_tree_or_a_bounded_deadli
 
     for target, name in ((git, "create_worktree"), (worker, "start"), (host_admission, "reserve")):
         monkeypatch.setattr(target, name, lambda *_a, _name=name, **_k: pytest.fail(f"{_name} ran before refusal"))
-    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--prompt", "drive", "--mode",
+    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--prompt", "drive", "--mode",
                      "orchestrator", "--stream", STREAM, "--initiator", "claude-cto", *flags]) == 2
     assert reason in capsys.readouterr().err
 
@@ -498,7 +498,7 @@ def test_dispatch_processes_and_a_legacy_launcher_contending_for_one_stream_get_
 # The provider routes that may coordinate the KubeDojo stream, each with the launcher slot it maps to (#3110).
 KUBE_DOJO_STREAM = f"epic:{_STREAMS['kube-dojo'][0]}"
 _KUBE_DOJO_COORDINATORS = (
-    ("claude", "claude-opus-5-5", "claude-kube-dojo"),
+    ("claude", "claude-sonnet-5-6", "claude-kube-dojo"),
     ("codex", "gpt-6.2-sol", "codex-kube-dojo"),
     ("agy", "gemini-4-neon-high", "gemini-kube-dojo"),
 )
@@ -2278,12 +2278,12 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
 
     monkeypatch.setenv("LEARN_UKRAINIAN_PYTHON", sys.executable)
     spec_a = TaskSpec(
-        "turn-env-1", "claude", "claude-opus-5-5", "high", "workspace-write",
+        "turn-env-1", "claude", "claude-sonnet-5-6", "high", "workspace-write",
         tmp_path, tmp_path / "p", tmp_path / "r",
         options={"orchestrator_stream": STREAM, "orchestrator_run_nonce": "nonce-aaa"},
     )
     spec_b = TaskSpec(
-        "turn-env-1", "claude", "claude-opus-5-5", "high", "workspace-write",
+        "turn-env-1", "claude", "claude-sonnet-5-6", "high", "workspace-write",
         tmp_path, tmp_path / "p", tmp_path / "r",
         options={"orchestrator_stream": STREAM, "orchestrator_run_nonce": "nonce-bbb"},
     )
@@ -2308,7 +2308,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
     # Registered overflow epic resolves via its stream area even when omitted from taxonomy epic_to_area (F6).
     overflow_stream = f"epic:{_STREAMS['epics'][-1]}"
     spec_overflow = TaskSpec(
-        "turn-overflow", "claude", "claude-opus-5-5", "high", "workspace-write",
+        "turn-overflow", "claude", "claude-sonnet-5-6", "high", "workspace-write",
         tmp_path, tmp_path / "p", tmp_path / "r",
         options={"orchestrator_stream": overflow_stream, "orchestrator_run_nonce": "nonce-overflow"},
     )
@@ -2319,7 +2319,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
     # Monitor stream retains legacy provider aliases alongside dedicated slots (F7).
     monitor_stream = f"epic:{_STREAMS['monitor'][0]}"
     for agent_name, model_name, expected_slot in (
-        ("claude", "claude-opus-5-5", "claude-monitor"),
+        ("claude", "claude-sonnet-5-6", "claude-monitor"),
         ("codex", "gpt-6.2-sol", "codex-monitor"),
         ("agy", "gemini-4-neon-high", "gemini-monitor"),
     ):
@@ -2342,7 +2342,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
         environment.child_env(spec_wrong_slot)
 
     # Ordinary worker exports none of the orchestrator identity vars.
-    plain = TaskSpec("worker-1", "claude", "claude-opus-5-5", "high", "workspace-write",
+    plain = TaskSpec("worker-1", "claude", "claude-sonnet-5-6", "high", "workspace-write",
                      tmp_path, tmp_path / "p", tmp_path / "r")
     plain_env = environment.child_env(plain)
     for var in ("LU_INBOX_WORKER", "SESSION_HANDOFF_AGENT", "SESSION_EPIC"):
@@ -2350,7 +2350,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
 
     # Unregistered stream fails closed.
     bad = TaskSpec(
-        "turn-bad", "claude", "claude-opus-5-5", "high", "workspace-write",
+        "turn-bad", "claude", "claude-sonnet-5-6", "high", "workspace-write",
         tmp_path, tmp_path / "p", tmp_path / "r",
         options={"orchestrator_stream": "epic:999999", "orchestrator_run_nonce": "nonce-bad"},  # allow-hardcoded-epic: unregistered stream refusal
     )
@@ -2649,7 +2649,7 @@ def test_turn_children_count_contradictory_never_started_reason(
         from lu_machinery.dispatcher import admission
         from lu_machinery.dispatcher.types import TaskSpec
 
-        spec = TaskSpec("c-contra", "claude", "claude-opus-5-5", "high", "workspace-write",
+        spec = TaskSpec("c-contra", "claude", "claude-sonnet-5-6", "high", "workspace-write",
                         task_store, task_store / "p", task_store / "r")
         rec_path = store.record_path("c-contra")
         for err_code in ("dispatch_isolation_failed", "dispatch_fallback_refused"):
@@ -2715,10 +2715,10 @@ def test_unreadable_cgroup_in_fallback_is_never_started(task_store, tmp_path, mo
 
     def _run_child(task_id: str) -> tuple[admission.LaunchRefused, dict, dict]:
         path = store.record_path(task_id)
-        spec = TaskSpec(task_id, "claude", "claude-opus-5-5", "high", "workspace-write",
+        spec = TaskSpec(task_id, "claude", "claude-sonnet-5-6", "high", "workspace-write",
                         tmp_path, path.with_suffix(".prompt"), path.with_suffix(".result"))
         record = dict(
-            schema_version=2, task_id=task_id, agent="claude", model="claude-opus-5-5",
+            schema_version=2, task_id=task_id, agent="claude", model="claude-sonnet-5-6",
             mode="workspace-write", status="spawning", pid=None, run_nonce=f"cn-{task_id}",
             prompt_file=str(spec.prompt_file), result_file=str(spec.final_file), **linkage,
         )
@@ -3103,7 +3103,7 @@ def test_crashed_child_does_not_block_turn_release_or_mask_handoff_receipt(
     t_running_finish = "2026-12-07T08:45:00+00:00"
     crashed_child = dict(
         schema_version=2, task_id="child-crashed-obs", agent="claude", provider="claude",
-        model="claude-opus-5-5", effort="high", mode="workspace-write", status="running",
+        model="claude-sonnet-5-6", effort="high", mode="workspace-write", status="running",
         run_nonce=crashed_nonce, parent_task_id="turn-crash-done", parent_run_nonce=parent_nonce,
         parent_stream=STREAM, started_at=t_crashed_start, finished_at=None,
         pid=_DEAD_PID, process_start="boot:dead-1", launch_mode="scope",
@@ -3519,7 +3519,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     with contextlib.redirect_stdout(out_buf):
         rc_review = cli.main(
             [
-                "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+                "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
                 "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
                 "--task-id", "dry-review-ok", "--prompt", "Review PR #42", "--dry-run",
             ],
@@ -3532,7 +3532,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     recon_refusals: list[cli.DispatchRefusal] = []
     rc_recon = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
             "--repo", "public", "--task-id", "dry-recon-refused", "--prompt", "Recon repo", "--dry-run",
         ],
         refusal_out=recon_refusals,
@@ -3543,7 +3543,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     smuggle_refusals: list[cli.DispatchRefusal] = []
     rc_smuggle = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "workspace-write",
+            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "workspace-write",
             "--repo", "public", "--pr", "42", "--review-profile", "code",
             "--task-id", "dry-smuggle-refused", "--prompt", "Implement change", "--dry-run",
         ],
@@ -3562,7 +3562,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     rev_cap_refusals: list[cli.DispatchRefusal] = []
     rc_rev_cap = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
             "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
             "--task-id", "dry-review-over-cap", "--prompt", "Review PR #42", "--dry-run",
         ],
@@ -3576,7 +3576,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
 
 _COORD_HARNESSES = [
     ("codex", "gpt-6.2-sol", 200_000, 260_000),
-    ("claude", "claude-opus-5-5", 400_000, 460_000),
+    ("claude", "claude-sonnet-5-6", 400_000, 460_000),
     ("agy", "gemini-4-neon-high", 400_000, 460_000),
 ]
 _HANDOFF_THREAD = "019b2f00-1111-7222-8333-444455556666"
@@ -3650,7 +3650,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
 
     # --dry-run refuses without creating context-handoff-<nonce>.json.
     rc_dry = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
         "--task-id", "child-dry", "--prompt", "Inspect", "--dry-run",
     ])
     err_dry = capsys.readouterr().err
@@ -3661,7 +3661,7 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
 
     # Live child dispatch refuses, names the durable request path, and publishes the request once.
     rc_live = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
         "--task-id", "child-blocked", "--prompt", "Inspect",
     ])
     err_live = capsys.readouterr().err
@@ -3691,21 +3691,21 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
     if boundary > 205_000:
         _write_harness_session(task_store, home_dir, parent_id, agent, model, 205_000)
         assert cli.main([
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
             "--task-id", "child-below-205k", "--prompt", "Inspect", "--dry-run",
         ]) == 0
         capsys.readouterr()
 
     _write_harness_session(task_store, home_dir, parent_id, agent, model, boundary - 1)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
         "--task-id", "child-below", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
 
     stdout.unlink()
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
         "--task-id", "child-unknown", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
@@ -3719,14 +3719,14 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
     ))
     monkeypatch.setenv(TASK_ENV, worker_id)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
         "--task-id", "child-of-worker", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
 
     monkeypatch.delenv(TASK_ENV, raising=False)
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
         "--task-id", "child-of-cto", "--prompt", "Inspect", "--dry-run",
     ]) == 0
     capsys.readouterr()
@@ -3746,9 +3746,9 @@ def test_watchdog_proactively_enforces_profile_handoff_and_backstop_without_touc
     plane_root = tmp_path / "plane-wd"
     plane_root.mkdir()
     parent_id, parent_nonce = "turn-watchdog-2952", "f" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 405_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-sonnet-5-6", 405_000)
     _write(_orchestrator_record(
-        parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
+        parent_id, run_nonce=parent_nonce, agent="claude", model="claude-sonnet-5-6",
         log_paths={"stdout": str(stdout)},
     ))
     # One active child and one settled child must survive untouched with handles/evidence preserved.
@@ -3889,9 +3889,9 @@ def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_chil
     home_dir.mkdir()
     monkeypatch.setenv("HOME", str(home_dir))
     parent_id, parent_nonce = "turn-spawning-gate", "e" * 32
-    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-opus-5-5", 405_000)
+    stdout = _write_harness_session(task_store, home_dir, parent_id, "claude", "claude-sonnet-5-6", 405_000)
     _write(_orchestrator_record(
-        parent_id, run_nonce=parent_nonce, agent="claude", model="claude-opus-5-5",
+        parent_id, run_nonce=parent_nonce, agent="claude", model="claude-sonnet-5-6",
         session_handoff_agent="claude-infra",
         log_paths={"stdout": str(stdout)},
     ))
@@ -3917,7 +3917,7 @@ def test_cli_child_dispatch_still_refused_at_profile_boundary_when_existing_chil
     monkeypatch.setattr(coordinator_handoff, "notify_handoff", lambda *_a, **_k: {"delivered": True})
 
     rc = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+        "dispatch", "--agent", "claude", "--model", "claude-sonnet-5-6", "--mode", "read-only",
         "--task-id", "child-new-blocked", "--prompt", "Inspect",
     ])
     err = capsys.readouterr().err

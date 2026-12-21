@@ -71,7 +71,7 @@ _LABELLED_SETTING_SOURCES = "project,local"
 _LABELLED_SETTINGS = json.dumps({"permissions": {"deny": _BACKGROUND_DENIES.split(",")}}, separators=(",", ":"))
 _BACKGROUND_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
 _ADVISOR_OFF_ENV = {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
-# Opus 5.5 advises headless workspace-write workers on Haiku 5.5 only when the dispatch
+# Opus 5.6 advises headless workspace-write workers on Haiku 5.5 only when the dispatch
 # asks with --advisor opus (#12094, operator decision 2026-10-30). Every other run, read-only reviews and
 # Opus included, keeps the advisor disabled. The advisor needs Claude Code's feature-flag fetch: the child
 # environment is an allowlist that carries no telemetry opt-out, and the flag is silently inert if
@@ -151,6 +151,19 @@ def model_id(model: str) -> str | None:
     if alias in {"haiku", "opus", "sonnet", "fable"}:
         return _newest_claude(alias)
     return canonical_model_id(model)
+
+
+def default_effort(model: str, role: str, task_family: str | None) -> str | None:
+    """Use a routine rate only for an identified routine task. Reviews and drivers stay high."""
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    entry = load_model_catalog()["models"].get(model_id(model), {})
+    if not entry.get("default_effort"):
+        return None
+    if role in {"reviewer", "coordinator"}:
+        return "high"
+    key = "routine_effort" if task_family in entry.get("routine_tasks", ()) else "default_effort"
+    return str(entry[key])
 
 
 def advisor_enabled(spec: TaskSpec) -> bool:
@@ -356,6 +369,7 @@ def parse(
     synthetic_billing_error = False
     saw_model_activity = False
     models: set[str] = set()
+    refusal_models: set[str] = set()
     final: list[tuple[object, list[str]]] = []  # (message id, text blocks) of each message after the last tool call
     # Runtime evidence for Ukrainian reviews: Sources tool calls whose result came back without error.
     sources_calls, completed = set(), set()
@@ -404,6 +418,8 @@ def parse(
                 if "parent_tool_use_id" in event and event["parent_tool_use_id"] is None:
                     if model != "<synthetic>":
                         models.add(_reported_model(model))
+                        if isinstance(message, dict) and message.get("stop_reason") == "refusal":
+                            refusal_models.add(_reported_model(model))
                     synthetic_billing_error = (
                         model == "<synthetic>" and event.get("error") == ClaudeProviderRefusal.BILLING
                     )
@@ -443,7 +459,8 @@ def parse(
             error = "claude: missing structured output"
     # Terminal usage includes auxiliary calls. It corroborates the main thread only.
     resolved_model = one_model(models) if stream_clean and terminals == 1 else None
-    if not resolved_model or resolved_model not in _usage_models(result):
+    usage_models = _usage_models(result) - {""} if stream_clean and terminals == 1 else set()
+    if not resolved_model or resolved_model not in usage_models:
         resolved_model = None
     error_code = None
     # Check the raw accounting fields before normalization can discard malformed values.
@@ -466,6 +483,7 @@ def parse(
         text, usage, error or (None if text else "claude: missing final text"),
         resolved_model=resolved_model, sources_mcp_call_count=len(sources_calls & completed),
         provider_terminal_error_code=error_code, mcp_failures=mcp_failure_counts(mcp_failures),
+        claude_refusal_models=tuple(sorted(refusal_models & usage_models)),
     )
 
 

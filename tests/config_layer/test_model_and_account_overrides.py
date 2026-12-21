@@ -113,24 +113,24 @@ def test_model_catalog_override_updates_agy_wire_model_and_model_families(
     override_dir = _make_override_dir(tmp_path)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
 
-    assert agy_provider.transport_model("claude-opus-5-5") == "claude-opus-5-5-high"
+    assert agy_provider.transport_model("claude-opus-5-6") == "claude-opus-5-6-high"
 
     override_path = _write_override(
         override_dir,
         "model_catalog.yaml",
         (
             "models:\n"
-            "  claude-opus-5-5:\n"
+            "  claude-opus-5-6:\n"
             "    routing_wire_ids:\n"
-            "      agy: claude-opus-5-5-medium\n"
+            "      agy: claude-opus-5-6-medium\n"
         ),
     )
 
-    assert agy_provider.transport_model("claude-opus-5-5") == "claude-opus-5-5-medium"
-    assert checks._model_families()["claude-opus-5-5-medium"] == "anthropic"
+    assert agy_provider.transport_model("claude-opus-5-6") == "claude-opus-5-6-medium"
+    assert checks._model_families()["claude-opus-5-6-medium"] == "anthropic"
 
     override_path.unlink()
-    assert agy_provider.transport_model("claude-opus-5-5") == "claude-opus-5-5-high"
+    assert agy_provider.transport_model("claude-opus-5-6") == "claude-opus-5-6-high"
 
 
 def test_agent_defaults_override_updates_claude_codex_agy_default_accounts_and_restores(
@@ -249,7 +249,7 @@ def test_agent_defaults_override_updates_claude_codex_agy_default_accounts_and_r
             "ukrainian_seats.anthropic_model",
         ),
         (
-            "merge_mode: replace\nschema_version: 1\naccounts:\n  claude:\n    default: a\n    subscription_labels: [a]\n    api_key_labels: [kk]\n  codex:\n    default: sub\n    bound_accounts: [b-sub]\n    subscription_accounts: [sub, b-sub]\n    aliases: {}\n  agy:\n    default: a\n    bound_accounts: [b]\nagents:\n  claude:\n    default_model: claude-opus-5-5\nopencode:\n  default_endpoint: deepseek\n  models:\n    deepseek: deepseek/deepseek-flash\n  openrouter_providers: [fireworks/us]\n  openrouter_variant: high\n  savant_default_effort: high\nukrainian_seats:\n  anthropic_model: claude-opus-5-5\nai_llm:\n  claude_model_ladder: [claude-opus-5-5]\n  agy_gemini_model: gemini-4-hydrogen-medium\nagent_aliases: {}\n",
+            "merge_mode: replace\nschema_version: 1\naccounts:\n  claude:\n    default: a\n    subscription_labels: [a]\n    api_key_labels: [kk]\n  codex:\n    default: sub\n    bound_accounts: [b-sub]\n    subscription_accounts: [sub, b-sub]\n    aliases: {}\n  agy:\n    default: a\n    bound_accounts: [b]\nagents:\n  claude:\n    default_model: claude-opus-5-6\nopencode:\n  default_endpoint: deepseek\n  models:\n    deepseek: deepseek/deepseek-flash\n  openrouter_providers: [fireworks/us]\n  openrouter_variant: high\n  savant_default_effort: high\nukrainian_seats:\n  anthropic_model: claude-opus-5-6\nai_llm:\n  claude_model_ladder: [claude-opus-5-6]\n  agy_gemini_model: gemini-4-hydrogen-medium\nagent_aliases: {}\n",
             "agents",
         ),
     ],
@@ -308,7 +308,7 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
     assert GrokBuildAdapter.default_model == "grok-4.7"
     assert opencode_provider.endpoint(None) == "deepseek"
     assert dispatch_cli._agent_aliases()["sol"] == "codex"
-    assert ukrainian_seats.anthropic_ukrainian_model() == "claude-opus-5-5"
+    assert ukrainian_seats.anthropic_ukrainian_model() == "claude-opus-5-6"
 
     override_path = _write_override(
         override_dir,
@@ -316,7 +316,7 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
         (
             "agents:\n"
             "  claude:\n"
-            "    default_model: claude-opus-5-5\n"
+            "    default_model: claude-opus-5-6\n"
             "    default_effort: medium\n"
             "  agy:\n"
             "    default_model: gemini-4-neon-high\n"
@@ -336,7 +336,7 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
 
     assert AgyAdapter.default_model == "gemini-4-neon-high"
     assert GrokBuildAdapter.default_effort == "medium"
-    assert registry.get_agent_entry("claude")["default_model"] == "claude-opus-5-5"
+    assert registry.get_agent_entry("claude")["default_model"] == "claude-opus-5-6"
     assert opencode_provider.endpoint(None) == "openrouter"
     assert dispatch_cli._agent_aliases()["neon"] == "agy"
 

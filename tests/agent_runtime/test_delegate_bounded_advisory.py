@@ -154,8 +154,11 @@ def scope(**overrides):
 
 @pytest.mark.usefixtures('configured_roots')
 def test_mechanical_and_recon_roles_resolve_to_helpers_and_never_sonnet():
-    assert [row.model_id for row in resolve_role("routine_mechanical", purpose="inspect").candidates] == [HAIKU]
-    assert [row.model_id for row in resolve_role("readonly_recon", purpose="inspect").candidates] == [HAIKU, "gpt-6-luna"]
+    for role, helpers in (("routine_mechanical", [HAIKU]), ("mechanical_classification", [HAIKU]),
+                          ("readonly_recon", [HAIKU, "gpt-6-luna"])):
+        rows = resolve_role(role, purpose="inspect").candidates
+        assert [row.model_id for row in rows] == [*helpers, "claude-opus-5-6"]
+        assert rows[-1].effort == rows[-1].argv[rows[-1].argv.index("--effort") + 1] == "medium"
     policy = load_model_catalog()["execution_routing"]["sol_advised_bounded"]
     assert policy["preferred_worker"]["model_id"] != HAIKU
 
@@ -315,7 +318,7 @@ def test_reviewer_resolver_never_selects_haiku(profile, risk):
 @pytest.mark.parametrize("formal", [True, False])
 @pytest.mark.parametrize("risk", ["low", "medium", "high", "critical"])
 def test_custom_review_metadata_cannot_grant_haiku_authority(formal, risk):
-    candidate = replace(REVIEW_CANDIDATES["claude-opus-5-5"], concrete_model=HAIKU,
+    candidate = replace(REVIEW_CANDIDATES["claude-opus-5-6"], concrete_model=HAIKU,
                         invocation=f"dispatch --agent claude --model {HAIKU}",
                         model_roles=frozenset({"routine_review", "critical_review"}))
     result = resolve_reviewer(ResolverInputs(author_model="gpt-6.1-sol", risk=risk,

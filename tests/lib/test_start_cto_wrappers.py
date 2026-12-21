@@ -59,7 +59,7 @@ def clean_selection(monkeypatch: pytest.MonkeyPatch, _launcher_parent_environmen
 @pytest.mark.parametrize("case", ("default", "model", "effort", "environment", "precedence"))
 def test_cto_selection_and_dry_run(name: str, case: str, launch_with_usage) -> None:
     model = "claude-opus-5-5" if name == WRAPPERS[0] else CURRENT_SOL
-    alternate = "claude-fable-5-1" if name == WRAPPERS[0] else model
+    alternate = "claude-opus-5-6" if name == WRAPPERS[0] else model
     args: tuple[str, ...] = ()
     env: dict[str, str] = {}
     expected_model, effort = model, "high"

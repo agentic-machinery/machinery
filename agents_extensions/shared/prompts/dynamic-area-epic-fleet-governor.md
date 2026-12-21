@@ -175,11 +175,11 @@ Use the live model catalog and rules as authority. Standing task-fit defaults:
   review. Require Sources MCP and VESUM evidence for linguistic claims.
 - Codex routing: Sol @ `high` handles coding and review; Luna @ `high` handles
   routine bounded work and scouting; hard consequential advisory judgment uses
-  Opus 5.5 / Sol 6.2 @ `high` (#9583).
-- Claude Opus 5.5 handles hard Claude-lane coding where applicable. Give each
+  Opus 5.6 / Sol 6.2 @ `high` (#9583).
+- Claude Opus 5.6 handles hard Claude-lane coding where applicable. Give each
   Hydrogen worker a complete brief with acceptance criteria.
 - Grok may own sustained daily driving where the roster permits. Advisors
-  (Opus 5.5 / Sol 6.2) are summoned for short judgment, not polling.
+  (Opus 5.6 / Sol 6.2) are summoned for short judgment, not polling.
 
 ## Compose native V2 and the external fleet
 

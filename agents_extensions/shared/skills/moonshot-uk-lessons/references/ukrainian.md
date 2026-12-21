@@ -44,7 +44,7 @@ eligible P2 seat with Sources on a supported harness and level.
 Resolve the exact-head independent reviewers through the
 [Ukrainian review profile](../../review-loop/references/ukrainian.md). Use its quorum and
 author-family exclusions. The eligible models are Gemini through native AGY, GPT via the
-qualified Sol route, and native Opus 5.5 with Sources. Each qualified reviewer must have working
+qualified Sol route, and native Opus 5.6 with Sources. Each qualified reviewer must have working
 Sources MCP and run `verify_words`, `query_cefr_level`, and `check_russian_shadow`, plus the
 applicable facet and seminar checks. Preserve the tool receipts and the formal verdict for each
 required seat.

@@ -92,3 +92,5 @@ class ParsedResult:
     provider_terminal_error_code: ClaudeProviderRefusal | None = None
     # MCP client start or transport failures: one entry per server, phase and attribution, with its count (#2466).
     mcp_failures: tuple[dict[str, str | int], ...] = ()
+    # Main-thread stop_reason=refusal events corroborated by terminal modelUsage.
+    claude_refusal_models: tuple[str, ...] = ()

@@ -493,7 +493,9 @@ def gemini_api_credit_estimates(
 CLAUDE_API_PRICE_DATE = "2026-12-10"
 _CLAUDE_API_PRICES = {
     "claude-opus-5-5": (Decimal("4"), Decimal("5"), Decimal("8"), Decimal("0.20"), Decimal("20")),
+    "claude-opus-5-6": (Decimal("4"), Decimal("5"), Decimal("8"), Decimal("0.20"), Decimal("20")),
     "claude-sonnet-5-5": (Decimal("2"), Decimal("2.50"), Decimal("4"), Decimal("0.10"), Decimal("10")),
+    "claude-sonnet-5-6": (Decimal("2"), Decimal("2.50"), Decimal("4"), Decimal("0.10"), Decimal("10")),
     "claude-haiku-5-5": (Decimal("0.10"), Decimal("0.125"), Decimal("0.20"), Decimal("0.01"), Decimal("0.50")),
     "claude-fable-5-2": (Decimal("8"), Decimal("10"), Decimal("16"), Decimal("0.20"), Decimal("40")),
     "claude-fable-5-1": (Decimal("10"), Decimal("12.50"), Decimal("20"), Decimal("0.25"), Decimal("50")),

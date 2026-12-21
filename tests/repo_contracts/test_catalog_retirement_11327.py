@@ -53,7 +53,7 @@ def test_predecessor_fable_successor_is_an_active_model() -> None:
     """claude-fable-5 cannot name a retired successor."""
     catalog = load_model_catalog()
     successor = catalog["models"]["claude-fable-5"]["replaced_by"]
-    assert successor == "claude-fable-5-1"
+    assert successor == "claude-opus-5-6"
     assert catalog["models"][successor]["lifecycle"] == "active"
 
 

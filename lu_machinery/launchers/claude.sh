@@ -68,8 +68,8 @@ launcher_adapter_exec() {
     export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1
   fi
   local cmd=(claude)
-  # Pin --model / --effort only when set: the driver defaults to Opus 5.5 at
-  # high (launcher_defaults); interactive defaults to Opus 5.5 too.
+  # Pin --model / --effort only when set: the driver defaults to Sonnet 5.6 at
+  # high (launcher_defaults); interactive defaults to Opus 5.6.
   if [ -n "${LC_MODEL:-}" ]; then
     cmd+=(--model "$LC_MODEL")
   fi

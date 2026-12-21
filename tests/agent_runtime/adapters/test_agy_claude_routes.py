@@ -206,12 +206,12 @@ def test_review_route_denies_commands_and_writes_with_explicit_effort(tmp_path, 
     assert "write_file(*)" in permissions["deny"]
 
 
-@pytest.mark.parametrize("author", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize("author", ["claude-opus-5-6", "claude-sonnet-5-5"])
 def test_anthropic_agy_fixture_candidate_cannot_review_anthropic_author(author):
     candidate = replace(
-        REVIEW_CANDIDATES["claude-opus-5-5"],
+        REVIEW_CANDIDATES["claude-opus-5-6"],
         name="fixture-anthropic-agy",
-        concrete_model="claude-opus-5-5-high",
+        concrete_model="claude-opus-5-6-high",
         route="agy",
         transport="agy",
         family="anthropic",
@@ -612,13 +612,15 @@ def test_claude_worker_keeps_the_real_shell_output_hook_gate(tmp_path, model):
 
 
 @pytest.mark.parametrize("config", [{"risk": "critical"}, {"owned_paths": ["scripts/delegate.py"]}])
-def test_opus_security_worker_keeps_its_existing_catalog_role(tmp_path, monkeypatch, config):
+def test_legacy_agy_opus_cannot_inherit_successor_security_role(tmp_path, monkeypatch, config):
     monkeypatch.setattr(agy, "require_hook_config", lambda *a, **k: None)
     monkeypatch.setattr(agy, "_require_background_wait_support", lambda *a: None)
     monkeypatch.setattr(agy, "_build_log_path", lambda *a: tmp_path / "agy.log")
-    plan = build(tmp_path, SLUGS[0], "workspace-write", config)
-    assert plan.cmd[plan.cmd.index("--model") + 1] == SLUGS[0]
-    assert "--dangerously-skip-permissions" in plan.cmd
+    with pytest.raises(ValueError, match="agy_claude_security_refused"):
+        build(tmp_path, SLUGS[0], "workspace-write", config)
+    authority = agy.load_model_catalog()["models"]["claude-opus-5-6"]
+    assert authority["routing_wire_ids"]["agy"] == "claude-opus-5-6-high"
+    assert "security_review" in authority["roles"]
 
 
 @pytest.mark.parametrize("slug", SLUGS)

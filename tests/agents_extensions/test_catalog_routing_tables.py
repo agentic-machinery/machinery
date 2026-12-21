@@ -303,7 +303,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
                 assert not (family[name] == "anthropic" and candidates[name]["transport"] == "cursor"), (risk, name)
         on_ladder = {name for rung in ladders[risk] for name in rung}
         assert not [name for name in on_ladder if "sonnet" in name], risk
-        assert "claude-opus-5-5" in on_ladder, risk
+        assert "claude-opus-5-6" in on_ladder, risk
         # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
         assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
         assert "grok-4.7-native" in on_ladder, risk
@@ -313,15 +313,15 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
         assert "xai_reviewer/native" in routes
     assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native", "agy"]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
-    opus = catalog["models"]["claude-opus-5-5"]
+    opus = catalog["models"]["claude-opus-5-6"]
     assert (opus["routing_wire_ids"], opus["transports"]) == (
-        {"native_claude": "claude-opus-5-5", "agy": "claude-opus-5-5-high"},
+        {"native_claude": "claude-opus-5-6", "agy": "claude-opus-5-6-high"},
         ["native_claude", "agy"],
     )
     # No Cursor substitution row exists, so no Claude model substitutes onto Cursor (GROK-CANCEL-1110).
     assert "cursor" not in catalog["budget_substitution_models"]
-    assert catalog["models"]["claude-fable-5-1"]["lifecycle"] == "active"
-    assert catalog["models"]["claude-fable-5-1"]["transports"] == ["native_claude"]
+    assert catalog["models"]["claude-fable-5-1"]["lifecycle"] == "retired"
+    assert catalog["models"]["claude-fable-5-1"]["transports"] == []
     assert catalog["models"]["claude-sonnet-5-5"]["transports"] == []
 
 

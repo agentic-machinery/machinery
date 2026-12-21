@@ -7,7 +7,7 @@ from pathlib import Path
 from .agent_runtime_call import call_agent_with_fallback
 from .fallback import CallResult
 
-CLAUDE_MODEL_LADDER = ("claude-opus-5-5",)
+CLAUDE_MODEL_LADDER = ("claude-opus-5-6",)
 
 
 def call_claude_with_fallback(
@@ -15,7 +15,7 @@ def call_claude_with_fallback(
     *,
     task_name: str,
     preferred_model: str | None = None,
-    effort: str | None = "xhigh",
+    effort: str | None = "medium",
     per_rung_timeout_s: int | None = None,
     overall_timeout_s: int | None = None,
     max_retries: int = 3,

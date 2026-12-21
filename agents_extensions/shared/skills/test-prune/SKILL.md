@@ -35,7 +35,7 @@ each rule: [research](references/research.md).
   systems (schemas, exit codes or file formats another component reads).
 - **Swarm limits:** classification by `claude-haiku-5-5`, read-only, about 25 test files per
   task, at most 8 in parallel, through the dispatcher; Haiku never receives security-area files.
-  Every proposed batch is checked by `gpt-6.2-sol` or `claude-opus-5-5` against the evidence
+  Every proposed batch is checked by `gpt-6.2-sol` or `claude-opus-5-6` against the evidence
   before it enters a PR.
 - **Pull requests:** one per category (merges included), each through `full-send`; the brief's
   follow-up cap bounds how many.

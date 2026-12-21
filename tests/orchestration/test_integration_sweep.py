@@ -126,7 +126,9 @@ def test_untokened_carbon_approval_is_not_a_reviewer_of_record(model):
     assert sweep.lookup_verdict([untokened], SHA, "fleet").state == "needs-CF"
     rows = [record(task="review-sol"), untokened]
     assert sweep.lookup_verdict(rows, SHA, "fleet", second_review=True).state == "APPROVED"
-    # A model that reviews of record (Opus) keeps that seat when untokened.
+    # A prior Opus approval stays readable, but a new review cannot use the old seat.
+    assert not sweep.reviews_of_record("claude-opus-5-5")
+    assert sweep.reviews_of_record("claude-opus-5-6")
     ordinary = record(task="review-opus", model="claude-opus-5-5", family="anthropic")
     assert sweep.lookup_verdict([ordinary], SHA, "fleet").state == "APPROVED"
     assert sweep.lookup_verdict([record(task="review-sol"), ordinary], SHA, "fleet").state == "APPROVED"

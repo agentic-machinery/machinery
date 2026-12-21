@@ -46,24 +46,24 @@ def test_claude_interactive_pins_opus_unless_explicit() -> None:
     default = run_launcher("start-claude.sh")
     fable = run_launcher("start-claude.sh", "--model", "fable")
     assert default.returncode == 0
-    assert fable.returncode == 0
-    assert "would exec claude --model claude-opus-5-5" in default.stdout
+    assert fable.returncode == 2
+    assert "would exec claude --model claude-opus-5-6" in default.stdout
     assert "--effort" not in default.stdout
     assert "would exec claude " in default.stdout
-    assert "would exec claude --model claude-fable-5-1" in fable.stdout
+    assert "retired" in fable.stderr
     fable52 = run_launcher("start-claude.sh", "--model", "claude-fable-5-2")
-    assert fable52.returncode == 0, fable52.stderr
-    assert "would exec claude --model claude-fable-5-2" in fable52.stdout
+    assert fable52.returncode == 2, fable52.stderr
+    assert "retired" in fable52.stderr
 
 
 def test_claude_interactive_injects_effort_when_explicit() -> None:
     result = run_launcher("start-claude.sh", "--effort", "high")
     assert result.returncode == 0, result.stderr
-    assert "would exec claude --model claude-opus-5-5 --effort high" in result.stdout
+    assert "would exec claude --model claude-opus-5-6 --effort high" in result.stdout
 
-    both = run_launcher("start-claude.sh", "--model", "fable", "--effort", "xhigh")
+    both = run_launcher("start-claude.sh", "--model", "sonnet", "--effort", "xhigh")
     assert both.returncode == 0, both.stderr
-    assert "would exec claude --model claude-fable-5-1 --effort xhigh" in both.stdout
+    assert "would exec claude --model claude-sonnet-5-6 --effort xhigh" in both.stdout
 
 
 @pytest.mark.parametrize("model", ("not-certified", CURRENT_SOL))
@@ -74,7 +74,7 @@ def test_claude_rejects_models_outside_native_profile(model: str) -> None:
 
 
 def test_certified_claude_driver_models_are_revalidated() -> None:
-    for model in ("fable", "opus"):
+    for model in ("claude-sonnet-5-6", "sonnet"):
         result = run_launcher("start-claude-driver.sh", "--epic", "devops", "--model", model)
         assert result.returncode == 0, result.stderr
         assert "would claim lease" in result.stdout
@@ -86,7 +86,7 @@ def test_cto_explicit_opus_epics_uses_native_profile() -> None:
     result = run_launcher("start-claude-cto.sh", "--epic", "epics", "--model", "opus")
     assert result.returncode == 0, result.stderr
     assert "credential_source=claude-cli" in result.stdout
-    assert "would exec claude --model claude-opus-5-5\\[1m\\] --effort high" in result.stdout
+    assert "would exec claude --model claude-opus-5-6\\[1m\\] --effort high" in result.stdout
     assert "slot=claude-epics" in result.stdout
 
 
@@ -118,14 +118,14 @@ def test_interactive_launcher_refuses_every_retired_catalog_id(model, suffix, vi
     assert "would exec claude" not in result.stdout
 
 
-OPUS_5_5_1M = "claude-opus-5-5\\[1m\\]"  # printf %q form of claude-opus-5-5[1m]
+COORDINATOR = "claude-sonnet-5-6"
 
 
-def test_claude_driver_default_seat_runs_opus_at_high() -> None:
-    """#2643: the seat default, Opus 5.5 (1M) at high, is what launches."""
+def test_claude_driver_default_seat_runs_sonnet_at_high() -> None:
+    """#2643: the seat default, Sonnet 5.6 at high, is what launches."""
     result = run_launcher("start-claude-driver.sh", "--epic", "devops")
     assert result.returncode == 0, result.stderr
-    assert f"would exec claude --model {OPUS_5_5_1M} --effort high" in result.stdout
+    assert f"would exec claude --model {COORDINATOR} --effort high" in result.stdout
 
 
 @pytest.mark.parametrize("inherited", ["", "0", "1"])
@@ -200,20 +200,20 @@ def test_claude_driver_default_yields_to_launcher_env() -> None:
         "start-claude-driver.sh",
         "--epic",
         "devops",
-        env={"LAUNCHER_MODEL": "fable", "LAUNCHER_EFFORT": "medium"},
+        env={"LAUNCHER_MODEL": "claude-sonnet-5-6", "LAUNCHER_EFFORT": "medium"},
     )
     assert result.returncode == 0, result.stderr
-    assert "would exec claude --model claude-fable-5-1 --effort medium" in result.stdout
+    assert "would exec claude --model claude-sonnet-5-6 --effort medium" in result.stdout
 
-    # C-4965: the driver allowlist admits the explicit Fable 5.2 pin; the alias stays 5.1.
+    # A launcher environment override cannot restore retired Fable.
     pinned = run_launcher(
         "start-claude-driver.sh",
         "--epic",
         "devops",
         env={"LAUNCHER_MODEL": "claude-fable-5-2", "LAUNCHER_EFFORT": "medium"},
     )
-    assert pinned.returncode == 0, pinned.stderr
-    assert "would exec claude --model claude-fable-5-2 --effort medium" in pinned.stdout
+    assert pinned.returncode == 2, pinned.stderr
+    assert "retired" in pinned.stderr
 
 
 @pytest.mark.parametrize(
@@ -227,7 +227,7 @@ def test_claude_driver_default_yields_to_launcher_env() -> None:
 def test_claude_driver_accepts_effort_before_or_after_epic(argv: tuple[str, ...]) -> None:
     result = run_launcher("start-claude-driver.sh", *argv)
     assert result.returncode == 0, result.stderr
-    assert f"would exec claude --model {OPUS_5_5_1M} --effort xhigh" in result.stdout
+    assert f"would exec claude --model {COORDINATOR} --effort xhigh" in result.stdout
 
 
 def test_claude_rejects_unknown_effort() -> None:
@@ -269,7 +269,7 @@ def test_claude_headless_and_isolated_review_do_not_inherit_seat_or_window(tmp_p
     for name, value in parent.items():
         monkeypatch.setenv(name, value)
     for provider in ("claude", "acpx-claude-shadow"):
-        child = build_agent_env(provider=provider, model="claude-opus-5-5")
+        child = build_agent_env(provider=provider, model="claude-opus-5-6")
         assert not child.keys() & parent.keys()
     isolated = build_reviewer_env(
         engine="claude", reject_root=tmp_path, source={**parent, "HOME": str(Path.home()), "PATH": "/usr/bin"},

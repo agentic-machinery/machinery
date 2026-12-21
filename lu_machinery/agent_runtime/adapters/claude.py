@@ -922,7 +922,7 @@ class ClaudeAdapter:
     """Adapter for the provisioned native ``claude`` CLI in print mode."""
 
     name: str = "claude"
-    default_model: str = "claude-opus-5-5"
+    default_model: str = "claude-opus-5-6"
     # Operator 2026-08-13: headless/print defaults to high when the caller
     # omits effort; interactive start-claude.sh leaves effort to the session.
     default_effort: str = "high"
@@ -1091,7 +1091,10 @@ class ClaudeAdapter:
 
         # Effort (reasoning level) — version-gated. See #1396. Omitted effort
         # defaults to the headless lane default (high, operator 2026-08-13).
-        effective_effort = effort if effort is not None else self.default_effort
+        from lu_machinery.dispatcher.providers.claude import default_effort
+
+        role = "reviewer" if review_isolation or reviewer_guard else "worker"
+        effective_effort = effort or default_effort(model or self.default_model, role, tc.get("research_task_family")) or self.default_effort
         if tc.get("review_attempt_boundary") and tc.get("review_access") == "full":
             cmd.extend(["--effort", effective_effort])
         elif not review_isolation:
@@ -1216,6 +1219,11 @@ class ClaudeAdapter:
         if cli_version and cli_version >= _EFFORT_MIN_VERSION:
             cmd.append("--exclude-dynamic-system-prompt-sections")
 
+        from lu_machinery.lib.rules_core import claude_prompt
+
+        prompt = claude_prompt(
+            prompt, model or self.default_model, mode=mode, owned_paths=str(tc.get("owned_paths", [])),
+        )
         # Large sealed review dossiers and multi-lesson coherence prompts can
         # exceed execve ARG_MAX (Linux MAX_ARG_STRLEN = 128KB). Claude print
         # mode accepts text on stdin, so the isolation path and large prompts

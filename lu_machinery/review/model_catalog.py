@@ -1212,10 +1212,10 @@ def canonical_model_id(model: Any, catalog: dict[str, Any] | None = None) -> str
 
     Matches case-insensitively through catalog aliases and harness prefixes
     (``codex:gpt-6-luna``, ``openai/gpt-6-luna``), drops a bracketed context
-    suffix (``claude-opus-5-5[1m]``), and resolves a provider variant such as
+    suffix (``claude-opus-5-6[1m]``), and resolves a provider variant such as
     ``gpt-6-luna-high`` to the longest catalog id it extends. A variant names
     that model only when everything after the id is one effort or thinking
-    suffix (``VARIANT_SUFFIX``); ``claude-opus-5-6`` is an unknown model, not
+    suffix (``VARIANT_SUFFIX``); ``claude-opus-5-7`` is an unknown model, not
     a variant of ``claude-opus-5``.
     """
     return _catalog_match(model, catalog, variants_only=True)
@@ -1521,7 +1521,7 @@ def retired_model_refusal(
 
     Delegate, the runner and adapter model guards call this before side effects.
     Unknown ids return None; transport gates own them. An unknown spelling that extends a retired
-    or red-team-only id (``claude-opus-5-6``, ``gemma-4-26b-a4b-it``) names no catalog model, but
+    or red-team-only id (``claude-opus-5-7``, ``gemma-4-26b-a4b-it``) names no catalog model, but
     stays refused here as it was before identity stopped reading it as that model (C-4967).
     """
     text = str(model or "").strip()

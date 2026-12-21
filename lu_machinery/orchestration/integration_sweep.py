@@ -317,7 +317,7 @@ def is_second_reviewer_model(model: object) -> bool:
 def reviews_of_record(model: object, *, recorded: bool = False) -> bool:
     """Whether ``model`` can supply a review of record.
 
-    The recorded-marker reader also accepts Flash approvals issued before its seat moved.
+    The recorded-marker reader also accepts pre-transition Flash and Opus 5.5 approvals.
     New review admission uses the active catalog roles. Second-review roles never qualify.
     """
     from lu_machinery.review.model_catalog import (
@@ -333,7 +333,7 @@ def reviews_of_record(model: object, *, recorded: bool = False) -> bool:
         model_id = resolve_catalog_model_id(model, catalog)
         if model_id is None:
             return False
-        if recorded and model_id == "gemini-3.8-flash-high":
+        if recorded and model_id in {"gemini-3.8-flash-high", "claude-opus-5-5"}:
             return True
         review = set(catalog["review_scheduler"]["activity_roles"]["review"]) - {"second_review"}
         spec = catalog["models"][model_id]
@@ -344,7 +344,7 @@ def reviews_of_record(model: object, *, recorded: bool = False) -> bool:
 
 def is_second_review_only(model: object) -> bool:
     """A historical second reviewer that is never a reviewer of record (Carbon)."""
-    return is_second_reviewer_model(model) and not reviews_of_record(model)
+    return is_second_reviewer_model(model) and not reviews_of_record(model, recorded=True)
 
 
 def model_family(model: object) -> str | None:

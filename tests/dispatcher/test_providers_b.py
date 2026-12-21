@@ -1028,7 +1028,8 @@ def test_agy_usage_keeps_only_known_non_negative_integer_counters():
 
 @pytest.mark.parametrize(("model", "attested"), [
     ("gemini-3.8-flash-high", "unrecognized"),
-    ("claude-opus-5-5-high", "claude-opus-5-5-high"),
+    ("claude-opus-5-6-high", "claude-opus-5-6-high"),
+    ("claude-opus-5-5-high", "unrecognized"),
     ("claude-sonnet-5-5-high", "unrecognized"),
     ("gpt-6.1-sol", "unrecognized"),
     ("gemini-9-forged", "unrecognized"),
@@ -1759,3 +1760,38 @@ def test_codex_scoped_config_names_only_stdio_sources(tmp_path, monkeypatch, age
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")
+
+
+@pytest.mark.parametrize(("provider", "model", "mode", "guided"), [
+    ("claude", "claude-opus-5-6[1m]", "read-only", True),
+    ("claude", "claude-opus-5-6", "workspace-write", True),
+    ("claude", "claude-sonnet-5-6", "workspace-write", True),
+    ("claude", "sonnet", "read-only", True),
+    ("agy", "claude-opus-5-6-high", "read-only", True),
+    ("agy", "gemini-4-neon-high", "read-only", False),
+    ("claude", "claude-haiku-5-5", "workspace-write", False),
+])
+def test_claude_guidance_survives_final_prompt_assembly(tmp_path, monkeypatch, provider, model, mode, guided):
+    """A provider's stdin can be replaced at launch, including on reviewer corrections."""
+    import hashlib
+
+    brief = tmp_path / "brief"
+    brief.write_bytes(b"Check the work.\r\n")
+    spec = TaskSpec("guidance", provider, model, "high", mode, tmp_path, brief, tmp_path / "result",
+                    options={"dry_run": "True", "owned_path": '["src/task.py"]'})
+    monkeypatch.setattr(agy_sandbox, "launcher", lambda spec, argv: argv)
+    monkeypatch.setattr(agy_sandbox, "unavailable", lambda: None)
+    for correction in (None, b"Correct the verdict."):
+        invocation = runtime_context.build(spec, {}, launch_prompt=correction)
+        body = invocation.stdin.decode()
+        if provider == "agy":
+            body = json.loads(body)["message"]["content"][0]["text"]
+        start = "Working with your user (Claude 5.6 models)."
+        assert body.count(start) == int(guided)
+        if guided:
+            assert ("Read-only. No files are writable." if mode == "read-only" else 'Owned paths: ["src/task.py"]') in body
+            assert "Never use credentials or files found outside that scope." in body
+            guidance = body[body.index(start):].split("\n\n", 1)[0]
+            assert hashlib.sha256(guidance.encode()).hexdigest() == "acaf52f60bbda4d37ab2f07eedae00a322cd4def77981ff4fdab31c366850571"
+        assert body.endswith((correction or brief.read_bytes()).decode())
+    assert brief.read_bytes() == b"Check the work.\r\n"

@@ -47,14 +47,14 @@ agents:
   codex-desktop:
     default_model: gpt-6.2-sol
   claude:
-    default_model: claude-opus-5-5
+    default_model: claude-opus-5-6
     default_effort: high
   claude-desktop:
-    default_model: claude-opus-5-5
+    default_model: claude-opus-5-6
   claude-infra:
-    default_model: claude-opus-5-5
+    default_model: claude-opus-5-6
   claude-monitor:
-    default_model: claude-opus-5-5
+    default_model: claude-opus-5-6
   gemini:
     default_model: gemini-4-hydrogen-medium
   grok:
@@ -106,11 +106,11 @@ opencode:
   savant_default_effort: high
 
 ukrainian_seats:
-  anthropic_model: claude-opus-5-5
+  anthropic_model: claude-opus-5-6
 
 ai_llm:
   claude_model_ladder:
-    - claude-opus-5-5
+    - claude-opus-5-6
   agy_gemini_model: gemini-4-hydrogen-medium
 
 agent_aliases:

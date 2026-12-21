@@ -320,7 +320,7 @@ def _stub_binary(
             "claude_code_launch_identity": "1:2:3:4:5",
             "claude_code_executable_identity": "1:2:3:4000000000:5000000000",
             "claude_code_version": "2.1.296",
-            "claude_code_version_floor": "2.1.280" if model == "claude-opus-5-5" else "2.1.116",
+            "claude_code_version_floor": "2.1.280" if model == "claude-opus-5-6" else "2.1.116",
         },
     )
     monkeypatch.setattr(acpx_module, "_require_claude_acp_launcher", lambda *, adapter_label: "/repo/claude_acp_exec.sh")
@@ -1956,7 +1956,7 @@ def _install_cursor_stand_in_pin(monkeypatch):
 @pytest.mark.parametrize(
     ("adapter_class", "participant", "acpx_agent", "fixed_model", "auth_env"),
     [
-        (AcpxClaudeShadowAdapter, "claude", "claude", "claude-opus-5-5", None),
+        (AcpxClaudeShadowAdapter, "claude", "claude", "claude-opus-5-6", None),
         (AcpxCursorShadowAdapter, "cursor", "cursor", CURSOR_STAND_IN_PIN, None),
         (AcpxPoolShadowAdapter, "pool", "pool", None, None),
     ],
@@ -2345,14 +2345,10 @@ def test_claude_sealed_review_turn_budget_is_derived_from_required_chunks(tmp_pa
     ],
 )
 def test_acp_consult_route_refuses_a_fable_pin_before_dispatch(participant, model):
-    """#9583: Fable lacks consult roles; its native-only transport also bars Cursor."""
+    """#9583: Retired Fable pins must be refused on both native and Cursor routes."""
     from lu_machinery.agent_runtime import runner
 
-    reason = (
-        "does not implement catalog transport 'cursor'"
-        if participant == "cursor"
-        else "holds no ACP ask, consult or discussion role"
-    )
+    reason = "refuses non-active model"
     with pytest.raises(runner.InterAgentTransportError, match=reason):
         runner.resolve_inter_agent_route(participant, model=model)
 
@@ -2360,7 +2356,7 @@ def test_acp_consult_route_refuses_a_fable_pin_before_dispatch(participant, mode
 @pytest.mark.parametrize(
     "participant,model",
     # No cursor row: Cursor's only pin, grok-4.7, is retired (GROK-CANCEL-1110).
-    [("claude", "claude-opus-5-5"), ("codex", CURRENT_SOL), ("codex", "gpt-6-luna")],
+    [("claude", "claude-opus-5-6"), ("codex", CURRENT_SOL), ("codex", "gpt-6-luna")],
 )
 def test_acp_consult_route_still_admits_opus_sol_and_recon_pins(participant, model):
     from lu_machinery.agent_runtime import runner
@@ -2368,7 +2364,7 @@ def test_acp_consult_route_still_admits_opus_sol_and_recon_pins(participant, mod
     assert runner.resolve_inter_agent_route(participant, model=model).model == model
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5"])
+@pytest.mark.parametrize("model", ["claude-opus-5-6"])
 def test_claude_sealed_review_exposes_only_required_stream(tmp_path, monkeypatch, model):
     _stub_binary(monkeypatch, tmp_path)
     monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
@@ -2440,7 +2436,7 @@ def test_claude_session_starts_in_manual_mode_not_the_adapter_auto_default(tmp_p
             prompt="ping",
             mode="read-only",
             cwd=tmp_path,
-            model="claude-opus-5-5",
+            model="claude-opus-5-6",
             task_id="t-claude-mode",
             session_id=None,
             tool_config=tool_config,
@@ -3554,7 +3550,7 @@ def _run_chain(leased_copies, tmp_path, monkeypatch, *, grandchild="", hang=Fals
         prompt="ping",
         mode="read-only",
         cwd=tmp_path,
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         task_id="t-r75-chain",
         session_id=None,
         entrypoint="delegate",

@@ -17,7 +17,7 @@ from typing import Any
 GEMINI = "google"
 SOL = "openai"
 ANTHROPIC = "anthropic"
-OPUS = "claude-opus-5-5"
+OPUS = "claude-opus-5-6"
 UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
 UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
 NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
