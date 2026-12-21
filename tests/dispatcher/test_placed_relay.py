@@ -177,6 +177,7 @@ def test_profile_survives_placed_dispatch_wait_and_verdict_recording(placed, mon
 
     def admit(args):
         assert args.review_profile == profile and args.pinned_head == head
+        assert args.job_kind == kind
         assert args.require_review_verdict and args.review_mode == "cross_family"
         reply = b"VERDICT: APPROVE\n"
         (placed.tasks / f"{task}.json").write_text(json.dumps({
@@ -197,10 +198,11 @@ def test_profile_survives_placed_dispatch_wait_and_verdict_recording(placed, mon
 
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
     monkeypatch.setattr(cli, "_dispatch", admit)
+    kind = "ukrainian_review" if profile == "ukrainian" else "code_review"
     monkeypatch.setattr(recorder, "record", record)
     code = cli.main([
         "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--effort", "high", "--worktree",
-        "--mode", "read-only", "--require-review-verdict", "--review-profile", profile, "--risk", "high",
+        "--mode", "read-only", "--require-review-verdict", "--review-profile", profile, "--risk", "high", "--job-kind", kind,
         "--repo", "machinery", "--pr", "17", "--pinned-head", head, "--branch", BRANCH, "--prompt", "Review PR",
     ])
     assert code == 0 and capsys.readouterr().out.splitlines() == [task, nonce]
