@@ -288,6 +288,8 @@ tests/api/test_orient_ctx_isolation.py
 tests/api/test_orient_idle_prs.py
 tests/api/test_orient_runtime_cards.py
 tests/api/test_ops_incidents_route.py
+tests/api/test_tool_readiness_route.py
+tests/ops/test_tool_readiness.py
 tests/api/test_orient_runtime_corrupt_usage.py
 tests/api/test_orient_steering.py
 tests/api/test_pace_endpoint.py
@@ -690,6 +692,7 @@ tests/review/test_review_findings_ledger.py
 tests/review/test_review_lineage_supersession.py
 tests/review/test_review_scope_baseline.py
 tests/review/test_review_target_resolution.py
+tests/review/test_review_to_lint_class.py
 tests/dispatcher/test_agy_accounts.py
 tests/dispatcher/test_agy_canary.py
 tests/dispatcher/test_agy_readonly_inputs.py

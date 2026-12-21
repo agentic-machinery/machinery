@@ -1677,6 +1677,15 @@ def _validate_signals(data: Any, file_path: Path) -> None:
         _fail(file_path, key_path, msg)
 
 
+def _validate_tool_readiness(data: Any, file_path: Path) -> None:
+    from lu_machinery.ops.tool_readiness import ReadinessError, parse_config
+
+    try:
+        parse_config(data)
+    except ReadinessError as exc:
+        _fail(file_path, str(exc), "invalid tool readiness configuration")
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "agent_budgets.yaml": _validate_agent_budgets,
@@ -1711,6 +1720,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "signals.yaml": _validate_signals,
     "stack_pins.yaml": _validate_stack_pins,
     "terminal_abandon_succession.yaml": _validate_terminal_abandon_succession,
+    "tool_readiness.yaml": _validate_tool_readiness,
 }
 _REGISTRY.update(_BUILTIN_SCHEMAS)
 

@@ -1032,6 +1032,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
         # Wave 0: fast core local readings (seconds to warm, highest caller frequency)
         SnapshotSpec("ops:alerts", "/api/ops/v1/alerts", interval_s=30.0, stale_after_s=120.0, wave=0),
         SnapshotSpec("ops:disk", "/api/ops/v1/disk", interval_s=90.0, stale_after_s=300.0, wave=0),
+        SnapshotSpec("ops:tool-readiness", "/api/ops/v1/tool-readiness", interval_s=90.0, stale_after_s=300.0, wave=0),
         SnapshotSpec("comms:metrics", "/api/comms/v1/metrics", interval_s=45.0, stale_after_s=150.0, wave=0),
         SnapshotSpec("fleet:seats", "/api/fleet/seats", interval_s=45.0, stale_after_s=150.0, wave=0),
         SnapshotSpec("fleet:deliveries", "/api/fleet/deliveries", interval_s=45.0, stale_after_s=150.0, wave=0),
@@ -1363,6 +1364,7 @@ def resolve_request_snapshot(
     if path in {
         "/api/ops/v1/alerts",
         "/api/ops/v1/disk",
+        "/api/ops/v1/tool-readiness",
         "/api/fleet/seats",
         "/api/epics/v1",
         "/api/runtime/logins",
@@ -1380,6 +1382,7 @@ def resolve_request_snapshot(
         key_map = {
             "/api/ops/v1/alerts": "ops:alerts",
             "/api/ops/v1/disk": "ops:disk",
+            "/api/ops/v1/tool-readiness": "ops:tool-readiness",
             "/api/fleet/seats": "fleet:seats",
             "/api/epics/v1": "epics:v1",
             "/api/runtime/logins": "runtime:logins",
