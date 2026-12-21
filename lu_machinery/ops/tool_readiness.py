@@ -36,12 +36,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import yaml
-
+from lu_machinery import config_layer
 from lu_machinery.api.opsec_scan import scan_text
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
-from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.orchestration.process_identity import CommandResult, run_command
 from lu_machinery.secret_redactor import redact_text
@@ -141,21 +139,33 @@ def _seat(raw: object, *, measured: bool) -> Seat:
     if not isinstance(raw["id"], str) or not _TOKEN.fullmatch(raw["id"]):
         raise ReadinessError("seat id")
     tools = raw["tools"]
-    if not isinstance(tools, list) or not tools or len(set(tools)) != len(tools) or not set(tools) <= set(TOOLS):
-        raise ReadinessError(f"{raw['id']}: tools")
+    if not isinstance(tools, list) or not tools or not all(tool in TOOLS for tool in tools) or len(set(tools)) != len(tools):
+        raise ReadinessError("tools")
     if not all(isinstance(raw[key], str) and raw[key] for key in required - {"tools"}):
-        raise ReadinessError(f"{raw['id']}: text fields")
+        raise ReadinessError("seat text fields")
+    if "pr" in raw and not isinstance(raw["pr"], bool):
+        raise ReadinessError("pr")
+    if "effort" in raw and not isinstance(raw["effort"], str):
+        raise ReadinessError("effort")
     if not measured and raw["reason"] not in DECLARED_REASONS:
-        raise ReadinessError(f"{raw['id']}: reason")
+        raise ReadinessError("reason")
     return Seat(**{**raw, "tools": tuple(tools)})
 
 
 def load_config(path: Path | None = None) -> Config:
-    raw = yaml.safe_load((path or machinery_path("config/tool_readiness.yaml")).read_text(encoding="utf-8"))
+    return parse_config(config_layer.load_config("tool_readiness.yaml", base_path=path).data)
+
+
+def parse_config(raw: object) -> Config:
+    """Validate both the settings inspector's input and the canary runner's dispatch plan."""
     if not isinstance(raw, dict) or raw.get("schema") != CONFIG_SCHEMA:
         raise ReadinessError("schema")
-    seats = tuple(_seat(item, measured=True) for item in raw.get("seats") or ())
-    unmeasured = tuple(_seat(item, measured=False) for item in raw.get("unmeasured") or ())
+    if raw.keys() - {"schema", "repo", "owner", "hard_timeout_s", "seats", "unmeasured"}:
+        raise ReadinessError("unknown keys")
+    if not isinstance(raw.get("seats"), list) or not isinstance(raw.get("unmeasured", []), list):
+        raise ReadinessError("seat lists")
+    seats = tuple(_seat(item, measured=True) for item in raw["seats"])
+    unmeasured = tuple(_seat(item, measured=False) for item in raw.get("unmeasured", []))
     ids = [seat.id for seat in (*seats, *unmeasured)]
     if not seats or len(set(ids)) != len(ids):
         raise ReadinessError("seat ids")
@@ -813,7 +823,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo, resolve_fleet_repo
 
-    config, places = load_config(), servers()
+    try:
+        config = load_config()
+    except (OSError, config_layer.ConfigLayerError, ReadinessError):
+        parser.error("invalid tool readiness configuration")
+    places = servers()
     if not set(args.seat) <= {seat.id for seat in config.seats} or not set(args.server) <= set(places):
         parser.error("unknown --seat or --server")
     if (args.seat or args.server) and not args.no_store:

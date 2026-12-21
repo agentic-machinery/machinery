@@ -8,10 +8,37 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError, load_config
 from lu_machinery.ops import tool_readiness as tr
 from lu_machinery.orchestration.process_identity import CommandResult
 
 NONCE = "ab12cd34"
+
+
+def test_runtime_override_cannot_redirect_canary_dispatch(tmp_path: Path, monkeypatch, capsys) -> None:
+    """A settings edit must never redirect dispatch or print its contents in a traceback."""
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(tmp_path))
+    (tmp_path / "tool_readiness.yaml").write_text("owner: other-owner\n", encoding="utf-8")
+    monkeypatch.setattr(tr, "servers", lambda: pytest.fail("invalid settings reached server discovery"))
+    with pytest.raises(ConfigOverrideError) as refused:
+        tr.load_config()
+    assert refused.value.code == "not_live_settable"
+    with pytest.raises(SystemExit) as stopped:
+        tr.main(["run"])
+    assert stopped.value.code == 2
+    error = capsys.readouterr().err
+    assert "invalid tool readiness configuration" in error and str(tmp_path) not in error and "other-owner" not in error
+
+
+def test_config_inspection_rejects_an_invalid_canary_timeout(tmp_path: Path) -> None:
+    """Inspection and the runner must enforce the same dispatch timeout bounds."""
+    name = "tool_readiness.yaml"
+    data = load_config(name, env={}).data
+    data["hard_timeout_s"] = 0
+    path = tmp_path / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ConfigOverrideError, match="hard_timeout_s"):
+        load_config(name, base_path=path, env={})
 
 
 def _claude(name: str, arguments: dict, output: str, *, error: bool = False) -> list[str]:
