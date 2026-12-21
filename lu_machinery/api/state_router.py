@@ -3399,7 +3399,7 @@ _ROUTING_NUMBERS = frozenset({
     "plan_remaining_pct", "near_cap_remaining_pct", "rate_limited_count", "rate_limit_window_s",
     "hours_to_natural_reset", "free_resets_available", "hold_hours", "account_remaining_usd", "runs_out_in_s",
     "target_used_pct", "unattributed_in_flight", "required_burn_pct_per_hour", "projected_left_at_target_pct",
-    "burn_pct_per_hour", "cto_reserve_pct", "pace_deficit_pct_per_hour", "extra_workers", "balance", "amount",
+    "burn_pct_per_hour", "cto_reserve_pct", "owner_reserve_pct", "pace_deficit_pct_per_hour", "extra_workers", "balance", "amount",
     "reference_budget_usd", "estimated_remaining_usd", "unpriced_runs", "unreadable_records",
     "formal_review_consecutive_failures",
 })
@@ -3416,7 +3416,7 @@ _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
-    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at", "valid_until",
+    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at", "valid_until", "meter_read_at",
 })
 _ROUTING_CONTAINERS = frozenset({
     "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "gemini_api_credit", "in_flight",

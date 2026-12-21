@@ -173,7 +173,7 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"schema_version", "subscription_pools", "credit_pools"}),
-        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch"}),
+        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing"}),
     )
     if root["schema_version"] != "pool-pace.v1":
         _fail(file_path, "schema_version", f"must be 'pool-pace.v1', got {root['schema_version']!r}")

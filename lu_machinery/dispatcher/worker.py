@@ -1974,6 +1974,9 @@ def load_post_start_code(bound_review: bool = False) -> None:
         attempt_hooks().bind_receipt_modules()
     with contextlib.suppress(Exception):
         from lu_machinery.dispatcher import checks, host_admission, output_schema, review_attempt, scope  # noqa: F401
+    with contextlib.suppress(Exception):
+        from lu_machinery.api import pool_burn_attribution  # noqa: F401
+        from lu_machinery.dispatcher import allowance_pacing, pace_ledger  # noqa: F401
     _load_provider_modules()
     with contextlib.suppress(Exception):
         from lu_machinery.fleet import (  # noqa: F401
@@ -4079,6 +4082,17 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         parsed = _agy_unfinished(parsed)
                     text = parsed.text
                     break
+            if (pending_conversation or correcting) and (record.get("admission") or {}).get("pacing"):
+                from lu_machinery.dispatcher.host_admission import pace_decision
+
+                retry = pace_decision(spec, record, review=admission.review_typed(record), retry=True)
+                record.setdefault("pacing_retries", []).append(retry)
+                if retry["tracked"]:
+                    record["admission"]["pacing"]["tracked"] = True
+                store.replace(record, path, require_existing=True)
+                if retry["mode"] == "enforce" and not retry["admit"]:
+                    status, error = "failed", f"allowance pacing: retry held ({retry['reason']})"
+                    return
             rollout_home = None
             rollout_policy = getattr(provider, "terminal_rollout_policy_code", None)
             if rollout_policy is not None and spec.mode == "workspace-write":

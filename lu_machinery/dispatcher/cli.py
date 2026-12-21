@@ -1688,6 +1688,10 @@ def _dispatch(args) -> int:
 
             argv = runtime_context.build(spec, _spec_env()).argv
         plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
+        preview_hold = dict(linkage, run_nonce="preview")
+        if orchestrator is not None:
+            preview_hold["orchestrator"] = orchestrator
+        plan["pacing"] = host_admission.pace_decision(spec, preview_hold, review=read_only_review, preview=True)
         plan["brief_gate"] = {"refusals": [], "appended_clauses": report.appended}
         if spec.claude_account is not None:
             plan["claude_account"] = spec.claude_account
