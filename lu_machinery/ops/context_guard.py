@@ -59,11 +59,14 @@ never signals or starts anything for a missing session.
 For the lead Claude lane (including when the CTO user service owns restarts),
 the guard also tracks unread ``claude-cto`` Fleet Comms mail and idle pane
 state under ``state[session]["inbox_wake"]`` (#3091 AC-02). When ``claude-cto``
-has unread mail while the lead Claude pane is idle on two consecutive ticks,
-and no human is active, the guard re-checks the pane snapshot and idle state
-and types one ``INBOX WAKE`` line at most once per 15 minutes. Unreadable mail
-or tmux telemetry fails closed without typing, and no handoff, exit, respawn or
-owner alert is triggered by this path.
+has unread mail while the lead Claude pane is idle (not in a tmux mode and with
+input enabled) on two consecutive ticks, and no human is active or pane
+synchronization enabled, the guard re-checks the pane snapshot, idle state,
+human activity, and tmux input flags before typing one ``INBOX WAKE`` line, and
+re-checks human activity, pane/agent ownership, the exact typed draft, and tmux
+input flags again before pressing Enter, at most once per 15 minutes. Unreadable
+mail or tmux telemetry fails closed without typing, and no handoff, exit,
+respawn or owner alert is triggered by this path.
 
 ``HANDOFF-DONE`` counts only as a standalone response line, never as the echo
 of the guard's own prompt. ``ctx_pct`` is logged on every tick in both phases.
@@ -148,6 +151,7 @@ CLAUDE_BUSY_RE = re.compile(r"esc to interrupt|ing… \(")
 # Alternation (rather than a non-ASCII character class) avoids Semgrep's parser issue.
 CLAUDE_PROMPT_LINE_RE = re.compile(r"^\s*(?:>|❯)(.*)$")
 CLAUDE_BORDERED_PROMPT_RE = re.compile(r"^\s*❯\s*$")
+CLAUDE_BORDERED_DRAFT_RE = re.compile(r"^\s*❯(.*)$")
 CLAUDE_RULE_LINE_RE = re.compile(r"^(?:─|━|═){10,}\s*$")
 CLAUDE_DIVIDER_LINE_RE = re.compile(r"^\s*(?:─|━|═){3,}\s*$")
 # A response line, optionally behind the CLI's response bullet. The guard's own
@@ -402,6 +406,29 @@ class Tmux:
         if not pid.isdigit():
             raise TelemetryUnavailable(f"pane pid: unparseable {pid[:40]!r}")
         return pid
+
+    def pane_input_flags(self, target: str) -> tuple[bool, bool, bool]:
+        """Return ``(in_mode, synchronized, input_off)`` for ``target``; fail closed on unreadable output."""
+        raw = self._query(
+            [
+                "tmux",
+                "display-message",
+                "-p",
+                "-t",
+                target,
+                "#{pane_in_mode}\t#{pane_synchronized}\t#{pane_input_off}",
+            ],
+            "pane input flags",
+        ).strip()
+        parts = raw.split("\t")
+        if (
+            len(parts) != 3
+            or not parts[0].isdigit()
+            or parts[1] not in {"0", "1"}
+            or parts[2] not in {"0", "1"}
+        ):
+            raise TelemetryUnavailable(f"pane input flags: unparseable {raw[:60]!r}")
+        return int(parts[0]) != 0, parts[1] == "1", parts[2] == "1"
 
     def _process_table(self) -> tuple[dict[str, str], dict[str, list[tuple[str, str, str]]]]:
         """One read of the whole process table: pid -> start time, and parent pid -> [(pid, start time, comm)]."""
@@ -680,17 +707,29 @@ class Tmux:
     def type_into(self, target: str, text: str) -> bool:
         return self.type_line(target, text) == "sent"
 
-    def type_line(self, target: str, text: str) -> str:
+    def type_line(
+        self,
+        target: str,
+        text: str,
+        *,
+        before_enter: Callable[[], str | None] | None = None,
+    ) -> str:
         """Type ``text`` literally into ``target`` and press Enter.
 
+        When ``before_enter`` is supplied, it runs after the post-write pause and returns
+        ``None`` to submit or a reason string to withhold Enter (``"enter_withheld"``).
+
         Returns ``"sent"`` when both calls succeed, ``"write_failed"`` when the literal write
-        failed before any input was accepted, or ``"enter_failed"`` when literal input succeeded
-        but the separate Enter failed (so the prompt buffer may hold text).
+        failed before any input was accepted, ``"enter_withheld"`` when ``before_enter``
+        refused submission, or ``"enter_failed"`` when literal input succeeded but the
+        separate Enter failed (so the prompt buffer may hold text).
         """
         typed = self.tmux("send-keys", "-t", target, "-l", text)
         if typed.returncode != 0:
             return "write_failed"
         self.sleep(1)
+        if before_enter is not None and before_enter() is not None:
+            return "enter_withheld"
         entered = self.tmux("send-keys", "-t", target, "Enter")
         return "sent" if entered.returncode == 0 else "enter_failed"
 
@@ -1045,6 +1084,113 @@ class Guard:
         return False
 
     @staticmethod
+    def _wrapped_parts_equal(parts: list[str], expected: str) -> bool:
+        """Check whether single- or soft-wrapped draft rows equal ``expected`` with no extra text."""
+        if not parts or any(not part for part in parts):
+            return False
+        if len(parts) == 1:
+            return parts[0] == expected
+        pos = 0
+        for idx, part in enumerate(parts):
+            if idx > 0 and pos < len(expected) and expected[pos] == " ":
+                pos += 1
+            if not expected.startswith(part, pos):
+                return False
+            pos += len(part)
+        return pos == len(expected)
+
+    @classmethod
+    def _claude_wake_draft_matches(cls, text: str, expected: str) -> bool:
+        """True only when the active Claude input prompt holds ``expected`` as the entire draft."""
+        lines = text.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
+            return False
+        tail_8 = "\n".join(lines[-8:])
+        if CLAUDE_BUSY_RE.search(tail_8) is not None or any(marker in tail_8 for marker in EXIT_DIALOG):
+            return False
+        tail_lines = lines[-16:]
+        offset = len(lines) - len(tail_lines)
+        divider_indices = [i for i, line in enumerate(tail_lines) if CLAUDE_DIVIDER_LINE_RE.match(line) is not None]
+        if divider_indices:
+            if len(divider_indices) < 2:
+                return False
+            top_rule, bottom_rule = divider_indices[-2], divider_indices[-1]
+            if bottom_rule < top_rule + 2:
+                return False
+            top_line, bottom_line = tail_lines[top_rule], tail_lines[bottom_rule]
+            if (
+                CLAUDE_RULE_LINE_RE.match(top_line) is None
+                or top_line.rstrip() != bottom_line.rstrip()
+                or len(tail_lines) - 1 - bottom_rule > 4
+            ):
+                return False
+            if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[bottom_rule + 1 :]):
+                return False
+            prefix_end = offset + top_rule
+            for idx in range(prefix_end - 1):
+                if (
+                    CLAUDE_RULE_LINE_RE.match(lines[idx]) is not None
+                    and CLAUDE_PROMPT_LINE_RE.match(lines[idx + 1]) is not None
+                ):
+                    return False
+            box_lines = tail_lines[top_rule + 1 : bottom_rule]
+            first_match = CLAUDE_BORDERED_DRAFT_RE.match(box_lines[0])
+            if first_match is None:
+                return False
+            first_raw = first_match.group(1)
+            first_part = (first_raw[1:] if first_raw.startswith(" ") else first_raw).rstrip()
+            parts = [first_part, *(row.strip() for row in box_lines[1:])]
+            return cls._wrapped_parts_equal(parts, expected)
+        for idx in range(len(tail_lines) - 1, -1, -1):
+            match = CLAUDE_PROMPT_LINE_RE.match(tail_lines[idx])
+            if match is None:
+                continue
+            pct_idx = next(
+                (i for i in range(idx + 1, len(tail_lines)) if CLAUDE_PCT_RE.search(tail_lines[i]) is not None),
+                None,
+            )
+            if pct_idx is None or len(tail_lines) - 1 - pct_idx > 4:
+                return False
+            if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[pct_idx + 1 :]):
+                return False
+            first_raw = match.group(1)
+            first_part = (first_raw[1:] if first_raw.startswith(" ") else first_raw).rstrip()
+            parts = [first_part, *(row.strip() for row in tail_lines[idx + 1 : pct_idx])]
+            return cls._wrapped_parts_equal(parts, expected)
+        return False
+
+    def _verify_wake_before_enter(
+        self, lane: Lane, snap: PaneSnapshot, target: str, expected_line: str
+    ) -> tuple[str, bool] | None:
+        """Re-check human activity, pane/agent ownership, draft exactness, and tmux flags before Enter.
+
+        Returns ``None`` when safe to press Enter, or ``(reason, telemetry_unknown)`` to withhold Enter.
+        """
+        if self._human(lane):
+            return ("human active before Enter", False)
+        try:
+            if not self._unchanged(lane, snap, "inbox-wake", None, target=target):
+                return ("pane or agent changed before Enter", True)
+            after_text = self.tmux.capture(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            return (f"re-check unavailable before Enter ({exc})", True)
+        if not self._claude_wake_draft_matches(after_text, expected_line):
+            return ("prompt draft does not match wake line before Enter", False)
+        if self._human(lane):
+            return ("human active before Enter", False)
+        try:
+            in_mode, synchronized, input_off = self.tmux.pane_input_flags(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            return (f"pane input flags unavailable before Enter ({exc})", True)
+        if in_mode or input_off:
+            return ("pane in mode or input disabled before Enter", False)
+        if synchronized:
+            return ("pane synchronization enabled before Enter", False)
+        return None
+
+    @staticmethod
     def _inbox_wake_line(unread: int, stamp: str) -> str:
         noun = "message" if unread == 1 else "messages"
         return (
@@ -1141,6 +1287,20 @@ class Guard:
             self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None, pane_id=snap.pane, agent_id=None)
             return
 
+        try:
+            in_mode, _synchronized, input_off = self.tmux.pane_input_flags(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            self.log(f"{lane.name} inbox-wake: telemetry unavailable ({exc}); no input")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+            return
+        if in_mode or input_off:
+            state_reason = "in tmux mode" if in_mode else "input disabled"
+            self.log(f"{lane.name} inbox-wake: pane {state_reason} (unread={unread}); streak reset")
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            return
+
         if not self._claude_wake_idle(text):
             self.log(f"{lane.name} inbox-wake: pane busy (unread={unread}); streak reset")
             self._reset_inbox_wake_streak(
@@ -1222,15 +1382,52 @@ class Guard:
         if self._human(lane):
             return
 
-        line = self._inbox_wake_line(unread, stamp)
         try:
-            outcome = self.tmux.type_line(target, line)
+            in_mode, synchronized, input_off = self.tmux.pane_input_flags(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+            self.log(f"{lane.name} inbox-wake: pane input flags unavailable ({exc}); no input")
+            return
+        if in_mode or input_off:
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            self.log(f"{lane.name} inbox-wake: pane in mode or input disabled before wake; streak reset")
+            return
+        if synchronized:
+            self.log(f"{lane.name} inbox-wake: pane synchronization enabled before wake; deferring")
+            return
+
+        line = self._inbox_wake_line(unread, stamp)
+        withhold_info: list[tuple[str, bool]] = []
+
+        def _confirm_before_enter() -> str | None:
+            blocked = self._verify_wake_before_enter(lane, snap, target, line)
+            if blocked is not None:
+                withhold_info.append(blocked)
+                return blocked[0]
+            return None
+
+        try:
+            outcome = self.tmux.type_line(target, line, before_enter=_confirm_before_enter)
         except (subprocess.SubprocessError, OSError) as exc:
             self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
             self.log(f"{lane.name} inbox-wake: send-keys failed ({type(exc).__name__}); will re-check next tick")
             return
         if outcome == "write_failed":
             self.log(f"{lane.name} inbox-wake: send-keys literal write returned non-zero; will retry next tick")
+            return
+        if outcome == "enter_withheld":
+            reason, unknown = withhold_info[0] if withhold_info else ("before-Enter check failed", True)
+            self._reset_inbox_wake_streak(
+                wake,
+                stamp=stamp,
+                unread=unread,
+                idle=None if unknown else False,
+                pane_id=None if unknown else snap.pane,
+                agent_id=None if unknown else snap.agent,
+            )
+            self.log(f"{lane.name} inbox-wake: Enter withheld ({reason}); waiting for a clean prompt")
             return
         if outcome != "sent":
             self._reset_inbox_wake_streak(
