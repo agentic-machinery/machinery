@@ -164,6 +164,26 @@ def test_leaked_reservation_on_crash(config, tmp_path, monkeypatch):
     assert ledger.read(tmp_path).pools[POOL].runs["task"] == claim
 
 
+def test_failed_settlement_write_keeps_terminal_result_and_recovers_claim(config, tmp_path, monkeypatch, caplog):
+    """A failed ledger replace must neither undo the task result nor strand a live debit forever."""
+    decide(tmp_path)
+    launch = decide(tmp_path, 300)
+    record = dict(task_id="task", run_nonce="task", agent="claude", finished_at=iso(360), status="done",
+                  admission={"pacing": launch})
+
+    def fail_write(*_):
+        raise OSError("private diagnostic")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "atomic_write_json", fail_write)
+        store._write(tmp_path / "task.json", record)
+    assert store.read("task", tasks_root=tmp_path)["status"] == "done"
+    assert "pacing settlement deferred (OSError)" in caplog.text and "private diagnostic" not in caplog.text
+    assert ledger.read(tmp_path).pools[POOL].runs["task"].end is None
+    decide(tmp_path, 601, key="next")
+    assert ledger.read(tmp_path).pools[POOL].runs["task"].end == (START + timedelta(seconds=360)).timestamp()
+
+
 def test_child_reserve_transfer(config, tmp_path):
     """A coordinator pays for an expected child once, with exact parent identity and once-only refunds."""
     decide(tmp_path)

@@ -121,7 +121,7 @@ def settle(root: Path, record: dict, *, unused: bool = False) -> None:
     try:
         with transaction(root, decision["pool"]) as state:
             _finish(state, record["run_nonce"], record, datetime.now(UTC).timestamp(), unused=unused)
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError, OverflowError, TypeError, KeyError) as exc:
         # Never turn a delivered result into a failed one or log a private record.
         logging.getLogger(__name__).warning("pacing settlement deferred (%s)", type(exc).__name__)
 
