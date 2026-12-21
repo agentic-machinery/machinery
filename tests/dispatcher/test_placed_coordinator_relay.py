@@ -11,6 +11,7 @@ import sys
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -213,15 +214,18 @@ def test_placed_orchestrator_launch_exports_coordinator_identity_and_enables_chi
     monkeypatch.setattr(worker, "_raise_child_oom_score_adj", lambda _pid: None)
     monkeypatch.setattr(worker, "communicate", lambda *a, **kw: False)
 
-    rc = worker.run_placed_provider(
-        task_id=COORD_TASK,
-        run_nonce=COORD_NONCE,
-        launch_number=1,
-        worktree=worktree,
-        run_dir=run_dir,
-        peer_state=peer_state,
-        blobs=blobs,
-    )
+    env_before = dict(os.environ)
+    with patch.dict(os.environ):
+        rc = worker.run_placed_provider(
+            task_id=COORD_TASK,
+            run_nonce=COORD_NONCE,
+            launch_number=1,
+            worktree=worktree,
+            run_dir=run_dir,
+            peer_state=peer_state,
+            blobs=blobs,
+        )
+    assert dict(os.environ) == env_before
     assert rc == 0
     assert captured_env["LEARN_UKRAINIAN_DISPATCH_TASK_ID"] == COORD_TASK
     assert captured_env["LU_INBOX_WORKER"] == f"{COORD_TASK}-{COORD_NONCE}"
@@ -259,8 +263,14 @@ def test_placed_orchestrator_launch_exports_coordinator_identity_and_enables_chi
 def test_coordinator_turn_dispatch_configures_host_context_in_bare_ssh_env(
     tmp_path, monkeypatch, capsys,
 ):
-    """Defect class: peer_relay._serve_coordinator invoked under sshd without LU_PRODUCT_ROOT fails child
-    turn-dispatch with ProductRootError -> relay_turn_dispatch_refused (turn-b01b-stories6)."""
+    """Defect classes:
+    1. peer_relay._serve_coordinator invoked under sshd without LU_PRODUCT_ROOT fails child
+       turn-dispatch with ProductRootError -> relay_turn_dispatch_refused (turn-b01b-stories6).
+    2. In-process peer_relay.serve() calls configure_native_hook_roots(), writing previously
+       absent variables (LU_PRIMARY_REPO_ROOT, LU_PRODUCT_ROOT, LU_PYTHON) into os.environ
+       outside monkeypatch.delenv()'s undo scope, leaking LU_PRIMARY_REPO_ROOT into later
+       tests on the same pytest-xdist worker and breaking alias validation (#2044 / #3128).
+    """
     from importlib.metadata import version
 
     from lu_machinery import host_context
@@ -314,16 +324,9 @@ def test_coordinator_turn_dispatch_configures_host_context_in_bare_ssh_env(
     monkeypatch.setattr(cli, "_dispatch", fake_dispatch)
 
     # Simulate an sshd forced command on main: host.v1.json exists, but all shell root env vars are unset.
-    monkeypatch.setenv(host_context.CONTEXT_ENV, str(layout.file))
-    for key in (
-        PRODUCT_ROOT_ENV, STATE_ROOT_ENV, PRIMARY_ROOT_ENV,
-        "LU_PRIMARY_REPO_ROOT", "LU_STATE_ROOT", "LU_TASKS_DIR",
-        "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON",
-        "LEARN_UKRAINIAN_BATCH_STATE_DIR", "LEARN_UKRAINIAN_OWNERSHIP_LEDGER",
-        "FLEET_COMMS_ROOT", "LU_GITHUB_CACHE_DIR",
-    ):
-        monkeypatch.delenv(key, raising=False)
-
+    # Snapshot and restore the full process environment so every variable configure_native_hook_roots()
+    # populates (including previously absent keys like LU_PRIMARY_REPO_ROOT) is removed on exit.
+    env_before = dict(os.environ)
     request = {
         "verb": "turn-dispatch",
         "task": COORD_TASK,
@@ -336,7 +339,18 @@ def test_coordinator_turn_dispatch_configures_host_context_in_bare_ssh_env(
         "task_id": "worker-bare-ssh",
         "owned_path": ["a.py"],
     }
-    code = peer_relay.serve("peer", json.dumps(request), io.BytesIO(b"Do work"))
+    with patch.dict(os.environ):
+        os.environ[host_context.CONTEXT_ENV] = str(layout.file)
+        for key in (
+            PRODUCT_ROOT_ENV, STATE_ROOT_ENV, PRIMARY_ROOT_ENV,
+            "LU_PRIMARY_REPO_ROOT", "LU_STATE_ROOT", "LU_TASKS_DIR",
+            "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON",
+            "LEARN_UKRAINIAN_BATCH_STATE_DIR", "LEARN_UKRAINIAN_OWNERSHIP_LEDGER",
+            "FLEET_COMMS_ROOT", "LU_GITHUB_CACHE_DIR",
+        ):
+            os.environ.pop(key, None)
+        code = peer_relay.serve("peer", json.dumps(request), io.BytesIO(b"Do work"))
+    assert dict(os.environ) == env_before
     out = capsys.readouterr().out
     assert code == 0, out
     assert json.loads(out)["task_id"] == "worker-bare-ssh"
