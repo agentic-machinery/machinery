@@ -67,7 +67,9 @@ _FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
 _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no such|cannot|unavailable|timed out", re.I)
 # Treat every slash as a possible root. Never guess which characters a path can contain or where it ends.
 _HOST_PATH = re.compile(r"""['"`]?(?:file:)?/.*""")
-_PLACEMENT_NAME = re.compile(r"placement_server_ineligible: [^:]+")
+# Only these public reason codes can be copied out of a placement diagnostic.
+_PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (worker_limit|memory_pressure_high|pressure_unknown"
+                        r"|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing)\b")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 
@@ -247,11 +249,20 @@ def tool_calls(lines: Iterable[str]) -> Iterator[Call]:
             yield Call(name, _command(parameters), _text(info.get("output")), step["state"] == "ERROR")
 
 
-def public_error(text: str) -> str:
+def public_error(text: str, *, peer: str = "") -> str:
     """The lines that name a tool's error (else its last ones), short and fit for the public panel.
 
     It carries no secret, host path or OPSEC finding.
     """
+    # Refusals can name the requested peer or a different candidate, in arbitrary positions.
+    # Rebuild the public message from fixed reasons, never from a dispatcher's free-form detail.
+    if "placement_" in text or (peer and peer in text):
+        if full := _PEER_FULL.search(text):
+            return f"dispatcher: placement_server_ineligible: <server>: {full[1]}"
+        if "placement_sources_unavailable" in text:
+            return "placement_sources_unavailable"
+        return "placement refused"
+
     # Only LF ends a diagnostic. Other separators can be part of a filename.
     lines = [line.strip() for line in text.split("\n") if line.strip() and not _FRAME.match(line.strip())]
     shown = [line for line in lines if _ERROR_LINE.search(line)][:2] or lines[-3:]
@@ -261,15 +272,14 @@ def public_error(text: str) -> str:
         if "/" in line and redacted != line:
             # A secret can span the first slash. Neither cutting it short nor losing the root is safe.
             return "<path>"
-        masked = _HOST_PATH.sub("<path>", redacted)
-        return _PLACEMENT_NAME.sub("placement_server_ineligible: <server>", masked)
+        return _HOST_PATH.sub("<path>", redacted)
 
     cleaned = " | ".join(map(clean, shown))
     return "[withheld: the error text did not pass the privacy scan]" if scan_text(cleaned) else cleaned[:MAX_ERROR_CHARS]
 
 
-def _cell(status: str, reason: str | None = None, error: str = "") -> dict[str, Any]:
-    return {"status": status, "reason": reason, "error": public_error(error) or None}
+def _cell(status: str, reason: str | None = None, error: str = "", *, peer: str = "") -> dict[str, Any]:
+    return {"status": status, "reason": reason, "error": public_error(error, peer=peer) or None}
 
 
 def judge(tools: Sequence[str], calls: Sequence[Call], nonce: str, task_status: str) -> dict[str, dict[str, Any]]:
@@ -549,9 +559,6 @@ def weekly_markdown(rows: Sequence[Mapping[str, Any]], runs: int, until: datetim
 
 # The dispatcher's exit statuses for a launch that certainly did not happen: refused, no room now, no disk.
 _REFUSED, _DEFERRED, _DISK_FULL = 2, 3, 4
-# A full peer is refused with status 2. These reasons pass with time, as an admission refusal does.
-_PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (?:worker_limit|memory_pressure_high|pressure_unknown"
-                        r"|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing)\b")
 ADMISSION = "admission"  # the reason of a cell the server had no room for
 UNSETTLED = "task_not_settled"  # the canary may still run, so nothing more is launched
 # A PR with failed checks or a used-up review budget is refused. A reviewer then tries one more PR, so a single bad PR
@@ -660,7 +667,8 @@ def run_seat(config: Config, seat: Seat, label: str, server: str, run_id: str, *
             "model": seat.model, "task_id": None}
 
     def unmeasured(reason: str, error: str = "") -> dict[str, Any]:
-        return {**cell, "tools": {tool: _cell(NOT_RUN, reason, error) for tool in seat.tools}}
+        peer = server if server != label else ""
+        return {**cell, "tools": {tool: _cell(NOT_RUN, reason, error, peer=peer) for tool in seat.tools}}
 
     result = unmeasured("no_pull_request")
     limit = config.hard_timeout_s + settings.settle_margin_s

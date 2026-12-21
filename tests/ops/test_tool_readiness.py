@@ -364,6 +364,29 @@ def test_a_busy_server_is_asked_less_and_less_often_and_never_gets_a_refused_lau
     assert tools["sources"]["status"] == tr.PASS and tools["github"]["reason"] == "tool_never_called"
 
 
+@pytest.mark.parametrize("detail", [
+    "placement_sources_unavailable: private-peer",
+    "placement_weight_invalid: alternate-candidate: 'bad'",
+    "placement_server_invalid: 'private-peer'",
+    "placement_new_refusal: extra: private-peer",
+    "cannot reach private-peer",
+])
+def test_peer_refusal_shapes_cannot_expose_the_placement_name_in_history(tmp_path: Path, detail: str) -> None:
+    """Defect class: hiding only a capacity refusal leaks peer names through other dispatcher failures."""
+    run = tr.run_check(tr.load_config(), {"peer-x": "private-peer"}, only=["recon-claude"], slug="o/r",
+                       pulls=[tr.PullRequest(1, "codex")], read_record=lambda _: {},
+                       command=lambda *_: CommandResult(2, "", f"dispatcher: {detail}"))
+    tr.record_run(tmp_path, run, notify=lambda *_: True)
+    history = tr.read_runs(tmp_path)
+    stored = json.dumps(history.runs)
+    assert "private-peer" not in stored and "alternate-candidate" not in stored
+    rows = tr.panel_rows(history.runs, {})
+    assert {row["tool"] for row in rows} == {"sources", "github", "fleet"}
+    for row in rows:
+        assert row["server"] == "peer-x" and row["reason"] == "launch_refused"
+        assert row["error"]
+
+
 def test_a_full_peer_is_waited_for_like_a_full_server(tmp_path: Path) -> None:
     """Defect class: a peer at its worker limit is refused with another exit status, so its cells lose the whole day."""
     full = "dispatcher: placement_server_ineligible: elsewhere: worker_limit"
