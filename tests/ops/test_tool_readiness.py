@@ -246,7 +246,7 @@ def test_overlapping_runs_appended_out_of_timestamp_order_keep_published_transit
     cases, _ = tr.replay(runs)
     assert list(cases) == [CASE]
     assert tr.panel_rows(runs, cases)[0]["status"] == tr.FAIL
-    rows = tr.weekly(runs, cases, until=datetime(2026, 12, 3, tzinfo=UTC))
+    rows = tr.weekly(runs, cases, until=datetime(2026, 12, 3, tzinfo=UTC))  # allow-fixed-date: pure weekly() fixture matches fixed run timestamps
     assert rows[0]["last"] == tr.FAIL and rows[0]["open_cases"] == 1
 
 
@@ -556,7 +556,7 @@ def test_weekly_table_counts_the_week_and_never_hides_a_gap(tmp_path: Path) -> N
         tr.record_run(tmp_path, _run(number, github=status), notify=lambda *_: True)
     until = datetime(2026, 12, 13, tzinfo=UTC)
     runs = tr.read_runs(tmp_path).runs
-    rows = tr.weekly(runs, tr.replay(runs)[0], until=until)
+    rows = tr.weekly(runs, tr.replay(runs)[0], until=until)  # allow-fixed-date: pure weekly() fixture matches fixed run timestamps
     assert rows == [{"server": "server-2", "role": "reviewer", "tool": "github", "pass": 1, "fail": 1, "not_run": 1,
                      "last": "not_run", "open_cases": 1}]
     assert "| server-2 | reviewer | github | 1 | 1 | 1 | not run | 1 |" in tr.weekly_markdown(rows, 3, until)
@@ -594,3 +594,36 @@ def test_a_reviewer_tries_the_next_pr_and_keeps_the_refusal_text(tmp_path: Path)
     assert asked == ["9", "8"]
     assert cell["tools"]["tests"] == {"status": tr.NOT_RUN, "reason": "launch_refused",
                                       "error": "dispatcher: required checks failed"}
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_name", "hidden_text"),
+    [
+        ("runtime", "RuntimeError", "authority unavailable"),
+        ("sqlite", "OperationalError", "database is locked"),
+    ],
+)
+def test_publish_returns_false_and_logs_exception_type_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    expected_name: str,
+    hidden_text: str,
+) -> None:
+    """Defect class: narrowing BLE001 in _publish lets authority delivery or sqlite3 errors abort notice retry tracking."""
+    import sqlite3
+
+    from lu_machinery.fleet_comms import authority
+
+    def _boom() -> object:
+        if kind == "sqlite":
+            raise sqlite3.OperationalError("database is locked")
+        raise RuntimeError("authority unavailable")
+
+    monkeypatch.setattr(authority, "open_authority_service", _boom)
+
+    assert tr._publish("owner", "body", "key-1") is False
+    err = capsys.readouterr().err
+    assert expected_name in err
+    assert hidden_text not in err
+

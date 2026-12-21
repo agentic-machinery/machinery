@@ -350,7 +350,7 @@ def test_finding_class_round_trips_alongside_legacy_rows_and_preserves_contract(
     for clone in (
         copy.copy(labels[key_f1]),
         copy.deepcopy(labels[key_f1]),
-        pickle.loads(pickle.dumps(labels[key_f1])),
+        pickle.loads(pickle.dumps(labels[key_f1])),  # noqa: S301 — in-memory round-trip of same-process FindingOutcomeLabel
     ):
         assert clone == (_MODEL, "fixed", recorded_f1)
         assert clone.finding_class == "naive-datetime"

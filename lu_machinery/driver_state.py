@@ -947,7 +947,7 @@ def _claude_cto_wake_reason(payload: dict) -> str | None:
         from lu_machinery.fleet_comms.seat_wait import seat_wait_armed
 
         armed = seat_wait_armed(recipient=CTO_INBOX_RECIPIENT, worker_id=worker)
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         armed = None  # unknown is refused below, never passed
     if armed is True:
         return None

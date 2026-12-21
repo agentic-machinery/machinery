@@ -800,11 +800,14 @@ def _entries_from_rows(rows: object, where: str) -> list[DateFinding]:
         occurrence_ok = type(occurrence) is int and occurrence >= 0
         if not path_ok or not kind_ok or not scope_ok or not fingerprint_ok or not occurrence_ok:
             raise ValueError(f"{where}: an entry needs a test path, kind, scope, fingerprint, and occurrence")
-        assert isinstance(path, str)
-        assert isinstance(kind, str)
-        assert isinstance(scope, str)
-        assert isinstance(fingerprint, str)
-        assert type(occurrence) is int
+        if (
+            not isinstance(path, str)
+            or not isinstance(kind, str)
+            or not isinstance(scope, str)
+            or not isinstance(fingerprint, str)
+            or type(occurrence) is not int
+        ):
+            raise ValueError(f"{where}: an entry needs string path, kind, scope, fingerprint, and int occurrence")
         finding = DateFinding(path, kind, scope, fingerprint, occurrence)
         if finding in seen:
             raise ValueError(f"{where}: duplicate entry {path} {kind} {scope} occurrence {occurrence}")

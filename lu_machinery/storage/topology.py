@@ -615,7 +615,7 @@ def _read_psutil_mounts() -> list[tuple[str, str]] | None:
         return None
     try:
         parts = psutil.disk_partitions(all=True)
-    except Exception:
+    except (OSError, RuntimeError, ValueError, psutil.Error):
         return None
     return [(part.mountpoint, part.fstype or "") for part in parts]
 

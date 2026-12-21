@@ -762,13 +762,15 @@ def run_check(config: Config, places: Mapping[str, str], *, slug: str, pulls: Se
 
 
 def _publish(recipient: str, body: str, key: str) -> bool:
+    import sqlite3
+
     from lu_machinery.fleet_comms.authority import open_authority_service
 
     try:
         with open_authority_service() as service:
             service.publish_message(sender="dispatcher", body=body, recipients=[recipient], idempotency_key=key,
                                     provenance={"Source": "tool-readiness", "Agent": "dispatcher", "Via": "fleet-comms"})
-    except Exception as exc:  # whatever stopped the message, its case stays unnotified and is sent again
+    except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:  # whatever stopped the message, its case stays unnotified and is sent again
         print(f"tool readiness: the owner was not told ({type(exc).__name__}); the next run tries again", file=sys.stderr)
         return False
     return True
