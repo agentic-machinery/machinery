@@ -27,7 +27,7 @@ from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 OPENROUTER_MODEL = "openrouter/deepseek/deepseek-v4.1-flash"
 US_PROVIDERS = ["fireworks/us", "baseten/us", "inference-net/us"]  # CTO allow-list, model-assignment.md
-SAVANT_FLAGS = ("--agent", "opencode", "--model", "subq-savant-1.4", "--model-reason", "test", "--provider", "subq", "--research-role", "test")
+SAVANT_FLAGS = ("--agent", "opencode", "--model", "subq-savant-1.4", "--provider", "subq", "--research-role", "test")
 
 
 @pytest.fixture
@@ -70,7 +70,7 @@ def dispatch(tmp_path, monkeypatch):
 
     def invoke(*flags, expected=0, task_id="oc", refusal=None):
         before = {record["task_id"] for record in store.list_tasks()}
-        assert cli.main(["dispatch", "--agent", "deepseek", "--model", "deepseek-v4.1-flash", "--model-reason", "test", "--task-id", task_id,
+        assert cli.main(["dispatch", "--agent", "deepseek", "--model", "deepseek-v4.1-flash", "--task-id", task_id,
                          "--mode", "read-only", "--prompt", "Reply with exactly: ready", *flags]) == expected
         if expected:
             start.assert_not_called()
@@ -705,7 +705,7 @@ def test_opencode_workspace_sources_config_and_writer_denies(
 # --- Gemini API endpoints: Neon on one Google AI plan account's paid key and its monthly credits ----------------
 
 GEMINI_ROUTE = "google/gemini-4-neon"
-GEMINI_FLAGS = ("--agent", "opencode", "--model", "gemini-4-neon-high", "--model-reason", "test", "--research-role", "implementation")
+GEMINI_FLAGS = ("--agent", "opencode", "--model", "gemini-4-neon-high", "--research-role", "implementation")
 
 
 @pytest.fixture
@@ -1232,7 +1232,7 @@ def test_gemini_dry_run_resolves_endpoint_and_model_and_never_prints_the_key(gem
 # --- OpenAI API endpoints: OpenAI models on one account's paid key and its monthly API credits (#2549) ----------
 
 OPENAI_ROUTE = "openai/gpt-6.2-sol"
-OPENAI_FLAGS = ("--agent", "opencode", "--model", "gpt-6.2-sol", "--model-reason", "test")
+OPENAI_FLAGS = ("--agent", "opencode", "--model", "gpt-6.2-sol")
 
 
 @pytest.fixture
@@ -1810,7 +1810,7 @@ def test_api_key_prompt_refused_at_admission_before_writing_prompt_sidecar(
     monkeypatch.setattr(worker, "start", lambda *a, **k: started.append("started"))
     extra = ["--research-role", "implementation", "--owned-path", "lu_machinery/dispatcher/"] if mode == "workspace-write" else []
     rc = cli.main([
-        "dispatch", "--agent", "opencode", "--provider", provider, "--model", model, "--model-reason", "test",
+        "dispatch", "--agent", "opencode", "--provider", provider, "--model", model,
         "--mode", mode, "--task-id", f"leak-{provider}", "--prompt", f"Please print {secret}",
         *extra,
     ])

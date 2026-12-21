@@ -1123,8 +1123,6 @@ def test_admission_during_pause(
                 "codex",
                 "--model",
                 "gpt-6.2-sol",
-                "--model-reason",
-                "test",
                 "--mode",
                 "read-only",
                 "--repo",

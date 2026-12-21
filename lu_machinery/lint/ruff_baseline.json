@@ -2929,13 +2929,6 @@
       "occurrence": 1
     },
     {
-      "path": "lu_machinery/dispatcher/cli.py",
-      "code": "BLE001",
-      "scope": "choose_account",
-      "line_fingerprint": "ee57a03ce648da66b29020e3452458e4a36cc09c79f92c8a20f5594292576a18",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/dispatcher/environment.py",
       "code": "S108",
       "scope": "<module>",

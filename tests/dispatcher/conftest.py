@@ -359,7 +359,7 @@ def sandbox(tmp_path, hermetic_monitor, configured_roots, sources_product_root, 
         return result
 
     def dispatch(model="echo", *args):
-        result = cli("dispatch", "--agent", "sol", "--model", model, "--model-reason", "test", "--prompt", "literal final response", *args)
+        result = cli("dispatch", "--agent", "sol", "--model", model, "--prompt", "literal final response", *args)
         task_id, nonce = result.stdout.splitlines()
         return task_id, nonce
 

@@ -199,7 +199,7 @@ def test_profile_survives_placed_dispatch_wait_and_verdict_recording(placed, mon
     monkeypatch.setattr(cli, "_dispatch", admit)
     monkeypatch.setattr(recorder, "record", record)
     code = cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--effort", "high", "--worktree",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--effort", "high", "--worktree",
         "--mode", "read-only", "--require-review-verdict", "--review-profile", profile, "--risk", "high",
         "--repo", "machinery", "--pr", "17", "--pinned-head", head, "--branch", BRANCH, "--prompt", "Review PR",
     ])

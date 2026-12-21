@@ -222,10 +222,47 @@ def test_cursor_review_prompt_carries_installed_findings_schema(tmp_path):
         assert checkout_schema.read_bytes() not in invocation.stdin
 
 
+@pytest.fixture
+def measured_codex_pool(monkeypatch):
+    """Astra is eligible outside its limited jobs on a measured pool behind pace."""
+    from lu_machinery.dispatcher import cli
+
+    monkeypatch.setattr(cli, "_read_budget", lambda: {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "pools": {"codex:a": {"route": {"agent": "codex", "account": "sub"}, "status": "cool",
+                              "target_model": "rolling", "required_burn_pct_per_hour": 1.0,
+                              "burn_pct_per_hour": 0.5, "pace_deficit_pct_per_hour": 0.5}}})
+
+
+def test_job_choice_reaches_task_record_with_the_same_eligible_account_as_the_plan(
+    world, local_origin, measured_codex_pool, capsys,  # noqa: F811
+):
+    """Defect class: the dry run reports a routed choice that launch loses or executes on another account."""
+    from lu_machinery.dispatcher import cli, store
+
+    world.enable(("codex:workspace-write",))
+    flags = ["dispatch", "--job-kind", "machinery_security_code", "--mode", "workspace-write",
+             "--repo", "machinery", "--task-id", TASK, "--worktree", "--server", "main",
+             "--owned-path", "lu_machinery/dispatcher/cli.py",
+             "--prompt", "Card: #42\nDelivery: Full-send\nNew path: lu_machinery/dispatcher/cli.py\nCheck dispatch admission."]
+    assert cli.main([*flags, "--dry-run"]) == 0, capsys.readouterr().err
+    plan = json.loads(capsys.readouterr().out)
+    assert not store.read(TASK, missing_ok=True)
+    assert cli.main(flags) == 0, capsys.readouterr().err
+    record = store.read(TASK)
+    assert record["job_kind"] == plan["job_kind"] == "machinery_security_code"
+    for item in (plan, record):
+        choice = item["job_choice"]
+        assert choice["model"] == record["model"] == "gpt-6.3-astra"
+        assert choice["account"] == item["account_choice"]["chosen"] == record["codex_account"] == "sub"
+        assert choice["reason"] == "only_eligible"
+        assert choice["candidates"][choice["model"]]["deficit_pct_per_hour"] == 0.5
+
+
 @pytest.mark.parametrize("server", ["main", PEER])
 @pytest.mark.parametrize("seat", ["core", "short"])
 def test_dispatch_rules_reach_codex_without_peer_downgrade_or_ambient_opt_in(
-    world, local_origin, server, seat, monkeypatch, capsys, tmp_path,  # noqa: F811
+    world, local_origin, server, seat, monkeypatch, capsys, tmp_path, measured_codex_pool,  # noqa: F811
 ):
     """The actual dispatcher, stored options, placement wire and Codex adapter must agree."""
     from lu_machinery.dispatcher import brief_gate, cli, placement, store, worker
@@ -240,16 +277,10 @@ def test_dispatch_rules_reach_codex_without_peer_downgrade_or_ambient_opt_in(
     (inputs / "case").write_bytes(b"fixture")
     prompt = (f"Card: #42\nDelivery: Full-send\nNew path: example.py\nInput: {TASK}.inputs/case\n"
               "Document --rules short in the parser.")
-    flags = ["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--model-reason", "test", "--effort", "high",
+    flags = ["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high",
              "--repo", "machinery", "--mode", "workspace-write", "--task-id", TASK, "--worktree",
              "--research-role", "author", "--research-task-family", "code", "--owned-path", "example.py",
              "--prompt", prompt, "--server", server]
-    # Astra runs outside its limited job kinds only on a pool measured behind pace.
-    monkeypatch.setattr(cli, "_read_budget", lambda: {
-        "generated_at": datetime.now(UTC).isoformat(),
-        "pools": {"codex:a": {"route": {"agent": "codex", "account": "sub"}, "status": "cool", "target_model": "rolling",
-                              "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 0.5,
-                              "pace_deficit_pct_per_hour": 0.5}}})
     if seat == "short":
         monkeypatch.setattr(rules_core, "start_pages_enabled", lambda: True)
         flags.extend(["--rules", "short"])
@@ -383,7 +414,7 @@ def test_short_rules_scope_and_clauses_cover_legacy_and_generated_paths(
     run_git(world.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "paths")
     request.getfixturevalue("local_origin")
     monkeypatch.setattr(worker, "start", lambda *_a, **_kw: pytest.fail("worker started"))
-    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--model-reason", "test", "--mode", "workspace-write",
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.3-astra", "--mode", "workspace-write",
                      "--task-id", TASK, "--rules", "short", "--research-role", "author",
                      "--research-task-family", "code", "--owned-path", path, "--prompt", prompt]) == 2
     assert error in capsys.readouterr().err
@@ -416,7 +447,7 @@ def test_review_launch_cannot_lose_protections_or_repeat_core(
     switch.touch()
 
     models = {"codex": MODEL, "claude": "claude-opus-5-5", "agy": "gemini-4-neon-high"}
-    code, output = world.dispatch("--agent", agent, "--model", models[agent], "--model-reason", "test", "--review-profile", profile,
+    code, output = world.dispatch("--agent", agent, "--model", models[agent], "--review-profile", profile,
                                   "--risk", risk, "--require-review-verdict")
     assert code == 0, output.err
     record = store.read(TASK)
@@ -530,7 +561,7 @@ def test_welcome_cannot_drop_protections_or_mistake_a_turn_for_a_writer(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     switch.parent.mkdir(exist_ok=True)
     models = {"codex": MODEL, "claude": "claude-opus-5-5", "agy": "gemini-4-neon-high"}
-    flags = ["--agent", agent, "--model", models[agent], "--model-reason", "test", "--base", "origin/main"]
+    flags = ["--agent", agent, "--model", models[agent], "--base", "origin/main"]
     task = "turn-example" if role == "coordinator" else "task-example"
     if role == "coordinator":
         client = request.getfixturevalue("monitor").client

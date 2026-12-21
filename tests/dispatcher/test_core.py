@@ -426,7 +426,7 @@ def test_cursor_child_env_corrupt_invalid_utf8_file_forwards_no_key_without_rais
 def test_grok_build_is_no_alias_and_an_unknown_agent_names_the_supported_agents(sandbox):
     """Operator 2026-10-27: an agent alias silently launched another CLI. Grok runs as its own provider (#2133);
     the historical seat name grok-build is no alias for it and is refused, naming the supported agents."""
-    result = sandbox.cli("dispatch", "--agent", "grok-build", "--model", "grok-4.7", "--model-reason", "test", "--prompt", "Explain X",
+    result = sandbox.cli("dispatch", "--agent", "grok-build", "--model", "grok-4.7", "--prompt", "Explain X",
                          expected=2)
     assert "unknown agent 'grok-build'; supported agents: codex, claude, cursor, grok, agy, muse, opencode" in result.stderr
     assert "dispatch Grok as --agent grok --model grok-4.7" in result.stderr
@@ -448,7 +448,7 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
     if agent in refused:
         with pytest.raises(ValueError, match=f"read_only_unenforceable: {agent} cannot run --mode read-only"):
             providers.load(agent).build(spec, {})
-        result = sandbox.cli("dispatch", "--agent", agent, "--model", "vendor/model", "--model-reason", "test", "--prompt", "Fix X", expected=2)
+        result = sandbox.cli("dispatch", "--agent", agent, "--model", "vendor/model", "--prompt", "Fix X", expected=2)
         assert f"read_only_unenforceable: {agent} cannot run --mode read-only" in result.stderr
         assert refused[agent] in result.stderr
         assert not sandbox.tasks.exists()
@@ -542,7 +542,7 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
                 allows |= set(json.loads(argv[argv.index("--settings") + 1]).get("permissions", {}).get("allow", []))
             assert write_rule not in allows, account
             assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob,Bash,WebFetch,WebSearch"
-        plan = sandbox.cli("dispatch", "--agent", agent, "--model", "vendor/model", "--model-reason", "test", "--prompt", "Fix X", "--dry-run")
+        plan = sandbox.cli("dispatch", "--agent", agent, "--model", "vendor/model", "--prompt", "Fix X", "--dry-run")
         assert "--restricted" in json.loads(plan.stdout)["argv"]
     else:
         assert agent == "opencode" and "--auto" not in argv
@@ -560,8 +560,6 @@ def test_aliases_and_all_retained_metadata_flags_parse():
             "sol",
             "--model",
             CURRENT_SOL,
-            "--model-reason",
-            "test",
             "--prompt",
             "x",
             "--owned-path",
@@ -1014,7 +1012,7 @@ def test_a_run_settling_while_a_task_it_dispatched_still_runs_names_that_task(sa
     await_file(sandbox.tasks / f"{parent[0]}.started")
     # The child is dispatched from inside the parent's run, which hands its commands the parent's task id.
     result = subprocess.run(
-        [sandbox.python, "lu_machinery/dispatch.py", "dispatch", "--agent", "sol", "--model", "blocked", "--model-reason", "test",
+        [sandbox.python, "lu_machinery/dispatch.py", "dispatch", "--agent", "sol", "--model", "blocked",
          "--prompt", "literal child request"],
         cwd=sandbox.repo, env={**sandbox.env, "LEARN_UKRAINIAN_DISPATCH_TASK_ID": parent[0]},
         text=True, capture_output=True, timeout=30,

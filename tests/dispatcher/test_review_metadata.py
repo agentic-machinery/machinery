@@ -47,7 +47,7 @@ def dispatch(tmp_path, monkeypatch, hermetic_monitor):
 
     def invoke(*flags, agent="sol", model=CURRENT_SOL, expected=0, refusal=None):
         before = {record["task_id"] for record in store.list_tasks()}
-        assert cli.main(["dispatch", "--agent", agent, "--model", model, "--model-reason", "test", "--task-id", "review",
+        assert cli.main(["dispatch", "--agent", agent, "--model", model, "--task-id", "review",
                          "--prompt", "Review this change", *flags]) == expected
         if expected:
             start.assert_not_called()
@@ -326,7 +326,7 @@ def test_reviewer_excludes_every_branch_author_family(dispatch, monkeypatch, tmp
     outside = ("agy", "gemini-4-neon-high")
     if trailers and refusal.startswith("["):
         if "--dry-run" in flags:
-            assert cli.main(["dispatch", "--agent", outside[0], "--model", outside[1], "--model-reason", "test",
+            assert cli.main(["dispatch", "--agent", outside[0], "--model", outside[1],
                              "--prompt", "Review this change", *review]) == 0
         else:
             assert dispatch(*review, agent=outside[0], model=outside[1])["model"] == outside[1]
@@ -367,10 +367,10 @@ def test_fourth_default_tier_review_dispatch_is_refused_without_any_recorded_ver
     monkeypatch.setattr(cf.GitHubAdapter, "comments", lambda self, repository, number: [])
     for round_number in (1, 2, 3):
         current_head = str(round_number) * 40
-        assert cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--model-reason", "test", "--task-id", f"round-{round_number}",
+        assert cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", f"round-{round_number}",
                          *review]) == 0
     current_head = "4" * 40
-    assert cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--model-reason", "test", "--task-id", "round-4", *review]) == 2
+    assert cli.main(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", "round-4", *review]) == 2
     assert "review dispatch refused: REVIEW_BUDGET_EXHAUSTED: PR #42 already has verdicts at 3 heads (3 dispatched " \
            "with no recorded verdict" in capsys.readouterr().err
     assert store.read("round-4", missing_ok=True) is None
@@ -905,7 +905,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     # AC-2: Sol-written lesson on a branch with anthropic/google commits can be reviewed by native Opus
     # (both dry-run and real dispatch), while Sol itself is still refused.
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--model-reason", "test", "--task-id", "dry-opus",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--task-id", "dry-opus",
         "--prompt", "Review", *bound(state / "lesson-1.manifest.yaml", "a1-dry", "--dry-run"),
     ]) == 0
     capsys.readouterr()
@@ -923,7 +923,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     )
     assert "lesson writer's family ['anthropic']" in capsys.readouterr().err
     assert cli.main([
-        "dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--model-reason", "test", "--task-id", "dry-sol",
+        "dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", "dry-sol",
         "--prompt", "Review", *bound(state / "lesson-2.manifest.yaml", "a2-sol", "--dry-run"),
     ]) == 0
     capsys.readouterr()
@@ -936,7 +936,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     assert "['anthropic', 'google']" in capsys.readouterr().err
     for canary_file, attempt_id in ((canary_l1, "c1-sol"), (canary_l3, "c3-sol")):
         assert cli.main([
-            "dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--model-reason", "test", "--task-id", f"dry-{attempt_id}",
+            "dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", f"dry-{attempt_id}",
             "--prompt", "Review", *bound(canary_file, attempt_id, "--dry-run"),
         ]) == 0
         capsys.readouterr()

@@ -43,7 +43,7 @@ def test_overflow_epics_cannot_admit_a_second_driver_on_the_anchor_lane(tmp_path
 
     def entry(stream):
         args = cli.build_parser().parse_args([
-            "dispatch", "--agent", "codex", "--model", "stub", "--model-reason", "test", "--mode", "orchestrator", "--stream", stream,
+            "dispatch", "--agent", "codex", "--model", "stub", "--mode", "orchestrator", "--stream", stream,
             "--initiator", "claude-cto", "--task-id", "turn-anchor", "--dry-run",
         ])
         return cli._orchestrator_entry(args, "codex", requested=True)
@@ -487,12 +487,12 @@ def test_owning_a_lexicon_path_also_owns_the_fingerprint_its_gate_regenerates(sa
 
     def binding(*paths):
         flags = [flag for path in paths for flag in ("--owned-path", path)]
-        return sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--mode", "workspace-write",
+        return sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "workspace-write",
                            "--task-id", "binding", "--prompt", "literal final response",
                            "--print-advisory-binding", *flags).stdout
 
     assert (binding(owned) == binding(owned, fingerprint)) is gains
-    result = sandbox.cli("dispatch", "--agent", "sol", "--model", "blocked", "--model-reason", "test", "--prompt", "literal final response",
+    result = sandbox.cli("dispatch", "--agent", "sol", "--model", "blocked", "--prompt", "literal final response",
                          "--mode", "workspace-write", "--owned-path", owned)
     task = tuple(result.stdout.splitlines())
     assert (fingerprint in result.stderr) is gains

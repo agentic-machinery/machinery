@@ -112,12 +112,6 @@ def measured_deficit(row: Mapping[str, Any] | None) -> float | None:
     return None if required is None or burn is None else required - burn
 
 
-def hours_to_reset(row: Mapping[str, Any] | None, now: datetime) -> float | None:
-    """Hours until the account's weekly window resets, or ``None`` when no future reset is known."""
-    reset = _moment((row or {}).get("weekly_resets_at"))
-    return (reset - now).total_seconds() / 3600.0 if reset is not None and reset > now else None
-
-
 def _pool_inputs(row: Mapping[str, Any]) -> dict[str, Any]:
     return {field: row.get(field) for field in _POOL_FIELDS if field in row}
 

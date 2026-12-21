@@ -131,7 +131,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Examples:\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model muse-wonder-full-1.0 "
         "--prompt 'Explain X' --contributor-mode on --dry-run\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent grok --model grok-4.7 --effort high --prompt 'Explain X'\n"
+        f"  .venv/bin/python {_DISPATCH} dispatch --job-kind fact_gathering --mode read-only --worktree "
+        "--prompt 'Explain X' --dry-run\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-5 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
@@ -148,7 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for flag, default, help_text in (
         ("agent", None, "Provider or alias of an explicit --model, e.g. sol (default: the --job-kind choice)"),
-        ("model", None, "Exact provider model, e.g. gpt-6.2-sol; needs --agent and --model-reason "
+        ("model", None, "Exact provider model, e.g. gpt-6.2-sol; needs --agent "
          "(default: the --job-kind choice)"),
         ("task-id", None, "Unique safe task ID (default: random UUID)"),
         ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required). An AGY brokered PR review "
@@ -727,11 +728,13 @@ def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, objec
 
 def _read_budget() -> dict | None:
     """The routing-budget snapshot, or ``None`` when Monitor cannot give one; every reader then records that."""
+    from http.client import HTTPException
+
     from lu_machinery.dispatcher import pool_selector
 
     try:
         return pool_selector.read_budget()
-    except Exception:
+    except (OSError, ValueError, RecursionError, HTTPException):
         return None
 
 
@@ -770,7 +773,7 @@ def choose_account(args, agent: str, requested_mode: str | None = None, *, route
         )
     else:
         agy_choice = False
-    if agent not in ("claude", "codex") and not agy_choice:
+    if agent not in ("claude", "codex") and not agy_choice and routed is None:
         if args.account_reason is not None:
             raise ValueError("--account-reason applies only to a claude, codex or agy dispatch")
         return None
@@ -784,7 +787,7 @@ def choose_account(args, agent: str, requested_mode: str | None = None, *, route
     if args.account_reason is not None:
         raise ValueError("--account-reason requires --claude-account, --codex-account or --agy-account")
     default, default_source = admission.default_account(agent)
-    if admission.review_typed(vars(args)) or args.risk:
+    if routed is None and (admission.review_typed(vars(args)) or args.risk):
         return {**base, "default": default, "default_source": default_source, "chosen": default,
                 "source": "default", "reason": "review_keeps_default"}
     if agent == "agy":
@@ -1413,7 +1416,8 @@ def _dispatch(args) -> int:
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         # The final model and account, whichever path chose them: a default or a pin must not skip a table limit.
         job_routing.check_selected(
-            args, agent, account_fields.get(f"{agent}_account") or (account_choice or {}).get("chosen"), read_budget)
+            args, agent, account_fields.get(f"{agent}_account") or (account_choice or {}).get("chosen"), read_budget,
+            choice=job_choice)
         advisory_fields = checks.check_bounded_advisory(args, args.model, repo, prompt)
         advisory_fields.update(checks.check_advisory_role(args, agent, args.model))
     force_reason = args.force_admission
@@ -2395,7 +2399,7 @@ def main(
     if hasattr(args, "rules") and not any(word.partition("=")[0] == "--rules" for word in words):
         parser.error("spell --rules short explicitly")
     if args.command == "dispatch" and not hasattr(args, "job_kind") and (args.agent is None or args.model is None):
-        parser.error("dispatch needs --job-kind, or --agent and --model with --model-reason")
+        parser.error("dispatch needs --job-kind, or --agent and --model")
     # Loaded after parsing, so help and a usage error never pay for them, and before the ``try``, whose handlers name them.
     import json
     import subprocess

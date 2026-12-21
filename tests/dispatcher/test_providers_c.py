@@ -798,7 +798,7 @@ def test_agy_and_cursor_workspace_sources_fail_closed_for_ukrainian_and_warn_oth
     monkeypatch.setattr(checks, "check_resources", lambda _: None)
     monkeypatch.setattr(worker, "start", Mock())
     rc = cli.main([
-        "dispatch", "--agent", agent, "--model", model, "--model-reason", "test", "--mode", "workspace-write",
+        "dispatch", "--agent", agent, "--model", model, "--mode", "workspace-write",
         "--task-id", f"{agent}-uk-missing", "--prompt", "Author lesson",
         "--research-task-family", "ukrainian-authoring",
     ])

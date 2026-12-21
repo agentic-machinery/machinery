@@ -7,7 +7,7 @@ accounts. The account within the provider stays the pace choice of :func:`pool_p
 day before a reset orders its own accounts only; it never beats a larger deficit of another provider.
 
 Unknown is never a preference: a model without a measured deficit ranks after every measured one, in row order.
-Unknown also never lifts a limit: without a current reading a pool-limited or reset-limited model is not eligible.
+Unknown also never lifts a limit: without a current reading a pool-limited model is not eligible.
 :func:`check_selected` applies the table's limits to the finally selected model and account of every dispatch,
 explicit pins included.
 """
@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import posixpath
 import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -48,18 +47,21 @@ def row(kind: str, catalog: Mapping[str, Any]) -> Mapping[str, Any]:
     return job
 
 
-def _scope(paths: list[str]) -> list[str]:
-    """The paths to classify: each one normalized, and a pattern by its fixed ancestor too.
+def check_scope(kind: str, paths: list[str]) -> None:
+    """Check the same claims as commit ownership. A glob can reach its whole fixed directory."""
+    from lu_machinery.guardrails.delegate_ownership import ClaimKind, normalize_claim, owned_path_matcher
+    from lu_machinery.review.security_paths import is_security_sensitive_change
 
-    The classifier matches literal paths, so ``lu_machinery/**`` or ``docs/../lu_machinery`` must not hide one.
-    """
-    scope = []
-    for path in paths:
-        fixed = re.split(r"[*?\[]", path, maxsplit=1)[0]
-        if fixed != path:
-            scope.append(posixpath.normpath(fixed.rpartition("/")[0] or "."))
-        scope.append(posixpath.normpath(path))
-    return scope
+    if not paths:
+        raise _invalid(f"{kind} needs --owned-path (or --research-owned-path when read-only), so that "
+                       "security-sensitive work can be refused")
+    for raw in paths:
+        claim = normalize_claim(raw)
+        path = claim.norm
+        if claim.kind is ClaimKind.UNKNOWN:
+            path = re.split(r"[*?\[]", path, maxsplit=1)[0].rpartition("/")[0]
+        if owned_path_matcher(raw) is None or is_security_sensitive_change((), [path]):
+            raise _invalid(f"{kind} refuses security-sensitive or unclassifiable paths; use a security job kind")
 
 
 def check_request(kind: str, catalog: Mapping[str, Any], request: Mapping[str, Any]) -> None:
@@ -68,18 +70,15 @@ def check_request(kind: str, catalog: Mapping[str, Any], request: Mapping[str, A
     ``request`` holds the dispatch options. A read-only task names its scope with ``--research-owned-path``.
     """
     from lu_machinery.review.language_lane import is_ukrainian_review, language_lane_enabled
-    from lu_machinery.review.security_paths import is_security_sensitive_change
 
     job, mode = row(kind, catalog), request["mode"]
-    owned = _scope([*(request.get("owned_path") or ()), *(request.get("research_owned_path") or ())])
     if mode not in job["modes"]:
         raise _invalid(f"{kind} runs in mode {' or '.join(job['modes'])}, not {mode}")
     if job.get("security_paths") == "refuse":
-        if not owned:
-            raise _invalid(f"{kind} needs --owned-path (or --research-owned-path when read-only), so that "
-                           "security-sensitive work can be refused")
-        if any(path.startswith(("/", "..")) for path in owned) or is_security_sensitive_change((), owned):
-            raise _invalid(f"{kind} refuses security-sensitive owned paths; use a security job kind")
+        paths = list(request.get("owned_path") or ())
+        if mode == "read-only":
+            paths.extend(request.get("research_owned_path") or ())
+        check_scope(kind, paths)
     if mode == "workspace-write" and kind != "ukrainian_writing" and language_lane_enabled(request.get("language_lane")):
         raise _invalid(f"{kind} refuses Ukrainian writing (--language-lane); use ukrainian_writing")
     if job.get("review") and _family(request.get("review_author_model"), catalog) is None:
@@ -103,17 +102,9 @@ def wire_model(model: str, agent: str, catalog: Mapping[str, Any]) -> str:
 
 
 def limit_refusal(kind: str | None, model: str, account: str, rows: Mapping[str, Mapping[str, Any]],
-                  catalog: Mapping[str, Any], now: datetime) -> str | None:
+                  catalog: Mapping[str, Any]) -> str | None:
     """Why the table keeps ``model`` off ``account`` now, or ``None``. ``rows`` are the agent's current pool rows."""
     table, reading = catalog["job_routing"], rows.get(account)
-    hours = table["routes"].get(model, {}).get("max_hours_to_reset")
-    if hours is not None:
-        listed = kind is not None and any(model in tier for tier in table["jobs"].get(kind, {}).get("tiers", ()))
-        if not listed:
-            return f"{model} runs only for the job kinds that list it"
-        left = pool_pace.hours_to_reset(reading, now)
-        if left is None or left > hours:
-            return f"{model} runs only within {hours} h of the account's reset ({'unknown' if left is None else f'{left:.1f} h left'})"
     for limit in table["pool_limits"]:
         if limit["model"] == model and kind not in limit["only"]:
             deficit = pool_pace.measured_deficit(reading)
@@ -155,6 +146,7 @@ def choose(
     refusal: Callable[[str, str, str], str | None],
     default_account: Callable[[str], str],
     author_model: str | None = None,
+    fixed_account: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """The choice record of one dispatch: model, agent, effort, account choice and every candidate's inputs.
@@ -186,10 +178,10 @@ def choose(
             wire = wire_model(model, agent, catalog)
 
             def account_refusal(label: str, model=model, agent=agent, wire=wire, rows=rows) -> str | None:
-                return limit_refusal(kind, model, label, rows, catalog, now) or refusal(agent, wire, label)
+                return limit_refusal(kind, model, label, rows, catalog) or refusal(agent, wire, label)
 
             account, eligible = _account(agent, default_account(agent), budget, account_refusal, rows, now,
-                                         fixed=bool(job.get("review")))
+                                         fixed=fixed_account or bool(job.get("review")))
             candidate["accounts"] = account["candidates"]
             if account["chosen"] is None:
                 candidate["excluded"] = "no_eligible_account"
@@ -230,42 +222,39 @@ def identity(agent: str, model: str, catalog: Mapping[str, Any]) -> str | None:
 
 def route(args, aliases: Mapping[str, str], prompt: Callable[[], bytes],
           budget: Callable[[], Mapping[str, Any] | None]) -> dict[str, Any] | None:
-    """Set ``args.agent``, ``model`` and ``effort`` from ``--job-kind``; check an explicit ``--model``'s reason.
+    """Resolve a job kind or keep the caller's explicit model and optional reason.
 
     Returns the choice record, or ``None`` for an explicit model. ``prompt`` and ``budget`` are read only to choose.
     """
     from lu_machinery.review.model_catalog import load_model_catalog
 
-    kind, reason = getattr(args, "job_kind", None), getattr(args, "model_reason", None)
+    kind = getattr(args, "job_kind", None)
     catalog = load_model_catalog()
     if kind is not None:
         check_request(kind, catalog, vars(args))
     if args.model is not None:
         if args.agent is None:
-            raise JobRoutingRefused(RefusalReason.MODEL_REASON_REQUIRED, "model_reason_required: --model needs --agent")
-        if reason is None or not reason.strip():
-            raise JobRoutingRefused(RefusalReason.MODEL_REASON_REQUIRED,
-                                    "model_reason_required: --model needs --model-reason; or name a --job-kind")
-        if kind is not None and (job := row(kind, catalog)).get("pick") == "named":
-            members = [model for tier in job["tiers"] for model in tier]
-            if identity(aliases.get(args.agent, args.agent), args.model, catalog) not in members:
-                raise _invalid(f"{kind} members are {', '.join(members)}")
+            raise _invalid("--model needs --agent")
+        if kind is not None and args.effort is None:
+            model = identity(aliases.get(args.agent, args.agent), args.model, catalog)
+            args.effort = catalog["job_routing"]["routes"].get(model, {}).get("effort")
         return None
     if kind is None:
-        raise JobRoutingRefused(RefusalReason.MODEL_REASON_REQUIRED,
-                                "model_reason_required: name a --job-kind, or --agent, --model and --model-reason")
+        raise _invalid("name a --job-kind, or --agent and --model")
     if row(kind, catalog).get("pick") == "named":
-        raise _invalid(f"{kind} asks one member at a time: name it with --agent, --model and --model-reason")
+        raise _invalid(f"{kind} asks one member at a time: name it with --agent and --model")
     pins = [f"--{name.replace('_', '-')}" for name in
             ("agent", "model_reason", "claude_account", "codex_account", "agy_account", "provider", "print_advisory_binding")
             if getattr(args, name, None) not in (None, False)]
     if pins:
         raise _invalid(f"--job-kind picks the model and account; {', '.join(pins)} needs an explicit --model")
-    from lu_machinery.dispatcher.admission import default_account
+    from lu_machinery.dispatcher.admission import default_account, review_typed
 
     record = choose(kind, catalog, budget(), refusal=_gates(args, prompt()), author_model=args.review_author_model,
+                    fixed_account=review_typed(vars(args)) or bool(args.risk),
                     default_account=lambda agent: default_account(agent)[0])
     args.agent, args.model, args.effort = record["agent"], record["wire_model"], args.effort or record["effort"]
+    record["effort"] = args.effort
     return record
 
 
@@ -319,10 +308,11 @@ def account_limits(args, agent: str, budget: Callable[[], Mapping[str, Any] | No
         return lambda account: None
     now = now or datetime.now(UTC)
     rows = pool_pace.subscription_rows(agent, budget(), now)
-    return lambda account: limit_refusal(getattr(args, "job_kind", None), model, account, rows, catalog, now)
+    return lambda account: limit_refusal(getattr(args, "job_kind", None), model, account, rows, catalog)
 
 
-def check_selected(args, agent: str, account: str | None, budget: Callable[[], Mapping[str, Any] | None]) -> None:
+def check_selected(args, agent: str, account: str | None, budget: Callable[[], Mapping[str, Any] | None],
+                   *, choice: Mapping[str, Any] | None = None) -> None:
     """Refuse a finally selected model and account the table does not allow, whichever path selected them.
 
     A read-only review on a catalogued review candidate is exempt from the never list only: the reviewer resolver
@@ -339,6 +329,29 @@ def check_selected(args, agent: str, account: str | None, budget: Callable[[], M
     if model in catalog["job_routing"]["never"] and not reviewer:
         raise JobRoutingRefused(RefusalReason.MODEL_NOT_ROUTABLE,
                                 f"model_not_routable: {model} is on the routing table's never list")
+    table = catalog["job_routing"]
+    kind = getattr(args, "job_kind", None)
+    if kind is None and table["routes"].get(model, {}).get("listed_only"):
+        raise JobRoutingRefused(RefusalReason.MODEL_NOT_ROUTABLE,
+                                f"model_not_routable: {model} runs only for the job kinds that list it")
+    if kind is not None:
+        job = row(kind, catalog)
+        if not any(model in tier for tier in job.get("tiers", ())):
+            raise JobRoutingRefused(RefusalReason.MODEL_NOT_ROUTABLE,
+                                    f"model_not_routable: {model} runs only for the job kinds that list it")
+        route = table["routes"][model]
+        if agent != route["agent"] or (kind == "machinery_security_code" and args.effort != route["effort"]):
+            raise _invalid(f"{kind} needs {route['agent']} at {route['effort']} effort")
+        if job.get("review") and _family(args.review_author_model, catalog) == catalog["models"][model]["family"]:
+            raise _invalid(f"{kind} refuses the author's family")
+        if job.get("security_paths") == "refuse" and args.mode == "workspace-write":
+            check_scope(kind, args.owned_path)
+    if choice is not None:
+        candidate = choice["candidates"][choice["model"]]
+        resolved = candidate["accounts"].get(account)
+        if (model != choice["model"] or account != choice["account"] or resolved is None
+                or resolved["excluded"] not in (None, "pace_unknown")):
+            raise _invalid("the resolved model or account differs from the eligible job choice")
     if why := account_limits(args, agent, budget)(account or ""):
         raise JobRoutingRefused(RefusalReason.MODEL_NOT_ROUTABLE, f"model_not_routable: {why}")
 
@@ -346,8 +359,7 @@ def check_selected(args, agent: str, account: str | None, budget: Callable[[], M
 def _is_limited(model: str, catalog: Mapping[str, Any]) -> bool:
     """Whether the table limits ``model`` by a pool reading, so a check needs the budget snapshot."""
     table = catalog["job_routing"]
-    return ("max_hours_to_reset" in table["routes"].get(model, {})
-            or any(limit["model"] == model for limit in table["pool_limits"]))
+    return any(limit["model"] == model for limit in table["pool_limits"])
 
 
 def summary(record: Mapping[str, Any]) -> str:

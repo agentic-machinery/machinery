@@ -116,12 +116,12 @@ def test_evaluation_consumer_routes_grok_through_cursor_after_the_native_route_l
     assert planted_defects.main(["--seat", "grok", "--effort", "high", "--dry-run"]) == 0
     planted_plan = json.loads(capsys.readouterr().out)
     assert planted_plan["seat"]["attested_model"] == "grok-4.7-build"
-    assert all("--agent grok --model grok-4.7 --model-reason" in row["command"] for row in planted_plan["planned"])
+    assert all("--agent grok --model grok-4.7 --model-reason 'planted-defect evaluation seat' --effort high" in row["command"] for row in planted_plan["planned"])
 
     args = ["--seat", "grok", "--set-dir", str(SET_DIR)]
     assert review_eval.main([*args, "--dry-run"]) == 0
     bakeoff_plan = capsys.readouterr().out
-    assert "--agent grok --model grok-4.7 --model-reason" in bakeoff_plan
+    assert "--agent grok --model grok-4.7 --model-reason 'review evaluation seat' --effort high" in bakeoff_plan
     assert "--agent cursor" not in bakeoff_plan
 
     cases, digest = planted_defects.load_cases()

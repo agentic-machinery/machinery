@@ -57,7 +57,7 @@ def author(tmp_path, monkeypatch):
     monkeypatch.setattr(closeout_cli, "resolve_placed_pr", resolve)
     request = {
         "pr": 17, "head": HEAD, "branch": BRANCH, "repo": "machinery", "agent": "codex", "model": MODEL,
-        "model_reason": "test", "effort": "high", "profile": "infra", "risk": "critical", "review_task": CHILD,
+        "effort": "high", "profile": "infra", "risk": "critical", "review_task": CHILD,
         "brief": brief.name, "brief_sha256": hashlib.sha256(BRIEF).hexdigest(),
     }
     return SimpleNamespace(tasks=tasks, brief=brief, record=record, request=request, pr=pr, resolve=resolve,
@@ -117,7 +117,7 @@ def test_projected_turn_dispatches_on_host_without_writer_repo_restriction(proje
         return 0
 
     monkeypatch.setattr(cli, "_dispatch", admit)
-    command = ["dispatch", "--agent", "codex", "--model", MODEL, "--model-reason", "test", "--effort", "high", "--worktree",
+    command = ["dispatch", "--agent", "codex", "--model", MODEL, "--effort", "high", "--worktree",
                "--repo", "public", "--task-id", CHILD, "--prompt-file", str(author.brief)]
     if review:
         command += ["--mode", "read-only", "--require-review-verdict", "--pr", "17", "--branch", "other/branch",
@@ -151,7 +151,7 @@ def test_projected_turn_cannot_silently_drop_options_or_accept_a_foreign_handle(
                               "stderr": ""})
     monkeypatch.setattr(write_boundary, "broker_call", send)
     parse = cli.build_parser().parse_args
-    args = ["dispatch", "--agent", "codex", "--model", MODEL, "--model-reason", "test", "--task-id", CHILD, "--prompt", "test"]
+    args = ["dispatch", "--agent", "codex", "--model", MODEL, "--task-id", CHILD, "--prompt", "test"]
     for extra in (["--force-admission", "override"], ["--worktree", "foreign"], ["--cwd", "foreign"]):
         with pytest.raises(ValueError, match="relay_turn_option"):
             peer_relay.turn_dispatch(parse([*args, *extra]), "/broker.sock")
@@ -253,7 +253,7 @@ def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch
 
     monkeypatch.setattr(write_boundary, "broker_call", broker)
     monkeypatch.setattr(cli, "_dispatch", admit)
-    command = ["dispatch", "--agent", "codex", "--model", MODEL, "--model-reason", "test", "--effort", "high", "--worktree", "--mode", "read-only",
+    command = ["dispatch", "--agent", "codex", "--model", MODEL, "--effort", "high", "--worktree", "--mode", "read-only",
                "--require-review-verdict", "--review-profile", "infra", "--risk", "critical", "--repo", "machinery",
                "--pr", "17", "--branch", BRANCH, "--pinned-head", HEAD, "--task-id", CHILD, "--prompt-file"]
     assert cli.main([*command, str(author.brief.parent.parent / author.brief.name)]) == 2
@@ -384,7 +384,7 @@ def test_broker_dispatch_reaches_direct_budget_gate_before_launch(author, tmp_pa
                                      repo="different", repository="org/different")
         store.record_path(TASK).write_text(json.dumps(record))
         monkeypatch.setenv("LU_INBOX_WORKER", f"{TASK}-{NONCE}")
-        fields = dict(agent="codex", model=MODEL, model_reason="test", effort="high", repo="machinery", mode="read-only",
+        fields = dict(agent="codex", model=MODEL, effort="high", repo="machinery", mode="read-only",
                       task_id=CHILD, idempotency_key=CHILD, branch=BRANCH, pr=17, pinned_head=HEAD,
                       require_review_verdict=True, review_profile="infra", risk="critical")
         assert _host_request(monkeypatch, "turn-dispatch", {"fields": fields, "body": BRIEF.decode()}) == 3

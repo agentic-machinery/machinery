@@ -187,7 +187,7 @@ def dispatch(tmp_path, monkeypatch):
 
     def invoke(path="schema.json", agent="sol", expected=0, review=False, review_profile="code", task_id="schema"):
         model = {"agy": "gemini-4-neon-high", "claude": "claude-opus-5-5"}.get(agent, CURRENT_SOL)
-        args = ["dispatch", "--agent", agent, "--model", model, "--model-reason", "test", "--task-id", task_id, "--prompt", "Review"]
+        args = ["dispatch", "--agent", agent, "--model", model, "--task-id", task_id, "--prompt", "Review"]
         if agent == "agy" and review_profile is not None:
             args += ["--review-profile", review_profile]
         if path is not None:
@@ -1106,8 +1106,6 @@ def _installed_review_schema_fixture(tmp_path: Path):
                 "sol",
                 "--model",
                 CURRENT_SOL,
-                "--model-reason",
-                "test",
                 "--effort",
                 "high",
                 "--mode",

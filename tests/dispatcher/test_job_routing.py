@@ -87,14 +87,18 @@ def test_unmeasured_burn_keeps_the_pool_limit():
     assert choose("hard_code", budget(**unknown))["model"] != "gpt-6.3-astra"
 
 
-def test_window_limited_model_is_eligible_only_on_an_account_near_its_reset():
-    """Defect class: Fable is selected outside the 36 hours before its own account's reset."""
-    far = budget(claude_a=pool("claude:a", 5.0, reset_hours=37), claude_b=pool("claude:b", 5.0, reset_hours=90))
-    assert choose("hard_code", far)["model"] != "claude-fable-5-2"
-    only_fable = lambda agent, model, account: None if model == "claude-fable-5-2" else "test"  # noqa: E731
-    near = budget(claude_a=pool("claude:a", 5.0, reset_hours=90), claude_b=pool("claude:b", 0.1, reset_hours=35))
-    record = choose("hard_code", near, refusal=only_fable)
-    assert (record["model"], record["account"]) == ("claude-fable-5-2", "b")
+def test_fable_never_routes_even_at_reset_and_machinery_security_has_no_fallback():
+    """Defect class: a retired trial row sends security or advice work to an unauthorized model."""
+    catalog = load_model_catalog()
+    assert not any("fable" in model for model in catalog["job_routing"]["routes"])
+    near = budget(claude_a=pool("claude:a", 5.0, reset_hours=1))
+    with pytest.raises(job_routing.JobRoutingRefused, match="no_eligible"):
+        choose("machinery_security_code", near)
+    near["pools"]["codex:b"] = pool("codex:b", 0.1)
+    record = choose("machinery_security_code", near)
+    assert (record["model"], record["effort"], record["account"]) == ("gpt-6.3-astra", "high", "b-sub")
+    with pytest.raises(job_routing.JobRoutingRefused, match="no_eligible"):
+        choose("machinery_security_code", near, refusal=lambda a, m, c: "paused" if a == "codex" else None)
 
 
 def test_refused_candidates_are_recorded_and_no_survivor_refuses_the_dispatch():
@@ -138,25 +142,22 @@ def test_each_spend_down_account_is_ranked_by_its_own_measured_burn():
 
 
 def test_without_a_current_snapshot_limited_models_are_out_and_the_row_order_decides():
-    """Defect class: a stale or unreadable snapshot opens the Fable window or lifts Astra's pool limit."""
+    """Defect class: a stale or unreadable snapshot lifts Astra's pool limit."""
     stale = budget(claude_a=pool("claude:a", 5.0, reset_hours=1), codex_a=pool("codex:a", 5.0))
     stale["generated_at"] = (NOW - timedelta(hours=1)).isoformat()
     for snapshot in (None, stale, {"generated_at": NOW.isoformat(), "pools": "damaged"}):
         record = choose("hard_code", snapshot)
         assert (record["model"], record["reason"]) == ("claude-opus-5-5", "row_order_pace_unknown")
-        # Astra and Fable are both out, so the second tier decides.
-        record = choose("machinery_security_code", snapshot)
-        assert (record["model"], record["tier"]) == ("claude-opus-5-5", 2)
-        assert {model: item["excluded"] for model, item in record["candidates"].items() if item["tier"] == 1} == {
-            "gpt-6.3-astra": "no_eligible_account", "claude-fable-5-2": "no_eligible_account"}
+        with pytest.raises(job_routing.JobRoutingRefused, match="no_eligible"):
+            choose("machinery_security_code", snapshot)
+        assert choose("advice", snapshot)["tier"] == 2
 
 
 def test_a_second_tier_waits_for_the_first_to_empty():
     """Defect class: a lower tier wins because its pool is further behind pace than an eligible first-tier model."""
-    snapshot = budget(claude_a=pool("claude:a", 5.0), claude_b=pool("claude:b", 0.1, reset_hours=20),
-                      codex_a=pool("codex:a", -0.5))
-    record = choose("machinery_security_code", snapshot)
-    assert (record["model"], record["account"], record["tier"]) == ("claude-fable-5-2", "b", 1)
+    snapshot = budget(claude_a=pool("claude:a", 5.0), codex_b=pool("codex:b", 0.1))
+    record = choose("advice", snapshot)
+    assert (record["model"], record["account"], record["tier"]) == ("gpt-6.3-astra", "b-sub", 1)
 
 
 SECURE = "lu_machinery/dispatcher/cli.py"
@@ -165,6 +166,13 @@ SECURE = "lu_machinery/dispatcher/cli.py"
 @pytest.mark.parametrize(("kind", "flags", "why"), [
     ("everyday_code", [], "needs --owned-path"),
     ("hard_code", [], "needs --owned-path"),
+    ("bounded_code", ["--research-owned-path", "docs"], "needs --owned-path"),
+    ("hard_code", ["--owned-path", f" {SECURE}  "], "security-sensitive"),
+    ("mechanical", ["--owned-path", r"lu_machinery\dispatcher\cli.py"], "security-sensitive"),
+    ("everyday_code", ["--owned-path", r" scripts\dispatcher\*.py "], "security-sensitive"),
+    ("everyday_code", ["--owned-path", "docs", "--owned-path", " "], "unclassifiable"),
+    ("everyday_code", ["--owned-path", "/docs"], "unclassifiable"),
+    ("everyday_code", ["--owned-path", "../docs"], "unclassifiable"),
     ("everyday_code", ["--owned-path", SECURE], "security-sensitive"),
     ("everyday_code", ["--owned-path", "lu_machinery/**"], "security-sensitive"),
     ("everyday_code", ["--owned-path", f"docs/../{SECURE}"], "security-sensitive"),
@@ -223,17 +231,12 @@ def test_only_a_read_only_review_on_a_catalogued_review_seat_passes_the_never_li
             selected(current(), agent, model, None, *flags)
 
 
-def test_explicit_pins_meet_the_window_and_pool_limits_on_the_final_account():
-    """Defect class: a pin or a default account escapes Fable's window or Astra's limit."""
-    near = current(claude_b=pool("claude:b", 0.1, reset_hours=30), codex_b=pool("codex:b", 0.1))
-    selected(near, "claude", "fable", "b", "--job-kind", "hard_code")
+def test_explicit_pins_meet_the_pool_limit_on_the_final_account():
+    """Defect class: a pin or a default account escapes Astra's limit."""
+    near = current(codex_b=pool("codex:b", 0.1))
     selected(near, "codex", "gpt-6.3-astra", "b-sub")
     selected(near, "codex", "gpt-6.3-astra", "sub", "--job-kind", "council")
     for snapshot, agent, model, account, flags in (
-        (near, "claude", "fable", "a", ("--job-kind", "hard_code")),  # the other account is far from its reset
-        (near, "claude", "claude-fable-5-2", "b", ()),  # no job kind lists it
-        (near, "claude", "claude-fable-5-2", "b", ("--job-kind", "everyday_code")),
-        (None, "claude", "claude-fable-5-2", "b", ("--job-kind", "hard_code")),
         (near, "codex", "gpt-6.3-astra", "sub", ("--job-kind", "hard_code")),
         (None, "codex", "gpt-6.3-astra", "b-sub", ()),
         (near, "codex", "gpt-6.3-astra", None, ()),
@@ -242,13 +245,47 @@ def test_explicit_pins_meet_the_window_and_pool_limits_on_the_final_account():
             selected(snapshot, agent, model, account, *flags)
 
 
-def test_dispatch_names_a_job_kind_or_gives_a_reason(monkeypatch, capsys, tmp_path):
-    """Defect class: a model is pinned with no recorded reason."""
-    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
-    pin = ["--agent", "claude", "--model", "claude-opus-5-5"]
-    for flags in (pin, [*pin, "--model-reason", " "]):
-        assert cli.main(["dispatch", "--prompt", "x", *flags]) == 2
-        assert "model_reason_required" in capsys.readouterr().err
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+def test_helium_pins_cannot_escape_approved_rows(effort):
+    model = f"gemini-helium-{effort}"
+    for flags in ((), ("--job-kind", "kubedojo_writing")):
+        with pytest.raises(job_routing.JobRoutingRefused, match="only for the job kinds"):
+            selected(None, "agy", model, "a", *flags)
+    selected(None, "agy", model, "a", "--job-kind", "fact_gathering")
+
+
+def test_pins_cannot_override_security_or_independence():
+    with pytest.raises(job_routing.JobRoutingRefused, match="only for"):
+        selected(None, "claude", "opus", "a", "--job-kind", "machinery_security_code")
+    with pytest.raises(job_routing.JobRoutingRefused, match="high effort"):
+        selected(None, "codex", "gpt-6.3-astra", "sub", "--job-kind", "machinery_security_code", "--effort", "medium")
+    with pytest.raises(job_routing.JobRoutingRefused, match="author's family"):
+        selected(None, "claude", "opus", "a", "--job-kind", "kubedojo_review", "--review-author-model", "claude-opus-5-5")
+
+
+@pytest.mark.parametrize("flags", [("--risk", "high"), ("--review-profile", "infra"), ()])
+def test_execution_cannot_switch_to_an_excluded_default(flags, monkeypatch):
+    from lu_machinery.dispatcher import admission
+
+    snapshot = current(codex_a=pool("codex:a", 0.0, status="near_cap"), codex_b=pool("codex:b", 5.0))
+    monkeypatch.setattr(admission, "default_account", lambda agent: ({"codex": "sub", "claude": "a", "agy": "a"}[agent], "builtin"))
+    monkeypatch.setattr(job_routing, "_gates", lambda *_: lambda *_: None)
+    args = cli.build_parser().parse_args(["dispatch", "--job-kind", "everyday_code", "--mode", "workspace-write",
+                                         "--owned-path", "docs/*.md", *flags])
+    choice = job_routing.route(args, {}, lambda: b"test", lambda: snapshot)
+    account = cli.choose_account(args, args.agent, routed=choice["account_choice"])
+    assert account["chosen"] == choice["account"]
+    job_routing.check_selected(args, args.agent, account["chosen"], lambda: snapshot, choice=choice)
+    if flags:
+        assert choice["candidates"]["gpt-6.2-sol"]["excluded"] == "no_eligible_account"
+        assert args.agent != "codex"
+    else:
+        assert (args.agent, args.codex_account) == ("codex", "b-sub")
+        with pytest.raises(job_routing.JobRoutingRefused, match="eligible job choice"):
+            job_routing.check_selected(args, args.agent, "sub", lambda: snapshot, choice=choice)
+
+
+def test_missing_job_and_incomplete_pin_are_usage_errors(capsys):
     for flags in (["--agent", "claude"], ["--model", "x"], []):
         with pytest.raises(SystemExit) as usage:
             cli.main(["dispatch", "--prompt", "x", *flags])

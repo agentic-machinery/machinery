@@ -273,6 +273,16 @@ def grant(record, *paths, nonce=None):
                              "Approved fixture change", "message-approval")
 
 
+@pytest.mark.usefixtures("configured_roots")
+def test_grant_cannot_widen_general_job_to_security_paths(grant_task):
+    grant_task["job_kind"] = "everyday_code"
+    store.replace(grant_task)
+    with pytest.raises(ValueError, match="security-sensitive"):
+        grant(grant_task, "docs/ok", "lu_machinery/dispatcher")
+    assert not store.read("worker").get("owned_path_grants")
+    assert grant(grant_task, "docs/ok")["owned_paths"] == ["docs/ok"]
+
+
 class TestSupervisorWritePreservesGrant:
     @pytest.mark.usefixtures('configured_roots')
     def test_stale_writes_retries_and_nonce(self, grant_task):

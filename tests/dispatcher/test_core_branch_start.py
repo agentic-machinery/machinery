@@ -518,7 +518,7 @@ def test_branch_write_refuses_local_outside_commit_after_remote_branch_deleted(s
     run_git(sandbox.repo, "update-ref", f"refs/heads/{branch}", planted)
     run_git(sandbox.repo, "push", "origin", f":refs/heads/{branch}")
     result = subprocess.run(
-        [sandbox.python, "lu_machinery/dispatch.py", "dispatch", "--agent", "sol", "--model", "pushed", "--model-reason", "test",
+        [sandbox.python, "lu_machinery/dispatch.py", "dispatch", "--agent", "sol", "--model", "pushed",
          "--prompt", "literal final response", "--task-id", "missing-remote", "--mode", "workspace-write",
          "--owned-path", "delivered.txt", "--branch", branch],
         cwd=sandbox.repo, env=sandbox.env, text=True, capture_output=True, timeout=30,
@@ -556,7 +556,7 @@ def test_workspace_write_sha_base_is_refused_at_dispatch(sandbox):
     """A commit SHA is not an origin base, so settlement would record no_deliverable."""
     sha = run_git(sandbox.repo, "rev-parse", "HEAD")
     result = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "literal final response",
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "literal final response",
         "--task-id", "sha-base-write", "--mode", "workspace-write", "--base", sha,
         expected=2,
     )
@@ -572,7 +572,7 @@ def test_workspace_write_base_equal_to_branch_is_refused_at_dispatch(sandbox):
     branch = "codex/existing-pr"
     remote_head = _published_branch(sandbox, branch)
     refused = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "takeover",
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "takeover",
         "--task-id", "base-equals-branch", "--mode", "workspace-write",
         "--owned-path", "delivered.txt", "--base", f"origin/{branch}", "--branch", branch,
         expected=2,
@@ -584,7 +584,7 @@ def test_workspace_write_base_equal_to_branch_is_refused_at_dispatch(sandbox):
     assert not (sandbox.repo / ".worktrees/dispatch/codex/base-equals-branch").exists()
     # refs/remotes/origin/<branch> is the same base, and it is refused the same way.
     prefixed = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "takeover",
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "takeover",
         "--task-id", "base-equals-branch-prefixed", "--mode", "workspace-write",
         "--owned-path", "delivered.txt", "--base", f"refs/remotes/origin/{branch}", "--branch", branch,
         expected=2,
@@ -633,7 +633,7 @@ def test_stale_local_ref_never_yields_read_only_checkout_at_stale_commit(sandbox
     # The fix never moves the primary checkout's local branch ref.
     assert run_git(sandbox.repo, "rev-parse", "refs/heads/review-stale") == stale
     refused = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "review",
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "review",
         "--task-id", "stale-local-ref-mismatch", "--mode", "read-only",
         "--branch", "review-stale", "--base", stale, expected=2,
     )
@@ -641,7 +641,7 @@ def test_stale_local_ref_never_yields_read_only_checkout_at_stale_commit(sandbox
     assert not (sandbox.tasks / "stale-local-ref-mismatch.json").exists()
     # Git accepts unique abbreviations from four characters; they refuse the same way.
     short = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "review",
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "review",
         "--task-id", "stale-local-ref-short", "--mode", "read-only",
         "--branch", "review-stale", "--base", stale[:6], expected=2,
     )
@@ -720,7 +720,7 @@ def _published_branch(sandbox, name):
 
 def _write_branch_plan(sandbox, branch, *extra):
     result = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "takeover", "--mode", "workspace-write",
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "takeover", "--mode", "workspace-write",
         "--owned-path", "delivered.txt", "--branch", branch, "--dry-run", *extra,
     )
     assert not sandbox.tasks.exists()
@@ -743,7 +743,7 @@ def test_write_branch_dry_run_ignores_stale_local_ref(sandbox):
     assert _write_branch_plan(sandbox, "takeover-stale")["start_sha"] == remote_head
     assert run_git(sandbox.repo, "rev-parse", "refs/heads/takeover-stale") == stale
     refused = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "takeover", "--mode", "workspace-write",
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "takeover", "--mode", "workspace-write",
         "--owned-path", "delivered.txt", "--branch", "takeover-missing", "--dry-run", expected=2,
     )
     assert "branch_absent_on_remote:" in refused.stderr and "takeover-missing" in refused.stderr
@@ -758,7 +758,7 @@ def test_failed_git_call_reports_its_operation_and_a_constant_summary_without_se
     def fail(command, stderr):
         error = subprocess.CalledProcessError(128, [command[0], "-C", "/home/ops/private", *command[1:]], stderr=stderr)
         monkeypatch.setattr(cli, "_dispatch", Mock(side_effect=error))
-        assert cli.main(["dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "x"]) == 2
+        assert cli.main(["dispatch", "--agent", "sol", "--model", "echo", "--prompt", "x"]) == 2
         return capsys.readouterr().err
 
     assert fail(["git", "rev-parse", "--verify", "topic^{commit}"], "fatal: Needed a single revision") == (
@@ -840,7 +840,7 @@ def test_prior_worker_origin_poisoning_refuses_dispatch_and_fails_closed(sandbox
     run_git(tree, "clone", "--bare", str(sandbox.remote), str(fake))
     run_git(tree, "remote", "set-url", "origin", str(fake))
     result = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "pushed", "--model-reason", "test", "--prompt", "deliver",
+        "dispatch", "--agent", "sol", "--model", "pushed", "--prompt", "deliver",
         "--task-id", "poisoned", "--mode", "workspace-write", "--owned-path", "delivered.txt", expected=2,
     )
     assert "origin must match the registered canonical repository URL" in result.stderr

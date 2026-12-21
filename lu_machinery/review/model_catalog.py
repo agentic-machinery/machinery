@@ -783,11 +783,11 @@ def validate_job_routing(catalog: Mapping[str, Any]) -> None:
         raise ModelCatalogError(f"job_routing.never names unknown models {sorted(unknown)}")
 
     routes = _require_mapping(raw["routes"], "job_routing.routes")
-    for model, route in routes.items():
+    for model, raw_route in routes.items():
         label = f"job_routing.routes.{model}"
-        route = _require_mapping(route, label)
-        if not {"agent", "effort"} <= set(route) <= {"agent", "effort", "max_hours_to_reset"}:
-            raise ModelCatalogError(f"{label} needs agent and effort, and may set max_hours_to_reset")
+        route = _require_mapping(raw_route, label)
+        if not {"agent", "effort"} <= set(route) <= {"agent", "effort", "listed_only"}:
+            raise ModelCatalogError(f"{label} needs agent and effort, and may set listed_only")
         if model in never:
             raise ModelCatalogError(f"{label} is on the never list")
         transport = JOB_AGENT_TRANSPORTS.get(route["agent"])
@@ -796,14 +796,13 @@ def validate_job_routing(catalog: Mapping[str, Any]) -> None:
             raise ModelCatalogError(f"{label} must name an active model that runs on agent {route['agent']!r}")
         if info.get("efforts") is not None and route["effort"] not in info["efforts"]:
             raise ModelCatalogError(f"{label}.effort is not in models.{model}.efforts")
-        hours = route.get("max_hours_to_reset")
-        if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 168):
-            raise ModelCatalogError(f"{label}.max_hours_to_reset must be within a week")
+        if not isinstance(route.get("listed_only", False), bool):
+            raise ModelCatalogError(f"{label}.listed_only must be boolean")
 
     jobs = _require_mapping(raw["jobs"], "job_routing.jobs")
-    for kind, job in jobs.items():
+    for kind, raw_job in jobs.items():
         label = f"job_routing.jobs.{kind}"
-        job = _require_mapping(job, label)
+        job = _require_mapping(raw_job, label)
         if "via" in job:
             if job != {"via": "reviewer_resolver"}:
                 raise ModelCatalogError(f"{label}.via must be the only field and name reviewer_resolver")
@@ -826,8 +825,8 @@ def validate_job_routing(catalog: Mapping[str, Any]) -> None:
 
     if not isinstance(raw["pool_limits"], list):
         raise ModelCatalogError("job_routing.pool_limits must be a list")
-    for limit in raw["pool_limits"]:
-        limit = _require_mapping(limit, "job_routing.pool_limits")
+    for raw_limit in raw["pool_limits"]:
+        limit = _require_mapping(raw_limit, "job_routing.pool_limits")
         _require_exact_keys(limit, frozenset({"model", "while", "only"}), "job_routing.pool_limits")
         only = _require_string_list(limit["only"], "job_routing.pool_limits.only")
         if limit["model"] not in routes or limit["while"] != "over_pace" or set(only) - set(jobs):

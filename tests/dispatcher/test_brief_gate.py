@@ -23,7 +23,7 @@ pytestmark = pytest.mark.usefixtures("configured_roots")
 
 def inspect(tmp_path, text, *flags, mode="workspace-write"):
     args = cli.build_parser().parse_args([
-        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--task-id", "adm-worker",
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--task-id", "adm-worker",
         "--mode", mode, "--prompt", text, *flags,
     ])
     return args, brief_gate.inspect(args, text, "codex", tmp_path / "adm-worker.json")
@@ -185,7 +185,7 @@ def admission_dispatch(tree, tmp_path, monkeypatch, hermetic_monitor):
     monkeypatch.setattr(worker, "start", start)
 
     def dispatch(*args):
-        return cli.main(["dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--mode", "workspace-write",
+        return cli.main(["dispatch", "--agent", "codex", "--model", current_sol(), "--mode", "workspace-write",
                          "--task-id", "adm-worker", *args])
 
     return SimpleNamespace(dispatch=dispatch, tasks=tasks, spawned=spawned)

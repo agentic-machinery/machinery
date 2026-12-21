@@ -47,7 +47,7 @@ def test_review_gate_prevents_false_completion_and_preserves_results(sandbox, te
     (sandbox.repo / "lu_machinery/fleet/__init__.py").touch()
     (sandbox.repo / "lu_machinery/__init__.py").write_text(f"__path__.append({str(SOURCE / 'lu_machinery')!r})\n")
     dispatched = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", model, "--model-reason", "test", "--prompt", text,
+        "dispatch", "--agent", "sol", "--model", model, "--prompt", text,
         *(["--require-review-verdict", *sandbox.review_target(model)] if required else []),
     )
     task = dispatched.stdout.splitlines()
@@ -172,7 +172,7 @@ case "$prompt" in
     run_git(sandbox.repo, "branch", "review-source", head)
     run_git(sandbox.repo, "push", "origin", "review-source")
     dispatched = sandbox.cli(
-        "dispatch", "--agent", "muse", "--model", model, "--model-reason", "test",
+        "dispatch", "--agent", "muse", "--model", model,
         "--prompt", "Review the change", "--mode", "read-only",
         "--branch", "review-source", "--require-review-verdict", "--review-profile", "code",
         "--review-author-model", "claude-opus-5-5",
@@ -399,7 +399,7 @@ def test_review_gate_exception_cannot_leave_supervisor_running(sandbox):
     )
     record = sandbox.settle(
         sandbox.cli(
-            "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", receipt,
+            "dispatch", "--agent", "sol", "--model", "echo", "--prompt", receipt,
             "--require-review-verdict", *sandbox.review_target("echo"),
         ).stdout.splitlines(),
         expected=1,
@@ -1546,7 +1546,7 @@ def test_immediate_cancel_and_duplicate_id_do_not_leave_a_second_run(sandbox):
     assert cancelled["status"] == "cancelled"
     branches = run_git(sandbox.repo, "branch", "--list")
     result = sandbox.cli(
-        "dispatch", "--agent", "sol", "--model", "echo", "--model-reason", "test", "--prompt", "x", "--task-id", "one-run", expected=2
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "x", "--task-id", "one-run", expected=2
     )
     assert result.stderr == "dispatcher: task id already exists; choose a new task id\n"
     assert run_git(sandbox.repo, "branch", "--list") == branches
@@ -1750,7 +1750,7 @@ def test_release_switch_keeps_provider_result(sandbox, tmp_path, upgrade_binding
     shutil.copy(SOURCE / "lu_machinery/config/fleet_repos.yaml", site / "lu_machinery/config")
     shutil.copytree(first, second, symlinks=True)
     reply = "PARSE_ERROR" if failed else "literal final response"
-    task = sandbox.cli("dispatch", "--agent", "sol", "--model", "blocked", "--model-reason", "test", "--prompt", reply).stdout.splitlines()
+    task = sandbox.cli("dispatch", "--agent", "sol", "--model", "blocked", "--prompt", reply).stdout.splitlines()
     await_file(tasks / f"{task[0]}.started")
     switch = tmp_path / "switch"
     switch.symlink_to(second)

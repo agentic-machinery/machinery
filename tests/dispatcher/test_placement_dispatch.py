@@ -396,7 +396,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
         monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding))
 
     def dispatch(*args, task=TASK, initialize_process=False):
-        code = cli.main(["dispatch", "--agent", "codex", "--model", MODEL, "--model-reason", "test", "--mode", "read-only", "--repo", "machinery",
+        code = cli.main(["dispatch", "--agent", "codex", "--model", MODEL, "--mode", "read-only", "--repo", "machinery",
                          "--base", "HEAD", "--prompt", "Review this public checkout.", "--task-id", task,
                          "--initiator", "claude-cto", *args], initialize_process=initialize_process)
         return code, capsys.readouterr()
@@ -1135,7 +1135,7 @@ def test_placed_start_failure_keeps_only_redacted_stderr_tail_in_record_and_log(
         return placement.FakeProvider(files, exit_status=2)
 
     world.hands.provider = launch
-    code, output = world.dispatch("--agent", agent, "--model", model, "--model-reason", "test", "--mode", mode, "--base", "origin/main",
+    code, output = world.dispatch("--agent", agent, "--model", model, "--mode", mode, "--base", "origin/main",
                                   "--server", PEER)
     assert code == 0, output.err
     record = world.supervise()
@@ -1894,7 +1894,7 @@ printf '%s\\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Pla
         for name in ("first", "second"):
             (tmp_path / name).write_text(name)
             extra.extend(("--input", str(tmp_path / name)))
-    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--model-reason", "test", "--agy-account", account,
+    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account", account,
                                   "--server", PEER, "--mode", mode, "--base", "origin/main", *extra, task=task)
     assert code == 0, output.err
     record = world.supervise(task)
@@ -1919,7 +1919,7 @@ def test_agy_placement_rejects_changed_or_misaddressed_inputs(world, tmp_path, a
     world.enable(("agy:read-only",))
     source = tmp_path / "packet"
     source.write_bytes(b"fixture")
-    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--model-reason", "test", "--agy-account", "b",
+    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account", "b",
                                   "--server", PEER, "--input", str(source))
     assert code == 0, output.err
     record = store.read(TASK)
@@ -1972,7 +1972,7 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
 
     world.hands.provider = launch
     world.enable(("agy:read-only",))
-    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--model-reason", "test", "--agy-account", "b",
+    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account", "b",
                                   "--server", PEER, "--require-review-verdict", "--review-profile", "infra")
     assert code == 0, output.err
     record = world.supervise()
@@ -2260,7 +2260,7 @@ def test_neon_b_public_turn_can_use_peer_without_moving_other_turns(
     dispatch_slice_probe["ready"] = True
     monkeypatch.setattr(cli, "_orchestrator_entry", lambda *_a, **_k: {"stream": stream})
     monkeypatch.setattr(cli.host_admission, "turn_lease_probe", lambda *_: None)
-    args = ("--agent", "agy", "--model", "gemini-4-neon-high", "--model-reason", "test", "--mode", "orchestrator",
+    args = ("--agent", "agy", "--model", "gemini-4-neon-high", "--mode", "orchestrator",
             "--base", "origin/main", "--hard-timeout", "600", "--dry-run")
     target = ("--server", PEER) if explicit else ()
     code, output = world.dispatch(*args, "--agy-account", "a", *target, task="turn-placed")

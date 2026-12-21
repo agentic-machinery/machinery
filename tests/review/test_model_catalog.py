@@ -1280,7 +1280,6 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 ("models", "gpt-6.2-sol", "notes"),
                 ("models", "gpt-6.2-astra", "notes"),
                 ("models", "claude-fable-5-1", "notes"),
-                ("models", "claude-fable-5-2", "notes"),  # #3103 table-row note
                 ("models", "claude-opus-5-5", "notes"),
                 ("models", "gemini-4-neon", "notes"),
                 ("orchestrator_seats", "claude", "note"),

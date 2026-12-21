@@ -1013,7 +1013,7 @@ def test_oversized_terminal_record_publishes_bounded_failure(tmp_path, monkeypat
 )
 def test_dispatch_refuses_a_non_finite_numeric_option_at_parse_time(flag, value, capsys):
     """Defect class (#1440): ``--hard-timeout nan`` or ``inf`` reaches the task record as a non-finite number."""
-    argv = ["dispatch", "--agent", "codex", "--model", "m", "--model-reason", "test", "--prompt", "p"]
+    argv = ["dispatch", "--agent", "codex", "--model", "m", "--prompt", "p"]
     parsed = cli.build_parser().parse_args([*argv, "--hard-timeout=7200.5", "--max-tokens=100", "--max-budget-usd=abc"])
     assert (parsed.hard_timeout, parsed.max_tokens, parsed.max_budget_usd) == (7200.5, "100", "abc")
     with pytest.raises(SystemExit) as exited:

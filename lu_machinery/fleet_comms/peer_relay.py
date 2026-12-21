@@ -346,7 +346,7 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
         for key in ("account_reason", "model_reason"):
             if key in request:
                 _reason(request[key])
-        # The dispatcher requires a job kind, or an agent and model with a reason.
+        # The dispatcher requires a job kind, or an agent and model.
         if "job_kind" not in request and not {"agent", "model"} <= request.keys():
             raise Refused("relay_request_invalid")
         for key in (

@@ -750,7 +750,6 @@ class RefusalReason(StrEnum):
 
     JOB_KIND_INVALID = ("job_kind_invalid", RefusalStage.DISPATCH_ROUTE, False, "Name a job kind of the routing table with the options its row needs.")
     JOB_NO_ELIGIBLE_MODEL = ("job_no_eligible_model", RefusalStage.DISPATCH_ROUTE, True, "Read each candidate's refusal; wait for a pool or fix the request.")
-    MODEL_REASON_REQUIRED = ("model_reason_required", RefusalStage.DISPATCH_ROUTE, False, "Use --job-kind, or give --model-reason with --agent and --model.")
     MODEL_NOT_ROUTABLE = ("model_not_routable", RefusalStage.DISPATCH_ROUTE, False, "The routing table does not allow this model here now; use --job-kind.")
 
     READ_ONLY_BOUNDARY = ("read_only_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required read-only boundary or choose an eligible route.")
@@ -1176,6 +1175,12 @@ def _grant_paths_validated(record: dict, paths: list[str]) -> tuple[Path, list[s
     paths = sorted(set(validate(path) for path in paths))
     expanded, _ = scope.with_generated_outputs(paths, record.get("repo"))
     paths = list(dict.fromkeys(validate(path) for path in expanded))
+    if kind := record.get("job_kind"):
+        from lu_machinery.dispatcher.job_routing import check_scope, row
+        from lu_machinery.review.model_catalog import load_model_catalog
+
+        if row(kind, load_model_catalog()).get("security_paths") == "refuse":
+            check_scope(kind, paths)
     run = ownership._local_git(root)
     sparse = subprocess.run(["git", "-C", str(root), "config", "--bool", "core.sparseCheckout"],
                             capture_output=True, text=True, check=False, timeout=30)

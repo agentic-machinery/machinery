@@ -85,7 +85,7 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
     brief.write_text("Card: example-org/pub#1713 (trace correlation)\n", encoding="utf-8")
     for task_id, flags, _ in cases:
         assert cli.main([
-            "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--mode", "read-only",
+            "dispatch", "--agent", "codex", "--model", current_sol(), "--mode", "read-only",
             "--task-id", task_id, "--prompt-file", str(brief), *flags,
         ]) == 0
     assert issue_reads == [("api", "repos/example-org/pub/issues/1712")]
@@ -114,7 +114,7 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
 
     monkeypatch.setattr(cf, "collect_branch_review_facts", review_facts)
     assert cli.main([
-        "dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--model-reason", "test", "--mode", "read-only",
+        "dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--mode", "read-only",
         "--task-id", "card-review", "--branch", "codex/fixture", "--risk", "medium", "--prompt-file", str(brief),
     ]) == 0
     review = store.read("card-review")
@@ -129,7 +129,7 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
     assert issue_reads == [("api", "repos/example-org/pub/issues/1712")]
 
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--mode", "read-only",
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--mode", "read-only",
         "--task-id", "ordered-brief", "--prompt", "Card: none\n",
     ]) == 0
     ordered = query.trace(_public(batch_state), "ordered-brief")["result"]
@@ -138,13 +138,13 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
     card_file = tmp_path / "card.md"
     card_file.write_text("## Dependencies\nnone\n", encoding="utf-8")
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--mode", "read-only",
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--mode", "read-only",
         "--task-id", "local-card", "--task-card", str(card_file), "--prompt-file", str(brief),
     ]) == 0
     assert query.trace(_public(batch_state), "local-card")["result"]["ticket"] is None
 
     assert cli.main([
-        "dispatch", "--agent", "codex", "--model", current_sol(), "--model-reason", "test", "--mode", "read-only",
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--mode", "read-only",
         "--task-id", "private-card", "--prompt", "Card: example-org/priv#1714\n",
     ]) == 0
     with pytest.raises(query.NotFound):
