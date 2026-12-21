@@ -1248,3 +1248,65 @@ def test_round1_review_regressions_cursor_retry_circuit_hysteresis_idle_tx_and_u
         assert cto_escs[0]["metadata"]["idempotency_key"] != cto_escs[1]["metadata"]["idempotency_key"]
         assert ":ro" in cto_escs[1]["metadata"]["idempotency_key"]
         assert cto_escs[0]["evidence_ref"] != cto_escs[1]["evidence_ref"]
+
+
+def test_run_tick_closes_read_tx_before_fsync_and_detector_import(
+    signals_pg: dict[str, str],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: read transaction left open across _atomic_write_json fsync or resolve_callable triggers IdleInTransactionSessionTimeout (#3112)."""
+    from psycopg.pq import TransactionStatus
+
+    from lu_machinery.signals import loop
+
+    reg = _slice1_registry("retro-decisions-overdue", "monitor-api-unhealthy")
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+    seen_conns: list[psycopg.Connection[Any]] = []
+    observed: list[tuple[str, TransactionStatus]] = []
+
+    def short_idle_conn() -> psycopg.Connection[Any]:
+        conn = psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row)
+        conn.execute("SET idle_in_transaction_session_timeout = '200ms'")
+        conn.commit()
+        seen_conns.append(conn)
+        return conn
+
+    orig_write = loop._atomic_write_json
+
+    def spy_write(path: Path, payload: Any) -> None:
+        observed.append(("atomic_write_json", seen_conns[-1].info.transaction_status))
+        orig_write(path, payload)
+
+    def spy_resolve(ref: str, **_kw: Any):
+        observed.append((f"resolve:{ref}", seen_conns[-1].info.transaction_status))
+        return lambda sp, **_dkw: DetectorOutput(
+            sp.id, (SignalReading("_all", ReadingStatus.CLEAR, "clear"),)
+        )
+
+    monkeypatch.setattr(loop, "_atomic_write_json", spy_write)
+    monkeypatch.setattr(loop, "resolve_callable", spy_resolve)
+
+    first_signal_id = reg.signals[0].id
+    # First signal returns CLEAR via override so list_open_cases leaves a read transaction
+    # if loop.py fails to commit before the next signal's resolve_callable or before fsync.
+    summary = run_tick(
+        reg,
+        conn_factory=short_idle_conn,
+        state_dir=tmp_path / "idle_io",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={
+            first_signal_id: lambda sp, **_kw: DetectorOutput(
+                sp.id, (SignalReading("_all", ReadingStatus.CLEAR, "clear"),)
+            )
+        },
+        now_fn=lambda: t0,
+    )
+    assert summary.status == "ok"
+    assert any(name.startswith("resolve:") for name, _ in observed)
+    assert any(name == "atomic_write_json" for name, _ in observed)
+    assert all(status is TransactionStatus.IDLE for _, status in observed), (
+        f"transaction left open across non-DB I/O: {observed}"
+    )

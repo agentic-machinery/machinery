@@ -480,14 +480,15 @@ def run_tick(
                     continue
 
                 evaluated += 1
+                # F7: ensure no read transaction from the prior signal stays open
+                # across module import (resolve_callable) or detector I/O.
+                conn.commit()
                 detector_fn = (
                     detector_overrides[spec.id]
                     if detector_overrides and spec.id in detector_overrides
                     else resolve_callable(spec.detector)
                 )
                 det_timeout = min(registry.detector_deadline_s, remaining)
-                # F7: ensure no read transaction is open while waiting on detector I/O.
-                conn.commit()
                 try:
                     det_call: Callable[[], DetectorOutput] = partial(
                         detector_fn,
@@ -943,6 +944,8 @@ def run_tick(
                 if deadline_hit:
                     break
 
+            # F7: end any read transaction left by the final signal before fsync/rename or heartbeat I/O.
+            conn.commit()
             _atomic_write_json(hysteresis_path, hysteresis_state)
 
             # F6: enforce remaining tick budget before, during, and through heartbeat completion.
@@ -972,7 +975,6 @@ def run_tick(
                     notes=tuple(notes),
                 )
 
-            conn.commit()
             hb_call: Callable[[], tuple[bool, str]] = (
                 heartbeat_fn
                 if heartbeat_fn is not None
