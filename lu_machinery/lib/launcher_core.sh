@@ -726,6 +726,11 @@ launcher_parse() {
 launcher_normalize_model() {
   # Short aliases normalize to roster identifiers. Claude Code ignores alias
   # case, accepts a [1m] suffix, and runs opusplan's execution turns on Sonnet.
+  # Without a model Claude Code would resume a session on its saved one (#2643).
+  if [ "$LC_PROVIDER" = claude ] && [ -z "$LC_MODEL" ]; then
+    launcher_error "--model requires a nonempty value."
+    exit 2
+  fi
   case "$LC_PROVIDER:${LC_MODEL,,}" in
     claude:sonnet\[*|claude:opusplan*) LC_MODEL='claude-sonnet-5-5' ;;
     claude:default) LC_MODEL='claude-opus-5-5' ;;
@@ -1051,10 +1056,6 @@ launcher_validate_driver_certification() {
   [ "$LC_MODE" = "driver" ] || return 0
   [ "$LC_GOVERNOR" = "0" ] || return 0
   [ "${LC_CODEX_CTO:-0}" != 1 ] || return 0  # Verified against the catalog and profile by the CTO launcher.
-  # Claude may omit --model so the CLI keeps its current selection.
-  if [ "$LC_PROVIDER" = "claude" ] && [ -z "${LC_MODEL:-}" ]; then
-    return 0
-  fi
   case "$LC_PROVIDER:$LC_MODEL" in
     claude:claude-opus-5-5|claude:claude-opus-5-5\[1m\]|claude:claude-fable-5-1|claude:claude-fable-5-2|codex:gpt-6.2-sol|gemini:"$LC_GEMINI_DRIVER_MODEL"|muse:muse-wonder-full-1.0)
       return 0

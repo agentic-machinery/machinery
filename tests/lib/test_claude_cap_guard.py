@@ -340,6 +340,17 @@ def test_retired_sonnet_never_launches(name, model, via_env, launch_with_usage) 
 
 
 @pytest.mark.rules_core_absent
+@pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh", "start-claude-cto.sh"))
+def test_an_empty_model_flag_never_clears_the_opus_pin(name, launch_with_usage) -> None:
+    """#2643 defect class: `--model=` drops the pin, so a resumed session runs on its saved Sonnet."""
+    args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
+    result = launch_with_usage("0", *args, "--model=", "--", "--resume", name=name)
+    assert result.returncode == 2, result.stderr
+    assert "--model requires a nonempty value" in result.stderr
+    assert "would exec" not in result.stdout
+
+
+@pytest.mark.rules_core_absent
 @pytest.mark.parametrize("model", ("claude-opus-5-5", "claude-opus-5-5[1m]", "opus", "opus-5-5", "opus-5.5"))
 @pytest.mark.parametrize("flag", ("--model", "--model="))
 def test_cto_epics_explicit_cli_opus_is_admitted(model, flag, launch_with_usage) -> None:
@@ -849,8 +860,8 @@ def test_unknown_or_invalid_usage_warns_and_allows_launch(name, pct, model, laun
     assert result.returncode == 0, result.stderr
     assert "warning: Claude weekly usage unknown or invalid" in result.stderr
     assert "would exec" in result.stdout
-    # Unknown usage never changes the model: only a defaulted driver runs Opus.
-    assert ("claude-opus" in _exec_line(result.stdout)) == (name == "start-claude-driver.sh" and not model)
+    # Unknown usage never changes the model: only a defaulted launch runs Opus.
+    assert ("claude-opus" in _exec_line(result.stdout)) == (not model)
 
 
 @pytest.mark.rules_core_absent
