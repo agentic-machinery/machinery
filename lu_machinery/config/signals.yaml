@@ -416,6 +416,8 @@ signals:
       - {kind: route, ref: /api/session-streams/v1/coordinators}
       - {kind: route, ref: /api/fleet/operations}
       - {kind: route, ref: /api/fleet/deliveries}
+      - {kind: route, ref: /api/ops/v1/tool-readiness}
+      - {kind: ui_predicate, ref: "index.html:renderTools"}
       - {kind: route, ref: /api/git/pull-requests}
       - {kind: route, ref: /api/issues/upkeep}
       - {kind: route, ref: /api/state/owner-waits/v1}

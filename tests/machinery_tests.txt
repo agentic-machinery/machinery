@@ -288,6 +288,8 @@ tests/api/test_orient_ctx_isolation.py
 tests/api/test_orient_idle_prs.py
 tests/api/test_orient_runtime_cards.py
 tests/api/test_ops_incidents_route.py
+tests/api/test_tool_readiness_route.py
+tests/ops/test_tool_readiness.py
 tests/api/test_orient_runtime_corrupt_usage.py
 tests/api/test_orient_steering.py
 tests/api/test_pace_endpoint.py
