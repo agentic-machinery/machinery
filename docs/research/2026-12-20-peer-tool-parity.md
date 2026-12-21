@@ -11,14 +11,17 @@ AC-03 (repeatable drift-failing check) is out of scope for this document (follow
   - **2026-12-20T23:40:29Z** (exit 0, peer placement run) and **2026-12-20T23:41:44Z** (exit 0, primary
     placement run) using the measurement revision (`sha256: d64d425667308be4f52dd039031a0c40478f32f5afb944f37ed5f365fa21c9d4`).
   - The hardened script embedded in section 6 (`census_v3.py`)
-    (`sha256: e21d8a3a734b6a1f58c36299273a7515b6ea6b18491849f4edbec51f24607dab`) incorporates two
+    (`sha256: 50ef4b6a2a2d03e867857a6a7ed7ac428f4fe8bb789618894152a823b16bf194`) incorporates two
     probe-hardening fixes over the measurement revision:
-    1. `core.hooksPath` is resolved relative to `git rev-parse --show-toplevel`, the resolved `pre-push`
-       hook is inspected directly (matching the tracked hook or delegating to an executable tracked hook),
+    1. `core.hooksPath` is read NUL-delimited (`git config -z --type=path --get core.hooksPath`) and
+       resolved relative to `git rev-parse --show-toplevel`; the resolved `pre-push` hook must match
+       the tracked hook or the installer-generated delegator form (unrecognized wrappers report `None`),
        and an explicitly configured `core.hooksPath` (including empty) never falls back to default hooks.
     2. `gh` repository access reports `repo_access_status` as `untested`, `partial`, or `checked` together
-       with a `repos_checked` count when `gh` is absent, unauthenticated, or any repo probe fails or
-       returns malformed output.
+       with a `repos_checked` count; only recognized GitHub `viewerPermission` values count as checked.
+    3. Sources MCP completes `initialize` -> `notifications/initialized` -> `tools/call` while preserving
+       `mcp-session-id` and `MCP-Protocol-Version`, and temp-disk usage reads `TMPDIR`/`TEMP`/`TMP`
+       without calling `tempfile.gettempdir()` (reports `unknown` if unset).
 - **Sanitization:** `census_v3.py` emits only tool presence/versions, pass/fail statuses, aggregate
   repository counts, directory-grouped deploy drift counts, minimal checkout-hook configuration status,
   and coarse resource headroom statuses. It emits no tokens, credentials, account identities, emails,
@@ -235,10 +238,10 @@ for k, v in sorted(Counter("/".join(it.split("/")[:2]) for it in items).items())
 '
 
 # Playwright + host Google Chrome smoke check (cwd=$LU_PRODUCT_ROOT/site; executablePath set to the PATH google-chrome binary)
-node -e '
+CHROME_BIN="$(command -v google-chrome)" node -e '
 const { chromium } = require("playwright");
 (async () => {
-  const b = await chromium.launch({ executablePath: "<google-chrome from PATH>", headless: true, args: ["--no-sandbox"] });
+  const b = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true, args: ["--no-sandbox"] });
   const p = await b.newPage();
   await p.setContent("<title>parity</title>");
   console.log("pw_chrome_title=" + await p.title());
@@ -247,7 +250,7 @@ const { chromium } = require("playwright");
 '
 ```
 
-### Hardened `census_v3.py` (`sha256: e21d8a3a734b6a1f58c36299273a7515b6ea6b18491849f4edbec51f24607dab`)
+### Hardened `census_v3.py` (`sha256: 50ef4b6a2a2d03e867857a6a7ed7ac428f4fe8bb789618894152a823b16bf194`)
 
 ```python
 #!/usr/bin/env python3
@@ -271,7 +274,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -515,7 +517,7 @@ def _gh(repo_root: Path) -> dict[str, Any]:
         if not isinstance(payload, dict) or "viewerPermission" not in payload:
             continue
         perm = payload["viewerPermission"]
-        if perm is not None and not isinstance(perm, str):
+        if not isinstance(perm, str) or perm not in {"ADMIN", "MAINTAIN", "WRITE", "TRIAGE", "READ"}:
             continue
         checked += 1
         readable += 1
@@ -666,10 +668,16 @@ def _sources_mcp(product_root: Path | None) -> dict[str, Any]:
         res["lookup"] = "skipped_non_http"
         return res
 
-    def _post(payload: dict[str, Any], sid: str | None = None) -> tuple[int, dict[str, Any], str | None]:
+    def _post(
+        payload: dict[str, Any],
+        sid: str | None = None,
+        protocol_version: str | None = None,
+    ) -> tuple[int, dict[str, Any], str | None]:
         hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
         if sid:
             hdrs["mcp-session-id"] = sid
+        if protocol_version:
+            hdrs["MCP-Protocol-Version"] = protocol_version
         req = urllib.request.Request(str(url), data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST")
         with urllib.request.urlopen(req, timeout=15) as resp:
             nsid = resp.headers.get("mcp-session-id")
@@ -688,14 +696,20 @@ def _sources_mcp(product_root: Path | None) -> dict[str, Any]:
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": "2025-06-18",
                     "capabilities": {},
                     "clientInfo": {"name": "tool-census", "version": "3.0"},
                 },
             }
         )
-        if s1 != 200 or "error" in ib:
+        init_result = ib.get("result")
+        if s1 != 200 or "error" in ib or not isinstance(init_result, dict):
             return {**res, "lookup": "fail", "http_status": s1}
+        negotiated = init_result.get("protocolVersion")
+        proto = negotiated if isinstance(negotiated, str) and negotiated else None
+        sn, nb, _ = _post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid, proto)
+        if sn not in (200, 202, 204) or "error" in nb:
+            return {**res, "lookup": "fail", "http_status": sn}
         s2, cb, _ = _post(
             {
                 "jsonrpc": "2.0",
@@ -704,6 +718,7 @@ def _sources_mcp(product_root: Path | None) -> dict[str, Any]:
                 "params": {"name": "verify_word", "arguments": {"word": "слово"}},
             },
             sid,
+            proto,
         )
         ok = (
             s2 == 200
@@ -745,11 +760,37 @@ def _dev_and_browsers(product_root: Path | None) -> dict[str, Any]:
     return res
 
 
-def _hook_delegates(hook: Path) -> bool:
+_DELEGATOR_RE = re.compile(
+    r"\A#!/usr/bin/env bash\n"
+    r"# generated by scripts/install_git_hooks\.sh \u2014 delegates to the tracked hook in the CURRENT worktree\n"
+    r"set -euo pipefail\n"
+    r"hook_context=\"\$\([^\n;|&$`]+ -I -B -m lu_machinery\.host_context shell --require-checkout\)\" \|\| exit 2\n"
+    r"eval \"\$hook_context\"\n"
+    r"root=\"\$worktree_root\"\n"
+    r"hook=\"\$root/\.githooks/pre-push\"\n"
+    r"if \[\[ ! -x \"\$hook\" \]\]; then\n"
+    r"  echo \"Git hook error: tracked hook is missing or not executable: \$hook\" >&2\n"
+    r"  exit 1\n"
+    r"fi\n"
+    r"exec \"\$hook\" \"\$@\"\n?\Z"
+)
+
+
+def _is_installer_delegator(hook: Path) -> bool:
     if not hook.is_file():
         return False
-    head = hook.read_text(encoding="utf-8", errors="replace")[:1024]
-    return "delegates to the tracked hook" in head or ".githooks/pre-push" in head
+    text = hook.read_text(encoding="utf-8", errors="replace")
+    return bool(_DELEGATOR_RE.fullmatch(text))
+
+
+def _eval_hook(hook: Path, tracked_hook: Path, tracked_exec: bool) -> bool | None:
+    if not hook.is_file() or not os.access(hook, os.X_OK):
+        return False
+    if hook == tracked_hook:
+        return True
+    if _is_installer_delegator(hook):
+        return tracked_exec
+    return None
 
 
 def _git_checkout_hooks(repo_root: Path, product_root: Path | None) -> dict[str, Any]:
@@ -759,36 +800,31 @@ def _git_checkout_hooks(repo_root: Path, product_root: Path | None) -> dict[str,
         if not root or not root.is_dir():
             return {"present": False, "checkout_hook_configured": None, "runtime_push_gate": "unverified"}
         rc_top, out_top, _ = _run(["git", "rev-parse", "--show-toplevel"], cwd=root)
-        if rc_top != 0 or not out_top.strip():
+        top_val = out_top.removesuffix("\n")
+        if rc_top != 0 or not top_val:
             return {"present": True, "checkout_hook_configured": None, "runtime_push_gate": "unverified"}
-        toplevel = Path(out_top.strip()).resolve(strict=False)
+        toplevel = Path(top_val).resolve(strict=False)
         tracked_hook = (toplevel / ".githooks" / "pre-push").resolve(strict=False)
         tracked_exec = tracked_hook.is_file() and os.access(tracked_hook, os.X_OK)
 
-        rc_hp, out_hp, _ = _run(["git", "config", "--type=path", "--get", "core.hooksPath"], cwd=toplevel)
+        rc_hp, out_hp, _ = _run(["git", "config", "-z", "--type=path", "--get", "core.hooksPath"], cwd=toplevel)
         configured: bool | None
         if rc_hp == 0:
-            hp_val = out_hp.strip()
+            hp_val = out_hp.removesuffix("\0")
             if not hp_val:
                 configured = False
             else:
                 hp_path = Path(hp_val)
                 hooks_dir = (hp_path if hp_path.is_absolute() else (toplevel / hp_path)).resolve(strict=False)
                 resolved_hook = (hooks_dir / "pre-push").resolve(strict=False)
-                resolved_exec = resolved_hook.is_file() and os.access(resolved_hook, os.X_OK)
-                configured = bool(
-                    resolved_exec
-                    and (resolved_hook == tracked_hook or (_hook_delegates(resolved_hook) and tracked_exec))
-                )
+                configured = _eval_hook(resolved_hook, tracked_hook, tracked_exec)
         elif rc_hp == 1:
             rc_gp, out_gp, _ = _run(["git", "rev-parse", "--git-path", "hooks/pre-push"], cwd=root)
-            if rc_gp == 0 and out_gp.strip():
-                gp_path = Path(out_gp.strip())
+            gp_val = out_gp.removesuffix("\n")
+            if rc_gp == 0 and gp_val:
+                gp_path = Path(gp_val)
                 def_hook = (gp_path if gp_path.is_absolute() else (root / gp_path)).resolve(strict=False)
-                def_exec = def_hook.is_file() and os.access(def_hook, os.X_OK)
-                configured = bool(
-                    def_exec and (def_hook == tracked_hook or (_hook_delegates(def_hook) and tracked_exec))
-                )
+                configured = _eval_hook(def_hook, tracked_hook, tracked_exec)
             else:
                 configured = False
         else:
@@ -808,9 +844,20 @@ def _git_checkout_hooks(repo_root: Path, product_root: Path | None) -> dict[str,
 
 def _resources(repo_root: Path) -> dict[str, Any]:
     dr = shutil.disk_usage(repo_root)
-    dt = shutil.disk_usage(tempfile.gettempdir())
     repo_pct = (dr.used / dr.total) * 100 if dr.total else 100.0
-    tmp_pct = (dt.used / dt.total) * 100 if dt.total else 100.0
+    tmp_dir: Path | None = None
+    for env_key in ("TMPDIR", "TEMP", "TMP"):
+        raw = os.environ.get(env_key)
+        if raw and Path(raw).is_dir():
+            tmp_dir = Path(raw)
+            break
+    tmp_status: str
+    if tmp_dir is not None:
+        dt = shutil.disk_usage(tmp_dir)
+        tmp_pct = (dt.used / dt.total) * 100 if dt.total else 100.0
+        tmp_status = "under_70_pct" if tmp_pct < 70.0 else "above_70_pct"
+    else:
+        tmp_status = "unknown"
     mem: dict[str, int] = {}
     if Path("/proc/meminfo").is_file():
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -825,7 +872,7 @@ def _resources(repo_root: Path) -> dict[str, Any]:
     load1 = os.getloadavg()[0]
     return {
         "disk_repo_status": "under_70_pct" if repo_pct < 70.0 else "above_70_pct",
-        "disk_tmp_status": "under_70_pct" if tmp_pct < 70.0 else "above_70_pct",
+        "disk_tmp_status": tmp_status,
         "mem_status": "healthy" if (mem_total and mem_avail / mem_total >= 0.15) else "low",
         "swap_status": "healthy" if (not swap_total or swap_free / swap_total >= 0.15) else "low",
         "cpu_load_status": "healthy" if load1 <= cpus * 1.5 else "high",
