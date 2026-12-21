@@ -560,6 +560,7 @@ signals:
       - {kind: alert, ref: UsageFleetAvailabilityLow}
       - {kind: alert, ref: UsagePoolReadingStale}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:dispatch_failed"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:ledger_fault"}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:overspend"}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:queue_empty_expiring_allowance"}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:stale_reading"}
@@ -585,6 +586,7 @@ signals:
 exempt_surfaces:
   - {kind: alert, ref: Watchdog, reason: "Dead-man heartbeat fires continuously by design; not an actionable incident."}
   - {kind: watcher, ref: "lu_machinery.fleet.account_watch:auto_start", reason: "Informational auto-start audit notice from account_watch, not a fault signal."}
+  - {kind: watcher, ref: "lu_machinery.fleet.account_watch:pacing_handoff", reason: "Preventive handoff notice to running jobs before projected allowance exhaustion."}
   - {kind: route, ref: /, reason: "Dashboard SPA HTML entrypoint, not a signal producer."}
   - {kind: route, ref: "/{path:path}", reason: "Static dashboard SPA fallback route, not a signal producer."}
   - {kind: route, ref: /favicon.ico, reason: "Static browser icon asset."}
