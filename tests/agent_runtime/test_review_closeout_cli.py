@@ -1339,11 +1339,13 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
 # excluded while the catalog's formal-review switch for it is off.
 # #2315 re-pins all three: the only change is that trace row, now eligible with the switch on (C-10094);
 # the selected seat is unchanged.
+# #2643 re-pins low and medium: each receipt only drops the two retired Sonnet 5.5 trace rows (native and AGY);
+# the selected seat and every other field are unchanged.
 @pytest.mark.parametrize(
     "author,risk,path,digest",
     [
-        (CURRENT_SOL, "medium", "ordinary.py", "7a35d8b2ef418ace1465c9b76a4e07838ff5cd4a17bfde5b871285b37f293f21"),
-        ("claude-opus-5-5", "low", "ordinary.py", "83cad74140a5ed73f57bf06e76a5bf24bc584feda5d9600c8fde65a0283626d2"),
+        (CURRENT_SOL, "medium", "ordinary.py", "956e3912327b53e6b0fb63be05dc4fc3e2205b01fd3eb6115691e48a5d8d6bd3"),
+        ("claude-opus-5-5", "low", "ordinary.py", "b409eed8eaf8a27281dda380b5d8b8283f5dbcec3b163995d43b27b322848cdd"),
         (
             CURRENT_SOL,
             "low",
