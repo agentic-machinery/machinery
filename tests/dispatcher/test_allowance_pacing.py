@@ -409,3 +409,96 @@ def test_unattributed_usage_cannot_create_a_second_live_charge(config, tmp_path)
     pacing.observe(tmp_path, reading, START + timedelta(seconds=400), config)
     outcome = decide(tmp_path, 400, key="probe", reading=reading, preview=True)
     assert outcome["windows"]["weekly"]["outstanding"] == pytest.approx(4)
+
+
+def test_public_budget_preserves_meter_times_and_owner_reserve(config, tmp_path):
+    """The HTTP projection must not strip admission inputs from either subscription or credit rows."""
+    from lu_machinery.api import state_router
+
+    renewal = (START + timedelta(days=10)).date().isoformat()
+    config["subscription_pools"][POOL]["owner_reserve_pct"] = 10
+    row = dict(account="Claude a", plan=dict(status="ok", renews_on=renewal, next_renewal_on=renewal),
+               reading=dict(status="fresh", read_at=iso(0)),
+               weekly=dict(status="ok", used_pct=20, resets_at=iso(36000), window_minutes=10080),
+               session=dict(status="ok", used_pct=20, resets_at=iso(7200)),
+               pace=dict(status="ok", headroom_pct=1, expected_used_pct=21, lasts_to_reset=True))
+    snapshot = dict(providers=[dict(accounts=[row])], _pace_config=config)
+    verdicts = subscriptions.pool_statuses(snapshot, plans={}, now=START, config=config)
+    pools = state_router._pool_view(dict(pools=verdicts, subscriptions=snapshot), {}, now=START,
+                                   codex_accounts={pool: dict(reset_credits=0) for pool in verdicts})
+    credits = subscriptions.credit_pool_statuses(snapshot, config, now=START, tasks=tmp_path)
+    served = state_router._public_routing_budget(dict(generated_at=iso(0), pools=pools, credit_pools=credits))
+    windows = decide(tmp_path, reading=served)["windows"]
+    assert windows["weekly"]["protected"] == 11 and windows["five_hour"]["observed"] == START.timestamp()
+    api = replace(spec(tmp_path), claude_account="kk")
+    assert decide(tmp_path, reading=served, request=api)["windows"]["USD"]["observed"] == START.timestamp()
+
+
+def test_superseded_terminal_releases_only_exact_nonce_despite_damaged_neighbor(config, tmp_path):
+    """A damaged record must not block settlement from history or release unknown work."""
+    config["pacing"]["modes"][POOL] = "shadow"
+    decide(tmp_path, key="damaged")
+    (tmp_path / "damaged.json").write_text("broken")
+    decide(tmp_path, key="old")
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps(dict(task_id="old", run_nonce="old", status="done", finished_at=iso(100))))
+    store.archive_superseded(path)
+    path.write_text(json.dumps(dict(task_id="old", run_nonce="other", status="running")))
+    assert decide(tmp_path, 301, key="probe")["tracked"]
+    runs = ledger.read(tmp_path).pools[POOL].runs
+    assert runs["old"].end == (START + timedelta(seconds=100)).timestamp() and runs["damaged"].end is None
+
+
+@pytest.mark.parametrize("used", [96, 99])
+def test_spend_down_cannot_deadlock_at_weekly_floor_or_spend_explicit_reserve(config, tmp_path, used):
+    """Spare credits can fund the final stretch, never an explicit reserve or a full short window."""
+    request = replace(spec(tmp_path), agent="codex", codex_account="sub", claude_account=None)
+    config["pacing"]["modes"]["codex:a"] = "enforce"
+
+    def check(at, **changes):
+        reading = budget(at, spend_down=True, used_pct=used, credit_balance=500, **changes)
+        reading["pools"]["codex:a"] = reading["pools"].pop(POOL)
+        reading["credit_pools"] = {"codex:a:credits": dict(
+            status="cool", balance=500, unit="credits", route={"agent": "codex", "account": "sub"},
+            meter_read_at=iso(at), target_at=iso(36000))}
+        return decide(tmp_path, at, request=request, reading=reading, key=str(at))
+
+    assert check(0)["reason"] == "refill"
+    assert check(800)["admit"]
+    assert not check(801, cto_reserve_pct=4)["admit"]
+    assert not check(802, session=dict(used_pct=100, resets_at=iso(7200)))["admit"]
+
+
+def test_setup_abort_keeps_recovery_evidence_on_failed_refund(config, tmp_path, monkeypatch):
+    """A failed refund must not unlink the only proof the worker never started."""
+    from lu_machinery.dispatcher import host_admission
+
+    decide(tmp_path)
+    launch = decide(tmp_path, 300)
+    hold = dict(task_id="task", run_nonce="task", agent="claude", pid=None, status="spawning",
+                admission_hold=dict(run_nonce="task"), admission={"pacing": launch})
+    path = tmp_path / "task.json"
+    path.write_text(json.dumps(hold))
+
+    def fail_write(*_):
+        raise OSError("ledger unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "atomic_write_json", fail_write)
+        assert host_admission._discard_unused_hold("task", hold, yielded=True)
+    assert path.exists()
+    monkeypatch.setattr(ledger.admission, "is_orphaned_admission_hold", lambda record: record == store.read("task"))
+    decide(tmp_path, 601, key="next")
+    assert "task" not in ledger.read(tmp_path).pools[POOL].runs
+
+
+def test_prelaunch_hold_replacement_refunds_only_the_original_claim(config, tmp_path):
+    """A replaced hold before yield cannot strand a debit or remove another run's record."""
+    from lu_machinery.dispatcher import host_admission
+
+    decide(tmp_path)
+    hold = dict(task_id="task", run_nonce="task", admission={"pacing": decide(tmp_path, 300)})
+    (tmp_path / "task.json").write_text(json.dumps(dict(task_id="task", run_nonce="other", status="running")))
+    assert not host_admission._discard_unused_hold("task", hold, yielded=False)
+    assert store.read("task")["run_nonce"] == "other"
+    assert "task" not in ledger.read(tmp_path).pools[POOL].runs

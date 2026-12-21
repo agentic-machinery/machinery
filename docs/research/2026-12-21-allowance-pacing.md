@@ -40,7 +40,9 @@ protects the existing target balance. The public curriculum has access to a furt
 from other dispatches. None of these shares authorizes spending the CTO reserve.
 
 A subscription pays in percentage points on **both** its weekly and five-hour windows. With
-`spend_down`, a measured plan-credit balance replaces an exhausted weekly allowance until renewal.
+`spend_down`, a measured plan-credit balance backs the final weekly dispatches once the generic
+floor and uncertainty leave at most one maximum job bound. Explicit owner and CTO reserves
+still apply while weekly allowance remains. Once it runs out, credits cover the job until renewal.
 The five-hour gate stays active. Pinned API credits use their own cycle, amount and unit. Batch-only
 credits do not fund dispatches. Unmetered routes have no inferred headroom or automatic paid fallback.
 

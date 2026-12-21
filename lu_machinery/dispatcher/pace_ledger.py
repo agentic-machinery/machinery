@@ -101,7 +101,7 @@ def _finish(state: Pool, nonce: str, record: dict, now: float, *, unused: bool =
     if record.get("pacing_retries"):
         # Provider usage on these records describes the final attempt only.
         run.tokens = None
-    unused = unused or bool(record.get("never_started_reason"))
+    unused = unused or bool(record.get("never_started_reason")) or admission.is_unspawned_terminal_record(record)
     # Return unused child slots and pre-launch aborts exactly once. A completed
     # run's own debit stands until a meter observation covers the spend.
     for name, cost in run.cost.items():
@@ -113,17 +113,19 @@ def _finish(state: Pool, nonce: str, record: dict, now: float, *, unused: bool =
         del state.runs[nonce]
 
 
-def settle(root: Path, record: dict, *, unused: bool = False) -> None:
+def settle(root: Path, record: dict, *, unused: bool = False) -> bool:
     """Called after durable terminal publication. A missed write is recovered on admission."""
     decision = (record.get("admission") or {}).get("pacing")
     if not isinstance(decision, dict) or not decision.get("tracked"):
-        return
+        return True
     try:
         with transaction(root, decision["pool"]) as state:
             _finish(state, record["run_nonce"], record, datetime.now(UTC).timestamp(), unused=unused)
+        return True
     except (OSError, ValueError, RuntimeError, OverflowError, TypeError, KeyError) as exc:
         # Never turn a delivered result into a failed one or log a private record.
         logging.getLogger(__name__).warning("pacing settlement deferred (%s)", type(exc).__name__)
+        return False
 
 
 def reconcile(state: Pool, root: Path, now: float) -> None:
@@ -131,8 +133,13 @@ def reconcile(state: Pool, root: Path, now: float) -> None:
     for nonce, run in list(state.runs.items()):
         if run.end is not None or run.check_after > now:
             continue
-        record = store.read(run.task, missing_ok=True, tasks_root=root)
-        if record is None or record.get("run_nonce") != nonce:
+        try:
+            record = store.read(run.task, missing_ok=True, tasks_root=root)
+            if record is None or record.get("run_nonce") != nonce:
+                record = store._wait_history(run.task, nonce, root=root)
+        except store.TaskRecordError:
+            record = None
+        if record is None or record.get("task_id") != run.task:
             # A missing snapshot does not prove death. Preserve the outstanding bound.
             run.check_after = now + CHECK_AFTER_S
         elif record.get("status") in store.TERMINAL:

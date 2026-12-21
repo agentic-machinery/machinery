@@ -1020,8 +1020,9 @@ def read_for_wait(task_id: str, nonce: str | None) -> dict | None:
         raise
 
 
-def _wait_history(task_id: str, nonce: str) -> dict | None:
-    root = record_path(task_id).parent
+def _wait_history(task_id: str, nonce: str, *, root: Path | None = None) -> dict | None:
+    """Read an exact terminal run for a waiter or deferred settlement, without modifying history."""
+    root = root if root is not None else record_path(task_id).parent
     try:
         with task_archive_lock(root):
             for directory in (root, root / ARCHIVE_DIR_NAME):

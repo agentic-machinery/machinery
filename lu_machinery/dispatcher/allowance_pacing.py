@@ -120,12 +120,14 @@ def windows(pool: str, budget: Mapping | None, now: float, config: Mapping, prio
         floor += config["pacing"]["priority_reserve_pct"]
     primary = Window("weekly", observed, remaining, reset, target, floor, _number(row.get("burn_pct_per_hour")))
     if row.get("spend_down") is True:
-        # Plan credits are used only after the weekly allowance is exhausted.
-        # They never buy a pass through a five-hour cap.
+        # Back the last weekly dispatches with credits before the generic floor
+        # strands the allowance. Never spend an explicit owner or CTO reserve.
         balance = _number(row.get("credit_balance"))
         if balance is None or balance <= 0:
             raise _Hold("credit_unavailable")
-        if remaining == 0:
+        bounds = config["pacing"]["windows"]["weekly"]
+        explicit = row.get("owner_reserve_pct") or row.get("cto_reserve_pct")
+        if remaining == 0 or (not explicit and remaining <= floor + bounds["uncertainty"] + bounds["ceiling"]):
             primary = _credit(budget, pool + ":credits", now, config)
             if balance != primary.remaining:
                 raise _Hold("credit_inconsistent")

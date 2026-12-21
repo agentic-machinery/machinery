@@ -1164,6 +1164,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     if orchestrator is not None and not (isinstance(run_nonce, str) and isinstance(turn_ttl_s, int)):
         raise ValueError("an orchestrator turn's hold needs its run nonce and lease TTL")
     hold = turn_lease = None
+    yielded = False
     placed = placement_decision is not None and placement_decision.server != placement.MAIN
     meter, budget, budget_error = _meter_budget(spec, placed=placed)
     try:
@@ -1264,6 +1265,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     raise Refused("allowance pacing: admission hold changed", 3)
                 current_hold["admission"] = hold["admission"]
                 store._write(path, current_hold)
+        yielded = True
         yield hold
     finally:
         # Read before anything else here can fail: missing progress means a supervisor may have started.
@@ -1274,11 +1276,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         unclaimed = launch is not None and launch.get("record", False) is False
         try:
             if hold is not None:
-                unused = _discard_unused_hold(task_id, hold["run_nonce"])
-                if unused and "pacing" in hold.get("admission", {}):
-                    from lu_machinery.dispatcher import pace_ledger
-
-                    pace_ledger.settle(store.tasks_dir(), hold, unused=True)
+                unused = _discard_unused_hold(task_id, hold, yielded=yielded)
                 if unused and not placed:
                     refresh_after_settlement(task_id, hold["run_nonce"], unused=True, thresholds=decision.thresholds)
                 unclaimed = unused or unclaimed
@@ -1332,14 +1330,20 @@ def _launch_failed_unstarted(
         return False
 
 
-def _discard_unused_hold(task_id, run_nonce):
+def _discard_unused_hold(task_id, hold, *, yielded):
     """True when this run's record reads back naming no pid and no prompt file: no supervisor can start for it.
 
     That record, if it is still the active creation hold, is removed when its tree does not exist; one whose
     status or tree path has the wrong type is kept. A record that is missing, unreadable, damaged (TaskRecordError is a ValueError),
     another run's or handed to the supervisor is False and left as it is.
     """
+    from lu_machinery.dispatcher import pace_ledger
+
     path = store.record_path(task_id)
+    run_nonce = hold["run_nonce"]
+    # Before yield no worker can have started, even if publishing the
+    # decision failed or the hold was replaced. Later require the exact hold.
+    settled = yielded or pace_ledger.settle(path.parent, hold, unused=True)
     unclaimed = False
     with contextlib.suppress(OSError, ValueError), task_state_lock(path):
         current = store.read(task_id, missing_ok=True)
@@ -1348,6 +1352,11 @@ def _discard_unused_hold(task_id, run_nonce):
         status, tree = current.get("status"), current.get("worktree_path")
         unclaimed = (current.get("run_nonce") == run_nonce and "pid" in current and current["pid"] is None
                      and "prompt_file" not in current)  # store.create handed this record to the supervisor
+        if unclaimed and yielded:
+            settled = pace_ledger.settle(path.parent, hold, unused=True)
+        if not settled:
+            # Retain evidence for orphan recovery if the ledger write failed.
+            return unclaimed
         if (unclaimed and isinstance(status, str) and status in store.ACTIVE
                 and legacy.is_admission_hold_record(current) and (tree is None or isinstance(tree, str))):
             tree_absent = not tree
