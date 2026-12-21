@@ -845,7 +845,7 @@ globalThis.fetch = async (url) => {
         + r"""
 (async () => {
   try {
-    for (const k of ['alerts', 'coordinators', 'disk', 'repo-status']) {
+    for (const k of ['alerts', 'coordinators', 'disk', 'tools', 'repo-status']) {
       const d = document.getElementById(`${k}-disclosure`);
       d.open = false;
       d.dataset = {foldKey: k};
@@ -870,15 +870,22 @@ globalThis.fetch = async (url) => {
     await refreshBrief();
     assert.equal(document.getElementById('alerts-disclosure').open, true);
 
-    // An open tool check is read again with each brief; opened once and never reread, it would show an old run as current.
+    // An open tool check is read again with each brief and on manual reopen; otherwise it would show an old run as current.
     openFoldById('tools');
-    assert.equal(document.getElementById('tools-disclosure').open, true);
+    const toolsDisc = document.getElementById('tools-disclosure');
+    assert.equal(toolsDisc.open, true);
     const toolReads = () => fetches.filter(url => url.includes('/tool-readiness')).length;
     const readsWhenOpened = toolReads();
     assert.ok(readsWhenOpened >= 1);
     await new Promise(resolve => setImmediate(resolve));
     await refreshBrief();
     assert.equal(toolReads(), readsWhenOpened + 1);
+    await new Promise(resolve => setImmediate(resolve));
+    toolsDisc.open = false;
+    recordFoldDisclosureToggle({target: toolsDisc});
+    toolsDisc.open = true;
+    recordFoldDisclosureToggle({target: toolsDisc});
+    assert.equal(toolReads(), readsWhenOpened + 2);
 
     // Focus preservation: setHtmlStable does not clobber an element containing document.activeElement.
     const focusedChild = {};

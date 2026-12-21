@@ -65,9 +65,10 @@ _TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # A harness's own frame around a tool's output.
 _FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
 _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no such|cannot|unavailable|timed out", re.I)
-# A path may hold spaces, so it ends only at a quote, bracket or separator. A path and more text after one is withheld.
+# Quoted paths are redacted whole; unquoted paths end at a quote, bracket or separator, and uncertain tails are withheld.
+_QUOTED_HOST_PATH = re.compile(r"(['\"`])/(?=[\w.@+~-])[^'\"`\n]*\1")
 _HOST_PATH = re.compile(r"(?<![\w.:/-])/(?=[\w.@+~-])[^:;,|'\"`()\[\]<>]*")
-_PATH_REMAINS = re.compile(r"<path>[:;,|'\"`()\[\]]\S*/")
+_PATH_REMAINS = re.compile(r"<path>(?:[,;|]\S|[:;,|'\"`()\[\]]\s*\S*/|[(\[][^|\n]*?(?:/|<path>))")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 
@@ -254,9 +255,10 @@ def public_error(text: str) -> str:
     """
     lines = [line.strip() for line in text.splitlines() if line.strip() and not _FRAME.match(line.strip())]
     shown = [line for line in lines if _ERROR_LINE.search(line)][:2] or lines[-3:]
-    cleaned = _HOST_PATH.sub("<path>", redact_text(" | ".join(shown)) or "")[:MAX_ERROR_CHARS]
+    redacted = redact_text(" | ".join(shown)) or ""
+    cleaned = _HOST_PATH.sub("<path>", _QUOTED_HOST_PATH.sub(r"\1<path>\1", redacted))
     unsafe = scan_text(cleaned) or _PATH_REMAINS.search(cleaned)
-    return "[withheld: the error text did not pass the privacy scan]" if unsafe else cleaned
+    return "[withheld: the error text did not pass the privacy scan]" if unsafe else cleaned[:MAX_ERROR_CHARS]
 
 
 def _cell(status: str, reason: str | None = None, error: str = "") -> dict[str, Any]:

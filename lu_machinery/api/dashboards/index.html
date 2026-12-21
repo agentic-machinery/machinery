@@ -1161,7 +1161,7 @@ function recordFoldDisclosureToggle(event) {
   if (details.open) manualFoldState.set(key, true);
   else if (details.dataset.hasProblem === "1") manualFoldState.set(key, false);
   else manualFoldState.delete(key);
-  if (details.open && Object.hasOwn(FOLD_PANELS, key) && !FOLD_PANELS[key].loaded) loadFoldPanel(key);
+  if (details.open && Object.hasOwn(FOLD_PANELS, key) && (!FOLD_PANELS[key].loaded || key === "tools")) loadFoldPanel(key);
 }
 
 async function loadFoldPanel(key) {

@@ -79,7 +79,13 @@ def test_error_text_carries_no_host_path() -> None:
     assert text == "OSError: <path>"
     spaced = tr.public_error("Error: Cannot find module '/srv/private area/secret name.js' required")
     assert spaced == "Error: Cannot find module '<path>' required"
+    quoted_punct = tr.public_error("Error: Cannot find module '/srv/private, area (1)/secret.js' required")
+    assert quoted_punct == "Error: Cannot find module '<path>' required"
     assert "withheld" in tr.public_error("cannot open /srv/a,private/secret.txt")
+    assert "withheld" in tr.public_error("cannot open /home/ops/a, b/secret.txt")
+    assert "withheld" in tr.public_error("cannot open /home/ops/my,secret-host-name")
+    assert "withheld" in tr.public_error("Error at /home/ops/secret (1)/file.py:42")
+    assert "withheld" in tr.public_error("Error: " + "x" * tr.MAX_ERROR_CHARS + " 10.0.0.5")
 
 
 def test_error_text_names_the_error_not_the_stack_trace() -> None:

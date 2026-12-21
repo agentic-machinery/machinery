@@ -39,7 +39,8 @@ conflicts is never chosen. With no such PR its tools are not run.
 "$LU_PYTHON" -I -m lu_machinery.ops.tool_readiness weekly
 ```
 
-The check runs one canary at a time. It asks for admission with a dry run first, so a busy server leaves no failed task.
+The check runs one canary at a time. It asks for admission with a dry run first, so a server that is already full leaves
+no failed task (a competing launch taking the last slot in between still leaves one refused record; tracked in #3132).
 A cell without room waits for the next pass, after a pause that doubles each time, and is stored as not run with the
 reason `admission` if it never gets in. Nothing is launched later than four hours after the start,
 or after a canary whose end is not proven.
