@@ -383,5 +383,5 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
     env = sanitize_dispatcher_env(env, agent=spec.agent, provider=spec.provider)
     if spec.mode == "workspace-write":
         # Dispatch v2 launches providers with this env, outside the legacy runner's identity setup.
-        env.update(git_identity_env(spec.agent, spec.model))
+        env.update(git_identity_env(spec.agent, getattr(spec, "model", None)))
     return env
