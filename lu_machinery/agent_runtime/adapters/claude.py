@@ -1219,11 +1219,6 @@ class ClaudeAdapter:
         if cli_version and cli_version >= _EFFORT_MIN_VERSION:
             cmd.append("--exclude-dynamic-system-prompt-sections")
 
-        from lu_machinery.lib.rules_core import claude_prompt
-
-        prompt = claude_prompt(
-            prompt, model or self.default_model, mode=mode, owned_paths=str(tc.get("owned_paths", [])),
-        )
         # Large sealed review dossiers and multi-lesson coherence prompts can
         # exceed execve ARG_MAX (Linux MAX_ARG_STRLEN = 128KB). Claude print
         # mode accepts text on stdin, so the isolation path and large prompts

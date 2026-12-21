@@ -55,13 +55,13 @@ def test_practice_lane_uses_the_infra_claude_pattern() -> None:
     )
     assert lane.goal == ".claude/practice-epic/DRIVER-STATE.md"
     assert (lane.launcher, lane.model, lane.effort) == (
-        "start-claude-driver.sh", "claude-sonnet-5-6", "high",
+        "start-claude-driver.sh", "claude-opus-5-5", "high",
     )
     assert lane.account_env == infra.account_env == ("CLAUDE_CONFIG_DIR",)
     assert lane.provider_args == infra.provider_args == ("--dangerously-skip-permissions",)
     assert lane.kick == infra.kick.replace("Infra", "Practice").replace("infra", "practice")
     assert dl.generic_argv(lane) == (
-        "./start-claude-driver.sh", "--epic", "practice", "--model", "claude-sonnet-5-6",
+        "./start-claude-driver.sh", "--epic", "practice", "--model", "claude-opus-5-5",
         "--effort", "high", lane.kick, "--", "--dangerously-skip-permissions",
     )
     plan = dl.launch_plan(lane, repo_root=REPO, local={})

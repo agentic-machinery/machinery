@@ -19,7 +19,6 @@ from tests.session_canary.test_shared_hydration import _published, _remote_strea
 @pytest.fixture
 def launch(tmp_path, monkeypatch, request):
     epic, cto = getattr(request, "param", ("devops", False))
-    model = "claude-opus-5-5" if cto else "claude-sonnet-5-6"
     sid = str(uuid.uuid4())
     transcript = tmp_path / f"{sid}.jsonl"
     transcript.touch()
@@ -41,13 +40,13 @@ def launch(tmp_path, monkeypatch, request):
         "CLAUDE_PROJECT_DIR": tmp_path, "LC_SESSION_ROOT": tmp_path, "LU_STATE_ROOT": tmp_path,
         "LU_DRIVER_STATE_FILE": tmp_path / ".claude" / f"{epic}-epic/DRIVER-STATE.md",
         "SESSION_SUPERVISOR_CAPSULE_PATH": capsule, "LEARN_UKRAINIAN_SESSION_ID": sid,
-        "LEARN_UKRAINIAN_REQUESTED_MODEL_ID": model + "[1m]",
+        "LEARN_UKRAINIAN_REQUESTED_MODEL_ID": "claude-opus-5-5[1m]",
     }.items():
         monkeypatch.setenv(name, str(value))
     monkeypatch.setattr(lane, "stream_lane", lambda stream: epic if stream == "epic:123" else None)
     monkeypatch.setattr(shared_hydration, "_fetch_remote_stream", lambda *a, **kw: _published(monitor))
     args = SimpleNamespace(
-        record_session_id=sid, session_id=sid, source="startup", observed_model=model,
+        record_session_id=sid, session_id=sid, source="startup", observed_model="claude-opus-5-5",
         profile_id="native_claude", primary_checkout=str(tmp_path), repo_root=str(tmp_path), project_dir=str(tmp_path),
         transcript_path=str(transcript), agent_type=None,
     )
@@ -106,5 +105,5 @@ def test_native_compact_requires_model_even_when_startup_omits_it(launch, tmp_pa
         launch.payload["model"] = model
         with pytest.raises(ValueError, match="unverified_model"):
             lane._restore_identity(launch.payload)
-    launch.payload["model"] = {"id": "claude-sonnet-5-6"}
+    launch.payload["model"] = {"id": "claude-opus-5-5"}
     lane._restore_identity(launch.payload)

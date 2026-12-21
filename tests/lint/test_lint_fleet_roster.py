@@ -152,7 +152,7 @@ def test_role_holder_rotation_moves_roster_and_detects_stale_projection(tmp_path
     ) == []
 
     # Register a replacement with the same route support, then change only the holder.
-    replacement = "claude-opus-99"
+    replacement = "claude-sonnet-99"
     raw["models"][replacement] = deepcopy(raw["models"][original["claude"]["model_id"]])
     raw["models"][replacement]["aliases"] = []
     raw["models"][replacement]["runtime_model_ids"] = [replacement]
@@ -160,7 +160,7 @@ def test_role_holder_rotation_moves_roster_and_detects_stale_projection(tmp_path
         transport: replacement + ("-high" if transport == "cursor" else "")
         for transport in raw["models"][replacement]["routing_wire_ids"]
     }
-    raw["seats"]["anthropic_authority"]["model_id"] = replacement
+    raw["seats"]["anthropic_worker"]["model_id"] = replacement
     catalog.write_text(yaml.safe_dump(raw), encoding="utf-8")
     resolved = load_orchestrator_seats(catalog)
     assert resolved["claude"]["model_id"] == replacement

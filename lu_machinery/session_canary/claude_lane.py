@@ -63,7 +63,7 @@ def _restore_identity(payload: dict) -> None:
         raise ValueError("foreign_event")
     # Startup can omit the model. Compact must independently attest it.
     requested = os.environ.get("LEARN_UKRAINIAN_REQUESTED_MODEL_ID", "").removesuffix("[1m]")
-    if requested not in ({"claude-opus-5-5", "claude-opus-5-6"} if cto else {"claude-sonnet-5-6"}):
+    if requested != "claude-opus-5-5":
         raise ValueError("unverified_model")
     observed = record.get("observed_model_id", requested)
     if not isinstance(observed, str) or observed.removesuffix("[1m]") != requested:

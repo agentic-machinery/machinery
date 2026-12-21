@@ -1216,7 +1216,7 @@ def _dispatch(args) -> int:
     @functools.cache
     def launch_bindings() -> dict[str, str]:
         bindings = dict(start_binding)
-        if short or agent in {"claude", "agy"}:
+        if short:
             bindings["owned_path"] = json.dumps(args.owned_path)
         if bound_inputs:
             bindings["inputs"] = json.dumps(bound_inputs, separators=(",", ":"), sort_keys=True)

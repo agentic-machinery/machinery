@@ -4042,12 +4042,8 @@ class AcpxClaudeShadowAdapter(_AcpxDiscussionAdapter):
         ACPX permissions: ``--deny-all`` never covers tools that run without
         asking (Monitor, ScheduleWakeup).
         """
-        from lu_machinery.lib.rules_core import claude_prompt
-
         plan = super().build_invocation(
-            prompt=claude_prompt(
-                prompt, model or self.default_model, mode=mode, owned_paths=str((tool_config or {}).get("owned_paths", [])),
-            ),
+            prompt=prompt,
             mode=mode,
             cwd=cwd,
             model=model,

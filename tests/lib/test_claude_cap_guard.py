@@ -80,7 +80,7 @@ def launch_with_usage(
 # guard still fails a node. Would-exec cases stay on launcher_main.
 #
 # Full launcher_main sentinels (everything else listed below uses the guard):
-# - Weekly stop: pct 99 with no model on start-claude.sh; pct 99 --model sonnet on
+# - Weekly stop: pct 99 with no model on start-claude.sh; pct 99 --model fable on
 #   start-claude-driver.sh; pct 99 --model opus on start-claude-cto.sh.
 #   Driver --model haiku stays on launcher_main: the guard does not certify models.
 # - Forwarded selector: start-claude.sh pct 50 -- --model opus; driver -m opus with
@@ -288,16 +288,16 @@ def _exec_line(stdout: str) -> str:
 
 @pytest.mark.rules_core_absent
 @pytest.mark.parametrize("pct", ("0", "98.999", "unknown"))
-def test_default_driver_launches_sonnet(pct, launch_with_usage) -> None:
+def test_default_driver_launches_opus(pct, launch_with_usage) -> None:
     """#2643 defect class: the driver default is swapped for a retired model at launch."""
     result = launch_with_usage(pct, "--epic", "infra")
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
-    assert command[command.index("--model") + 1] == "claude-sonnet-5-6"
+    assert command[command.index("--model") + 1] == "claude-opus-5-5[1m]"
 
 
 @pytest.mark.rules_core_absent
-@pytest.mark.parametrize("model", ("opus", "claude-opus-5-6"))
+@pytest.mark.parametrize("model", ("opus", "claude-opus-5-5"))
 @pytest.mark.parametrize("via_env", (False, True))
 def test_explicit_interactive_opus_is_admitted_below_the_stop(model, via_env, launch_with_usage) -> None:
     """#2643 defect class: the launcher refuses the only everyday Claude model left after Sonnet's retirement."""
@@ -305,7 +305,7 @@ def test_explicit_interactive_opus_is_admitted_below_the_stop(model, via_env, la
     result = launch_with_usage("98.999", *args, name="start-claude.sh", env=env)
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
-    assert command[command.index("--model") + 1].removesuffix("[1m]") == "claude-opus-5-6"
+    assert command[command.index("--model") + 1].removesuffix("[1m]") == "claude-opus-5-5"
     stopped = launch_with_usage("99", *args, name="start-claude.sh", env=env)
     assert stopped.returncode == 7
     assert "stop at 99%" in stopped.stderr
@@ -315,14 +315,10 @@ def test_explicit_interactive_opus_is_admitted_below_the_stop(model, via_env, la
 @pytest.mark.parametrize("name, lane", (("start-claude-driver.sh", "infra"), ("start-claude-driver.sh", "epics"),
                                         ("start-claude-cto.sh", "epics")))
 @pytest.mark.parametrize("via_env", (False, True))
-def test_explicit_driver_opus_is_cto_only(name, lane, via_env, launch_with_usage) -> None:
-    model = "claude-opus-5-6"
+def test_explicit_driver_opus_is_admitted(name, lane, via_env, launch_with_usage) -> None:
+    model = "claude-opus-5-5"
     result = launch_with_usage("98.999", "--epic", lane, *(() if via_env else ("--model", model)), name=name,
                                env={"LAUNCHER_MODEL": model} if via_env else None)
-    if name == "start-claude-driver.sh":
-        assert result.returncode == 4 and "not certified" in result.stderr
-        assert "would exec" not in result.stdout
-        return
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
     assert command[command.index("--model") + 1] == model
@@ -330,15 +326,15 @@ def test_explicit_driver_opus_is_cto_only(name, lane, via_env, launch_with_usage
 
 @pytest.mark.rules_core_absent
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh", "start-claude-cto.sh"))
-@pytest.mark.parametrize("model", ("claude-sonnet-5-5", "claude-sonnet-5-5[1m]", "fable", "claude-fable-5-2"))
+@pytest.mark.parametrize("model", ("sonnet", "claude-sonnet-5-5", "Sonnet[1m]", "opusplan"))
 @pytest.mark.parametrize("via_env", (False, True))
-def test_retired_claude_models_never_launch(name, model, via_env, launch_with_usage) -> None:
+def test_retired_sonnet_never_launches(name, model, via_env, launch_with_usage) -> None:
     """#2643 defect class: a launcher alias or environment pin still starts retired Sonnet."""
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
     result = launch_with_usage("0", *args, *(() if via_env else ("--model", model)), name=name,
                                env={"LAUNCHER_MODEL": model} if via_env else None)
     assert result.returncode == 2, result.stderr
-    assert "is retired in the model catalog" in result.stderr
+    assert "claude-sonnet-5-5' is retired in the model catalog" in result.stderr
     assert "would claim lease" not in result.stdout
     assert "would exec" not in result.stdout
 
@@ -355,14 +351,14 @@ def test_an_empty_model_flag_never_clears_the_opus_pin(name, launch_with_usage) 
 
 
 @pytest.mark.rules_core_absent
-@pytest.mark.parametrize("model", ("claude-opus-5-6", "claude-opus-5-6[1m]", "opus", "opus-5-6", "opus-5.6"))
+@pytest.mark.parametrize("model", ("claude-opus-5-5", "claude-opus-5-5[1m]", "opus", "opus-5-5", "opus-5.5"))
 @pytest.mark.parametrize("flag", ("--model", "--model="))
 def test_cto_epics_explicit_cli_opus_is_admitted(model, flag, launch_with_usage) -> None:
     args = (flag, model) if flag == "--model" else (flag + model,)
     result = launch_with_usage("98.999", "--epic", "epics", *args, name="start-claude-cto.sh")
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
-    expected = "claude-opus-5-6" if model == "claude-opus-5-6" else "claude-opus-5-6[1m]"
+    expected = "claude-opus-5-5" if model == "claude-opus-5-5" else "claude-opus-5-5[1m]"
     assert command[command.index("--model") + 1] == expected
     assert "slot=claude-epics" in result.stdout
 
@@ -430,14 +426,14 @@ def test_allowed_cto_opus_refuses_forwarded_model_selectors(forwarded, request) 
 
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh"))
 @pytest.mark.parametrize("pct", ("99", "99.1", "100", "100.1", "101"))
-@pytest.mark.parametrize("model", ((), ("--model", "sonnet"), ("--model", "haiku")))
+@pytest.mark.parametrize("model", ((), ("--model", "opus"), ("--model", "haiku")))
 def test_stop_threshold_refuses_every_claude_launch(name, pct, model, request) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
     # Haiku on the driver is refused at certification, before the guard.
     full = model == ("--model", "haiku") and name == "start-claude-driver.sh"
     full = full or (name, pct, model) in {
         ("start-claude.sh", "99", ()),
-        ("start-claude-driver.sh", "99", ("--model", "sonnet")),
+        ("start-claude-driver.sh", "99", ("--model", "opus")),
     }
     result = _launch(request, full, pct, *args, *model, name=name)
     if name == "start-claude-driver.sh" and model == ("--model", "haiku"):
@@ -454,9 +450,9 @@ def test_stop_threshold_refuses_every_claude_launch(name, pct, model, request) -
 
 
 @pytest.mark.rules_core_absent
-@pytest.mark.parametrize("name, model, launched", (("start-claude.sh", "sonnet", "claude-sonnet-5-6"),
-                                                   ("start-claude.sh", "opus", "claude-opus-5-6[1m]"),
-                                                   ("start-claude-driver.sh", "sonnet", "claude-sonnet-5-6")))
+@pytest.mark.parametrize("name, model, launched", (("start-claude.sh", "claude-opus-5-5", "claude-opus-5-5"),
+                                                   ("start-claude.sh", "opus", "claude-opus-5-5[1m]"),
+                                                   ("start-claude-driver.sh", "opus", "claude-opus-5-5[1m]")))
 @pytest.mark.parametrize("pct", ("99", "100", "unknown"))
 def test_operator_override_bypasses_only_the_stop(name, model, launched, pct, request) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
@@ -478,7 +474,7 @@ def test_operator_override_bypasses_only_the_stop(name, model, launched, pct, re
     ),
 )
 def test_environment_cannot_change_cap_policy(variable, value, launch_with_usage) -> None:
-    stopped = launch_with_usage("99", "--epic", "infra", "--model", "sonnet", env={variable: value})
+    stopped = launch_with_usage("99", "--epic", "infra", "--model", "opus", env={variable: value})
     assert stopped.returncode == 7
     assert "stop at 99%" in stopped.stderr
 
@@ -838,7 +834,7 @@ def test_claude_refuses_forwarded_model_selectors(
 
 @pytest.mark.parametrize("forwarded", (("-m", "opus"), ("--mod", "opus"), ("--mod=opus",)))
 @pytest.mark.parametrize("separator", ((), ("--",)))
-@pytest.mark.parametrize("model", ((), ("--model", "sonnet")))
+@pytest.mark.parametrize("model", ((), ("--model", "opus")))
 def test_driver_rejects_forwarded_selectors_before_percentage_check(
     forwarded: tuple[str, ...],
     separator: tuple[str, ...],
@@ -857,15 +853,14 @@ def test_driver_rejects_forwarded_selectors_before_percentage_check(
 @pytest.mark.rules_core_absent
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh"))
 @pytest.mark.parametrize("pct", ("unknown", "", "nan", "inf", "-1", "1e-05", "0\n95"))
-@pytest.mark.parametrize("model", ((), ("--model", "sonnet")))
+@pytest.mark.parametrize("model", ((), ("--model", "opus")))
 def test_unknown_or_invalid_usage_warns_and_allows_launch(name, pct, model, launch_with_usage) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
     result = launch_with_usage(pct, *args, *model, name=name)
     assert result.returncode == 0, result.stderr
     assert "warning: Claude weekly usage unknown or invalid" in result.stderr
     assert "would exec" in result.stdout
-    # Unknown usage never overrides the default or the explicit alias.
-    assert ("claude-sonnet-5-6" if model or name == "start-claude-driver.sh" else "claude-opus-5-6") in _exec_line(result.stdout)
+    assert "claude-opus-5-5" in _exec_line(result.stdout)
 
 
 @pytest.mark.rules_core_absent
@@ -873,13 +868,13 @@ def test_claude_still_forwards_other_provider_arguments(launch_with_usage) -> No
     result = launch_with_usage("85", "--epic", "infra", "--", "--verbose", "synthetic prompt")
     assert result.returncode == 0, result.stderr
     command = _exec_line(result.stdout)
-    assert "--model claude-sonnet-5-6" in command
+    assert "--model claude-opus-5-5" in command
     assert "--verbose" in command
     assert "synthetic" in command
 
 
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh"))
-@pytest.mark.parametrize("model", ((), ("--model", "sonnet")))
+@pytest.mark.parametrize("model", ((), ("--model", "opus")))
 @pytest.mark.parametrize("separator", ((), ("--",)))
 @pytest.mark.parametrize("override", ("0", "1"))
 @pytest.mark.parametrize(
@@ -895,7 +890,7 @@ def test_claude_still_forwards_other_provider_arguments(launch_with_usage) -> No
         ('--set={"model":"opus"}',),
         ("--fallback-model", "opus"),
         ("--fallback-model=opus",),
-        ("--fallback-model", "claude-opus-5-6[1m]"),
+        ("--fallback-model", "claude-opus-5-5[1m]"),
         ("--fallback-model",),
         ("--fallback-model=",),
         ("--fallback-m", "opus"),
@@ -972,11 +967,11 @@ def test_real_reader_unavailable_warns_without_disclosing_target(name, tmp_path)
         name,
         *args,
         "--model",
-        "sonnet",
+        "fable",
         root=checkout,
         env={"LU_MONITOR_LOOPBACK": unreachable, "LU_CLAUDE_CAP_OVERRIDE": "0"},
     )
     assert result.returncode == 0, result.stderr
     assert "warning: Claude weekly usage unknown or invalid" in result.stderr
-    assert "claude-sonnet-5-6" in _exec_line(result.stdout)
+    assert "claude-fable-5-1" in _exec_line(result.stdout)
     assert unreachable not in result.stdout + result.stderr

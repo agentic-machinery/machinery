@@ -34,10 +34,7 @@ rules_core_refuse() {
 rules_core_load() {
   local py="$1" lane="${2:-}" provider="${3:-claude}"
   local script="$RULES_CORE_LOADER"
-  local -a lane_args=() model_args=()
-  if [ "$provider" = claude ] && [ -n "${LC_MODEL:-}" ]; then
-    model_args=(--claude-model "$LC_MODEL")
-  fi
+  local -a lane_args=()
   LC_RULES_SEAT=""
   LC_RULES_CORE=""
   LC_RULES_CORE_BYTES=0
@@ -53,7 +50,7 @@ rules_core_load() {
     rules_core_refuse "seat resolution failed: $script"
     return 1
   fi
-  if ! LC_RULES_CORE="$(project_python_run "$py" -m "$PROJECT_PACKAGE.lib.rules_core" --seat "$LC_RULES_SEAT" --format block ${model_args[@]+"${model_args[@]}"})"; then
+  if ! LC_RULES_CORE="$(project_python_run "$py" -m "$PROJECT_PACKAGE.lib.rules_core" --seat "$LC_RULES_SEAT" --format block)"; then
     LC_RULES_CORE=""
     rules_core_refuse "seat $LC_RULES_SEAT needs readable fleet core.md" \
       "and, for content, product agents_extensions/shared/rules/core-curriculum.md"

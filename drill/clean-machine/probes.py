@@ -443,7 +443,7 @@ def resolver(_: list[str]) -> tuple[bool, dict]:
         str(state),
         "resolve-reviewer",
         "--author-model",
-        "claude-opus-5-6",
+        "claude-opus-5-5",
         "--risk",
         "medium",
         "--review-profile",

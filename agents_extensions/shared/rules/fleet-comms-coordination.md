@@ -173,10 +173,10 @@ Every epic driver session (any harness) MUST:
 
 ## Operator launch surface (#5632)
 
-- Driver entrypoints: `./start-claude-driver.sh --epic <epic> [--model claude-sonnet-5-6]`,
+- Driver entrypoints: `./start-claude-driver.sh --epic <epic> [--model claude-opus-5-5]`,
   and `./start-codex-driver.sh --epic <epic>`. Interactive launchers reject `--epic`.
 - Gemini/AGY (Flash) is not an epic-driver seat (operator decision 2026-10-03, #9584).
-- Seat routing reminder: `docs/runbooks/epic-orchestrator-roster.md` (Sonnet 5.6 is the Claude coordinator and routine worker — it
+- Seat routing reminder: `docs/runbooks/epic-orchestrator-roster.md` (Opus 5.5 is the Claude driver and worker — it
   spends the cross-family review-of-record seat). **Live policy** is still
   `model_catalog.orchestrator_seats` + `/api/rules?scope=task:routing` (or `scope=full`).
 - **Codex is the named alternate for the harness / infra and DevOps streams** (re-added

@@ -1,8 +1,8 @@
-"""OO-58 / #11327: Fable 5.1 is parked; every Kimi catalog id is retired.
+"""OO-58 / #11327: Fable and Kimi catalog entries are retired.
 
 Defect class: a default, substitution, fallback, or review ladder selects
-parked Fable 5.1 or a retired Kimi model, or budget routing counts native
-Grok and Cursor as two usage pools. Explicit Fable pins remain available.
+retired Fable or Kimi, or budget routing counts native
+Grok and Cursor as two usage pools. Explicit Fable pins must also fail.
 """
 
 from __future__ import annotations

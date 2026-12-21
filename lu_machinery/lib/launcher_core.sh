@@ -137,9 +137,9 @@ $driver_mode
 
 Options:
   -h, --help                 Show this help and exit.
-  --model MODEL              Provider model. Claude driver default: claude-sonnet-5-6.
+  --model MODEL              Provider model. Claude driver default: claude-opus-5-5[1m].
                              Gemini default: ${LC_GEMINI_DRIVER_MODEL} (only certified driver id).
-                             Claude interactive default: claude-opus-5-6.
+                             Claude interactive default: claude-opus-5-5.
   --effort LEVEL             Session effort when supported (Claude Code/AGY --effort).
                              Gemini selects the matching model
                              variant; its driver requires medium and forbids forwarded
@@ -161,7 +161,7 @@ Environment:
   LU_RULES_SEAT              Rules core seat: core or content (default: content for a
                              curriculum driver lane, else core). Exported to the session.
   LAUNCHER_MODEL             Default model when --model is omitted (Claude driver:
-                             claude-sonnet-5-6; interactive: claude-opus-5-6).
+                             claude-opus-5-5[1m]; interactive: claude-opus-5-5).
   LAUNCHER_EFFORT            Default effort when --effort is omitted (Claude driver: high;
                              empty for Claude interactive = last session).
   LAUNCHER_HARNESS           Default harness when --harness is omitted.
@@ -543,12 +543,14 @@ launcher_export_git_identity() {
 launcher_defaults() {
   case "$LC_PROVIDER" in
     claude)
-      # The CTO wrapper supplies its own Opus default. Pin both models so
-      # Claude cannot resume a saved session on a retired model.
+      # Driver seats the orchestrator on Opus 5.5 with the 1M window (operator
+      # 2026-09-22); effort defaults to high below. Interactive pins Opus 5.5 too,
+      # so a resumed session or saved setting cannot select a retired model
+      # (#2643), and leaves effort to the session selection.
       if [ "$LC_MODE" = driver ]; then
-        LC_MODEL="${LAUNCHER_MODEL:-claude-sonnet-5-6}"
+        LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5[1m]}"
       else
-        LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-6}"
+        LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5}"
       fi
       LC_HARNESS="${LAUNCHER_HARNESS:-claude-code}"
       ;;
@@ -573,7 +575,7 @@ launcher_defaults() {
     LC_EFFORT=high
   fi
   if [ "$LC_PROVIDER" = claude ] && [ "$LC_MODE" = driver ] && [ -z "$LC_EFFORT" ]; then
-    # Opus 5.6 API default is medium; orchestrating seats run at high.
+    # Opus 5.5 API default is medium; orchestrating seats run at high.
     LC_EFFORT=high
   fi
   LC_DRY_RUN="${LAUNCHER_DRY_RUN:-0}"
@@ -730,11 +732,12 @@ launcher_normalize_model() {
     exit 2
   fi
   case "$LC_PROVIDER:${LC_MODEL,,}" in
-    claude:sonnet|claude:sonnet\[*|claude:opusplan*) LC_MODEL='claude-sonnet-5-6' ;;
-    claude:default) LC_MODEL='claude-opus-5-6' ;;
-    claude:fable*) LC_MODEL='claude-fable-5' ;;
-    claude:opus-5-5|claude:opus-5.5) LC_MODEL='claude-opus-5-5' ;;
-    claude:opus|claude:opus-5-6|claude:opus-5.6) LC_MODEL='claude-opus-5-6[1m]' ;;
+    claude:sonnet\[*|claude:opusplan*) LC_MODEL='claude-sonnet-5-5' ;;
+    claude:default) LC_MODEL='claude-opus-5-5' ;;
+    claude:fable) LC_MODEL='claude-fable-5-1' ;;
+    claude:fable-5) LC_MODEL='claude-fable-5' ;;
+    claude:sonnet) LC_MODEL='claude-sonnet-5-5' ;;
+    claude:opus|claude:opus-5-5|claude:opus-5.5) LC_MODEL='claude-opus-5-5[1m]' ;;
     claude:opus-5) LC_MODEL='claude-opus-5' ;;
   esac
   if [ -n "$LC_MODEL" ]; then
@@ -1054,12 +1057,7 @@ launcher_validate_driver_certification() {
   [ "$LC_GOVERNOR" = "0" ] || return 0
   [ "${LC_CODEX_CTO:-0}" != 1 ] || return 0  # Verified against the catalog and profile by the CTO launcher.
   case "$LC_PROVIDER:$LC_MODEL" in
-    claude:claude-opus-5-5|claude:claude-opus-5-5\[1m\]|claude:claude-opus-5-6|claude:claude-opus-5-6\[1m\])
-      if [ "$(launcher_selector_lane "$LC_EPIC")" = epics ] && [ "${0##*/}" = start-claude-cto.sh ]; then return 0; fi
-      launcher_error "Opus is not certified for stream coordinators. Use --model sonnet."
-      exit 4
-      ;;
-    claude:claude-sonnet-5-6|claude:claude-sonnet-5-6\[1m\]|codex:gpt-6.2-sol|gemini:"$LC_GEMINI_DRIVER_MODEL"|muse:muse-wonder-full-1.0)
+    claude:claude-opus-5-5|claude:claude-opus-5-5\[1m\]|claude:claude-fable-5-1|claude:claude-fable-5-2|codex:gpt-6.2-sol|gemini:"$LC_GEMINI_DRIVER_MODEL"|muse:muse-wonder-full-1.0)
       return 0
       ;;
     *)

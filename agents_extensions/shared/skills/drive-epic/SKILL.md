@@ -122,7 +122,7 @@ turns (`dispatch --mode orchestrator`): [orchestrator-turn](references/orchestra
 
 ## Escalate — do NOT decide these solo
 
-Ask Opus 5.6 / Sol 6.2 for review, critique and design input. Never resolve these from the loop;
+Ask Opus 5.5 / Sol 6.2 for review, critique and design input. Never resolve these from the loop;
 rules core P6 sets who decides each:
 
 1. Any architecture, layout or process change (designated approval, or the operator).

@@ -8,9 +8,6 @@ With [reviewer starts](../../../rules/start-map.md) enabled, the dispatcher supp
 
 ## Required brief contents (round 1)
 
-Give the reviewer the task, evidence and required response format. Omit the expected verdict,
-the author's preferred outcome and details of how the verdict will be checked.
-
 The template sets the sections. Make sure they hold:
 
 - every author model, the round and `final_round`, and for a successor PR its predecessor and open finding IDs;

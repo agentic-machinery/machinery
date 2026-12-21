@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch the kube-dojo lane driver (#12553): a Claude Sonnet 5.6 session that runs the
+# Launch the kube-dojo lane driver (#12553): a Claude Opus 5.5 session that runs the
 # drive-epic skill on the kube-dojo stream, so the CTO stops hand-briefing kube-dojo pages.
 # The kube-dojo work lives in kube-dojo/kube-dojo.github.io (sibling checkout, fleet repo
 # `kube-dojo`); the lease, slot (claude-kube-dojo) and Fleet Comms stay on this repository.
@@ -27,6 +27,6 @@ LC_WRAPPER_LAUNCHER_ARGS=(
   --epic "$LC_WRAPPER_FIXED_EPIC"
   "kube-dojo lane: drive kube-dojo/kube-dojo.github.io epic #2272 (complete evidence-backed KubeDojo content upgrade), its pages in learner order. Dispatch every kube-dojo worker with ${KUBE_DISPATCHER} --repo kube-dojo. Routing (tracker C-4063/C-4064): Terra authors; the review of record is the cross-family reviewer the resolver picks; until an exercise environment exists, review covers prose factual claims only. Send every finding outside this lane to claude-cto through Fleet Comms."
 )
-LAUNCHER_MODEL="${LAUNCHER_MODEL:-claude-sonnet-5-6}" \
+LAUNCHER_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5}" \
 LAUNCHER_EFFORT="${LAUNCHER_EFFORT:-high}" \
 launcher_main claude driver "$@"

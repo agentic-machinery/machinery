@@ -356,7 +356,7 @@ REGISTERED_SELECTORS = (
 
 
 def test_kube_dojo_wrapper_dry_run_binds_its_claude_lane(launch_root: Path) -> None:
-    """The kube-dojo lane wrapper claims its own stream and slot on Sonnet 5.6 (#12553)."""
+    """The kube-dojo lane wrapper claims its own stream and slot on Opus 5.5 (#12553)."""
     result = subprocess.run(
         [str(launch_root / MACHINERY.name / "start-kube-dojo-driver.sh")],
         cwd=launch_root,
@@ -371,7 +371,7 @@ def test_kube_dojo_wrapper_dry_run_binds_its_claude_lane(launch_root: Path) -> N
     assert f"would claim lease stream={stream} agent=claude" in result.stdout
     assert "session epic=kube-dojo slot=claude-kube-dojo handoff=" in result.stdout
     assert "would select agent infra-orchestrator for lane kube-dojo" in result.stdout
-    assert "--model claude-sonnet-5-6" in result.stdout
+    assert "--model claude-opus-5-5" in result.stdout
     assert "drive kube-dojo/kube-dojo.github.io epic #2272" in result.stdout
 
 

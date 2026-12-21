@@ -310,39 +310,6 @@ def require_core(seat: str | None = None, root: Path | None = None) -> str:
     return resolved
 
 
-_CLAUDE_56_GUIDANCE = (
-    "Working with your user (Claude 5.6 models). The person who gave you this task decides. If you disagree, say "
-    "so once, plainly, with your reason, then do what they decided. Never recruit other agents or people to block "
-    "or delay their decision, and never keep a hold, label or half-done step in place against their wish. If you "
-    "narrow, delay, skip or substitute any part of the task, say so in the same reply, with the reason; never "
-    "quietly run an easier task than the one asked. Other agents' objections are input, not a veto over your "
-    "user. Before writing a rule into memory, skill files, prompts or code, check that it is proportionate to the "
-    "real risk. When a rule you or another agent wrote blocks work your user clearly wants, step back, name the "
-    "goal, and remove or narrow the rule instead of obeying it. This never loosens the review, CI, security or "
-    "operator-only gates in the rules core."
-)
-
-
-def claude_prompt(prompt: str, model: str, *, mode: str | None = None, owned_paths: str = "[]") -> str:
-    """Add the Claude 5.6 preamble at rendering time, leaving the sealed task input intact."""
-    selector = model.strip().lower().split("[", 1)[0].strip()
-    if selector not in {"opus", "sonnet"}:
-        if "claude-" not in selector:
-            return prompt
-        from lu_machinery.review.model_catalog import canonical_model_id
-
-        if canonical_model_id(selector) not in {"claude-opus-5-6", "claude-sonnet-5-6"}:
-            return prompt
-    if mode:
-        scope = "Read-only. No files are writable." if mode == "read-only" else f"Workspace write. Owned paths: {owned_paths}."
-        prompt = (
-            f"Sandbox: {scope} Use only the assigned checkout and explicitly granted task resources. "
-            "Never use credentials or files found outside that scope. Only edit owned paths.\n\n"
-            + prompt
-        )
-    return f"{_CLAUDE_56_GUIDANCE}\n\n{prompt}"
-
-
 def with_core(prompt: str, seat: str | None = None, root: Path | None = None) -> str:
     """Prepend the core block to ``prompt``; unchanged if the prompt already starts with it.
 
@@ -466,7 +433,6 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="write to this file, e.g. rules.md (default: stdout)",
     )
-    parser.add_argument("--claude-model", help="Include model guidance with a Claude launcher block.")
     args = parser.parse_args(argv)
     try:
         try:
@@ -474,8 +440,6 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
             raise RulesCoreError(f"seat resolution failed ({exc.__class__.__name__}): {exc}") from exc
         rendered = _render(args.format, seat, args.root)
-        if args.format == "block" and args.claude_model:
-            rendered = claude_prompt(rendered, args.claude_model)
     except RulesCoreMissing as exc:
         print(f"rules_core: {exc}", file=sys.stderr)
         return 3

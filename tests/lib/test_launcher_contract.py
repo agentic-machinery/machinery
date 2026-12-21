@@ -498,7 +498,7 @@ def test_help_is_machine_usable(name: str) -> None:
     assert "EXIT CODES:" in result.stdout
     assert "LAUNCHER_DRY_RUN=1" in result.stdout
     if name in {"start-claude.sh", "start-claude-driver.sh"}:
-        assert "Claude interactive default: claude-opus-5-6" in result.stdout
+        assert "Claude interactive default: claude-opus-5-5" in result.stdout
 
 
 @pytest.mark.parametrize("name", PUBLIC)
@@ -1518,7 +1518,7 @@ def test_cto_wrapper_start_builds_cto_prompt_not_lane_driver_prompt(tmp_path: Pa
         "--epic",
         "epics",
         "--model",
-        "claude-opus-5-6",
+        "claude-opus-5-5",
         "KICK",
         env={"LAUNCHER_DRY_RUN_ARGV_FILE": str(argv_file)},
     )
@@ -1557,7 +1557,7 @@ def test_launcher_passes_single_system_prompt_with_core_then_role(tmp_path: Path
     role_file.write_text(role, encoding="utf-8")
     argv_file = tmp_path / "argv"
     cto_core_bytes = 0
-    cto = ("start-claude-cto.sh", "--epic", "epics", "--model", "claude-opus-5-6", "KICK", "--")
+    cto = ("start-claude-cto.sh", "--epic", "epics", "--model", "claude-opus-5-5", "KICK", "--")
     for args, flag in (
         ((*cto, "--dangerously-skip-permissions", "--append-system-prompt", role), b"--append-system-prompt"),
         (("start-claude.sh", "--", "-c", f"--append-system-prompt={role}", "--resume"), b"--append-system-prompt="),
@@ -1988,7 +1988,7 @@ def test_claude_driver_injects_lane_agent_type() -> None:
         "exec",
         "claude",
         "--model",
-        "claude-sonnet-5-6",
+        "claude-opus-5-5[1m]",
         "--effort",
         "high",
         "--agent",
