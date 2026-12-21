@@ -468,6 +468,15 @@ _FILE_FS_TYPES: dict[tuple[str, int], tuple[int, str]] = {}
 _FILE_FS_TYPES_MAX = 64
 _MOUNTS_SCAN_MAX_ATTEMPTS = 3
 _MOUNTS_LOCK = threading.Lock()
+_LOCAL_FS_TYPES = frozenset({
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "apfs", "hfs", "hfs+",
+    "overlay", "tmpfs", "ramfs", "ntfs", "vfat", "exfat", "ufs",
+})
+# Distinct sentinel returned when mount-table locality cannot be verified (retry
+# exhaustion under continuous churn, or conflicting stacked mounts without mount
+# identity): _store_locality reports "unknown" while is_network_filesystem_path
+# fails closed as True.
+_UNVERIFIED_MOUNTS_FS_TYPE = "__unverified_mounts__"
 _PROC_MOUNTS_PATH = "/proc/self/mounts"
 _PROC_MOUNTS_ESCAPE_RE = re.compile(rb"\\([0-3][0-7]{2})")
 _PROC_MOUNTS_WS_RE = re.compile(rb"[ \t]+")
@@ -595,35 +604,59 @@ def _stat_regular_file(path: Path) -> tuple[tuple[str, int], int] | None:
     return None
 
 
+def _is_network_fs_type(fs_type: str) -> bool:
+    return (
+        fs_type in _NETWORK_FS_TYPES
+        or any(token in fs_type for token in ("smb", "cifs", "nfs"))
+    )
+
+
 def _match_mount_fs_type(path: Path, entries: Iterable[tuple[str, str]]) -> tuple[str, str | None]:
-    """Return ``(resolved_path, fstype)`` for the visible covering mount in *entries*."""
-    best: str | None = None
+    """Return ``(resolved_path, fstype)`` for the mount covering *path* in *entries*.
+
+    Linux ``/proc/self/mounts`` enumerates rows in mount-ID order rather than stack
+    order, so row order cannot identify which mount is visible when multiple rows
+    share the longest matching pathname. Fail closed when stacked rows disagree on
+    locality unless all rows are positively local or all rows are network mounts.
+    """
+    best_types: list[str] = []
     best_len = -1
     path_s = str(path.resolve()) if path.exists() else str(path)
     for mountpoint, fstype in entries:
         mount = mountpoint.rstrip("/") or mountpoint
         if not mount:
             continue
-        if (
-            (path_s == mount or path_s.startswith(mount.rstrip("/") + "/"))
-            and len(mount) >= best_len
-        ):
-            best = fstype.lower()
-            best_len = len(mount)
-    return path_s, best
+        if path_s == mount or path_s.startswith(mount.rstrip("/") + "/"):
+            fs = fstype.lower()
+            if len(mount) > best_len:
+                best_types = [fs]
+                best_len = len(mount)
+            elif len(mount) == best_len:
+                best_types.append(fs)
+    if not best_types:
+        return path_s, None
+    unique = set(best_types)
+    if len(unique) == 1:
+        return path_s, best_types[0]
+    if all(fs in _LOCAL_FS_TYPES for fs in unique):
+        return path_s, best_types[-1]
+    if all(_is_network_fs_type(fs) for fs in unique):
+        return path_s, best_types[-1]
+    return path_s, _UNVERIFIED_MOUNTS_FS_TYPE
 
 
 def _fs_type_for_path(path: Path) -> str | None:
     """Return filesystem type for *path* from ``/proc/self/mounts`` or ``psutil``."""
     for _ in range(_MOUNTS_SCAN_MAX_ATTEMPTS):
-        file_meta = _stat_regular_file(path)
-        key = file_meta[0] if file_meta is not None else None
-        file_dev = file_meta[1] if file_meta is not None else None
-
         generation: int | None = None
         raw_mounts: bytes | None = None
+        key: tuple[str, int] | None = None
+        file_dev: int | None = None
         with _MOUNTS_LOCK:
             generation = _mounts_generation_now()
+            file_meta = _stat_regular_file(path)
+            if file_meta is not None:
+                key, file_dev = file_meta
             if key is not None and file_dev is not None and generation is not None:
                 cached = _FILE_FS_TYPES.get(key)
                 if cached is not None and cached[0] == file_dev:
@@ -649,18 +682,23 @@ def _fs_type_for_path(path: Path) -> str | None:
 
         entries = _parse_proc_mounts(raw_mounts)
         path_s, best = _match_mount_fs_type(path, entries)
-        post_meta = _stat_regular_file(path) if key is not None else None
         with _MOUNTS_LOCK:
             if _mounts_generation_now() != generation:
                 continue  # Mount table changed during scan; discard and retry.
+            post_meta = _stat_regular_file(path) if key is not None else None
             if key is not None and (post_meta != (key, file_dev) or key[0] != path_s):
                 continue  # File or mount identity changed during scan; discard and retry.
-            if key is not None and file_dev is not None and best:
+            if (
+                key is not None
+                and file_dev is not None
+                and best
+                and best != _UNVERIFIED_MOUNTS_FS_TYPE
+            ):
                 if len(_FILE_FS_TYPES) >= _FILE_FS_TYPES_MAX:
                     _FILE_FS_TYPES.clear()
                 _FILE_FS_TYPES[key] = (file_dev, best)
         return best
-    return None
+    return _UNVERIFIED_MOUNTS_FS_TYPE
 
 
 def is_network_filesystem_path(path: Path) -> bool:
@@ -670,9 +708,9 @@ def is_network_filesystem_path(path: Path) -> bool:
     fs_type = _fs_type_for_path(path)
     if fs_type is None:
         return False
-    if fs_type in _NETWORK_FS_TYPES:
+    if fs_type == _UNVERIFIED_MOUNTS_FS_TYPE:
         return True
-    return "smb" in fs_type or "cifs" in fs_type or "nfs" in fs_type
+    return _is_network_fs_type(fs_type)
 
 
 StoreId = Literal["sources", "vesum", "lexdata"]
@@ -745,14 +783,13 @@ def _store_locality(path: Path) -> Literal["local", "network", "unknown"]:
     if _path_looks_like_network(path):
         return "network"
     fs_type = _fs_type_for_path(path)
-    if not fs_type:
+    if not fs_type or fs_type == _UNVERIFIED_MOUNTS_FS_TYPE:
         return "unknown"
-    if fs_type in _NETWORK_FS_TYPES or any(token in fs_type for token in ("smb", "cifs", "nfs")):
+    if _is_network_fs_type(fs_type):
         return "network"
     # Only positively identified local filesystems qualify. Unrecognized FUSE,
     # distributed, or provider filesystems remain unknown.
-    if fs_type in {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "apfs", "hfs", "hfs+",
-                   "overlay", "tmpfs", "ramfs", "ntfs", "vfat", "exfat", "ufs"}:
+    if fs_type in _LOCAL_FS_TYPES:
         return "local"
     return "unknown"
 

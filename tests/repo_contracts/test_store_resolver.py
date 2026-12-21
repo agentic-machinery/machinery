@@ -417,12 +417,19 @@ def test_mount_change_during_a_scan_is_not_remembered(checkouts, mount_table):
     assert storage.store_locality(primary) == 'network'
     assert mount_table.watched_reads == 4
 
-    # Continuous churn across all bounded retry attempts fails closed.
-    mount_table.set_mount(str(primary.resolve()), 'ext4', notify=True)
+    # Continuous churn across all bounded retry attempts fails closed on every entry point,
+    # including is_network_filesystem_path() and resolve_active_sources_db(refuse_network=True).
+    sources_db = make_db(primary / 'data' / 'sources.db')
+    mount_table.set_mount(str(primary.resolve()), 'nfs4', notify=True)
     mount_table.during_read = mount_table.change
     refusal(storage.resolve_store('vesum', worker, env={}), 'locality_unknown')
+    assert storage.store_locality(sources_db) == 'unknown'
+    assert storage.is_network_filesystem_path(sources_db) is True
+    active = storage.resolve_active_sources_db(primary, env={}, refuse_network=True)
+    assert active.refused_network is True
+    assert active.is_local is False
     mount_table.during_read = None
-    assert mount_table.watched_reads == 4 + storage._MOUNTS_SCAN_MAX_ATTEMPTS
+    assert mount_table.watched_reads == 4 + 4 * storage._MOUNTS_SCAN_MAX_ATTEMPTS
     assert mount_table.psutil.calls == 0
 
 
@@ -474,25 +481,52 @@ def test_ancestor_rename_with_unchanged_mtime_and_quiet_watch_revalidates_cache(
     assert storage.resolve_store('vesum', worker, env={}).path == db
     assert mount_table.watched_reads == 1
 
-    # Ancestor directory rename swaps in a network mount with the same path and mtime_ns
-    # without emitting POLLPRI (notify=False). The file's st_dev changes to the new superblock.
-    active_dev = real_info.st_dev + 999
-    mount_table.set_mount(str(primary.resolve()), 'nfs4', notify=False)
+    # Quiet ancestor directory cutover occurs right as _MOUNTS_LOCK is acquired and
+    # _mounts_generation_now() runs (same path, preserved mtime_ns, notify=False).
+    # Sampling file identity after acquiring the lock and checking generation must
+    # see the new st_dev, miss the cache, rescan, and refuse the network store.
+    orig_poll = mount_table.poll_changed
+    cutover_done = False
+
+    def poll_with_quiet_cutover():
+        nonlocal active_dev, cutover_done
+        result = orig_poll()
+        if not cutover_done:
+            cutover_done = True
+            active_dev = real_info.st_dev + 999
+            mount_table.set_mount(str(primary.resolve()), 'nfs4', notify=False)
+        return result
+
+    monkeypatch.setattr(storage, '_mount_table_changed', poll_with_quiet_cutover)
     refusal(storage.resolve_store('vesum', worker, env={}), 'locality_network')
+    assert cutover_done is True
     assert mount_table.watched_reads == 2
     assert mount_table.psutil.calls == 0
 
 
-def test_stacked_mounts_at_same_pathname_use_visible_covering_filesystem(checkouts, mount_table):
-    """Defect class: a local mount row listed before a covering network mount at the same path admits network storage."""
+def test_stacked_mounts_at_same_pathname_fail_closed_on_conflicting_locality(checkouts, mount_table):
+    """Defect class: stacked mounts enumerated in mount-ID order admit a network mount when row order is trusted."""
     primary, worker = checkouts
     db = make_db(primary / 'data' / 'vesum.db')
     mount_root = str(primary.resolve())
 
-    # Local ext4 covered by an NFS mount at the exact same pathname must refuse as network.
+    # Conflicting rows at the same pathname must fail closed in BOTH orders (ext4->nfs4 and
+    # nfs4->ext4, as Linux enumerates by mount ID rather than stack order), and for unknown FUSE.
+    for rows in (
+        [('/', 'ext4'), (mount_root, 'ext4'), (mount_root, 'nfs4')],
+        [('/', 'ext4'), (mount_root, 'nfs4'), (mount_root, 'ext4')],
+        [('/', 'ext4'), (mount_root, 'ext4'), (mount_root, 'fuse.sshfs')],
+    ):
+        mount_table.mounts_path.write_bytes(_format_proc_mounts(rows))
+        mount_table.change()
+        refusal(storage.resolve_store('vesum', worker, env={}), 'locality_unknown')
+        assert storage.store_locality(db) == 'unknown'
+        assert storage.is_network_filesystem_path(db) is True
+
+    # Stacked rows that are all network mounts refuse as network.
     mount_table.mounts_path.write_bytes(_format_proc_mounts([
         ('/', 'ext4'),
-        (mount_root, 'ext4'),
+        (mount_root, 'nfs'),
         (mount_root, 'nfs4'),
     ]))
     mount_table.change()
@@ -500,12 +534,11 @@ def test_stacked_mounts_at_same_pathname_use_visible_covering_filesystem(checkou
     assert storage.store_locality(db) == 'network'
     assert storage.is_network_filesystem_path(db) is True
 
-    # Conversely, autofs/rootfs covered by a local ext4 mount at the same pathname admits local.
+    # Stacked rows that are all positively local admit local regardless of row order.
     mount_table.mounts_path.write_bytes(_format_proc_mounts([
-        ('/', 'rootfs'),
         ('/', 'ext4'),
-        (mount_root, 'autofs'),
         (mount_root, 'ext4'),
+        (mount_root, 'tmpfs'),
     ]))
     mount_table.change()
     assert storage.resolve_store('vesum', worker, env={}).path == db
