@@ -861,6 +861,10 @@ def sweep(
                                     hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
                             elif hold is None:
                                 hold = check_orphan(entry)
+                            # The task's deliverables. Nothing here can tell whether they were published, so
+                            # no age removes them (#3080); every receipt lists them with their size.
+                            if hold is None and entry.kind == ".artifacts" and entry.inodes > 1:
+                                hold = "task_deliverable"
                             entry.state, entry.reason = ("held", hold) if hold else ("eligible", "past_floor")
                     if apply and any(entry.state == "eligible" for entry in family):
                         # Keep the hot record last so interruption leaves the normal by-ID anchor.

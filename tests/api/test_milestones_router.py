@@ -1496,3 +1496,306 @@ def test_history_limits_finish_busy_repo_and_isolate_slow_repo(monkeypatch) -> N
     assert cur["status"] == "ok"
     assert all(row["status"] == "ok" and row["milestones"][0]["open_issues"] == 2 for row in cur["repositories"])
 
+
+
+_GOAL_SLUG = "fixture/goal"
+_GOAL_REPOS = {
+    "kube-dojo": FleetRepo("kube-dojo", _GOAL_SLUG, "goal-project", "public-content", True),
+    "secret": FleetRepo("secret", "fixture/secret", "secret", "private-infra"),
+}
+
+
+class _GoalFleet:
+    """The stored collections of one project with a marked goal, each filled by its real collector."""
+
+    def __init__(self, tmp_path, monkeypatch) -> None:
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        from lu_machinery.api import planning, project_status
+        from lu_machinery.api.config import MonitorProjects
+        from lu_machinery.orchestration.fleet_repos import MonitorProject
+
+        self.monkeypatch, self.ctx, self.planning = monkeypatch, fixture_context(tmp_path), planning
+        self.now = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+        self.milestones = [self.milestone(16, "Goal: Ship the routes"), self.milestone(17, "Later work")]
+        # GitHub's own milestone counters include pull requests: 37 of 38 here against 2 of 4 issues.
+        self.open_issues = [self.issue(1, 16), self.issue(2, 16), self.issue(3, 17)]
+        self.closed: list[dict] = []
+        self.totals = {16: (2, 2), 17: (1, 0)}
+        self.dependencies: dict = {}
+        self.unresolved: set = set()
+        self.planned = {1, 2, 3}
+        self.rest_paths: list[str] = []
+        self.queries: list[str] = []
+        self.milestones_complete = self.issues_complete = True
+        for module in (milestones, git_hygiene_router, project_status):
+            monkeypatch.setattr(module, "load_fleet_repos", lambda: _GOAL_REPOS)
+        monkeypatch.setattr(milestones, "_utc_now", lambda: self.now)
+        monkeypatch.setattr(milestones, "_read_pages", self._pages)
+        monkeypatch.setattr(git_hygiene_router.github_client, "run", self._graphql)
+        monkeypatch.setattr(milestones, "monitor_projects", lambda: MonitorProjects(
+            {"kube-dojo": MonitorProject("kd", "KubeDojo", "#4198db", ("pull_requests",), 0)}, frozenset(),
+            frozenset(), {"kube-dojo": _GOAL_SLUG}, {"kube-dojo": "private-1", "secret": "private-2"}))
+        self.workers = ({_GOAL_SLUG: 2, "fixture/secret": 5}, 4.0)
+        monkeypatch.setattr(git_hygiene_router, "active_snapshot", lambda _ctx: SimpleNamespace(
+            read_stored=lambda **_k: ({"live_by_repository": self.workers[0]}, self.workers[1])))
+
+    @staticmethod
+    def milestone(number: int, description: str) -> dict:
+        return {"number": number, "state": "open", "title": f"M{number}", "description": description,
+                "open_issues": 1, "closed_issues": 37}
+
+    @staticmethod
+    def issue(number: int, milestone: int | None, **extra) -> dict:
+        return {"number": number, "state": "open", "title": f"Work {number}",
+                "milestone": None if milestone is None else {"number": milestone}, **extra}
+
+    def close(self, number: int, milestone: int | None, days_ago: int, clock: str = "12:00:00", **extra) -> None:
+        from datetime import timedelta
+
+        day = (self.now - timedelta(days=days_ago)).date().isoformat()
+        self.closed.append(self.issue(number, milestone, **{"state": "closed", "closed_at": f"{day}T{clock}Z", **extra}))
+
+    def _pages(self, path, *, stats, **_kwargs):
+        stats["rest_reads"] += 1
+        self.rest_paths.append(path)
+        if "fixture/secret" in path:
+            return ([{**self.milestone(9, "Goal: SECRET"), "title": "SECRET"}] if "/milestones?" in path
+                    else [self.issue(90, 9, state="closed", closed_at=self.now.isoformat())]), True
+        if "/milestones?" in path:
+            return self.milestones, self.milestones_complete
+        return (self.closed, True) if "state=closed" in path else (self.open_issues, self.issues_complete)
+
+    def _graphql(self, args, **_kwargs):
+        from types import SimpleNamespace
+
+        query = args[-1]
+        self.queries.append(query)
+
+        def total(state: str, issues: int) -> dict:
+            # Answers what the query asks for: any other connection also counts this goal's 34 pull requests.
+            return {"totalCount": issues if f"{state}: issues(states: {state.upper()})" in query else issues + 34}
+
+        nodes = [{"number": number, "open": total("open", opened), "closed": total("closed", closed)}
+                 for number, (opened, closed) in self.totals.items()]
+        pulls = {"pullRequests": {"totalCount": 3, "nodes": []}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {
+            "r0": {"nameWithOwner": _GOAL_SLUG, "isPrivate": False, **pulls,
+                   "milestoneIssues": {"totalCount": len(nodes), "nodes": nodes}},
+            "r1": {"nameWithOwner": "fixture/secret", "isPrivate": True, **pulls}}}))
+
+    def collect(self) -> None:
+        planning = self.planning
+        fleet = git_hygiene_router.compute_pull_requests(self.ctx.roots.project_root, tasks_dir=self.ctx.roots.resolved_tasks_dir)
+        state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(self.ctx), fleet)
+        confirmed = frozenset({("kube-dojo", _GOAL_SLUG)})
+        snap = planning.IssueSnapshot(
+            public=frozenset({_GOAL_SLUG}), aliases={_GOAL_SLUG: _GOAL_SLUG},
+            issues={(_GOAL_SLUG, n): planning.Issue(f"Work {n}", "") for n in self.planned},
+            dependencies={(_GOAL_SLUG, n): frozenset({(_GOAL_SLUG, d)}) for n, d in self.dependencies.items()},
+            unresolved=frozenset((_GOAL_SLUG, n) for n in self.unresolved), repositories_read=1,
+            key_by_slug={_GOAL_SLUG: "kube-dojo"}, observed_at=self.now.isoformat(), complete_repos=frozenset({_GOAL_SLUG}))
+        for name, value in (
+            (("milestones",), milestones.collect_milestones(confirmed=confirmed)),
+            (("milestones_history",), milestones.collect_history(confirmed=confirmed)),
+            (("planning", "issues", self.ctx.roots), snap),
+        ):
+            state_helpers.cache_set(state_helpers.ctx_scoped_ttl_key(self.ctx, *name), value)
+        # One clock: the fleet reading stamps the real time, which the confirmation check compares with now.
+        fleet["observed_at"] = self.now.isoformat()
+        self.monkeypatch.setattr(git_hygiene_router.panel_values, "observation_age_s", lambda _value: 0.0)
+
+    def payload(self) -> dict:
+        stored = milestones.stored_milestones(self.ctx, schedule_refresh=False)
+        return milestones.monitor_view(self.ctx, stored)
+
+    def status(self) -> dict:
+        self.collect()
+        (project,) = self.payload()["project_status"]["projects"]
+        return project
+
+
+@pytest.fixture
+def goal_fleet(tmp_path, monkeypatch):
+    state_helpers.cache_invalidate()
+    yield _GoalFleet(tmp_path, monkeypatch)
+    state_helpers.cache_invalidate()
+
+
+def test_goal_status_counts_issues_only_from_the_reads_already_made(goal_fleet) -> None:
+    """Defect class: done counts pull requests, a reading loses its source or clock, or the status costs a request."""
+    for number, (milestone, days_ago) in enumerate([(16, 1), (16, 7), (16, 8), (16, 14)], start=40):
+        goal_fleet.close(number, milestone, days_ago)
+    status = goal_fleet.status()
+    assert status["project_key"] == "kd"
+    assert status["goal"]["value"] == {"number": 16, "title": "M16", "text": "Ship the routes",
+                                       "url": f"https://github.com/{_GOAL_SLUG}/milestone/16"}
+    assert status["done"]["value"] == {"closed": 2, "total": 4}
+    assert status["blocked"]["value"] == 0  # A real zero is a number, not a gap.
+    assert {k: status["pace"]["value"][k] for k in ("closed", "earlier", "recent")} == {"closed": 4, "earlier": 2, "recent": 2}
+    assert status["in_progress"]["scope"] == "project"
+    assert status["in_progress"]["open_pull_requests"]["value"] == 3
+    assert status["in_progress"]["live_workers"]["value"] == 2
+    readings = [status[k] for k in ("goal", "done", "blocked", "pace")] + [
+        status["in_progress"][k] for k in ("open_pull_requests", "live_workers")]
+    for reading in readings:
+        assert reading["state"] == "ok" and reading["reason"] is None
+        assert reading["observed_at"] and reading["expires_at"] and reading["source"]
+    # Two milestone lists, one open-issue list, two history lists, one GraphQL call: the same reads as before.
+    assert len(goal_fleet.rest_paths) == 5 and len(goal_fleet.queries) == 1
+    goal_fleet.payload()
+    assert len(goal_fleet.rest_paths) == 5 and len(goal_fleet.queries) == 1
+
+
+@pytest.mark.parametrize(("descriptions", "complete", "state", "reason"), [
+    (["Later", "goal: lower case"], True, "unknown", "goal_not_marked"),
+    (["Goal: one", "  Goal: two"], True, "unknown", "goal_ambiguous"),
+    (["Goal:   \nsecond line", "Later"], True, "unknown", "goal_text_empty"),
+    (["Goal: one", "Later"], False, "partial", "milestone_page_limit"),
+    (["Later", "Later"], False, "partial", "milestone_page_limit"),
+])
+def test_goal_is_named_only_when_exactly_one_milestone_states_it(goal_fleet, descriptions, complete, state, reason) -> None:
+    """Defect class: a missing, second, empty or possibly unread marker still yields a goal and its numbers."""
+    goal_fleet.milestones = [goal_fleet.milestone(16 + i, text) for i, text in enumerate(descriptions)]
+    goal_fleet.milestones_complete = complete
+    status = goal_fleet.status()
+    assert (status["goal"]["value"], status["goal"]["state"], status["goal"]["reason"]) == (None, state, reason)
+    for name in ("done", "blocked", "pace"):
+        assert (status[name]["value"], status[name]["reason"]) == (None, "goal_unknown")
+    if not complete:  # The issue list's own limit replaces the reason, not the gap.
+        goal_fleet.issues_complete = False
+        goal = goal_fleet.status()["goal"]
+        assert (goal["value"], goal["state"], goal["reason"]) == (None, "partial", "issue_page_limit")
+
+
+def test_blocked_is_unknown_unless_every_goal_issue_is_settled(goal_fleet) -> None:
+    """Defect class: an unread dependency or sources that saw different issues are reported as zero blocked."""
+    goal_fleet.dependencies = {1: 3}
+    assert goal_fleet.status()["blocked"]["value"] == 1
+    goal_fleet.unresolved = {2}  # Planning as a whole still reports ok.
+    blocked = goal_fleet.status()["blocked"]
+    assert (blocked["value"], blocked["reason"]) == (None, "goal_dependencies_unresolved")
+    assert not any(type(part) is int for part in blocked.values())  # A gap carries no count: nothing ages it.
+    goal_fleet.unresolved, goal_fleet.planned = set(), {1, 3}
+    assert goal_fleet.status()["blocked"]["reason"] == "source_snapshots_differ"
+    goal_fleet.planned, goal_fleet.totals = {1, 2, 3}, {16: (3, 2)}
+    assert goal_fleet.status()["blocked"]["reason"] == "source_snapshots_differ"
+    goal_fleet.totals = {17: (1, 0)}  # The goal moved after the fleet read.
+    status = goal_fleet.status()
+    assert (status["done"]["value"], status["done"]["reason"]) == (None, "goal_issue_totals_unavailable")
+
+
+def test_pace_counts_this_goals_issues_on_completed_utc_days(goal_fleet, monkeypatch) -> None:
+    """Defect class: pace counts pull requests, other goals, today or a fifteenth day, or fills an unread day with zero."""
+    goal_fleet.close(50, 16, 1, "23:59:59")
+    goal_fleet.close(51, 16, 14, "00:00:00")
+    goal_fleet.close(52, 16, 0, "00:00:00")
+    goal_fleet.close(53, 16, 15, "23:59:59")
+    goal_fleet.close(54, 17, 2)
+    goal_fleet.close(55, None, 2)
+    goal_fleet.close(56, 16, 2, pull_request={"merged_at": None})
+    pace = goal_fleet.status()["pace"]["value"]
+    assert (pace["closed"], pace["earlier"], pace["recent"]) == (2, 1, 1)
+    goal_fleet.closed[4]["milestone"] = {"number": 16}  # Reassigned: an issue counts where it is now.
+    assert goal_fleet.status()["pace"]["value"]["closed"] == 3
+    goal_fleet.closed[4]["milestone"] = {"title": "no number"}
+    assert goal_fleet.status()["pace"]["reason"] == "closed_issue_milestones_unreadable"
+    goal_fleet.closed[4]["milestone"] = None
+
+    goal_fleet.collect()
+    stored = state_helpers.cache_get_stored(state_helpers.ctx_scoped_ttl_key(goal_fleet.ctx, "milestones_history"))
+    stored[0]["repositories"][0]["days"][3]["covered"] = False
+    (project,) = goal_fleet.payload()["project_status"]["projects"]
+    assert (project["pace"]["value"], project["pace"]["reason"]) == (None, "history_days_uncovered")
+
+
+def test_goal_status_adds_nothing_to_default_or_private_rows(goal_fleet) -> None:
+    """Defect class: internal counts or private goals reach a served payload, or an unconfirmed project shows numbers."""
+    goal_fleet.close(60, 16, 1)
+    goal_fleet.collect()
+    default = milestones.stored_milestones(goal_fleet.ctx, schedule_refresh=False)
+    view = goal_fleet.payload()
+    assert "project_status" not in default
+    for payload in (default, view):
+        text = json.dumps(payload)
+        assert '"_milestone' not in text and "SECRET" not in text
+    app = FastAPI()
+    app.state.ctx = goal_fleet.ctx
+    app.include_router(git_hygiene_router.router, prefix="/api/git")
+    from types import SimpleNamespace
+    goal_fleet.monkeypatch.setattr(git_hygiene_router, "active_snapshot", lambda _ctx: SimpleNamespace(read=lambda: ({}, 0.0)))
+    assert '"_milestone' not in TestClient(app).get("/api/git/pull-requests").text
+    goal_fleet.monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset())
+    goal_fleet.monkeypatch.setattr(milestones, "confirmed_public_by_key", lambda _ctx: frozenset())
+    (project,) = goal_fleet.payload()["project_status"]["projects"]
+    parts = [project[k] for k in ("goal", "done", "blocked", "pace")] + [
+        project["in_progress"][k] for k in ("open_pull_requests", "live_workers")]
+    assert {(part["state"], part["value"]) for part in parts} == {("withheld", None)}
+
+
+def test_goal_status_expires_on_the_server_and_on_an_open_page(goal_fleet) -> None:
+    """Defect class: a reading past its own clock keeps showing its number, or a real zero shows as unknown."""
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    from lu_machinery.api import snapshot_store
+
+    goal_fleet.workers = ({_GOAL_SLUG: 0}, 50.0)
+    goal_fleet.collect()
+    payload = goal_fleet.payload()
+    now = goal_fleet.now
+    (project,) = payload["project_status"]["projects"]
+    workers = project["in_progress"]["live_workers"]
+    assert datetime.fromisoformat(workers["expires_at"]) == now + timedelta(seconds=10)  # A worker count is live for 60 s.
+    assert datetime.fromisoformat(project["goal"]["expires_at"]) == now + timedelta(seconds=210)
+
+    spec = snapshot_store.SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]
+    record = SimpleNamespace(body=json.dumps(payload).encode(), etag='"e"')
+
+    def served(age_s: float) -> tuple[dict, str, bool]:
+        body, etag, stale = snapshot_store._apply_dynamic_aging(spec, record, age_s, {}, now.timestamp() + age_s)
+        return json.loads(body)["project_status"]["projects"][0], etag, stale
+
+    assert served(9)[1:] == ('"e"', False)
+    aged, etag, stale = served(11)
+    assert (aged["in_progress"]["live_workers"]["value"], aged["in_progress"]["live_workers"]["state"]) == (None, "stale")
+    assert aged["done"]["value"] == {"closed": 2, "total": 4} and etag != '"e"' and stale is False
+    aged, _, stale = served(211)
+    assert stale and all(aged[k]["state"] == "stale" and aged[k]["value"] is None for k in ("goal", "done", "blocked", "pace"))
+
+    page = _run_projects_node(
+        f"const data = {json.dumps(payload)};\n"
+        "const status = goalStatusFor(data, 'kd');\n"
+        # Another repository's failed read makes the snapshot's age unknown; the server's Date still moves the clock.
+        "const reading = {state: 'unavailable', ageHeader: null, boundHeader: '210', receivedAt: 5e6,\n"
+        "  dateHeader: new Date(data.project_status.generated_at).toUTCString()};\n"
+        "const freshAt = ageS => milestoneFreshness(data, {...reading}, 5e6 + ageS * 1000);\n"
+        "const at = ageS => renderGoalStatus(status, freshAt(ageS).serverNow);\n"
+        "const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ');\n"
+        "const fresh = text(at(9)), aged = text(at(11)), old = at(211);\n"
+        "assert.match(fresh, /Ship the routes/); assert.match(fresh, /2 of 4 issues closed/);\n"
+        "assert.match(fresh, /Whole project, not only this goal/); assert.match(fresh, /Live workers: 0/);\n"
+        "assert.match(fresh, /0 open goal issues blocked/); assert.match(fresh, /0 goal issues closed in 14 days: 0 in the last 7, 0 in the 7 before/);\n"
+        "assert.match(aged, /2 of 4 issues closed/); assert.match(aged, /Live workers: Unknown \\(stale\\)/);\n"
+        "assert.doesNotMatch(old, /class=\"ok\"/); assert.doesNotMatch(text(old), /2 of 4|0 open goal|Ship the routes/);\n"
+        "assert.equal((text(old).match(/Unknown \\(stale\\)/g) || []).length, 6);\n"
+        "assert.notDeepEqual(goalStatusTimeKey(data, freshAt(9)), goalStatusTimeKey(data, freshAt(211)));\n"
+        "assert.equal(milestoneFreshness(data, {...reading, dateHeader: null}, 5e6).serverNow, null);\n"
+        "assert.doesNotMatch(text(renderGoalStatus(status, null)), /2 of 4/);\n"
+        "console.log('ok');\n")
+    assert page.strip() == "ok"
+
+
+def test_figures_about_the_goal_expire_with_the_goal(goal_fleet) -> None:
+    """Defect class: done, blocked or pace outlives the milestone reading that says which goal it counts."""
+    from datetime import datetime, timedelta
+
+    goal_fleet.collect()
+    stored = state_helpers.cache_get_stored(state_helpers.ctx_scoped_ttl_key(goal_fleet.ctx, "milestones"))
+    stored[0]["repositories"][0]["observed_at"] = (
+        goal_fleet.now - timedelta(seconds=milestones.FRESHNESS_BOUND_SECONDS - 30)).isoformat()
+    (project,) = goal_fleet.payload()["project_status"]["projects"]
+    for name in ("goal", "done", "blocked", "pace"):
+        assert project[name]["state"] == "ok"
+        assert datetime.fromisoformat(project[name]["expires_at"]) == goal_fleet.now + timedelta(seconds=30)
