@@ -54,6 +54,7 @@ class FirstPassInputs:
     resolution_counts: Counter[str]
     outcome_requirements: dict[msr.OutcomeVerdictKey, tuple[str, ...]]
     verdict_labels: dict[msr.OutcomeVerdictKey, tuple[str, datetime]]
+    finding_class_entries: tuple[dict[str, Any], ...] = ()
 
 
 def read_first_pass_inputs(
@@ -68,12 +69,17 @@ def read_first_pass_inputs(
         labels, contests, outcome_counts = msr.read_finding_outcomes(batch_state_dir)
         resolutions, resolution_counts = msr.read_finding_resolutions(batch_state_dir)
         outcome_requirements, verdict_labels = msr.read_verdict_outcomes(batch_state_dir)
+        finding_class_entries, _ = msr.read_finding_class_entries(batch_state_dir)
     except FleetRepoError:
         labels, contests, outcome_counts = {}, {}, Counter({"registry_unreadable": 1})
         resolutions, resolution_counts = {}, Counter({"registry_unreadable": 1})
         outcome_requirements, verdict_labels = {}, {}
-    return FirstPassInputs(read_at, row_data, publications, pub_counts, repo_keys, labels, contests,
-                           outcome_counts, resolutions, resolution_counts, outcome_requirements, verdict_labels)
+        finding_class_entries = []
+    return FirstPassInputs(
+        read_at, row_data, publications, pub_counts, repo_keys, labels, contests,
+        outcome_counts, resolutions, resolution_counts, outcome_requirements, verdict_labels,
+        tuple(finding_class_entries),
+    )
 
 
 def _risk_sort_key(risk: str) -> tuple[int, str]:
@@ -252,16 +258,63 @@ def _tally_blocking_findings(
             note(row_reviewer, "unknown")
 
 
+def _recurring_finding_classes(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    since: datetime,
+    until: datetime,
+    min_prs: int,
+) -> list[dict[str, Any]]:
+    """Aggregate confirmed (``label == 'fixed'``) findings carrying ``finding_class`` across distinct PRs.
+
+    PRs are deduplicated by ``(repo_id, pr)`` so multiple findings on the same PR or across a repository
+    rename count once. Excludes non-``fixed`` labels and rows outside ``[since, until)``.
+    """
+    finding_counts: dict[str, int] = defaultdict(int)
+    prs_by_class: dict[str, dict[tuple[int | str, int], str]] = defaultdict(dict)
+    for entry in entries:
+        if entry.get("label") != "fixed":
+            continue
+        finding_class = entry.get("finding_class")
+        if not finding_class:
+            continue
+        recorded_at = entry.get("recorded_at")
+        if not isinstance(recorded_at, datetime) or recorded_at < since or recorded_at >= until:
+            continue
+        repo_id = entry["repo_id"]
+        pr_num = entry["pr"]
+        repo_slug = entry["repository"]
+        finding_counts[finding_class] += 1
+        pr_key = (repo_id, pr_num)
+        if pr_key not in prs_by_class[finding_class]:
+            prs_by_class[finding_class][pr_key] = f"{repo_slug}#{pr_num}"
+    items: list[dict[str, Any]] = [
+        {
+            "finding_class": finding_class,
+            "distinct_prs": len(pr_map),
+            "finding_count": finding_counts[finding_class],
+            "prs": sorted(pr_map.values()),
+        }
+        for finding_class, pr_map in prs_by_class.items()
+        if len(pr_map) >= min_prs
+    ]
+    items.sort(key=lambda item: (-item["distinct_prs"], -item["finding_count"], item["finding_class"]))
+    return items
+
+
 def build_first_pass_report(
     batch_state_dir: Path,
     *,
     days: int = 30,
+    min_prs: int = 2,
     now: datetime | None = None,
     inputs: FirstPassInputs | None = None,
 ) -> dict[str, Any]:
     """Compute first-pass approval by task family and risk tier over the last ``days`` days of published verdicts."""
     if type(days) is not int or days < 1:
         raise ValueError("--days must be a positive integer")
+    if type(min_prs) is not int or min_prs < 1:
+        raise ValueError("--min-prs must be a positive integer")
     until = (now or datetime.now(UTC)).astimezone(UTC)
     since = until - timedelta(days=days)
 
@@ -561,6 +614,9 @@ def build_first_pass_report(
              **{bucket: counts[bucket] for bucket in _FINDING_BUCKETS}}
             for (author, reviewer), counts in sorted(pair_findings.items())
         ],
+        "recurring_finding_classes": _recurring_finding_classes(
+            inputs.finding_class_entries, since=since, until=until, min_prs=min_prs,
+        ),
     }
 
 
@@ -579,6 +635,8 @@ def format_first_pass_report(
     *,
     by_reviewer: bool = False,
     include_write_family: bool = False,
+    recurring_classes: bool = False,
+    min_prs: int = 2,
 ) -> str:
     """Render a compact, readable text report."""
     window = report["window"]
@@ -645,6 +703,21 @@ def format_first_pass_report(
                 f"{row['write_task_family']:<28} {row['risk_tier']:<10} {row['approved']:>8} {row['prs']:>6} "
                 f"{_fmt_pct(row['rate']):>7} {_fmt_ci(row['ci_95']):>16}  {note}".rstrip()
             )
+    if recurring_classes:
+        lines.extend([
+            "",
+            f"Recurring confirmed finding classes (>= {min_prs} distinct PRs):",
+            f"{'Finding class':<28} {'PRs':>5} {'Findings':>8}  PR list",
+            f"{'-' * 28} {'-' * 5} {'-' * 8}  {'-' * 20}",
+        ])
+        recurring = report.get("recurring_finding_classes", ())
+        if not recurring:
+            lines.append("(no confirmed finding classes met the threshold in window)")
+        for item in recurring:
+            prs_text = ", ".join(item["prs"])
+            lines.append(
+                f"{item['finding_class']:<28} {item['distinct_prs']:>5} {item['finding_count']:>8}  {prs_text}"
+            )
     return "\n".join(lines)
 
 
@@ -661,13 +734,14 @@ def _parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  .venv/bin/python -m lu_machinery.review.first_pass_report\n"
             "  .venv/bin/python -m lu_machinery.review.first_pass_report --days 30 --by-reviewer\n"
+            "  .venv/bin/python -m lu_machinery.review.first_pass_report --days 30 --recurring-classes\n"
             "  .venv/bin/python -m lu_machinery.review.first_pass_report --days 30 --json\n\n"
             "Outputs: formatted table (or JSON object with --json) showing overall first-pass approval, "
             "per-(task_family, risk_tier) rates and 95% Wilson intervals, blocking-verdict outcome coverage, "
-            "and ledger coverage counts.\n"
+            "recurring confirmed finding classes, and ledger coverage counts.\n"
             "Exit codes: 0 report written; 1 invalid arguments or unreadable ledger.\n"
             "Related: lu_machinery/review/record_cf_verdict.py, lu_machinery/api/model_stats_rows.py, "
-            "docs/runbooks/review-verdicts.md"
+            "docs/runbooks/review-verdicts.md, docs/runbooks/review-to-lint.md"
         ),
     )
     parser.add_argument("--days", type=int, default=30, help="Trailing UTC window in days (default: 30)")
@@ -683,6 +757,17 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also print breakdown by write task research_task_family and risk tier",
     )
+    parser.add_argument(
+        "--recurring-classes",
+        action="store_true",
+        help="Print confirmed (label='fixed') finding classes appearing across >= --min-prs distinct PRs",
+    )
+    parser.add_argument(
+        "--min-prs",
+        type=int,
+        default=2,
+        help="Minimum distinct PRs for recurring finding classes (default: 2, must be >= 1)",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print full JSON report instead of text")
     return parser
 
@@ -691,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     batch_state_dir = args.batch_state_dir if args.batch_state_dir is not None else tasks_dir().parent
     try:
-        report = build_first_pass_report(batch_state_dir, days=args.days)
+        report = build_first_pass_report(batch_state_dir, days=args.days, min_prs=args.min_prs)
     except (OSError, ValueError) as exc:
         print(f"first-pass report refused: {exc}", file=sys.stderr)
         return 1
@@ -703,6 +788,8 @@ def main(argv: list[str] | None = None) -> int:
                 report,
                 by_reviewer=args.by_reviewer,
                 include_write_family=args.include_write_family,
+                recurring_classes=args.recurring_classes,
+                min_prs=args.min_prs,
             )
         )
     return 0
