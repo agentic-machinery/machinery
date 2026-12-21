@@ -517,7 +517,7 @@ canonical receipt using `contract_canary.record`:
 | Route | Model | Default account |
 | --- | --- | --- |
 | Codex | `gpt-6.2-sol` | `b-sub` (account b) |
-| Claude | `claude-sonnet-5-5` | `b` |
+| Claude | `claude-opus-5-5` | `b` |
 | AGY | `gemini-4-neon-high` | Code-review seat pinned in `contract_canary_accounts.yaml` |
 
 Native Grok is absent from the canary plan while `review_scheduler.endpoints.grok.formal_review_eligible`

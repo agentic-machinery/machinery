@@ -810,7 +810,7 @@ _AGY_GENERAL_MODEL_SLUGS: tuple[str, ...] = (
     *_AGY_GEMINI4_SLUGS,
     *_AGY_HELIUM_SLUGS,
 )
-# Retired from new AGY invocations (#2643); keep runtime identity for stream
+# The catalog refuses new Sonnet invocations (#2643); keep runtime identity for stream
 # parsing, substitution detection and historical records, like _AGY_CARBON_SLUGS.
 _AGY_RETIRED_CLAUDE_SLUGS = frozenset({"claude-sonnet-5-5-high"})
 _AGY_MODEL_SLUGS: tuple[str, ...] = (
@@ -886,11 +886,6 @@ def _build_agy_model_map() -> dict[str, str]:
 
 # normalized identifier -> canonical ``agy --model`` slug
 _AGY_MODEL_BY_NORMALIZED: dict[str, str] = _build_agy_model_map()
-
-
-def is_retired_agy_launch_model(model: str) -> bool:
-    """True when ``model`` names an AGY slug kept only for recorded identity parsing."""
-    return _AGY_MODEL_BY_NORMALIZED.get(_normalize_model(model)) in _AGY_RETIRED_CLAUDE_SLUGS
 
 
 def unknown_model_suggestion(model: str) -> str:
@@ -1043,10 +1038,7 @@ class AgyAdapter:
         refusal = retired_model_refusal(canonical or model, catalog)
         if refusal:
             raise ValueError(refusal.replace(repr(canonical or model), repr(model), 1))
-        slug = _AGY_MODEL_BY_NORMALIZED.get(normalized)
-        if slug in _AGY_RETIRED_CLAUDE_SLUGS:
-            return None
-        return slug
+        return _AGY_MODEL_BY_NORMALIZED.get(normalized)
 
     @staticmethod
     def model_ids_match(left: str, right: str) -> bool:

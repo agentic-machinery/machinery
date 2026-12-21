@@ -210,7 +210,6 @@ to nothing selectable. Disambiguate it one of two ways:
 ```bash
 # Composite form: "<harness>:<concrete-model>"
 --author-model "cursor:claude-opus-5-5"
---author-model "cursor:claude-sonnet-5-5"
 
 # Or an explicit, validated author-family override (e.g. from session logs)
 --author-model "cursor" --author-family "anthropic"

@@ -3,7 +3,7 @@
 <critical>
 
 **Cutover issue:** #6159 · **Stream:** #4707 (infra-harness) · **Operator GO:** 2026-08-01
-**Applies to:** every standalone TUI/UI and epic-driver seat (Claude/Sonnet, Cursor, AGY/Gemini, wrappers) — not only agents that load a skill.
+**Applies to:** every standalone TUI/UI and epic-driver seat (Claude, Cursor, AGY/Gemini, wrappers) — not only agents that load a skill.
 
 This is the **shared-context SSOT** for coordination after the fleet-comms authority cutover. It is
 served in `GET /api/rules?scope=task:fleet-comms`, `scope=task:driver`, or `scope=full`.
@@ -159,7 +159,7 @@ Every epic driver session (any harness) MUST:
      (`.venv/bin/python -m lu_machinery.session_canary.gemini_lane …` or
      `.venv/bin/python -m lu_machinery.session_canary.codex_lane …`); end on
      FAIL-HANDOFF (&lt;8/10), not compact count.
-   - **Claude / Sonnet:** SessionStart / PostCompact + thread-handoff — **no** canary lane
+   - **Claude:** SessionStart / PostCompact + thread-handoff — **no** canary lane
      (do not invent `<model>_lane`).
 7. Provider drivers inject the **`drive-epic`** binding after their lease and
    provider canary. Interactive launchers never claim a driver lease.
@@ -173,10 +173,10 @@ Every epic driver session (any harness) MUST:
 
 ## Operator launch surface (#5632)
 
-- Driver entrypoints: `./start-claude-driver.sh --epic <epic> [--model claude-sonnet-5-5]`,
+- Driver entrypoints: `./start-claude-driver.sh --epic <epic> [--model claude-opus-5-5]`,
   and `./start-codex-driver.sh --epic <epic>`. Interactive launchers reject `--epic`.
 - Gemini/AGY (Flash) is not an epic-driver seat (operator decision 2026-10-03, #9584).
-- Seat routing reminder: `docs/runbooks/epic-orchestrator-roster.md` (Sonnet 5.5→well-scoped routine work, Opus→hard Claude-lane work — it
+- Seat routing reminder: `docs/runbooks/epic-orchestrator-roster.md` (Opus 5.5 is the Claude driver and worker — it
   spends the cross-family review-of-record seat). **Live policy** is still
   `model_catalog.orchestrator_seats` + `/api/rules?scope=task:routing` (or `scope=full`).
 - **Codex is the named alternate for the harness / infra and DevOps streams** (re-added

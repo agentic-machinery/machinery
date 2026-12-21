@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 import pytest
@@ -355,8 +356,9 @@ def test_external_review_floor_never_weakens_explicit_or_security_risk(
                                      changed_paths=(path,), structural=True, claude_account=HOST_ACCOUNT)
     assert resolver.resolve_reviewer(inputs).resolved_risk == expected
     if expected == "critical":
-        result = resolver.evaluate_candidate(resolver.REVIEW_CANDIDATES["claude-sonnet-5-5"], inputs)
-        assert result.status == "excluded" and "security review" in result.reason
+        routine_only = replace(resolver.REVIEW_CANDIDATES["claude-opus-5-5"], model_roles=frozenset({"routine_review"}))
+        result = resolver.evaluate_candidate(routine_only, inputs)
+        assert result.status == "excluded" and "review role" in result.reason
 
 
 def test_external_push_branch_binds_advertised_default_and_exact_origin(sibling, monkeypatch, registry):

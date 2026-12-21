@@ -331,7 +331,7 @@ def test_explicit_review_risk_selected_agy_cannot_bypass_declaration(monkeypatch
 @pytest.mark.parametrize("risk", ["low", "medium"])
 @pytest.mark.parametrize("path_kind", ["changed", "owned"])
 def test_explicit_review_risk_security_floor_excludes_agy(risk, path_kind):
-    """D5/D6: declared low risk raises security paths to critical; Neon is admitted while Sonnet stays refused."""
+    """D5/D6: declared low risk raises security paths to critical; Neon is admitted while retired Sonnet is refused."""
     request = {
         "model": "gemini-4-neon-high",
         "mode": "read-only",
@@ -352,7 +352,7 @@ def test_explicit_review_risk_security_floor_excludes_agy(risk, path_kind):
     )
     assert (security_target.recipient, security_target.model) == ("agy", "gemini-4-neon-high")
 
-    with pytest.raises(ReviewAdmissionRefused, match="REVIEW_ATTEMPT_IDENTITY_REFUSED"):
+    with pytest.raises(ReviewAdmissionRefused, match="is retired in the model catalog"):
         resolve_and_admit(
             ("claude",),
             **{**request, "model": "claude-sonnet-5-5"},

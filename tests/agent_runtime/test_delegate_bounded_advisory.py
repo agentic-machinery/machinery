@@ -26,7 +26,7 @@ from lu_machinery.review.model_catalog import activity_role_refusal
 from lu_machinery.review.model_catalog import load_model_catalog
 from lu_machinery.review.model_catalog import resolve_role
 from lu_machinery.review.model_catalog import validate_catalog
-from lu_machinery.review.reviewer_resolver import SONNET_5_5
+from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES
 from lu_machinery.review.reviewer_resolver import ResolverInputs
 from lu_machinery.review.reviewer_resolver import resolve_reviewer
 from tests.claude_route_accounts import HOST_ACCOUNT as HOST_ACCOUNT
@@ -153,8 +153,8 @@ def scope(**overrides):
 
 
 @pytest.mark.usefixtures('configured_roots')
-def test_routine_fallback_and_recon_peer_preserve_envelope_routes():
-    assert [row.model_id for row in resolve_role("routine_mechanical", purpose="inspect").candidates] == [HAIKU, "claude-sonnet-5-5"]
+def test_mechanical_and_recon_roles_resolve_to_helpers_and_never_sonnet():
+    assert [row.model_id for row in resolve_role("routine_mechanical", purpose="inspect").candidates] == [HAIKU]
     assert [row.model_id for row in resolve_role("readonly_recon", purpose="inspect").candidates] == [HAIKU, "gpt-6-luna"]
     policy = load_model_catalog()["execution_routing"]["sol_advised_bounded"]
     assert policy["preferred_worker"]["model_id"] != HAIKU
@@ -225,9 +225,19 @@ def test_every_security_path_class_is_refused(path):
 
 
 @pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize("model", [HAIKU, "haiku", "Haiku[1m]"])
+def test_adapter_holds_a_native_haiku_alias_to_the_helper_gate(tmp_path, model):
+    """#2643 defect class: the runtime checks the caller's spelling, not the model that spelling runs."""
+    with pytest.raises(admission.MechanicalAdmissionRefused, match="catalog-eligible"):
+        claude.ClaudeAdapter().build_invocation(
+            prompt="Inspect the code", mode="read-only", cwd=tmp_path, model=model, task_id=None, session_id=None,
+            tool_config={})
+
+
+@pytest.mark.usefixtures('configured_roots')
 def test_resolved_substitution_cannot_bypass_gate():
     with pytest.raises(admission.MechanicalAdmissionRefused, match="catalog-eligible"):
-        resolve_and_admit(("claude",), mode="read-only", model="claude-sonnet-5-5",
+        resolve_and_admit(("claude",), mode="read-only", model="claude-opus-5-5",
                           route=lambda request: ("claude", HAIKU, "test"))
 
 
@@ -305,7 +315,7 @@ def test_reviewer_resolver_never_selects_haiku(profile, risk):
 @pytest.mark.parametrize("formal", [True, False])
 @pytest.mark.parametrize("risk", ["low", "medium", "high", "critical"])
 def test_custom_review_metadata_cannot_grant_haiku_authority(formal, risk):
-    candidate = replace(SONNET_5_5, concrete_model=HAIKU,
+    candidate = replace(REVIEW_CANDIDATES["claude-opus-5-5"], concrete_model=HAIKU,
                         invocation=f"dispatch --agent claude --model {HAIKU}",
                         model_roles=frozenset({"routine_review", "critical_review"}))
     result = resolve_reviewer(ResolverInputs(author_model="gpt-6.1-sol", risk=risk,

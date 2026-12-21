@@ -289,7 +289,7 @@ def test_hook_failure_overlay_changes_only_worker_guard_settings(configuration):
 
 @pytest.mark.usefixtures("configured_roots")
 def test_catalog_authorizes_no_claude_review_through_cursor():
-    """#10464 AC-01/AC-02: no Claude review seat on Cursor; Sonnet reviews routine code only."""
+    """#10464 AC-01/AC-02: no Claude review seat on Cursor; #2643: retired Sonnet on no ladder or transport."""
     catalog = load_model_catalog()
     candidates = catalog["review_candidates"]
     family = {name: catalog["models"][row["model_id"]]["family"] for name, row in candidates.items()}
@@ -302,7 +302,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
             for name in rung:
                 assert not (family[name] == "anthropic" and candidates[name]["transport"] == "cursor"), (risk, name)
         on_ladder = {name for rung in ladders[risk] for name in rung}
-        assert ("claude-sonnet-5-5" in on_ladder) == (risk in {"medium", "low"}), risk
+        assert not [name for name in on_ladder if "sonnet" in name], risk
         assert "claude-opus-5-5" in on_ladder, risk
         # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
         assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
@@ -322,7 +322,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
     assert "cursor" not in catalog["budget_substitution_models"]
     assert catalog["models"]["claude-fable-5-1"]["lifecycle"] == "active"
     assert catalog["models"]["claude-fable-5-1"]["transports"] == ["native_claude"]
-    assert "cursor" in catalog["models"]["claude-sonnet-5-5"]["transports"]
+    assert catalog["models"]["claude-sonnet-5-5"]["transports"] == []
 
 
 @pytest.mark.usefixtures("configured_roots")

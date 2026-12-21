@@ -68,7 +68,7 @@ lint: #5642 / `lu_machinery/lint/lint_fleet_roster.py`.
 
 | Seat | Default (loop) | Escalate (deep) | Cross-family CF as *reviewer* |
 | --- | --- | --- | --- |
-| **claude** | `claude-opus-5-5` @ high (operator 2026-09-22) | **`gpt-6.2-sol` @ high** (cross-family) | yes (`ask-claude --type review`; Sonnet default, Opus 5.5 escalation) |
+| **claude** | `claude-opus-5-5` @ high (operator 2026-09-22) | **`gpt-6.2-sol` @ high** (cross-family) | yes (`ask-claude --type review`; Opus 5.5) |
 | **codex** | `gpt-6.2-sol` @ high | **`gpt-6.2-sol` @ high** | yes (`ask-codex --type review`) |
 | **agy** | `gemini-3.8-flash-high` @ high | **`gemini-3.8-flash-high` @ high** | no until #5555 — still *requests* CF |
 

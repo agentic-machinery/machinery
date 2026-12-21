@@ -103,9 +103,6 @@ launcher_usage() {
                then injects the drive-epic binding."
   case "$LC_PROVIDER" in
     claude) provider_env='  Claude weekly cap: every Claude launch stops at 99% weekly used.
-                             Opus is always blocked outside start-claude-cto.sh on epics:
-                             that wrapper permits explicit CLI --model Opus without --force.
-                             A defaulted Opus driver switches to claude-sonnet-5-5.
   LU_CLAUDE_CAP_OVERRIDE=1 Bypass only the 99% stop with an operator warning.
   LU_MONITOR_LOOPBACK      Monitor telemetry base URL. Unknown usage warns and allows launch.
                              Forwarded model, settings and fallback-model selectors are refused.
@@ -142,8 +139,7 @@ Options:
   -h, --help                 Show this help and exit.
   --model MODEL              Provider model. Claude driver default: claude-opus-5-5[1m].
                              Gemini default: ${LC_GEMINI_DRIVER_MODEL} (only certified driver id).
-                             Claude interactive: omit to use
-                             project settings (Sonnet 5.5).
+                             Claude interactive default: claude-opus-5-5.
   --effort LEVEL             Session effort when supported (Claude Code/AGY --effort).
                              Gemini selects the matching model
                              variant; its driver requires medium and forbids forwarded
@@ -165,8 +161,7 @@ Environment:
   LU_RULES_SEAT              Rules core seat: core or content (default: content for a
                              curriculum driver lane, else core). Exported to the session.
   LAUNCHER_MODEL             Default model when --model is omitted (Claude driver:
-                             claude-opus-5-5[1m]; empty
-                             for Claude interactive = project settings (Sonnet 5.5)).
+                             claude-opus-5-5[1m]; interactive: claude-opus-5-5).
   LAUNCHER_EFFORT            Default effort when --effort is omitted (Claude driver: high;
                              empty for Claude interactive = last session).
   LAUNCHER_HARNESS           Default harness when --harness is omitted.
@@ -181,7 +176,7 @@ EXIT CODES:
   4  Driver certification is missing or revoked.
   5  Provider transport is degraded; use the stated external-fleet disposition.
   6  Driver memory scope unavailable or unverifiable; no unbounded override.
-  7  Claude launch refused by the weekly usage cap or the Opus block.
+  7  Claude launch refused by the weekly usage cap.
 
 Examples:
   ./${name} --help
@@ -549,14 +544,13 @@ launcher_defaults() {
   case "$LC_PROVIDER" in
     claude)
       # Driver seats the orchestrator on Opus 5.5 with the 1M window (operator
-      # 2026-09-22); effort defaults to high below. Interactive leaves model to
-      # project settings (Sonnet 5.5) and effort to the session selection.
+      # 2026-09-22); effort defaults to high below. Interactive pins Opus 5.5 too,
+      # so a resumed session or saved setting cannot select a retired model
+      # (#2643), and leaves effort to the session selection.
       if [ "$LC_MODE" = driver ]; then
         LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5[1m]}"
-        # The cap guard may swap only a defaulted Opus seat, never an explicit one.
-        if [ -z "${LAUNCHER_MODEL:-}" ]; then LC_CLAUDE_MODEL_DEFAULTED=1; fi
       else
-        LC_MODEL="${LAUNCHER_MODEL:-}"
+        LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5}"
       fi
       LC_HARNESS="${LAUNCHER_HARNESS:-claude-code}"
       ;;
@@ -662,10 +656,10 @@ launcher_parse() {
         ;;
       --model)
         launcher_need_value "$1" "${2:-}"
-        LC_MODEL="$2"; LC_CLAUDE_MODEL_DEFAULTED=0; LC_MODEL_CLI=1
+        LC_MODEL="$2"; LC_MODEL_CLI=1
         shift 2
         ;;
-      --model=*) LC_MODEL="${1#*=}"; LC_CLAUDE_MODEL_DEFAULTED=0; LC_MODEL_CLI=1; shift ;;
+      --model=*) LC_MODEL="${1#*=}"; LC_MODEL_CLI=1; shift ;;
       --effort)
         launcher_need_value "$1" "${2:-}"
         LC_EFFORT="$2"
@@ -730,9 +724,16 @@ launcher_parse() {
 }
 
 launcher_normalize_model() {
-  # Claude omits --model unless asked (interactive and driver). Short aliases
-  # normalize to roster identifiers when a model is provided.
-  case "$LC_PROVIDER:$LC_MODEL" in
+  # Short aliases normalize to roster identifiers. Claude Code ignores alias
+  # case, accepts a [1m] suffix, and runs opusplan's execution turns on Sonnet.
+  # Without a model Claude Code would resume a session on its saved one (#2643).
+  if [ "$LC_PROVIDER" = claude ] && [ -z "$LC_MODEL" ]; then
+    launcher_error "--model requires a nonempty value."
+    exit 2
+  fi
+  case "$LC_PROVIDER:${LC_MODEL,,}" in
+    claude:sonnet\[*|claude:opusplan*) LC_MODEL='claude-sonnet-5-5' ;;
+    claude:default) LC_MODEL='claude-opus-5-5' ;;
     claude:fable) LC_MODEL='claude-fable-5-1' ;;
     claude:fable-5) LC_MODEL='claude-fable-5' ;;
     claude:sonnet) LC_MODEL='claude-sonnet-5-5' ;;
@@ -1055,12 +1056,8 @@ launcher_validate_driver_certification() {
   [ "$LC_MODE" = "driver" ] || return 0
   [ "$LC_GOVERNOR" = "0" ] || return 0
   [ "${LC_CODEX_CTO:-0}" != 1 ] || return 0  # Verified against the catalog and profile by the CTO launcher.
-  # Claude may omit --model so the CLI keeps its current selection.
-  if [ "$LC_PROVIDER" = "claude" ] && [ -z "${LC_MODEL:-}" ]; then
-    return 0
-  fi
   case "$LC_PROVIDER:$LC_MODEL" in
-    claude:claude-opus-5-5|claude:claude-opus-5-5\[1m\]|claude:claude-fable-5-1|claude:claude-fable-5-2|claude:claude-sonnet-5-5|codex:gpt-6.2-sol|gemini:"$LC_GEMINI_DRIVER_MODEL"|muse:muse-wonder-full-1.0)
+    claude:claude-opus-5-5|claude:claude-opus-5-5\[1m\]|claude:claude-fable-5-1|claude:claude-fable-5-2|codex:gpt-6.2-sol|gemini:"$LC_GEMINI_DRIVER_MODEL"|muse:muse-wonder-full-1.0)
       return 0
       ;;
     *)
@@ -1515,7 +1512,7 @@ launcher_inject_driver_agent() {
     return 0
   fi
   if [ -z "$agent_type" ]; then
-    printf 'launcher: no driver_agent_type for lane %s in area_assignments.yaml; no named agent selected; using the launcher model or project settings (Sonnet 5.5)\n' "$LC_EPIC" >&2
+    printf 'launcher: no driver_agent_type for lane %s in area_assignments.yaml; no named agent selected; using the launcher model or project settings\n' "$LC_EPIC" >&2
     return 0
   fi
   LC_FORWARD_ARGS=(--agent "$agent_type" "${LC_FORWARD_ARGS[@]}")
@@ -1722,9 +1719,8 @@ launcher_claude_weekly_gate() {
 }
 
 # Claude weekly cap guard (operator policy, constants in code): every Claude
-# launch stops at 99% weekly used; only explicit CTO epics escalation admits Opus.
-# A defaulted Opus driver switches to Sonnet. The operator override bypasses only
-# the 99% stop. Unavailable telemetry warns and preserves model restrictions.
+# launch stops at 99% weekly used. The operator override bypasses only that stop.
+# Unavailable telemetry warns and allows the launch.
 launcher_claude_cap_guard() {
   [ "$LC_PROVIDER" = claude ] || return 0
   # Provider settings and fallback selectors can replace the admitted model.
@@ -1748,24 +1744,6 @@ launcher_claude_cap_guard() {
         ;;
     esac
   done
-  # The explicit CTO epics exception never bypasses the weekly usage stop.
-  case "$LC_MODEL" in
-    *opus*)
-      if [ "${LC_CLAUDE_MODEL_DEFAULTED:-0}" = 1 ] && [ "$LC_MODEL" = 'claude-opus-5-5[1m]' ]; then
-        printf 'launcher: Opus is blocked; driver default switched from Opus to claude-sonnet-5-5\n' >&2
-        LC_MODEL='claude-sonnet-5-5'
-      elif [ "${0##*/}" = start-claude-cto.sh ] \
-          && [ "$LC_MODE" = driver ] \
-          && [ "$(launcher_selector_lane "$LC_EPIC")" = epics ] \
-          && [ "${LC_MODEL_CLI:-0}" = 1 ] \
-          && [ "${LC_DRIVER_FORCE:-0}" = 0 ]; then
-        :
-      else
-        launcher_error "Opus is blocked by operator policy. Use --model sonnet."
-        exit 7
-      fi
-      ;;
-  esac
   local LC_CLAUDE_WEEKLY_PCT LC_CLAUDE_WEEKLY_STOP
   if ! launcher_claude_weekly_gate; then
     local handoff="" py

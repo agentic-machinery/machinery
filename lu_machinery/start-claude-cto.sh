@@ -18,16 +18,13 @@ if [ "${BASH_SOURCE[0]}" != "$PACKAGE_DIR/start-claude-cto.sh" ] || [ -L "${BASH
 fi
 source "$PACKAGE_DIR/lib/launcher_core.sh"
 
-# Explicit CLI Opus escalation is limited to this wrapper's epics driver lane.
 for arg in "$@"; do
   case "$arg" in
     --) break ;;
     --force) launcher_error "CTO launchers reject --force; run --help."; exit 2 ;;
     -h|--help)
-      # The supported host start (lu-start-cto) always passes --model claude-opus-5-5;
-      # without --model the cap guard keeps this wrapper on Sonnet (#12496).
       printf 'CTO defaults (these replace the generic driver defaults below): --epic epics --effort high;\n'
-      printf '  --model claude-sonnet-5-5 unless --model is given. lu-start-cto passes --model claude-opus-5-5.\n'
+      printf '  --model claude-opus-5-5 unless --model is given.\n'
       printf '  --force is refused. Runs only from the CTO workspace named by LC_WORKSPACE_ROOT.\n'
       printf '  Verifies deployed workspace policy before launch. Use agent_deploy --workspace for setup, upgrades or recovery.\n'
       ;;
@@ -38,6 +35,6 @@ done
 # the launcher refuse any other caller lane before side effects (#12553).
 LC_WRAPPER_FIXED_EPIC=epics
 LC_WRAPPER_LAUNCHER_ARGS=(--epic "$LC_WRAPPER_FIXED_EPIC")
-LAUNCHER_MODEL="${LAUNCHER_MODEL:-claude-sonnet-5-5}" \
+LAUNCHER_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5}" \
 LAUNCHER_EFFORT="${LAUNCHER_EFFORT:-high}" \
 launcher_main claude driver "$@"

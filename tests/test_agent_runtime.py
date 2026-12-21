@@ -4067,11 +4067,6 @@ def test_retired_native_claude_alias_is_refused_before_launch(monkeypatch):
     from lu_machinery.agent_runtime import runner
     from lu_machinery.review import model_catalog
 
-    retired_catalog = deepcopy(model_catalog.load_model_catalog())
-    retired_catalog["models"]["claude-sonnet-5-5"]["lifecycle"] = "retired"
-    retired_catalog["models"]["claude-sonnet-5-5"]["replaced_by"] = "claude-opus-5-5"
-    monkeypatch.setattr(model_catalog, "load_model_catalog", lambda *a, **k: retired_catalog)
-
     for agent_name in ("claude", "claude-infra", " CLAUDE ", "Claude-Infra"):
         for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
             with pytest.raises(ValueError, match="retired in the model catalog"):
@@ -4080,7 +4075,7 @@ def test_retired_native_claude_alias_is_refused_before_launch(monkeypatch):
     runner._refuse_retired_launch_model("claude", "opus", None)
 
     # Unresolvable alias fails closed when no family entry exists in the catalog.
-    empty_sonnet = deepcopy(retired_catalog)
+    empty_sonnet = deepcopy(model_catalog.load_model_catalog())
     empty_sonnet["models"] = {
         mid: spec for mid, spec in empty_sonnet["models"].items() if not mid.startswith("claude-sonnet-")
     }

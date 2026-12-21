@@ -58,7 +58,7 @@ def clean_selection(monkeypatch: pytest.MonkeyPatch, _launcher_parent_environmen
 @pytest.mark.parametrize("name", WRAPPERS)
 @pytest.mark.parametrize("case", ("default", "model", "effort", "environment", "precedence"))
 def test_cto_selection_and_dry_run(name: str, case: str, launch_with_usage) -> None:
-    model = "claude-sonnet-5-5" if name == WRAPPERS[0] else CURRENT_SOL
+    model = "claude-opus-5-5" if name == WRAPPERS[0] else CURRENT_SOL
     alternate = "claude-fable-5-1" if name == WRAPPERS[0] else model
     args: tuple[str, ...] = ()
     env: dict[str, str] = {}
@@ -232,7 +232,7 @@ def test_cto_epics_refusal_gates_execute_without_dry_run(
 
 @pytest.mark.parametrize(
     "name, model",
-    ((WRAPPERS[0], "claude-sonnet-5-5"), (WRAPPERS[0], "claude-opus-5-5[1m]"), (WRAPPERS[1], CURRENT_SOL)),
+    ((WRAPPERS[0], "claude-opus-5-5"), (WRAPPERS[0], "claude-opus-5-5[1m]"), (WRAPPERS[1], CURRENT_SOL)),
 )
 def test_scope_reentry_preserves_cto_defaults_and_explicit_opus(tmp_path: Path, name: str, model: str) -> None:
     root, env = _runtime_checkout(tmp_path)
@@ -243,7 +243,7 @@ def test_scope_reentry_preserves_cto_defaults_and_explicit_opus(tmp_path: Path, 
 launcher_load_rules_core() { printf 'REENTRY:%s|%s|%s|%s\\n' "${0##*/}" "$LC_EPIC" "$LC_MODEL" "$LC_EFFORT"; exit 0; }
 """
     )
-    args = ("--model", model) if "opus" in model else ()
+    args = ("--model", model) if "[1m]" in model else ()
     result = run_launcher(name, *args, root=root, dry_run=False, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"REENTRY:{name}|epics|{model}|high\n" in result.stdout

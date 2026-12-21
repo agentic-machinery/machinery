@@ -105,8 +105,8 @@ are the tie-breakers.
    constants — confirm current capability before relying on a specific string. Distinguish the
    MODEL from the HARNESS it rides in (see "Harness vs model" in `model-assignment.md`):
    hermes and opencode each host many models and add their own capabilities.
-   **Tiers:** authority (Opus 5.5 / GPT-6.3 Astra for advice and council; Sol 6.2 for hard coding, driving, reviews and bounded envelopes) · practical
-   (Terra/Sonnet/Flash-high) · heap (Luna and weaker with a complete Sol advisory envelope,
+   **Tiers:** authority (Opus 5.5 / GPT-6.3 Astra for advice, council and authoring complex or accountable code and content; Astra never reviews formally; Sol 6.2 for everyday coding, driving, reviews and bounded envelopes) · practical
+   (Terra/Hydrogen) · helper (Haiku: typed work only, #2643) · heap (Luna and weaker with a complete Sol advisory envelope,
    or the narrow #10919 driver-brief exception in item 4).
    **Kimi models are retired (OO-58, #11327). Do not dispatch them.**
 6. **Limits happen — handle them.** Providers rate-limit and quota out; that is normal
