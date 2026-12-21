@@ -559,11 +559,14 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
             if not isinstance(record.get("turn_lease_held_at"), str):
                 record["turn_lease_held_at"] = now()
             record.setdefault("turn_lease_released_at", None)
+        already_terminal = current is not None and current.get("status") in TERMINAL
         same_status = current is not None and current.get("status") == record.get("status")
-        _write_atomic(path, record, exclusive, emit_settlement=not (settlement_retry and same_status))
+        _write_atomic(path, record, exclusive, emit_settlement=not (settlement_retry and same_status),
+                      export_otlp=not already_terminal)
 
 
-def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement: bool = True) -> None:
+def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement: bool = True,
+                  export_otlp: bool = True) -> None:
     # A PID transfers the slot to the supervisor. Every terminal path releases it. The hold's admit time outlives
     # it as the record's admitted_at, whichever writer releases it (a healed orphan hold settles itself).
     if record.get("pid") is not None or record.get("status") not in ACTIVE:
@@ -597,10 +600,10 @@ def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement:
             pace_ledger.settle(path.parent, record)
         _record_summary_row(path, record, version)
         if emit_settlement:
-            _record_settlement_event(path, record)
+            _record_settlement_event(path, record, export_otlp=export_otlp)
 
 
-def _record_settlement_event(path: Path, record: dict) -> None:
+def _record_settlement_event(path: Path, record: dict, *, export_otlp: bool = True) -> None:
     """Append the settled record's ``telemetry-event.v2`` settlement event beside its task store; never raises.
 
     Ordinary terminal writes re-emit it so later supervisor evidence reaches readers. The hourly retry
@@ -611,7 +614,11 @@ def _record_settlement_event(path: Path, record: dict) -> None:
     try:
         from lu_machinery.telemetry import emit
 
-        emit.emit_settlement(record, path.parent.parent)
+        if export_otlp:
+            emit.emit_settlement(record, path.parent.parent)
+        else:
+            with emit.without_otlp_export():
+                emit.emit_settlement(record, path.parent.parent)
     except Exception as exc:
         logging.getLogger(__name__).warning("telemetry settlement event not written: %s", type(exc).__name__)
 
@@ -1116,9 +1123,10 @@ def publish_failed_record(record: dict, path: Path) -> None:
                           error=error or "TASK_RECORD_DAMAGED", finished_at=now())
             if record.get("worktree_disposition") != "removed":
                 record.update(worktree_disposition="retained", worktree_disposition_reason="task_record_damaged")
+            already_terminal = isinstance(current, dict) and current.get("status") in TERMINAL
             while True:
                 try:
-                    _write_atomic(path, record, exclusive=False)
+                    _write_atomic(path, record, exclusive=False, export_otlp=not already_terminal)
                     break
                 except TaskRecordTooLarge as exc:
                     # The supervisor uses these fields to identify the run and decide whether reaping is safe.

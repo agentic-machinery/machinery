@@ -8,6 +8,7 @@ writes the bounded, visibility-partitioned ``telemetry-event.v2`` log under
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import logging
 import math
@@ -15,7 +16,7 @@ import os
 import re
 import stat
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -237,6 +238,7 @@ _TIMEOUT_CODES = _WATCHDOG_TIMEOUT_CODES | {
     PROVIDER_RETRY_DEADLINE_TIMEOUT, "startup_gate_timeout",
 }
 _WORKTREE_LOCK_WAIT = re.compile(r"worktree lock for .+ still held by another process after [0-9.e+-]+s")
+_MAX_TRACE_RECORD_BYTES = 4 * 1024 * 1024
 _RUN_NONCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _UTC_TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+00:00\Z")
@@ -1174,6 +1176,23 @@ def _public_children(record: Mapping[str, Any], batch_state: Path) -> frozenset[
     return frozenset(public)
 
 
+# What building an export from a record can raise; ``otlp`` turns its own send failures into a result.
+_EXPORT_ERRORS = (ImportError, OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RuntimeError)
+_suppress_otlp_export: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_suppress_otlp_export", default=False,
+)
+
+
+@contextlib.contextmanager
+def without_otlp_export() -> Iterator[None]:
+    """Suppress OTLP task-span export during a subsequent settlement event write."""
+    token = _suppress_otlp_export.set(True)
+    try:
+        yield
+    finally:
+        _suppress_otlp_export.reset(token)
+
+
 def emit_settlement(record: Mapping[str, Any], batch_state: Path) -> str:
     """Write the settlement event of a terminal task record into ``batch_state``'s event log. Never raises."""
     try:
@@ -1181,7 +1200,20 @@ def emit_settlement(record: Mapping[str, Any], batch_state: Path) -> str:
     except Exception as exc:
         _logger.warning("telemetry settlement event not built: %s", type(exc).__name__)
         return "error"
-    return emit_v2(event, batch_state)
+    result = emit_v2(event, batch_state)
+    if not _suppress_otlp_export.get():
+        _export_task_spans(record)
+    return result
+
+
+def _export_task_spans(record: Mapping[str, Any]) -> None:
+    """Export the settled task's OTLP trace spans, with its tool usage, when export is on; never raises."""
+    try:
+        from lu_machinery.telemetry import otlp  # lazy-ok: urllib and the log reader load only when export runs
+
+        otlp.export_task(record, host_id=run_host_id(record) or _emitter_host_id())
+    except _EXPORT_ERRORS as exc:
+        _logger.debug("otlp task export failed: %s", type(exc).__name__)
 
 
 # --- Trace identity (Slice 3) --------------------------------------------------------------------------------------
@@ -1694,9 +1726,48 @@ def emit_v2(event: Mapping[str, Any], batch_state: Path | None = None, *,
     ``unique_key`` makes the write once-only (``append_event``)."""
     try:
         host_id = event.get("host_id")
-        return append_event(default_batch_state() if batch_state is None else batch_state,
-                            {**event, "host_id": host_id if valid_event_host_id(host_id) else _emitter_host_id()},
-                            unique_key=unique_key)
+        root = default_batch_state() if batch_state is None else batch_state
+        stamped = {**event, "host_id": host_id if valid_event_host_id(host_id) else _emitter_host_id()}
+        result = append_event(root, stamped, unique_key=unique_key)
     except Exception as exc:
         _logger.warning("telemetry %s event not written: %s", event.get("event_type"), type(exc).__name__)
         return "error"
+    if event.get("event_type") != SETTLEMENT_EVENT and result not in {"duplicate", "invalid"}:
+        _export_event_spans(stamped, root)  # the settlement's spans come from its record (``emit_settlement``)
+    return result
+
+
+def _export_event_spans(event: Mapping[str, Any], batch_state: Path) -> None:
+    """Export an event's OTLP spans when export is on; never raises.
+
+    A public ``review.round`` event withholds an inherited trace id (scope rule); the OTLP receiver is local, so its
+    span takes the trace from the review run's own record, bound by ``(task_id, run_nonce)``.
+    """
+    try:
+        from lu_machinery.telemetry import otlp  # lazy-ok: urllib and the log reader load only when export runs
+
+        if otlp.endpoint() is None:
+            return
+        if event.get("event_type") == REVIEW_EVENT and event.get("trace_id") is None:
+            trace = _task_trace(batch_state, event.get("task_id"), event.get("run_nonce"))
+            if trace is not None:
+                event = {**event, **trace}
+        otlp.export_event(event)
+    except _EXPORT_ERRORS as exc:
+        _logger.debug("otlp event export failed: %s", type(exc).__name__)
+
+
+def _task_trace(batch_state: Path, task_id: object, run_nonce: object) -> dict[str, str] | None:
+    """The trace of the task record ``batch_state/tasks/<task_id>.json`` when it is the run ``run_nonce``."""
+    if not (isinstance(task_id, str) and _TASK_ID.fullmatch(task_id) and isinstance(run_nonce, str)):
+        return None
+    path = batch_state / "tasks" / f"{task_id}.json"
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_TRACE_RECORD_BYTES + 1)
+        record = json_depth.loads(raw, max_depth=512) if len(raw) <= _MAX_TRACE_RECORD_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(record, Mapping) or record.get("run_nonce") != run_nonce:
+        return None
+    return trace_of(record)
