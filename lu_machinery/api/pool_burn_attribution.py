@@ -15,7 +15,9 @@ against an allowance, so a share is not a share of the percentage points.
 
 from __future__ import annotations
 
+import itertools
 import logging
+import math
 import os
 import re
 import threading
@@ -742,3 +744,40 @@ def metric_families(result: object, *, tasks: bool) -> Iterator[GaugeMetricFamil
         if row["last_hour_tokens"] is not None:
             hour.add_metric((*who, str(row["estimated"]).lower()), row["last_hour_tokens"])
     yield from (tokens, hour, usage)
+
+
+def attributed_costs(
+    history: list[tuple[float, float, float]], runs: Mapping[str, dict[str, Any]],
+) -> dict[str, float]:
+    """Allocate each disjoint meter interval once, by the tokens consumed inside it.
+
+    History contains (read time, remaining, reset). Like _last_hour without a session
+    trace, prorate a settled run's tokens by its overlap. Defer intervals with live or
+    unmeasured consumers. Exclude incomplete runs from training, including reset crossings.
+    A run spanning two intervals contributes to both denominators, even when incomplete.
+    """
+    if len(history) < 2:
+        return {}
+    totals: dict[str, float] = {}
+    incomplete = {key for key, run in runs.items()
+                  if run["start"] < history[0][0] or (run["end"] or math.inf) > history[-1][0]}
+    for (start, before, reset), (end, after, next_reset) in itertools.pairwise(history):
+        weights = {}
+        valid = end > start and before >= after and reset == next_reset
+        for key, run in runs.items():
+            stop = run["end"] or math.inf
+            overlap = min(stop, end) - max(run["start"], start)
+            if overlap <= 0:
+                continue
+            if run["tokens"] is None or run["end"] is None:
+                valid = False
+            weights[key] = (run["tokens"] or 0) * overlap / (stop - run["start"])
+        if not valid:
+            incomplete.update(weights)
+            continue
+        total = sum(weights.values())
+        if total > 0:
+            for key, weight in weights.items():
+                if weight > 0:
+                    totals[key] = totals.get(key, 0.0) + (before - after) * weight / total
+    return {key: value for key, value in totals.items() if key not in incomplete}

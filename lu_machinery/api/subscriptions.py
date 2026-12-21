@@ -708,8 +708,7 @@ def active_pool_ids() -> dict[str, str]:
     return {account: pool for account, pool in POOL_IDS.items() if account not in _AGY_B_ROWS}
 
 
-# A pool with headroom is ``cool`` however fast it burns (owner order, machinery #1936): running out
-# before the reset is a pace fact in ``pace_reason`` and ``runs_out_at``, never a reason to hold spend.
+# These are meter facts. Dispatcher pacing (#3103) applies the window budgets after the hard gates.
 POOL_STATUSES = ("cool", "near_cap", "unknown")
 POOL_TARGET_REASONS = ("reset", "plan", "plan_stale", "plan_invalid")
 POOL_TARGET_VERDICTS = ("behind", "on_target", "exhausted", "unknown")
@@ -1174,10 +1173,55 @@ def _account_watch_config(raw: Any) -> dict[str, bool]:
     return {"enabled": raw["enabled"]}
 
 
+def _pacing_config(raw: Any, credits: Mapping[str, Any]) -> dict[str, Any]:
+    """Reject partial policies and mistyped switches, including in private overlays."""
+    error = PaceConfigError("pace_config_invalid", field="pacing")
+    if not isinstance(raw, dict) or raw.keys() != {
+        "modes", "windows", "lead_seconds", "expected_children", "priority_reserve_pct", "situations",
+    }:
+        raise error
+    modes = raw["modes"]
+    if not isinstance(modes, dict) or any(
+        (pool not in POOL_IDS.values() and pool not in credits) or mode not in ("enforce", "shadow")
+        for pool, mode in modes.items()
+    ):
+        raise error
+    if (type(raw["lead_seconds"]) is not int or not 0 < raw["lead_seconds"] <= 18000
+            or type(raw["expected_children"]) is not int or not 0 <= raw["expected_children"] <= 100
+            or not _percent_in_range(raw["priority_reserve_pct"])):
+        raise error
+    windows = raw["windows"]
+    if not isinstance(windows, dict) or windows.keys() != {"weekly", "five_hour", "USD", "credits"}:
+        raise error
+    for bounds in windows.values():
+        if (not isinstance(bounds, dict) or bounds.keys() != {"floor", "cold", "ceiling", "burst", "uncertainty"}
+                or any(_number(value) is None for value in bounds.values())
+                or not 0 < bounds["floor"] <= bounds["cold"] <= bounds["ceiling"] <= bounds["burst"]
+                or bounds["uncertainty"] <= 0):
+            raise error
+    rows = raw["situations"]
+    if not isinstance(rows, dict) or not rows:
+        raise error
+    for key, row in rows.items():
+        if (not isinstance(key, str) or not key or not isinstance(row, dict)
+                or row.keys() != {"detector", "response", "owner", "test"}
+                or not all(isinstance(value, str) and value.strip() for value in row.values())
+                or row["response"] not in ("take more", "hold", "route to next in row",
+                                           "stop early with handoff", "mark unavailable")):
+            raise error
+    return raw
+
+
+def protected_balance(row: Mapping[str, Any], owner: float | None = None) -> float:
+    """One weekly floor for standby forecasts and dispatch, including a bound CTO reserve."""
+    return max(100.0 - credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT, _number(row.get("cto_reserve_pct")) or 0.0,
+               owner if owner is not None else (_number(row.get("owner_reserve_pct")) or 0.0))
+
+
 def parse_pace_config(data: Any) -> dict[str, Any]:
     """Validate pool decisions before an edited document becomes the last good version."""
     if (not isinstance(data, dict) or data.get("schema_version") != PACE_CONFIG_SCHEMA
-            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch"}):
+            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing"}):
         raise PaceConfigError("pace_config_invalid")
     # An absent or empty (null) section is an empty map; any other non-mapping value is invalid.
     subscriptions_raw = {} if data.get("subscription_pools") is None else data["subscription_pools"]
@@ -1207,6 +1251,7 @@ def parse_pace_config(data: Any) -> dict[str, Any]:
         # A bad display threshold withholds the warning without changing any routing model.
         "unspent_headroom": _headroom_thresholds(data.get("unspent_headroom")),
         "account_watch": _account_watch_config(data.get("account_watch")),
+        "pacing": _pacing_config(data["pacing"], credit_pools) if "pacing" in data else None,
     }
 
 
@@ -1386,6 +1431,7 @@ def credit_pool_status(
     if result["unmeasured"] or balance is None or read_at is None or renewal is None:
         return result
     result["balance"] = balance
+    result["meter_read_at"] = _iso(read_at)
     if balance == 0:
         result.update(status="near_cap", pace_reason="credit_used_up")
         return result
@@ -1544,8 +1590,7 @@ def pool_status(
     the rest belongs to the CTO seat until the reset). Each is ``near_cap``, the one
     status every automatic route refuses. An invalid or stale plan entry reads
     ``spend_allowed`` false and the pool keeps its own target; it closes nothing.
-    Burning faster than the reset or plan target never withholds spend (owner order,
-    machinery #1936).
+    The dispatcher uses the resulting target for its atomic pacing decision (#3103).
     """
     now = now or datetime.now(UTC)
     reading, weekly, pace = _dict(row.get("reading")), _dict(row.get("weekly")), _dict(row.get("pace"))
@@ -1585,6 +1630,7 @@ def pool_status(
         window_start_source=start_source, target_source=target_source, pace_deficit_pct_per_hour=None,
     )
     result.update(
+        meter_read_at=_iso(read_at) if read_at is not None else None,
         weekly_resets_at=weekly.get("resets_at"), target_at=target.isoformat().replace("+00:00", "Z") if target else None,
         # Full precision: the binding compares to the second (or finer), so a shown or exported
         # value must never round two different resets to the same instant.

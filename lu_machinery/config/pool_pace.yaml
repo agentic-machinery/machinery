@@ -163,3 +163,51 @@ credit_pools:
     unit: credits
     reading: plan_credits
     renewal_anchor: null
+
+# Admission (#3103). Override individual modes in the validated runtime overlay.
+# An omitted pool is shadow. Values are percentage points of the named window,
+# USD or plan credits respectively. Cold estimates are provisional during shadow.
+pacing:
+  modes:
+    "claude:a": shadow
+    "claude:b": shadow
+    "codex:a": shadow
+    "codex:b": shadow
+    "agy:gemini": shadow
+    "agy:gemini:b": shadow
+    "agy:claude_gpt": shadow
+    "agy:claude_gpt:b": shadow
+    grok: shadow
+    "claude:a:api_credit": shadow
+    "claude:b:api_credit": shadow
+    "codex:a:api_credit": shadow
+    "codex:b:api_credit": shadow
+    "codex:a:credits": shadow
+  windows:
+    weekly:    {floor: 0.05, cold: 0.5, ceiling: 3, burst: 6, uncertainty: 1}
+    five_hour: {floor: 0.5, cold: 3, ceiling: 20, burst: 30, uncertainty: 2}
+    USD:       {floor: 0.05, cold: 1, ceiling: 10, burst: 20, uncertainty: 1}
+    credits:   {floor: 1, cold: 10, ceiling: 100, burst: 200, uncertainty: 5}
+  lead_seconds: 1200
+  expected_children: 1
+  priority_reserve_pct: 1
+  # "hold" on pace means maintain the current rate. "take more" is bounded by the
+  # bucket and the existing concurrency caps. Only the router may select another seat.
+  situations:
+    P01: {detector: under pace with room, response: take more, owner: dispatch, test: test_refill_and_burst}
+    P02: {detector: on pace, response: hold, owner: dispatch, test: test_refill_and_burst}
+    P03: {detector: over pace, response: route to next in row, owner: router, test: test_toctou_double_admission}
+    P04_near: {detector: projected exhaustion inside lead time before reset, response: stop early with handoff, owner: account_watch, test: test_exhaustion_lead}
+    P04_distant: {detector: projected exhaustion beyond lead time before reset, response: hold, owner: dispatch, test: test_exhaustion_lead}
+    P05: {detector: at limit until reset, response: mark unavailable, owner: dispatch, test: test_five_hour_window_ignored}
+    P06: {detector: newly reset meter, response: take more, owner: dispatch, test: test_cold_reset_and_stale_recovery}
+    P07: {detector: stale or missing usage, response: hold, owner: dispatch, test: test_stale_telemetry_treated_as_headroom}
+    P08: {detector: five-hour full with weekly room, response: hold, owner: dispatch, test: test_five_hour_window_ignored}
+    W09: {detector: demand exceeds capacity, response: hold, owner: scheduler, test: test_priority_and_protected_balance}
+    W10: {detector: spare allowance and eligible backlog, response: take more, owner: account_watch, test: test_refill_and_burst}
+    W11: {detector: only qualified seat cannot fit, response: hold, owner: router, test: test_pinned_dispatch_hold}
+    W12: {detector: coordinator and expected children, response: hold, owner: dispatch, test: test_child_reserve_transfer}
+    S13: {detector: measured cost exceeds reservation, response: hold, owner: dispatch, test: test_double_counted_overlap}
+    S14: {detector: pool or model unhealthy, response: route to next in row, owner: router, test: test_pinned_dispatch_hold}
+    S15: {detector: extra credit balance or early target, response: take more, owner: dispatch, test: test_credit_targets}
+    S16: {detector: bound owner override with expiry, response: take more, owner: subscriptions, test: test_expiring_plan}

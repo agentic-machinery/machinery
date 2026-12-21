@@ -143,6 +143,15 @@ def _meter_budget(spec, *, placed=False):
     return meter, budget, budget_error
 
 
+def pace_decision(spec, hold, *, budget=None, budget_error=None, review=False, preview=False, retry=False):
+    """Reuse the locked evaluation's snapshot, fetching only for otherwise unmetered modes."""
+    from lu_machinery.dispatcher import allowance_pacing, pool_selector
+
+    if budget is None and budget_error is None:
+        budget, _ = _monitor_json(pool_selector.read_budget)
+    return allowance_pacing.decide(store.tasks_dir(), spec, hold, budget, review=review, preview=preview, retry=retry)
+
+
 def evaluate(
     mode,
     *,
@@ -1241,6 +1250,20 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                 != (decision.admitted, decision.meter_telemetry, decision.meter_effective_cap,
                     decision.thresholds.max_live_write_workers if decision.thresholds is not None else None)):
             report(locked, force_reason=force_reason)
+        # The host slot is published. Never wait for Monitor or the ledger under the capacity lock.
+        if spec is not None and hold is not None:
+            pace = pace_decision(spec, hold, budget=budget, budget_error=budget_error, review=review)
+            hold["admission"]["pacing"] = pace
+            if pace["mode"] == "enforce" and not pace["admit"]:
+                raise Refused(f"allowance pacing: {pace['reason']}; retry when the pool has room", 3,
+                              admission_record=hold["admission"], refusal_reason=RefusalReason.SUBSCRIPTION_CAPACITY)
+            # A crash during worktree creation must leave the same decision as the full record.
+            with task_state_lock(path):
+                current_hold = store.read(task_id, hold["run_nonce"])
+                if not current_hold or current_hold.get("admission_hold") != hold["admission_hold"]:
+                    raise Refused("allowance pacing: admission hold changed", 3)
+                current_hold["admission"] = hold["admission"]
+                store._write(path, current_hold)
         yield hold
     finally:
         # Read before anything else here can fail: missing progress means a supervisor may have started.
@@ -1252,6 +1275,10 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         try:
             if hold is not None:
                 unused = _discard_unused_hold(task_id, hold["run_nonce"])
+                if unused and "pacing" in hold.get("admission", {}):
+                    from lu_machinery.dispatcher import pace_ledger
+
+                    pace_ledger.settle(store.tasks_dir(), hold, unused=True)
                 if unused and not placed:
                     refresh_after_settlement(task_id, hold["run_nonce"], unused=True, thresholds=decision.thresholds)
                 unclaimed = unused or unclaimed

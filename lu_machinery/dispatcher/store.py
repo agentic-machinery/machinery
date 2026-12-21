@@ -591,6 +591,10 @@ def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement:
     finally:
         Path(name).unlink(missing_ok=True)
     if record.get("status") not in ACTIVE:
+        if record.get("status") in TERMINAL and isinstance(record.get("admission"), dict) and "pacing" in record["admission"]:
+            from lu_machinery.dispatcher import pace_ledger
+
+            pace_ledger.settle(path.parent, record)
         _record_summary_row(path, record, version)
         if emit_settlement:
             _record_settlement_event(path, record)
