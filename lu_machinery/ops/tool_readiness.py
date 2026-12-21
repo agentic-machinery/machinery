@@ -768,7 +768,7 @@ def _publish(recipient: str, body: str, key: str) -> bool:
         with open_authority_service() as service:
             service.publish_message(sender="dispatcher", body=body, recipients=[recipient], idempotency_key=key,
                                     provenance={"Source": "tool-readiness", "Agent": "dispatcher", "Via": "fleet-comms"})
-    except Exception as exc:  # whatever stopped the message, its case stays unnotified and is sent again
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:  # whatever stopped the message, its case stays unnotified and is sent again
         print(f"tool readiness: the owner was not told ({type(exc).__name__}); the next run tries again", file=sys.stderr)
         return False
     return True

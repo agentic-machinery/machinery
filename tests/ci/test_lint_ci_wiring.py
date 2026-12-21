@@ -176,7 +176,7 @@ def _plant_repo_tree(tmp_path: Path) -> Path:
     )
     (tree / "tests" / "test_date_bomb.py").write_text(
         "def test_window() -> None:\n"
-        '    url = "/api/telemetry/v1/process-report?until=2026-12-14T00:00:00Z"\n'
+        '    url = "/api/telemetry/v1/process-report?until=2026-12-14T00:00:00Z"\n'  # allow-fixed-date: planted fixture written into temp repo for lint_test_dates proof
         "    assert url\n",
         encoding="utf-8",
     )
