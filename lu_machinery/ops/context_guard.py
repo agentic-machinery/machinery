@@ -56,6 +56,15 @@ what tmux reported; a socket file gone while tmux servers still run is named as
 the recoverable case (SIGUSR1 to that server recreates it). The guard itself
 never signals or starts anything for a missing session.
 
+For the lead Claude lane (including when the CTO user service owns restarts),
+the guard also tracks unread ``claude-cto`` Fleet Comms mail and idle pane
+state under ``state[session]["inbox_wake"]`` (#3091 AC-02). When ``claude-cto``
+has unread mail while the lead Claude pane is idle on two consecutive ticks,
+and no human is active, the guard re-checks the pane snapshot and idle state
+and types one ``INBOX WAKE`` line at most once per 15 minutes. Unreadable mail
+or tmux telemetry fails closed without typing, and no handoff, exit, respawn or
+owner alert is triggered by this path.
+
 ``HANDOFF-DONE`` counts only as a standalone response line, never as the echo
 of the guard's own prompt. ``ctx_pct`` is logged on every tick in both phases.
 No input is typed while a human typed into that tmux session within
@@ -168,6 +177,13 @@ HANDOFF_REQUEST = ALERT
 # A lead lane (the CTO) whose session is missing alerts claude-cto after this long, then hourly.
 LEAD_MISSING_ALERT_SECONDS = 900
 LEAD_MISSING_REALERT_SECONDS = 3600
+# Lead Claude inbox-wake backstop (#3091 AC-02): type one wake line after two consecutive idle ticks
+# with unread mail for claude-cto, at most once per 15 minutes, recorded in guard state.
+CTO_INBOX_RECIPIENT = "claude-cto"
+INBOX_WAKE_TICKS = 2
+INBOX_WAKE_COOLDOWN_SECONDS = 900
+INBOX_WAKE_STALE_TICK_SECONDS = 900
+INBOX_WAKE_PREFIX = "INBOX WAKE"
 # tmux names its socket when it cannot reach a server: a stale socket file, or none at all.
 # The whole line is the path (it may hold spaces); tmux appends strerror in parentheses to the second form.
 TMUX_SOCKET_ERROR_RE = re.compile(r"^(?:no server running on (.+)|error connecting to (.+) \([^()]*\))$", re.MULTILINE)
@@ -621,10 +637,17 @@ class Tmux:
                 return f"input {int(now - int(activity))}s ago"
         return None
 
-    def type_into(self, target: str, text: str) -> None:
-        self.tmux("send-keys", "-t", target, "-l", text)
+    def type_into(self, target: str, text: str) -> bool:
+        typed = self.tmux("send-keys", "-t", target, "-l", text)
+        if typed.returncode != 0:
+            return False
         self.sleep(1)
-        self.tmux("send-keys", "-t", target, "Enter")
+        entered = self.tmux("send-keys", "-t", target, "Enter")
+        return entered.returncode == 0
+
+
+def _unknown_unread(_recipient: str) -> int | None:
+    return None
 
 
 @dataclass
@@ -635,6 +658,7 @@ class Guard:
     log: Callable[[str], None]
     send: Callable[[str, str, str, str], None]  # (recipient, body, key, kind)
     handoff_posted: Callable[[str, str], bool]
+    unread_count: Callable[[str], int | None] = _unknown_unread
     local: dict[str, dict[str, Any]] = field(default_factory=dict)
     now: Callable[[], dt.datetime] = utcnow
     # Saves the whole state; the forced relaunch calls it before the stop, so the scope it is about to end
@@ -864,8 +888,14 @@ class Guard:
     def tick(self, lane: Lane, st: dict[str, Any]) -> None:
         if lane.restart_owner == "keeper":
             # Keep the legacy registry spelling. Only the service restarts the CTO.
+            existing = st.get(lane.session)
+            saved_wake = existing.get("inbox_wake") if isinstance(existing, dict) else None
             st.pop(lane.session, None)
             self.log(f"{lane.name}: restart owned by {'service' if lane.session == 'cto' else 'keeper'}")
+            if lane.lead and lane.kind == "claude":
+                if isinstance(saved_wake, dict):
+                    st[lane.session] = {"inbox_wake": saved_wake}
+                self._lead_inbox_wake(lane, st)
             return
         s = st.setdefault(lane.session, {"phase": "watch"})
         s.setdefault("watch_since", iso(self.now()))
@@ -874,6 +904,8 @@ class Guard:
             self.log(f"{lane.name} {s['phase']}: tmux session {lane.session} missing")
             if lane.lead:
                 self._lead_missing_alert(lane, s, error)
+                if lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
+                    self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
             return
         s.pop("missing_since", None)
         s.pop("missing_alerted", None)
@@ -883,10 +915,217 @@ class Guard:
             snap = self.tmux.snapshot(lane.target, AGENT_COMMANDS[lane.kind])
             if s["phase"] == "watch":
                 self._watch(lane, st, s, text, pct, snap)
+                if lane.lead and lane.kind == "claude":
+                    if s["phase"] == "watch" and st.get(lane.session) is s:
+                        self._lead_inbox_wake(lane, st, text=text, snap=snap)
+                    elif isinstance(s.get("inbox_wake"), dict):
+                        self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
             else:
+                if lane.lead and lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
+                    self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
                 self._handoff(lane, st, s, text, pct, snap)
         except TelemetryUnavailable as exc:
             self.log(f"{lane.name} {s['phase']}: telemetry unavailable ({exc}); no input or respawn, retry next tick")
+
+    def _safe_seconds_since(self, value: object) -> float | None:
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            return (self.now() - parse_iso(value)).total_seconds()
+        except ValueError:
+            return None
+
+    def _claude_wake_idle(self, text: str) -> bool:
+        """True when a Claude pane shows content and is neither busy nor displaying an exit dialog."""
+        tail = "\n".join(text.splitlines()[-8:])
+        return (
+            bool(tail.strip())
+            and CLAUDE_BUSY_RE.search(tail) is None
+            and not any(marker in tail for marker in EXIT_DIALOG)
+        )
+
+    @staticmethod
+    def _inbox_wake_line(unread: int, stamp: str) -> str:
+        noun = "message" if unread == 1 else "messages"
+        return (
+            f"{INBOX_WAKE_PREFIX} ({stamp}): {CTO_INBOX_RECIPIENT} has {unread} unread Fleet Comms {noun}; "
+            f"drain your {CTO_INBOX_RECIPIENT} inbox and re-arm seat-wait."
+        )
+
+    @staticmethod
+    def _reset_inbox_wake_streak(
+        wake: dict[str, Any],
+        *,
+        stamp: str,
+        unread: int | None,
+        idle: bool | None,
+        pane_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> None:
+        raw_count = wake.get("wake_count")
+        wake_count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
+        wake.update(
+            checked_at=stamp,
+            recipient=CTO_INBOX_RECIPIENT,
+            unread_count=unread,
+            idle=idle,
+            idle_with_unread_since=None,
+            idle_with_unread_ticks=0,
+            pane_id=pane_id,
+            agent_id=agent_id,
+            wake_count=wake_count,
+        )
+        wake.setdefault("last_wake_at", None)
+
+    def _lead_inbox_wake(
+        self,
+        lane: Lane,
+        st: dict[str, Any],
+        *,
+        text: str | None = None,
+        snap: PaneSnapshot | None = None,
+    ) -> None:
+        """Type one wake line into an idle lead Claude pane after two ticks with unread CTO mail (#3091 AC-02)."""
+        stamp = iso(self.now())
+        slot = st.get(lane.session)
+        if not isinstance(slot, dict):
+            slot = {}
+            st[lane.session] = slot
+        wake = slot.get("inbox_wake")
+        if not isinstance(wake, dict):
+            wake = {}
+            slot["inbox_wake"] = wake
+        prev_checked_at = wake.get("checked_at")
+
+        try:
+            unread = self.unread_count(CTO_INBOX_RECIPIENT)
+        except Exception as exc:  # fail closed: unknown inbox never wakes
+            self.log(f"{lane.name} inbox-wake: unread count error ({type(exc).__name__}); no input")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=None, idle=None)
+            return
+        if type(unread) is not int or unread < 0:
+            self.log(f"{lane.name} inbox-wake: unread count unknown; no input")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=None, idle=None)
+            return
+        if unread == 0:
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=0, idle=None)
+            return
+
+        if text is None or snap is None:
+            try:
+                present, _error = self.tmux.has_session(lane.session)
+                if not present:
+                    self.log(f"{lane.name} inbox-wake: tmux session {lane.session} missing (unread={unread})")
+                    self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                    return
+                text = self.tmux.capture(lane.target)
+                snap = self.tmux.snapshot(lane.target, AGENT_COMMANDS[lane.kind])
+            except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+                self.log(f"{lane.name} inbox-wake: telemetry unavailable ({exc}); no input")
+                self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                return
+
+        if snap.agent is None:
+            self.log(f"{lane.name} inbox-wake: no claude agent in session {lane.session} (unread={unread}); no input")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None, pane_id=snap.pane, agent_id=None)
+            return
+
+        if not self._claude_wake_idle(text):
+            self.log(f"{lane.name} inbox-wake: pane busy (unread={unread}); streak reset")
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            return
+
+        prev_checked_age = self._safe_seconds_since(prev_checked_at)
+        prev_since = wake.get("idle_with_unread_since")
+        prev_since_age = self._safe_seconds_since(prev_since)
+        raw_ticks = wake.get("idle_with_unread_ticks")
+        prev_ticks = raw_ticks if type(raw_ticks) is int and raw_ticks >= 1 else 0
+        same_session = (wake.get("pane_id"), wake.get("agent_id")) == (snap.pane, snap.agent)
+        consecutive = (
+            same_session
+            and prev_ticks >= 1
+            and isinstance(prev_since, str)
+            and prev_since_age is not None
+            and prev_since_age >= 0
+            and prev_checked_age is not None
+            and 0 <= prev_checked_age <= INBOX_WAKE_STALE_TICK_SECONDS
+        )
+        since = prev_since if consecutive else stamp
+        ticks = prev_ticks + 1 if consecutive else 1
+        raw_count = wake.get("wake_count")
+        wake_count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
+        wake.update(
+            checked_at=stamp,
+            recipient=CTO_INBOX_RECIPIENT,
+            unread_count=unread,
+            idle=True,
+            idle_with_unread_since=since,
+            idle_with_unread_ticks=ticks,
+            pane_id=snap.pane,
+            agent_id=snap.agent,
+            wake_count=wake_count,
+        )
+        wake.setdefault("last_wake_at", None)
+
+        if ticks < INBOX_WAKE_TICKS:
+            self.log(
+                f"{lane.name} inbox-wake: idle with {unread} unread (tick {ticks}/{INBOX_WAKE_TICKS}); "
+                "waiting for confirmation tick"
+            )
+            return
+
+        last_wake_at = wake.get("last_wake_at")
+        if last_wake_at is not None:
+            since_wake = self._safe_seconds_since(last_wake_at)
+            if since_wake is None:
+                self.log(f"{lane.name} inbox-wake: unreadable last_wake_at; no input")
+                return
+            if since_wake < INBOX_WAKE_COOLDOWN_SECONDS:
+                remaining = int(max(0, INBOX_WAKE_COOLDOWN_SECONDS - since_wake))
+                self.log(
+                    f"{lane.name} inbox-wake: idle with {unread} unread (tick {ticks}, since {since}); "
+                    f"cooldown active ({remaining}s left)"
+                )
+                return
+
+        if self._human(lane):
+            return
+
+        try:
+            if not self._unchanged(lane, snap, "inbox-wake", None):
+                self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                return
+            fresh_text = self.tmux.capture(lane.target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            self.log(f"{lane.name} inbox-wake: re-check unavailable ({exc}); no input")
+            return
+        if not self._claude_wake_idle(fresh_text):
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            self.log(f"{lane.name} inbox-wake: pane became busy before wake; streak reset")
+            return
+
+        line = self._inbox_wake_line(unread, stamp)
+        try:
+            sent = self.tmux.type_into(lane.target, line)
+        except (subprocess.SubprocessError, OSError) as exc:
+            self.log(f"{lane.name} inbox-wake: send-keys failed ({type(exc).__name__}); will retry next tick")
+            return
+        if not sent:
+            self.log(f"{lane.name} inbox-wake: send-keys returned non-zero; will retry next tick")
+            return
+
+        wake["last_wake_at"] = stamp
+        wake["wake_count"] = wake_count + 1
+        wake["last_wake_unread"] = unread
+        self.checkpoint(st)
+        self.log(
+            f"{lane.name} inbox-wake: typed wake line (unread={unread}, ticks={ticks}, since={since}, "
+            f"wakes={wake['wake_count']})"
+        )
 
     def _lead_missing_alert(self, lane: Lane, s: dict[str, Any], error: str) -> None:
         """Alert claude-cto once a lead lane's session is missing for 15 minutes, then hourly.
@@ -1586,6 +1825,28 @@ def comms_reader(db: Path | None, log: Callable[[str], None]) -> Callable[[str, 
     return handoff_posted
 
 
+def unread_reader(plane_root: Path | None, log: Callable[[str], None]) -> Callable[[str], int | None]:
+    """Read-only count of open unread Fleet Comms deliveries for ``recipient``, or None when unknown."""
+
+    def unread_count(recipient: str) -> int | None:
+        if plane_root is None:
+            return None
+        try:
+            from lu_machinery.fleet_comms.authority import pending_delivery_snapshot
+
+            snap = pending_delivery_snapshot(recipient, root=plane_root, limit=1)
+        except Exception as exc:
+            log(f"unread count error {type(exc).__name__}: {exc}")
+            return None
+        if snap.get("probe") != "ok":
+            log(f"unread count unknown ({snap.get('reason') or 'unknown'})")
+            return None
+        count = snap.get("count")
+        return count if type(count) is int and count >= 0 else None
+
+    return unread_count
+
+
 def fleet_sender(identity: str, log: Callable[[str], None]) -> Callable[[str, str, str, str], None]:
     """Publish one guard message as ``identity``; ``kind`` is ``HANDOFF_REQUEST`` or ``ALERT``."""
 
@@ -1700,13 +1961,15 @@ def main(argv: list[str] | None = None) -> int:
             log("skipped: another tick holds the lock")
             return 0
         state = load_state(state_path)
+        db = comms_db(log)
         guard = Guard(
             registry=registry,
             repo_root=repo,
             tmux=Tmux(),
             log=log,
             send=fleet_sender(registry.guard_sender, log),
-            handoff_posted=comms_reader(comms_db(log), log),
+            handoff_posted=comms_reader(db, log),
+            unread_count=unread_reader(db.parent if db is not None else None, log),
             local=local,
             checkpoint=lambda current: save_state(state_path, current),
         )

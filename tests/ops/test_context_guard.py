@@ -158,6 +158,7 @@ class Harness:
         self.sent: list[tuple[str, str]] = []
         self.kinds: list[tuple[str, str, str]] = []  # (recipient, key, kind) per send
         self.posted: dict[str, str] = {}  # sender -> created_at of a HANDOFF-DONE post
+        self.unread: int | None = 0
         self.state: dict = {}
         self.proc_root = tmp_path / "proc"
         self.rollouts = tmp_path / "rollouts"
@@ -180,6 +181,7 @@ class Harness:
             log=self.logs.append,
             send=self.send,
             handoff_posted=lambda sender, since: sender in self.posted and self.posted[sender] >= since,
+            unread_count=lambda _recipient: self.unread,
             now=lambda: self.moment,
         )
         self.guard.tmux.proc_root = self.proc_root
@@ -256,7 +258,8 @@ def test_context_guard_never_touches_service_owned_cto(tmp_path: Path, provider:
     h.guard.registry = load_registry()
     h.state["cto"] = {"phase": "handoff", "compactions": 8}
     h.tick("cto")
-    assert "cto" not in h.state
+    assert set(h.state.get("cto", {})) <= {"inbox_wake"}
+    assert cg.sessions_in_handoff(h.state) == []
     assert h.fake.targets() == [] and h.sent == []
 
 
@@ -1888,3 +1891,252 @@ def test_truncated_utf8_in_claude_transcript_does_not_abort_guard_handoff(tmp_pa
     assert h.state["infra-muse"]["phase"] == "handoff"
     assert len(h.fake.typed("infra-muse")) == 1
     assert h.fake.typed("infra-muse")[0].startswith("HANDOFF NOW")
+
+
+# ---- lead Claude inbox-wake backstop (#3091 AC-02) ---------------------------------
+def test_lead_claude_inbox_wake_types_after_two_idle_ticks_and_rate_limits_to_15_minutes(tmp_path: Path) -> None:
+    """Defect class: idle service-owned Claude CTO sits with unread mail unwoken, wakes on one tick, or spams inside 15 minutes."""
+    state_path = tmp_path / "state.json"
+    h = Harness(tmp_path, cto=claude_pane(25))
+    h.guard.registry = load_registry()  # service-owned lead Claude CTO lane
+    h.guard.checkpoint = lambda current: cg.save_state(state_path, current)
+    h.unread = 3
+
+    # Tick 1 (12:00): first idle tick with unread mail records state and does not type yet.
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert h.sent == []
+    wake = h.state["cto"]["inbox_wake"]
+    assert wake["recipient"] == "claude-cto"
+    assert wake["unread_count"] == 3
+    assert wake["idle"] is True
+    assert wake["idle_with_unread_since"] == "2026-10-16T12:00:00Z"
+    assert wake["idle_with_unread_ticks"] == 1
+    assert wake["last_wake_at"] is None
+    assert wake["wake_count"] == 0
+
+    # Tick 2 (12:05): second consecutive idle tick with unread mail types one wake line and checkpoints it.
+    h.advance(5)
+    h.tick("cto")
+    typed = h.fake.typed("cto")
+    assert len(typed) == 1
+    assert "\n" not in typed[0]
+    assert typed[0].startswith("INBOX WAKE (2026-10-16T12:05:00Z):")
+    assert "3 unread" in typed[0] and "seat-wait" in typed[0]
+    assert cg.done_lines(typed[0]) == 0 and "HANDOFF NOW" not in typed[0]
+    assert h.sent == []
+    wake = h.state["cto"]["inbox_wake"]
+    assert wake["idle_with_unread_since"] == "2026-10-16T12:00:00Z"
+    assert wake["idle_with_unread_ticks"] == 2
+    assert wake["last_wake_at"] == "2026-10-16T12:05:00Z"
+    assert wake["wake_count"] == 1
+    assert wake["last_wake_unread"] == 3
+    assert cg.load_state(state_path)["cto"]["inbox_wake"]["last_wake_at"] == "2026-10-16T12:05:00Z"
+
+    # Ticks 3 & 4 (12:10, 12:15): cooldown holds under 15 minutes while preserving idle_with_unread_since for #3112.
+    h.advance(5)
+    h.tick("cto")
+    h.advance(5)
+    h.tick("cto")
+    assert len(h.fake.typed("cto")) == 1
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_since"] == "2026-10-16T12:00:00Z"
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 4
+
+    # Tick 5 (12:20): 15 minutes after 12:05 wake -> types one more wake line; since stays 12:00 (20 min idle).
+    h.advance(5)
+    h.tick("cto")
+    assert len(h.fake.typed("cto")) == 2
+    assert h.state["cto"]["inbox_wake"]["last_wake_at"] == "2026-10-16T12:20:00Z"
+    assert h.state["cto"]["inbox_wake"]["wake_count"] == 2
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_since"] == "2026-10-16T12:00:00Z"
+
+    # Tick 6 (12:25): inbox drained -> streak resets, last_wake_at stays so rapid re-arrival still respects 15m cooldown.
+    h.unread = 0
+    h.advance(5)
+    h.tick("cto")
+    assert h.state["cto"]["inbox_wake"]["unread_count"] == 0
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_since"] is None
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+    assert h.state["cto"]["inbox_wake"]["last_wake_at"] == "2026-10-16T12:20:00Z"
+
+    # Mail returns at 12:26 and 12:31 (11 min after 12:20 wake): two idle ticks still respect the 15m cooldown.
+    h.unread = 1
+    h.advance(1)
+    h.tick("cto")
+    h.advance(5)
+    h.tick("cto")
+    assert len(h.fake.typed("cto")) == 2
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 2
+    assert cg.sessions_in_handoff(h.state) == []
+
+
+def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_restart(tmp_path: Path) -> None:
+    """Defect class: inbox wake interrupts a busy turn, exit dialog, empty pane, Codex CTO, non-lead lane, handoff, or new session."""
+    for sub in ("nonlead", "codex", "busy", "handoff"):
+        (tmp_path / sub).mkdir()
+
+    # Non-lead Claude lane is never woken or tracked for CTO inbox wake.
+    h_nonlead = Harness(tmp_path / "nonlead", **{"infra-muse": claude_pane(20)})
+    h_nonlead.unread = 4
+    h_nonlead.tick("infra-muse")
+    h_nonlead.advance(5)
+    h_nonlead.tick("infra-muse")
+    assert h_nonlead.fake.typed("infra-muse") == []
+    assert "inbox_wake" not in h_nonlead.state["infra-muse"]
+
+    # Service-owned CTO running Codex has no claude process -> never woken.
+    h_codex = Harness(tmp_path / "codex", cto=codex_pane(20))
+    h_codex.guard.registry = load_registry()
+    h_codex.unread = 4
+    h_codex.tick("cto")
+    h_codex.advance(5)
+    h_codex.tick("cto")
+    assert h_codex.fake.typed("cto") == []
+    assert h_codex.state["cto"]["inbox_wake"]["idle"] is None
+    assert h_codex.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+
+    # Lead Claude lane already in handoff phase (legacy lane-tools mode) is never woken with INBOX WAKE.
+    h_handoff = Harness(tmp_path / "handoff", cto=claude_pane(75))
+    h_handoff.unread = 4
+    h_handoff.tick("cto")
+    assert h_handoff.state["cto"]["phase"] == "handoff"
+    h_handoff.advance(5)
+    h_handoff.tick("cto")
+    assert not any(line.startswith("INBOX WAKE") for line in h_handoff.fake.typed("cto"))
+
+    # Busy pane, exit dialog, and empty pane reset the streak and never wake.
+    h = Harness(tmp_path / "busy", cto=claude_pane(20))
+    h.guard.registry = load_registry()
+    h.unread = 2
+    h.tick("cto")
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
+    for pane_text in (
+        claude_text(20, busy=True),
+        claude_text(20, "1. Exit and stop tasks", "2. Move to background and exit"),
+        "   \n\n",
+    ):
+        h.pane("cto").text = pane_text
+        h.advance(5)
+        h.tick("cto")
+        assert h.state["cto"]["inbox_wake"]["idle"] is False
+        assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+        h.pane("cto").text = claude_text(20)
+        h.advance(5)
+        h.tick("cto")
+        assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
+    assert h.fake.typed("cto") == []
+
+    # Restarted Claude process (new agent_pid) starts a fresh tick 1 instead of inheriting the predecessor's tick 1.
+    h.pane("cto").agent_pid = "999"
+    h.advance(5)
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
+
+    # Stale gap (> 15 min without a tick) is not consecutive and starts a fresh tick 1.
+    h.advance(20)
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
+
+
+def test_lead_claude_inbox_wake_fails_closed_on_unknown_human_race_and_send_failure(tmp_path: Path) -> None:
+    """Defect class: inbox wake types on unknown unread/tmux state, active human, busy re-check race, or records failed send-keys."""
+    h = Harness(tmp_path, cto=claude_pane(20))
+    h.guard.registry = load_registry()
+
+    # Unknown unread count fails closed without touching tmux.
+    h.unread = None
+    h.tick("cto")
+    assert h.fake.targets() == []
+    assert h.state["cto"]["inbox_wake"]["unread_count"] is None
+
+    # Tick 1 idle with unread mail, then tick 2 with a human active defers without losing idle_with_unread_since.
+    h.unread = 2
+    h.advance(5)
+    h.tick("cto")
+    since = h.state["cto"]["inbox_wake"]["idle_with_unread_since"]
+    h.advance(5)
+    h.fake.clients = [("cto", int(h.moment.timestamp()) - 10)]
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_since"] == since
+
+    # Human leaves, but pane turns busy between initial capture and re-check -> no wake, streak reset.
+    h.fake.clients = []
+    captures = 0
+    real_run = h.fake.run
+
+    def busy_on_recheck(argv: list[str]) -> subprocess.CompletedProcess:
+        nonlocal captures
+        if argv[:2] == ["tmux", "capture-pane"]:
+            captures += 1
+            if captures == 2:
+                return subprocess.CompletedProcess(argv, 0, claude_text(20, busy=True), "")
+        return real_run(argv)
+
+    h.guard.tmux.run = busy_on_recheck
+    h.advance(5)
+    h.tick("cto")
+    assert h.fake.typed("cto") == []
+    assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
+
+    # Restore runner; send-keys failure must not record last_wake_at or increment wake_count.
+    h.guard.tmux.run = real_run
+    h.advance(5)
+    h.tick("cto")  # tick 1
+    h.fake.override["send-keys"] = subprocess.CompletedProcess([], 1, "", "can't find session: cto")
+    h.advance(5)
+    h.tick("cto")  # tick 2 -> send-keys fails
+    assert h.state["cto"]["inbox_wake"]["last_wake_at"] is None
+    assert h.state["cto"]["inbox_wake"]["wake_count"] == 0
+    del h.fake.override["send-keys"]
+
+    # Corrupted last_wake_at in state fails closed instead of crashing or spamming.
+    h.state["cto"]["inbox_wake"]["last_wake_at"] = "not-an-iso-timestamp"
+    h.advance(5)
+    h.tick("cto")
+    assert h.state["cto"]["inbox_wake"]["wake_count"] == 0
+    assert any("unreadable last_wake_at" in line for line in h.logs)
+
+
+def test_unread_reader_reads_authority_plane_and_fails_closed_on_missing_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: unread_reader misreports an unreadable Fleet Comms store as zero or misreads pending_delivery_snapshot."""
+    from lu_machinery.fleet_comms import authority
+
+    logs: list[str] = []
+    assert cg.unread_reader(None, logs.append)("claude-cto") is None
+    assert cg.unread_reader(tmp_path / "missing-plane", logs.append)("claude-cto") is None
+    assert any("unread count unknown" in line for line in logs)
+
+    # Real SQLite authority plane end-to-end: empty -> 0, published delivery -> 1, acknowledged -> 0.
+    plane = tmp_path / "fleet-plane"
+    with authority.AuthorityService(root=plane) as service:
+        assert cg.unread_reader(plane, logs.append)("claude-cto") == 0
+        service.publish_message(
+            sender="claude-infra",
+            recipients=("claude-cto",),
+            body="hello",
+            kind="request",
+            idempotency_key="unread-reader-test-1",
+        )
+        assert cg.unread_reader(plane, logs.append)("claude-cto") == 1
+        claimed = service.claim_next_delivery(recipient="claude-cto", worker_id="claude-cto-test")
+        assert claimed is not None
+        service.acknowledge_delivery(
+            claimed.delivery.delivery_id,
+            worker_id="claude-cto-test",
+            fence_token=claimed.fence_token,
+        )
+        assert cg.unread_reader(plane, logs.append)("claude-cto") == 0
+
+    # Explicit unknown probe fails closed to None.
+    monkeypatch.setattr(
+        authority,
+        "pending_delivery_snapshot",
+        lambda *_args, **_kwargs: {"count": None, "ids": [], "probe": "unknown", "reason": "db_locked"},
+    )
+    assert cg.unread_reader(plane, logs.append)("claude-cto") is None
+    assert any("db_locked" in line for line in logs)
