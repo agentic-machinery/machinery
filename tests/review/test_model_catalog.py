@@ -1054,7 +1054,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "85156925e6121670aa2c9743feca2bc9f9bd3e98ca1d6cf3af9e9e2f12c45644",
+    "v2-baseline.json.gz": "a44085729e381c5e8344b98f2e7cf3f328d474db564b3a70bc63d2392ba5379f",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
@@ -1165,7 +1165,7 @@ _V2_BASELINE = json.loads(gzip.decompress(_V2_BASELINE_PATH.read_bytes()))
 # The #2315 recapture (2026-12-08, C-10093/C-10094) turns the Grok switch on with its approval audit and excludes
 # Sol from Google-authored code/infra review; every receipt was recaptured, and only the catalog rows that change
 # (the grok endpoint, the Sol rows' exclusion, the Grok and policy notes) were replaced.
-# The #2643 recapture (2026-12-20) retires Sonnet 5.5 and limits Haiku to helper roles. Only those catalog rows
+# The #2643 recapture (2026-12-20) retires Sonnet 5.5 and restates the Haiku helper notes. Only those catalog rows
 # were replaced; the changed receipts lose their Sonnet trace rows or refuse an explicit Sonnet pin.
 CURRENT_BASELINE = approved_need_login_1893_baseline(approved_review_effort_1667_baseline(_V2_BASELINE["baseline"]))
 CURRENT_INPUTS = _V2_BASELINE["inputs"]

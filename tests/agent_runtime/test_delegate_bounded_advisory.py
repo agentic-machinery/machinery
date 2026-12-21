@@ -153,9 +153,9 @@ def scope(**overrides):
 
 
 @pytest.mark.usefixtures('configured_roots')
-def test_mechanical_and_recon_roles_resolve_to_their_one_worker():
+def test_mechanical_and_recon_roles_resolve_to_helpers_and_never_sonnet():
     assert [row.model_id for row in resolve_role("routine_mechanical", purpose="inspect").candidates] == [HAIKU]
-    assert [row.model_id for row in resolve_role("readonly_recon", purpose="inspect").candidates] == ["gpt-6-luna"]
+    assert [row.model_id for row in resolve_role("readonly_recon", purpose="inspect").candidates] == [HAIKU, "gpt-6-luna"]
     policy = load_model_catalog()["execution_routing"]["sol_advised_bounded"]
     assert policy["preferred_worker"]["model_id"] != HAIKU
 
@@ -182,7 +182,7 @@ def test_standalone_catalog_resolves_haiku_without_runtime_package(tmp_path, ent
 @pytest.mark.usefixtures('configured_roots')
 @pytest.mark.parametrize("overrides,reason", [
     ({"task_family": None}, "catalog-eligible"),
-    ({"task_family": "bounded_implementation"}, "catalog-eligible"),
+    ({"task_family": "bounded_implementation"}, "implementation role"),
     ({"task_role": "driver"}, "driver"),
     ({"task_role": "orchestration"}, "driver"),
     ({"task_role": "design"}, "design"),
@@ -194,7 +194,7 @@ def test_standalone_catalog_resolves_haiku_without_runtime_package(tmp_path, ent
     ({"research_track": "l2-uk-en/a1"}, "Ukrainian"),
     ({"review": True}, "review"),
     ({"mode": "danger"}, "only routine"),
-    ({"mode": "workspace-write", "task_family": "readonly_recon"}, "catalog-eligible"),
+    ({"mode": "workspace-write", "task_family": "readonly_recon"}, "read-only"),
     ({"mode": "workspace-write", "task_family": "mechanical_classification"}, "read-only"),
     ({"paths": ()}, "narrow owned"),
     ({"paths": ("../package-lock.json",)}, "traversal"),
@@ -391,13 +391,13 @@ def test_only_exact_canonical_core_is_exempt_from_prompt_content_check(monkeypat
 
 
 @pytest.mark.usefixtures('configured_roots')
-def test_bounded_implementation_role_preserves_target_gates():
-    model = "gpt-6-luna"
+@pytest.mark.parametrize("model", [HAIKU, "gpt-6-luna"])
+def test_bounded_implementation_role_preserves_target_gates(model):
     admission.refuse_mechanical_task((model,), **scope(
         task_family="bounded_implementation", task_role="implementation", mode="workspace-write"))
     for role in ("driver", "design", "approval", "advisory", "orchestration", "review"):
         with pytest.raises(admission.MechanicalAdmissionRefused):
-            resolve_and_admit(("codex",), model=model,
+            resolve_and_admit(("claude" if model == HAIKU else "codex",), model=model,
                               **scope(task_family="bounded_implementation", task_role=role), claude_account=HOST_ACCOUNT)
 
 
@@ -433,29 +433,13 @@ def test_luna_direct_readonly_scope_rechecks_content(family, role):
 
 
 @pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize("model", [HAIKU, "gpt-6-luna"])
 @pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("family,role,mode", [
-    ("bounded_implementation", "implementation", "workspace-write"),
-    ("readonly_recon", "recon", "read-only"),
-])
-def test_haiku_takes_helper_work_only(family, role, mode, direct):
-    """Defect class (#2643): Haiku is admitted to generic implementation or open-ended recon."""
-    with pytest.raises(admission.MechanicalAdmissionRefused,
-                       match="research-task-family: mechanical_classification or routine_mechanical"):
-        admission.refuse_mechanical_task((HAIKU,), **scope(
-            task_family=family, task_role=role, mode=mode, driver_brief=direct))
-    for allowed, allowed_mode in (("routine_mechanical", "workspace-write"), ("mechanical_classification", "read-only")):
-        admission.refuse_mechanical_task((HAIKU,), **scope(task_family=allowed, mode=allowed_mode))
-
-
-@pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("direct", [False, True])
-def test_bounded_routes_keep_distinct_content_rules_and_shared_security_floor(direct):
-    model = "gpt-6-luna"
+def test_bounded_routes_keep_distinct_content_rules_and_shared_security_floor(model, direct):
     inputs = scope(task_family="bounded_implementation", task_role="implementation",
                    mode="workspace-write", driver_brief=direct,
                    paths=("tests/code.py",), trees=(Tree({"tests/code.py": "TEXT = 'Україна'".encode()}),))
-    if not direct:
+    if model == "gpt-6-luna" and not direct:
         admission.refuse_mechanical_task((model,), **inputs)
     else:
         with pytest.raises(admission.MechanicalAdmissionRefused, match="Cyrillic"):
@@ -469,7 +453,7 @@ def test_bounded_routes_keep_distinct_content_rules_and_shared_security_floor(di
 @pytest.mark.parametrize("family", ["bounded_implementation", "routine_mechanical", "readonly_recon", "mechanical_classification"])
 def test_haiku_adapter_refuses_danger_even_with_advisory_claims(monkeypatch, tmp_path, family):
     monkeypatch.setattr(admission, "worktree_trees", lambda cwd: [Tree()])
-    with pytest.raises(admission.MechanicalAdmissionRefused, match=r"only routine|catalog-eligible"):
+    with pytest.raises(admission.MechanicalAdmissionRefused, match="only routine"):
         claude.ClaudeAdapter().build_invocation(
             prompt="Inspect the code", mode="danger", cwd=tmp_path, model=HAIKU, task_id=None, session_id=None,
             tool_config={"advisory_envelope": {"advisor_model": "gpt-6.1-sol"},

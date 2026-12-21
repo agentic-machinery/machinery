@@ -165,7 +165,7 @@ Full table: `model-assignment.md` § *No-idle utilization + transport map*. Issu
 ## 2. Default execution shape (binding)
 
 For **bounded** work (clear owned paths, objective acceptance command, no open
-architecture decision), the #10919 exception admits Luna from a complete
+architecture decision), the #10919 exception admits Luna/Haiku from a complete
 nonempty driver brief, typed task role, narrow `--owned-path` and `--verify-command`.
 `readonly_recon` with role `recon` and `mechanical_classification` with role
 `classification` or `triage` require read-only mode. `bounded_implementation`
@@ -173,8 +173,8 @@ with role `implementation` requires `workspace-write`. No separate `--advisory-t
 is needed. Caller identity/provenance and the exact brief SHA are recorded; replay
 rechecks the brief, ownership, execution and core instructions. Attribution records
 a caller, not an authenticated driver role. Security paths, Ukrainian content,
-review, design/approval and driver roles remain excluded. Haiku uses this exception
-for `mechanical_classification` only; recon and bounded implementation refuse it (#2643).
+review, design/approval and driver roles remain excluded. Haiku bounded writes
+are `workspace-write` only through every route, including explicit envelopes.
 Existing Luna envelopes retain their mode rules, free-form research roles and
 non-security code containing Cyrillic; security paths remain refused.
 

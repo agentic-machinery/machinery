@@ -1433,9 +1433,10 @@ def test_driver_brief_population_follows_catalog_capabilities():
     from lu_machinery.review.model_catalog import driver_brief_models
 
     catalog = deepcopy(load_model_catalog())
-    # A helper-only model stays behind the brief gate without any implementation role (#2643).
-    assert "bounded_implementation" not in catalog["models"]["claude-haiku-5-5"]["roles"]
     assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-haiku-5-5"}
+    catalog["models"]["claude-haiku-5-5"]["roles"].remove("bounded_implementation")
+    assert driver_brief_models(catalog) == {"gpt-6-luna"}
+    catalog["models"]["claude-haiku-5-5"]["roles"].append("bounded_implementation")
     catalog["models"]["claude-haiku-5-5"]["lifecycle"] = "hold"
     assert driver_brief_models(catalog) == {"gpt-6-luna"}
 

@@ -89,8 +89,7 @@ def refuse_mechanical_task(
         refuse("mechanical-only seats never perform review, critique or approval")
     families = MECHANICAL_FAMILIES | {"bounded_implementation"}
     if task_family not in families or any(task_family not in model["roles"] for model in constrained):
-        eligible = sorted(families.intersection(*(model["roles"] for model in constrained)))
-        refuse(f"declare a catalog-eligible --research-task-family: {' or '.join(eligible) or 'none for this model'}")
+        refuse("declare a catalog-eligible --research-task-family: routine_mechanical, mechanical_classification, readonly_recon or bounded_implementation")
     typed_role = opaque_recon or driver_brief or any("mechanical_only" in model["roles"] for model in constrained)
     if typed_role and task_role not in {None, "implementation", "recon", "classification", "triage"}:
         refuse("driver, design, advisory, approval and content roles are excluded")

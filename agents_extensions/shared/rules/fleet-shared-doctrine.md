@@ -94,7 +94,7 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 | GPT-6 Luna (bounded work and scouting) | **`high`** with exact owned paths and an objective scope ceiling from a complete Sol advisory envelope (always required, #9275); never sole authority |
 | **Opus 5.5** (default Claude model + driver seat, operator 2026-09-22) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`** (the API default — and Opus 5.5 at `medium` beats Opus 5 at `high` on coding and knowledge work). See subsection below. |
 | Opus 5.5 (advisory consults only) | **`high`**; `xhigh` only for a documented hard turn |
-| Claude Haiku (typed helper work only: lockfile, pointer and smoke work and typed classification) | **`high`**; never sole authority |
+| Claude Haiku (typed helper work only: lockfile, pointer and smoke work, classification, recon and bounded implementation) | **`high`**; never sole authority |
 
 **Standing exceptions (do not step down):** skills whose frontmatter pins
 `effort: xhigh` — `content-review`, `plan-review`, `plan-review-seminar`,

@@ -605,9 +605,7 @@ _HELPER_WRITE = ("--mode", "workspace-write", "--worktree", "--owned-path", "uv.
     pytest.param((*_HELPER_WRITE, "--research-task-family", "code", "--research-role", "implementation"),
                  "MECHANICAL_TASK_REFUSED", id="generic-implementation"),
     pytest.param((*_HELPER_WRITE, "--research-task-family", "bounded_implementation", "--research-role",
-                  "implementation", "--verify-command", "true"), "MECHANICAL_TASK_REFUSED", id="bounded-implementation"),
-    pytest.param(("--owned-path", "uv.lock", "--research-task-family", "readonly_recon", "--research-role", "recon",
-                  "--verify-command", "true"), "MECHANICAL_TASK_REFUSED", id="recon"),
+                  "driver", "--verify-command", "true"), "BOUNDED_DRIVER_BRIEF_REFUSED", id="bounded-driving"),
     pytest.param(("--research-role", "advisory"), "MECHANICAL_TASK_REFUSED", id="advisory"),
     pytest.param((*_HELPER_WRITE, "--research-task-family", "routine_mechanical", "--research-role", "driver"),
                  "MECHANICAL_TASK_REFUSED", id="driving"),
@@ -616,6 +614,10 @@ _HELPER_WRITE = ("--mode", "workspace-write", "--worktree", "--owned-path", "uv.
                  None, id="routine-mechanical"),
     pytest.param(("--owned-path", "uv.lock", "--research-task-family", "mechanical_classification", "--research-role",
                   "classification", "--verify-command", "true"), None, id="classification"),
+    pytest.param((*_HELPER_WRITE, "--research-task-family", "bounded_implementation", "--research-role",
+                  "implementation", "--verify-command", "true"), None, id="bounded-implementation"),
+    pytest.param(("--owned-path", "uv.lock", "--research-task-family", "readonly_recon", "--research-role", "recon",
+                  "--verify-command", "true"), None, id="recon"),
 ])
 def test_dispatch_admits_haiku_for_typed_helper_work_only(headroom_box, monkeypatch, capsys, model, flags, refusal):
     """#2643: dispatch launched Haiku for untyped work because the helper-only gate was never called there."""

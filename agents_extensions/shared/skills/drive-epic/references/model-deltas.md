@@ -14,7 +14,7 @@ For eligible reviews, follow the [review brief capability rules](../../review-lo
 
 | Seat | Delta |
 | --- | --- |
-| **Haiku 5.5** | Helper only: lockfile, pointer and smoke work (`routine_mechanical`) and typed `mechanical_classification`. Admission refuses implementation, recon, review, driving and advice. |
+| **Haiku 5.5** | Helper only: lockfile, pointer and smoke work (`routine_mechanical`), `mechanical_classification`, `readonly_recon` and `bounded_implementation`, each with its declared task family. Dispatch refuses untyped work, review, driving and advice. |
 | **Gemini / AGY** | Give it a complete one-unit brief with acceptance criteria. It must not self-decompose into serial micro-PRs; the accountable orchestrator owns sequencing. |
 | **Claude (driving a track)** | Opus 5.5 cannot disable thinking; control cost with `effort` (`fleet-shared-doctrine.md` § Opus 5.5 `/effort` decision topology). Seats for coding, review and Ukrainian content are rules core P2. |
 | **Codex / GPT-6** | What admits a Luna dispatch (a bounded brief, or a Sol advisory envelope) is rules core P2. The launcher injects the cold-start board and binds at most one fresh CLI rollover; stop on any SessionStart setup error. Codex has no Monitor-equivalent watcher: use bounded foreground waits. |

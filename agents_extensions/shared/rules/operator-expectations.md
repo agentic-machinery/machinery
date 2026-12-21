@@ -92,11 +92,11 @@ are the tie-breakers.
    **Driver routing is enforced** (operator GO 2026-08-06): every dispatch needs a
    `ROUTING_CARD_V1` (tier · model×harness · advisor packet · alternatives); default bounded
    work is **Sol 6.2 advisory envelope → bounded worker** (#9275); Sol is the default brief
-   author. The #10919 exception admits Luna read-only recon/classification and
-   workspace-write bounded implementation, and Haiku `mechanical_classification`, from the complete driver brief,
+   author. The #10919 exception admits Luna/Haiku read-only recon/classification
+   and workspace-write bounded implementation from the complete driver brief,
    typed role, owned paths and verify command, without a separate advisory task.
    Caller provenance and the exact brief SHA are recorded and rechecked on replay.
-   Haiku takes no other bounded work (#2643);
+   Haiku bounded writes are workspace-write only, including with explicit envelopes;
    security, Ukrainian, review, design/approval and driver roles stay excluded.
    Other bounded work retains its required Sol envelope. Session breadth floor + handoff report:
    `fleet-driver-routing.md` + `python -m lu_machinery.fleet.driver_breadth_report`.
@@ -106,7 +106,7 @@ are the tie-breakers.
    MODEL from the HARNESS it rides in (see "Harness vs model" in `model-assignment.md`):
    hermes and opencode each host many models and add their own capabilities.
    **Tiers:** authority (Opus 5.5 / GPT-6.3 Astra for advice, council and authoring complex or accountable code and content; Astra never reviews formally; Sol 6.2 for everyday coding, driving, reviews and bounded envelopes) · practical
-   (Terra/Hydrogen) · helper (Haiku: lockfile, pointer and smoke work and typed classification) · heap (Luna and weaker with a complete Sol advisory envelope,
+   (Terra/Hydrogen) · helper (Haiku: typed work only, #2643) · heap (Luna and weaker with a complete Sol advisory envelope,
    or the narrow #10919 driver-brief exception in item 4).
    **Kimi models are retired (OO-58, #11327). Do not dispatch them.**
 6. **Limits happen — handle them.** Providers rate-limit and quota out; that is normal

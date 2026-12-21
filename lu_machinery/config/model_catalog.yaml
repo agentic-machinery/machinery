@@ -772,16 +772,17 @@ models:
     family: anthropic
     tier: economical
     lifecycle: active
-    roles: [mechanical_only, routine_mechanical, mechanical_classification]
+    roles: [mechanical_only, routine_mechanical, mechanical_classification, readonly_recon, bounded_implementation]
     transports: [native_claude]
     strengths: [high_volume_classification, extraction, routing, low_latency, low_cost, readonly_search]
-    weaknesses: [no_implementation_or_recon, no_ukrainian_content, no_formal_review, no_design_or_approval, no_security_code, no_driver]
+    weaknesses: [no_ukrainian_content, no_formal_review, no_design_or_approval, no_security_code, no_driver]
     notes: >-
-      Helper work only (#2643): routine lockfile, pointer and smoke work
-      (routine_mechanical) and mechanical CI-failure and issue/DoR
-      classification (mechanical_classification, read-only). Admission requires
-      the matching task family, narrow safe owned paths and non-Ukrainian
-      inputs. Implementation, recon, security, language, review, design,
+      Typed helper work only (#2643): routine lockfile, pointer and smoke work;
+      mechanical CI failure and issue/DoR classification; read-only recon
+      alongside Luna; and bounded implementation from a driver brief with owned
+      paths and a verify command (#10919) or an explicit advisor envelope.
+      Dispatch refuses a task without a matching task family, narrow safe owned
+      paths and non-Ukrainian inputs. Security, language, review, design,
       advisory and driver work is refused.
     sources:
       - https://platform.claude.com/docs/en/models/overview
@@ -1785,8 +1786,7 @@ roles:
     seat: mechanical_worker
     required_model_roles: [mechanical_classification]
   readonly_recon:
-    seat: bounded_worker
-    required_model_roles: [readonly_recon]
+    routes: [mechanical_worker/native, bounded_worker/native]
   openai_advisor:
     seat: openai_advisor
     required_model_roles:

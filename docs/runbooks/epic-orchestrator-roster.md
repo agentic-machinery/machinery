@@ -171,7 +171,7 @@ language + review lanes free and puts the loop on the most replaceable capacity:
   content review, never a stream.
 - **Grok** → product/track coordination: best-on-board agentic tool use, on its **own**
   subscription window, so driving it doesn't steal review or writing capacity.
-- **Haiku 5.5** → typed helper work only (lockfile, pointer, smoke, classification), never a driver.
+- **Haiku 5.5** → typed helper work only (lockfile, pointer, smoke, classification, recon, bounded implementation), never a driver.
 - **HydrationCapsuleV1** supplies the score-and-hydrate path for the authorized Codex alternate.
   Use the selected runtime's validated context profile; a historical model's window is not
   a current capability or permission grant. The alternate never co-owns a stream lease.

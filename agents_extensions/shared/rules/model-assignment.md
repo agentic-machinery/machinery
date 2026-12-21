@@ -161,7 +161,7 @@ Claude-lane Ukrainian included; Haiku takes typed helper work only (#2643). Gemi
 only. Grok 4.7 codes through xAI's Grok CLI. It holds no default author,
 driver or Ukrainian seat. Live catalog
 admission and headroom/load evidence decide availability.
-Luna read-only recon/classification and workspace-write bounded implementation, and Haiku `mechanical_classification`, accept the #10919 driver brief. Other Luna work requires a Sol envelope. The 2026-10-09 order changed worker defaults, not reviewer
+Luna/Haiku read-only recon/classification and workspace-write bounded implementation accept the #10919 driver brief. Other Luna work requires a Sol envelope. The 2026-10-09 order changed worker defaults, not reviewer
 resolution or Ukrainian-content routing. See the review rotation and Ukrainian-content routes above.
 
 ### Terra coder boundary
@@ -192,23 +192,24 @@ limits informed by those findings, not OpenAI product restrictions.
 
 Claude Haiku 5.5 (`claude-haiku-5-5`, existing `economical` tier, native Claude,
 `high` fleet effort) is a helper (#2643). It handles routine lockfile/pointer/smoke
-work, and mechanical classification, extraction and triage
-(CI failure classification and issue/DoR card checks). Implementation, read-only
-recon/search, review, driving and advice refuse it; Luna takes recon. When Haiku is
-unavailable, Sol @ `high` takes the routine work. Deterministic checks still precede
+work; mechanical classification, extraction and triage
+(CI failure classification and issue/DoR card checks); read-only recon/search as a
+peer of Luna; and bounded implementation. Dispatch refuses it untyped work, review,
+driving and advice. When Haiku is unavailable, Sol @ `high` takes the routine work.
+Deterministic checks still precede
 model calls. Resolve catalog roles `routine_mechanical`, `mechanical_classification`
 and `readonly_recon`; never pin model IDs in routing consumers.
 
 Haiku dispatches declare the matching `--research-task-family` and narrow
-`--owned-path` scopes. Classification requires `--mode read-only`.
+`--owned-path` scopes. Classification and recon require `--mode read-only`.
 Admission checks original and resolved pins, owned descendants and input content;
 missing typing or unreadable input fails closed. Mechanical-only inputs are plain
 UTF-8 without Cyrillic. Never route Ukrainian authoring/review/content, formal
 review of record, design/advice/designated approval, security-sensitive code or
 driver seats to Haiku. Claude's Ukrainian seat stays Opus 5.5.
 
-Haiku classification uses the #10919 driver-brief contract below. Routine mechanical
-admission stays unchanged and never uses `danger`. Broader investigation stays with the
+Haiku recon/classification and bounded implementation use the #10919 driver-brief contract
+below, or an explicit bound Sol envelope. Haiku bounded writes use `workspace-write` only, never `danger`, through either route. Routine mechanical admission stays unchanged. Broader investigation stays with the
 existing Luna and AGY routes. Haiku is not
 a blanket budget substitute for stronger seats. Its API base prices are
 $0.10/$0.50 per MTok input/output and $0.01 cache read through 100,000 prompt
@@ -525,7 +526,7 @@ or count as a formal review.
 | Task | Tool + model |
 | --- | --- |
 | Inline code edit ≤5 LOC, fixing a CI failure I just caused | Me, current model |
-| Claude-side ROUTINE work — formulaic reviews, config/fixture edits, monitoring-only sessions, mechanical English wiki fixes, mechanical PR babysitting; polished English reports, runbooks, write-ups, PR/issue prose, decks, spreadsheets, and design review of pages/artifacts | **Opus 5.5** (#2643), or Codex Sol @ `high` to save the Claude window. Route authoring of security-sensitive code (hooks/guards, launchers, credentials/secrets, dispatch admission, sandbox/permissions) to Opus 5.5, Codex Sol, Gemini 4 Neon High, or `grok-4.7` on xAI's Grok CLI at high effort, and Machinery concurrency, launcher and security code to GPT-6.3 Astra (MACHINERY-SECURITY-AUTHOR). Lockfile, pointer and smoke work and typed classification go to Haiku. **Route by TIER-FIT, not model name — the Claude lane rotates**. |
+| Claude-side ROUTINE work — formulaic reviews, config/fixture edits, monitoring-only sessions, mechanical English wiki fixes, mechanical PR babysitting; polished English reports, runbooks, write-ups, PR/issue prose, decks, spreadsheets, and design review of pages/artifacts | **Opus 5.5** (#2643), or Codex Sol @ `high` to save the Claude window. Route authoring of security-sensitive code (hooks/guards, launchers, credentials/secrets, dispatch admission, sandbox/permissions) to Opus 5.5, Codex Sol, Gemini 4 Neon High, or `grok-4.7` on xAI's Grok CLI at high effort, and Machinery concurrency, launcher and security code to GPT-6.3 Astra (MACHINERY-SECURITY-AUTHOR). Lockfile, pointer and smoke work and other typed helper work go to Haiku. **Route by TIER-FIT, not model name — the Claude lane rotates**. |
 | Code change >5 LOC, mechanical / pattern-applying / fixtures | use **Codex Sol 6.2** for everyday coding and **Astra 6.3 @ `high`**, **Claude Opus 5.5 @ `high`** or **Gemini 4 Neon High** for complex or accountable code. Security tasks use Sol 6.2, Opus 5.5, Neon High or `grok-4.7` on xAI's Grok CLI at high effort; Machinery concurrency, launcher and security tasks use **Astra 6.3 @ `high`** (MACHINERY-SECURITY-AUTHOR). [Worker resource policy](#worker-resource-policy) sets the default code author and the scoped Terra child route. Explicit **Luna @ `high`** bounded implementation uses exact owned paths and the #10919 driver brief or a bound Sol envelope; read-only recon/classification accepts the same brief; other Luna work needs that envelope. For Grok coding, run `dispatch --agent grok --model grok-4.7 --effort high`. Escalate consequential ambiguity to Opus 5.5 / GPT-6.3 Astra @ `high` (resolve `openai_advisor`; falls back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`) for advice while Sol retains disposition. |
 | Code Review (PR diff) | Reviewer order and eligibility follow the review rotation above at every risk. Resolve the target first with `closeout_cli target` in the same state file (or supply `--owned-path`); code-profile resolution without either refuses. Resolve with `.venv/bin/python -m lu_machinery.review.closeout_cli ... resolve-reviewer --author-model <exact-model> --review-profile <profile> --risk <low\|medium\|high\|critical>`, deriving `<profile>` from the target as the `review-loop` skill (step 2) does. When the diff governs a seat's adapter or reviewer hooks, also pass repeatable `--owned-path` (inferred when unambiguous) or `--subject-seat` / `--subject-family`; that seat is excluded and the trace records why. Ambiguous paths require the explicit argument. The resolver applies hard filters first, then suitability for the review profile and risk, then the #5293 quality prior within equally suitable candidates, then the review rotation at the top of this file. A lower tier can precede an eligible higher tier when it is more suitable. Execute the returned `invocation`; preserve its concrete model, family, `route`, `transport`, health trace, and `requires_silence_timeout` receipt. Use the reviewer the resolver returns. |
 | Content review with VESUM verification | Follow the `review-loop` Ukrainian seat policy. Use `verify-ukrainian` and Sources MCP tools `verify_words`, `query_cefr_level` and `check_russian_shadow`. Grok holds no Ukrainian seat (C-5307). |
@@ -764,15 +765,15 @@ the system until it returns) is broken by ROLE SPLIT, not by a better single dri
   any owned-path or scope-ceiling overrun, consequential architecture, security,
   release, high-risk go/no-go, unresolved consequential ambiguity, broader
   integration, or final disposition.
-* **Driver brief for bounded implementation (#10919):** `gpt-6-luna`
-  accepts `--research-task-family bounded_implementation`,
+* **Driver brief for bounded implementation (#10919):** `gpt-6-luna` and
+  `claude-haiku-5-5` accept `--research-task-family bounded_implementation`,
   `--research-role implementation`, a complete nonempty brief, narrow `--owned-path`
   values and `--verify-command` in `workspace-write` mode, without `--advisory-task`. The
   dispatching driver's brief supplies the advisory. The task records the exact
   brief SHA and caller identity/provenance from existing attribution; this records
   a caller, not an authenticated driver role. Missing attribution is explicitly
   `unknown`. Security paths, Ukrainian content, formal review, design/approval
-  and driver roles remain excluded, and Haiku is refused (#2643). Replay rechecks the brief,
+  and driver roles remain excluded for both models. Replay rechecks the brief,
   ownership, launch parameters and current core instructions before execution.
   Explicit `--advisory-task` remains supported with its integrity and ceiling gates.
 * **Other bounded execution (#9275):** other Luna work still requires a complete
@@ -901,7 +902,7 @@ lane's current strengths/caveats live in the catalog, the per-task table, and th
 | **Code review** (cross-family = outside author's family) | **All risks:** follow the rotation above. Critical and security final sign-off require `critical_review`. | — (the resolver refuses when no rotation peer qualifies) | **Disputes:** escalate under rules core P6; no second review | For the `code` and `infra` review profiles, security-sensitive changed paths automatically raise effective review risk to `critical`, even when the author requests low, medium or high. The shared `lu_machinery/review/security_paths.py` classifier includes both rename names and deletions; owned paths can only add coverage. Resolve the target first. The resolver and every code/infra review-typed dispatch collect target changed paths before admission, require the catalog `critical_review` role at effective critical risk, preserve cross-family and subject-seat exclusions, and refuse with a reason when no qualified reviewer is available (#9125). Catalog weaknesses remain descriptive. **Gemini code/infra review (2026-10-08; GEMINI-TIERS-1119; NEON-SOLTIER-1120, 2026-11-20): native AGY Gemini 4 Neon High is admitted for code and infra review at every risk tier, including critical and security paths, as a peer of Sol 6.2 and Opus 5.5, and for Ukrainian work with the Sources MCP; the source-blind ACP wrapper remains excluded.** DeepSeek is excluded from formal review; Native Grok 4.7 is in the rotation at every risk while `review_scheduler.endpoints.grok.formal_review_eligible` is on (C-10094). The resolver excludes xAI reviewers for xAI-authored work. |
 | **UK content authoring** (author immersion-first, never translate) | **fresh-build lesson writer: agy `gemini-4-neon-high`** (operator order UK-WRITER-NEON-1121, 2026-11-21) · **Codex Astra 6.3 or Sol 6.2 @ high** (writer alternatives) | **claude** (B1–C2, sparingly — save the window) | — | **LANGUAGE-LANES RULE below binds**: claude, codex (GPT), or agy (Gemini). Grok and Cursor stay excluded from Ukrainian content (C-5307) |
 | **Content / factual / CEFR review** (VESUM-gated) | **Neon High (AGY), Sol (Codex), Opus 5.5 (native Claude)** | — | — | Every seat uses Sources MCP and `verify-ukrainian`. Apply the `review-loop` Ukrainian seat policy. |
-| **Research / recon / triage** | **Luna @ `high`** for `readonly_recon`, **Haiku 5.5** for `mechanical_classification`, both with the #10919 driver brief; broader Luna investigation keeps its Sol envelope | Sol @ `high` for broader work; GPT-6.3 Astra @ `high` for hard advice | agy `gemini-4-hydrogen-medium`, no advisory task (#12291) | Workers never sole authority on consequential calls |
+| **Research / recon / triage** | **Haiku 5.5** alongside **Luna @ `high`**: `readonly_recon` and `mechanical_classification` use the #10919 driver brief or an explicit Sol envelope; broader Luna investigation keeps its Sol envelope | Sol @ `high` for broader work; GPT-6.3 Astra @ `high` for hard advice | agy `gemini-4-hydrogen-medium`, no advisory task (#12291) | Workers never sole authority on consequential calls |
 | **Live web fact-check** (pricing/URL/citation currency) | eligible fleet lanes with browsing tools; DeepSeek V4.1 Flash coding through opencode is allowed; review-of-record and Ukrainian work need measured evidence first (`ask-deepseek` is consult-only for non-language work) | — | — | browsing = harness property, not a model trait |
 
 **Gemini code-review gate — accepted residuals.** Two calls stay outside the path check. `--review-profile ukrainian` without `--pr` or `--branch` is a self-assertion: nothing inspects the changed paths. `delegate --agent agy` with no review-typing flag is an implementation dispatch and is not gated; code/infra review-typed dispatches to AGY apply the resolver's risk, cross-family and transport gates. A copy of code into a content path is out of scope: the Ukrainian profile does not grant code-review eligibility, and a file under a content path is content by definition and is not executed.
@@ -991,7 +992,7 @@ in `/api/rules`):
 - **ROUTING_CARD_V1** before every implement dispatch (tier · model×harness · advisor packet · alternatives).
 - **Default code author:** the C-2903 pair under § Worker resource policy. **Codex workers:** Sol for everyday coding, Astra for complex or accountable code and content, Terra for scoped `multi_agent_v2` children. Native Claude CLI workers run within
   task fit and subscription headroom (Opus 5.5, #2643); Gemini routes are language-free
-  overflow only. Luna read-only recon/classification and workspace-write bounded implementation, and Haiku classification, may use the complete driver brief below. Other Luna
+  overflow only. Luna/Haiku read-only recon/classification and workspace-write bounded implementation may use the complete driver brief below. Other Luna
   work uses the catalog Sol envelope and `--advisory-task`. A complete envelope defines the work;
   it does not turn the Sol advisor (`gpt-6.2-sol` @ high) into an implementer.
 - **Session breadth:** after ≥3 implement dispatches, ≥2 agents and ≥2 tiers, or a tool-backed
@@ -1200,10 +1201,9 @@ no filesystem, tool, or driver authority.
 
 The compatibility key `execution_routing.sol_advised_bounded` retains its name.
 Its current advisor is the Sol advisor (`gpt-6.2-sol` @ high) and its bounded worker is Luna high, with Sol
-high for broader autonomous integration. The #10919 driver-brief exception admits Luna `readonly_recon` with role `recon`,
+high for broader autonomous integration. The #10919 driver-brief exception admits Luna/Haiku `readonly_recon` with role `recon`,
 `mechanical_classification` with role `classification` or `triage` (both read-only), and
-`bounded_implementation` with role `implementation` (`workspace-write` only, never `danger`);
-Haiku takes `mechanical_classification` only (#2643).
+`bounded_implementation` with role `implementation` (`workspace-write` only, never `danger`).
 All three require a nonempty exact-hashed brief, explicit `--owned-path`, `--verify-command`,
 current core instructions and recorded caller provenance; worker replay rechecks those bindings.
 Catalog-qualified `readonly_recon` with role `recon` in `read-only` mode may inspect valid UTF-8
@@ -1213,7 +1213,7 @@ Explicit language work, language judgments, review, design, driver roles, writes
 invalid UTF-8 and disallowed C0/C1 controls remain excluded; existing path and egress guards bind.
 Caller attribution is not driver authentication. Luna explicit envelopes retain their mode rules,
 non-security code containing Cyrillic and free-form research roles such as diagnosis, quality
-and investigation.
+and investigation. Haiku bounded implementation is `workspace-write` only through either route.
 Security paths and excluded activities remain refused. Haiku routine mechanical work retains its existing typed admission.
 Gemini on AGY (`gemini-4-hydrogen-medium` as a fallback) is a general read-only and workspace-write worker and does not take that envelope (#12291). Current designated advice uses **Opus 5.5 / GPT-6.3 Astra** (#2542);
 designated approval is the Opus 5.5 / GPT-6.3 Astra / Neon High council (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542). Where #9275 requires an envelope, its advisor is Sol 6.2 alone; an envelope is not an approval.

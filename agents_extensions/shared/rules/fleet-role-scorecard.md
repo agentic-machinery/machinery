@@ -32,7 +32,7 @@
 | Code/security CF review | **Author-family-conditional** (see §3); for security-sensitive diffs (hooks/guards, launchers, credential or secret handling, dispatch admission, sandbox/permission logic), the resolver raises the review to `--risk critical` whatever risk is passed (`lu_machinery/review/security_paths.py`, #9125) | — | `high`+ | provisional |
 | Critical CF review | Cross-family rotation of Sol 6.2, Opus 5.5 and native AGY Neon. Attested native Grok joins when formal Grok review is enabled. | — | `high` | provisional |
 | Ukrainian language | Fresh-build writer: `gemini-4-neon-high` (AGY) | Writer alternatives: GPT-6.2 Sol / Claude Opus 5.5; review follows LANGUAGE-LANES with `sources` | `high` | provisional (morphology remains VESUM-gated) |
-| Recon / triage | GPT-6 Luna; Claude Haiku for typed classification only | Gemini 4 Hydrogen | Luna `high` with exact owned paths + objective scope ceiling, from a Sol advisory envelope (always required, #9275); others by task fit; never sole release | provisional |
+| Recon / triage | GPT-6 Luna, Claude Haiku | Gemini 4 Hydrogen | Luna `high` with exact owned paths + objective scope ceiling, from a Sol advisory envelope (always required, #9275); others by task fit; never sole release | provisional |
 
 **One orchestrator per stream.** Advisors recommend; orchestrator owns terminal disposition.
 
@@ -48,7 +48,7 @@
 | **Claude Opus 5.5** | Hard Claude-lane coding, deep code review and hard advisory judgment | Costly as bulk worker | Anthropic / native Claude or verified Cursor slug | Hard coding, review and advisor @ high; designated-approval council member with Astra 6.3 and Neon High (#9583, #9616, #2542) |
 | **Gemini 4 Neon High** | Peer of Opus 5.5 and Sol 6.2 for hard/security coding, stream driving, and code/infra CF review at every risk tier (including critical and security paths); 1M context; VESUM-backed Ukrainian review | Provisional (operator 2026-11-20, NEON-SOLTIER-1120); designated-approval council member with Opus 5.5 and Astra 6.3 (#2391, #2542); same-family review of Google work is not independent | Google / native AGY | Hard/security coder, driver peer, code/infra/critical/security CF reviewer @ high, and Ukrainian reviewer with Sources MCP |
 | **GPT-6 Luna** | Fast bounded implementation, recon, and mechanical checks | Never sole architecture/security/language/release authority | OpenAI / native Codex | Bounded worker / recon @ high |
-| **Claude Haiku** | Fast, cheap typed helper | No implementation, open-ended recon, review, driving or advice; never sole authority | Anthropic | Helper: lockfile, pointer and smoke work and typed classification (#2643) |
+| **Claude Haiku** | Fast, cheap typed helper; good for log/search skim | No untyped work, review, driving, advice, security or Ukrainian; never sole authority | Anthropic | Helper: lockfile, pointer and smoke work, classification, read-only recon and bounded implementation (#2643) |
 | **Grok 4.7** | Strong coding agent; token-efficient; good CF review value | The CLI attests the model. The receipt binds the requested effort. Formal review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false. | xAI; SuperGrok Heavy = capacity entitlement (re-verify) | Coding worker. Run `dispatch --agent grok --model grok-4.7 --effort high`. |
 | **Gemini 3.8 Flash High** | Multilingual / designated UA language seat; semantic review | Not bulk CRUD default; language outputs need sources | Google / AGY | Language lane (3.1 Pro is retired, not subscribed, operator 2026-10-23) |
 | **K3** | Retired (OO-58, #11327) | No executable route and no substitution | Moonshot | Not a lane |
@@ -119,7 +119,7 @@ Store bakeoff notes under `docs/best-practices/fleet-bakeoffs/` (create when fir
 ## 5. Escalation ladder (implementation)
 
 ```
-GPT-6 Luna / Gemini 4 Hydrogen recon
+GPT-6 Luna / Claude Haiku / Gemini 4 Hydrogen recon
   → GPT-6.2 Sol (everyday) / GPT-6.3 Astra (complex or accountable) / Opus 5.5 / Gemini 4 Neon High / Grok 4.7 implement (worktree)
     → security-sensitive code (hooks/guards, launchers, credentials/secrets, dispatch admission, sandbox/permissions): Opus 5.5, Codex Sol, Gemini 4 Neon High, or `grok-4.7` on xAI's Grok CLI at high effort; Machinery concurrency, launcher and security code: GPT-6.3 Astra
     → Ukrainian curriculum content: sanctioned language lanes (Opus 5.5 for Claude)
@@ -165,7 +165,7 @@ UA language                 → fresh-build writer gemini-4-neon-high (AGY); wri
 Security CF                 → resolver at `critical`, using the cross-family rotation in model-assignment.md
 Code/bug CF                 → resolver at the change's risk: the review rotation in model-assignment.md (security paths are raised to `critical`)
 Architecture decision       → Opus/Astra advice → designated approval (operator, or the Opus 5.5 / Astra 6.3 / Neon High council: operator-expectations.md item 12) → orchestrator integrates
-Recon                     → GPT-6 Luna high (driver brief or Sol envelope) | Gemini 4 Hydrogen as a fallback; typed classification → Claude Haiku
+Recon                     → GPT-6 Luna high (driver brief or Sol envelope) | Claude Haiku (driver brief) | Gemini 4 Hydrogen as a fallback
 ```
 
 ---

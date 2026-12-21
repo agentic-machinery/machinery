@@ -1337,15 +1337,13 @@ class BoundedExecutionPolicy:
 
 
 def driver_brief_models(catalog: dict[str, Any] | None = None) -> frozenset[str]:
-    """Models whose typed work needs a driver brief: the bounded worker and every mechanical-only helper."""
+    """Active bounded implementers in the preferred-worker or mechanical-only class."""
     catalog = catalog or load_model_catalog()
     preferred = bounded_execution_policy(catalog).bounded_worker_model_id
     return frozenset(
         identity for identity, model in catalog["models"].items()
-        if model["lifecycle"] == "active" and (
-            "mechanical_only" in model["roles"]
-            or (identity == preferred and "bounded_implementation" in model["roles"])
-        )
+        if model["lifecycle"] == "active" and "bounded_implementation" in model["roles"]
+        and (identity == preferred or "mechanical_only" in model["roles"])
     )
 
 
