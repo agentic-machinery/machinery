@@ -1875,6 +1875,9 @@ class FindingOutcomeLabel(tuple[str, str, datetime]):
         self = super().__new__(cls, (reviewer_model, label, recorded_at))
         self.finding_class = finding_class
         return self
+
+    def __getnewargs__(self) -> tuple[str, str, datetime, str | None]:
+        return (self[0], self[1], self[2], self.finding_class)
 _VERDICT_OUTCOME_FIELDS = frozenset({"schema", "kind", "task_id", "repository", "pr", "head", "started_at",
                                      "recorded_at"})
 _OUTCOME_KEYS = {
@@ -2148,6 +2151,18 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
             if held is not None and snapshot["kind"] == "label" and held["label"] != snapshot["label"]:
                 raise OutcomeConflict(
                     f"finding {snapshot['finding_id']} of {snapshot['task_id']} is already labelled {held['label']}")
+            if (
+                held is not None
+                and snapshot["kind"] == "label"
+                and held["label"] == snapshot["label"]
+                and _OUTCOME_FINDING_CLASS in snapshot
+                and held.get(_OUTCOME_FINDING_CLASS) != snapshot[_OUTCOME_FINDING_CLASS]
+            ):
+                stored = held.get(_OUTCOME_FINDING_CLASS)
+                raise OutcomeConflict(
+                    f"finding {snapshot['finding_id']} of {snapshot['task_id']} is already labelled {held['label']} "
+                    + (f"with finding_class {stored}" if stored else "without a finding_class")
+                )
             if held is not None and snapshot["kind"] == "verdict_label" and held["label"] != snapshot["label"]:
                 raise OutcomeConflict(f"verdict of {snapshot['task_id']} is already labelled {held['label']}")
             if (held is not None and snapshot["kind"] == "verdict_requirement"

@@ -28,7 +28,7 @@ When recording a confirmed finding (`--label fixed`), include an optional canoni
   --label fixed --finding-class <slug>
 ```
 
-The slug is omitted from the ledger row when `--finding-class` is not supplied. Do not tag verdict-level labels (no `--finding`).
+The slug is omitted from the ledger row when `--finding-class` is not supplied. Do not tag verdict-level labels (no `--finding`). A finding keeps its first recorded `finding_class`; repeating the same label with a different or newly added `--finding-class` is refused (`OutcomeConflict`, exit `1`) instead of silently dropping the slug.
 
 ### Step 2 — Weekly CTO sweep
 
@@ -39,7 +39,7 @@ Run the read-only recurring-class query over the trailing 30-day window (default
 "$LU_PYTHON" -m lu_machinery.review.first_pass_report --days 30 --recurring-classes --json
 ```
 
-Only `kind == "label"` rows with `label == "fixed"` and a non-empty `finding_class` count. Multiple findings on the same PR (or across a renamed repository slug with the same identity) count as **1 PR**. Refuted and dismissed labels (`wrong`, `invented`, `no_live_trigger`, `out_of_scope`, `duplicate`) never trigger lint filings.
+Only `kind == "label"` rows with `label == "fixed"` and a non-empty `finding_class` count (including contested `fixed` labels, since the CTO reviews each candidate before filing; contested counts are reported separately in `findings_by_disposition`). Multiple findings on the same PR (or across a renamed repository slug with the same identity) count as **1 PR**. Refuted and dismissed labels (`wrong`, `invented`, `no_live_trigger`, `out_of_scope`, `duplicate`) never trigger lint filings.
 
 ### Step 3 — 2-PR trigger
 
@@ -54,7 +54,7 @@ When a `finding_class` reaches **`>= 2` distinct PRs**, the CTO does one of:
 | --- | --- | --- |
 | `naive-datetime` | Naive `datetime.now()`/`fromtimestamp()`/`strptime()` or `date.today()` (Ruff `DTZ`) | Wave 1 (`ruff_ratchet.py`) |
 | `blind-except` | `except Exception:` / silent `pass` or `continue` (Ruff `BLE001`, `S110`, `S112`) | Wave 1 (`ruff_ratchet.py`) |
-| `unchecked-subprocess` | `subprocess.run()` without `check=` or shell invocation (Ruff `PLW1510`, `S602`–`S605`) | Wave 1 (`ruff_ratchet.py`) |
+| `unchecked-subprocess` | `subprocess.run()` without `check=` or shell invocation (Ruff `PLW1510`, `S602`, `S604`, `S605`) | Wave 1 (`ruff_ratchet.py`) |
 | `prod-assert` | Production `assert` stripped under `-O` (Ruff `S101`) | Wave 1 (`ruff_ratchet.py`) |
 | `blocking-async-io` | Blocking I/O or sleep-poll loop inside `async def` (Ruff `ASYNC`) | Wave 1 (`ruff_ratchet.py`) |
 | `test-date-bomb` | Hardcoded absolute ISO/calendar date in sliding-window test params (`#3134`) | Wave 1 (`lint_test_dates.py`) |

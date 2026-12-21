@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import pickle
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -343,6 +345,97 @@ def test_finding_class_round_trips_alongside_legacy_rows_and_preserves_contract(
     assert labels[key_f1] == (_MODEL, "fixed", recorded_f1)
     assert labels[key_f1].finding_class == "naive-datetime"
     assert labels[key_f2].finding_class is None
+
+    # F3: FindingOutcomeLabel supports copy, deepcopy, and pickle round-trips with finding_class preserved.
+    for clone in (
+        copy.copy(labels[key_f1]),
+        copy.deepcopy(labels[key_f1]),
+        pickle.loads(pickle.dumps(labels[key_f1])),
+    ):
+        assert clone == (_MODEL, "fixed", recorded_f1)
+        assert clone.finding_class == "naive-datetime"
+
+    # F1: Repeating the same label with a matching slug is idempotent and echoes the stored slug.
+    assert (
+        recorder.finding_outcome_main(
+            [
+                "--task-id",
+                "rev-class",
+                "--pr",
+                "42",
+                "--finding",
+                "F1",
+                "--label",
+                "fixed",
+                "--finding-class",
+                "naive-datetime",
+            ]
+        )
+        == 0
+    )
+    retry_same = json.loads(capsys.readouterr().out)
+    assert retry_same["status"] == "already recorded"
+    assert retry_same["finding_class"] == "naive-datetime"
+
+    # F1: Repeating the same label with a different slug refuses (exit 1) instead of echoing an unstored slug.
+    assert (
+        recorder.finding_outcome_main(
+            [
+                "--task-id",
+                "rev-class",
+                "--pr",
+                "42",
+                "--finding",
+                "F1",
+                "--label",
+                "fixed",
+                "--finding-class",
+                "blind-except",
+            ]
+        )
+        == 1
+    )
+    assert "with finding_class naive-datetime" in capsys.readouterr().out
+
+    # F1: Adding a slug to an already-recorded untagged label refuses (exit 1) instead of echoing an unstored slug.
+    assert (
+        recorder.finding_outcome_main(
+            [
+                "--task-id",
+                "rev-class",
+                "--pr",
+                "42",
+                "--finding",
+                "F2",
+                "--label",
+                "fixed",
+                "--finding-class",
+                "naive-datetime",
+            ]
+        )
+        == 1
+    )
+    assert "without a finding_class" in capsys.readouterr().out
+
+    # Repeating a tagged finding without --finding-class remains an idempotent no-op without echoing a class.
+    assert (
+        recorder.finding_outcome_main(
+            [
+                "--task-id",
+                "rev-class",
+                "--pr",
+                "42",
+                "--finding",
+                "F1",
+                "--label",
+                "fixed",
+            ]
+        )
+        == 0
+    )
+    retry_omit = json.loads(capsys.readouterr().out)
+    assert retry_omit["status"] == "already recorded"
+    assert "finding_class" not in retry_omit
 
     # Placed peer relay refuses --finding-class instead of silently dropping it.
     from lu_machinery.fleet_comms import peer_relay

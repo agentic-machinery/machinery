@@ -4511,6 +4511,8 @@ def record_finding_outcome(
         added = model_stats_rows.record_finding_outcomes(task_root.parent, [entry])
     except model_stats_rows.OutcomeConflict as exc:
         subject = "a verdict" if finding_id is None else "a finding"
+        if "finding_class" in str(exc):
+            raise RecordError(f"{exc}: a finding keeps its first recorded finding_class") from None
         raise RecordError(f"{exc}: {subject} takes one label") from None
     except (FleetRepoError, TimeoutError, OSError) as exc:
         raise RecordError(f"finding-outcome ledger unavailable: {type(exc).__name__}") from None
