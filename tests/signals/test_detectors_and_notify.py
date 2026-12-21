@@ -608,3 +608,96 @@ def test_smtp_notifier_omits_internal_headers_verifies_tls_and_refuses_plaintext
     assert "operator-cli-signed-out" not in captured["raw_msg"]
     assert "X-Signal-Idempotency-Key" not in captured["raw_msg"]
 
+
+def test_escalation_failover_proceeds_after_earlier_stage_failures() -> None:
+    """Defect class: failed earlier-stage deliveries exhaust a shared counter and suppress CTO or missed-target escalation (F10)."""
+    from lu_machinery.signals.ledger import reconstruct_cases_from_rows
+
+    reg = load_registry(check_imports=False, check_runbooks=False)
+    spec = reg.by_id("monitor-api-unhealthy")
+    assert spec is not None
+    t0 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+
+    # Simulate failed stage-1 owner_lane deliveries at minutes 0, 5, and 9 (exhausting stage 1 retries).
+    rows: list[dict[str, Any]] = [
+        {
+            "case_id": "monitor-api-unhealthy:occ-f10",
+            "case_ref": "SIG-F10000000001",
+            "signal_id": spec.id,
+            "subject": "monitor-api",
+            "occurrence_id": "occ-f10",
+            "event": "observed",
+            "actor": "signal-loop",
+            "metadata": {"owner": spec.owner},
+            "occurred_at": t0,
+        }
+    ]
+    for minute in (0, 5, 9):
+        rows.append(
+            {
+                "case_id": "monitor-api-unhealthy:occ-f10",
+                "case_ref": "SIG-F10000000001",
+                "signal_id": spec.id,
+                "subject": "monitor-api",
+                "occurrence_id": "occ-f10",
+                "event": "escalated",
+                "actor": "signal-loop",
+                "metadata": {"stage": 1, "target": "owner_lane", "delivery_ok": False},
+                "occurred_at": t0 + timedelta(minutes=minute),
+            }
+        )
+    case_after_s1_fails = reconstruct_cases_from_rows(rows)["monitor-api-unhealthy:occ-f10"]
+    assert case_after_s1_fails.escalation_stage == 0
+    assert case_after_s1_fails.failed_attempts_for_stage(1) == 3
+
+    # At minute 15, CTO stage (stage 2) MUST be selected despite stage 1 exhausting retries!
+    d15 = evaluate_escalation(spec=spec, case=case_after_s1_fails, now=t0 + timedelta(minutes=15))
+    assert d15.should_notify is True
+    assert d15.stage == 2
+    assert d15.target == "cto"
+    assert d15.reason_code == "act_now_escalate_cto_10m"
+
+    # Even if CTO (stage 2) also fails 3 times, minute 30 MUST fail over to owner_channel (stage 3).
+    for minute in (10, 15, 20):
+        rows.append(
+            {
+                "case_id": "monitor-api-unhealthy:occ-f10",
+                "case_ref": "SIG-F10000000001",
+                "signal_id": spec.id,
+                "subject": "monitor-api",
+                "occurrence_id": "occ-f10",
+                "event": "escalated",
+                "actor": "signal-loop",
+                "metadata": {"stage": 2, "target": "cto", "delivery_ok": False},
+                "occurred_at": t0 + timedelta(minutes=minute),
+            }
+        )
+    case_after_s2_fails = reconstruct_cases_from_rows(rows)["monitor-api-unhealthy:occ-f10"]
+    d30 = evaluate_escalation(spec=spec, case=case_after_s2_fails, now=t0 + timedelta(minutes=30))
+    assert d30.should_notify is True
+    assert d30.stage == 3
+    assert d30.target == "owner_channel"
+
+    # Even if stage 3 and stage 4 fail, minute 65 MUST select stage 5 with missed_target=True!
+    for stg, mins in ((3, (30, 35, 40)), (4, (45, 50, 55))):
+        for minute in mins:
+            rows.append(
+                {
+                    "case_id": "monitor-api-unhealthy:occ-f10",
+                    "case_ref": "SIG-F10000000001",
+                    "signal_id": spec.id,
+                    "subject": "monitor-api",
+                    "occurrence_id": "occ-f10",
+                    "event": "escalated",
+                    "actor": "signal-loop",
+                    "metadata": {"stage": stg, "target": "owner_channel", "delivery_ok": False},
+                    "occurred_at": t0 + timedelta(minutes=minute),
+                }
+            )
+    case_after_s4_fails = reconstruct_cases_from_rows(rows)["monitor-api-unhealthy:occ-f10"]
+    d65 = evaluate_escalation(spec=spec, case=case_after_s4_fails, now=t0 + timedelta(minutes=65))
+    assert d65.should_notify is True
+    assert d65.stage == 5
+    assert d65.target == "owner_channel"
+    assert d65.missed_target is True
+

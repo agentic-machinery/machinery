@@ -549,6 +549,7 @@ def test_cli_status_and_problem_lifecycle_end_to_end(
 def test_hung_detector_times_out_without_blocking_and_crash_after_intent_logs_ambiguous(
     signals_pg: dict[str, str],  # noqa: F811
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: hung detector blocks tick past deadline, UNKNOWN spams ledger, or crash after intent duplicates/drops audit."""
     from lu_machinery.signals.ledger import (
@@ -566,10 +567,19 @@ def test_hung_detector_times_out_without_blocking_and_crash_after_intent_logs_am
     state_dir = tmp_path / "hung_and_crash"
     t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
 
-    # 1. F17: Hung detector aborts while still blocked (synchronized proof, no wall-clock flake).
+    # 1. F17: Hung detector aborts while still blocked, with a startup handshake so the timeout
+    # join only starts AFTER the worker enters the blocking detector body (no scheduling flake).
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
+    orig_join = threading.Thread.join
+
+    def synchronized_join(self: threading.Thread, timeout: float | None = None) -> None:
+        if timeout is not None and self.daemon:
+            assert started.wait(timeout=5.0), "detector thread failed to enter body"
+        orig_join(self, timeout=timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", synchronized_join)
     try:
         def hung_detector(_sp: SignalSpec, **_kw: Any) -> DetectorOutput:
             started.set()
@@ -592,6 +602,7 @@ def test_hung_detector_times_out_without_blocking_and_crash_after_intent_logs_am
         assert s_hung.status == "ok"
         assert s_hung.unknown_sources == 1
     finally:
+        monkeypatch.undo()
         release.set()
 
     # 2. Simulate crash after committing intent (before writing acted): next tick must NOT execute handler
@@ -936,3 +947,208 @@ def test_round1_review_regressions_cursor_retry_circuit_hysteresis_idle_tx_and_u
     assert s_f6.status == "deadline_exceeded"
     assert s_f6.heartbeat_ok is False
     assert s_f6.cases_opened == 1
+
+    # 7. F6: Heartbeat that starts with 0.1s remaining and finishes past the 10.0s tick deadline MUST
+    # report deadline_exceeded (never status=ok).
+    clock_now = [0.0]
+
+    def _hb_overruns() -> tuple[bool, str]:
+        clock_now[0] = 10.9
+        return True, "heartbeat_ok:200"
+
+    def _det_near_deadline(sp: SignalSpec, **_kw: Any) -> DetectorOutput:
+        clock_now[0] = 9.9
+        return DetectorOutput(sp.id, (SignalReading("_all", ReadingStatus.CLEAR, "no_overdue_decisions"),))
+
+    s_f6_hb = run_tick(
+        reg_f6,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "f6_hb",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=_hb_overruns,
+        detector_overrides={"retro-decisions-overdue": _det_near_deadline},
+        now_fn=lambda: t0,
+        monotonic_fn=lambda: clock_now[0],
+    )
+    assert s_f6_hb.status == "deadline_exceeded"
+    assert s_f6_hb.heartbeat_ok is False
+    assert s_f6_hb.heartbeat_detail == "heartbeat_deadline_exceeded"
+
+    # 8. F15: Real detect_telemetry_completeness emits a numeric return metric for result.gaps subjects,
+    # allowing signals accept and automatic reopening with the real detector output!
+    from lu_machinery.signals.detectors.telemetry import detect_telemetry_completeness
+
+    reg_gap = replace(
+        _slice1_registry("telemetry-completeness"),
+        thresholds={"telemetry.unknown_share_max": 0.10, "telemetry.unrecorded_settlement_causes_max": 5},
+    )
+    gap_spec = replace(reg_gap.signals[0], hysteresis=replace(reg_gap.signals[0].hysteresis, min_consecutive_ticks=1))
+    reg_gap = replace(reg_gap, signals=(gap_spec,))
+
+    def _real_gap_detector(sp: SignalSpec, **kw: Any) -> DetectorOutput:
+        cur_iso = kw["now"].isoformat()
+
+        def _fake_fetch(url: str, _timeout: float) -> dict[str, Any]:
+            if "process-report" in url:
+                return {
+                    "generated_at": cur_iso,
+                    "result": {
+                        "gaps": {
+                            "merge_queue_ejections": "no_recorded_denominator",
+                            "rework_after_merge": "no_recorded_source",
+                        },
+                        "metrics": [],
+                    },
+                }
+            return {
+                "generated_at": cur_iso,
+                "result": {"unknown_by_reason": {"settlement_cause_not_recorded": 0}},
+            }
+
+        return detect_telemetry_completeness(
+            sp,
+            now=kw["now"],
+            thresholds=kw["thresholds"],
+            fetcher=_fake_fetch,
+        )
+
+    s_gap1 = run_tick(
+        reg_gap,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "gap_accept",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"telemetry-completeness": _real_gap_detector},
+        now_fn=lambda: t0,
+    )
+    assert s_gap1.cases_opened == 2
+
+    with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+        gap_case = active_case_for_subject(
+            conn, signal_id="telemetry-completeness", subject="missing-source:merge_queue_ejections"
+        )
+        assert gap_case is not None
+        assert gap_case.observed_metric_name == "missing_source:merge_queue_ejections"
+        # Accept with threshold=1.0 -> stays accepted while gap persists at 1.0 until review_by.
+        accept_known_bug(
+            conn,
+            case_id=gap_case.case_id,
+            spec=gap_spec,
+            actor="codex-monitor",
+            owner="monitor",
+            workaround="Track merge-queue ejections via re-entry detail until denominator lands.",
+            review_by=t0.date() + timedelta(days=14),
+            return_metric="missing_source:merge_queue_ejections",
+            return_threshold=1.0,
+            registry_version=reg_gap.version_sha256,
+            today=t0.date(),
+            now=t0,
+        )
+        conn.commit()
+
+    # Next day (before review_by): stays accepted, not reopened!
+    s_gap2 = run_tick(
+        reg_gap,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "gap_accept",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"telemetry-completeness": _real_gap_detector},
+        now_fn=lambda: t0 + timedelta(days=1),
+    )
+    assert s_gap2.cases_reopened == 0
+
+    # At review_by (t0 + 14d): automatically reopens!
+    s_gap3 = run_tick(
+        reg_gap,
+        conn_factory=_conn_factory(signals_pg["service_dsn"]),
+        state_dir=state_dir / "gap_accept",
+        fleet_notifier=_FakeFleetNotifier(),
+        owner_notifier=_FakeOwnerNotifier(),
+        heartbeat_fn=lambda: (True, "ok"),
+        detector_overrides={"telemetry-completeness": _real_gap_detector},
+        now_fn=lambda: t0 + timedelta(days=14),
+    )
+    assert s_gap3.cases_reopened == 1
+
+    # 9. F18: Event-gated escalation delivery timeout preserves the EXACT same idempotency_key on retry
+    # so Fleet Comms deduplicates a late-finishing delivery instead of sending a duplicate!
+    reg_mon = replace(_slice1_registry("monitor-api-unhealthy"), detector_deadline_s=0.15)
+    mon_spec = replace(reg_mon.signals[0], hysteresis=replace(reg_mon.signals[0].hysteresis, min_consecutive_ticks=1))
+    reg_mon = replace(reg_mon, signals=(mon_spec,))
+    esc_started = threading.Event()
+    esc_release = threading.Event()
+    esc_finished = threading.Event()
+
+    class _SlowThenOkFleet:
+        def __init__(self) -> None:
+            self.esc_keys: list[str] = []
+
+        def send(
+            self,
+            *,
+            recipient: str,
+            channel: str,
+            body: str,
+            idempotency_key: str,
+            correlation_id: str,
+        ) -> DeliveryReceipt:
+            if idempotency_key.startswith("signal-esc:"):
+                self.esc_keys.append(idempotency_key)
+                if len(self.esc_keys) == 1:
+                    esc_started.set()
+                    esc_release.wait(timeout=5.0)
+                    esc_finished.set()
+                return DeliveryReceipt(ok=True, channel=channel, recipient=recipient, receipt_id="msg-dedup-1")
+            return DeliveryReceipt(ok=True, channel=channel, recipient=recipient, receipt_id="msg-prop-1")
+
+    slow_fleet = _SlowThenOkFleet()
+    det_mon = lambda sp, **_kw: DetectorOutput(  # noqa: E731
+        sp.id, (SignalReading("monitor-api-f18", ReadingStatus.BREACHED, "monitor_health_unreachable"),)
+    )
+    try:
+        s_esc1 = run_tick(
+            reg_mon,
+            conn_factory=_conn_factory(signals_pg["service_dsn"]),
+            state_dir=state_dir / "f18",
+            fleet_notifier=slow_fleet,
+            owner_notifier=_FakeOwnerNotifier(),
+            heartbeat_fn=lambda: (True, "ok"),
+            detector_overrides={"monitor-api-unhealthy": det_mon},
+            now_fn=lambda: t0,
+        )
+        assert s_esc1.escalations_sent == 0
+        # Release the late-finishing first delivery thread and wait for it to finish.
+        esc_release.set()
+        assert esc_finished.wait(timeout=5.0)
+
+        # Next tick retries stage 1 escalation: MUST pass the exact same idempotency_key!
+        s_esc2 = run_tick(
+            reg_mon,
+            conn_factory=_conn_factory(signals_pg["service_dsn"]),
+            state_dir=state_dir / "f18",
+            fleet_notifier=slow_fleet,
+            owner_notifier=_FakeOwnerNotifier(),
+            heartbeat_fn=lambda: (True, "ok"),
+            detector_overrides={"monitor-api-unhealthy": det_mon},
+            now_fn=lambda: t0 + timedelta(minutes=5),
+        )
+        assert s_esc2.escalations_sent == 1
+        assert len(slow_fleet.esc_keys) == 2
+        assert slow_fleet.esc_keys[0] == slow_fleet.esc_keys[1], (
+            f"retry mutated idempotency_key: {slow_fleet.esc_keys}"
+        )
+        with psycopg.connect(signals_pg["service_dsn"], row_factory=dict_row) as conn:
+            esc_rows = [
+                r
+                for r in fetch_action_rows(conn, signal_id="monitor-api-unhealthy")
+                if r["subject"] == "monitor-api-f18" and r["event"] == "escalated"
+            ]
+            assert len(esc_rows) == 2
+            assert esc_rows[0]["metadata"]["delivery_outcome"] == "unknown"
+            assert esc_rows[1]["metadata"]["delivery_outcome"] == "accepted"
+    finally:
+        esc_release.set()

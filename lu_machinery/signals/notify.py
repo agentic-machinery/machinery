@@ -15,8 +15,10 @@ import os
 import re
 import smtplib
 import ssl
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import EmailMessage
@@ -210,6 +212,26 @@ def resolve_lane_recipient(owner_lane: str) -> tuple[str, str]:
     return "cto", DURABLE_CTO_RECIPIENT
 
 
+def _pick_highest_due_escalation(
+    case: CaseState,
+    candidates_desc: list[tuple[int, str, str, bool]],
+) -> EscalationDecision:
+    """Select the highest currently-due escalation stage with per-stage retry tracking (F10).
+
+    Selecting the highest due stage first guarantees a newly due failover destination
+    (for example CTO at 10m, owner email at 30m, or hourly missed-target at 60m+) is
+    never suppressed or skipped because an earlier destination exhausted its retries.
+    """
+    if not candidates_desc:
+        return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+    stage, target, reason_code, missed_target = candidates_desc[0]
+    if case.escalation_stage >= stage:
+        return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+    if case.failed_attempts_for_stage(stage) < _MAX_FAILED_ESCALATION_RETRIES:
+        return EscalationDecision(True, stage, target, reason_code, missed_target=missed_target)
+    return EscalationDecision(False, case.escalation_stage, "none", "stage_retries_exhausted")
+
+
 def evaluate_escalation(
     *,
     spec: SignalSpec,
@@ -227,64 +249,59 @@ def evaluate_escalation(
         return EscalationDecision(False, case.escalation_stage, "none", "already_resolved")
     if case.status == "accepted":
         return EscalationDecision(False, case.escalation_stage, "none", "known_bug_accepted")
+
+    elapsed_s = max(0.0, (now - case.first_observed_at).total_seconds())
+
     if case.status == "acknowledged":
         if case.follow_through_deadline_at is not None and now < case.follow_through_deadline_at:
             return EscalationDecision(False, case.escalation_stage, "none", "acknowledged_within_deadline")
         # Follow-through deadline expired without resolution -> escalate to owner/CTO.
+        missed = spec.level == "act-now" and elapsed_s >= _ACT_NOW_MISSED_TARGET_S
         next_stage = max(case.escalation_stage + 1, 3)
+        if missed:
+            base = 3 if spec.escalate_owner_immediately else 5
+            next_stage = max(next_stage, base + int((elapsed_s - _ACT_NOW_MISSED_TARGET_S) // 3600))
         target = "owner_channel" if spec.level == "act-now" else "cto"
-        return EscalationDecision(True, next_stage, target, "ack_follow_through_expired")
-
-    elapsed_s = max(0.0, (now - case.first_observed_at).total_seconds())
+        return _pick_highest_due_escalation(
+            case,
+            [(next_stage, target, "ack_follow_through_expired", missed)],
+        )
 
     if spec.level == "act-now":
         # AC-07 & Neon C5: operator-only signals bypass the 10m CTO hop and page owner immediately.
         if spec.escalate_owner_immediately:
-            if case.escalation_stage < 1 and case.failed_escalation_attempts < _MAX_FAILED_ESCALATION_RETRIES:
-                return EscalationDecision(True, 1, "owner_channel", "operator_immediate_escalation")
-            if elapsed_s >= _ACT_NOW_OWNER_REPEAT_S and case.escalation_stage < 2:
-                return EscalationDecision(True, 2, "owner_channel", "operator_repeat_45m")
+            due: list[tuple[int, str, str, bool]] = []
             if elapsed_s >= _ACT_NOW_MISSED_TARGET_S:
                 expected_hourly_stage = 3 + int((elapsed_s - _ACT_NOW_MISSED_TARGET_S) // 3600)
-                if case.escalation_stage < expected_hourly_stage:
-                    return EscalationDecision(
-                        True, expected_hourly_stage, "owner_channel", "act_now_missed_1h_target", missed_target=True
-                    )
-            return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+                due.append((expected_hourly_stage, "owner_channel", "act_now_missed_1h_target", True))
+            if elapsed_s >= _ACT_NOW_OWNER_REPEAT_S:
+                due.append((2, "owner_channel", "operator_repeat_45m", False))
+            due.append((1, "owner_channel", "operator_immediate_escalation", False))
+            return _pick_highest_due_escalation(case, due)
 
         # Standard act-now ladder: 0m owner lane -> 10m CTO -> 30m owner -> 45m owner -> 60m+ hourly missed target.
-        if case.escalation_stage < 1 and case.failed_escalation_attempts < _MAX_FAILED_ESCALATION_RETRIES:
-            return EscalationDecision(True, 1, "owner_lane", "act_now_initial_lane")
-        if (
-            elapsed_s >= _ACT_NOW_CTO_DELAY_S
-            and case.escalation_stage < 2
-            and (case.failed_escalation_attempts < _MAX_FAILED_ESCALATION_RETRIES or case.escalation_stage >= 1)
-        ):
-            return EscalationDecision(True, 2, "cto", "act_now_escalate_cto_10m")
-        if elapsed_s >= _ACT_NOW_OWNER_DELAY_S and case.escalation_stage < 3:
-            return EscalationDecision(True, 3, "owner_channel", "act_now_escalate_owner_30m")
-        if elapsed_s >= _ACT_NOW_OWNER_REPEAT_S and case.escalation_stage < 4:
-            return EscalationDecision(True, 4, "owner_channel", "act_now_repeat_owner_45m")
+        due = []
         if elapsed_s >= _ACT_NOW_MISSED_TARGET_S:
             expected_hourly_stage = 5 + int((elapsed_s - _ACT_NOW_MISSED_TARGET_S) // 3600)
-            if case.escalation_stage < expected_hourly_stage:
-                return EscalationDecision(
-                    True, expected_hourly_stage, "owner_channel", "act_now_missed_1h_target", missed_target=True
-                )
-        return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+            due.append((expected_hourly_stage, "owner_channel", "act_now_missed_1h_target", True))
+        if elapsed_s >= _ACT_NOW_OWNER_REPEAT_S:
+            due.append((4, "owner_channel", "act_now_repeat_owner_45m", False))
+        if elapsed_s >= _ACT_NOW_OWNER_DELAY_S:
+            due.append((3, "owner_channel", "act_now_escalate_owner_30m", False))
+        if elapsed_s >= _ACT_NOW_CTO_DELAY_S:
+            due.append((2, "cto", "act_now_escalate_cto_10m", False))
+        due.append((1, "owner_lane", "act_now_initial_lane", False))
+        return _pick_highest_due_escalation(case, due)
 
     # this-week ladder: escalate_after_s -> owner lane -> 1 day -> CTO -> 36h -> owner channel.
-    if (
-        elapsed_s >= spec.escalate_after_s
-        and case.escalation_stage < 1
-        and case.failed_escalation_attempts < _MAX_FAILED_ESCALATION_RETRIES
-    ):
-        return EscalationDecision(True, 1, "owner_lane", "this_week_escalate_lane")
-    if elapsed_s >= _THIS_WEEK_CTO_DELAY_S and case.escalation_stage < 2:
-        return EscalationDecision(True, 2, "cto", "this_week_escalate_cto_1d")
-    if elapsed_s >= _THIS_WEEK_OWNER_DELAY_S and case.escalation_stage < 3:
-        return EscalationDecision(True, 3, "owner_channel", "this_week_escalate_owner")
-    return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+    due = []
+    if elapsed_s >= _THIS_WEEK_OWNER_DELAY_S:
+        due.append((3, "owner_channel", "this_week_escalate_owner", False))
+    if elapsed_s >= _THIS_WEEK_CTO_DELAY_S:
+        due.append((2, "cto", "this_week_escalate_cto_1d", False))
+    if elapsed_s >= spec.escalate_after_s:
+        due.append((1, "owner_lane", "this_week_escalate_lane", False))
+    return _pick_highest_due_escalation(case, due)
 
 
 class FleetCommsNotifier:
@@ -445,6 +462,8 @@ def ping_external_heartbeat(
     url: str | None = None,
     method: str = "HEAD",
     timeout_s: float = HEARTBEAT_TIMEOUT_S,
+    deadline_monotonic: float | None = None,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> tuple[bool, str]:
     """Send an empty GET/HEAD ping to the configured external dead-man heartbeat (AC-07, Neon C5).
 
@@ -460,6 +479,15 @@ def ping_external_heartbeat(
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or not parsed.hostname:
         return False, "heartbeat_url_invalid"
+
+    effective_timeout = timeout_s
+    if deadline_monotonic is not None:
+        remaining = deadline_monotonic - monotonic_fn()
+        if remaining <= 0:
+            return False, "heartbeat_deadline_exceeded"
+        effective_timeout = min(timeout_s, remaining)
+    if effective_timeout <= 0:
+        return False, "heartbeat_deadline_exceeded"
 
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req: object, fp: object, code: int, msg: str, headers: object, newurl: str) -> None:
@@ -477,8 +505,10 @@ def ping_external_heartbeat(
         headers={"User-Agent": HEARTBEAT_USER_AGENT},
     )
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=effective_timeout) as resp:
             status = int(getattr(resp, "status", 200))
+            if deadline_monotonic is not None and monotonic_fn() > deadline_monotonic:
+                return False, "heartbeat_deadline_exceeded"
             if 200 <= status < 300:
                 return True, f"heartbeat_ok:{status}"
             return False, f"heartbeat_http_{status}"

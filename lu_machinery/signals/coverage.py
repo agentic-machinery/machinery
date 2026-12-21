@@ -40,6 +40,11 @@ _UI_WARNING_TOKENS = (
     "STALE",
     "FRESHNESS UNKNOWN",
 )
+# F13: recognize warning/bad status classes within compound HTML/JS class attributes
+# such as class="callout bad", class="callout warn", class="badge warn", or class="... is-bad".
+_UI_WARNING_CLASS_RE = re.compile(
+    r"""class(?:Name)?\s*=\s*["'`][^"'`]*\b(?:bad|warn|is-bad|is-warn)\b[^"'`]*["'`]"""
+)
 
 # Real production watcher & detector modules scanned directly via AST (relative to machinery_root()).
 WATCHER_MODULE_PATHS: tuple[tuple[str, str], ...] = (
@@ -215,6 +220,43 @@ def extract_watcher_outcomes_from_source(module_name: str, source_text: str) -> 
                 continue
             if stmt.name in {"main", "_build_parser", "_parser"}:
                 continue
+            # F12: discover distinct outcome identifiers passed to shared notice emitters
+            # (e.g. account_watch.tick calling note(..., kind, ...) or notices_sent.append({"kind": ...})).
+            fn_kinds: set[str] = set()
+            for inner in ast.walk(stmt):
+                if not isinstance(inner, ast.Call):
+                    continue
+                cname = _call_name(inner)
+                if cname == "note":
+                    if (
+                        len(inner.args) >= 3
+                        and isinstance(inner.args[2], ast.Constant)
+                        and isinstance(inner.args[2].value, str)
+                        and inner.args[2].value.strip()
+                    ):
+                        fn_kinds.add(inner.args[2].value.strip())
+                    for kw in inner.keywords:
+                        if (
+                            kw.arg == "kind"
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and kw.value.value.strip()
+                        ):
+                            fn_kinds.add(kw.value.value.strip())
+                elif cname == "append" and inner.args and isinstance(inner.args[0], ast.Dict):
+                    dnode = inner.args[0]
+                    for k_node, v_node in zip(dnode.keys, dnode.values, strict=False):
+                        if (
+                            isinstance(k_node, ast.Constant)
+                            and k_node.value == "kind"
+                            and isinstance(v_node, ast.Constant)
+                            and isinstance(v_node.value, str)
+                            and v_node.value.strip()
+                        ):
+                            fn_kinds.add(v_node.value.strip())
+            if fn_kinds:
+                outcomes.update(fn_kinds)
+                continue
             emits = any(
                 isinstance(inner, ast.Call) and _call_name(inner) in _WATCHER_EMITTER_CALLS
                 for inner in ast.walk(stmt)
@@ -277,7 +319,11 @@ def extract_ui_predicates_from_text(js_text: str, *, source_name: str) -> list[S
         match = _JS_FUNC_RE.match(line)
         if match:
             current_fn = match.group(1)
-        if current_fn and any(tok in line for tok in _UI_WARNING_TOKENS) and current_fn not in seen:
+        if (
+            current_fn
+            and (any(tok in line for tok in _UI_WARNING_TOKENS) or bool(_UI_WARNING_CLASS_RE.search(line)))
+            and current_fn not in seen
+        ):
             seen.add(current_fn)
             flagged.append(current_fn)
     return [SurfaceRef(kind="ui_predicate", ref=f"{source_name}:{fn}") for fn in flagged]

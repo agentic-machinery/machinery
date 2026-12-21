@@ -47,6 +47,7 @@ from lu_machinery.signals.ledger import (
     trip_circuit,
 )
 from lu_machinery.signals.notify import (
+    HEARTBEAT_TIMEOUT_S,
     DeliveryReceipt,
     FleetCommsNotifier,
     FleetNotifier,
@@ -211,6 +212,8 @@ def _topological_signals(specs: tuple[SignalSpec, ...]) -> list[SignalSpec]:
 
 def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
     """Run ``fn`` in a daemon thread with a real non-blocking wall-clock deadline."""
+    if timeout_s <= 0:
+        raise FuturesTimeoutError("signal callable exceeded deadline")
     result_box: list[Any] = []
     error_box: list[BaseException] = []
 
@@ -222,7 +225,7 @@ def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
 
     worker = threading.Thread(target=_target, daemon=True)
     worker.start()
-    worker.join(timeout=max(0.05, timeout_s))
+    worker.join(timeout=timeout_s)
     if worker.is_alive():
         raise FuturesTimeoutError("signal callable exceeded deadline")
     if error_box:
@@ -269,8 +272,9 @@ def _send_escalation(
     timeout_s: float,
 ) -> bool:
     """Deliver one bounded escalation step and append ``escalated`` + ``notified`` rows."""
-    retry_suffix = f":r{case.failed_escalation_attempts}" if case.failed_escalation_attempts > 0 else ""
-    idempotency_key = f"signal-esc:{case.case_id}:s{decision_stage}{retry_suffix}"
+    # F18: keep idempotency_key stable per (case_id, stage) across retries so Fleet Comms
+    # deduplicates any late-finishing delivery after a caller timeout and returns the existing receipt.
+    idempotency_key = f"signal-esc:{case.case_id}:s{decision_stage}"
     # F7: end any open read transaction before blocking network delivery.
     conn.commit()
 
@@ -305,9 +309,12 @@ def _send_escalation(
             correlation_id=f"signal:{case.case_id}",
         )
 
+    delivery_outcome = "failed"
     try:
         receipt = _run_with_timeout(_deliver, timeout_s)
+        delivery_outcome = "accepted" if receipt.ok else "failed"
     except FuturesTimeoutError:
+        delivery_outcome = "unknown"
         receipt = DeliveryReceipt(
             ok=False,
             channel="owner-email" if decision_target == "owner_channel" else "fleet-comms",
@@ -316,6 +323,7 @@ def _send_escalation(
             error="escalation_delivery_timeout",
         )
     except Exception as exc:
+        delivery_outcome = "failed"
         receipt = DeliveryReceipt(
             ok=False,
             channel="owner-email" if decision_target == "owner_channel" else "fleet-comms",
@@ -341,6 +349,8 @@ def _send_escalation(
             "target": decision_target,
             "missed_target": missed_target,
             "delivery_ok": receipt.ok,
+            "delivery_outcome": delivery_outcome,
+            "idempotency_key": idempotency_key,
         },
         occurred_at=now,
     )
@@ -393,7 +403,6 @@ def run_tick(
 
     fleet = fleet_notifier if fleet_notifier is not None else FleetCommsNotifier()
     owner_channel = owner_notifier if owner_notifier is not None else StandaloneEmailNotifier()
-    heartbeat = heartbeat_fn if heartbeat_fn is not None else ping_external_heartbeat
 
     file_lock = FileLock(str(lock_path), timeout=0)
     try:
@@ -935,10 +944,14 @@ def run_tick(
 
             _atomic_write_json(hysteresis_path, hysteresis_state)
 
-            # F6: also verify remaining tick budget BEFORE emitting the dead-man success heartbeat.
-            if not deadline_hit and _remaining_s() <= 0:
-                deadline_hit = True
-                notes.append("tick_deadline_exceeded_before_heartbeat")
+            # F6: enforce remaining tick budget before, during, and through heartbeat completion.
+            deadline_at = t0 + registry.tick_deadline_s
+            rem_hb = 0.0
+            if not deadline_hit:
+                rem_hb = _remaining_s()
+                if rem_hb <= 0:
+                    deadline_hit = True
+                    notes.append("tick_deadline_exceeded_before_heartbeat")
 
             if deadline_hit:
                 return TickSummary(
@@ -959,7 +972,56 @@ def run_tick(
                 )
 
             conn.commit()
-            hb_ok, hb_detail = heartbeat()
+            hb_call: Callable[[], tuple[bool, str]] = (
+                heartbeat_fn
+                if heartbeat_fn is not None
+                else partial(
+                    ping_external_heartbeat,
+                    timeout_s=min(HEARTBEAT_TIMEOUT_S, rem_hb),
+                    deadline_monotonic=deadline_at,
+                    monotonic_fn=monotonic_fn,
+                )
+            )
+            try:
+                hb_ok, hb_detail = _run_with_timeout(hb_call, rem_hb)
+            except FuturesTimeoutError:
+                notes.append("tick_deadline_exceeded_during_heartbeat")
+                return TickSummary(
+                    status="deadline_exceeded",
+                    started_at=started.isoformat(),
+                    finished_at=now_fn().astimezone(UTC).isoformat(),
+                    evaluated_signals=evaluated,
+                    cases_opened=opened,
+                    cases_resolved=resolved,
+                    cases_reopened=reopened,
+                    actions_executed=actions_executed,
+                    escalations_sent=escalations_sent,
+                    circuits_tripped=circuits_tripped,
+                    unknown_sources=unknown_sources,
+                    heartbeat_ok=False,
+                    heartbeat_detail="heartbeat_deadline_exceeded",
+                    notes=tuple(notes),
+                )
+
+            if _remaining_s() <= 0 or hb_detail == "heartbeat_deadline_exceeded":
+                notes.append("tick_deadline_exceeded_during_heartbeat")
+                return TickSummary(
+                    status="deadline_exceeded",
+                    started_at=started.isoformat(),
+                    finished_at=now_fn().astimezone(UTC).isoformat(),
+                    evaluated_signals=evaluated,
+                    cases_opened=opened,
+                    cases_resolved=resolved,
+                    cases_reopened=reopened,
+                    actions_executed=actions_executed,
+                    escalations_sent=escalations_sent,
+                    circuits_tripped=circuits_tripped,
+                    unknown_sources=unknown_sources,
+                    heartbeat_ok=False,
+                    heartbeat_detail="heartbeat_deadline_exceeded",
+                    notes=tuple(notes),
+                )
+
             return TickSummary(
                 status="ok",
                 started_at=started.isoformat(),

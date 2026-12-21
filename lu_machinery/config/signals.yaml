@@ -42,6 +42,7 @@ signals:
       - {kind: ui_predicate, ref: "index.html:renderChips"}
       - {kind: ui_predicate, ref: "index.html:paintBrief"}
       - {kind: ui_predicate, ref: "index.html:refreshBrief"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderServers"}
 
   - id: retro-decisions-overdue
     source: {kind: ledger, ref: "lu_machinery.retro_ledger validate --as-of <date>"}
@@ -126,6 +127,10 @@ signals:
       - {kind: ui_predicate, ref: "telemetry.html:renderDeployCheck"}
       - {kind: ui_predicate, ref: "telemetry.html:renderProcessReport"}
       - {kind: ui_predicate, ref: "telemetry.html:renderChips"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderLogCompletenessNote"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderEntryDetails"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderWorkRow"}
+      - {kind: ui_predicate, ref: "telemetry.html:renderRefusedRow"}
 
   - id: operator-cli-signed-out
     source: {kind: api, ref: "GET /api/ops/v1/alerts (CliHealthSignedOut)"}
@@ -151,6 +156,7 @@ signals:
       - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:all_clis_signed_in"}
       - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:cli_signed_out"}
       - {kind: ui_predicate, ref: "machinery.js:signInCell"}
+      - {kind: ui_predicate, ref: "index.html:renderPaceSignInFlag"}
 
   - id: review-verdict-unrecorded
     source: {kind: ledger, ref: "finished review tasks vs recorded PR verdicts (propose-only; never act in slice 1)"}
@@ -442,6 +448,7 @@ signals:
       - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:fn:_scan_finalization_attention"}
       - {kind: watcher, ref: "lu_machinery.fleet_comms.bottleneck_alerts:fn:scan_bottlenecks_at_inbox_checkpoint"}
       - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:fn:route"}
+      - {kind: watcher, ref: "lu_machinery.orchestration.stalled_work:held_turn_lease"}
       - {kind: ui_predicate, ref: "machinery.js:freshnessCell"}
       - {kind: ui_predicate, ref: "machinery.js:readingCell"}
       - {kind: ui_predicate, ref: "machinery.js:ciLabel"}
@@ -508,8 +515,10 @@ signals:
       - {kind: ui_predicate, ref: "projects.html:renderProjectChips"}
       - {kind: ui_predicate, ref: "projects.html:projectSourceValue"}
       - {kind: ui_predicate, ref: "projects.html:updatePlanningDom"}
+      - {kind: ui_predicate, ref: "projects.html:renderGoalProgress"}
       - {kind: ui_predicate, ref: "pull-requests.html:renderSummaryStrip"}
       - {kind: ui_predicate, ref: "pull-requests.html:renderPrs"}
+      - {kind: ui_predicate, ref: "routing.html:recentNote"}
       - {kind: ui_predicate, ref: "routing.html:recentState"}
       - {kind: ui_predicate, ref: "routing.html:admissionSplit"}
       - {kind: ui_predicate, ref: "routing.html:laneRow"}
@@ -548,7 +557,12 @@ signals:
       - {kind: alert, ref: UsageCacheStale}
       - {kind: alert, ref: UsageFleetAvailabilityLow}
       - {kind: alert, ref: UsagePoolReadingStale}
-      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:fn:tick"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:dispatch_failed"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:overspend"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:queue_empty_expiring_allowance"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:stale_reading"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:warn_48h"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:waste"}
       - {kind: ui_predicate, ref: "machinery.js:formatHeadroomCell"}
       - {kind: ui_predicate, ref: "machinery.js:subscriptionChips"}
       - {kind: ui_predicate, ref: "index.html:formatLimitLine"}
@@ -568,6 +582,7 @@ signals:
 
 exempt_surfaces:
   - {kind: alert, ref: Watchdog, reason: "Dead-man heartbeat fires continuously by design; not an actionable incident."}
+  - {kind: watcher, ref: "lu_machinery.fleet.account_watch:auto_start", reason: "Informational auto-start audit notice from account_watch, not a fault signal."}
   - {kind: route, ref: /, reason: "Dashboard SPA HTML entrypoint, not a signal producer."}
   - {kind: route, ref: "/{path:path}", reason: "Static dashboard SPA fallback route, not a signal producer."}
   - {kind: route, ref: /favicon.ico, reason: "Static browser icon asset."}

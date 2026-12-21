@@ -679,6 +679,56 @@ def test_owner_problem_closure_gate_refuses_every_missing_proof(signals_pg: dict
                 actor="claude-cto",
             )
 
+        # 6. F14: Problem opened with a bound signal_id CANNOT be closed using evidence from a different signal!
+        bound_prob_id, _, _ = open_problem(
+            conn,
+            summary="Overdue retro decision missed by weekly sweep",
+            owner_lane="cto",
+            gap_class="signal_wrong",
+            actor="owner",
+            signal_id="retro-decisions-overdue",
+            occurred_at=now,
+        )
+        conn.commit()
+        with pytest.raises(ClosureGateError, match="bound to signal 'retro-decisions-overdue'"):
+            close_problem(
+                conn,
+                problem_id=bound_prob_id,
+                registry=reg,
+                signal_id="telemetry-completeness",
+                cause_fix_ref="pr:agentic-machinery/machinery#3111",
+                replay_test_ref="tests/signals/test_detectors_and_notify.py::test_replay",
+                control_check_ref="tests/signals/test_detectors_and_notify.py::test_control",
+                action_ledger_id=verified_id,
+                actor="claude-cto",
+            )
+
+        # Problem opened WITHOUT a signal_id CAN be assigned a valid signal at closure time.
+        unbound_prob_id, _, _ = open_problem(
+            conn,
+            summary="Unbound owner-raised telemetry gap awaiting signal assignment",
+            owner_lane="monitor",
+            gap_class="no_signal",
+            actor="owner",
+            signal_id=None,
+            occurred_at=now,
+        )
+        conn.commit()
+        unbound_close_id = close_problem(
+            conn,
+            problem_id=unbound_prob_id,
+            registry=reg,
+            signal_id="telemetry-completeness",
+            cause_fix_ref="pr:agentic-machinery/machinery#3111",
+            replay_test_ref="tests/signals/test_detectors_and_notify.py::test_replay",
+            control_check_ref="tests/signals/test_detectors_and_notify.py::test_control",
+            action_ledger_id=verified_id,
+            actor="claude-cto",
+            occurred_at=now + timedelta(minutes=7),
+        )
+        conn.commit()
+        assert unbound_close_id > 0
+
 
 def test_reconstruct_cases_preserves_occurrence_isolation() -> None:
     """Defect class: separate occurrences of the same signal+subject overwrite each other's state."""

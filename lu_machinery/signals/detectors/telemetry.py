@@ -315,14 +315,17 @@ def detect_telemetry_completeness(
     if isinstance(gaps, Mapping):
         for gap_metric, gap_reason in sorted(gaps.items()):
             if isinstance(gap_metric, str) and gap_metric.strip() and isinstance(gap_reason, str) and gap_reason.strip():
+                clean_gap = gap_metric.strip()
                 readings.append(
                     SignalReading(
-                        subject=f"missing-source:{gap_metric.strip()}",
+                        subject=f"missing-source:{clean_gap}",
                         status=ReadingStatus.BREACHED,
                         reason_code="telemetry_measure_missing_source",
-                        evidence_ref=f"api:process-report:gap:{gap_metric.strip()}",
+                        evidence_ref=f"api:process-report:gap:{clean_gap}",
                         observed_at=report_ts or current,
-                        detail={"metric_id": gap_metric.strip(), "gap_reason": gap_reason.strip()},
+                        metric_name=f"missing_source:{clean_gap}",
+                        metric_value=1.0,
+                        detail={"metric_id": clean_gap, "gap_reason": gap_reason.strip()},
                     )
                 )
 

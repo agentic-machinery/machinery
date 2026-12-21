@@ -291,6 +291,7 @@ class CaseState:
     accepted_return_threshold: float | None = None
     escalation_stage: int = 0
     failed_escalation_attempts: int = 0
+    failed_escalation_attempts_by_stage: tuple[tuple[int, int], ...] = ()
     action_attempts: int = 0
     failed_verifications: int = 0
     last_acted_at: datetime | None = None
@@ -299,6 +300,12 @@ class CaseState:
     last_reason_code: str | None = None
     pending_intent_key: str | None = None
     observed_metric_name: str | None = None
+
+    def failed_attempts_for_stage(self, stage: int) -> int:
+        for stg, count in self.failed_escalation_attempts_by_stage:
+            if stg == stage:
+                return count
+        return 0
 
 
 @dataclass(frozen=True)

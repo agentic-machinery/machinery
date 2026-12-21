@@ -113,33 +113,41 @@ def test_registry_rejects_unregistered_owner_and_missing_runbook_heading(tmp_pat
 
 
 def test_coverage_catches_unmapped_ui_warning_and_new_watcher_outcome(tmp_path: Path) -> None:
-    """Defect class: new dashboard UI warning predicate (JS or HTML) or real watcher source branch escapes coverage (AC-01, F12, F13)."""
+    """Defect class: new dashboard UI warning predicate (including compound class attrs) or new outcome inside an existing watcher escapes coverage (AC-01, F12, F13)."""
     reg = load_registry(check_imports=False, check_runbooks=False)
     pkg_root = machinery_root()
 
-    # 1. Unmapped UI warning predicate in an inline dashboard HTML page (telemetry.html, F13).
+    # 1. Real dashboard inventory discovers compound-class warning predicates like telemetry.html:renderServers (F13).
+    real_telemetry_html = (pkg_root / "api" / "dashboards" / "telemetry.html").read_text(encoding="utf-8")
+    real_extracted = extract_ui_predicates_from_text(real_telemetry_html, source_name="telemetry.html")
+    assert SurfaceRef(kind="ui_predicate", ref="telemetry.html:renderServers") in real_extracted
+
+    # 2. Unmapped UI warning predicate using compound class attributes (callout bad / callout warn) fails validation (F13).
     html_copy = tmp_path / "telemetry.html"
-    original_html = (pkg_root / "api" / "dashboards" / "telemetry.html").read_text(encoding="utf-8")
     html_copy.write_text(
-        original_html + '\n<script>function newUndocumentedAlertBanner(x) { return text("STALE", "bad"); }</script>\n',
+        real_telemetry_html
+        + '\n<script>function newCompoundCalloutBanner(x) { return `<div class="callout bad">${x}</div>`; }</script>\n',
         encoding="utf-8",
     )
     extracted = extract_ui_predicates_from_text(html_copy.read_text(encoding="utf-8"), source_name="telemetry.html")
-    assert SurfaceRef(kind="ui_predicate", ref="telemetry.html:newUndocumentedAlertBanner") in extracted
+    assert SurfaceRef(kind="ui_predicate", ref="telemetry.html:newCompoundCalloutBanner") in extracted
 
     dash_files = [html_copy if p.name == "telemetry.html" else p for p in default_dashboard_files()]
     report_ui = audit_coverage(reg, repo_root=REPO_ROOT, ui_js_files=dash_files)
     assert not report_ui.ok
-    assert SurfaceRef(kind="ui_predicate", ref="telemetry.html:newUndocumentedAlertBanner") in report_ui.unmapped
+    assert SurfaceRef(kind="ui_predicate", ref="telemetry.html:newCompoundCalloutBanner") in report_ui.unmapped
 
-    # 2. New outcome branch added directly to a real production watcher source file (F12).
+    # 3. New outcome branch added inside an ALREADY-mapped shared watcher function (account_watch.tick) fails validation (F12).
     watcher_copy = tmp_path / "account_watch.py"
     original_watcher = (pkg_root / "fleet" / "account_watch.py").read_text(encoding="utf-8")
-    watcher_copy.write_text(
-        original_watcher
-        + "\n\ndef emit_new_unmapped_notice(authority):\n    return authority.publish_message('x')\n",
-        encoding="utf-8",
+    assert 'note(state, f"overspend:{pool}:{today}", "overspend", pool' in original_watcher
+    patched_watcher = original_watcher.replace(
+        'note(state, f"overspend:{pool}:{today}", "overspend", pool',
+        'note(state, f"new:{pool}:{today}", "brand_new_unmapped_outcome", pool, ["claude-cto"], "x")\n'
+        '                note(state, f"overspend:{pool}:{today}", "overspend", pool',
+        1,
     )
+    watcher_copy.write_text(patched_watcher, encoding="utf-8")
     watcher_files = [
         (mod, watcher_copy if mod == "lu_machinery.fleet.account_watch" else pkg_root / rel)
         for mod, rel in WATCHER_MODULE_PATHS
@@ -147,7 +155,7 @@ def test_coverage_catches_unmapped_ui_warning_and_new_watcher_outcome(tmp_path: 
     report_watcher = audit_coverage(reg, repo_root=REPO_ROOT, watcher_files=watcher_files)
     assert not report_watcher.ok
     assert (
-        SurfaceRef(kind="watcher", ref="lu_machinery.fleet.account_watch:fn:emit_new_unmapped_notice")
+        SurfaceRef(kind="watcher", ref="lu_machinery.fleet.account_watch:brand_new_unmapped_outcome")
         in report_watcher.unmapped
     )
 

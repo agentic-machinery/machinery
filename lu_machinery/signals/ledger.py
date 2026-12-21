@@ -283,6 +283,7 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
         acc_threshold: float | None = None
         escalation_stage = 0
         failed_escalation_attempts = 0
+        failed_by_stage: dict[int, int] = {}
         action_attempts = 0
         failed_verifications = 0
         last_acted_at: datetime | None = None
@@ -316,6 +317,7 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
                 acc_threshold = None
                 escalation_stage = 0
                 failed_escalation_attempts = 0
+                failed_by_stage = {}
             elif ev == "acknowledged":
                 status = "acknowledged"
                 ack_by = str(row["actor"])
@@ -349,13 +351,16 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
                 if meta.get("verified_ok") is False:
                     failed_verifications += 1
             elif ev == "escalated":
-                # F10: only advance escalation_stage on accepted delivery; track failed attempts separately.
+                # F10: only advance escalation_stage on accepted delivery; track failed attempts per stage.
+                stage = meta.get("stage")
                 if meta.get("delivery_ok") is False:
                     failed_escalation_attempts += 1
+                    if isinstance(stage, int):
+                        failed_by_stage[stage] = failed_by_stage.get(stage, 0) + 1
                 else:
-                    stage = meta.get("stage")
                     if isinstance(stage, int):
                         escalation_stage = max(escalation_stage, stage)
+                        failed_by_stage.pop(stage, None)
                     else:
                         escalation_stage += 1
                     failed_escalation_attempts = 0
@@ -381,6 +386,7 @@ def reconstruct_cases_from_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             accepted_return_threshold=acc_threshold,
             escalation_stage=escalation_stage,
             failed_escalation_attempts=failed_escalation_attempts,
+            failed_escalation_attempts_by_stage=tuple(sorted(failed_by_stage.items())),
             action_attempts=action_attempts,
             failed_verifications=failed_verifications,
             last_acted_at=last_acted_at,
@@ -746,7 +752,7 @@ def close_problem(
     try:
         prob_rows = conn.execute(
             """
-            SELECT id, problem_ref, event, summary, owner_lane, gap_class
+            SELECT id, problem_ref, event, summary, owner_lane, gap_class, signal_id
             FROM driver_state.signal_problem_event
             WHERE problem_id = %s
             ORDER BY id ASC
@@ -759,6 +765,17 @@ def close_problem(
         raise ClosureGateError(f"problem not found: {problem_id}")
     if str(prob_rows[-1]["event"]) == "closed":
         raise ClosureGateError(f"problem {problem_id} is already closed")
+    # F14: if a signal was attached when opening the problem, closure evidence MUST match it.
+    recorded_signals = [
+        str(r["signal_id"]).strip()
+        for r in prob_rows
+        if r.get("signal_id") is not None and str(r["signal_id"]).strip()
+    ]
+    if recorded_signals and recorded_signals[0] != signal_id:
+        raise ClosureGateError(
+            f"problem {problem_id} is bound to signal {recorded_signals[0]!r}; "
+            f"cannot close with signal {signal_id!r}"
+        )
 
     # Verify the referenced action_ledger_id exists, matches signal_id, and proves handler execution + verification.
     try:
