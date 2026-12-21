@@ -15,11 +15,18 @@ Routine mail rules live in ``fleet_communications.yaml`` under ``seat_wait``.
 A single setting (``seat_wait.file_routine_mail: false``) disables automatic
 filing. Every doubt (filled ``need``, unknown sender, unknown format, unreadable
 body, or failed journal write) wakes the seat without acknowledging the delivery.
+
+A wait started with a seat consumer identity holds a kernel lock for as long as it
+waits. ``seat_wait_armed`` reads that lock, so a Stop-time gate can tell that a
+wake is armed for exactly that consumer. The kernel drops the lock when the wait
+ends, however it ends, so a record can never outlive its wait.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -76,6 +83,9 @@ _RESUME_ACK_CLOCK_MARGIN_S = 1.0
 _MAX_REPORTED_HISTORY = 1000
 _WORKER_STATE_DIRNAME = "seat_wait_state"
 _WATCHER_LOCK_TIMEOUT_S = 5.0
+_ARMED_RECORD_ERROR = "armed_record_io_error"
+# The wait and its probe must accept exactly the same state directory, never a symlink to one.
+_ARMED_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 DRIVER_STATE_CLI_ENV = "LU_DRIVER_STATE_CLI"
 DRIVER_STATE_CLI_DEFAULT = "lu-driver-state"
 _TRUSTED_WRAPPER_SYSTEM_PATHS: tuple[Path, ...] = (Path("/usr/local/bin/lu-driver-state"),)
@@ -727,6 +737,79 @@ def _worker_state_path(plane_root: Path, recipient: str, tasks_dir: Path) -> Pat
         raise WorkerWatcherError("task_store_io_error") from exc
     tasks_digest = hashlib.sha256(resolved_tasks.encode("utf-8")).hexdigest()[:16]
     return plane_root / _WORKER_STATE_DIRNAME / f"{safe_recipient}-{tasks_digest}.json"
+
+
+def _armed_wait_path(plane_root: Path, recipient: str, worker_id: str) -> Path:
+    safe_recipient = re.sub(r"[^A-Za-z0-9._-]", "_", recipient)[:64] or "seat"
+    worker_digest = hashlib.sha256(worker_id.encode("utf-8")).hexdigest()[:16]
+    return plane_root / _WORKER_STATE_DIRNAME / f"{safe_recipient}-{worker_digest}.armed"
+
+
+@contextlib.contextmanager
+def _armed_wait(plane_root: Path, recipient: str, worker_id: str) -> Iterator[None]:
+    """Hold the shared armed lock of one seat consumer for the life of its wait.
+
+    Shared, so two waits of the same consumer both count. The file is empty and
+    is never removed: only the lock carries state, and the kernel releases it on
+    any exit, a kill included.
+    """
+    path = _armed_wait_path(plane_root, recipient, worker_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    directory_fd = os.open(path.parent, _ARMED_DIRECTORY_FLAGS)
+    try:
+        fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "armed wait record is not a regular file")
+        # A probe holds its exclusive test lock for microseconds, so this never waits long.
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def seat_wait_armed(*, recipient: str, worker_id: str, root: Path | None = None) -> bool | None:
+    """Whether a live seat-wait of this exact seat consumer is waiting on ``recipient``.
+
+    True: such a wait holds its armed lock now. False: none does. None: unknown
+    (the store root or the record cannot be read), which a caller must not treat
+    as armed. Read-only: it creates nothing.
+    """
+    if not worker_id:
+        return False
+    try:
+        path = _armed_wait_path(_resolve_plane_root(root), recipient, worker_id)
+    except PlaneRootAnchorError:
+        return None
+    try:
+        directory_fd = os.open(path.parent, _ARMED_DIRECTORY_FLAGS)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        # One probe at a time: a second probe must never mistake the first one's test lock for a wait.
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        except FileNotFoundError:
+            return False
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(directory_fd)
 
 
 def _is_valid_task_id(value: object) -> bool:
@@ -1756,65 +1839,82 @@ def run_seat_wait(
     filed_count = 0
     deadline = clock() + timeout
 
-    while True:
-        event_payload, filed_count = _process_inbox_tick(
-            recipient=recipient,
-            plane_root=plane_root,
-            tasks_dir=resolved_tasks_dir,
-            seat_worker_id=seat_worker_id,
-            seat_wait_worker_id=seat_wait_worker_id,
-            cfg=cfg,
-            pending_acks=pending_acks,
-            filed_count=filed_count,
-            journal_writer=journal_writer,
-            clock=clock,
-            utc_now=utc_now,
-        )
-        if event_payload is not None:
-            return event_payload, event_payload["event"] != "unknown"
-
-        if watcher is not None:
+    with contextlib.ExitStack() as armed:
+        if seat_worker_id is not None:
             try:
-                ended = watcher.poll_ended()
-            except WorkerWatcherError as exc:
+                armed.enter_context(_armed_wait(plane_root, recipient, seat_worker_id))
+            except OSError:
+                # A wait the Stop gate cannot see would be refused as missing: say why instead.
                 return (
                     {
                         "content_included": False,
                         "event": "unknown",
-                        "filed_count": filed_count,
-                        "reason": exc.cause,
+                        "filed_count": 0,
+                        "reason": _ARMED_RECORD_ERROR,
                         "recipient": recipient,
                     },
                     False,
                 )
-            if ended:
+
+        while True:
+            event_payload, filed_count = _process_inbox_tick(
+                recipient=recipient,
+                plane_root=plane_root,
+                tasks_dir=resolved_tasks_dir,
+                seat_worker_id=seat_worker_id,
+                seat_wait_worker_id=seat_wait_worker_id,
+                cfg=cfg,
+                pending_acks=pending_acks,
+                filed_count=filed_count,
+                journal_writer=journal_writer,
+                clock=clock,
+                utc_now=utc_now,
+            )
+            if event_payload is not None:
+                return event_payload, event_payload["event"] != "unknown"
+
+            if watcher is not None:
+                try:
+                    ended = watcher.poll_ended()
+                except WorkerWatcherError as exc:
+                    return (
+                        {
+                            "content_included": False,
+                            "event": "unknown",
+                            "filed_count": filed_count,
+                            "reason": exc.cause,
+                            "recipient": recipient,
+                        },
+                        False,
+                    )
+                if ended:
+                    return (
+                        {
+                            "content_included": False,
+                            "event": "workers",
+                            "filed_count": filed_count,
+                            "recipient": recipient,
+                            "workers": ended,
+                        },
+                        True,
+                    )
+
+            now_mono = clock()
+            remaining = deadline - now_mono
+            if remaining <= 0:
+                filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
                 return (
                     {
                         "content_included": False,
-                        "event": "workers",
+                        "event": "timeout",
                         "filed_count": filed_count,
                         "recipient": recipient,
-                        "workers": ended,
                     },
                     True,
                 )
-
-        now_mono = clock()
-        remaining = deadline - now_mono
-        if remaining <= 0:
-            filed_count += _flush_pending_acks(pending_acks, plane_root=plane_root, clock=clock)
-            return (
-                {
-                    "content_included": False,
-                    "event": "timeout",
-                    "filed_count": filed_count,
-                    "recipient": recipient,
-                },
-                True,
-            )
-        sleep_s = min(cfg.poll_interval_seconds, remaining)
-        if pending_acks:
-            next_ack = min(item.ack_not_before for item in pending_acks)
-            if next_ack > now_mono:
-                sleep_s = min(sleep_s, next_ack - now_mono)
-        sleep_fn(max(0.0, sleep_s))
+            sleep_s = min(cfg.poll_interval_seconds, remaining)
+            if pending_acks:
+                next_ack = min(item.ack_not_before for item in pending_acks)
+                if next_ack > now_mono:
+                    sleep_s = min(sleep_s, next_ack - now_mono)
+            sleep_fn(max(0.0, sleep_s))

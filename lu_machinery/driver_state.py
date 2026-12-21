@@ -50,7 +50,15 @@ continuation cap as ``agy-stop-hook`` and answers ``{"decision": "block",
 "reason": ...}`` to keep the turn going; gate failures allow the stop with a
 visible ``systemMessage``. In a turn the transcript shows a human prompt
 started, a final question or plan is conversation, so only that check is
-skipped; an unclassifiable turn keeps it. Both act only in the launcher's driver session:
+skipped; an unclassifiable turn keeps it. The Claude CTO seat also may not end a
+turn, an escalation included, unless a ``seat-wait`` of this exact session is
+waiting on the ``claude-cto`` inbox: queued mail starts no turn by itself
+(#3091). Unknown wait state refuses like a missing wait. Only a handover, a
+final message starting ``CTO-HANDOVER:``, ends a turn without one. This one
+check also holds when the launcher's best-effort pointer seed left no state
+file, and when the retry counter cannot be stored: the harness's own
+``stop_hook_active`` flag then bounds it to one refusal per turn. Both act only
+in the launcher's driver session:
 the Claude project directory must be the checkout that owns the state file.
 Uses the shared project interpreter and its installed CommonMark parser.
 """
@@ -106,6 +114,9 @@ MAX_CONSECUTIVE_CONTINUES = 4
 MAX_COUNTER_BYTES = 4096
 COUNTER_STORAGE_ERRORS = (OSError, ValueError, InstallError)
 ESCALATION_MARKER = "CTO-ESCALATION:"
+HANDOVER_MARKER = "CTO-HANDOVER:"
+CTO_INBOX_RECIPIENT = "claude-cto"
+_CLAUDE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
 CTO_EPIC = "epics"
 CTO_STATE_LANE = "cto"
 MANAGED_BEGIN = "<!-- BEGIN GENERATED: driver-state -->"
@@ -387,10 +398,12 @@ def _payload(stdin_text: str) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def _session_in(workspace: object) -> Path | None:
+def _session_in(workspace: object, *, pointer_required: bool = True) -> Path | None:
     """State path when ``workspace`` is the launcher's driver checkout."""
     path = state_path() if os.environ.get(STATE_ENV, "").strip() else None
-    if path is None or not path.is_file() or not os.environ.get("SESSION_HANDOFF_AGENT", "").strip():
+    if path is None or not os.environ.get("SESSION_HANDOFF_AGENT", "").strip():
+        return None
+    if pointer_required and not path.is_file():
         return None
     if not isinstance(workspace, str) or not workspace.strip():
         return None
@@ -410,7 +423,7 @@ def _driver_session(payload: dict) -> Path | None:
     return _session_in(workspaces[0])
 
 
-def _claude_session(payload: dict) -> Path | None:
+def _claude_session(payload: dict, *, pointer_required: bool = True) -> Path | None:
     """State path when this Claude Code hook runs inside the launcher's driver session.
 
     The project directory is fixed for the session; workers in other checkouts
@@ -423,7 +436,9 @@ def _claude_session(payload: dict) -> Path | None:
             return None
         if payload.get("hook_event_name") == "SessionStart" and payload.get("source") not in {"startup", "resume", "clear"}:
             return None
-    return _session_in(os.environ.get("CLAUDE_PROJECT_DIR", "").strip() or payload.get("cwd"))
+    return _session_in(
+        os.environ.get("CLAUDE_PROJECT_DIR", "").strip() or payload.get("cwd"), pointer_required=pointer_required
+    )
 
 
 def cmd_agy_hook(stdin_text: str) -> dict:
@@ -879,17 +894,27 @@ def cmd_agy_stop_hook(stdin_text: str) -> dict:
 def cmd_claude_stop_hook(stdin_text: str) -> dict:
     payload = _payload(stdin_text)
     path = _claude_session(payload)
+    wake_only = False
     if path is None:
-        return {}
+        # The launcher seeds the pointer best effort. The CTO wake check needs only the session
+        # binding, so it must not go silent with the file; the rest of the policy stays off.
+        path = _claude_session(payload, pointer_required=False) if _claude_cto_seat() else None
+        if path is None:
+            return {}
+        wake_only = True
     text = payload.get("last_assistant_message")
+    text = text if isinstance(text, str) else ""
     verdict = _stop_policy(
         path,
         _claude_conversation(payload),
-        text if isinstance(text, str) else "",
+        text,
         fully_idle=False,
         hook="claude-stop-hook",
         # Questions and plans are normal conversation in a turn the operator started.
         allow_question_or_plan=claude_turn_started_by_human(payload.get("transcript_path")),
+        wake_reason=None if _starts_with_marker(text, HANDOVER_MARKER) else _claude_cto_wake_reason(payload),
+        wake_only=wake_only,
+        first_stop=payload.get("stop_hook_active") is False,
     )
     if verdict is None:
         return {}
@@ -898,25 +923,78 @@ def cmd_claude_stop_hook(stdin_text: str) -> dict:
     return verdict
 
 
+def _starts_with_marker(text: str, marker: str) -> bool:
+    return text.strip().startswith(marker) and _message_prose(text).startswith(marker)
+
+
+def _claude_cto_seat() -> bool:
+    return os.environ.get("SESSION_SEAT") == "cto" and os.environ.get("SESSION_STREAM_HARNESS") == "claude-code"
+
+
+def _claude_cto_wake_reason(payload: dict) -> str | None:
+    """Why the Claude CTO seat may not end this turn yet, or None when it may or this is another seat.
+
+    Only a live ``seat-wait`` started with this session's consumer identity counts:
+    a predecessor's surviving wait ends in a process that wakes nobody here.
+    """
+    if not _claude_cto_seat():
+        return None
+    session = payload.get("session_id")
+    if not isinstance(session, str) or not _CLAUDE_SESSION_ID_RE.fullmatch(session):
+        return "this session's identity is missing, so no inbox wake can be confirmed; do not end the turn"
+    worker = f"{CTO_INBOX_RECIPIENT}-{session}"
+    try:
+        from lu_machinery.fleet_comms.seat_wait import seat_wait_armed
+
+        armed = seat_wait_armed(recipient=CTO_INBOX_RECIPIENT, worker_id=worker)
+    except Exception:
+        armed = None  # unknown is refused below, never passed
+    if armed is True:
+        return None
+    state = "no inbox wake is armed for this session" if armed is False else "the inbox wake state is unknown"
+    return (
+        f"{state}, and queued mail starts no turn by itself; start `LU_INBOX_WORKER={worker} "
+        f'"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms seat-wait --recipient {CTO_INBOX_RECIPIENT} '
+        "--watch-cto-tasks --timeout 2700` in the background, then end the turn "
+        f"(only once a restart request was accepted or your HANDOFF-DONE is posted, start the final message "
+        f"with `{HANDOVER_MARKER}` instead; after a refused restart you still own the inbox)"
+    )
+
+
 def _stop_policy(
-    path: Path, conversation: str, text: str, *, fully_idle: bool, hook: str, allow_question_or_plan: bool = False
+    path: Path,
+    conversation: str,
+    text: str,
+    *,
+    fully_idle: bool,
+    hook: str,
+    allow_question_or_plan: bool = False,
+    wake_reason: str | None = None,
+    wake_only: bool = False,
+    first_stop: bool = False,
 ) -> str | dict | None:
-    """Shared Stop policy: None allows, a string is the continuation reason, a dict is a gate failure."""
-    if text.strip().startswith(ESCALATION_MARKER) and _message_prose(text).startswith(ESCALATION_MARKER):
+    """Shared Stop policy: None allows, a string is the continuation reason, a dict is a gate failure.
+
+    ``wake_only`` judges nothing but ``wake_reason``, as an escalation does: a session whose pointer file is missing.
+    ``first_stop`` is the harness's word that no Stop refusal started this continuation.
+    """
+    wake_only = wake_only or _starts_with_marker(text, ESCALATION_MARKER)
+    if wake_only and wake_reason is None:
         with contextlib.suppress(*COUNTER_STORAGE_ERRORS):
             _reset_counter(path, conversation)
         return None
-    reasons = []
-    seat = os.environ.get("SESSION_HANDOFF_AGENT", "").strip()
-    minimum = minimum_workers()
-    workers = running_workers(seat) if minimum is not None else None
-    if minimum is not None and workers is None:
-        reasons.append("live worker count is unknown; restore worker telemetry before stopping")
-    elif workers is not None and workers < minimum:
-        reasons.append("your running workers are below the privately configured target; dispatch ready work")
-    why = None if allow_question_or_plan else ends_on_question_or_plan(text)
-    if why:
-        reasons.append(f"{why}; decide per the policy and execute it now")
+    reasons = [wake_reason] if wake_reason else []
+    if not wake_only:
+        seat = os.environ.get("SESSION_HANDOFF_AGENT", "").strip()
+        minimum = minimum_workers()
+        workers = running_workers(seat) if minimum is not None else None
+        if minimum is not None and workers is None:
+            reasons.append("live worker count is unknown; restore worker telemetry before stopping")
+        elif workers is not None and workers < minimum:
+            reasons.append("your running workers are below the privately configured target; dispatch ready work")
+        why = None if allow_question_or_plan else ends_on_question_or_plan(text)
+        if why:
+            reasons.append(f"{why}; decide per the policy and execute it now")
     if not reasons and fully_idle:
         reasons.append(
             f"nothing is armed to wake you; start a background `{_DISPATCH} wait` or set a `schedule` timer, then end the turn"
@@ -938,6 +1016,10 @@ def _stop_policy(
                 hook=hook,
             )
     except COUNTER_STORAGE_ERRORS:
+        if wake_reason and first_stop:
+            # The fault that lost the pointer may deny the counter too. The harness flag needs no
+            # storage and still bounds the refusals to one per turn (#2191).
+            return _continuation_reason(reasons, is_cto=is_cto)
         return _gate_failure(
             path,
             conversation,

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,7 +22,9 @@ from lu_machinery.fleet_comms.seat_wait import (
     JournalWriteError,
     load_seat_wait_config,
     run_seat_wait,
+    seat_wait_armed,
 )
+from tests.wait_helpers import wait_until
 
 pytestmark = pytest.mark.usefixtures("placeholder_seats_registered")
 
@@ -876,6 +880,112 @@ def test_ac05_config_switch_disables_routine_filing_and_deliveries_wait_keeps_wo
     wait_out = json.loads(capsys.readouterr().out)
     assert wait_out["result"] == "pending"
     assert wait_out["ids"] == [msg.message_id]
+
+
+_SEAT = "claude-cto-session-a"
+
+
+@pytest.mark.parametrize("identity", ["environment", "argument", "none"])
+def test_wait_is_recorded_armed_only_while_it_waits_and_only_for_its_own_consumer(
+    isolated_env: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, identity: str
+) -> None:
+    """Defect class: a Stop gate cannot tell an armed inbox wake from none (#3091): the wait leaves no
+    record, the record outlives the wait, or the wait of another session or recipient counts."""
+    plane, tasks, _ = isolated_env
+    if identity == "environment":  # the documented harness command passes it this way
+        monkeypatch.setenv("LU_INBOX_WORKER", _SEAT)
+
+    def armed(worker: str = _SEAT, recipient: str = "claude-cto") -> bool | None:
+        return seat_wait_armed(recipient=recipient, worker_id=worker, root=plane)
+
+    assert armed() is False
+    assert not (plane / "seat_wait_state").exists(), "the probe must stay read-only"
+    clock = FakeClock()
+    seen: set[tuple[bool | None, bool | None, bool | None]] = set()
+
+    def sleep_and_probe(seconds: float) -> None:
+        clock.sleep(seconds)
+        seen.add((armed(), armed(worker="claude-cto-session-b"), armed(recipient="codex-infra")))
+
+    payload, ok = run_seat_wait(
+        recipient="claude-cto",
+        timeout=3.0,
+        root=plane,
+        tasks_dir=tasks,
+        worker_id=_SEAT if identity == "argument" else None,
+        clock=clock.monotonic,
+        sleep_fn=sleep_and_probe,
+        utc_now=clock.utc_now,
+    )
+    assert (payload["event"], ok) == ("timeout", True)
+    # A wait started without a consumer identity belongs to no session, so it arms nothing.
+    assert seen == {(identity != "none", False, False)}
+    assert armed() is False, "the record must end with the wait"
+    assert seat_wait_armed(recipient="claude-cto", worker_id="", root=plane) is False
+
+
+def test_killed_seat_wait_process_stops_reading_as_armed(isolated_env: tuple[Path, Path, Path]) -> None:
+    """Defect class: a wait that dies without cleanup (session end, kill) still reads as armed, so the
+    Stop gate lets the seat go idle with nothing to wake it. The real CLI process must hold the record."""
+    plane, tasks, _ = isolated_env
+    child = subprocess.Popen(
+        [
+            sys.executable, "-m", "lu_machinery.fleet_comms", "seat-wait", "--recipient", "claude-cto",
+            "--watch-cto-tasks", "--timeout", "600", "--worker-id", _SEAT,
+            "--root", str(plane), "--tasks-dir", str(tasks),
+        ],
+        cwd=Path(seat_wait.__file__).resolve().parents[2],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_until(
+            lambda: child.poll() is not None or seat_wait_armed(recipient="claude-cto", worker_id=_SEAT, root=plane) is True,
+            message="the seat-wait process arms its record",
+        )
+        assert child.poll() is None, f"seat-wait exited early with {child.returncode}"
+    finally:
+        child.kill()
+        child.wait(timeout=30)
+    assert seat_wait_armed(recipient="claude-cto", worker_id=_SEAT, root=plane) is False
+
+
+@pytest.mark.parametrize(
+    "fault", ["state-dir-is-a-file", "state-dir-is-a-symlink", "record-is-a-symlink", "relative-root"]
+)
+def test_unreadable_or_planted_armed_record_is_unknown_and_the_wait_refuses_it(
+    isolated_env: tuple[Path, Path, Path], tmp_path: Path, fault: str
+) -> None:
+    """Defect class: a record the gate cannot trust reads as armed or as plainly unarmed, or seat-wait
+    waits on with a record its Stop gate can never see."""
+    plane, tasks, _ = isolated_env
+    state = plane / "seat_wait_state"
+    root = plane
+    if fault == "state-dir-is-a-file":
+        state.write_text("", encoding="utf-8")
+    elif fault == "state-dir-is-a-symlink":
+        # The wait must not lock a record in a directory its Stop gate refuses to read.
+        (tmp_path / "planted").mkdir()
+        state.symlink_to(tmp_path / "planted", target_is_directory=True)
+    elif fault == "record-is-a-symlink":
+        state.mkdir()
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.write_text("", encoding="utf-8")
+        seat_wait._armed_wait_path(plane, "claude-cto", _SEAT).symlink_to(elsewhere)
+    else:
+        root = Path("relative/plane")
+    assert seat_wait_armed(recipient="claude-cto", worker_id=_SEAT, root=root) is None
+    if fault == "relative-root":
+        return
+    payload, ok = run_seat_wait(recipient="claude-cto", timeout=0.0, root=plane, tasks_dir=tasks, worker_id=_SEAT)
+    assert ok is False
+    assert payload == {
+        "content_included": False,
+        "event": "unknown",
+        "filed_count": 0,
+        "reason": "armed_record_io_error",
+        "recipient": "claude-cto",
+    }
 
 
 @pytest.mark.parametrize(
