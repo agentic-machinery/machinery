@@ -202,7 +202,7 @@ def test_planted_violation_per_rule_set_fails_exit_1(
     if target == "prod":
         root, baseline = _fixture_tree(tmp_path, prod_source=source)
     else:
-        root, baseline = _fixture_tree(tmp_path, test_source=source)
+        root, baseline = _fixture_tree(tmp_path, prod_source="def _ok() -> None:\n    pass\n", test_source=source)
     write_baseline(baseline, [], ruff_version="0.15.21")
 
     rc = ratchet.main(["--root", str(root), "--baseline", str(baseline), "--ruff-bin", str(_REAL_RUFF)])
@@ -457,3 +457,72 @@ def test_partial_targets_and_missing_binary_fail_safely(tmp_path: Path) -> None:
     missing = evaluate(root, baseline, ruff_bin=tmp_path / "no-such-ruff")
     assert len(missing) == 1
     assert "not executable" in missing[0]
+
+
+def test_stderr_on_exit_zero_fails_closed(tmp_path: Path) -> None:
+    """Defect class: Ruff skips unreadable/non-UTF-8 file with exit 0 and stderr warning (PR #3143 F1)."""
+    root, baseline = _fixture_tree(tmp_path, prod_source="def f() -> None:\n    pass\n")
+    entry = RuffFinding("lu_machinery/sample.py", "BLE001", "f", _sha256_collapsed("except Exception:"), 0)
+    write_baseline(baseline, [entry], ruff_version="0.15.21")
+    warning_ruff = _make_fake_ruff(
+        tmp_path / "ruff_warn",
+        diagnostics=[],
+        returncode=0,
+        stderr="warning: Failed to lint lu_machinery/sample.py: stream did not contain valid UTF-8\n",
+    )
+
+    violations = evaluate(root, baseline, ruff_bin=warning_ruff)
+    assert len(violations) == 1
+    assert "emitted stderr on lu_machinery" in violations[0]
+    assert "valid UTF-8" in violations[0]
+
+    removed, refusals = prune_baseline(root, baseline, ruff_bin=warning_ruff)
+    assert removed == 0
+    assert len(refusals) == 1
+    assert "emitted stderr on lu_machinery" in refusals[0]
+    assert load_entries(baseline) == [entry]
+
+
+def test_missing_default_target_with_baseline_rows_fails_closed(tmp_path: Path) -> None:
+    """Defect class: --write-baseline prunes live baseline rows when a default target dir is absent (PR #3143 F1)."""
+    root, baseline = _fixture_tree(tmp_path, prod_source="def f() -> None:\n    pass\n")
+    test_entry = RuffFinding("tests/test_sample.py", "PT011", "test_ok", _sha256_collapsed("with pytest.raises(ValueError):"), 0)
+    write_baseline(baseline, [test_entry], ruff_version="0.15.21")
+    clean_ruff = _make_fake_ruff(tmp_path / "ruff_clean", diagnostics=[])
+
+    violations = evaluate(root, baseline, ruff_bin=clean_ruff)
+    assert len(violations) == 1
+    assert "missing default target directory with baseline entries: tests" in violations[0]
+
+    removed, refusals = prune_baseline(root, baseline, ruff_bin=clean_ruff)
+    assert removed == 0
+    assert len(refusals) == 1
+    assert "missing default target directory with baseline entries: tests" in refusals[0]
+    assert load_entries(baseline) == [test_entry]
+
+
+def test_relative_ruff_bin_resolves_to_absolute_for_other_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: relative --ruff-bin or RUFF_BIN fails when --root differs from cwd (PR #3143 F2)."""
+    caller_dir = tmp_path / "caller"
+    caller_dir.mkdir()
+    relative_ruff = Path("v/bin/ruff")
+    full_ruff = caller_dir / relative_ruff
+    full_ruff.parent.mkdir(parents=True)
+    _make_fake_ruff(full_ruff, diagnostics=[])
+
+    other = tmp_path / "other"
+    other.mkdir()
+    root, baseline = _fixture_tree(other, prod_source="def f() -> None:\n    pass\n")
+    write_baseline(baseline, [], ruff_version="0.15.21")
+
+    monkeypatch.chdir(caller_dir)
+    rc_flag = ratchet.main(["--root", str(root), "--baseline", str(baseline), "--ruff-bin", str(relative_ruff)])
+    assert rc_flag == 0
+
+    monkeypatch.setenv("RUFF_BIN", str(relative_ruff))
+    rc_env = ratchet.main(["--root", str(root), "--baseline", str(baseline)])
+    assert rc_env == 0
+

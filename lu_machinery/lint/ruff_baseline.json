@@ -8075,13 +8075,6 @@
     },
     {
       "path": "lu_machinery/storage/topology.py",
-      "code": "BLE001",
-      "scope": "_fs_type_for_path",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/storage/topology.py",
       "code": "S101",
       "scope": "resolve_store_for_write",
       "line_fingerprint": "ab86c8a8ea9b223b9f13b9b920cda783fa01dd5b12a8d650160c9c9920e76774",

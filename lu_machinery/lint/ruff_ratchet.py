@@ -183,23 +183,23 @@ def resolve_ruff_bin(explicit: Path | None = None) -> tuple[Path | None, str | N
         candidate = explicit
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             return None, f"ruff binary is not executable: {candidate}; run `{_INSTALL_HINT}`"
-        return candidate, None
+        return candidate.absolute(), None
 
     env_bin = os.environ.get("RUFF_BIN", "").strip()
     if env_bin:
         candidate = Path(env_bin)
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             return None, f"RUFF_BIN is not executable: {candidate}; run `{_INSTALL_HINT}`"
-        return candidate, None
+        return candidate.absolute(), None
 
     exe_name = "ruff.exe" if os.name == "nt" else "ruff"
     sibling = Path(sys.executable).parent / exe_name
     if sibling.is_file() and os.access(sibling, os.X_OK):
-        return sibling, None
+        return sibling.absolute(), None
 
     which = shutil.which("ruff")
     if which is not None:
-        return Path(which), None
+        return Path(which).absolute(), None
 
     return None, f"ruff binary not found; pass --ruff-bin, set RUFF_BIN, or run `{_INSTALL_HINT}`"
 
@@ -437,6 +437,8 @@ def collect(
         if result.returncode not in (0, 1):
             detail = (result.stderr or result.stdout).strip()
             return [], [f"ruff failed on {target} ({result.returncode}): {detail}"]
+        if result.stderr.strip():
+            return [], [f"ruff emitted stderr on {target}: {result.stderr.strip()}"]
         raw_rows, parse_fatal = _parse_ruff_json(result.stdout, root_resolved, file_cache)
         if parse_fatal:
             return [], parse_fatal
@@ -641,6 +643,14 @@ def shrink_violations(root: Path, baseline: Path, entries: Sequence[RuffFinding]
     return violations
 
 
+def _missing_default_targets(root: Path, entries: Sequence[RuffFinding]) -> list[str]:
+    return [
+        target
+        for target in _DEFAULT_TARGET_CANDIDATES
+        if not (root / target).is_dir() and any(_covers(entry.path, target) for entry in entries)
+    ]
+
+
 def evaluate(
     root: Path,
     baseline: Path,
@@ -662,6 +672,10 @@ def evaluate(
     resolved_targets, target_fatal = _resolve_targets(root, targets)
     if target_fatal:
         return target_fatal
+    if not targets:
+        missing_targets = _missing_default_targets(root, entries)
+        if missing_targets:
+            return [f"missing default target directory with baseline entries: {', '.join(missing_targets)}"]
     current, fatal = collect(root, resolved_bin, targets=resolved_targets)
     if fatal:
         return fatal
@@ -702,6 +716,9 @@ def prune_baseline(
     recorded, entries = _load_baseline(baseline)
     if recorded is not None and recorded != version:
         return 0, [_version_mismatch_message(baseline, recorded, version)]
+    missing_targets = _missing_default_targets(root, entries)
+    if missing_targets:
+        return 0, [f"missing default target directory with baseline entries: {', '.join(missing_targets)}"]
     current, fatal = collect(root, resolved_bin)
     if fatal:
         return 0, fatal
