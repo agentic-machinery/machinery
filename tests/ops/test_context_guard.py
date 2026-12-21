@@ -2063,7 +2063,8 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
     h_handoff.tick("cto")
     assert not any(line.startswith("INBOX WAKE") for line in h_handoff.fake.typed("cto"))
 
-    # Busy pane, exit dialog, operator draft, non-prompt output, and empty pane reset the streak and never wake.
+    # Busy pane, exit dialog, single-line or multiline operator draft, non-prompt output, and empty pane reset the streak and never wake.
+    rule = "─" * 40
     h = Harness(tmp_path / "busy", cto=claude_pane(20))
     h.guard.registry = load_registry()
     h.unread = 2
@@ -2074,6 +2075,10 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
         claude_text(20, "1. Exit and stop tasks", "2. Move to background and exit"),
         "> draft message from operator\n  ctx: 200K/1000K (20%)",
         "❯ draft with unicode prompt\n  ctx: 200K/1000K (20%)",
+        f"{rule}\n❯ \n  second line of multiline draft\n{rule}\n  ctx: 200K/1000K (20%)",
+        f"{rule}\n❯ \n\n  third line after blank newline\n{rule}\n  ctx: 200K/1000K (20%)",
+        f"{rule}\n❯ first line of draft\n>\n{rule}\n  ctx: 200K/1000K (20%)",
+        ">\n  unbordered multiline continuation\n  ctx: 200K/1000K (20%)",
         "plain output with no prompt line\n  ctx: 200K/1000K (20%)",
         "   \n\n",
     ):
@@ -2082,11 +2087,12 @@ def test_lead_claude_inbox_wake_ignores_busy_non_claude_non_lead_and_agent_resta
         h.tick("cto")
         assert h.state["cto"]["inbox_wake"]["idle"] is False
         assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 0
-        h.pane("cto").text = claude_text(20)
+        h.pane("cto").text = f"{rule}\n❯ \n{rule}\n  ctx: 200K/1000K (20%)\n\n"
         h.advance(5)
         h.tick("cto")
         assert h.state["cto"]["inbox_wake"]["idle_with_unread_ticks"] == 1
     assert h.fake.typed("cto") == []
+    assert not any(call[:2] == ["tmux", "send-keys"] for call in h.fake.calls)
 
     # Missing or ambiguous service pane defers and resets the streak without typing.
     h.pane("cto").service_pane = False

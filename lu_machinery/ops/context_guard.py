@@ -144,8 +144,10 @@ AGENT_COMMANDS = {"claude": "claude", "codex": "codex"}
 CLAUDE_PCT_RE = re.compile(r"ctx: ([0-9.]+)K/([0-9.]+)K \((\d+)%\)")
 CODEX_PCT_RE = re.compile(r"Context (\d+)% used")
 CLAUDE_BUSY_RE = re.compile(r"esc to interrupt|ing… \(")
-# An idle Claude Code input prompt line (`>` or `❯`). Alternation avoids a non-ASCII class for Semgrep.
+# An idle Claude Code input prompt line (`>` or `❯`) and its box border rules (`─`/`━`/`═`).
+# Alternation (rather than a non-ASCII character class) avoids Semgrep's parser issue.
 CLAUDE_PROMPT_LINE_RE = re.compile(r"^\s*(?:>|❯)(.*)$")
+CLAUDE_RULE_LINE_RE = re.compile(r"^\s*(?:─|━|═){10,}\s*$")
 # A response line, optionally behind the CLI's response bullet. The guard's own
 # prompt quotes the token mid-sentence, so its echo never starts a line with it.
 # Alternation, not a class of these marks: a class makes Semgrep's redos analyzer
@@ -991,15 +993,27 @@ class Guard:
             return None
 
     def _claude_wake_idle(self, text: str) -> bool:
-        """True when a Claude pane shows an empty ready prompt and is neither busy nor in an exit dialog."""
-        tail_lines = text.splitlines()[-8:]
-        tail = "\n".join(tail_lines)
-        if not tail.strip() or CLAUDE_BUSY_RE.search(tail) is not None or any(marker in tail for marker in EXIT_DIALOG):
+        """True when a Claude pane shows an identifiable, completely empty input box and is not busy or exiting."""
+        lines = text.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
             return False
-        for line in reversed(tail_lines):
-            match = CLAUDE_PROMPT_LINE_RE.match(line)
-            if match is not None:
-                return match.group(1).strip() == ""
+        tail_8 = "\n".join(lines[-8:])
+        if CLAUDE_BUSY_RE.search(tail_8) is not None or any(marker in tail_8 for marker in EXIT_DIALOG):
+            return False
+        tail_lines = lines[-12:]
+        for idx in range(len(tail_lines) - 1, -1, -1):
+            match = CLAUDE_PROMPT_LINE_RE.match(tail_lines[idx])
+            if match is None:
+                continue
+            if match.group(1).strip() != "" or idx + 1 >= len(tail_lines):
+                return False
+            has_top_rule = idx > 0 and CLAUDE_RULE_LINE_RE.match(tail_lines[idx - 1]) is not None
+            next_line = tail_lines[idx + 1]
+            if has_top_rule:
+                return CLAUDE_RULE_LINE_RE.match(next_line) is not None
+            return CLAUDE_PCT_RE.search(next_line) is not None
         return False
 
     @staticmethod
