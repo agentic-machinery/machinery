@@ -69,3 +69,14 @@ def test_a_damaged_newest_run_is_unknown_until_the_next_one(env) -> None:
     _store(batch_state, 2, tr.FAIL, timedelta(minutes=1))
     payload = client.get(ROUTE).json()
     assert (payload["status"], payload["open_cases"], payload["unreadable_rows"]) == ("ok", 1, 1)
+
+
+def test_out_of_order_older_pass_does_not_hide_newer_failure(env) -> None:
+    """Defect class: an earlier-finished pass appended after a newer failure hides the failure on Monitor."""
+    client, batch_state = env
+    _store(batch_state, 2, tr.FAIL, timedelta(minutes=10))
+    _store(batch_state, 1, tr.PASS, timedelta(minutes=20))
+    payload = client.get(ROUTE).json()
+    assert (payload["status"], payload["open_cases"]) == ("ok", 1)
+    assert payload["counts"] == {"pass": 0, "fail": 1, "not_run": 0}
+    assert payload["run_id"] == "toolcheck-2"

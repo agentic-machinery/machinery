@@ -65,17 +65,8 @@ _TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 # A harness's own frame around a tool's output.
 _FRAME = re.compile(r"TR:|Command exited with code \d+\.$|Command output:$")
 _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no such|cannot|unavailable|timed out", re.I)
-# Quoted paths are redacted whole per delimiter; unquoted paths end at a quote, bracket or separator, and uncertain tails are withheld.
-_QUOTED_HOST_PATHS = (
-    (re.compile(r"'/(?=[\w.@+~-])(?:\\.|[^'\\\n])*'"), "'<path>'"),
-    (re.compile(r'"/(?=[\w.@+~-])(?:\\.|[^"\\\n])*"'), '"<path>"'),
-    (re.compile(r"`/(?=[\w.@+~-])(?:\\.|[^`\\\n])*`"), "`<path>`"),
-)
-_HOST_PATH = re.compile(r"(?<![\w.:/-])/(?=[\w.@+~-])[^:;,|'\"`()\[\]<>]*")
-_PATH_REMAINS = re.compile(
-    r"<path>(?:[,;|(\[]\S|['\"`](?:[^\s,.;:)\]]|[,.;:)\]]+\S)|[:;,|'\"`()\[\]]\s*\S*/|[(\[][^|\n]*?(?:/|<path>))"
-)
-_CONTRACTION = re.compile(r"(?<=[A-Za-z])'(?=[A-Za-z])")
+# Any absolute path strips to end of line so no quoted or punctuated path fragment can survive.
+_HOST_PATH = re.compile(r"(?:file://|(?<![\w./-])['\"`]?)/(?=[\w.@+~-]).*")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 
@@ -255,20 +246,6 @@ def tool_calls(lines: Iterable[str]) -> Iterator[Call]:
             yield Call(name, _command(parameters), _text(info.get("output")), step["state"] == "ERROR")
 
 
-def _redact_paths(line: str) -> tuple[str, bool]:
-    """Redact quoted and unquoted host paths in one line; return ``(cleaned, uncertain)``."""
-    text = line
-    for pattern, replacement in _QUOTED_HOST_PATHS:
-        text = pattern.sub(replacement, text)
-    text = _HOST_PATH.sub("<path>", text)
-    # A line with a quoted absolute path whose delimiter still appears outside ``<path>`` may carry a path suffix.
-    stripped = _CONTRACTION.sub("", text)
-    unbalanced = any(
-        f"{quote}/" in line and quote in stripped.replace(f"{quote}<path>{quote}", "") for quote in ("'", '"', "`")
-    )
-    return text, unbalanced or _PATH_REMAINS.search(text) is not None
-
-
 def public_error(text: str) -> str:
     """The lines that name a tool's error (else its last ones), short and fit for the public panel.
 
@@ -276,11 +253,8 @@ def public_error(text: str) -> str:
     """
     lines = [line.strip() for line in text.splitlines() if line.strip() and not _FRAME.match(line.strip())]
     shown = [line for line in lines if _ERROR_LINE.search(line)][:2] or lines[-3:]
-    redacted = [redact_text(line) or "" for line in shown]
-    parts = [_redact_paths(line) for line in redacted]
-    cleaned = " | ".join(part for part, _ in parts)
-    unsafe = any(uncertain for _, uncertain in parts) or bool(scan_text(cleaned))
-    return "[withheld: the error text did not pass the privacy scan]" if unsafe else cleaned[:MAX_ERROR_CHARS]
+    cleaned = " | ".join(_HOST_PATH.sub("<path>", redact_text(line) or "") for line in shown)
+    return "[withheld: the error text did not pass the privacy scan]" if scan_text(cleaned) else cleaned[:MAX_ERROR_CHARS]
 
 
 def _cell(status: str, reason: str | None = None, error: str = "") -> dict[str, Any]:
@@ -392,6 +366,11 @@ def read_runs(batch_state: Path) -> History:
     return History(good, bad + len(rows) - len(good), lost or (bool(rows) and rows[-1] not in good))
 
 
+def by_time(runs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Runs ordered by ``finished_at`` (ties keep durable append order)."""
+    return sorted(runs, key=lambda row: parse_time(row["finished_at"]) or datetime.min.replace(tzinfo=UTC))
+
+
 def results(run: Mapping[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
     """``(server, seat, tool)`` to that tool's result in one run."""
     return {(cell["server"], cell["seat"], tool): result
@@ -424,18 +403,28 @@ def case_id(key: tuple[str, str, str]) -> str:
 
 
 def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """The cases open after the newest run, and each run's case events (``observed``, ``resolved``) by run ID."""
+    """The cases open after the newest run, and each run's case events (``observed``, ``resolved``) by run ID.
+
+    Replays in durable append order so published run notices stay immutable, while ignoring measurements whose
+    ``finished_at`` is older than a measurement already applied to that cell.
+    """
     cases: dict[str, dict[str, Any]] = {}
     events: dict[str, list[dict[str, Any]]] = {}
     last: dict[tuple[str, str, str], dict[str, Any]] = {}
+    latest_at: dict[tuple[str, str, str], datetime] = {}
     for run in runs:
         found, changed = results(run), events.setdefault(run["run_id"], [])
+        when = parse_time(run["finished_at"])
 
         def event(name: str, key: tuple[str, str, str], reason: object, run: Mapping[str, Any] = run) -> dict[str, Any]:
             return {"event": name, "case_id": case_id(key), "signal_id": SIGNAL_ID, "owner": run.get("owner"), "key": key,
                     "reason": reason, "occurred_at": run["finished_at"]}
 
         for key, result in found.items():
+            if when is not None and key in latest_at and when < latest_at[key]:
+                continue
+            if when is not None:
+                latest_at[key] = when
             unseen = (result["status"] == NOT_RUN and result["reason"] not in DECLARED_REASONS
                       and last.get(key, {}).get("status") == NOT_RUN)
             if (result["status"] == FAIL or unseen) and case_id(key) not in cases:
@@ -443,10 +432,11 @@ def replay(runs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, dict[str, Any]]
                 cases[case_id(key)] = changed[-1]
             elif result["status"] == PASS and cases.pop(case_id(key), None):
                 changed.append(event("resolved", key, None))
-        # A stored run covers every configured cell, so a case without one left the check.
-        for case in [case for case, row in cases.items() if row["key"] not in found]:
+            last[key] = result
+        # A stored run covers every configured cell, so a case without one left the check (unless this run is older).
+        for case in [case for case, row in cases.items()
+                     if row["key"] not in found and (when is None or (opened := parse_time(row["occurred_at"])) is None or when >= opened)]:
             changed.append(event("resolved", cases.pop(case)["key"], "no_longer_checked"))
-        last = found
     return cases, events
 
 
@@ -490,8 +480,9 @@ def panel_rows(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[st
     """The newest run as role by server by tool, with each cell's change and since when its case is open."""
     if not runs:
         return []
-    change, rows = changes(runs), []
-    for cell in runs[-1]["cells"]:
+    ordered = by_time(runs)
+    change, rows = changes(ordered), []
+    for cell in ordered[-1]["cells"]:
         for tool, result in cell["tools"].items():
             key = (cell["server"], cell["seat"], tool)
             rows.append({**{name: cell[name] for name in ("server", "seat", "role", "family", "mode")}, "tool": tool,
@@ -502,7 +493,7 @@ def panel_rows(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[st
 
 def weekly(runs: Sequence[Mapping[str, Any]], cases: Mapping[str, Mapping[str, Any]], *, until: datetime) -> list[dict[str, Any]]:
     """The last seven days per server, role and tool: results counted over every run, and the newest one."""
-    window = [run for run in runs if until - timedelta(days=7) < (parse_time(run["finished_at"]) or until) <= until]
+    window = [run for run in by_time(runs) if until - timedelta(days=7) < (parse_time(run["finished_at"]) or until) <= until]
     counts: dict[tuple[str, str, str], Counter[str]] = {}
     newest: dict[tuple[str, str, str], Counter[str]] = {}
     opened: Counter[tuple[str, str, str]] = Counter()

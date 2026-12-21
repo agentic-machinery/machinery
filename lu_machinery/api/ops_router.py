@@ -1150,12 +1150,13 @@ def _tool_readiness_reading(batch_state: Path, *, now: datetime) -> dict:
     if newest_lost or not runs:
         reason = "newest_run_unreadable" if newest_lost else "no_run_recorded"
         return {**base, "status": "unknown", "reason_code": reason, "unreadable_rows": unreadable}
-    finished = _instant(runs[-1]["finished_at"])
+    newest = tool_readiness.by_time(runs)[-1]
+    finished = _instant(newest["finished_at"])
     stale = now - finished > tool_readiness.STALE_AFTER
     counts = {name: sum(row["status"] == name for row in rows)
               for name in (tool_readiness.PASS, tool_readiness.FAIL, tool_readiness.NOT_RUN)}
     return {**base, "status": "stale" if stale else "ok", "reason_code": "run_overdue" if stale else None,
-            "observed_at": panel_values.isoformat_z(finished), "run_id": panel_values.task_reference(runs[-1]["run_id"]),
+            "observed_at": panel_values.isoformat_z(finished), "run_id": panel_values.task_reference(newest["run_id"]),
             "counts": counts, "cells": rows, "open_cases": len(cases), "unreadable_rows": unreadable}
 
 

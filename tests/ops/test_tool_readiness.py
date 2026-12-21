@@ -75,22 +75,25 @@ def test_exit_zero_with_the_wrong_content_fails() -> None:
 
 def test_error_text_carries_no_host_path() -> None:
     """Defect class: a raw tool error puts a host path on a public panel."""
-    text = tr.public_error("OSError: /srv/private/area/file.py missing")
-    assert text == "OSError: <path>"
-    spaced = tr.public_error("Error: Cannot find module '/srv/private area/secret name.js' required")
-    assert spaced == "Error: Cannot find module '<path>' required"
-    quoted_punct = tr.public_error("Error: Cannot find module '/srv/private, area (1)/secret.js' required")
-    assert quoted_punct == "Error: Cannot find module '<path>' required"
-    # Node module-resolution diagnostics with embedded quotes of another or the same delimiter.
-    assert tr.public_error("Cannot find module '/srv/private/foo\"bar/secret.js'") == "Cannot find module '<path>'"
-    assert tr.public_error("Cannot find module '/srv/private/foo`bar/secret.js'") == "Cannot find module '<path>'"
-    assert tr.public_error("Cannot find module \"/srv/private/O'Brien/secret.js\"") == 'Cannot find module "<path>"'
-    assert "withheld" in tr.public_error("Cannot find module '/srv/private/O'Brien/secret.js'")
-    assert "withheld" in tr.public_error("Cannot find module '/srv/private/O' Brien'")
-    assert "withheld" in tr.public_error("cannot open /srv/a,private/secret.txt")
-    assert "withheld" in tr.public_error("cannot open /home/ops/a, b/secret.txt")
-    assert "withheld" in tr.public_error("cannot open /home/ops/my,secret-host-name")
-    assert "withheld" in tr.public_error("Error at /home/ops/secret (1)/file.py:42")
+    assert tr.public_error("OSError: /srv/private/area/file.py missing") == "OSError: <path>"
+    assert tr.public_error("Error: Cannot find module 'playwright'") == "Error: Cannot find module 'playwright'"
+    # Every quoted or punctuated absolute path strips through end-of-line so no directory fragment can survive.
+    for sample in (
+        "Error: Cannot find module '/srv/private area/secret name.js' required",
+        "Error: Cannot find module '/srv/private, area (1)/secret.js' required",
+        "Cannot find module '/srv/private/foo\"bar/secret.js'",
+        "Cannot find module '/srv/private/foo`bar/secret.js'",
+        "Cannot find module \"/srv/private/O'Brien/secret.js\"",
+        "Cannot find module '/srv/private/O'Brien/secret.js'",
+        "Cannot find module '/srv/private/a' secret '/b/mod.js'",
+        "cannot open /srv/a,private/secret.txt",
+        "cannot open /home/ops/a, b/secret.txt",
+        "Error at /home/ops/secret (1)/file.py:42",
+        "ENOENT: file:///srv/private/a' secret '/b/mod.js",
+    ):
+        cleaned = tr.public_error(sample)
+        assert "<path>" in cleaned
+        assert not any(tok in cleaned for tok in ("private", "secret", "Brien", "mod.js", "file.py"))
     assert "withheld" in tr.public_error("Error: " + "x" * tr.MAX_ERROR_CHARS + " 10.0.0.5")
 
 
@@ -173,7 +176,7 @@ def test_every_undelivered_case_message_is_sent_again_in_order(tmp_path: Path) -
 
 
 def test_overlapping_runs_appended_out_of_timestamp_order_keep_published_transitions_stable(tmp_path: Path) -> None:
-    """Defect class: an earlier-finished run appended after a later one reorders replay and sends a duplicate OPEN."""
+    """Defect class: an earlier-finished run appended after a later one duplicates notices or clears a newer failure."""
     sent: list[tuple[str, str]] = []
 
     def notify(_to: str, body: str, key: str) -> bool:
@@ -181,9 +184,14 @@ def test_overlapping_runs_appended_out_of_timestamp_order_keep_published_transit
         return True
 
     tr.record_run(tmp_path, _run(2, github=tr.FAIL), notify=notify)
-    tr.record_run(tmp_path, _run(1, github=tr.FAIL), notify=notify)
+    tr.record_run(tmp_path, _run(1, github=tr.PASS), notify=notify)
     assert sent == [("tool-readiness-r2", "OPEN")]
-    assert _open(tmp_path) == [CASE]
+    runs = tr.read_runs(tmp_path).runs
+    cases, _ = tr.replay(runs)
+    assert list(cases) == [CASE]
+    assert tr.panel_rows(runs, cases)[0]["status"] == tr.FAIL
+    rows = tr.weekly(runs, cases, until=datetime(2026, 12, 3, tzinfo=UTC))
+    assert rows[0]["last"] == tr.FAIL and rows[0]["open_cases"] == 1
 
 
 def test_a_failure_stored_just_before_a_crash_still_reaches_its_owner(tmp_path: Path) -> None:
