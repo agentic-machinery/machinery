@@ -49,6 +49,7 @@ from lu_machinery.dispatcher.placement import (
 )
 
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_REASON = re.compile(_CODE.pattern + r"(?:: [A-Za-z0-9 ._/-]{1,120})?")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
 # ssh logs this at ``LogLevel=VERBOSE`` once user authentication succeeded: from then on the request is on its way,
@@ -239,6 +240,15 @@ class SshHands:
                 raise PlacementError("placement_hello_invalid")
         hello["available_cpu"] = float(cpu)
         return hello
+
+    def can_run(self, origin_url: str, head: str, mode: str) -> str | None:
+        """Why the peer could not prepare this commit for a worker, or ``None`` when it can."""
+        reply, _ = self._call("can_run", {"origin_url": origin_url, "head": head, "mode": mode})
+        reason = reply.get("reason")
+        if set(reply) != {"ok", "reason"} or not (
+                reason is None or (isinstance(reason, str) and _REASON.fullmatch(reason))):
+            raise HandsReplyLost("can_run")
+        return reason
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:
         reply, _ = self._call("prepare", {"h": h, "task_id": task_id, "nonce": nonce, "spec": dict(spec)})

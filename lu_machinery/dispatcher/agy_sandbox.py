@@ -2165,6 +2165,32 @@ def _venv() -> Path:
     return Path(sys.executable).parent.parent.resolve(strict=True)
 
 
+def _host_uvs(repository: Path, worktree: Path) -> list[Path]:
+    """The host's uv installs, in the order to try them, never one a reviewed checkout supplies.
+
+    The user and system install directories come first. ``PATH`` can hold a reviewed entry, so it adds only a uv
+    that root owns and nobody else can write: a host can pin the project's required version there while the user's
+    copy is another version (#3162).
+    """
+    fixed = [str(Path.home() / ".local/bin"), "/usr/local/bin", *os.defpath.split(os.pathsep)]
+    found: list[Path] = []
+    for directory in dict.fromkeys((*fixed, *os.environ.get("PATH", "").split(os.pathsep))):
+        binary = shutil.which("uv", path=directory) if os.path.isabs(directory) else None
+        if binary is None:
+            continue
+        uv = Path(binary).resolve(strict=True)
+        info = uv.stat()
+        if directory not in fixed and (info.st_uid != 0 or info.st_mode & 0o022):
+            continue
+        if any(uv.is_relative_to(path) for path in (repository, worktree)):
+            raise Refused("review_test_environment_unavailable: trusted uv required")
+        if uv not in found:
+            found.append(uv)
+    if not found:
+        raise Refused("review_test_environment_unavailable: trusted uv required")
+    return found
+
+
 def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
     """Stage CI's wheel-only test closure in private scratch, never installing from a PR.
 
@@ -2186,24 +2212,21 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
     (project / "uv.lock").write_bytes(lock)
     config = _verification_git(repository, "cat-file", "blob", f"{head}:pyproject.toml", strip=False)
     (project / "pyproject.toml").write_text(config, encoding="utf-8")
-    # Resolve only in the host install locations. A reviewed PATH entry must
-    # never choose the host-side installer, even via a parent directory link.
-    search = os.pathsep.join((str(Path.home() / ".local/bin"), "/usr/local/bin", os.defpath))
-    binary = shutil.which("uv", path=search)
-    uv = Path(binary).resolve(strict=True) if binary else None
-    if not uv or any(uv.is_relative_to(path) for path in (repository, worktree)):
-        raise Refused("review_test_environment_unavailable: trusted uv required")
     # Match tests.yml. Never execute a build backend, resolve unpinned versions, or
     # inherit a project-environment override pointing at a shared installation.
-    result = subprocess.run(
-        ["uv", "sync", "--locked", "--no-build", "--no-install-project", "--all-extras",
-         "--group", "test", "--group", "typecheck", "--no-python-downloads",
-         "--python", str(Path(sys.executable).resolve(strict=True))],
-        executable=uv, cwd=project,
-        env={"HOME": str(Path.home()), "PATH": os.defpath, "UV_PROJECT_ENVIRONMENT": str(project / ".venv")},
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=180, check=False,
-    )
-    if result.returncode:
+    # uv itself refuses at once when it is not the project's required version: try the next install.
+    for uv in _host_uvs(repository, worktree):
+        result = subprocess.run(
+            ["uv", "sync", "--locked", "--no-build", "--no-install-project", "--all-extras",
+             "--group", "test", "--group", "typecheck", "--no-python-downloads",
+             "--python", str(Path(sys.executable).resolve(strict=True))],
+            executable=uv, cwd=project,
+            env={"HOME": str(Path.home()), "PATH": os.defpath, "UV_PROJECT_ENVIRONMENT": str(project / ".venv")},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=180, check=False,
+        )
+        if result.returncode == 0:
+            break
+    else:
         raise Refused("review_test_environment_unavailable: locked uv sync failed")
     root = project / ".venv"
     # Isolated Python children also need the installed machinery package and its

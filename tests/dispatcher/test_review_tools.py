@@ -3,11 +3,15 @@
 Read-only native Claude runs inside the whole-process write boundary, not a per-shell prefix.
 """
 
+import contextlib
 import ipaddress
 import json
 import os
 import shutil
 import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -328,6 +332,43 @@ def test_review_cannot_select_a_checkout_installer_through_the_host_link(tmp_pat
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     with pytest.raises(agy_sandbox.Refused, match="trusted uv required"):
         agy_sandbox._machinery_test_venv(primary, worktree, tmp_path)
+
+
+def test_review_uses_the_pinned_uv_when_the_user_copy_is_another_version(tmp_path, monkeypatch):
+    """Defect class: a user's uv of another version hides the pinned one, so every machinery review fails (#3162).
+
+    A uv on PATH counts only when root owns it: a reviewed PATH entry must never choose the installer."""
+    primary, worktree = _trusted_test_project(tmp_path)
+    (worktree / "uv.lock").write_text("trusted\n")
+    ran = tmp_path / "ran"
+
+    def install(name, body):
+        binary = tmp_path / name / "uv"
+        binary.parent.mkdir(parents=True)
+        binary.write_text(f"#!/bin/sh\necho {name} >> {ran}\n{body}\n")
+        binary.chmod(0o755)
+        return binary
+
+    install("home/.local/bin", "exit 2")
+    unowned = install("unowned", 'mkdir -p "$UV_PROJECT_ENVIRONMENT"')
+    pinned = install("pinned", 'mkdir -p "$UV_PROJECT_ENVIRONMENT"')
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", f"{unowned.parent}:{pinned.parent}")
+    monkeypatch.setattr(agy_sandbox.os, "defpath", "/bin")
+    real = Path.stat
+
+    def stat(path, **kwargs):
+        info = real(path, **kwargs)
+        owner = 0 if path == pinned else 1000
+        return SimpleNamespace(st_uid=owner, st_mode=info.st_mode) if path in {pinned, unowned} else info
+
+    monkeypatch.setattr(Path, "stat", stat)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(agy_sandbox, "_venv", lambda: Path(sys.prefix).resolve())
+    with contextlib.suppress(OSError):  # the fake install has no site-packages to link into
+        agy_sandbox._machinery_test_venv(primary, worktree, scratch)
+    assert ran.read_text().split() == ["home/.local/bin", "pinned"]
 
 
 def test_full_review_refuses_installer_timeout_without_leaking_the_command(tmp_path, monkeypatch):

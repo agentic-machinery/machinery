@@ -79,6 +79,28 @@ binding file, so the peer always reports it without checking its login. The repo
 same default configuration files as the workers. If the peer's units override those locations
 through environment variables, set the same variables for the SSH session.
 
+Before main reserves anything, it asks the chosen peer whether it can prepare the exact
+start commit (`can_run`). The peer answers from a transient user unit, so the check sees the
+environment a worker gets, and it runs the code that prepares a placed run:
+
+- For a repository with `site/package-lock.json`, the npm manifests and locks must match the
+  peer's checkout, and its installed packages must match the lock (`placed_site_deps_invalid`).
+- For a read-only run, the repository's test environment must be available
+  (`review_test_environment_unavailable: <cause>` or `review_test_environment_stale: <cause>`).
+  For machinery, this installs the locked test packages into a directory that is then removed.
+- The commit must be present or fetchable (`commit_missing`, `commit_fetch_failed`).
+
+When the peer refuses, automatic work runs on main if main has room. The task record shows
+`placement.reason` as `main fallback` and the peer's reason under `placement.refused`. A peer
+that does not answer within its `systemd_timeout_s` counts as `can_run_unknown`. An explicit
+`--server <peer>` fails with `placement_server_ineligible: <peer>: <reason>`. To give the work
+back to the peer, fix the named cause there: refresh the checkout and its `node_modules`, or
+create the repository's `.venv`.
+
+The machinery test environment needs the uv version that `pyproject.toml` requires. The
+launcher tries the user's and the system's uv, then any uv on the unit's `PATH` that root owns
+and only root can write. A user copy of another version therefore does not hide a pinned one.
+
 A private repository places like a public one. The peer needs a checkout of the repository
 under `repositories` in its Hands settings, and it reports the origins it has. A peer
 without it is refused with `repository_missing`, and automatic work then stays on main. The

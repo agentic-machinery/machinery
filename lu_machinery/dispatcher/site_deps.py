@@ -41,7 +41,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1327,9 +1327,8 @@ def _check_existing_links(modules: Path, links: Mapping[str, str]) -> None:
                 _checked_link(root, path.relative_to(root).as_posix(), links)
 
 
-def provision_placed(repo: Path, worktree: Path) -> None:
-    """Seed both isolated installs from the registered clone. Never run checkout npm scripts on the host."""
-    store = store_root(repo)
+def _placed_projects(repo: Path, worktree: Path) -> Iterator[tuple[Path, Path]]:
+    """Each placed project and its primary, once their install inputs are proven equal."""
     for project, primary in ((worktree, repo), (worktree / SITE, repo / SITE)):
         if project.is_symlink() or primary.is_symlink():
             raise NotCacheable("linked project")
@@ -1337,6 +1336,20 @@ def provision_placed(repo: Path, worktree: Path) -> None:
             if ((project / name).is_symlink() or (primary / name).is_symlink()
                     or _sha256(project / name) != _sha256(primary / name)):
                 raise NotCacheable("primary install inputs differ")
+        yield project, primary
+
+
+def check_placed(repo: Path, worktree: Path) -> None:
+    """Refuse what ``provision_placed`` would refuse for a fresh checkout, without installing anything.
+    ``worktree`` needs only the checkout's npm manifests and locks."""
+    for project, primary in _placed_projects(repo, worktree):
+        _placed_packages(project, primary / "node_modules")
+
+
+def provision_placed(repo: Path, worktree: Path) -> None:
+    """Seed both isolated installs from the registered clone. Never run checkout npm scripts on the host."""
+    store = store_root(repo)
+    for project, primary in _placed_projects(repo, worktree):
         destination = project / "node_modules"
         if destination.exists() or destination.is_symlink():
             _check_existing_links(destination, _placed_packages(project, destination))

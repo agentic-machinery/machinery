@@ -612,6 +612,8 @@ class PlacementConfiguration:
 class HelloHands(Hands, Protocol):
     def hello(self) -> Mapping[str, object]: ...
 
+    def can_run(self, origin_url: str, head: str, mode: str) -> str | None: ...
+
 
 @dataclass(frozen=True)
 class Decision:

@@ -76,6 +76,7 @@ _SLICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.slice")
 _UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
 _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
 _LOCK_POLL_S = 0.05
+_PROBE_STALE_S = 3600.0
 # Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
 _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
 
@@ -288,6 +289,10 @@ def _is_bool(value: object) -> bool:
     return isinstance(value, bool)
 
 
+def _is_mode(value: object) -> bool:
+    return isinstance(value, str) and value in placement.PLACED_MODES
+
+
 def _is_launch(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_LAUNCH
 
@@ -310,9 +315,12 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "name": _matches(placement._BLOB), "sha256": _matches(placement._SHA256),
     "launch_digest": _matches(placement._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
+    "origin_url": _matches(_URL), "head": _matches(_COMMIT),
+    "mode": _is_mode,
 }
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
+    "can_run": frozenset({"origin_url", "head", "mode"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
     "start": frozenset({"h", "n", "launch_digest"}),
@@ -427,7 +435,7 @@ class Host:
 
     # -- systemd
 
-    def _systemd(self, *argv: str) -> subprocess.CompletedProcess[str]:
+    def _systemd(self, *argv: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
         tool = shutil.which(argv[0])
         if tool is None:
             raise Refusal("systemd_unavailable")
@@ -435,7 +443,7 @@ class Host:
             # A fixed argv list; no shell. ``--user``: this server's own manager, never the system one.
             return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 [tool, "--user", *argv[1:]], capture_output=True, text=True, check=False,
-                timeout=self.settings.systemd_timeout_s, stdin=subprocess.DEVNULL)
+                timeout=self.settings.systemd_timeout_s, input=stdin)
         except subprocess.TimeoutExpired:
             raise NoAnswer("systemd_timeout") from None
 
@@ -506,6 +514,30 @@ class Host:
             return int((self.settings.cgroup_root / cgroup / "memory.current").read_text(encoding="ascii"))
         except FileNotFoundError:
             return None
+
+    def can_run(self, origin_url: str, head: str, mode: str) -> dict[str, Any]:
+        """Whether a worker here could prepare commit ``head`` of ``origin_url``: ``reason`` is ``None`` or the
+        refusal ``exec`` would end with (#3162).
+
+        The checks run in a transient unit, as ``exec`` does: a unit's environment differs from this session's.
+        """
+        if origin_url not in self.settings.repositories:
+            raise Refusal("origin_unknown")
+        python = sys.executable
+        if not SAFE_PATH.fullmatch(python):
+            raise Refusal("interpreter_path_unsafe")
+        done = self._systemd(
+            "systemd-run", "--collect", "--quiet", "--wait", "--pipe",
+            f"--property=RuntimeMaxSec={math.ceil(self.settings.systemd_timeout_s)}",
+            "--", python, "-I", "-m", _UNIT_SELF, "--settings", str(self.settings_path), "can_run",
+            stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode}))
+        try:
+            reply = json_depth.loads(done.stdout, max_depth=2) if done.returncode == 0 else None
+        except (ValueError, RecursionError):
+            reply = None
+        if not isinstance(reply, dict) or set(reply) != {"reason"}:
+            raise NoAnswer("can_run_unconfirmed")
+        return reply
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> dict[str, Any]:
         if placement.run_hash(task_id, nonce) != h:
@@ -829,6 +861,39 @@ class Host:
 
     # -- inside the unit
 
+    def check_can_run(self, origin_url: str, head: str, mode: str) -> str | None:
+        """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``."""
+        from lu_machinery.dispatcher import agy_sandbox
+
+        primary, timeout = self.settings.repositories[origin_url].resolve(strict=True), self.settings.git_timeout_s
+        if not _has_commit(primary, head, timeout):
+            result = _fetch_commits(primary, origin_url, [head], timeout)
+            if result != "fetched":
+                return result
+        probes = self.root / "probes"
+        probes.mkdir(mode=0o700, exist_ok=True)
+        for name in _names(probes):  # a probe systemd stopped at its time limit leaves its directory
+            with suppress(OSError):
+                if time.time() - (probes / name).lstat().st_mtime > _PROBE_STALE_S:
+                    shutil.rmtree(probes / name)
+        with tempfile.TemporaryDirectory(dir=probes) as temp:
+            checkout, scratch = Path(temp) / "checkout", Path(temp) / "scratch"
+            checkout.mkdir()
+            scratch.mkdir()
+            if not _export_manifests(primary, head, checkout, timeout):
+                return "commit_unreadable"
+            try:
+                _site_dependencies(site_deps.check_placed, primary, checkout)
+                if mode == "read-only":
+                    agy_sandbox._review_venv(primary, checkout, scratch)
+            except Refusal as exc:
+                return exc.code
+            except agy_sandbox.Refused as exc:
+                return str(exc)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return "review_test_environment_unavailable"  # the boundary hides these details too
+        return None
+
     def gate(self, h: str, n: int) -> int:
         """``ExecStartPre``: record this invocation and its cgroup, then pass only an unfenced launch whose digest
         this server recomputes from the run's identity, its own name and the committed input bytes."""
@@ -998,10 +1063,7 @@ class Host:
             checkout = run / "checkout"
             if (checkout / site_deps.SITE / "package-lock.json").is_file():
                 placement.validate_request(blobs, task_id, nonce, put_quota_bytes=self.settings.put_quota_bytes)
-                try:
-                    site_deps.provision_placed(primary, checkout)
-                except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
-                    raise Refusal("placed_site_deps_invalid") from exc
+            _site_dependencies(site_deps.provision_placed, primary, checkout)
             before = change_capture.snapshot(checkout, protected)
             # A missing input belongs to validate_request's typed refusal, not a KeyError here.
             if "spec" in blobs:
@@ -1071,6 +1133,30 @@ class Host:
                  *(("product_clone", clone) for clone in self.settings.repositories.values()),
                  ("runtime", Path(sys.prefix)), ("home", Path(os.path.expanduser("~")))]
         return next((name for name, root in roots if root.is_absolute() and path.is_relative_to(root)), "other")
+
+
+def _site_dependencies(step: Callable[[Path, Path], None], primary: Path, checkout: Path) -> None:
+    """Run one ``site_deps`` step for a checkout that has a site; its refusals are ``placed_site_deps_invalid``."""
+    if not (checkout / site_deps.SITE / "package-lock.json").is_file():
+        return
+    try:
+        step(primary, checkout)
+    except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
+        raise Refusal("placed_site_deps_invalid") from exc
+
+
+def _export_manifests(primary: Path, head: str, target: Path, timeout: float) -> bool:
+    """Write what the dependency checks read of commit ``head``: its top-level files and every npm manifest.
+
+    Git writes them through a private index, so links stay links and the primary checkout is untouched."""
+    index = {"GIT_INDEX_FILE": str(target.with_name("index"))}
+    listed = _git(primary, "ls-tree", "-r", "-z", "--name-only", head, timeout=timeout)
+    if listed.returncode or _git(primary, "read-tree", head, timeout=timeout, env=index).returncode:
+        return False
+    names = [name for name in os.fsdecode(listed.stdout).split("\0")
+             if name and ("/" not in name or name.rpartition("/")[2] in site_deps.INSTALL_INPUTS)]
+    return not names or _git(primary, "checkout-index", f"--prefix={target}/", "--", *names, timeout=timeout,
+                             env=index).returncode == 0
 
 
 def slice_cgroup(name: str) -> str:
@@ -1219,10 +1305,11 @@ def _sync_partial(fd: int, part: Path) -> int:
     return os.fstat(fd).st_size
 
 
-def _git(repository: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
+def _git(repository: Path, *args: str, timeout: float,
+         env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
     """Git with no inherited ``GIT_*`` redirection; a fixed argv list, no shell. A call past ``timeout`` may have
     changed the checkout, so it is ``NoAnswer``: main reads a lost reply, never a refusal."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")}, **(env or {})}
     try:
         return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             ["git", "--no-lazy-fetch", "-C", str(repository), *args], capture_output=True, check=False, env=env,
@@ -1338,6 +1425,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         verb = request["verb"]
         if verb == "hello":
             header = host.hello()
+        elif verb == "can_run":
+            header = host.can_run(request["origin_url"], request["head"], request["mode"])
         elif verb == "prepare":
             header = host.prepare(request["h"], request["task_id"], request["nonce"], request["spec"])
         elif verb == "put":
@@ -1372,7 +1461,7 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog=_UNIT_SELF, description=__doc__.splitlines()[0])
     parser.add_argument("--settings", required=True)
-    parser.add_argument("unit_verb", nargs="?", choices=("gate", "seal", "exec"))
+    parser.add_argument("unit_verb", nargs="?", choices=("gate", "seal", "exec", "can_run"))
     parser.add_argument("h", nargs="?")
     parser.add_argument("n", nargs="?")
     args = parser.parse_args(argv)
@@ -1400,6 +1489,12 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # an error that proves nothing about what happened: no reply, exit 1
             print(f"hands_serve: internal error {type(exc).__name__}", file=sys.stderr)
             return 1
+    if args.unit_verb == "can_run":
+        if args.h is not None:
+            return 2
+        os.environ.pop(PRODUCT_ROOT_ENV, None)  # exec validates the host's own binding without it, too
+        print(json.dumps({"reason": host.check_can_run(**json_depth.loads(sys.stdin.read(), max_depth=2))}))
+        return 0
     if (args.h is None or not _H.fullmatch(args.h) or args.n is None or not args.n.isdigit()
             or str(int(args.n)) != args.n):
         return 2
