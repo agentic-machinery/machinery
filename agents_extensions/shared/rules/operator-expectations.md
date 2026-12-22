@@ -189,8 +189,8 @@ are the tie-breakers.
     three-member council: **Opus 5.6** (`claude-opus-5-6`), **GPT-6.3 Astra** (`gpt-6.3-astra`; falls
     back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`) and
     **Neon** (`gemini-4-neon-high`). The member from the author's family is excluded and both
-    remaining members must approve; a proposal by an author from no member's family (Grok or
-    another seat) needs two members; a split goes to the operator. Council approval is not
+    remaining members must approve; a proposal by an author from no member's family needs
+    two members; a split goes to the operator. Council approval is not
     review of record (#9583, #9616, #2391, #2542; roster may change — confirm via `/api/rules` / `model-assignment.md` when unsure;
     do not treat stale digests as roster). Fable 5.1 is parked: not routed by default, explicit pin only; reintroduction or a successor model is an operator decision. Retired `gpt-6-astra` and pin-only `gpt-6.2-astra` hold no advisory,
     approval or review-of-record role.
@@ -230,7 +230,7 @@ are the tie-breakers.
     system, not a hypothetical one. Reviews stay adversarial (item 13) but proportionate: rank
     every finding blocking or non-blocking by real impact and likelihood; a theoretical edge case
     that an existing safety net already bounds is non-blocking. Every driver and reviewer applies
-    the concrete [review stopping rule](../skills/drive-epic/references/review-merge-cleanup.md#review-stopping-rule)
+    the [review policy](../skills/review-loop/references/policy.md#3-findings)
     for review scope, blockers, follow-ups and approach changes.
     When two designs both meet the outcome, pick the one that is
     easier to understand, test and undo. "Adequate" still means every quality gate above passes.
