@@ -580,7 +580,7 @@
    "threshold": 1
   },
   "lu_machinery/api/milestones_router.py": {
-   "interval_timeout": 11,
+   "interval_timeout": 10,
    "limit": 7
   },
   "lu_machinery/api/model_stats_router.py": {
@@ -636,8 +636,7 @@
   },
   "lu_machinery/api/planning.py": {
    "host_port": 3,
-   "interval_timeout": 13,
-   "limit": 7,
+   "limit": 1,
    "provider_account": 12
   },
   "lu_machinery/api/pool_burn_attribution.py": {
@@ -704,14 +703,11 @@
   },
   "lu_machinery/api/snapshot_collector.py": {
    "host_port": 4,
-   "interval_timeout": 18,
-   "limit": 4
+   "limit": 1
   },
   "lu_machinery/api/snapshot_store.py": {
-   "interval_timeout": 168,
-   "limit": 10,
-   "provider_account": 1,
-   "threshold": 1
+   "limit": 6,
+   "provider_account": 1
   },
   "lu_machinery/api/state_helpers.py": {
    "interval_timeout": 6,
@@ -1656,7 +1652,7 @@
    "effort": 5,
    "interval_timeout": 12,
    "limit": 1,
-   "model_id": 26,
+   "model_id": 16,
    "provider_account": 2
   },
   "lu_machinery/lib/lu-start-cto.workspace.sh": {
@@ -2329,8 +2325,7 @@
    "limit": 9
   },
   "lu_machinery/session_canary/claude_lane.py": {
-   "limit": 2,
-   "model_id": 1
+   "limit": 2
   },
   "lu_machinery/session_canary/codex_lane.py": {
    "limit": 3,
@@ -2441,15 +2436,13 @@
    "interval_timeout": 1
   },
   "lu_machinery/start-claude-cto.sh": {
-   "effort": 2,
-   "model_id": 2
+   "effort": 2
   },
   "lu_machinery/start-codex-cto.sh": {
    "interval_timeout": 1
   },
   "lu_machinery/start-kube-dojo-driver.sh": {
    "effort": 1,
-   "model_id": 1,
    "recipient_channel": 1,
    "repository": 1
   },

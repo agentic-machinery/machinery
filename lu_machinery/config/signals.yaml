@@ -10,6 +10,16 @@ tick_deadline_s: 210
 detector_deadline_s: 25
 direct_alert_cooldown_s: 1800
 
+# Ownership ladder of every `level: stalled` signal (#3195).
+# The owner hears first, `escalate_after_s` after the stall began. Each next step waits `step_s`:
+# the deputy, the bot helper, then the operator, who hears only when all three missed it.
+stall_ladder:
+  step_s: 900
+  # A task record's own deputy wins over these.
+  deputy: cto
+  cto_deputy: infra
+  helper: eggbot
+
 signals:
   - id: monitor-api-unhealthy
     source: {kind: api, ref: "GET /api/health"}
@@ -157,6 +167,104 @@ signals:
       - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:cli_signed_out"}
       - {kind: ui_predicate, ref: "machinery.js:signInCell"}
       - {kind: ui_predicate, ref: "index.html:renderPaceSignInFlag"}
+
+  # Stall alarms. The ladder sends them, so `mode: observe` runs no handler. `escalate_after_s` is the clock.
+  - id: worker-question-unanswered
+    source: {kind: ledger, ref: "Fleet Comms deliveries and dispatch task records"}
+    detector: lu_machinery.signals.detectors.stalls:detect_unanswered_questions
+    level: stalled
+    opaque_category: governance
+    owner: cto
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: observe
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 6, cooldown_s: 3600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 1}
+    verify: {clears_within_s: 86400}
+    escalate_after_s: 900
+    runbook: docs/runbooks/signals.md#fleet-coordination-and-watchers
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.stalls:worker_question_unanswered"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.stalls:nothing_stalled"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.stalls:stall_source_unreadable"}
+
+  - id: approved-not-queued
+    source: {kind: api, ref: "GitHub open pull requests of every fleet repository"}
+    detector: lu_machinery.signals.detectors.stalls:detect_approved_not_queued
+    level: stalled
+    opaque_category: governance
+    owner: cto
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: observe
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 6, cooldown_s: 3600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 1}
+    freshness: {max_age_s: 240}
+    verify: {clears_within_s: 86400}
+    escalate_after_s: 3600
+    runbook: docs/runbooks/signals.md#fleet-coordination-and-watchers
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.stalls:approved_not_queued"}
+
+  - id: merged-not-released
+    source: {kind: api, ref: "GitHub latest machinery release against main"}
+    detector: lu_machinery.signals.detectors.stalls:detect_merged_not_released
+    level: stalled
+    opaque_category: governance
+    owner: infra
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: observe
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 6, cooldown_s: 3600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 1}
+    freshness: {max_age_s: 240}
+    verify: {clears_within_s: 86400}
+    escalate_after_s: 43200
+    runbook: docs/runbooks/signals.md#fleet-coordination-and-watchers
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.stalls:merged_not_released"}
+
+  - id: released-not-installed
+    source: {kind: api, ref: "GitHub latest machinery release against each server"}
+    detector: lu_machinery.signals.detectors.stalls:detect_released_not_installed
+    level: stalled
+    opaque_category: governance
+    owner: infra
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: observe
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 6, cooldown_s: 3600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 1}
+    freshness: {max_age_s: 240}
+    verify: {clears_within_s: 86400}
+    escalate_after_s: 21600
+    runbook: docs/runbooks/signals.md#fleet-coordination-and-watchers
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.stalls:released_not_installed"}
+
+  - id: no-movement
+    source: {kind: api, ref: "GitHub open pull requests and merged tickets of every fleet repository"}
+    detector: lu_machinery.signals.detectors.stalls:detect_no_movement
+    level: stalled
+    opaque_category: governance
+    owner: cto
+    handler: lu_machinery.signals.handlers.propose:propose_lane_action
+    mode: observe
+    egress_owner: signal-loop
+    limits: {max_actions_per_hour: 6, cooldown_s: 3600, attempts: 1}
+    hysteresis: {min_consecutive_ticks: 1}
+    freshness: {max_age_s: 240}
+    verify: {clears_within_s: 86400}
+    escalate_after_s: 86400
+    runbook: docs/runbooks/signals.md#fleet-coordination-and-watchers
+    review_by: 2027-03-15
+    surfaces:
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.stalls:open_without_movement"}
+      - {kind: watcher, ref: "lu_machinery.signals.detectors.stalls:merged_not_shown_working"}
 
   - id: review-verdict-unrecorded
     source: {kind: ledger, ref: "finished review tasks vs recorded PR verdicts (propose-only; never act in slice 1)"}

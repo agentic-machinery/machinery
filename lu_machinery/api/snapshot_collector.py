@@ -30,7 +30,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
@@ -103,6 +103,7 @@ from lu_machinery.api.state_helpers import (
 )
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex, collector_task_batch
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS
 from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
@@ -111,22 +112,25 @@ from lu_machinery.telemetry import reader as telemetry_reader
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_CONCURRENCY = 2
-_HEARTBEAT_INTERVAL_S = 10.0
-_METRICS_INTERVAL_S = 45.0
-_METRICS_TIMEOUT_S = 45.0
-_HOST_LOAD_INTERVAL_S = 30.0
-_HOST_LOAD_TIMEOUT_S = 10.0
+_SCHEDULE: Mapping[str, Any] = load_config_data("monitor_schedule.yaml")
+_COLLECTOR: Mapping[str, Any] = _SCHEDULE["collector"]
+_DEFAULT_CONCURRENCY: int = _COLLECTOR["concurrency"]
+_HEARTBEAT_INTERVAL_S = float(_COLLECTOR["heartbeat_interval_s"])
+_METRICS_INTERVAL_S = float(_SCHEDULE["metrics"]["interval_s"])
+_METRICS_TIMEOUT_S = float(_SCHEDULE["metrics"]["timeout_s"])
+_HOST_LOAD_INTERVAL_S = float(_SCHEDULE["host_load"]["interval_s"])
+_HOST_LOAD_TIMEOUT_S = float(_SCHEDULE["host_load"]["timeout_s"])
 _REPO_LEFTOVERS_INTERVAL_S = git_hygiene_router.LEFTOVERS_TTL_S / 2.0
-_REPO_LEFTOVERS_TIMEOUT_S = 45.0
-_MILESTONES_HISTORY_TIMEOUT_S = max(90.0, milestones_router.HISTORY_REPOSITORY_TIMEOUT_SECONDS * 2.0)
-_STALE_HEARTBEAT_S = 180.0
+_REPO_LEFTOVERS_TIMEOUT_S = float(_SCHEDULE["repo_leftovers"]["timeout_s"])
+_MILESTONES_HISTORY_TIMEOUT_S = milestones_router.HISTORY_REPOSITORY_TIMEOUT_SECONDS * 2.0
+_STALE_HEARTBEAT_S = float(_COLLECTOR["heartbeat_stale_after_s"])
+_CHILD_POLL_S = float(_COLLECTOR["child_poll_s"])
 _CHECKPOINT_EVERY_CYCLES = 10
-_EMBEDDED_BACKOFF_S: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
+_EMBEDDED_BACKOFF_S: tuple[float, ...] = tuple(map(float, _COLLECTOR["restart_backoff_s"]))
 
 SNAPSHOT_COLLECTOR_CORE_BUDGET_ENV = "LU_SNAPSHOT_COLLECTOR_CORE_BUDGET_PER_HOUR"
 SNAPSHOT_COLLECTOR_CORE_FLOOR_ENV = "LU_SNAPSHOT_COLLECTOR_CORE_HEADROOM_FLOOR"
-DEFAULT_SNAPSHOT_COLLECTOR_CORE_BUDGET_PER_HOUR = 600
+DEFAULT_SNAPSHOT_COLLECTOR_CORE_BUDGET_PER_HOUR: int = _COLLECTOR["core_sends_per_hour"]
 DEFAULT_SNAPSHOT_COLLECTOR_CORE_HEADROOM_FLOOR = github_client.DEFAULT_BACKGROUND_CORE_FLOOR
 SNAPSHOT_COLLECTOR_CORE_WINDOW_S = github_client.DEFAULT_CALLER_WINDOW_SECONDS
 
@@ -527,9 +531,8 @@ def _analytics_child(output: Connection) -> None:
         output.send(("finished", os.getpid(), (cpu, rss)))
 
 
-# Prep budgets (45 s and 90 s) plus time for startup, rendering and shutdown.
-_EVENT_BATCH_SECONDS = 60.0
-_MODEL_BATCH_SECONDS = 100.0
+_EVENT_BATCH_SECONDS = float(_COLLECTOR["event_batch_timeout_s"])
+_MODEL_BATCH_SECONDS = float(_COLLECTOR["model_batch_timeout_s"])
 
 
 @asynccontextmanager
@@ -1058,7 +1061,7 @@ class SnapshotCollector:
                 **milestones_router.snapshot_headers(
                     None, milestones_router.FRESHNESS_BOUND_SECONDS, unavailable=True,
                 ),
-                "Retry-After": "3",
+                "Retry-After": str(_SCHEDULE["milestones"]["pending_retry_after_s"]),
             }
         else:
             headers = milestones_router.snapshot_headers(
@@ -1584,7 +1587,10 @@ class SnapshotCollector:
                     next_times.append(self._next_metrics_due)
                 if self._job_runner is None:
                     next_times.extend((self._next_host_load_due, self._next_repo_leftovers_due))
-                wait_s = min(1.0, max(0.05, min(next_times) - time.monotonic())) if next_times else 1.0
+                wait_s = 1.0
+                if next_times:
+                    until_due = min(next_times) - time.monotonic()
+                    wait_s = min(wait_s, max(0.05, until_due))  # not-a-parameter: keeps an overdue job from spinning the loop
                 if stop_event is not None:
                     with suppress(TimeoutError):
                         await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
@@ -1615,7 +1621,7 @@ class CollectorSubprocess:
         *,
         db_path: Path | None = None,
         stale_heartbeat_s: float = _STALE_HEARTBEAT_S,
-        poll_interval_s: float = 2.0,
+        poll_interval_s: float = _CHILD_POLL_S,
     ) -> None:
         self.ctx = ctx
         self.db_path = db_path if db_path is not None else snapshot_db_path(ctx)
@@ -1638,7 +1644,7 @@ class CollectorSubprocess:
 
     def _spawn(self) -> subprocess.Popen[bytes]:
         env = dict(os.environ)
-        env["MALLOC_ARENA_MAX"] = "2"
+        env["MALLOC_ARENA_MAX"] = str(_COLLECTOR["malloc_arena_max"])
         env[SNAPSHOT_MODE_ENV] = "legacy"
         env[SNAPSHOT_COLLECTOR_ENV] = "off"
         env[SNAPSHOT_DB_ENV] = str(self.db_path)
