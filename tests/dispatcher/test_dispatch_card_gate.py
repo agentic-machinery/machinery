@@ -131,6 +131,11 @@ def test_card_dependencies_accepts_none_plain_prose_and_refuses_issue_refs_in_no
         "None, but wait for PR 575.",
         "None. Waits for pull request 575.",
         "None (GH-575).",
+        "None. Lands after [the parser work][dep].",
+        "None. Lands after [dep].",
+        "None. Lands after <a href='/example/phase/pull/x'>that</a>.",
+        "None. Waits for issue number 575.",
+        "None. Waits for www.example.com/tracker.",
         "None of the upstream blockers are closed.",
     ):
         card = _card(tmp_path, refused)

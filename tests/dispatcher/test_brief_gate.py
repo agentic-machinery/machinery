@@ -532,6 +532,21 @@ def test_delivery_derived_from_task_card_terminal_goal_and_recorded(
     "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n#### terminal goal ##\nready\n",
     "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n ## Terminal goal\nmerge\n",
     "## Dependencies\nNone.\n\n<!--\n## Terminal goal\nmerge\n-->\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n## **Terminal goal**\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n##   Terminal   *goal*  :\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\nTerminal goal\n---\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n## Terminal&nbsp;goal\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n## ~~Terminal goal~~\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n## Terminal goal (draft)\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n- ## Terminal goal\n  ready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n> ## Terminal goal\n> ready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n<h2>Terminal goal</h2>\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\nNote <H3 id='x'>Terminal goal</H3>\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n## ![Terminal goal](x.png)\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\nor ready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n> ready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\n- merge\n- pr\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge or pr\n",
 ])
 def test_missing_delivery_without_valid_card_terminal_goal_stays_refused(
     admission_dispatch, tmp_path, capsys, card_body,
@@ -565,3 +580,14 @@ def test_advisory_binding_covers_the_delivery_taken_from_the_card(admission_disp
     record, = admission_dispatch.spawned
     assert b"\nDelivery: full-send\n" in bound[0]
     assert bound[0] == Path(record["prompt_file"]).read_bytes()
+
+
+@pytest.mark.parametrize("section", [
+    "## **Terminal goal**\nmerge\n",
+    "##  Terminal   goal: ##\n\n<!-- one of: merge, pr -->\nmerge\n",
+    "Terminal goal\n---\n- [x] `merge`.\n",
+    "# Terminal goal\n**merge**\n\n## Next\nText with a merge.\n",
+])
+def test_delivery_is_read_from_any_valid_spelling_of_one_goal_section(section):
+    """Defect class: a valid Markdown spelling of the only Terminal goal section gives no delivery."""
+    assert brief_gate.derive_delivery(f"## Outcome\nShip it.\n\n{section}") == ("full-send", "merge")

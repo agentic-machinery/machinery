@@ -10,6 +10,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from itertools import takewhile
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,8 @@ from lu_machinery.state_paths import TASKS_PARTS
 
 if TYPE_CHECKING:
     from argparse import Namespace
+
+    from markdown_it.token import Token
 
 _HEADER = re.compile(
     r"^[ \t]*(?:[-*] )?(Card|Main-Probe|X-Agent|Task-ID|Delivery|New path|Delete path|Test path):[ \t]*(.*)$",
@@ -42,11 +45,6 @@ _FILE_REQUEST = re.compile(
 _INPUT = re.compile(r"""(?<![^\s`'"(,;:])(?P<root>[^\s`'"[\](){},;:]*\.inputs)(?P<path>/[^\s`'"\])},;:]*)?(?=$|[\s`'"\])},;:.])""")
 _TEST_MANIFEST = "tests/machinery_tests.txt"
 _REGISTRIES = ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json")
-_TERMINAL_GOAL = re.compile(
-    r"^ {0,3}#{1,6}[ \t]+Terminal goal[ \t]*#*[ \t]*$(.*?)(?=^ {0,3}#{1,6}[ \t]|\Z)",
-    re.MULTILINE | re.DOTALL | re.IGNORECASE,
-)
-_HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _TERMINAL_GOAL_DELIVERY = {
     "merge": "full-send", "full-send": "full-send", "full send": "full-send",
     "pr": "full-stop", "ready": "full-stop", "full-stop": "full-stop", "full stop": "full-stop",
@@ -207,18 +205,49 @@ def _review_words(result: Result, args: Namespace) -> None:
                 result.refuse("brief_review_profile_invalid", "use infra for protected tooling")
 
 
+def _words(text: str) -> str:
+    """Lower-case words of ``text``, without punctuation or invisible characters."""
+    visible = "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
+    return " ".join(re.sub(r"[\W_]+", " ", visible).casefold().split())
+
+
+def _rendered(inline: Token) -> str:
+    """The text a reader sees in one inline token: no markup, tags or comments."""
+    return "".join(child.content if child.type in {"text", "code_inline", "image"} else " "
+                   for child in inline.children or []
+                   if child.type in {"text", "code_inline", "image", "softbreak", "hardbreak"})
+
+
 def derive_delivery(card_text: str) -> tuple[str, str] | None:
-    """``(delivery, terminal goal)`` from a card's only, one-line ``## Terminal goal``; None for any other goal."""
-    visible = _HTML_COMMENT.sub("", _without_code_fences(card_text, keep_unclosed=False))
-    sections = _TERMINAL_GOAL.findall(visible)
-    if len(sections) != 1:
+    """``(delivery, terminal goal)`` from a card's only ``Terminal goal`` section; None unless it is unambiguous.
+
+    One heading of the whole card may mention a terminal goal, quoted ones included. It must stand at the top level
+    and hold one paragraph, or a list of one item, that names a known goal. A card with a raw HTML heading gives none.
+    """
+    from markdown_it import MarkdownIt
+
+    tokens = MarkdownIt("commonmark").parse(card_text)
+    html = [token.content for parent in tokens for token in (parent, *(parent.children or []))
+            if token.type in {"html_block", "html_inline"}]
+    headings = [at for at, token in enumerate(tokens)
+                if token.type == "heading_open" and "terminal goal" in _words(_rendered(tokens[at + 1]))]
+    if len(headings) != 1 or any(
+            re.search(r"<h[1-6]\b", re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL), re.I) for text in html):
         return None
-    items = (re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?", "", line).strip().strip("`\"'*_").rstrip(".").strip()
-             for line in sections[0].splitlines() if not line.lstrip().startswith(">"))
-    goals = [item for item in items if item]
-    if len(goals) != 1 or (delivery := _TERMINAL_GOAL_DELIVERY.get(goals[0].casefold())) is None:
+    start = headings[0]
+    if tokens[start].level != 0 or _words(_rendered(tokens[start + 1])) != "terminal goal":
         return None
-    return delivery, goals[0]
+    section = list(takewhile(lambda token: token.type != "heading_open", tokens[start + 3:]))
+    blocks = [token for token in section if not re.fullmatch(r"\s*(?:<!--.*?-->\s*)+", token.content, re.DOTALL)
+              or token.type != "html_block"]
+    if [token.type for token in blocks if "list" not in token.type] != ["paragraph_open", "inline", "paragraph_close"]:
+        return None
+    if sum(token.type == "list_item_open" for token in blocks) > 1:
+        return None
+    text = _rendered(next(token for token in blocks if token.type == "inline"))
+    goal = re.sub(r"^\[[ xX]\]\s+", "", text.strip()).rstrip(".").strip()
+    delivery = _TERMINAL_GOAL_DELIVERY.get(goal.casefold())
+    return None if delivery is None else (delivery, goal)
 
 
 def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
