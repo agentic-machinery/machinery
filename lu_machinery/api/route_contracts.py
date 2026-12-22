@@ -409,7 +409,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         ("index.html", "fleet.html", "agents"),
         "Active view of /api/delegate/tasks. The opt-in view=monitor shows worker activity without repository "
         "or task identifiers. queued lists the starts that wait for host capacity, in order, with position, age and the "
-        "limit each one hit; only trusted local reads get it.",
+        "limit each one hit; only trusted local reads get it, and it is absent while none waits.",
         "Observation can lag by the refresh delay plus collection time; inspect the age header.",
         "keep",
     ),

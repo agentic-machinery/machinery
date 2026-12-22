@@ -1578,8 +1578,9 @@ def _active_response(ctx: MonitorContext, view: str | None):
         panel = {"total": panel["total"], "tasks": [
             {field: task[field] for field in fields if field in task} for task in panel["tasks"]
         ]}
-    if _confirmed_slugs() is None:  # no proof here that a queued start's repository is public
-        panel["queued"] = _panel_queue(_tasks_dir(ctx), named=view != "monitor")
+    # Local reads only: there is no proof here that a queued start's repository is public.
+    if _confirmed_slugs() is None and (queued := _panel_queue(_tasks_dir(ctx), named=view != "monitor")):
+        panel["queued"] = queued
     return JSONResponse(content=panel, headers=panel_values.snapshot_headers(age, 60.0))
 
 
