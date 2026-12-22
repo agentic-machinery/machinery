@@ -263,6 +263,20 @@ def test_cto_default_model_follows_the_lane_file(tmp_path: Path) -> None:
     assert "MODEL:claude-fable-5-1\n" in result.stdout, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("selector", ("devops", "infra.devops"))
+def test_lane_model_follows_the_lane_file_for_every_selector(tmp_path: Path, selector: str) -> None:
+    """#3160: a selector alias read before it is resolved starts the lane on the CTO seat's model."""
+    root, env = _runtime_checkout(tmp_path)
+    core = root / "lu_machinery/lib/launcher_core.sh"
+    core.write_text(core.read_text() + "\nlauncher_load_rules_core() { printf 'MODEL:%s\\n' \"$LC_MODEL\"; exit 0; }\n")
+    lanes = root / "lu_machinery/config/driver_lanes.json"
+    data = json.loads(lanes.read_text())
+    next(lane for lane in data["lanes"] if lane["epic"] == "devops")["model"] = "claude-fable-5-1"
+    lanes.write_text(json.dumps(data))
+    result = run_launcher("start-claude-driver.sh", "--epic", selector, root=root, env=env)
+    assert "MODEL:claude-fable-5-1\n" in result.stdout, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("name", WRAPPERS)
 @pytest.mark.parametrize("override", [{"LU_CTO_INVOCATION": ""}, {"LU_CTO_INVOCATION": "9" * 32}, {"FAKE_CTO_PANE": "0"},
                                       {"FAKE_PANE_RC": "1"}, {"FAKE_INVOCATION_RC": "1"},

@@ -351,14 +351,24 @@ def test_an_empty_model_flag_never_clears_the_opus_pin(name, launch_with_usage) 
 
 
 @pytest.mark.rules_core_absent
-@pytest.mark.parametrize("model", ("claude-opus-5-5", "claude-opus-5-5[1m]", "opus", "opus-5-5", "opus-5.5"))
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    (
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("claude-opus-5-5[1m]", "claude-opus-5-5[1m]"),
+        ("opus", "claude-opus-5-6"),
+        ("opus-5-5", "claude-opus-5-5"),
+        ("opus-5.5", "claude-opus-5-5"),
+        ("opus-5-6[1m]", "claude-opus-5-6[1m]"),
+    ),
+)
 @pytest.mark.parametrize("flag", ("--model", "--model="))
-def test_cto_epics_explicit_cli_opus_is_admitted(model, flag, launch_with_usage) -> None:
+def test_cto_epics_explicit_cli_opus_is_admitted(model, expected, flag, launch_with_usage) -> None:
+    """#3160: an alias that already ends in [1m] got the suffix twice and was refused."""
     args = (flag, model) if flag == "--model" else (flag + model,)
     result = launch_with_usage("98.999", "--epic", "epics", *args, name="start-claude-cto.sh")
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
-    expected = {"claude-opus-5-5": model, "opus": "claude-opus-5-6"}.get(model, "claude-opus-5-5[1m]")
     assert command[command.index("--model") + 1] == expected
     assert "slot=claude-epics" in result.stdout
 

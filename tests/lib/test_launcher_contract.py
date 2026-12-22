@@ -2136,7 +2136,7 @@ fi
         start_new_session=True,
     )
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 30  # start-up alone takes about 15 s on a loaded host
         while not heartbeats.exists() and time.monotonic() < deadline:
             assert process.poll() is None
             time.sleep(0.05)

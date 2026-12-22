@@ -724,7 +724,9 @@ launcher_parse() {
 # The model a Claude alias names in config: "opus" is the newest catalog Opus, as in dispatch;
 # "default" is the model of the LC_EPIC lane in driver_lanes.json, else the lead lane's.
 launcher_configured_model() {
-  local py
+  local py epic="$LC_EPIC"
+  # A selector such as infra.devops takes the model of its lane.
+  [ -z "$epic" ] || epic="$(launcher_selector_lane "$epic" 2>/dev/null)" || epic="$LC_EPIC"
   py="$(launcher_project_python)" || return 1
   project_python_run "$py" -c '
 import sys
@@ -737,7 +739,7 @@ else:
     claude = [lane for lane in lanes if lane.kind == "claude"]
     model = max(claude, key=lambda lane: (lane.epic == epic, lane.lead)).model
 print(model or sys.exit("no configured model for " + alias))
-' "$LC_MACHINERY_PACKAGE" "$1" "$LC_EPIC"
+' "$LC_MACHINERY_PACKAGE" "$1" "$epic"
 }
 
 launcher_normalize_model() {
@@ -756,7 +758,7 @@ launcher_normalize_model() {
     claude:fable) LC_MODEL='claude-fable-5-1' ;;
     claude:fable-5) LC_MODEL='claude-fable-5' ;;
     claude:sonnet) LC_MODEL='claude-sonnet-5-5' ;;
-    claude:opus-5-*|claude:opus-5.*) LC_MODEL="claude-opus-5-${LC_MODEL:7}[1m]" ;;
+    claude:opus-5-*|claude:opus-5.*) LC_MODEL="claude-opus-5-${LC_MODEL:7}" ;;  # keeps a [1m] the caller gave
     claude:opus-5) LC_MODEL='claude-opus-5' ;;
   esac
   if [ -n "$LC_MODEL" ]; then
@@ -1850,9 +1852,9 @@ launcher_main() {
     launcher_codex_cto_route || exit 4
   fi
   launcher_publication_path
-  launcher_normalize_model
   # shellcheck source=scripts/lib/handoff_identity.sh
   source "$LC_MACHINERY_DIR/lib/handoff_identity.sh"
+  launcher_normalize_model
   # Muse admission runs before generic slot errors and any scope, deploy,
   # lease or CLI activity. Its real-session guard gate has no override.
   if [ "$LC_PROVIDER" = muse ]; then
