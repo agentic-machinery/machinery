@@ -820,6 +820,7 @@ tests/signals/test_detectors_and_notify.py
 tests/signals/test_ledger_postgres.py
 tests/signals/test_loop_integration.py
 tests/signals/test_registry_and_coverage.py
+tests/signals/test_stalls.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py

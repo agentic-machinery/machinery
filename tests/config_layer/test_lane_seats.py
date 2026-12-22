@@ -88,7 +88,7 @@ def test_a_lane_override_may_change_model_effort_and_account_only(tmp_path: Path
         write_lanes(directory, {"cto": {field: value}})
         with pytest.raises(ConfigOverrideError):
             load_config("driver_lanes.json", override_dir=directory)
-    for change in ({"account": "no-such-account"}, {"model": UNCERTIFIED_MODEL}, {"model": "vendor-model-3"},
+    for change in ({"new_field": None}, {"account": None}, {"account": "no-such-account"}, {"model": UNCERTIFIED_MODEL}, {"model": "vendor-model-3"},
                    {"model": CURRENT_SOL}, {"effort": "no-such-effort"}):
         write_lanes(directory, {"cto": change})
         with pytest.raises(ConfigOverrideError, match=r"lanes\.cto\."):

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -41,6 +44,7 @@ from lu_machinery.api.snapshot_store import (
     snapshot_db_path,
 )
 from lu_machinery.api.telemetry import response as telemetry_response
+from lu_machinery.config_layer import load_config_data
 
 
 @pytest.fixture
@@ -1111,3 +1115,128 @@ def test_coordinator_detail_snapshot_serves_canonical_aliases_etag_404_and_refus
         assert public.get("/api/session-streams/v1/coordinators/epic:1").status_code == 403
         assert public.get("/api/session-streams/v1/coordinators/not-valid").status_code == 403
         assert public.get("/api/session-streams/v1/coordinators?view=details").status_code == 403
+
+
+# Invented values: every setting of monitor_schedule.yaml outside the snapshot rows and lesson_report.
+_INVENTED_SCHEDULE: dict[str, dict[str, Any]] = {
+    "visibility": {"stale_after_s": 201, "future_skew_s": 3},
+    "routing_budget": {"stale_after_s": 911},
+    "milestones": {"stale_after_s": 433, "pending_retry_after_s": 17},
+    "issues": {
+        "refresh_s": 311, "stale_after_s": 443, "timeout_s": 23, "max_open": 1777, "parallel_reads": 5,
+        "core_sends_per_hour": 477, "search_sends_per_hour": 113, "title_searches_per_run": 9,
+        "title_memo_s": 1801, "title_memo_max": 499,
+    },
+    "meters": {"refresh_s": 37, "stale_after_s": 1753, "timeout_s": 7, "max_bytes": 99991, "history_hours": 3},
+    "workers": {"stale_after_s": 13},
+    "metrics": {"interval_s": 47, "stale_after_s": 191, "timeout_s": 43},
+    "host_load": {"interval_s": 31, "timeout_s": 11},
+    "repo_leftovers": {"timeout_s": 41},
+    "store": {"read_busy_timeout_ms": 53, "write_busy_timeout_ms": 1999, "empty_retry_after_s": 19},
+    "collector": {
+        "concurrency": 4, "heartbeat_interval_s": 12, "heartbeat_stale_after_s": 173, "child_poll_s": 6,
+        "restart_backoff_s": [3, 8], "malloc_arena_max": 5, "core_sends_per_hour": 587,
+        "event_batch_timeout_s": 61, "model_batch_timeout_s": 103,
+    },
+}
+_OBSERVE_SCHEDULE = """
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from lu_machinery.api import planning, snapshot_collector as collector, snapshot_store as store
+from lu_machinery.api.monitor_context import fixture_context
+
+seen = {}
+class Stop(Exception): pass
+def pool(max_workers):
+    seen["parallel_reads"] = max_workers
+    raise Stop
+planning.ThreadPoolExecutor, planning.load_fleet_repos = pool, dict
+try:
+    planning.collect_issues()
+except Stop:
+    pass
+def connection(host, port, timeout):
+    seen["meter_timeout_s"] = timeout
+    def read(size):
+        seen["meter_max_bytes"] = size - 1
+        return b""
+    return SimpleNamespace(request=lambda *a: None, close=lambda: None,
+                           getresponse=lambda: SimpleNamespace(status=200, read=read))
+planning.http.client.HTTPConnection = connection
+planning._prometheus()
+collector.subprocess.Popen = lambda cmd, stdin, env: seen.update(arenas=int(env["MALLOC_ARENA_MAX"]))
+
+ctx = fixture_context(Path(sys.argv[1]))
+job = collector.SnapshotCollector(ctx)
+child = collector.CollectorSubprocess(ctx)
+child._spawn()
+writing, reading = (conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                    for conn in (job.writer._ensure_open(), child._reader._connection()))
+specs = store.SNAPSHOT_SPECS_BY_KEY
+pending = job._render_cache_only_milestones(specs["milestones:default"])[1]
+retry = {key.lower(): value for key, value in pending.items()}["retry-after"]
+alerts = specs["ops:alerts"]
+print(json.dumps({
+    "visibility": {"stale_after_s": specs["git:pull-requests"].stale_after_s,
+                   "future_skew_s": next(n for n in range(9) if not store.visibility_epoch_is_current(1001.0 + n, 1000.0))},
+    "routing_budget": {"stale_after_s": specs["state:pace:v1"].stale_after_s},
+    "milestones": {"stale_after_s": specs["milestones:monitor"].stale_after_s, "pending_retry_after_s": int(retry)},
+    "issues": {
+        "refresh_s": planning.ISSUE_REFRESH_S, "stale_after_s": planning.ISSUE_STALE_S,
+        "timeout_s": planning.FORGE_TIMEOUT_S, "max_open": planning.ISSUE_LIMIT,
+        "parallel_reads": seen["parallel_reads"], "core_sends_per_hour": planning._CORE_BUDGET.per_hour,
+        "search_sends_per_hour": planning._SEARCH_BUDGET.per_hour,
+        "title_searches_per_run": planning.MAX_TITLE_SEARCHES_PER_RUN,
+        "title_memo_s": planning.TITLE_MEMO_S, "title_memo_max": planning.TITLE_MEMO_MAX,
+    },
+    "meters": {
+        "refresh_s": planning.METER_REFRESH_S, "stale_after_s": planning.METER_STALE_S,
+        "timeout_s": seen["meter_timeout_s"], "max_bytes": seen["meter_max_bytes"],
+        "history_hours": int(planning._meter_query().split(" offset ")[1].split("h")[0]),
+    },
+    "workers": {"stale_after_s": planning.WORKER_STALE_S},
+    "metrics": {"interval_s": collector._METRICS_INTERVAL_S, "stale_after_s": collector.METRICS_SNAPSHOT_STALE_AFTER_S,
+                "timeout_s": job._metrics_timeout_s},
+    "host_load": {"interval_s": collector._HOST_LOAD_INTERVAL_S, "timeout_s": collector._HOST_LOAD_TIMEOUT_S},
+    "repo_leftovers": {"timeout_s": collector._REPO_LEFTOVERS_TIMEOUT_S},
+    "store": {"read_busy_timeout_ms": reading, "write_busy_timeout_ms": writing,
+              "empty_retry_after_s": int(store.build_warming_response(alerts).headers["Retry-After"])},
+    "collector": {
+        "concurrency": job.concurrency, "heartbeat_interval_s": job._heartbeat_interval_s,
+        "heartbeat_stale_after_s": child._stale_heartbeat_s, "child_poll_s": child._poll_interval_s,
+        "restart_backoff_s": list(collector._EMBEDDED_BACKOFF_S), "malloc_arena_max": seen["arenas"],
+        "core_sends_per_hour": collector.DEFAULT_SNAPSHOT_COLLECTOR_CORE_BUDGET_PER_HOUR,
+        "event_batch_timeout_s": collector._EVENT_BATCH_SECONDS, "model_batch_timeout_s": collector._MODEL_BATCH_SECONDS,
+    },
+    "ops:alerts": [alerts.interval_s, alerts.stale_after_s, alerts.timeout_s],
+}))
+"""
+
+
+def test_schedule_override_reaches_collector_store_and_planning(tmp_path: Path) -> None:
+    """Defect class: a Monitor timing or limit stays in code, so changing monitor_schedule.yaml has no effect.
+
+    The Monitor reads the schedule at import, so a new process observes the override.
+    """
+    override = tmp_path / "overrides"
+    override.mkdir(mode=0o755)
+    path = override / "monitor_schedule.yaml"
+    row = {"interval_s": 71, "stale_after_s": 157, "timeout_s": 29}
+    path.write_text(json.dumps({**_INVENTED_SCHEDULE, "snapshots": {"ops:alerts": row}}), encoding="utf-8")
+    path.chmod(0o644)
+    packaged = {name: section for name, section in load_config_data("monitor_schedule.yaml").items() if name in _INVENTED_SCHEDULE}
+    assert {name: section.keys() for name, section in packaged.items()} == {
+        name: section.keys() for name, section in _INVENTED_SCHEDULE.items()}
+    env = {name: value for name, value in os.environ.items() if not name.startswith("LU_SNAPSHOT_COLLECTOR_")}
+    result = subprocess.run(
+        [sys.executable, "-c", _OBSERVE_SCHEDULE, str(tmp_path / "ctx")], env={**env, "LU_CONFIG_DIR": str(override)},
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == {**_INVENTED_SCHEDULE, "ops:alerts": list(row.values())}
+
+
+def test_every_schedule_row_belongs_to_a_snapshot() -> None:
+    """Defect class: a removed snapshot leaves its row behind, and an operator then edits a value nothing reads."""
+    assert load_config_data("monitor_schedule.yaml")["snapshots"].keys() == SNAPSHOT_SPECS_BY_KEY.keys()

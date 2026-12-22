@@ -635,8 +635,7 @@
   },
   "lu_machinery/api/planning.py": {
    "host_port": 3,
-   "interval_timeout": 13,
-   "limit": 7,
+   "limit": 1,
    "provider_account": 12
   },
   "lu_machinery/api/pool_burn_attribution.py": {
@@ -703,14 +702,11 @@
   },
   "lu_machinery/api/snapshot_collector.py": {
    "host_port": 4,
-   "interval_timeout": 18,
-   "limit": 4
+   "limit": 1
   },
   "lu_machinery/api/snapshot_store.py": {
-   "interval_timeout": 168,
-   "limit": 10,
-   "provider_account": 1,
-   "threshold": 1
+   "limit": 6,
+   "provider_account": 1
   },
   "lu_machinery/api/state_helpers.py": {
    "interval_timeout": 6,
