@@ -1165,6 +1165,7 @@ def _validate_launcher_stream_aliases(data: Any, file_path: Path) -> None:
 _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
 _WORKER_MEM_CAP_MODES = frozenset({"read-only", "workspace-write", "danger", "orchestrator"})
 _ADMISSION_KEYS = frozenset({
+    "queue_starts",
     "max_live_write_workers",
     "write_scaler",
     "max_live_orchestrators",
@@ -1204,6 +1205,8 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
         _fail(file_path, "schema_version", f"must be 'admission-limits.v1', got {root['schema_version']!r}")
     adm = _require_dict(root["admission"], file_path, "admission")
     _check_keys(adm, file_path, "admission", required=_ADMISSION_KEYS, allowed=_ADMISSION_KEYS)
+    if not isinstance(adm["queue_starts"], bool):
+        _fail(file_path, "admission.queue_starts", "must be true or false")
     _require_int(adm["max_live_write_workers"], file_path, "admission.max_live_write_workers", min_val=0)
     scaler = adm["write_scaler"]
     if scaler is not None:

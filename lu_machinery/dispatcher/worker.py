@@ -59,6 +59,7 @@ from lu_machinery.dispatcher import (
     placement,
     pool_selector,
     providers,
+    queue,
     runtime_context,
     scratch,
     store,
@@ -4934,9 +4935,14 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
     inside = bool(os.environ.get(write_boundary.BROKER_ENV))
     seen: dict | None = None
     while True:
-        current = store.read_for_wait(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
-        record = seen = _read_only(current) if inside else _observe(current)
-        if record["status"] not in store.ACTIVE:
+        # A start waiting for host capacity has no record that speaks for it yet (#2996).
+        queued = queue.find(task_id, nonce) if seen is None else None
+        if queued is not None:
+            record = queued
+        else:
+            current = store.read_for_wait(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
+            record = seen = _read_only(current) if inside else _observe(current)
+        if queued is None and record["status"] not in store.ACTIVE:
             if record.get("schema_version") == 2 and not inside:
                 # Crash recovery settles a terminal task under this lock; report it only after that ends.
                 with store.task_state_lock(store.record_path(task_id)):

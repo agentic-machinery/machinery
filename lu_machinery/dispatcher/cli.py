@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import subprocess
 
+    from lu_machinery.dispatcher.queue import Submission
     from lu_machinery.dispatcher.types import TaskSpec
 
 # The modules a command runs on, loaded when its code first runs and never for help or a usage error. They stay
@@ -823,7 +824,7 @@ def _write_plan(args, repo, info, agent, task_id):
     return git.worktree_plan(repo, agent, task_id, start, args.cwd, args.worktree, **exact), remote
 
 
-def _dispatch(args) -> int:
+def _dispatch(args, submission: Submission | None = None) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
     # through the TRACEPARENT it inherited; an invalid one refuses (TRACETEL-1128 Slice 3).
@@ -862,7 +863,8 @@ def _dispatch(args) -> int:
     refusal_context: dict = {**trace, "requested_at": store.now()}
     # Never include this label in a TaskSpec, an advisory digest or the pacing decision.
     observation = {"kind": vars(args).pop("job_kind", None), "mode": args.mode}
-    record_refusal = functools.partial(admission.record_refusal, trace=refusal_context, observation=observation)
+    record_refusal = functools.partial(admission.record_refusal, trace=refusal_context, observation=observation,
+                                       submission=submission)
     aliases_map = _agent_aliases()
     with record_refusal(args, aliases_map.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
@@ -914,8 +916,9 @@ def _dispatch(args) -> int:
         raise ValueError("provide exactly one of --prompt or --prompt-file")
     source = args.prompt if args.prompt is not None else args.prompt_file
     prompt = (
+        # A queued start gets the brief as submitted: its file may have changed or gone since.
         sys.stdin.buffer.read()
-        if source == "-"
+        if source == "-" or (submission is not None and submission.ticket is not None)
         else (args.prompt.encode() if args.prompt is not None else Path(source).read_bytes())
     )
     try:
@@ -1103,6 +1106,11 @@ def _dispatch(args) -> int:
     if args.print_advisory_binding and (not args.task_id or source == "-"):
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
     repo, info = target or git.resolve_repo(args.repo)
+    # Never waiting: an orchestrator turn (its launcher retries) and a start with --expected-head (the release-pause
+    # resume, which reads the started task's record at once and would cancel a queued one as unproven).
+    if (submission is not None and orchestrator is None and expected_head is None
+            and not (args.dry_run or args.print_advisory_binding)):
+        submission.bind(args, agent, info["key"], task_id, brief.encode())
     raw_owned_paths = list(args.owned_path or ())
     if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
         raise ValueError("external repository writes require --owned-path")
@@ -1795,6 +1803,10 @@ def _dispatch(args) -> int:
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
+        # A queued start (never a turn) keeps the run nonce its submitter was given.
+        queued: dict[str, object] = {} if submission is None else {"gate": submission.publishing()}
+        if submission is not None and submission.run_nonce is not None:
+            queued["run_nonce"] = submission.run_nonce
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
         # A turn's run nonce exists before its lease is claimed, which names it; the hold, record and scope keep it.
         turn = {} if orchestrator is None else {"run_nonce": turn_run_nonce, "turn_ttl_s": turn_ttl_s}
@@ -1804,7 +1816,7 @@ def _dispatch(args) -> int:
                 task_id, args.mode, decision, agent=agent, force_reason=force_reason,
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
-                orchestrator=orchestrator, linkage=linkage, launch=launch, **turn,
+                orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued,
                 placement_decision=placement_decision, peer_room=peer_room,
                 review=read_only_review, observation=observation,
             ))
@@ -1942,6 +1954,8 @@ def _dispatch(args) -> int:
                     if orchestrator is not None and (refusal := host_admission.turn_launch_refusal(
                             record[host_admission.TURN_LEASE_KEY], turn_runtime_s)):
                         raise ValueError(refusal)
+                    if submission is not None:
+                        submission.launching()
                     staged_task_rows: list = []
                     staged_created_dir = False
                     if verified_task_inputs:
@@ -1967,6 +1981,8 @@ def _dispatch(args) -> int:
             # The record is terminal: preserve the account/placement port's no-relaunch refusal.
             print(f"dispatcher: failed to spawn worker for {task_id!r}: {exc}", file=sys.stderr)
             raise _LaunchRefusalExit(exc) from None
+    if submission is not None:
+        submission.launched()
     if account_choice is not None and account_choice["source"] == "explicit":
         print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
     print(task_id, record["run_nonce"], sep="\n")
@@ -2375,7 +2391,7 @@ def main(
     import subprocess
 
     from lu_machinery.agent_runtime.errors import RateLimitedError
-    from lu_machinery.dispatcher import admission, host_admission, store, worker
+    from lu_machinery.dispatcher import admission, host_admission, queue, store, worker
     from lu_machinery.fleet_comms import peer_relay
 
     try:
@@ -2438,7 +2454,8 @@ def main(
 
             # Before admission: every later reader of the AGY binding gets this process's absolute path.
             pin_accounts_override(os.environ)
-            return _dispatch(args)
+            # A relayed or in-process caller gets the refusal at once and retries by its own rules.
+            return _dispatch(args, queue.submission(words) if refusal_out is None and initialize_process else None)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))
             return 0
@@ -2495,11 +2512,13 @@ def main(
                 reply=args.reply, keepalive_interval=args.keepalive_interval,
             )
         elif args.command == "cancel":
-            result = worker.cancel(args.task_id, args.run_nonce)
+            result = queue.cancel(args.task_id, args.run_nonce) or worker.cancel(args.task_id, args.run_nonce)
         else:
-            result = worker._observe(store.read(args.task_id, args.run_nonce))
+            result = queue.find(args.task_id, args.run_nonce) or worker._observe(store.read(args.task_id, args.run_nonce))
         print(json.dumps(result, indent=2))
         return code
+    except queue.Queued as waiting:
+        return waiting.report()
     except _LaunchRefusalExit:
         if refusal_out is not None:
             refusal_out.append(DispatchRefusal("worker_launch_refused"))
