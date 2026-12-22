@@ -33,6 +33,7 @@ from lu_machinery.orchestration import merge_queue_keeper, pr_ownership
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos, resolve_active_fleet_repo
 from lu_machinery.orchestration.stalled_work import MAX_AGE_DAYS, REVIEW_STATUS_FIELD, owner_lanes, review_status
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats, locate_task_record, read_task_record
+from lu_machinery.orchestration.validate_fleet_taxonomy import load_validated_assignments
 from lu_machinery.release_cut import BUMP_TITLE
 from lu_machinery.signals.types import DetectorOutput, ReadingStatus, SignalReading, SignalSpec
 
@@ -58,8 +59,11 @@ class SourceUnreadable(RuntimeError):
 
 def _graphql(query: str) -> Mapping[str, Any]:
     result = github_client.GitHubClient().request("POST", "graphql", payload={"query": query}, fresh=True)
-    document = result.require_fresh()
-    if not isinstance(document, Mapping) or document.get("errors") or not isinstance(document.get("data"), Mapping):
+    # GitHub answers null for a repository or number that does not exist, and the rest of the answer stands.
+    errors = result.value["errors"] if result.reason == "graphql_errors" else []
+    absent_only = bool(errors) and all(isinstance(row, Mapping) and row.get("type") == "NOT_FOUND" for row in errors)
+    document = result.value if absent_only else result.require_fresh()
+    if not isinstance(document, Mapping) or not isinstance(document.get("data"), Mapping):
         raise SourceUnreadable("github_answer_incomplete")
     data: Mapping[str, Any] = document["data"]
     return data
@@ -91,6 +95,13 @@ def _open_pull_requests(spec: SignalSpec, graphql: GraphQL | None) -> list[tuple
     if graphql is None:
         _open_prs_read = (time.monotonic(), found)
     return found
+
+
+def _lanes() -> dict[str, str]:
+    """Every lane slot and the recipient that answers for it. The CTO reads one inbox whatever slot holds the seat."""
+    areas = load_validated_assignments()["assignments"].values()
+    cto_slots = {slot for area in areas if area["driver_agent_type"] == "cto" for slot in area["slots"]}
+    return {name: DURABLE_CTO_RECIPIENT if slot in cto_slots else slot for name, slot in owner_lanes().items()}
 
 
 def _record(tasks_dir: Path, task_id: object) -> Mapping[str, Any] | None:
@@ -177,7 +188,9 @@ def detect_unanswered_questions(
     _ = thresholds
     try:
         tasks = tasks_dir or default_tasks_dir()
-        # Workers ask with these three kinds. Reports and status lines need no answer.
+        # Workers ask with these three kinds. Reports and status lines need no answer. A read-only or placed worker's
+        # question is stored as a message that starts with "question:". A delivery that expired or failed was not read.
+        # A coordinator's session answers as "<seat>-<session id>".
         since = (now - timedelta(days=MAX_AGE_DAYS)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         with contextlib.closing(open_readonly(database or default_plane_root() / "comms.sqlite3")) as conn:
             rows = conn.execute(
@@ -185,27 +198,31 @@ def detect_unanswered_questions(
                 SELECT m.message_id, m.sender, d.recipient
                 FROM authority_deliveries AS d JOIN comms_messages AS m ON m.message_id = d.message_id
                 WHERE d.created_at >= ? AND m.kind IN ('question', 'message', 'request')
-                  AND (d.state IN ('queued', 'running') OR (m.kind = 'question' AND d.state = 'acknowledged'))
+                  AND (d.state <> 'acknowledged' OR m.kind = 'question' OR ltrim(m.body_inline) LIKE 'question:%')
                   AND NOT EXISTS (
                     SELECT 1 FROM authority_deliveries AS a JOIN comms_messages AS r ON r.message_id = a.message_id
                     WHERE a.recipient = m.sender AND a.created_at >= d.created_at
-                      AND (r.sender = d.recipient OR r.in_reply_to = m.message_id)
+                      AND (r.in_reply_to = m.message_id OR r.sender = d.recipient
+                           OR substr(r.sender, 1, length(d.recipient) + 1) = d.recipient || '-')
                   )
                 """,
                 (since,),
             ).fetchall()
-        lanes = owner_lanes()
+        lanes = _lanes()
         readings = []
         for message_id, sender, recipient in rows:
             record = _record(tasks, sender)
             if record is None or record.get("status") not in ACTIVE_TASK_STATUSES:
                 continue  # Nobody is waiting for this answer any more.
-            asked = _seat(tasks, recipient, lanes)
-            # The seat that was asked answers first; one that has ended hands over to the asker's coordinator.
+            # The seat that was asked answers first, then the asker's own coordinator.
             people = _people(tasks, record, lanes)
+            asked = _seat(tasks, recipient, lanes)
+            if asked and asked != people.get("owner"):
+                people = {"owner": asked, **({"deputy": people["owner"]} if "owner" in people else {})}
             readings.append(SignalReading(
-                f"question {message_id} from {sender}", ReadingStatus.BREACHED, "worker_question_unanswered",
-                observed_at=now, detail={**people, "owner": asked} if asked else people,
+                # One case per asked seat. The ledger holds 256 characters, and only the sender may be cut.
+                f"question {message_id} to {recipient} from {sender}"[:256],  # not-a-parameter: ledger column width
+                ReadingStatus.BREACHED, "worker_question_unanswered", observed_at=now, detail=people,
             ))
         return _output(spec, readings, now)
     except _READ_ERRORS as exc:
@@ -216,7 +233,7 @@ def _pull_request_stalls(
     spec: SignalSpec, now: datetime, tasks: Path, graphql: GraphQL | None, custody_path: Path | None,
 ) -> Iterable[tuple[str, Mapping[str, Any], dict[str, str]]]:
     """Open PRs that carry no waiting note, with the people who answer for each."""
-    lanes = owner_lanes()
+    lanes = _lanes()
     custody = pr_ownership.load(custody_path or pr_ownership.state_path())["handoffs"]
     for slug, node in _open_pull_requests(spec, graphql):
         record = _branch_record(tasks, node)
@@ -341,18 +358,19 @@ def detect_no_movement(
                 f"{slug}#{node['number']} open in state {hashlib.sha256(state.encode()).hexdigest()[:12]}",
                 ReadingStatus.BREACHED, "open_without_movement", observed_at=now, detail=people,
             ))
-        lanes = owner_lanes()
+        lanes = _lanes()
         tickets = {key: record for key, record in _merged_tickets(tasks, now).items() if not record.get("waiting_for")}
         if tickets:
-            issue = "{{ issueOrPullRequest(number: {}) {{ ... on Issue {{ state }} }} }}"
+            issue = "{{ issueOrPullRequest(number: {}) {{ ... on Issue {{ state repository {{ nameWithOwner }} }} }} }}"
             data = (graphql or _graphql)("query { " + " ".join(
                 f't{index}: repository(owner: "{owner}", name: "{name}") {issue.format(number)}'
                 for index, (owner, name, number) in enumerate(tickets)
             ) + " }")
-            for index, ((owner, name, number), record) in enumerate(tickets.items()):
-                if (data[f"t{index}"]["issueOrPullRequest"] or {}).get("state") == "OPEN":
+            for index, ((_owner, _name, number), record) in enumerate(tickets.items()):
+                found = (data[f"t{index}"] or {}).get("issueOrPullRequest") or {}  # a mistyped ticket names nothing
+                if found.get("state") == "OPEN":
                     readings.append(SignalReading(
-                        f"{owner}/{name}#{number} merged", ReadingStatus.BREACHED, "merged_not_shown_working",
+                        f"{found['repository']['nameWithOwner']}#{number} merged", ReadingStatus.BREACHED, "merged_not_shown_working",
                         observed_at=now, detail=_people(tasks, record, lanes),
                     ))
         return _output(spec, readings, now)

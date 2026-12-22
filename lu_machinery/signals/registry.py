@@ -520,8 +520,10 @@ def _parse_stall_ladder(raw: Any, owners: frozenset[str]) -> StallLadder | None:
     if not isinstance(raw, Mapping) or set(raw) != {"step_s", "deputy", "cto_deputy", "helper"}:
         raise RegistryValidationError("stall_ladder: must specify step_s, deputy, cto_deputy, and helper")
     for key in ("deputy", "cto_deputy"):
-        if raw[key] not in owners:
+        if not isinstance(raw[key], str) or raw[key] not in owners:
             raise RegistryValidationError(f"stall_ladder.{key}: {raw[key]!r} is not a registered lane")
+    if raw["deputy"] == raw["cto_deputy"]:
+        raise RegistryValidationError("stall_ladder.cto_deputy: must differ from deputy")
     if not isinstance(raw["helper"], str) or not _SIGNAL_ID_RE.fullmatch(raw["helper"]):
         raise RegistryValidationError("stall_ladder.helper: must be a bot name")
     step_s = _req_int(raw, "step_s", "stall_ladder", min_val=60, max_val=86400)  # not-a-parameter: validation range

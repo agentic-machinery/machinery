@@ -405,16 +405,13 @@ def _due_stall(
         return None
     if decision.target in {"helper", "owner_channel"}:
         return _DueStall(case, decision, decision.target, decision.target)
-    owner_channel, owner = resolve_lane_recipient(spec.owner)
-    owner = detail.get("owner") or owner
-    if decision.target == "owner_lane":
-        channel, recipient = (owner_channel if owner == DURABLE_CTO_RECIPIENT else "fleet-comms"), owner
-    else:
-        channel, recipient = resolve_lane_recipient(ladder.deputy)
-        if owner == recipient:
-            channel, recipient = resolve_lane_recipient(ladder.cto_deputy)
-        if detail.get("deputy"):
-            channel, recipient = "fleet-comms", detail["deputy"]
+    owner = detail.get("owner") or resolve_lane_recipient(spec.owner)[1]
+    recipient = owner
+    if decision.target == "deputy":
+        # The deputy is never the seat the owner step already told.
+        lanes = (resolve_lane_recipient(ladder.deputy)[1], resolve_lane_recipient(ladder.cto_deputy)[1])
+        recipient = next((seat for seat in (detail.get("deputy"), *lanes) if seat and seat != owner), owner)
+    channel = "cto" if recipient == DURABLE_CTO_RECIPIENT else "fleet-comms"  # not-a-parameter: Fleet channel names
     return _DueStall(case, decision, channel, recipient)
 
 

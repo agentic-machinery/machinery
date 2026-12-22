@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from lu_machinery.common import git_credentials
+from lu_machinery.common import git_credentials, github_client
 from lu_machinery.signals import notify
 from lu_machinery.signals.detectors import stalls
 from lu_machinery.signals.loop import run_tick
@@ -176,6 +176,19 @@ def test_stalls_reach_each_step_once_in_one_message_per_recipient(stall_loop: _L
     assert "o/r" not in stall_loop.operator.sent[0]["body"] + stall_loop.operator.sent[0]["subject"]
 
 
+@pytest.mark.parametrize(("people", "deputy"), [
+    ({"owner": "claude-bio", "deputy": "claude-bio"}, "claude-cto"),
+    ({"deputy": "claude-cto"}, "claude-infra"),
+    ({"owner": "claude-cto", "deputy": "claude-atlas"}, "claude-atlas"),
+])
+def test_the_deputy_step_never_repeats_the_owner(stall_loop: _Loop, people: dict[str, str], deputy: str) -> None:
+    """Defect class: owner and deputy resolve to one seat, so a step is lost on the way to the operator."""
+    stall_loop.tick(T0, {"o/r#1@a": people})
+    stall_loop.tick(T0 + stall_loop.clock, {"o/r#1@a": people})
+    stall_loop.tick(T0 + stall_loop.clock + STEP, {"o/r#1@a": people})
+    assert stall_loop.recipients() == [people.get("owner", "claude-cto"), deputy]
+
+
 def test_movement_ends_the_case_and_restarts_the_clock(stall_loop: _Loop) -> None:
     """Defect class: a PR that moved keeps its old clock, so its owner is chased for work already done."""
     owner = {"owner": "claude-atlas"}
@@ -235,14 +248,18 @@ def test_bot_helper_uses_the_gateway_and_never_reports_a_failed_send_as_sent(
 
 
 def test_registry_refuses_stall_signals_without_a_valid_ladder() -> None:
-    """Defect class: stall alarms load with nobody to escalate to."""
+    """Defect class: stall alarms load with nobody to escalate to, or a malformed ladder ends in a traceback."""
     data = _base_registry_dict()
     del data["stall_ladder"]
     with pytest.raises(RegistryValidationError, match="stall_ladder: required"):
         validate_registry_data(data)
     data = _base_registry_dict()
-    data["stall_ladder"]["deputy"] = "nobody"
-    with pytest.raises(RegistryValidationError, match=r"stall_ladder\.deputy"):
+    for bad in ("nobody", ["cto"], {"cto": 1}):
+        data["stall_ladder"]["deputy"] = bad
+        with pytest.raises(RegistryValidationError, match=r"stall_ladder\.deputy"):
+            validate_registry_data(data)
+    data["stall_ladder"]["deputy"] = data["stall_ladder"]["cto_deputy"]
+    with pytest.raises(RegistryValidationError, match="must differ"):
         validate_registry_data(data)
 
 
@@ -265,33 +282,51 @@ def tasks(tmp_path: Path) -> Path:
 
 
 def test_questions_count_until_the_asked_seat_answers(tasks: Path, tmp_path: Path) -> None:
-    """Defect class: a read but unanswered question looks answered, or ended workers and reports raise alarms."""
+    """Defect class: a read, expired or relayed question looks answered, or ended workers and reports raise alarms."""
     _write_record(tasks, "asker", status="running", initiator="claude-atlas")
+    _write_record(tasks, "cto-asker", status="running", initiator="claude-epics")
     _write_record(tasks, "ended", status="done", initiator="claude-atlas")
     database = tmp_path / "comms.sqlite3"
     rows = [
-        # message, sender, kind, in_reply_to, recipient, delivery state, minute
-        ("unread", "asker", "message", None, "claude-cto", "queued", 0),
-        ("read-only", "asker", "question", None, "claude-infra", "acknowledged", 0),
-        ("answered", "asker", "question", None, "claude-bio", "acknowledged", 0),
-        ("reply", "claude-bio", "message", "answered", "asker", "acknowledged", 1),
-        ("report", "asker", "status", None, "claude-cto", "queued", 2),
-        ("too-late", "ended", "question", None, "claude-cto", "queued", 2),
-        ("to-ended-seat", "asker", "question", None, "ended", "queued", 2),
+        # message, sender, kind, body, in_reply_to, recipient, delivery state, minute
+        ("unread", "asker", "message", "x", None, "claude-cto", "queued", 0),
+        ("expired", "asker", "message", "x", None, "claude-cto", "expired", 0),
+        ("read", "asker", "question", "x", None, "claude-infra", "acknowledged", 0),
+        ("relayed", "asker", "message", " question: x", None, "claude-infra", "acknowledged", 0),
+        ("read-note", "asker", "message", "x", None, "claude-infra", "acknowledged", 0),
+        ("answered", "asker", "message", "question: x", None, "claude-bio", "acknowledged", 0),
+        ("reply", "claude-bio", "message", "y", "answered", "asker", "acknowledged", 1),
+        ("answered-by-session", "asker", "question", "x", None, "claude-devops", "acknowledged", 0),
+        ("session-reply", "claude-devops-6a56d883", "message", "y", None, "asker", "acknowledged", 1),
+        ("two-seats", "asker", "question", "x", None, "claude-core", "queued", 2),
+        ("two-seats", "asker", "question", "x", None, "claude-folk", "queued", 2),
+        ("report", "asker", "status", "x", None, "claude-cto", "queued", 2),
+        ("too-late", "ended", "question", "x", None, "claude-cto", "queued", 2),
+        ("to-ended-seat", "asker", "question", "x", None, "ended", "queued", 2),
+        ("to-cto-slot", "cto-asker", "question", "x", None, "claude-epics", "queued", 2),
     ]
     with closing(sqlite3.connect(database)) as conn, conn:
-        conn.execute("CREATE TABLE comms_messages (message_id, sender, kind, in_reply_to)")
+        conn.execute("CREATE TABLE comms_messages (message_id PRIMARY KEY, sender, kind, body_inline, in_reply_to)")
         conn.execute("CREATE TABLE authority_deliveries (message_id, recipient, state, created_at)")
-        for message, sender, kind, reply_to, recipient, state, minute in rows:
-            conn.execute("INSERT INTO comms_messages VALUES (?, ?, ?, ?)", (message, sender, kind, reply_to))
+        for message, sender, kind, body, reply_to, recipient, state, minute in rows:
+            conn.execute("INSERT OR IGNORE INTO comms_messages VALUES (?, ?, ?, ?, ?)", (message, sender, kind, body, reply_to))
             conn.execute(
                 "INSERT INTO authority_deliveries VALUES (?, ?, ?, ?)", (message, recipient, state, f"2026-12-22T11:0{minute}:00Z"),
             )
     found = _breached(stalls.detect_unanswered_questions(
         _spec("worker-question-unanswered"), now=T0, tasks_dir=tasks, database=database,
     ))
-    assert {subject.split()[1]: people["owner"] for subject, people in found.items()} == {
-        "unread": "claude-cto", "read-only": "claude-infra", "to-ended-seat": "claude-atlas",
+    atlas = {"owner": "claude-atlas"}
+    assert {" ".join(subject.split()[1:4:2]): people for subject, people in found.items()} == {
+        "unread claude-cto": {"owner": "claude-cto", "deputy": "claude-atlas"},
+        "expired claude-cto": {"owner": "claude-cto", "deputy": "claude-atlas"},
+        "read claude-infra": {"owner": "claude-infra", "deputy": "claude-atlas"},
+        "relayed claude-infra": {"owner": "claude-infra", "deputy": "claude-atlas"},
+        "two-seats claude-core": {"owner": "claude-core", "deputy": "claude-atlas"},
+        "two-seats claude-folk": {"owner": "claude-folk", "deputy": "claude-atlas"},
+        "to-ended-seat ended": atlas,
+        # Every slot of the CTO's lane is the one CTO inbox.
+        "to-cto-slot claude-epics": {"owner": "claude-cto"},
     }
     missing = stalls.detect_unanswered_questions(
         _spec("worker-question-unanswered"), now=T0, tasks_dir=tasks, database=tmp_path / "absent.sqlite3",
@@ -312,14 +347,18 @@ def _pr(number: int, **fields: Any) -> dict[str, Any]:
     return {**node, **fields}
 
 
-def _github(prs: list[dict[str, Any]], tickets: dict[int, str] | None = None, *, total: int | None = None) -> stalls.GraphQL:
+def _github(prs: list[dict[str, Any]], tickets: dict[int, str | None] | None = None, *, total: int | None = None) -> stalls.GraphQL:
     """Answers the open-PR query with ``prs`` in the first repository, and the ticket query by issue number."""
+    states = tickets or {}
+
     def answer(query: str) -> dict[str, Any]:
         aliases = [part.split(":", 1)[0] for part in query.split() if part.endswith(":") and part[1:-1].isdigit()]
         if "issueOrPullRequest" in query:
             numbers = [int(part.split(")")[0]) for part in query.split("issueOrPullRequest(number: ")[1:]]
             return {
-                alias: {"issueOrPullRequest": {"state": (tickets or {})[number]}}
+                alias: states[number] and {"issueOrPullRequest": {
+                    "state": states[number], "repository": {"nameWithOwner": "o/r"},
+                }}
                 for alias, number in zip(aliases, numbers, strict=True)
             }
         empty = {"pullRequests": {"totalCount": 0, "nodes": []}}
@@ -355,7 +394,8 @@ def test_approved_not_queued_names_the_owner_and_respects_every_waiting_note(tas
 
 def test_no_movement_restarts_on_change_and_reports_merged_tickets_still_open(tasks: Path, tmp_path: Path) -> None:
     """Defect class: a moving PR counts as still, or merged work nobody has shown working goes unnoticed."""
-    for number, merged in ((21, T0 - timedelta(days=2)), (22, T0 - timedelta(days=2)), (23, T0 - timedelta(days=60))):
+    recent = T0 - timedelta(days=2)
+    for number, merged in ((21, recent), (22, recent), (23, T0 - timedelta(days=60)), (24, recent)):
         _write_record(
             tasks, f"done-{number}", status="done", initiator="claude-atlas", ticket=f"o/r#{number}",
             delivery_merged_at=merged.isoformat(),
@@ -364,13 +404,30 @@ def test_no_movement_restarts_on_change_and_reports_merged_tickets_still_open(ta
     def subjects(pr: dict[str, Any]) -> set[str]:
         return set(_breached(stalls.detect_no_movement(
             _spec("no-movement"), now=T0, tasks_dir=tasks, custody_path=tmp_path / "custody.json",
-            graphql=_github([pr], {21: "OPEN", 22: "CLOSED", 23: "OPEN"}),
+            graphql=_github([pr], {21: "OPEN", 22: "CLOSED", 23: "OPEN", 24: None}),
         )))
 
     before = subjects(_pr(1, ci="PENDING"))
     assert "o/r#21 merged" in before and len(before) == 2
     assert before == subjects(_pr(1, ci="PENDING"))
     assert before != subjects(_pr(1, ci="SUCCESS"))
+
+
+@pytest.mark.parametrize(("kinds", "readable"), [(["NOT_FOUND"], True), (["NOT_FOUND", "FORBIDDEN"], False)])
+def test_a_ticket_that_names_nothing_does_not_blind_the_watcher(
+    monkeypatch: pytest.MonkeyPatch, kinds: list[str], readable: bool,
+) -> None:
+    """Defect class: one mistyped ticket hides every other stall, or a refused read passes for a missing item."""
+    answer = github_client.Result(
+        {"data": {"a": None, "b": {"x": 1}}, "errors": [{"type": kind} for kind in kinds]},
+        error="github_graphql_error", reason="graphql_errors",
+    )
+    monkeypatch.setattr(github_client.GitHubClient, "request", lambda *_a, **_kw: answer)
+    if readable:
+        assert stalls._graphql("query") == {"a": None, "b": {"x": 1}}
+    else:
+        with pytest.raises(RuntimeError):
+            stalls._graphql("query")
 
 
 def _release(tag: str, digest: str, headlines: list[str]) -> stalls.GraphQL:
