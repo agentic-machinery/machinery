@@ -1273,7 +1273,8 @@ def status(repo: Path) -> dict:
 
 
 def _checkout_lock(project: Path) -> dict:
-    return _json_loads((project / "package-lock.json").read_bytes(), max_depth=512)
+    lock: dict = _json_loads((project / "package-lock.json").read_bytes(), max_depth=512)
+    return lock
 
 
 def _workspace(project: Path, target: object) -> Path:
