@@ -90,6 +90,17 @@ def _load_record(task_id: str) -> dict:
     return record
 
 
+def placed_parent(task_id: str) -> dict | None:
+    """The live run of the placed worker this process belongs to, from main: this server's task store has no record
+    of it (#3193). ``None`` outside a placed worker; any failure is a ``ValueError``."""
+    if not os.environ.get(PLACED_WORKTREE_ENV):
+        return None
+    from lu_machinery.fleet_comms import peer_relay
+
+    scope = peer_relay.task_scope(os.environ.get(peer_relay.RELAY_ENV, ""), task_id, include_status=True)
+    return {**scope, "repository_id": scope["repository"]}
+
+
 def effective_scope(record: dict) -> list[str]:
     """Original scope plus grants bound to this exact task run, using the shared matcher."""
     owned = list(record.get("owned_paths") or [])

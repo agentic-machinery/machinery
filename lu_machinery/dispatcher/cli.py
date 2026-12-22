@@ -643,12 +643,12 @@ def _orchestrator_entry(args, agent: str, *, requested: bool) -> dict:
     return {"stream": stream}
 
 
-def _dispatched_here(task_id: str, parent: str) -> bool:
-    """Whether a placed worker started this task on its own server, so its record is here and not on main (#3193)."""
+def _dispatched_here(task_id: str, nonce: str | None, parent: str) -> bool:
+    """Whether a placed worker started this run on its own server, so its record is here and not on main (#3193)."""
     from lu_machinery.dispatcher import store
 
     try:
-        record = store.read(task_id, missing_ok=True)
+        record = store.read_for_wait(task_id, nonce)
     except (OSError, ValueError, RecursionError):
         return False  # main's typed answer stands, as for any task this server does not hold
     return record is not None and bool(parent) and record.get("parent_task_id") == parent
@@ -673,7 +673,7 @@ def _parent_linkage(task_id: str) -> dict:
     except ValueError:
         return fields  # no task could have this id; recorded as given, as before
     try:
-        record = store.read(parent, missing_ok=True)
+        record = store.read(parent, missing_ok=True) or ownership.placed_parent(parent)
         stream = None if record is None else orchestrator_stream(record)
     except (OSError, ValueError, RecursionError):
         raise ValueError("parent_task_unreadable: the dispatching task's record cannot be read, so whether it "
@@ -2494,7 +2494,7 @@ def main(
             if placed and turn_nonce:
                 return peer_relay.turn_wait(args)
             if (placed or (agy_broker and args.reply)) and not turn_nonce and not (
-                    placed and _dispatched_here(args.task_id, task)):
+                    placed and _dispatched_here(args.task_id, args.run_nonce, task)):
                 if not args.run_nonce:
                     raise ValueError("relay_review_run_nonce_required")
                 return peer_relay.print_review_call(

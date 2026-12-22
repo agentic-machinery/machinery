@@ -48,7 +48,6 @@ import argparse
 import asyncio
 import contextlib
 import errno
-import fcntl
 import hashlib
 import http.client
 import json
@@ -2251,13 +2250,14 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
     return root
 
 
-def provision_primary_venv(repository: Path) -> None:
+def provision_primary_venv(repository: Path, timeout: float | None = None) -> None:
     """Create the ``.venv`` a registered checkout lacks, from the uv.lock of its fetched main commit (#3193).
 
     An existing ``.venv`` is never changed. Machinery has none by design: its reviews stage their own. Nothing is
     built, so a checkout whose lock needs a build keeps no ``.venv``. The environment appears by one rename.
+    ``timeout`` bounds the wait for another attempt and the installation together.
     """
-    from lu_machinery.dispatcher.git import _verification_git
+    from lu_machinery.dispatcher.git import _verification_git, lock_until
     from lu_machinery.orchestration.fleet_repos import fleet_repo_for_checkout
 
     local = repository / ".venv"
@@ -2270,8 +2270,10 @@ def provision_primary_venv(repository: Path) -> None:
                   for name in ("pyproject.toml", "uv.lock")}
     except subprocess.CalledProcessError:
         return  # main has no locked Python project
+    deadline = time.monotonic() + (_UV_SYNC_TIMEOUT if timeout is None else timeout)
     with (repository / ".git/lu-venv.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not lock_until(lock, deadline):
+            raise Refused("review_test_environment_unavailable: another installation holds the lock")
         if os.path.lexists(local):
             return
         for leftover in (repository / ".git").glob("lu-venv-*"):
@@ -2290,7 +2292,7 @@ def provision_primary_venv(repository: Path) -> None:
                 # Fixed argv lists for a trusted uv; no shell.
                 if all(subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                         argv, executable=uv, cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                        timeout=_UV_SYNC_TIMEOUT, check=False).returncode == 0 for argv in commands):
+                        timeout=max(0, deadline - time.monotonic()), check=False).returncode == 0 for argv in commands):
                     os.rename(target, local)
                     return
     raise Refused("review_test_environment_unavailable: locked uv sync failed")

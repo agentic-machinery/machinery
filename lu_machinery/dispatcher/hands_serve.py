@@ -886,7 +886,8 @@ class Host:
             except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused):
                 return "commit_unreadable"
             try:
-                self._repository_environment(primary, origin_url, checkout)
+                if mode == "read-only":  # a write run gets its environment in ``exec``, which has the time for it
+                    self._repository_environment(primary, origin_url, checkout, self._refresh_budget_s)
                 self._site_dependencies(site_deps.check_placed, primary, origin_url, checkout)
                 if mode == "read-only":
                     agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch))
@@ -898,23 +899,33 @@ class Host:
                 return "review_test_environment_unavailable"  # the boundary hides these details too
         return None
 
+    @property
+    def _refresh_budget_s(self) -> float:
+        """One step's share of ``can_run``'s unit time: main may be fetched twice and a ``.venv`` made once."""
+        return self.settings.systemd_timeout_s / 4
+
     def _refresh_main(self, primary: Path, origin: str) -> str | None:
         """The origin's main commit, with ``refs/remotes/origin/main`` moved to it: nothing else updates this clone.
 
-        When the origin does not answer in time, the main commit fetched last stays the trusted one. The fetch may
-        take a third of ``can_run``'s unit time, which leaves the rest for its checks."""
+        When the origin does not answer in time, the main commit fetched last stays the trusted one. One refresh runs
+        at a time, so one that saw an older main never replaces a newer one."""
+        from lu_machinery.dispatcher.git import lock_until
+
         ref, timeout = "refs/remotes/origin/main", self.settings.git_timeout_s
+        deadline = time.monotonic() + min(timeout, self._refresh_budget_s)
         tips: list[str] = []
         try:
-            if _fetch_commits(primary, origin, ["+refs/heads/main:refs/heads/main"],
-                              min(timeout, self.settings.systemd_timeout_s / 3), tips=tips) == "fetched" and tips:
-                _git(primary, "update-ref", ref, tips[0], timeout=timeout)
+            with (primary / ".git/lu-main.lock").open("ab") as lock:
+                if (lock_until(lock, deadline) and _fetch_commits(
+                        primary, origin, ["+refs/heads/main:refs/heads/main"], max(0, deadline - time.monotonic()),
+                        tips=tips) == "fetched" and tips):
+                    _git(primary, "update-ref", ref, tips[0], timeout=timeout)
             done = _git(primary, "rev-parse", "--verify", f"{ref}^{{commit}}", timeout=timeout)
-        except NoAnswer:
+        except (NoAnswer, OSError):
             return None
         return done.stdout.decode("ascii").strip() if done.returncode == 0 else None
 
-    def _repository_environment(self, primary: Path, origin: str, checkout: Path) -> None:
+    def _repository_environment(self, primary: Path, origin: str, checkout: Path, budget: float | None = None) -> None:
         """Give a Python checkout the inputs its environment comes from: a current main and, once, its ``.venv``.
 
         Best effort: a review whose environment is still missing gets the write boundary's own typed refusal."""
@@ -924,7 +935,7 @@ class Host:
             return
         self._refresh_main(primary, origin)
         try:
-            agy_sandbox.provision_primary_venv(primary)
+            agy_sandbox.provision_primary_venv(primary, budget)
         except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused) as exc:
             print(f"hands_serve: primary_venv_not_created: {type(exc).__name__}", file=sys.stderr)
 

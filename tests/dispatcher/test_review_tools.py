@@ -4,6 +4,7 @@ Read-only native Claude runs inside the whole-process write boundary, not a per-
 """
 
 import contextlib
+import fcntl
 import ipaddress
 import json
 import os
@@ -498,6 +499,10 @@ exit {status}
         agy_sandbox.provision_primary_venv(primary)
     assert not (primary / ".venv").exists() and not list((primary / ".git").glob("lu-venv-*"))
     install(0)
+    with (primary / ".git/lu-venv.lock").open("ab") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        with pytest.raises(agy_sandbox.Refused, match="another installation holds the lock"):
+            agy_sandbox.provision_primary_venv(primary, 0)
     agy_sandbox.provision_primary_venv(primary)
     assert (primary / ".venv/installed").read_text() == "trusted\n"
     (primary / ".venv/installed").write_text("kept")

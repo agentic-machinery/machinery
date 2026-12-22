@@ -4864,6 +4864,9 @@ def _direct_child_reply(record: dict, caller: str, parent_id: str, nonce: str | 
     ``result_sha256``: a missing digest refuses.
     """
     holder = _read_status_record(caller)
+    if holder is None:
+        with contextlib.suppress(ValueError):  # without main's answer the parent stays unavailable
+            holder = ownership.placed_parent(caller)
     adopted = ordinary and holder is not None and {
         "task_id": record.get("task_id"), "run_nonce": record.get("run_nonce"),
     } in (holder.get(lineage.ADOPTED_CHILDREN_KEY) or [])

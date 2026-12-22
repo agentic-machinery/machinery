@@ -388,7 +388,7 @@ def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, mon
     monkeypatch.setattr(subprocess, "Popen", local_transport)
     seen = []
 
-    def provision(primary: Path) -> None:
+    def provision(primary: Path, timeout: float | None = None) -> None:
         seen.append(subprocess.check_output(["git", "-C", str(primary), "rev-parse", "refs/remotes/origin/main"],
                                             text=True, timeout=60).strip())
         raise worker.agy_sandbox.Refused("review_test_environment_unavailable: locked uv sync failed")
@@ -402,6 +402,50 @@ def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, mon
     (peer.primary / ".venv").mkdir()
     peer.host._repository_environment(peer.primary, ORIGIN, origin)
     assert seen == [moved]
+
+
+def test_overlapping_refreshes_never_move_main_back(peer, monkeypatch):
+    """Defect class (#3208 F3): a fetch that saw the older main finishes last and puts the peer's ref back."""
+    tree = subprocess.check_output(["git", "-C", str(peer.primary), "rev-parse", "HEAD^{tree}"], text=True, timeout=60)
+    new = subprocess.check_output(["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                   "commit-tree", "-p", peer.head, "-m", "new", tree.strip()], text=True, timeout=60).strip()
+    second = threading.Thread(target=lambda: peer.host._refresh_main(peer.primary, ORIGIN))
+    order = []
+
+    def fetch(primary: Path, origin: str, commits: list[str], timeout: float, *, tips: list[str]) -> str:
+        order.append(peer.head if not order else new)
+        tips.append(order[-1])
+        if len(order) == 1:
+            second.start()  # main moves now, and another request refreshes it
+            second.join(1)
+        return "fetched"
+
+    monkeypatch.setattr(hs, "_fetch_commits", fetch)
+    peer.host._refresh_main(peer.primary, ORIGIN)
+    second.join(60)
+    assert order == [peer.head, new]
+    assert subprocess.check_output(["git", "-C", str(peer.primary), "rev-parse", "refs/remotes/origin/main"],
+                                   text=True, timeout=60).strip() == new
+
+
+def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatch):
+    """Defect class (#3208 F4): the probe's unit ends before a cold ``.venv`` is ready, so main lost the peer even for
+    a write run, whose own unit has the time to make one."""
+    (peer.primary / "uv.lock").write_text("lock")
+    git = ["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "add", "uv.lock"], check=True, timeout=60)
+    subprocess.run([*git, "commit", "-qm", "python"], check=True, timeout=60)
+    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+    budgets = []
+    monkeypatch.setattr(hs, "_fetch_commits", lambda *args, **kwargs: "git_timeout")
+    monkeypatch.setattr(worker.agy_sandbox, "provision_primary_venv", lambda primary, timeout: budgets.append(timeout))
+    monkeypatch.setattr(worker.agy_sandbox, "_review_venv", lambda *args: peer.primary)
+    monkeypatch.setattr(worker.agy_sandbox, "_review_reads", lambda venv: ())
+    assert peer.host.check_can_run(ORIGIN, head, "workspace-write") is None and budgets == []
+    assert peer.host.check_can_run(ORIGIN, head, "read-only") is None
+    assert len(budgets) == 1 and budgets[0] <= peer.host.settings.systemd_timeout_s / 4
+    peer.host._repository_environment(peer.primary, ORIGIN, peer.primary)
+    assert budgets[1] is None  # ``exec`` allows the whole installation time
 
 
 def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_path, monkeypatch):

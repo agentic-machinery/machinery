@@ -784,6 +784,19 @@ def registry_path(repo: Path, repository: dict) -> Path | None:
     return repo / relative
 
 
+def lock_until(lock, deadline: float) -> bool:
+    """Take the exclusive lock on an open file; ``False`` when ``deadline`` (monotonic) passes first."""
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            # nosemgrep: python.lang.best-practice.arbitrary-sleep
+            time.sleep(0.05)  # not-a-parameter: flock has no timeout of its own, so this is its poll step
+
+
 def registry_update(registry: Path, key: str, change, *, timeout: float | None = None) -> dict | None:
     """Read-modify-write one ``worktrees`` entry in the target repository's own registry format.
 
