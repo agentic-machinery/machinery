@@ -15,10 +15,7 @@ check, never a deletion.
 
 A refusal by host admission (exit 3) is retryable: wait for a running batch to settle.
 
-Lesson from the first machinery run: most tests there cite an issue number, which the
-protected rule then covered, and the batches proposed very little. Tell the classifier that a
-`#N` reference to a feature issue is not a bug link, and feed the measured candidates to the
-frontier check directly.
+Feed the measured candidates straight to the frontier check: most tests cite an issue number, so the swarm alone proposes little.
 
 ## Brief
 
@@ -33,30 +30,9 @@ deletion or merging ONLY when it clearly belongs to one of these categories. Whe
 everything you do not list is kept. A stronger reviewer and CI measurements (coverage, mutation testing,
 failure history) check every proposal; your proposal never deletes anything by itself.
 
-Categories (use the exact slug):
-- config-echo: asserts a constant, default or config value equals the literal it is defined as
-  (re-states data; fails only when someone edits the value on purpose).
-- lint-duplicate: checks what Ruff, mypy or a JSON/YAML schema validation already enforces in CI
-  (imports, types, syntax, field presence the schema already requires).
-- prose-pinning: asserts exact wording, phrases, headings or line counts in Markdown, rules, skills,
-  docs, help text or messages, with no behaviour behind it (a change-detector test).
-- mock-tautology: the assertion only re-checks what a mock or fake was configured to return, or that a
-  mock was called with the arguments the test itself just passed; no real code decision is exercised.
-- library-behaviour: tests Python, pytest, a third-party library or the framework, not this repository's code.
-- structure-pinning: pins DOM/HTML/JSON structure, snapshot text or key order that is not a contract.
-- duplicate-parametrization: parameter cases or sibling tests that exercise the same code path with
-  no new branch or boundary (say which case stays: action merge, merge_into = the kept test).
-- dead-code: tests code that no production path calls any more (name the unused symbol in the reason).
-- slow-duplicate-integration: a slow end-to-end test whose assertions a unit test in the same area already makes.
-- timing-flaky: depends on wall-clock sleeps, real time or ordering races.
+{CATEGORIES: paste the Categories and Protected sections of categories.md, and use its slugs exactly}
 
-Protected - never propose these; if a test looks low-signal but matches one, skip it (a `#N` that names a feature or design issue is not a bug link):
-security guards (hooks, admission, credentials, sandbox, launchers, write boundary, redaction),
-tests tied to a real bug (docstring, comment, name or nearby text names a bug or incident issue, an
-autopsy, a regression or the defect it reproduces), data-integrity tests (stores, ledgers, migrations, atomic writes,
-locking), Ukrainian-correctness tests, and contract tests between systems (API schemas, CLI exit codes
-consumed by other tools, file formats read by another component). Also never propose anything that
-touches OpenRouter, OpenCode, Gemma, DeepSeek or open-model-data.
+Never propose a protected test, or anything that touches OpenRouter, OpenCode, Gemma, DeepSeek or open-model-data.
 
 ## Output rules
 - test: the pytest node id, e.g. tests/x/test_y.py::TestZ::test_name (for one parametrization case add
@@ -74,30 +50,5 @@ Prefer precision over recall: a wrong proposal costs reviewer time; a missed one
 ## Schema
 
 ```json
-{
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["batch", "files_read", "tests_seen", "proposals"],
-  "properties": {
-    "batch": {"type": "string"},
-    "files_read": {"type": "integer"},
-    "tests_seen": {"type": "integer"},
-    "proposals": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["test", "category", "action", "reason", "protected_hint"],
-        "properties": {
-          "test": {"type": "string"},
-          "category": {"type": "string", "enum": ["config-echo", "lint-duplicate", "prose-pinning", "mock-tautology", "library-behaviour", "structure-pinning", "duplicate-parametrization", "dead-code", "slow-duplicate-integration", "timing-flaky"]},
-          "action": {"type": "string", "enum": ["delete", "merge"]},
-          "merge_into": {"type": "string"},
-          "reason": {"type": "string"},
-          "protected_hint": {"type": "string"}
-        }
-      }
-    }
-  }
-}
+{"type": "object", "additionalProperties": false, "required": ["batch", "files_read", "tests_seen", "proposals"], "properties": {"batch": {"type": "string"}, "files_read": {"type": "integer"}, "tests_seen": {"type": "integer"}, "proposals": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["test", "category", "action", "reason", "protected_hint"], "properties": {"test": {"type": "string"}, "category": {"type": "string", "enum": ["config-echo", "lint-duplicate", "prose-pinning", "mock-tautology", "library-behaviour", "structure-pinning", "duplicate-parametrization", "dead-code", "slow-duplicate-integration", "timing-flaky"]}, "action": {"type": "string", "enum": ["delete", "merge"]}, "merge_into": {"type": "string"}, "reason": {"type": "string"}, "protected_hint": {"type": "string"}}}}}}
 ```
