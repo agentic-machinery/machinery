@@ -9,6 +9,7 @@ routes:
   gpt-6.3-astra: {agent: codex, effort: high}
   gpt-6-luna: {agent: codex, effort: high}
   claude-opus-5-6: {agent: claude, effort: high}
+  claude-sonnet-5-6: {agent: claude, effort: high}
   claude-haiku-5-5: {agent: claude, effort: high}
   gemini-4-neon: {agent: agy, effort: high}
   gemini-helium: {agent: agy, effort: medium}
@@ -33,7 +34,7 @@ jobs:
     tiers: [[gpt-6.2-sol, gemini-helium, claude-opus-5-6]]
     modes: [workspace-write]
   bounded_code:
-    tiers: [[gemini-helium, gpt-6.2-sol, claude-haiku-5-5]]
+    tiers: [[gemini-helium, gpt-6.2-sol, claude-sonnet-5-6, claude-haiku-5-5]]
     modes: [workspace-write, read-only]
   fact_gathering:
     tiers: [[gemini-helium, claude-haiku-5-5, gpt-6-luna]]

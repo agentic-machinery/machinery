@@ -79,8 +79,8 @@ role before consuming an occurrence.
 
 Dispatch only when the task card and the dispatch preflight are both green (DoR); chat "ready" is
 not DoR (`docs/best-practices/task-quality.md`, `operator-expectations.md` §3b). Every brief names
-**one outcome for one PR**; apply the review-size signal in
-`agents_extensions/shared/rules/workflow.md` § Merge policy.
+**one outcome**, landed as one small self-contained PR or a sequence of them
+(`agents_extensions/shared/rules/workflow.md` § Merge policy, Small PRs).
 
 The complete worker dispatch recipe (capacity read, then an explicit eligible provider and model
 with a prompt file and `--worktree`) is in `fleet-driver-routing.md` §1b; §2 of that file holds
@@ -175,8 +175,9 @@ The owner's rules for the CTO seat's briefs and dispatches. Lanes follow them to
 
 ### What the brief says
 
-- The reader-facing outcome, the expected eligible PR lines and files, and a one-line size justification
-  above the `workflow.md` small-batch threshold, including data files.
+- The reader-facing outcome, the expected changed code lines and files, and the split into small PRs
+  when the outcome is above the limits in `lu_machinery/config/review_size_budget.yaml`. A one-line size
+  justification is only for one self-contained change.
 - The open issue card its PR closes. The publisher refuses any other PR (`PR_ISSUE_LINK_REQUIRED`),
   unless the change is Trivial tier, or Low tier with a top-level `## Card` section in the PR body whose
   visible prose states the outcome and acceptance criteria.

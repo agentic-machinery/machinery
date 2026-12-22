@@ -807,8 +807,8 @@ the system until it returns) is broken by ROLE SPLIT, not by a better single dri
   unit + acceptance criteria). Do not hand an AGY worker an epic-sized objective and expect it to
   sequence its own micro-PRs — that pattern starved the CI queue even after structural fan-out
   cuts (#5735). Soft merge-cadence check for orchestrators: no lane should routinely land
-  **>5 PRs/day against one feature area**; prefer one shippable PR over a spray of intermediates
-  (expectation only — not an automated hard gate).
+  **>5 PRs/day against one feature area**, not counting the small PRs of one ordered outcome
+  (`workflow.md` § Merge policy; expectation only, not an automated hard gate).
 
 This names who orchestrates vs advises vs works. The cross-family review gate, the per-task routing rows
 above, and the Codex role table below retain the same independence boundary — this is the standing topology over them.

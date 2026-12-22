@@ -44,6 +44,8 @@ from lu_machinery.orchestration.task_record_store import parse_task_record
 
 _GIT = "/usr/bin/git"
 _FETCH_REMOTE = "sibling-git-canonical"
+# Every HTTPS fetch ends within this many seconds; a slower one is refused as timed out.
+_HTTPS_FETCH_TIMEOUT_SECONDS = 120
 _PACKAGED_REGISTRY_PATH = machinery_path("config/fleet_repos.yaml")
 _REGISTRY_PATH = _PACKAGED_REGISTRY_PATH
 _DEFAULT_LOAD_FLEET_REPOS = load_fleet_repos
@@ -167,6 +169,8 @@ def _https_failure_reason(stderr: str) -> str:
         ("could not resolve host", "host resolution failed"),
         ("failed to connect", "connection failed"),
         ("timed out", "connection timed out"),
+        # curl's connect deadline: "SSL connection timeout", "Connection timeout after N ms".
+        ("connection timeout", "connection timed out"),
         ("certificate verification failed", "TLS certificate error"),
         ("ssl certificate", "TLS certificate error"),
         ("certificate verify failed", "TLS certificate error"),
@@ -174,6 +178,13 @@ def _https_failure_reason(stderr: str) -> str:
         ("gnutls, handshake failed", "TLS handshake failed"),
         ("ssl_connect", "TLS handshake failed"),
         ("connection reset by peer", "connection reset"),
+        # The server ended TLS or TCP after the handshake and before a complete HTTP response.
+        ("empty reply from server", "connection closed before a complete response"),
+        ("gnutls recv error", "connection closed before a complete response"),
+        ("non-properly terminated", "connection closed before a complete response"),
+        # curl 8.x: "end of response with N bytes missing"; earlier curl: "transfer closed with N bytes remaining".
+        ("end of response with", "connection closed before a complete response"),
+        ("transfer closed with", "connection closed before a complete response"),
         ("authentication failed", "authentication failed"),
         ("could not read username", "authentication unavailable"),
         ("unable to get password", "authentication unavailable"),
@@ -183,6 +194,9 @@ def _https_failure_reason(stderr: str) -> str:
         ("permission denied", "permission denied"),
         ("bad config", "invalid configuration"),
         ("invalid config", "invalid configuration"),
+        ("the requested url returned error", "HTTP error status"),
+        # Git prefixes every other curl failure this way; name the transport even when curl's wording is new.
+        ("unable to access", "transport error"),
     ):
         if marker in message:
             return reason
@@ -405,7 +419,7 @@ class Git:
                     capture_output=True,
                     text=True,
                     errors="replace",
-                    timeout=120,
+                    timeout=_HTTPS_FETCH_TIMEOUT_SECONDS,
                     check=False,
                 )
             except subprocess.TimeoutExpired:
