@@ -113,6 +113,10 @@ def _seats_of(task_id):
     ({"status": "failed", "mode": "read-only"}, True),
     ({"status": "done", "mode": "read-only"}, False),
     ({"status": "done", "orchestrator": {"stream": "epic:1"}}, False),
+    ({"status": "no_deliverable", "orchestrator": {"stream": "epic:1"},
+      "no_deliverable_reason": "orchestrator_handoff: turn handed off (handoff_ref=1)"}, False),
+    ({"status": "no_deliverable", "orchestrator": {"stream": "epic:1"},
+      "no_deliverable_reason": "orchestrator_blocked: turn ended blocked (handoff_ref=1)"}, True),
     ({"status": "running"}, False),
 ])
 def test_finished_owner_hands_an_unproven_item_to_its_deputy_once(item_seats, fields, moves):
@@ -158,6 +162,43 @@ def test_items_of_an_ended_coordinator_move_to_its_successor_in_one_message(item
     assert _seats_of("one") == _seats_of("two") == ("turn-b", CTO)
     assert [recipients for recipients, *_ in item_seats.sent] == [["turn-a"], ["turn-b"]]
     assert "task one" in item_seats.sent[1][1] and "task two" in item_seats.sent[1][1]
+
+
+@pytest.mark.parametrize("fields", [
+    {"owner": "turn-gone", "deputy": CTO}, {"owner": "turn-gone", "deputy": INFRA},
+    {"parent_task_id": "author"}])
+def test_todays_lane_coordinator_ranks_before_seats_recorded_earlier(item_seats, monkeypatch, fields):
+    """Defect class: a fallback seat recorded while the lane was empty takes the item from its live coordinator."""
+    monkeypatch.setattr(item_owner, "_lane_coordinator", {"epic:1": "turn-now"}.get)
+    item_seats.write("author", owner=CTO, deputy=None)
+    item_seats.write("turn-gone", "crashed", orchestrator={"stream": "epic:1"})
+    item_seats.write("turn-now", "running", orchestrator={"stream": "epic:1"})
+    item_owner.hand_over([item_seats.write("work", parent_stream="epic:1", **fields)])
+    assert _seats_of("work") == ("turn-now", INFRA if fields.get("deputy") == INFRA else CTO)
+    untold = {"from": "work", "at": store.now(), "message_id": None}
+    item_owner.hand_over([item_seats.write("untold", parent_stream="epic:1", owner=CTO, owner_handover=untold)])
+    assert _seats_of("untold") == (CTO, None)
+    assert "task untold (failed), ticket none, PR none, was work, deputy none" in item_seats.sent[-1][1]
+
+
+def test_cleanup_with_an_old_copy_does_not_tell_an_owner_twice(item_seats):
+    """Defect class: a cleanup that listed the task before its settlement ended sends the same item again."""
+    old = item_seats.write("work")
+    item_owner.hand_over([store.read("work")])
+    item_owner.hand_over([old, item_seats.write("other")])
+    assert [body.count("task work") for _, body, _ in item_seats.sent] == [1, 0]
+
+
+def test_item_that_changed_after_an_interrupted_handover_is_still_told(item_seats, monkeypatch):
+    """Defect class: a retry with other text under the first message's key is refused every hour, for ever."""
+    record = item_seats.write("work")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "replace", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk full")))
+        item_owner.hand_over([record])
+    assert _seats_of("work") == ("work", CTO) and len(item_seats.sent) == 1
+    item_owner.hand_over([item_seats.write("work", "done", delivery_pr=7)])
+    assert _seats_of("work") == (CTO, None)
+    assert store.read("work")["owner_handover"]["message_id"] == item_seats.sent[-1][2] is not None
 
 
 def test_dispatch_names_the_launching_seat_as_deputy(item_seats, monkeypatch):
