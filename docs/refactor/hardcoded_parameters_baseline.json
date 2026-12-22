@@ -49,7 +49,8 @@
    "model_id": 1,
    "path": 4,
    "provider_account": 3,
-   "recipient_channel": 2
+   "recipient_channel": 2,
+   "repository": 1
   },
   "agents_extensions/shared/hooks/shell_redirects.py": {
    "limit": 2
@@ -985,7 +986,8 @@
    "interval_timeout": 8,
    "limit": 6,
    "path": 7,
-   "provider_account": 3
+   "provider_account": 3,
+   "repository": 1
   },
   "lu_machinery/control_plane/health.py": {
    "limit": 1
@@ -1524,7 +1526,8 @@
   },
   "lu_machinery/hygiene/remote_branch_cleanup.py": {
    "interval_timeout": 3,
-   "limit": 2
+   "limit": 2,
+   "repository": 2
   },
   "lu_machinery/hygiene/retention_engine.py": {
    "interval_timeout": 4,
