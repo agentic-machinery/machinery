@@ -67,7 +67,7 @@ acquisition.
 
 Admission refusals keep their own codes and come before any manager contact:
 usage errors (2), certification and Muse refusals (4), uncertified Gemini driver
-models (4) and the Claude weekly cap or Opus block (7). Refusals after entry,
+models (4) and the Claude weekly cap (7). Refusals after entry,
 such as an adapter preflight, keep their codes too, but run inside the scope.
 
 ## Entry, replay and identity

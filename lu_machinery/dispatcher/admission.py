@@ -36,7 +36,8 @@ _GIB = 1024**3
 
 @contextlib.contextmanager
 def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | None = None, hold: dict | None = None,
-                   trace: dict | None = None, refusal_reason: store.RefusalReason | None = None):
+                   trace: dict | None = None, refusal_reason: store.RefusalReason | None = None,
+                   observation: dict | None = None):
     """Keep an operational admission refusal while preserving the CLI error and its exit code.
 
     ``trace`` is the dispatch's trace identity; the refusal record carries it (TRACETEL-1128 Slice 3).
@@ -57,7 +58,7 @@ def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | Non
                     detail=str(refusal_exc),
                     refusal_reason=diagnostic if isinstance(diagnostic, store.RefusalReason) else refusal_reason,
                     admission=admission_record if isinstance(admission_record, dict) else None,
-                    trace=trace,
+                    trace=trace, observation=observation,
                 )
             except (OSError, store.TaskRecordError) as exc:
                 logging.getLogger(__name__).warning("could not record pre-start refusal: %s", type(exc).__name__)

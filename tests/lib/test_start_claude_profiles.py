@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.ops.driver_lanes import load_registry
 from lu_machinery.review.model_catalog import load_model_catalog
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -41,17 +42,16 @@ def _stub_claude(tmp_path: Path) -> Path:
     return bin_dir
 
 
-def test_claude_interactive_keeps_tui_model_unless_explicit() -> None:
+def test_claude_interactive_pins_opus_unless_explicit() -> None:
+    """#2643 defect class: an omitted model lets a resumed session or saved setting start retired Sonnet."""
     default = run_launcher("start-claude.sh")
     fable = run_launcher("start-claude.sh", "--model", "fable")
-    sonnet = run_launcher("start-claude.sh", "--model", "sonnet")
-    assert default.returncode == sonnet.returncode == 0
+    assert default.returncode == 0
     assert fable.returncode == 0
-    assert "would exec claude --model" not in default.stdout
+    assert "would exec claude --model claude-opus-5-6" in default.stdout
     assert "--effort" not in default.stdout
     assert "would exec claude " in default.stdout
     assert "would exec claude --model claude-fable-5-1" in fable.stdout
-    assert "would exec claude --model claude-sonnet-5-5" in sonnet.stdout
     fable52 = run_launcher("start-claude.sh", "--model", "claude-fable-5-2")
     assert fable52.returncode == 0, fable52.stderr
     assert "would exec claude --model claude-fable-5-2" in fable52.stdout
@@ -60,8 +60,7 @@ def test_claude_interactive_keeps_tui_model_unless_explicit() -> None:
 def test_claude_interactive_injects_effort_when_explicit() -> None:
     result = run_launcher("start-claude.sh", "--effort", "high")
     assert result.returncode == 0, result.stderr
-    assert "would exec claude --effort high" in result.stdout
-    assert "would exec claude --model" not in result.stdout
+    assert "would exec claude --model claude-opus-5-6 --effort high" in result.stdout
 
     both = run_launcher("start-claude.sh", "--model", "fable", "--effort", "xhigh")
     assert both.returncode == 0, both.stderr
@@ -76,15 +75,10 @@ def test_claude_rejects_models_outside_native_profile(model: str) -> None:
 
 
 def test_certified_claude_driver_models_are_revalidated() -> None:
-    for model in ("fable", "sonnet"):
+    for model in ("fable", "opus"):
         result = run_launcher("start-claude-driver.sh", "--epic", "devops", "--model", model)
         assert result.returncode == 0, result.stderr
         assert "would claim lease" in result.stdout
-    # Opus stays certified in the catalog but is always blocked by the cap policy.
-    opus = run_launcher("start-claude-driver.sh", "--epic", "devops", "--model", "opus")
-    assert opus.returncode == 7, opus.stderr
-    assert "Opus is blocked by operator policy" in opus.stderr
-    assert "would claim lease" not in opus.stdout
     untrusted = run_launcher("start-claude-driver.sh", "--epic", "devops", "--model", "claude-haiku-5")
     assert untrusted.returncode == 4
 
@@ -93,7 +87,7 @@ def test_cto_explicit_opus_epics_uses_native_profile() -> None:
     result = run_launcher("start-claude-cto.sh", "--epic", "epics", "--model", "opus")
     assert result.returncode == 0, result.stderr
     assert "credential_source=claude-cli" in result.stdout
-    assert "would exec claude --model claude-opus-5-5\\[1m\\] --effort high" in result.stdout
+    assert "would exec claude --model claude-opus-5-6 --effort high" in result.stdout
     assert "slot=claude-epics" in result.stdout
 
 
@@ -125,16 +119,24 @@ def test_interactive_launcher_refuses_every_retired_catalog_id(model, suffix, vi
     assert "would exec claude" not in result.stdout
 
 
-OPUS_5_5_1M = "claude-opus-5-5\\[1m\\]"  # printf %q form of claude-opus-5-5[1m]
+LANE_MODEL = "claude-opus-5-6"  # config/driver_lanes.json
 
 
-def test_claude_driver_default_opus_seat_runs_on_sonnet_at_high() -> None:
-    """The seat default stays Opus 5.5 (1M) at high; the cap policy always blocks Opus."""
+def test_every_configured_claude_lane_model_is_certified() -> None:
+    """#3160: a lane pin the launcher does not certify stops that lane from starting at all."""
+    lanes = [lane for lane in load_registry().lanes if lane.kind == "claude"]
+    assert {lane.model for lane in lanes} == {LANE_MODEL}
+    for epic in ("infra", "epics"):
+        result = run_launcher("start-claude-driver.sh", "--epic", epic, "--model", LANE_MODEL)
+        assert result.returncode == 0, result.stderr
+        assert f"would exec claude --model {LANE_MODEL} --effort high" in result.stdout
+
+
+def test_claude_driver_default_seat_runs_opus_at_high() -> None:
+    """#2643: the seat default, the configured lane model at high, is what launches."""
     result = run_launcher("start-claude-driver.sh", "--epic", "devops")
     assert result.returncode == 0, result.stderr
-    assert "driver default switched from Opus to claude-sonnet-5-5" in result.stderr
-    assert "would exec claude --model claude-sonnet-5-5 --effort high" in result.stdout
-    assert OPUS_5_5_1M not in result.stdout
+    assert f"would exec claude --model {LANE_MODEL} --effort high" in result.stdout
 
 
 @pytest.mark.parametrize("inherited", ["", "0", "1"])
@@ -236,7 +238,7 @@ def test_claude_driver_default_yields_to_launcher_env() -> None:
 def test_claude_driver_accepts_effort_before_or_after_epic(argv: tuple[str, ...]) -> None:
     result = run_launcher("start-claude-driver.sh", *argv)
     assert result.returncode == 0, result.stderr
-    assert "would exec claude --model claude-sonnet-5-5 --effort xhigh" in result.stdout
+    assert f"would exec claude --model {LANE_MODEL} --effort xhigh" in result.stdout
 
 
 def test_claude_rejects_unknown_effort() -> None:
@@ -278,7 +280,7 @@ def test_claude_headless_and_isolated_review_do_not_inherit_seat_or_window(tmp_p
     for name, value in parent.items():
         monkeypatch.setenv(name, value)
     for provider in ("claude", "acpx-claude-shadow"):
-        child = build_agent_env(provider=provider, model="claude-sonnet-5-5")
+        child = build_agent_env(provider=provider, model="claude-opus-5-5")
         assert not child.keys() & parent.keys()
     isolated = build_reviewer_env(
         engine="claude", reject_root=tmp_path, source={**parent, "HOME": str(Path.home()), "PATH": "/usr/bin"},

@@ -169,12 +169,11 @@ def test_check_plan_keeps_subscription_plan_headroom(tmp_path, monkeypatch, used
 @pytest.mark.parametrize(
     ("model", "mode", "options", "advised"),
     [
-        ("claude-sonnet-5-5", "workspace-write", {}, False),
-        ("claude-sonnet-5-5", "read-only", {}, False),
         ("claude-opus-5-5", "workspace-write", {}, False),
+        ("claude-opus-5-5", "read-only", {}, False),
         ("claude-haiku-5-5", "workspace-write", {}, False),
         ("claude-haiku-5-5", "workspace-write", {"advisor": "opus"}, True),
-        ("sonnet[1m]", "workspace-write", {}, False),
+        ("opus[1m]", "workspace-write", {}, False),
         ("haiku", "workspace-write", {}, False),
         ("haiku", "workspace-write", {"advisor": "opus"}, True),
     ],
@@ -196,24 +195,24 @@ def test_claude_advisor_is_attached_only_to_the_approved_runs(tmp_path, model, m
 
 
 _OPUS = "claude-opus-5-5"
-_SONNET = "claude-sonnet-5-5"
 _HAIKU = "claude-haiku-5-5"
+_NEWEST_OPUS = "claude-opus-5-6"  # what the bare alias runs
 
 
 @pytest.mark.parametrize(
     ("requested", "main_thread", "auxiliary", "usage", "attested", "expected_status"),
     [
-        pytest.param("sonnet[1m]", (_SONNET,), (_OPUS,), (_SONNET, _OPUS), _SONNET, "done",
+        pytest.param("haiku[1m]", (_HAIKU,), (_OPUS,), (_HAIKU, _OPUS), _HAIKU, "done",
                      id="advised-attestation-lost-in-finally"),
-        pytest.param("sonnet", ("claude-sonnet-4-6",), (_OPUS,), ("claude-sonnet-4-6", _OPUS),
+        pytest.param("haiku", ("claude-sonnet-4-6",), (_OPUS,), ("claude-sonnet-4-6", _OPUS),
                      "claude-sonnet-4-6", "failed", id="advised-fallback-model"),
-        pytest.param("sonnet", (), (), (_SONNET,), None, "failed", id="request-echo-attested"),
-        pytest.param("sonnet", (), (_OPUS,), (_OPUS,), None, "failed", id="advisor-attested"),
-        pytest.param("opus", (_OPUS,), (_HAIKU,), (_OPUS, _HAIKU), _OPUS, "done", id="subagent-attested"),
-        pytest.param("opus", (_OPUS, "claude-opus-5"), (), (_OPUS, "claude-opus-5"), None, "failed",
+        pytest.param("haiku", (), (), (_HAIKU,), None, "failed", id="request-echo-attested"),
+        pytest.param("haiku", (), (_OPUS,), (_OPUS,), None, "failed", id="advisor-attested"),
+        pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_NEWEST_OPUS, _HAIKU), _NEWEST_OPUS, "done", id="subagent-attested"),
+        pytest.param("opus", (_NEWEST_OPUS, "claude-opus-5"), (), (_NEWEST_OPUS, "claude-opus-5"), None, "failed",
                      id="mid-run-refusal-fallback-accepted"),
-        pytest.param("opus", (_OPUS,), (_HAIKU,), (_HAIKU,), None, "failed", id="subagent-usage-disagreement"),
-        pytest.param("opus", (_OPUS,), (), (_OPUS,), _OPUS, "done", id="request-echo-instead-of-plain-executor"),
+        pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_HAIKU,), None, "failed", id="subagent-usage-disagreement"),
+        pytest.param("opus", (_NEWEST_OPUS,), (), (_NEWEST_OPUS,), _NEWEST_OPUS, "done", id="request-echo-instead-of-plain-executor"),
     ],
 )
 def test_claude_worker_settles_from_executed_model(
@@ -1868,11 +1867,6 @@ def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
     assert claude_provider.model_id(" sonnet [1m] ") == "claude-sonnet-5-5"
     assert claude_provider.model_id(" haiku [1m] ") == "claude-haiku-5-5"
 
-    retired_catalog = deepcopy(model_catalog.load_model_catalog())
-    retired_catalog["models"]["claude-sonnet-5-5"]["lifecycle"] = "retired"
-    retired_catalog["models"]["claude-sonnet-5-5"]["replaced_by"] = "claude-opus-5-5"
-    monkeypatch.setattr(checks, "load_model_catalog", lambda: retired_catalog)
-
     for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
         with pytest.raises(ValueError, match="retired in the model catalog"):
             checks.check_model_admission("claude", alias, "read-only", {}, b"")
@@ -1881,7 +1875,7 @@ def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
 
     # Also verify the red_team_only branch normalizes native aliases before retired_model_refusal.
     rt_catalog = deepcopy(model_catalog.load_model_catalog())
-    rt_catalog["models"]["claude-sonnet-5-5"]["red_team_only"] = {
+    rt_catalog["models"]["claude-opus-5-6"]["red_team_only"] = {
         "expires_at": "2099-01-01T00:00:00Z",
         "review_mode": "red_team",
         "review_profile": "code",
@@ -1891,7 +1885,7 @@ def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
     }
     monkeypatch.setattr(checks, "load_model_catalog", lambda: rt_catalog)
     with pytest.raises(ValueError, match="restricted to red-team code review"):
-        checks.check_model_admission("claude", "sonnet[1m]", "read-only", {}, b"")
+        checks.check_model_admission("claude", "opus[1m]", "read-only", {}, b"")
 
 
 def test_dispatcher_agy_admission_refuses_sonnet_while_admitting_opus_and_hydrogen():
@@ -1899,7 +1893,7 @@ def test_dispatcher_agy_admission_refuses_sonnet_while_admitting_opus_and_hydrog
     from lu_machinery.dispatcher import checks
 
     for retired_model in ("claude-sonnet-5-5", "claude-sonnet-5-5-high"):
-        with pytest.raises(ValueError, match="retired for AGY dispatch"):
+        with pytest.raises(ValueError, match="is retired in the model catalog"):
             checks.check_model_admission("agy", retired_model, "workspace-write", {}, b"")
 
     # Controls: active AGY Opus and retained Hydrogen pins remain admitted.
@@ -2244,7 +2238,7 @@ def test_supervisor_readback_mismatch_refuses_before_provider_start(
     monkeypatch.setattr(worker, "_enforce_delivery", lambda *_a: None)
 
     spec = TaskSpec(
-        "cap-mismatch", "claude", "claude-sonnet-5-5", None, "workspace-write",
+        "cap-mismatch", "claude", _OPUS, None, "workspace-write",
         tmp_path, tmp_path / "input.prompt", tasks / "cap-mismatch.result",
     )
     spec.prompt_file.write_bytes(b"prompt")
@@ -2290,10 +2284,10 @@ def test_supervisor_oom_attribution_on_failure_and_warning_on_success(
     (cg / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n", encoding="ascii")
 
     events = [
-        {"type": "system", "subtype": "init", "model": _SONNET},
-        {"type": "assistant", "parent_tool_use_id": None, "message": {"model": _SONNET}},
+        {"type": "system", "subtype": "init", "model": _OPUS},
+        {"type": "assistant", "parent_tool_use_id": None, "message": {"model": _OPUS}},
         {"type": "result", "subtype": "success", "is_error": False, "result": 'done\nchanges: "none"',
-         "modelUsage": {_SONNET: {"canonicalModel": _SONNET}}},
+         "modelUsage": {_OPUS: {"canonicalModel": _OPUS}}},
     ]
     stream = "\n".join(map(json.dumps, events))
     # Simulate an OOM event happening in the cgroup during the provider run.
@@ -2335,7 +2329,7 @@ def test_supervisor_oom_attribution_on_failure_and_warning_on_success(
 
     task_id = "oom-success" if provider_succeeded else "oom-fail"
     spec = TaskSpec(
-        task_id, "claude", _SONNET, None, "workspace-write",
+        task_id, "claude", _OPUS, None, "workspace-write",
         tmp_path, tmp_path / "input.prompt", tasks / f"{task_id}.result",
     )
     spec.prompt_file.write_bytes(b"prompt")
@@ -2391,10 +2385,10 @@ def test_supervisor_oom_preserves_receipt_refusal_on_provider_exit_zero_and_keep
     (cg / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n", encoding="ascii")
 
     events = [
-        {"type": "system", "subtype": "init", "model": _SONNET},
-        {"type": "assistant", "parent_tool_use_id": None, "message": {"model": _SONNET}},
+        {"type": "system", "subtype": "init", "model": _OPUS},
+        {"type": "assistant", "parent_tool_use_id": None, "message": {"model": _OPUS}},
         {"type": "result", "subtype": "success", "is_error": False, "result": "review text without verdict line",
-         "modelUsage": {_SONNET: {"canonicalModel": _SONNET}}},
+         "modelUsage": {_OPUS: {"canonicalModel": _OPUS}}},
     ]
     stream = "\n".join(map(json.dumps, events))
     code = (
@@ -2424,7 +2418,7 @@ def test_supervisor_oom_preserves_receipt_refusal_on_provider_exit_zero_and_keep
     monkeypatch.setattr(worker, "_receipt_failure", lambda *_a, **_kw: "review_missing_verdict_line")
 
     spec = TaskSpec(
-        "oom-receipt-refusal", "claude", _SONNET, None, "workspace-write",
+        "oom-receipt-refusal", "claude", _OPUS, None, "workspace-write",
         tmp_path, tmp_path / "input.prompt", tasks / "oom-receipt-refusal.result",
     )
     spec.prompt_file.write_bytes(b"prompt")
@@ -2457,3 +2451,63 @@ def test_supervisor_oom_preserves_receipt_refusal_on_provider_exit_zero_and_keep
     assert rec_fail["provider_terminal_failure"] is True
     assert rec_fail["kill_reason"] == "worker_memory_cap_oom"
 
+
+def test_optional_model_reason_is_accepted_recorded_and_keeps_advisory_binding_unchanged_when_omitted(
+    tmp_path, hermetic_monitor, request, monkeypatch, capsys,
+):
+    """Defect class: --model-reason is rejected before rollout, silently dropped from task records or dry-run plans,
+    enforced prematurely when omitted, or alters existing advisory bindings when omitted (#3103 Step 1)."""
+    from lu_machinery.dispatcher import checks, cli, host_admission
+    from lu_machinery.fleet import credit_lane
+
+    roots = request.getfixturevalue("configured_roots")
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setattr(
+        git, "resolve_repo", lambda _: (roots.product, dict(key="public", github="example/public")),
+    )
+    monkeypatch.setattr(git, "worktree_plan", lambda *a: (tmp_path, "codex/worker", "a" * 40))
+    monkeypatch.setattr(git, "create_worktree", lambda *a, **k: None)
+    monkeypatch.setattr(checks, "check_resources", lambda _: None)
+    monkeypatch.setattr(credit_lane, "dispatch_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "_meter_budget", lambda *_a, **_k: (None, None, None))
+    spawned: list[dict] = []
+
+    def start(spec, record, prompt, _hard_timeout):
+        store.create(record, prompt)
+        record.update(pid=os.getpid(), process_start=worker._identity(os.getpid()))
+        store.replace(record)
+        spawned.append(record)
+
+    monkeypatch.setattr(worker, "start", start)
+    base = ["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--prompt", "Inspect the parser."]
+
+    assert cli.main([*base, "--dry-run", "--model-reason", "caller-pin"]) == 0
+    plan_with = json.loads(capsys.readouterr().out)
+    assert plan_with["model_reason"] == "caller-pin"
+
+    assert cli.main([*base, "--dry-run"]) == 0
+    plan_without = json.loads(capsys.readouterr().out)
+    assert "model_reason" not in plan_without
+
+    assert cli.main([*base, "--task-id", "adm-reason-with", "--model-reason", "caller-pin"]) == 0
+    capsys.readouterr()
+    assert cli.main([*base, "--task-id", "adm-reason-without"]) == 0
+    capsys.readouterr()
+
+    by_id = {record["task_id"]: record for record in spawned}
+    assert by_id["adm-reason-with"]["model_reason"] == "caller-pin"
+    assert by_id["adm-reason-with"]["options"]["model_reason"] == "caller-pin"
+    assert "model_reason" not in by_id["adm-reason-without"]
+    assert "model_reason" not in by_id["adm-reason-without"]["options"]
+
+    # Absent --model-reason stays suppressed from vars(args) so advisory bindings remain unchanged.
+    parsed_without = cli.build_parser().parse_args([*base, "--task-id", "worker"])
+    parsed_with = cli.build_parser().parse_args([*base, "--task-id", "worker", "--model-reason", "caller-pin"])
+    assert not hasattr(parsed_without, "model_reason")
+    assert parsed_with.model_reason == "caller-pin"
+    bound_without, _, digest_without = checks.advisory_binding(parsed_without, b"Inspect the parser.")
+    bound_with, _, digest_with = checks.advisory_binding(parsed_with, b"Inspect the parser.")
+    assert "model_reason" not in bound_without
+    assert bound_with["model_reason"] == "caller-pin"
+    assert digest_without != digest_with

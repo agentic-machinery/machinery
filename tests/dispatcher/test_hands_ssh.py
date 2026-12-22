@@ -31,6 +31,7 @@ import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
+from lu_machinery.common import git_credentials
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
 from lu_machinery.dispatcher import environment, hands_ssh, ownership, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
@@ -38,12 +39,14 @@ from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
 from lu_machinery.dispatcher.providers import codex
 from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.review import model_catalog
+from tests.agent_runtime.attempt_boundary_support import BOUND_ACCOUNT_UUID, _mock_selected_account_runtime
 from tests.agent_runtime.test_claude_account_worker import _calls
 from tests.agent_runtime.test_claude_account_worker import accounts as accounts
 from tests.conftest import HOST_BINDING_ENV_VARS
 from tests.dispatcher.conftest import CURRENT_SOL
 from tests.dispatcher.test_placement_faults import World, finish, outputs
-from tests.host_context.conftest import build_host_layout
+from tests.host_context.conftest import build_host_layout, installed_hook_env
 from tests.wait_helpers import wait_until
 
 TASK = "cto-test-run"
@@ -90,6 +93,8 @@ def finish(name, env):
 if tool == "systemd-run":
     split = args.index("--")
     options, main = args[1:split], args[split + 1:]
+    if "--pipe" in options:  # a transient check: systemd-run passes its stdin and waits
+        sys.exit(subprocess.run(main, timeout=60).returncode)
     unit = next(opt.split("=", 1)[1] for opt in options if opt.startswith("--unit="))
     props = dict(opt.split("=", 1)[1].split("=", 1) for opt in options if opt.startswith("--property="))
     doc = {"props": props, "main": main, "invocation": uuid.uuid4().hex, "active": "activating"}
@@ -196,7 +201,10 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     "write", "read-only", "missing", "stale", "symlink", "wrong_version", "bad_link", "linked_scope", "linked_bin",
 ])
 def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys):
-    """Mode-dependent environment drift: a read-only or write provider starts without locked browser packages."""
+    """Mode-dependent environment drift: a read-only or write provider starts without locked browser packages.
+
+    Defect class: ``can_run`` drifts from ``exec``, so main places a run this server then refuses (#3162). A bad
+    checkout (not a bad primary) can only appear after placement, so ``can_run`` accepts those cases."""
     for key in (*HOST_BINDING_ENV_VARS, "LEARN_UKRAINIAN_DEP_STORE"):
         monkeypatch.delenv(key, raising=False)
     for key in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, hs.MONITOR_HOST_ID_ENV, PRODUCT_ROOT_ENV):
@@ -257,6 +265,11 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         (peer.primary / "node_modules/@scope/ui").unlink()
         (peer.primary / "node_modules/@scope/ui").symlink_to(peer.primary / "packages/ui")
 
+    answer, _ = peer.call("can_run", origin_url=ORIGIN, head=peer.head, mode=mode)
+    refused = case in {"missing", "stale", "wrong_version", "bad_link"}
+    assert answer == {"ok": True, "reason": "placed_site_deps_invalid" if refused else None}
+    assert not list((peer.root / "state/probes").iterdir())
+
     def provider(*, worktree, blobs, **kwargs):
         assert worktree == checkout
         assert case in {"write", "read-only"}
@@ -277,6 +290,83 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         assert "placed_site_deps_invalid" in capsys.readouterr().err
     else:
         assert status == 0
+
+
+def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_path, monkeypatch):
+    """Defect class: main places a read-only run on a peer whose write boundary refuses the repository (#3162)."""
+    layout = build_host_layout(tmp_path / "host")
+    layout.data["repos"]["kube-dojo"] = str(peer.primary)
+    for name, value in installed_hook_env(layout).items():
+        monkeypatch.setenv(name, value)
+    git = ["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    (peer.primary / "pyproject.toml").write_text("[project]\n")
+    subprocess.run([*git, "add", "pyproject.toml"], check=True, timeout=60)
+    subprocess.run([*git, "commit", "-qm", "python project"], check=True, timeout=60)
+    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+    # The peer's checkout can lag: only the commit under review still has the manifest.
+    subprocess.run([*git, "reset", "-q", "--hard", "HEAD~1"], check=True, timeout=60)
+
+    def reason(commit: str, mode: str) -> str | None:
+        reply, _ = peer.call("can_run", origin_url=ORIGIN, head=commit, mode=mode)
+        assert reply.pop("ok") is True
+        return reply["reason"]
+
+    missing = "review_test_environment_unavailable: primary .venv required"
+    assert reason(head, "read-only") == missing and hands_ssh._REASON.fullmatch(missing)
+    assert reason(head, "workspace-write") is None
+    assert reason(peer.head, "read-only") is None
+    # An interpreter outside the trusted installations: exec refuses it after placement.
+    venv = peer.primary / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("")
+    interpreter = tmp_path / "other/python"
+    interpreter.parent.mkdir()
+    shutil.copy2("/bin/sh", interpreter)
+    (venv / "bin/python").symlink_to(interpreter)
+    assert reason(head, "read-only") == "review_test_environment_unavailable"
+    monkeypatch.setattr(hs, "_fetch_commits", lambda *_: "commit_missing")
+    assert peer.host.check_can_run(ORIGIN, "0" * 40, "read-only") == "commit_missing"
+    assert peer.call("can_run", origin_url="https://example.invalid/other.git", head=head, mode="read-only")[0] == {
+        "ok": False, "code": "origin_unknown"}
+
+
+def test_the_peer_check_runs_no_filter_an_unreviewed_commit_names(peer, tmp_path):
+    """Defect class: reading an unreviewed commit runs a host command its ``.gitattributes`` picks, or writes
+    outside the probe through a link (#3162)."""
+    ran, outside, target = tmp_path / "ran", tmp_path / "outside", tmp_path / "export"
+    outside.mkdir()
+    target.mkdir()
+
+    def git(*args, data=None):
+        return subprocess.run(["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               *args], input=data, check=True, capture_output=True, timeout=60).stdout.strip()
+
+    git("config", "filter.host.smudge", f"touch {ran}; cat")
+    blob = {text: git("hash-object", "-w", "--stdin", data=text).decode()
+            for text in (b"* filter=host\n", b"{}\r\n", os.fsencode(outside))}
+    attributes, manifest, link = blob.values()
+
+    def commit(*rows):
+        # mktree takes the malformed trees a hostile client can push.
+        tree = git("mktree", data="".join(f"{row}\n" for row in rows).encode()).decode()
+        return git("commit-tree", tree, "-m", "unreviewed").decode()
+
+    inner = git("mktree", data=f"100644 blob {manifest}\tpackage.json\n".encode()).decode()
+    head = commit(f"100644 blob {attributes}\t.gitattributes", f"100644 blob {manifest}\tpackage.json",
+                  f"120000 blob {link}\tpackage-lock.json", f"040000 tree {inner}\tsite")
+    hs._export_manifests(peer.primary, head, target)
+    assert (target / "package.json").read_bytes() == (target / "site/package.json").read_bytes() == b"{}\r\n"
+    assert os.readlink(target / "package-lock.json") == str(outside) and not ran.exists()
+
+    linked = git("mktree", data=f"120000 blob {link}\tpackage.json\n".encode()).decode()
+    deep = git("mktree", data=f"040000 tree {linked}\tsub\n".encode()).decode()
+    site, plain = f"120000 blob {link}\tsite", f"100644 blob {manifest}\tpackage.json"
+    for rows in ((site, f"040000 tree {inner}\tsite"), (site, f"040000 tree {linked}\tsite"),
+                 (site, f"040000 tree {deep}\tsite"), (f"100644 blob {manifest}\tsite", f"040000 tree {inner}\tsite"),
+                 (plain, plain), (f"120000 blob {link}\tpackage.json", plain), (site, site),
+                 (f"040000 tree {inner}\t..",), (f"040000 tree {inner}\t.GIT",)):
+        assert peer.host.check_can_run(ORIGIN, commit(*rows), "workspace-write") == "commit_unreadable", rows
+    assert not list(outside.iterdir()) and not list((peer.root / "state/probes").iterdir())
 
 
 def test_placed_exec_names_registered_clone_as_product_root(
@@ -378,7 +468,7 @@ def test_placed_claude_exec_opens_only_product_paths_its_registered_clone_declar
                            encoding="utf-8")
     fake_claude.chmod(0o700)
     request = {"version": 1, "task_id": TASK, "run_nonce": NONCE, "mode": "read-only", "agent": "claude",
-               "model": "claude-sonnet-5-5", "effort": "high", "provider": None, "claude_account": "a",
+               "model": "claude-opus-5-5", "effort": "high", "provider": None, "claude_account": "a",
                "codex_account": None, "recipient": None, "options": {"placement_github_networks": "192.0.2.0/24"},
                "hard_timeout": 600, "silence_timeout": 300, "initial_response_timeout": 300}
     inputs = {"spec": json.dumps(request).encode(), "prompt": b"Review this public checkout."}
@@ -530,6 +620,29 @@ def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytes
         "commits": [missing], "result": "commit_missing",
     }
     assert requested == [[head, base], [missing]]
+
+
+@pytest.mark.parametrize(("private", "helper"), [(True, True), (True, False), (False, True)])
+def test_only_a_private_repository_is_fetched_with_the_peers_login(
+    peer: PeerHost, monkeypatch: pytest.MonkeyPatch, private: bool, helper: bool,
+) -> None:
+    """Defect class (#3162): the peer cannot fetch a private repository's commits, or a public fetch carries a login."""
+    origin = "https://github.com/sample-org/some-repo.git"
+    monkeypatch.setattr(worker.agy_sandbox, "private_repository", lambda slug: private and slug == "sample-org/some-repo")
+    monkeypatch.setattr(git_credentials, "verification_credentials", lambda remote: (
+        [f"credential.{remote}.helper=!gh"] if helper else []))
+    monkeypatch.setenv("GH_CONFIG_DIR", "/peer/gh")
+    real_popen, seen = subprocess.Popen, []
+
+    def refused(args: list[str], *positional: Any, **kwargs: Any) -> subprocess.Popen:
+        if kwargs.get("start_new_session") and args[0] == "git":
+            seen.append((f"credential.{origin}.helper=!gh" in args[:args.index("fetch")], kwargs["env"].get("GH_CONFIG_DIR")))
+            args = ["false"]
+        return real_popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", refused)
+    assert hs._fetch_commits(peer.primary, origin, ["1" * 40], 30) == "commit_fetch_failed"
+    assert seen == [(True, "/peer/gh") if private and helper else (False, None)]
 
 
 def test_unit_names_are_deterministic_and_stop_and_check_use_them(tmp_path: Path,
@@ -1020,6 +1133,25 @@ def test_ssh_hello_requires_a_real_boolean_but_accepts_legacy_omission(monkeypat
             hands.hello()
 
 
+@pytest.mark.parametrize("field", ["models", "accounts", "repositories"])
+@pytest.mark.parametrize("value", [["one", "two"], [], None, "one", ["one", 2], {"one": 1}, True])
+def test_ssh_hello_accepts_only_a_list_of_names_for_what_a_peer_can_run(monkeypatch, field, value):
+    """Defect class (#3162): the client drops or refuses the peer's capability report, or trusts a malformed one."""
+    hands = SshHands.__new__(SshHands)
+    hands.server = SERVER
+    reply = dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
+                 boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
+                 ops_slice_memory_bytes=0, runner_slice_memory_bytes=0)
+    monkeypatch.setattr(hands, "_call", lambda verb: (reply, b""))
+    assert hands.hello()[field] is None
+    reply[field] = value
+    if value in (["one", "two"], [], None):
+        assert hands.hello()[field] == value
+    else:
+        with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
+            hands.hello()
+
+
 def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#2313): a dashed slice name is read as one flat cgroup directory. systemd nests
     ``actions-runners.slice`` under ``actions.slice``, so the flat read finds nothing, ``hello`` reports 0 bytes of
@@ -1256,7 +1388,7 @@ def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytes
 
     monkeypatch.setattr(hands_ssh, "_run", run)
     calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
-        ("hello", (), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
+        ("hello", (), {}), ("can_run", (ORIGIN, "0" * 40, "read-only"), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
         ("put", (H, "spec", WHEEL, 1, 0, b"x"), {"timeout": 1}), ("get", (H, 1, "final", 0, 1), {"timeout": 1}),
         ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}),
     ]
@@ -1471,3 +1603,48 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
         monkeypatch.setattr(hands, "_call", lambda _verb, p=bad_patch: ({**valid_reply, **p}, b""))
         with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
             hands.hello()
+
+
+def test_hello_reports_this_servers_own_models_and_account_labels(
+    peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3162): hello names a model this server's catalog lacks or retired, or an account it does not
+    bind to an existing private directory, or sends more than a label."""
+    home = tmp_path / "account-home"
+    bound = home / "codex-b"
+    bound.mkdir(parents=True, mode=0o700)
+    codex = home / "codex_accounts.json"
+    codex.write_text(json.dumps({"schema_version": 1, "accounts": {
+        "b-sub": {"codex_home": str(bound), "budget_usd": 200},
+        "api": {"codex_home": str(home / "gone"), "budget_usd": 200}}}))
+    codex.chmod(0o600)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(codex))
+    (home / "claude-b").mkdir(mode=0o700)
+    (home / "claude-szb").mkdir(mode=0o700)
+    (home / "claude-szb").chmod(0o777)
+    claude = home / "claude_accounts.json"
+    claude.write_text(json.dumps({"schema_version": 1, "accounts": {
+        "b": {"config_dir": str(home / "claude-b"), "account_uuid": BOUND_ACCOUNT_UUID},
+        "kk": {"config_dir": str(home / "gone")}, "szb": {"config_dir": str(home / "claude-szb")}}}))
+    claude.chmod(0o600)
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", str(claude))
+    _mock_selected_account_runtime(tmp_path, monkeypatch)  # shared scratch above tmp_path counts as private
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    monkeypatch.setattr(hs, "sources_available", lambda: False)
+    monkeypatch.setattr(model_catalog, "load_model_catalog", lambda: {"models": {
+        "m-new": {"lifecycle": "active"}, "m-old": {"lifecycle": "retired"}, "m-back": {"lifecycle": "fallback"}}})
+    peer.host = hs.Host(dataclasses.replace(peer.host.settings, repositories={
+        ORIGIN: peer.primary, "https://example.invalid/org/gone.git": tmp_path / "gone"}), peer.host.settings_path)
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    hello = peer.host.hello()
+    assert hello["repositories"] == [ORIGIN]
+    assert hello["models"] == ["m-back", "m-new"]
+    assert hello["accounts"] == ["agy:a", "claude:a", "claude:b", "codex:b-sub", "codex:sub"]
+
+    def unreadable() -> dict:
+        raise model_catalog.ModelCatalogError("overlay")
+
+    monkeypatch.setattr(model_catalog, "load_model_catalog", unreadable)
+    assert peer.host.hello()["models"] is None

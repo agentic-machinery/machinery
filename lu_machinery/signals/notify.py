@@ -1,0 +1,550 @@
+"""Escalation schedules, Fleet Comms delivery, standalone owner email, fail-closed OPSEC egress, and external heartbeat.
+
+AC-05 & Council conditions:
+- Escalation uses Fleet Comms (internal) and the standalone operator notification channel (email) only.
+- External notifications carry ONLY level, opaque category, random non-sequential case_ref, and UTC time.
+- Every external message passes BOTH ``opsec_scan.scan_text`` (with canaries) AND ``secret_redactor.redact_text``;
+  any finding, redaction, or scanner error fails closed to the strictly opaque template.
+- Operator-only signals (``escalate_owner_immediately=True``) escalate to the owner immediately.
+- External dead-man heartbeat sends an empty HEAD/GET request with a non-identifying User-Agent and no body.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import smtplib
+import ssl
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlsplit
+
+from lu_machinery.api.opsec_scan import scan_text
+from lu_machinery.config_layer import load_config_data
+from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityService
+from lu_machinery.fleet_comms.paths import default_plane_root
+from lu_machinery.secret_redactor import redact_text
+from lu_machinery.signals.types import OPAQUE_CATEGORIES, SIGNAL_LEVELS, CaseState, SignalSpec
+
+HEARTBEAT_URL_ENV = "LU_SIGNALS_HEARTBEAT_URL"
+HEARTBEAT_USER_AGENT = "signal-loop/1"
+HEARTBEAT_TIMEOUT_S = 5.0
+
+SMTP_HOST_ENV = "LU_SIGNALS_SMTP_HOST"
+SMTP_PORT_ENV = "LU_SIGNALS_SMTP_PORT"
+SMTP_USER_ENV = "LU_SIGNALS_SMTP_USER"
+SMTP_PASS_ENV = "LU_SIGNALS_SMTP_PASSWORD"
+SMTP_FROM_ENV = "LU_SIGNALS_EMAIL_FROM"
+SMTP_TO_ENV = "LU_SIGNALS_EMAIL_TO"
+SMTP_STARTTLS_ENV = "LU_SIGNALS_SMTP_STARTTLS"
+
+_CASE_REF_RE = re.compile(r"^SIG-[0-9A-F]{12}\Z")
+_ACT_NOW_CTO_DELAY_S = 600.0
+_ACT_NOW_OWNER_DELAY_S = 1800.0
+_ACT_NOW_OWNER_REPEAT_S = 2700.0
+_ACT_NOW_MISSED_TARGET_S = 3600.0
+_THIS_WEEK_CTO_DELAY_S = 86400.0
+_THIS_WEEK_OWNER_DELAY_S = 129600.0
+_MAX_FAILED_ESCALATION_RETRIES = 3
+
+
+@dataclass(frozen=True)
+class RenderedExternalAlert:
+    """Strictly opaque external notification payload after fail-closed dual scanning."""
+
+    subject: str
+    body: str
+    failed_closed: bool
+    fail_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class DeliveryReceipt:
+    """Durable or provider acceptance receipt for one notification attempt."""
+
+    ok: bool
+    channel: str
+    recipient: str
+    receipt_id: str | None
+    error: str | None = None
+    failed_closed: bool = False
+
+
+@dataclass(frozen=True)
+class EscalationDecision:
+    """Next escalation action computed from elapsed time since first_observed_at."""
+
+    should_notify: bool
+    stage: int
+    target: str  # "owner_lane" | "cto" | "owner_channel" | "none"
+    reason_code: str
+    missed_target: bool = False
+
+
+class FleetNotifier(Protocol):
+    """Internal Fleet Comms notification adapter."""
+
+    def send(
+        self,
+        *,
+        recipient: str,
+        channel: str,
+        body: str,
+        idempotency_key: str,
+        correlation_id: str,
+    ) -> DeliveryReceipt: ...
+
+
+class OwnerNotifier(Protocol):
+    """External operator notification channel adapter (standalone email in slice 1)."""
+
+    def send(
+        self,
+        *,
+        alert: RenderedExternalAlert,
+        case_ref: str,
+        idempotency_key: str,
+    ) -> DeliveryReceipt: ...
+
+
+def _fmt_utc(ts: datetime) -> str:
+    return ts.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_level_label(level: str) -> str:
+    return level.upper().replace("-", " ") if level in SIGNAL_LEVELS else "ACT NOW"
+
+
+def _safe_category(category: str) -> str:
+    return category if category in OPAQUE_CATEGORIES else "ops"
+
+
+def _safe_case_ref(case_ref: str) -> str:
+    return case_ref if _CASE_REF_RE.fullmatch(case_ref) else "SIG-000000000000"
+
+
+def render_opaque_external_alert(
+    *,
+    level: str,
+    opaque_category: str,
+    case_ref: str,
+    occurred_at: datetime,
+    candidate_subject: str | None = None,
+    candidate_body: str | None = None,
+    canaries: object = (),
+) -> RenderedExternalAlert:
+    """Build an external notification and enforce dual OPSEC + secret scanning (fail closed).
+
+    AC-05 & Astra C5: external messages carry ONLY level, opaque category, random non-sequential
+    case reference, and UTC timestamp. Any candidate text (or scanner finding/redaction/exception)
+    fails closed to the strictly opaque template.
+    """
+    lvl = _safe_level_label(level)
+    cat = _safe_category(opaque_category)
+    ref = _safe_case_ref(case_ref)
+    stamp = _fmt_utc(occurred_at)
+
+    canonical_subject = f"{lvl} | {cat} | {ref}"
+    canonical_body = f"{lvl} | category={cat} | case={ref} | {stamp} | open Monitor"
+
+    subject = candidate_subject if candidate_subject is not None else canonical_subject
+    body = candidate_body if candidate_body is not None else canonical_body
+
+    # Reject any non-canonical enrichment outright so signal names/titles/counts never egress.
+    if subject != canonical_subject or body != canonical_body:
+        return RenderedExternalAlert(
+            subject=canonical_subject,
+            body=canonical_body,
+            failed_closed=True,
+            fail_reason="non_opaque_payload_stripped",
+        )
+
+    try:
+        subj_findings = scan_text(subject, field_path="subject", canaries=canaries)
+        body_findings = scan_text(body, field_path="body", canaries=canaries)
+        subj_redacted = redact_text(subject)
+        body_redacted = redact_text(body)
+    except Exception:
+        # Fail closed on any scanner error.
+        fallback_subject = f"{lvl} | ops | {ref}"
+        fallback_body = f"{lvl} | category=ops | case={ref} | {stamp} | open Monitor"
+        return RenderedExternalAlert(
+            subject=fallback_subject,
+            body=fallback_body,
+            failed_closed=True,
+            fail_reason="scanner_error",
+        )
+
+    if subj_findings or body_findings or subj_redacted != subject or body_redacted != body:
+        fallback_subject = f"{lvl} | ops | {ref}"
+        fallback_body = f"{lvl} | category=ops | case={ref} | {stamp} | open Monitor"
+        return RenderedExternalAlert(
+            subject=fallback_subject,
+            body=fallback_body,
+            failed_closed=True,
+            fail_reason="opsec_or_secret_finding",
+        )
+
+    return RenderedExternalAlert(subject=subject, body=body, failed_closed=False)
+
+
+def resolve_lane_recipient(owner_lane: str) -> tuple[str, str]:
+    """Map a registered lane name to its Fleet Comms ``(channel, recipient)``."""
+    if owner_lane in {"cto", "epics"}:
+        return "cto", DURABLE_CTO_RECIPIENT
+    try:
+        lanes_doc = load_config_data("driver_lanes.json")
+        if isinstance(lanes_doc, dict):
+            for lane in lanes_doc.get("lanes", ()):
+                if isinstance(lane, dict) and owner_lane in {lane.get("name"), lane.get("epic")}:
+                    sender = lane.get("sender")
+                    if isinstance(sender, str) and sender.strip():
+                        return "fleet-comms", sender.strip()
+    except Exception:
+        pass
+    return "cto", DURABLE_CTO_RECIPIENT
+
+
+def _pick_highest_due_escalation(
+    case: CaseState,
+    candidates_desc: list[tuple[int, str, str, bool]],
+    *,
+    retry_since: datetime | None = None,
+) -> EscalationDecision:
+    """Select the highest currently-due escalation stage with per-stage retry tracking (F10).
+
+    Selecting the highest due stage first guarantees a newly due failover destination
+    (for example CTO at 10m, owner email at 30m, or hourly missed-target at 60m+) is
+    never suppressed or skipped because an earlier destination exhausted its retries.
+    When ``retry_since`` is provided, retry exhaustion is bounded to the current window
+    so a temporary delivery outage cannot permanently silence a final escalation stage.
+    """
+    if not candidates_desc:
+        return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+    stage, target, reason_code, missed_target = candidates_desc[0]
+    if case.escalation_stage >= stage:
+        return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+    if case.failed_attempts_for_stage(stage, since=retry_since) < _MAX_FAILED_ESCALATION_RETRIES:
+        return EscalationDecision(True, stage, target, reason_code, missed_target=missed_target)
+    return EscalationDecision(False, case.escalation_stage, "none", "stage_retries_exhausted")
+
+
+def evaluate_escalation(
+    *,
+    spec: SignalSpec,
+    case: CaseState,
+    now: datetime,
+) -> EscalationDecision:
+    """Compute whether ``case`` should escalate now based on elapsed time since first_observed_at.
+
+    Provider acceptance (``notified``) never stops escalation. Only authenticated ``acknowledged``
+    (before its follow-through deadline), ``accepted``, or ``resolved`` pauses escalation.
+    """
+    if spec.level == "record-only":
+        return EscalationDecision(False, case.escalation_stage, "none", "record_only")
+    if case.status == "resolved":
+        return EscalationDecision(False, case.escalation_stage, "none", "already_resolved")
+    if case.status == "accepted":
+        return EscalationDecision(False, case.escalation_stage, "none", "known_bug_accepted")
+
+    elapsed_s = max(0.0, (now - case.first_observed_at).total_seconds())
+
+    if case.status == "acknowledged":
+        if case.follow_through_deadline_at is not None and now < case.follow_through_deadline_at:
+            return EscalationDecision(False, case.escalation_stage, "none", "acknowledged_within_deadline")
+        # Follow-through deadline expired without resolution -> escalate to owner/CTO with bounded retry windows.
+        missed = spec.level == "act-now" and elapsed_s >= _ACT_NOW_MISSED_TARGET_S
+        if missed:
+            base = 3 if spec.escalate_owner_immediately else 5
+            hour_bucket = int((elapsed_s - _ACT_NOW_MISSED_TARGET_S) // 3600)
+            next_stage = max(case.escalation_stage + 1, base + hour_bucket) if not case.post_ack_escalated else base + hour_bucket
+            retry_since = case.first_observed_at + timedelta(seconds=_ACT_NOW_MISSED_TARGET_S + hour_bucket * 3600)
+            return _pick_highest_due_escalation(
+                case,
+                [(next_stage, "owner_channel", "ack_follow_through_expired", True)],
+                retry_since=retry_since,
+            )
+        if case.post_ack_escalated:
+            return EscalationDecision(False, case.escalation_stage, "none", "awaiting_next_window")
+        anchor = case.follow_through_deadline_at or case.first_observed_at
+        window_s = 3600 if spec.level == "act-now" else 86400
+        bucket = int(max(0.0, (now - anchor).total_seconds()) // window_s)
+        retry_since = anchor + timedelta(seconds=bucket * window_s)
+        next_stage = max(case.escalation_stage + 1, 3)
+        target = "owner_channel" if spec.level == "act-now" else "cto"
+        return _pick_highest_due_escalation(
+            case,
+            [(next_stage, target, "ack_follow_through_expired", False)],
+            retry_since=retry_since,
+        )
+
+    if spec.level == "act-now":
+        # AC-07 & Neon C5: operator-only signals bypass the 10m CTO hop and page owner immediately.
+        if spec.escalate_owner_immediately:
+            due: list[tuple[int, str, str, bool]] = []
+            if elapsed_s >= _ACT_NOW_MISSED_TARGET_S:
+                expected_hourly_stage = 3 + int((elapsed_s - _ACT_NOW_MISSED_TARGET_S) // 3600)
+                due.append((expected_hourly_stage, "owner_channel", "act_now_missed_1h_target", True))
+            if elapsed_s >= _ACT_NOW_OWNER_REPEAT_S:
+                due.append((2, "owner_channel", "operator_repeat_45m", False))
+            due.append((1, "owner_channel", "operator_immediate_escalation", False))
+            return _pick_highest_due_escalation(case, due)
+
+        # Standard act-now ladder: 0m owner lane -> 10m CTO -> 30m owner -> 45m owner -> 60m+ hourly missed target.
+        due = []
+        if elapsed_s >= _ACT_NOW_MISSED_TARGET_S:
+            expected_hourly_stage = 5 + int((elapsed_s - _ACT_NOW_MISSED_TARGET_S) // 3600)
+            due.append((expected_hourly_stage, "owner_channel", "act_now_missed_1h_target", True))
+        if elapsed_s >= _ACT_NOW_OWNER_REPEAT_S:
+            due.append((4, "owner_channel", "act_now_repeat_owner_45m", False))
+        if elapsed_s >= _ACT_NOW_OWNER_DELAY_S:
+            due.append((3, "owner_channel", "act_now_escalate_owner_30m", False))
+        if elapsed_s >= _ACT_NOW_CTO_DELAY_S:
+            due.append((2, "cto", "act_now_escalate_cto_10m", False))
+        due.append((1, "owner_lane", "act_now_initial_lane", False))
+        return _pick_highest_due_escalation(case, due)
+
+    # this-week ladder: escalate_after_s -> owner lane -> 1 day -> CTO -> 36h -> owner channel
+    # (final stage refreshes its bounded retry budget at each subsequent daily escalation window).
+    due = []
+    retry_since_tw: datetime | None = None
+    if elapsed_s >= _THIS_WEEK_OWNER_DELAY_S:
+        due.append((3, "owner_channel", "this_week_escalate_owner", False))
+        day_num = int(elapsed_s // 86400)
+        retry_since_tw = max(
+            case.first_observed_at + timedelta(seconds=_THIS_WEEK_OWNER_DELAY_S),
+            case.first_observed_at + timedelta(days=day_num),
+        )
+    if elapsed_s >= _THIS_WEEK_CTO_DELAY_S:
+        due.append((2, "cto", "this_week_escalate_cto_1d", False))
+    if elapsed_s >= spec.escalate_after_s:
+        due.append((1, "owner_lane", "this_week_escalate_lane", False))
+    return _pick_highest_due_escalation(case, due, retry_since=retry_since_tw)
+
+
+class FleetCommsNotifier:
+    """Durable Fleet Comms publisher using AuthorityService."""
+
+    def __init__(self, *, sender: str = "signal-loop", plane_root: Path | None = None) -> None:
+        self._sender = sender
+        self._plane_root = plane_root
+
+    def send(
+        self,
+        *,
+        recipient: str,
+        channel: str,
+        body: str,
+        idempotency_key: str,
+        correlation_id: str,
+    ) -> DeliveryReceipt:
+        try:
+            root = self._plane_root if self._plane_root is not None else default_plane_root()
+            with AuthorityService(root=root) as service:
+                res = service.publish_message(
+                    sender=self._sender,
+                    body=body,
+                    channel=channel,
+                    recipients=(recipient,),
+                    kind="system",
+                    correlation_id=correlation_id,
+                    idempotency_key=idempotency_key,
+                    provenance={"Agent": self._sender, "Source": "signals", "Via": "fleet-comms"},
+                )
+            msg_id = str(res.message_id or "")
+            return DeliveryReceipt(
+                ok=bool(msg_id),
+                channel=f"fleet-comms:{channel}",
+                recipient=recipient,
+                receipt_id=msg_id or None,
+                error=None if msg_id else "missing_message_id",
+            )
+        except Exception as exc:
+            return DeliveryReceipt(
+                ok=False,
+                channel=f"fleet-comms:{channel}",
+                recipient=recipient,
+                receipt_id=None,
+                error=f"fleet_comms_error:{type(exc).__name__}",
+            )
+
+
+class StandaloneEmailNotifier:
+    """Standalone SMTP operator email sender with zero model, session, or Monitor dependency.
+
+    Configured strictly via private environment variables; never commits addresses or credentials.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        mail_from: str | None = None,
+        mail_to: str | None = None,
+        use_starttls: bool | None = None,
+        timeout_s: float = 10.0,
+    ) -> None:
+        self._host = (host if host is not None else os.environ.get(SMTP_HOST_ENV, "")).strip()
+        raw_port = str(port) if port is not None else os.environ.get(SMTP_PORT_ENV, "587")
+        try:
+            self._port = int(raw_port)
+        except ValueError:
+            self._port = 587
+        self._username = (username if username is not None else os.environ.get(SMTP_USER_ENV, "")).strip()
+        self._password = password if password is not None else os.environ.get(SMTP_PASS_ENV, "")
+        self._mail_from = (mail_from if mail_from is not None else os.environ.get(SMTP_FROM_ENV, "")).strip()
+        self._mail_to = (mail_to if mail_to is not None else os.environ.get(SMTP_TO_ENV, "")).strip()
+        if use_starttls is not None:
+            self._use_starttls = use_starttls
+        else:
+            self._use_starttls = os.environ.get(SMTP_STARTTLS_ENV, "1").strip().lower() not in {"0", "false", "no"}
+        self._timeout_s = timeout_s
+
+    def is_configured(self) -> bool:
+        return bool(self._host and self._mail_from and self._mail_to)
+
+    def send(
+        self,
+        *,
+        alert: RenderedExternalAlert,
+        case_ref: str,
+        idempotency_key: str,
+    ) -> DeliveryReceipt:
+        if not self.is_configured():
+            return DeliveryReceipt(
+                ok=False,
+                channel="owner-email",
+                recipient="owner",
+                receipt_id=None,
+                error="owner_email_unconfigured",
+                failed_closed=alert.failed_closed,
+            )
+        if self._username and not self._use_starttls:
+            # F4: refuse authenticated SMTP over unverified plaintext transport.
+            return DeliveryReceipt(
+                ok=False,
+                channel="owner-email",
+                recipient="owner",
+                receipt_id=None,
+                error="smtp_auth_requires_tls",
+                failed_closed=alert.failed_closed,
+            )
+        # F3: emit strictly opaque allowlisted headers only (never include internal idempotency/case_id).
+        msg = EmailMessage()
+        msg["Subject"] = alert.subject
+        msg["From"] = self._mail_from
+        msg["To"] = self._mail_to
+        msg["X-Signal-Case-Ref"] = _safe_case_ref(case_ref)
+        msg.set_content(alert.body)
+        try:
+            with smtplib.SMTP(self._host, self._port, timeout=self._timeout_s) as smtp:
+                if self._use_starttls:
+                    tls_context = ssl.create_default_context()
+                    smtp.starttls(context=tls_context)
+                if self._username:
+                    smtp.login(self._username, self._password)
+                refused = smtp.send_message(msg)
+            if refused:
+                return DeliveryReceipt(
+                    ok=False,
+                    channel="owner-email",
+                    recipient="owner",
+                    receipt_id=None,
+                    error="smtp_recipient_refused",
+                    failed_closed=alert.failed_closed,
+                )
+            return DeliveryReceipt(
+                ok=True,
+                channel="owner-email",
+                recipient="owner",
+                receipt_id=f"email:{idempotency_key[:40]}",
+                failed_closed=alert.failed_closed,
+            )
+        except Exception as exc:
+            # OPSEC: never leak SMTP host, credentials, or address in error messages.
+            return DeliveryReceipt(
+                ok=False,
+                channel="owner-email",
+                recipient="owner",
+                receipt_id=None,
+                error=f"smtp_error:{type(exc).__name__}",
+                failed_closed=alert.failed_closed,
+            )
+
+
+def ping_external_heartbeat(
+    *,
+    url: str | None = None,
+    method: str = "HEAD",
+    timeout_s: float = HEARTBEAT_TIMEOUT_S,
+    deadline_monotonic: float | None = None,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> tuple[bool, str]:
+    """Send an empty GET/HEAD ping to the configured external dead-man heartbeat (AC-07, Neon C5).
+
+    Never sends a POST body, never includes logs or identifying headers, and never returns
+    the secret URL in status or error messages.
+    """
+    target = (url if url is not None else os.environ.get(HEARTBEAT_URL_ENV, "")).strip()
+    if not target:
+        return False, "heartbeat_unconfigured"
+    if method.upper() not in {"HEAD", "GET"}:
+        return False, "heartbeat_method_forbidden"
+    parsed = urlsplit(target)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return False, "heartbeat_url_invalid"
+
+    effective_timeout = timeout_s
+    if deadline_monotonic is not None:
+        remaining = deadline_monotonic - monotonic_fn()
+        if remaining <= 0:
+            return False, "heartbeat_deadline_exceeded"
+        effective_timeout = min(timeout_s, remaining)
+    if effective_timeout <= 0:
+        return False, "heartbeat_deadline_exceeded"
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: object, fp: object, code: int, msg: str, headers: object, newurl: str) -> None:
+            return None
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    req = urllib.request.Request(
+        target,
+        method=method.upper(),
+        headers={"User-Agent": HEARTBEAT_USER_AGENT},
+    )
+    # F6: recheck remaining deadline immediately before issuing network I/O so TLS/opener setup
+    # cannot push a HEAD/GET request past the tick deadline.
+    if deadline_monotonic is not None:
+        remaining_before_open = deadline_monotonic - monotonic_fn()
+        if remaining_before_open <= 0:
+            return False, "heartbeat_deadline_exceeded"
+        effective_timeout = min(timeout_s, remaining_before_open)
+    try:
+        with opener.open(req, timeout=effective_timeout) as resp:
+            status = int(getattr(resp, "status", 200))
+            if deadline_monotonic is not None and monotonic_fn() > deadline_monotonic:
+                return False, "heartbeat_deadline_exceeded"
+            if 200 <= status < 300:
+                return True, f"heartbeat_ok:{status}"
+            return False, f"heartbeat_http_{status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"heartbeat_http_{exc.code}"
+    except Exception as exc:
+        return False, f"heartbeat_error:{type(exc).__name__}"

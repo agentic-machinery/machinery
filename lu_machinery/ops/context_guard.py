@@ -56,6 +56,26 @@ what tmux reported; a socket file gone while tmux servers still run is named as
 the recoverable case (SIGUSR1 to that server recreates it). The guard itself
 never signals or starts anything for a missing session.
 
+For the lead Claude lane (including when the CTO user service owns restarts),
+the guard also tracks unread ``claude-cto`` Fleet Comms mail and idle pane
+state under ``state[session]["inbox_wake"]`` (#3091 AC-02). When ``claude-cto``
+has unread mail while the lead Claude pane is idle (not in a tmux mode and with
+input enabled) on two consecutive ticks, and no human is active or pane
+synchronization enabled, the guard re-checks the pane snapshot, idle state,
+human activity, and tmux input flags before typing one ``INBOX WAKE`` line, and
+re-checks human activity, pane/agent ownership, the exact typed draft, and tmux
+input flags again before pressing Enter, at most once per 15 minutes. Unreadable
+mail or tmux telemetry fails closed without typing, and no handoff, exit,
+respawn or owner alert is triggered by this path.
+
+The same path wakes the seat for work that arrives without mail (#3179): settled
+CTO tasks that ``seat-wait`` has not reported yet, or fewer live CTO tasks than
+the seat's own ``LU_DRIVER_MIN_WORKERS``. These need about 15 minutes of idle
+time and must wait on two consecutive ticks, because a healthy ``seat-wait``
+wakes the seat for fresh work itself. Every wake shares the one 15-minute limit. An active ``cto`` lane pause
+stops them all. ``lu-cto-idle-wake.timer`` runs ``tick --lane cto`` every 5 minutes,
+and ``cto_service`` starts that timer on every seat start.
+
 ``HANDOFF-DONE`` counts only as a standalone response line, never as the echo
 of the guard's own prompt. ``ctx_pct`` is logged on every tick in both phases.
 No input is typed while a human typed into that tmux session within
@@ -98,6 +118,7 @@ from typing import Any
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, state_root
+from lu_machinery.driver_state import MIN_WORKERS_ENV
 from lu_machinery.lib.context_profiles import CONFIG_PATH as CONTEXT_PROFILES_PATH
 from lu_machinery.lib.context_profiles import ContextProfileError, get_profile
 from lu_machinery.lib.readonly_sqlite import open_readonly
@@ -135,6 +156,14 @@ AGENT_COMMANDS = {"claude": "claude", "codex": "codex"}
 CLAUDE_PCT_RE = re.compile(r"ctx: ([0-9.]+)K/([0-9.]+)K \((\d+)%\)")
 CODEX_PCT_RE = re.compile(r"Context (\d+)% used")
 CLAUDE_BUSY_RE = re.compile(r"esc to interrupt|ing… \(")
+# An idle Claude Code input prompt line (`>` or `❯`) and box border/divider rules (`─`/`━`/`═`).
+# Alternation (rather than a non-ASCII character class) avoids Semgrep's parser issue.
+CLAUDE_PROMPT_LINE_RE = re.compile(r"^\s*(?:>|❯)(.*)$")
+CLAUDE_BORDERED_PROMPT_RE = re.compile(r"^\s*❯\s*$")
+CLAUDE_BORDERED_DRAFT_RE = re.compile(r"^\s*❯(.*)$")
+CLAUDE_RULE_LINE_RE = re.compile(r"^(?:─|━|═){10,}\s*$")
+CLAUDE_DIVIDER_LINE_RE = re.compile(r"^\s*(?:─|━|═){3,}\s*$")
+PANE_SAFE_SEND_FORMAT = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_synchronized},0},#{==:#{pane_input_off},0}}}"
 # A response line, optionally behind the CLI's response bullet. The guard's own
 # prompt quotes the token mid-sentence, so its echo never starts a line with it.
 # Alternation, not a class of these marks: a class makes Semgrep's redos analyzer
@@ -168,6 +197,16 @@ HANDOFF_REQUEST = ALERT
 # A lead lane (the CTO) whose session is missing alerts claude-cto after this long, then hourly.
 LEAD_MISSING_ALERT_SECONDS = 900
 LEAD_MISSING_REALERT_SECONDS = 3600
+# Lead Claude inbox-wake backstop (#3091 AC-02): type one wake line after two consecutive idle ticks
+# with unread mail for claude-cto, at most once per 15 minutes, recorded in guard state.
+CTO_INBOX_RECIPIENT = "claude-cto"
+INBOX_WAKE_TICKS = 2
+INBOX_WAKE_COOLDOWN_SECONDS = 900
+INBOX_WAKE_STALE_TICK_SECONDS = 900
+INBOX_WAKE_PREFIX = "INBOX WAKE"
+# Work without mail wakes the seat after 15 minutes idle, less a minute for timer and start-up jitter:
+# with 5-minute ticks a strict 15 would slip a late tick to 25 minutes (#3179).
+WORK_WAKE_IDLE_SECONDS = 840
 # tmux names its socket when it cannot reach a server: a stale socket file, or none at all.
 # The whole line is the path (it may hold spaces); tmux appends strerror in parentheses to the second form.
 TMUX_SOCKET_ERROR_RE = re.compile(r"^(?:no server running on (.+)|error connecting to (.+) \([^()]*\))$", re.MULTILINE)
@@ -179,6 +218,14 @@ LSTART_FORMAT = "%a %b %d %H:%M:%S %Y"
 
 class TelemetryUnavailable(RuntimeError):
     """Pane or process telemetry failed, timed out, did not parse or was inconsistent: the state is unknown."""
+
+
+@dataclass(frozen=True)
+class SeatWork:
+    """CTO tasks in the hot store: settled but not yet reported to the seat, and live. None is unknown."""
+
+    settled: int | None = None
+    live: int | None = None
 
 
 @dataclass(frozen=True)
@@ -341,11 +388,68 @@ class Tmux:
             ["tmux", "capture-pane", "-p", "-J", "-S", f"-{CAPTURE_LINES}", "-t", target], "capture-pane"
         )
 
+    def service_pane(self, session: str) -> str | None:
+        """Return the unique live CTO service pane ID inside ``session``, independent of focus.
+
+        Matches the ``cto_service`` pane start command. Returns None when no live service pane
+        exists, and raises ``TelemetryUnavailable`` when tmux is unreadable or ambiguous.
+        """
+        rows = self._query(
+            [
+                "tmux",
+                "list-panes",
+                "-a",
+                "-f",
+                f"#{{==:#{{session_name}},{session}}}",
+                "-F",
+                "#{pane_id}\t#{pane_dead}\t#{m:env -i *LU_CTO_INVOCATION=* bash --noprofile --norc -c * cto * * *,#{pane_start_command}}",
+            ],
+            "service pane",
+        ).splitlines()
+        matches: list[str] = []
+        for row in rows:
+            parts = row.split("\t")
+            if (
+                len(parts) != 3
+                or not (parts[0].startswith("%") and parts[0][1:].isdigit())
+                or parts[1] not in {"0", "1"}
+                or parts[2] not in {"0", "1"}
+            ):
+                raise TelemetryUnavailable(f"service pane: unparseable row {row[:80]!r}")
+            if parts[1] == "0" and parts[2] == "1":
+                matches.append(parts[0])
+        if len(matches) > 1:
+            raise TelemetryUnavailable(f"service pane: ambiguous ({len(matches)} live service panes)")
+        return matches[0] if matches else None
+
     def pane_pid(self, target: str) -> str:
         pid = self._query(["tmux", "display-message", "-p", "-t", target, "#{pane_pid}"], "pane pid").strip()
         if not pid.isdigit():
             raise TelemetryUnavailable(f"pane pid: unparseable {pid[:40]!r}")
         return pid
+
+    def pane_input_flags(self, target: str) -> tuple[bool, bool, bool]:
+        """Return ``(in_mode, synchronized, input_off)`` for ``target``; fail closed on unreadable output."""
+        raw = self._query(
+            [
+                "tmux",
+                "display-message",
+                "-p",
+                "-t",
+                target,
+                "#{pane_in_mode}\t#{pane_synchronized}\t#{pane_input_off}",
+            ],
+            "pane input flags",
+        ).strip()
+        parts = raw.split("\t")
+        if (
+            len(parts) != 3
+            or not parts[0].isdigit()
+            or parts[1] not in {"0", "1"}
+            or parts[2] not in {"0", "1"}
+        ):
+            raise TelemetryUnavailable(f"pane input flags: unparseable {raw[:60]!r}")
+        return int(parts[0]) != 0, parts[1] == "1", parts[2] == "1"
 
     def _process_table(self) -> tuple[dict[str, str], dict[str, list[tuple[str, str, str]]]]:
         """One read of the whole process table: pid -> start time, and parent pid -> [(pid, start time, comm)]."""
@@ -491,6 +595,7 @@ class Tmux:
             "LEARN_UKRAINIAN_SESSION_ID",
             "SESSION_SUPERVISOR_CAPSULE_PATH",
             "LEARN_UKRAINIAN_TRANSCRIPT_PATH",
+            MIN_WORKERS_ENV,
         }
         result: dict[str, str] = {}
         try:
@@ -505,6 +610,11 @@ class Tmux:
             if key in wanted:
                 result[key] = val_bytes.decode("utf-8", errors="ignore")
         return result
+
+    def worker_target(self, agent: str) -> int | None:
+        """The seat's own private worker target, read from its agent process; absent or invalid is unknown."""
+        raw = self._agent_environ(agent.split("@", 1)[0]).get(MIN_WORKERS_ENV, "").strip()
+        return int(raw) if re.fullmatch(r"0*[1-9][0-9]{0,5}", raw, re.ASCII) else None
 
     def _open_claude_transcript(self, pid: str) -> Path | None:
         """Return a unique open non-Codex ``.jsonl`` transcript held by ``pid``, if any."""
@@ -621,10 +731,84 @@ class Tmux:
                 return f"input {int(now - int(activity))}s ago"
         return None
 
-    def type_into(self, target: str, text: str) -> None:
-        self.tmux("send-keys", "-t", target, "-l", text)
+    def type_into(self, target: str, text: str) -> bool:
+        return self.type_line(target, text) == "sent"
+
+    @staticmethod
+    def _tmux_quote(arg: str) -> str:
+        """Quote one single-line argument for tmux's internal command parser (e.g. inside if-shell)."""
+        return "'" + arg.replace("'", "'\"'\"'") + "'"
+
+    def _guarded_send_keys(self, target: str, *, literal: str | None = None, key: str | None = None) -> str:
+        """Send literal text or one key only when tmux evaluates safe pane flags atomically in the server."""
+        if (literal is None) == (key is None):
+            raise ValueError("specify exactly one of literal or key")
+        values = (target, literal) if literal is not None else (target, key)
+        if any(ch in value for value in values if value is not None for ch in ("\n", "\r", "\x00")):
+            return "failed"
+        q_target = self._tmux_quote(target)
+        if literal is not None:
+            send_cmd = f"send-keys -t {q_target} -l -- {self._tmux_quote(literal)}"
+        else:
+            assert key is not None
+            key_token = key if key.isalnum() else self._tmux_quote(key)
+            send_cmd = f"send-keys -t {q_target} {key_token}"
+        true_cmd = f"{send_cmd} ; display-message -p -l sent"
+        false_cmd = "display-message -p -l withheld"
+        result = self.tmux("if-shell", "-F", "-t", target, PANE_SAFE_SEND_FORMAT, true_cmd, false_cmd)
+        if result.returncode != 0:
+            return "failed"
+        status = (result.stdout or "").strip()
+        return status if status in {"sent", "withheld"} else "failed"
+
+    def type_line(
+        self,
+        target: str,
+        text: str,
+        *,
+        before_enter: Callable[[], str | None] | None = None,
+        guard_pane_flags: bool = False,
+    ) -> str:
+        """Type ``text`` literally into ``target`` and press Enter.
+
+        When ``guard_pane_flags`` is True, each send runs inside a synchronous tmux
+        ``if-shell -F`` conditional checking ``pane_in_mode``, ``pane_synchronized`` and
+        ``pane_input_off`` in the same server command sequence.
+        When ``before_enter`` is supplied, it runs after the post-write pause and returns
+        ``None`` to submit or a reason string to withhold Enter (``"enter_withheld"``).
+
+        Returns ``"sent"``, ``"write_withheld"``, ``"write_failed"``,
+        ``"enter_withheld"``, or ``"enter_failed"``.
+        """
+        if guard_pane_flags:
+            write_status = self._guarded_send_keys(target, literal=text)
+            if write_status == "withheld":
+                return "write_withheld"
+            if write_status != "sent":
+                return "write_failed"
+            self.sleep(1)
+            if before_enter is not None and before_enter() is not None:
+                return "enter_withheld"
+            enter_status = self._guarded_send_keys(target, key="Enter")
+            if enter_status == "withheld":
+                return "enter_withheld"
+            return "sent" if enter_status == "sent" else "enter_failed"
+        typed = self.tmux("send-keys", "-t", target, "-l", text)
+        if typed.returncode != 0:
+            return "write_failed"
         self.sleep(1)
-        self.tmux("send-keys", "-t", target, "Enter")
+        if before_enter is not None and before_enter() is not None:
+            return "enter_withheld"
+        entered = self.tmux("send-keys", "-t", target, "Enter")
+        return "sent" if entered.returncode == 0 else "enter_failed"
+
+
+def _unknown_unread(_recipient: str) -> int | None:
+    return None
+
+
+def _never_paused() -> bool:
+    return False
 
 
 @dataclass
@@ -635,6 +819,9 @@ class Guard:
     log: Callable[[str], None]
     send: Callable[[str, str, str, str], None]  # (recipient, body, key, kind)
     handoff_posted: Callable[[str, str], bool]
+    unread_count: Callable[[str], int | None] = _unknown_unread
+    seat_work: Callable[[], SeatWork] = SeatWork
+    wake_paused: Callable[[], bool] = _never_paused
     local: dict[str, dict[str, Any]] = field(default_factory=dict)
     now: Callable[[], dt.datetime] = utcnow
     # Saves the whole state; the forced relaunch calls it before the stop, so the scope it is about to end
@@ -727,14 +914,22 @@ class Guard:
             anchor_check_failed=False,
         )
 
-    def _unchanged(self, lane: Lane, snap: PaneSnapshot, action: str, pct: int | None) -> bool:
+    def _unchanged(
+        self,
+        lane: Lane,
+        snap: PaneSnapshot,
+        action: str,
+        pct: int | None,
+        *,
+        target: str | None = None,
+    ) -> bool:
         """Re-read pane and process table right before ``action``; True only if they still match ``snap``.
 
         An unreadable re-check raises ``TelemetryUnavailable``, so nothing is done.
         tmux has no compare-and-swap, so a change after this read and before the
         tmux call itself (about one second while text is typed) stays possible.
         """
-        now = self.tmux.snapshot(lane.target, AGENT_COMMANDS[lane.kind])
+        now = self.tmux.snapshot(target or lane.target, AGENT_COMMANDS[lane.kind])
         if now == snap:
             return True
         self.log(
@@ -864,8 +1059,14 @@ class Guard:
     def tick(self, lane: Lane, st: dict[str, Any]) -> None:
         if lane.restart_owner == "keeper":
             # Keep the legacy registry spelling. Only the service restarts the CTO.
+            existing = st.get(lane.session)
+            saved_wake = existing.get("inbox_wake") if isinstance(existing, dict) else None
             st.pop(lane.session, None)
             self.log(f"{lane.name}: restart owned by {'service' if lane.session == 'cto' else 'keeper'}")
+            if lane.lead and lane.kind == "claude":
+                if isinstance(saved_wake, dict):
+                    st[lane.session] = {"inbox_wake": saved_wake}
+                self._lead_inbox_wake(lane, st)
             return
         s = st.setdefault(lane.session, {"phase": "watch"})
         s.setdefault("watch_since", iso(self.now()))
@@ -874,6 +1075,8 @@ class Guard:
             self.log(f"{lane.name} {s['phase']}: tmux session {lane.session} missing")
             if lane.lead:
                 self._lead_missing_alert(lane, s, error)
+                if lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
+                    self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
             return
         s.pop("missing_since", None)
         s.pop("missing_alerted", None)
@@ -883,10 +1086,515 @@ class Guard:
             snap = self.tmux.snapshot(lane.target, AGENT_COMMANDS[lane.kind])
             if s["phase"] == "watch":
                 self._watch(lane, st, s, text, pct, snap)
+                if lane.lead and lane.kind == "claude":
+                    if s["phase"] == "watch" and st.get(lane.session) is s:
+                        self._lead_inbox_wake(lane, st, text=text, snap=snap)
+                    elif isinstance(s.get("inbox_wake"), dict):
+                        self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
             else:
+                if lane.lead and lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
+                    self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
                 self._handoff(lane, st, s, text, pct, snap)
         except TelemetryUnavailable as exc:
+            if lane.lead and lane.kind == "claude" and isinstance(s.get("inbox_wake"), dict):
+                self._reset_inbox_wake_streak(s["inbox_wake"], stamp=iso(self.now()), unread=None, idle=None)
             self.log(f"{lane.name} {s['phase']}: telemetry unavailable ({exc}); no input or respawn, retry next tick")
+
+    def _safe_seconds_since(self, value: object) -> float | None:
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            return (self.now() - parse_iso(value)).total_seconds()
+        except ValueError:
+            return None
+
+    def _claude_wake_idle(self, text: str) -> bool:
+        """True when a Claude pane shows an identifiable, completely empty input box and is not busy or exiting."""
+        return self._claude_wake_idle_layout(text) is not None
+
+    @staticmethod
+    def _claude_wake_idle_layout(text: str) -> str | None:
+        """Return ``"bordered"`` or ``"unbordered"`` for an unambiguous empty idle Claude prompt, else None."""
+        lines = text.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
+            return None
+        tail_8 = "\n".join(lines[-8:])
+        if CLAUDE_BUSY_RE.search(tail_8) is not None or any(marker in tail_8 for marker in EXIT_DIALOG):
+            return None
+        tail_lines = lines[-12:]
+        offset = len(lines) - len(tail_lines)
+        divider_indices = [i for i, line in enumerate(tail_lines) if CLAUDE_DIVIDER_LINE_RE.match(line) is not None]
+        if divider_indices:
+            # Bordered Claude Code input box: inspect the active bottom box (last two dividers),
+            # deferring whenever its boundaries are ambiguous or span more than one empty prompt row.
+            if len(divider_indices) < 2:
+                return None
+            top_rule, bottom_rule = divider_indices[-2], divider_indices[-1]
+            if bottom_rule != top_rule + 2:
+                return None
+            top_line, bottom_line = tail_lines[top_rule], tail_lines[bottom_rule]
+            if (
+                CLAUDE_RULE_LINE_RE.match(top_line) is None
+                or top_line.rstrip() != bottom_line.rstrip()
+                or len(tail_lines) - 1 - bottom_rule > 4
+            ):
+                return None
+            if CLAUDE_BORDERED_PROMPT_RE.match(tail_lines[top_rule + 1]) is None:
+                return None
+            if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[bottom_rule + 1 :]):
+                return None
+            # Defer if an earlier rule in the capture already opens a bordered prompt (tall draft scrolled top border).
+            prefix_end = offset + top_rule
+            for idx in range(prefix_end - 1):
+                if (
+                    CLAUDE_RULE_LINE_RE.match(lines[idx]) is not None
+                    and CLAUDE_PROMPT_LINE_RE.match(lines[idx + 1]) is not None
+                ):
+                    return None
+            return "bordered"
+        for idx in range(len(tail_lines) - 1, -1, -1):
+            match = CLAUDE_PROMPT_LINE_RE.match(tail_lines[idx])
+            if match is None:
+                continue
+            if match.group(1).strip() != "" or idx + 1 >= len(tail_lines):
+                return None
+            return "unbordered" if CLAUDE_PCT_RE.search(tail_lines[idx + 1]) is not None else None
+        return None
+
+    @staticmethod
+    def _wrapped_parts_equal(parts: list[str], expected: str) -> bool:
+        """Check whether single- or soft-wrapped draft rows equal ``expected`` with no extra text."""
+        if not parts or any(not part for part in parts):
+            return False
+        if len(parts) == 1:
+            return parts[0] == expected
+        pos = 0
+        for idx, part in enumerate(parts):
+            if idx > 0 and pos < len(expected) and expected[pos] == " ":
+                pos += 1
+            if not expected.startswith(part, pos):
+                return False
+            pos += len(part)
+        return pos == len(expected)
+
+    @classmethod
+    def _claude_wake_draft_matches(cls, text: str, expected: str, *, layout: str | None = None) -> bool:
+        """True only when the active Claude input prompt holds ``expected`` as the entire draft.
+
+        When ``layout`` is ``"bordered"`` or ``"unbordered"`` (carried from the pre-write idle check),
+        matching is constrained to that layout so an older transcript divider above an unbordered prompt
+        is never misread as a bordered box while an unexpected layout change still fails closed.
+        """
+        lines = text.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
+            return False
+        tail_8 = "\n".join(lines[-8:])
+        if CLAUDE_BUSY_RE.search(tail_8) is not None or any(marker in tail_8 for marker in EXIT_DIALOG):
+            return False
+        tail_lines = lines[-16:]
+        offset = len(lines) - len(tail_lines)
+        divider_indices = [i for i, line in enumerate(tail_lines) if CLAUDE_DIVIDER_LINE_RE.match(line) is not None]
+        use_bordered = (layout == "bordered") if layout is not None else bool(divider_indices)
+        if use_bordered:
+            if len(divider_indices) < 2:
+                return False
+            top_rule, bottom_rule = divider_indices[-2], divider_indices[-1]
+            if bottom_rule < top_rule + 2:
+                return False
+            top_line, bottom_line = tail_lines[top_rule], tail_lines[bottom_rule]
+            if (
+                CLAUDE_RULE_LINE_RE.match(top_line) is None
+                or top_line.rstrip() != bottom_line.rstrip()
+                or len(tail_lines) - 1 - bottom_rule > 4
+            ):
+                return False
+            if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[bottom_rule + 1 :]):
+                return False
+            prefix_end = offset + top_rule
+            for idx in range(prefix_end - 1):
+                if (
+                    CLAUDE_RULE_LINE_RE.match(lines[idx]) is not None
+                    and CLAUDE_PROMPT_LINE_RE.match(lines[idx + 1]) is not None
+                ):
+                    return False
+            box_lines = tail_lines[top_rule + 1 : bottom_rule]
+            first_match = CLAUDE_BORDERED_DRAFT_RE.match(box_lines[0])
+            if first_match is None:
+                return False
+            first_raw = first_match.group(1)
+            first_part = (first_raw[1:] if first_raw.startswith(" ") else first_raw).rstrip()
+            parts = [first_part, *(row.strip() for row in box_lines[1:])]
+            return cls._wrapped_parts_equal(parts, expected)
+        for idx in range(len(tail_lines) - 1, -1, -1):
+            match = CLAUDE_PROMPT_LINE_RE.match(tail_lines[idx])
+            if match is None:
+                continue
+            if idx > 0 and CLAUDE_RULE_LINE_RE.match(tail_lines[idx - 1]) is not None:
+                return False
+            if any(CLAUDE_DIVIDER_LINE_RE.match(line) is not None for line in tail_lines[idx:]):
+                return False
+            pct_idx = next(
+                (i for i in range(idx + 1, len(tail_lines)) if CLAUDE_PCT_RE.search(tail_lines[i]) is not None),
+                None,
+            )
+            if pct_idx is None or len(tail_lines) - 1 - pct_idx > 4:
+                return False
+            if any(CLAUDE_PROMPT_LINE_RE.match(line) is not None for line in tail_lines[pct_idx + 1 :]):
+                return False
+            first_raw = match.group(1)
+            first_part = (first_raw[1:] if first_raw.startswith(" ") else first_raw).rstrip()
+            parts = [first_part, *(row.strip() for row in tail_lines[idx + 1 : pct_idx])]
+            return cls._wrapped_parts_equal(parts, expected)
+        return False
+
+    def _verify_wake_before_enter(
+        self, lane: Lane, snap: PaneSnapshot, target: str, expected_line: str, *, layout: str
+    ) -> tuple[str, bool] | None:
+        """Re-check human activity, pane/agent ownership, draft exactness, and tmux flags before Enter.
+
+        Returns ``None`` when safe to press Enter, or ``(reason, telemetry_unknown)`` to withhold Enter.
+        """
+        if self._human(lane):
+            return ("human active before Enter", False)
+        try:
+            if not self._unchanged(lane, snap, "inbox-wake", None, target=target):
+                return ("pane or agent changed before Enter", True)
+            after_text = self.tmux.capture(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            return (f"re-check unavailable before Enter ({exc})", True)
+        if not self._claude_wake_draft_matches(after_text, expected_line, layout=layout):
+            return ("prompt draft does not match wake line before Enter", False)
+        if self._human(lane):
+            return ("human active before Enter", False)
+        try:
+            in_mode, synchronized, input_off = self.tmux.pane_input_flags(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            return (f"pane input flags unavailable before Enter ({exc})", True)
+        if in_mode or input_off:
+            return ("pane in mode or input disabled before Enter", False)
+        if synchronized:
+            return ("pane synchronization enabled before Enter", False)
+        return None
+
+    @staticmethod
+    def _inbox_wake_line(unread: int, stamp: str, *, settled: int = 0, short: tuple[int, int] | None = None) -> str:
+        pending = []
+        if unread:
+            pending.append(f"{unread} unread Fleet Comms {'message' if unread == 1 else 'messages'}")
+        if settled:
+            pending.append(f"{settled} settled {'task' if settled == 1 else 'tasks'} not yet reported by seat-wait")
+        if short:
+            pending.append(f"{short[0]} live workers for a target of {short[1]}")
+        return (
+            f"{INBOX_WAKE_PREFIX} ({stamp}): {CTO_INBOX_RECIPIENT} has {', '.join(pending)}; "
+            f"drain your {CTO_INBOX_RECIPIENT} inbox, act on this work and re-arm seat-wait."
+        )
+
+    @staticmethod
+    def _reset_inbox_wake_streak(
+        wake: dict[str, Any],
+        *,
+        stamp: str,
+        unread: int | None,
+        idle: bool | None,
+        pane_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> None:
+        raw_count = wake.get("wake_count")
+        wake_count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
+        wake.update(
+            checked_at=stamp,
+            recipient=CTO_INBOX_RECIPIENT,
+            unread_count=unread,
+            idle=idle,
+            idle_with_unread_since=None,
+            idle_with_unread_ticks=0,
+            idle_with_work_ticks=0,
+            idle_since=None,
+            pane_id=pane_id,
+            agent_id=agent_id,
+            wake_count=wake_count,
+        )
+        wake.setdefault("last_wake_at", None)
+
+    def _lead_inbox_wake(
+        self,
+        lane: Lane,
+        st: dict[str, Any],
+        *,
+        text: str | None = None,
+        snap: PaneSnapshot | None = None,
+    ) -> None:
+        """Type one wake line into an idle lead Claude pane while CTO work waits (#3091 AC-02, #3179)."""
+        stamp = iso(self.now())
+        slot = st.get(lane.session)
+        if not isinstance(slot, dict):
+            slot = {}
+            st[lane.session] = slot
+        wake = slot.get("inbox_wake")
+        if not isinstance(wake, dict):
+            wake = {}
+            slot["inbox_wake"] = wake
+        prev_checked_at = wake.get("checked_at")
+
+        if self.wake_paused():
+            self.log(f"{lane.name} inbox-wake: the cto lane is paused or its pause is unreadable; no input")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=None, idle=None)
+            return
+        try:
+            unread = self.unread_count(CTO_INBOX_RECIPIENT)
+        except Exception as exc:  # fail closed: unknown inbox never wakes
+            self.log(f"{lane.name} inbox-wake: unread count error ({type(exc).__name__})")
+            unread = None
+        if type(unread) is not int or unread < 0:
+            self.log(f"{lane.name} inbox-wake: unread count unknown")
+            unread = None
+        work = self.seat_work()
+        wake.update(settled_count=work.settled, live_workers=work.live, worker_target=None)
+        if not unread and not work.settled and work.live is None:
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+            return
+
+        target = lane.target
+        if text is None or snap is None:
+            try:
+                present, _error = self.tmux.has_session(lane.session)
+                if not present:
+                    self.log(f"{lane.name} inbox-wake: tmux session {lane.session} missing (unread={unread})")
+                    self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                    return
+                if lane.restart_owner == "keeper":
+                    resolved = self.tmux.service_pane(lane.session)
+                    if resolved is None:
+                        self.log(
+                            f"{lane.name} inbox-wake: no unique live service pane in session {lane.session} "
+                            f"(unread={unread}); no input"
+                        )
+                        self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                        return
+                    target = resolved
+                text = self.tmux.capture(target)
+                snap = self.tmux.snapshot(target, AGENT_COMMANDS[lane.kind])
+            except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+                self.log(f"{lane.name} inbox-wake: telemetry unavailable ({exc}); no input")
+                self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                return
+
+        if snap.agent is None:
+            self.log(f"{lane.name} inbox-wake: no claude agent in session {lane.session} (unread={unread}); no input")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None, pane_id=snap.pane, agent_id=None)
+            return
+
+        try:
+            in_mode, _synchronized, input_off = self.tmux.pane_input_flags(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            self.log(f"{lane.name} inbox-wake: telemetry unavailable ({exc}); no input")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+            return
+        if in_mode or input_off:
+            state_reason = "in tmux mode" if in_mode else "input disabled"
+            self.log(f"{lane.name} inbox-wake: pane {state_reason} (unread={unread}); streak reset")
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            return
+
+        worker_target = self.tmux.worker_target(snap.agent)
+        wake["worker_target"] = worker_target
+        short = (
+            (work.live, worker_target)
+            if work.live is not None and worker_target is not None and work.live < worker_target
+            else None
+        )
+
+        if not self._claude_wake_idle(text):
+            self.log(f"{lane.name} inbox-wake: pane busy (unread={unread}); streak reset")
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            return
+
+        prev_checked_age = self._safe_seconds_since(prev_checked_at)
+        prev_since = wake.get("idle_with_unread_since")
+        prev_since_age = self._safe_seconds_since(prev_since)
+        raw_ticks = wake.get("idle_with_unread_ticks")
+        prev_ticks = raw_ticks if type(raw_ticks) is int and raw_ticks >= 1 else 0
+        watched = (
+            (wake.get("pane_id"), wake.get("agent_id")) == (snap.pane, snap.agent)
+            and prev_checked_age is not None
+            and 0 <= prev_checked_age <= INBOX_WAKE_STALE_TICK_SECONDS
+        )
+        consecutive = (
+            watched
+            and prev_ticks >= 1
+            and isinstance(prev_since, str)
+            and prev_since_age is not None
+            and prev_since_age >= 0
+        )
+        since = (prev_since if consecutive else stamp) if unread else None
+        ticks = (prev_ticks + 1 if consecutive else 1) if unread else 0
+        # A healthy seat-wait wakes the seat for fresh work itself, so work must outlast one tick.
+        raw_work_ticks = wake.get("idle_with_work_ticks") if watched else 0
+        prev_work_ticks = raw_work_ticks if type(raw_work_ticks) is int and raw_work_ticks > 0 else 0
+        work_ticks = prev_work_ticks + 1 if work.settled or short is not None else 0
+        idle_age = self._safe_seconds_since(wake.get("idle_since")) if watched else None
+        if idle_age is None or idle_age < 0:
+            wake["idle_since"], idle_age = stamp, 0.0
+        raw_count = wake.get("wake_count")
+        wake_count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
+        wake.update(
+            checked_at=stamp,
+            recipient=CTO_INBOX_RECIPIENT,
+            unread_count=unread,
+            idle=True,
+            idle_with_unread_since=since,
+            idle_with_unread_ticks=ticks,
+            idle_with_work_ticks=work_ticks,
+            pane_id=snap.pane,
+            agent_id=snap.agent,
+            wake_count=wake_count,
+        )
+        wake.setdefault("last_wake_at", None)
+
+        if not unread and not work_ticks:
+            return
+        if ticks < INBOX_WAKE_TICKS and not (
+            work_ticks >= INBOX_WAKE_TICKS and idle_age >= WORK_WAKE_IDLE_SECONDS
+        ):
+            self.log(
+                f"{lane.name} inbox-wake: idle {int(idle_age)}s with {unread} unread (tick {ticks}/{INBOX_WAKE_TICKS}), "
+                f"settled={work.settled}, live={work.live}, target={worker_target} "
+                f"(tick {work_ticks}/{INBOX_WAKE_TICKS}); waiting"
+            )
+            return
+
+        last_wake_at = wake.get("last_wake_at")
+        if last_wake_at is not None:
+            since_wake = self._safe_seconds_since(last_wake_at)
+            if since_wake is None:
+                self.log(f"{lane.name} inbox-wake: unreadable last_wake_at; no input")
+                return
+            if since_wake < INBOX_WAKE_COOLDOWN_SECONDS:
+                remaining = int(max(0, INBOX_WAKE_COOLDOWN_SECONDS - since_wake))
+                self.log(
+                    f"{lane.name} inbox-wake: idle with {unread} unread (tick {ticks}, since {since}); "
+                    f"cooldown active ({remaining}s left)"
+                )
+                return
+
+        if self._human(lane):
+            return
+
+        try:
+            if not self._unchanged(lane, snap, "inbox-wake", None, target=target):
+                self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                return
+            fresh_text = self.tmux.capture(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+            self.log(f"{lane.name} inbox-wake: re-check unavailable ({exc}); no input")
+            return
+        fresh_layout = self._claude_wake_idle_layout(fresh_text)
+        if fresh_layout is None:
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            self.log(f"{lane.name} inbox-wake: pane busy or prompt non-empty before wake; streak reset")
+            return
+        if self._human(lane):
+            return
+
+        try:
+            in_mode, synchronized, input_off = self.tmux.pane_input_flags(target)
+        except (TelemetryUnavailable, subprocess.SubprocessError, OSError) as exc:
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+            self.log(f"{lane.name} inbox-wake: pane input flags unavailable ({exc}); no input")
+            return
+        if in_mode or input_off:
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            self.log(f"{lane.name} inbox-wake: pane in mode or input disabled before wake; streak reset")
+            return
+        if synchronized:
+            self.log(f"{lane.name} inbox-wake: pane synchronization enabled before wake; deferring")
+            return
+
+        line = self._inbox_wake_line(unread or 0, stamp, settled=work.settled or 0, short=short)
+        withhold_info: list[tuple[str, bool]] = []
+
+        def _confirm_before_enter() -> str | None:
+            blocked = self._verify_wake_before_enter(lane, snap, target, line, layout=fresh_layout)
+            if blocked is not None:
+                withhold_info.append(blocked)
+                return blocked[0]
+            return None
+
+        try:
+            outcome = self.tmux.type_line(
+                target, line, before_enter=_confirm_before_enter, guard_pane_flags=True
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+            self.log(f"{lane.name} inbox-wake: send-keys failed ({type(exc).__name__}); will re-check next tick")
+            return
+        if outcome == "write_withheld":
+            try:
+                in_mode, synchronized, input_off = self.tmux.pane_input_flags(target)
+            except (TelemetryUnavailable, subprocess.SubprocessError, OSError):
+                self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
+                self.log(f"{lane.name} inbox-wake: literal write withheld and flags unreadable; streak reset")
+                return
+            if in_mode or input_off or not synchronized:
+                self._reset_inbox_wake_streak(
+                    wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+                )
+                self.log(f"{lane.name} inbox-wake: literal write withheld by tmux pane guard; streak reset")
+            else:
+                self.log(f"{lane.name} inbox-wake: literal write withheld (pane synchronization enabled); deferring")
+            return
+        if outcome == "write_failed":
+            self.log(f"{lane.name} inbox-wake: send-keys literal write returned non-zero; will retry next tick")
+            return
+        if outcome == "enter_withheld":
+            reason, unknown = (
+                withhold_info[0] if withhold_info else ("tmux pane guard withheld Enter", False)
+            )
+            self._reset_inbox_wake_streak(
+                wake,
+                stamp=stamp,
+                unread=unread,
+                idle=None if unknown else False,
+                pane_id=None if unknown else snap.pane,
+                agent_id=None if unknown else snap.agent,
+            )
+            self.log(f"{lane.name} inbox-wake: Enter withheld ({reason}); waiting for a clean prompt")
+            return
+        if outcome != "sent":
+            self._reset_inbox_wake_streak(
+                wake, stamp=stamp, unread=unread, idle=False, pane_id=snap.pane, agent_id=snap.agent
+            )
+            self.log(
+                f"{lane.name} inbox-wake: send-keys Enter failed after literal write; "
+                "input buffer may hold wake text, waiting for an empty prompt before retrying"
+            )
+            return
+
+        submitted_at = iso(self.now())
+        wake["last_wake_at"] = submitted_at
+        wake["wake_count"] = wake_count + 1
+        wake["last_wake_unread"] = unread
+        wake["idle_since"] = None  # the wake starts a turn, so idle time starts again after it
+        self.checkpoint(st)
+        self.log(
+            f"{lane.name} inbox-wake: typed wake line (unread={unread}, settled={work.settled}, live={work.live}, "
+            f"target={worker_target}, ticks={ticks}, since={since}, "
+            f"wakes={wake['wake_count']})"
+        )
 
     def _lead_missing_alert(self, lane: Lane, s: dict[str, Any], error: str) -> None:
         """Alert claude-cto once a lead lane's session is missing for 15 minutes, then hourly.
@@ -1586,6 +2294,76 @@ def comms_reader(db: Path | None, log: Callable[[str], None]) -> Callable[[str, 
     return handoff_posted
 
 
+def unread_reader(plane_root: Path | None, log: Callable[[str], None]) -> Callable[[str], int | None]:
+    """Read-only count of open unread Fleet Comms deliveries for ``recipient``, or None when unknown."""
+
+    def unread_count(recipient: str) -> int | None:
+        if plane_root is None:
+            return None
+        try:
+            from lu_machinery.fleet_comms.authority import pending_delivery_snapshot
+
+            snap = pending_delivery_snapshot(recipient, root=plane_root, limit=1)
+        except Exception as exc:
+            log(f"unread count error {type(exc).__name__}: {exc}")
+            return None
+        if snap.get("probe") != "ok":
+            log(f"unread count unknown ({snap.get('reason') or 'unknown'})")
+            return None
+        count = snap.get("count")
+        return count if type(count) is int and count >= 0 else None
+
+    return unread_count
+
+
+def seat_work_reader(plane_root: Path | None, log: Callable[[str], None]) -> Callable[[], SeatWork]:
+    """Count direct CTO tasks in the hot store, read-only.
+
+    ``seat-wait`` records each settled task it has returned to the seat; a settled
+    task missing from that record is still waiting for the seat. Without the
+    record (``seat-wait`` never ran here) the settled count is unknown.
+    """
+
+    def seat_work() -> SeatWork:
+        if plane_root is None:
+            return SeatWork()
+        try:
+            from lu_machinery.dispatcher import store
+            from lu_machinery.fleet_comms.seat_wait import _is_seat_worker, _worker_state_path, _WorkerWatcher
+
+            tasks = [task for task in store.strict_task_inventory(include_archive=False) if _is_seat_worker(task)]
+            live = sum(task.get("status") in store.ACTIVE for task in tasks)
+            # Read the record after the tasks: a report made in between is then never counted as waiting.
+            state_path = _worker_state_path(plane_root, CTO_INBOX_RECIPIENT, store.tasks_dir())
+            try:
+                raw = state_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                log("seat work: no seat-wait record; settled count unknown")
+                return SeatWork(live=live)
+            reported = {(task_id, nonce) for task_id, nonce in json_depth.loads(raw, max_depth=8)["reported"]}
+            # seat-wait never reports a task without a run nonce, so counting one would wake the seat forever.
+            settled = {_WorkerWatcher._task_key(task) for task in tasks if task.get("status") in store.TERMINAL}
+            return SeatWork(settled=len(settled - reported - {None}), live=live)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            # Unknown is never a reason to wake, and never stops the mail wake.
+            log(f"seat work unknown ({type(exc).__name__})")
+            return SeatWork()
+
+    return seat_work
+
+
+def cto_lane_paused() -> bool:
+    """Whether the operator's ``cto`` lane pause is active. An unreadable pause counts as active."""
+    from lu_machinery.host_context import HostContext, HostContextError, load_host_context
+    from lu_machinery.orchestration.cto_start_probe import pause_remaining
+
+    try:
+        ctx = load_host_context(role="state")
+        return isinstance(ctx, HostContext) and pause_remaining(ctx) > 0
+    except (HostContextError, OSError, ValueError):
+        return True
+
+
 def fleet_sender(identity: str, log: Callable[[str], None]) -> Callable[[str, str, str, str], None]:
     """Publish one guard message as ``identity``; ``kind`` is ``HANDOFF_REQUEST`` or ``ALERT``."""
 
@@ -1700,13 +2478,17 @@ def main(argv: list[str] | None = None) -> int:
             log("skipped: another tick holds the lock")
             return 0
         state = load_state(state_path)
+        db = comms_db(log)
         guard = Guard(
             registry=registry,
             repo_root=repo,
             tmux=Tmux(),
             log=log,
             send=fleet_sender(registry.guard_sender, log),
-            handoff_posted=comms_reader(comms_db(log), log),
+            handoff_posted=comms_reader(db, log),
+            unread_count=unread_reader(db.parent if db is not None else None, log),
+            seat_work=seat_work_reader(db.parent if db is not None else None, log),
+            wake_paused=cto_lane_paused,
             local=local,
             checkpoint=lambda current: save_state(state_path, current),
         )

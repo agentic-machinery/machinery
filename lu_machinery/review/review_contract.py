@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -1460,7 +1461,7 @@ _WORD_CHAR_RE = re.compile(r"\w")
 
 
 def _scrub_cli_flag_authorities(text: str) -> str:
-    """Replace ``--flag vesum`` / ``--flag=vesum`` CLI arguments with a space in linear time."""
+    """Blank ``--flag vesum`` / ``--flag=vesum`` CLI arguments in linear time, keeping every offset."""
     length = len(text)
     parts: list[str] = []
     last_end = 0
@@ -1484,7 +1485,7 @@ def _scrub_cli_flag_authorities(text: str) -> str:
                 name_end == length or not _WORD_CHAR_RE.match(text[name_end])
             ):
                 parts.append(text[last_end:start])
-                parts.append(" ")
+                parts.append(" " * (name_end - start))
                 last_end = name_end
                 break
     if last_end == 0:
@@ -1493,22 +1494,33 @@ def _scrub_cli_flag_authorities(text: str) -> str:
     return "".join(parts)
 
 
-def _has_ukrainian_gloss(text: str) -> bool:
-    """Whether ``text`` pairs a Cyrillic word with a gloss within a bounded local window."""
+def _ukrainian_gloss_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Spans pairing a Cyrillic word with a gloss within a bounded local window."""
     length = len(text)
     for match in _UKR_TOKEN_RE.finditer(text):
         start, end = match.span()
-        if _GLOSS_BEFORE_RE.search(text[max(0, start - _GLOSS_LEFT_WINDOW) : start]):
-            return True
-        if _GLOSS_AFTER_RE.search(text[end : min(length, end + _GLOSS_RIGHT_WINDOW)]):
-            return True
-    return False
+        window = max(0, start - _GLOSS_LEFT_WINDOW)
+        if before := _GLOSS_BEFORE_RE.search(text[window:start]):
+            yield window + before.start(), end
+        if after := _GLOSS_AFTER_RE.search(text[end : min(length, end + _GLOSS_RIGHT_WINDOW)]):
+            yield start, end + after.end()
+
+
+def _has_ukrainian_gloss(text: str) -> bool:
+    """Whether ``text`` pairs a Cyrillic word with a gloss within a bounded local window."""
+    return next(_ukrainian_gloss_spans(text), None) is not None
 
 
 def _has_cited_fact(text: str) -> bool:
     """Whether ``text`` names a source authority/tool/citation or pairs a Ukrainian word with a gloss."""
     scrubbed = _scrub_cli_flag_authorities(text)
     return bool(_cited_fact().search(scrubbed)) or _has_ukrainian_gloss(text)
+
+
+def _cited_fact_spans(text: str) -> list[tuple[int, int]]:
+    """Every source citation and word-gloss pairing in ``text``, by offset, in start order."""
+    scrubbed = _scrub_cli_flag_authorities(text)
+    return sorted([match.span() for match in _cited_fact().finditer(scrubbed)] + list(_ukrainian_gloss_spans(text)))
 
 
 @lru_cache(maxsize=1)
@@ -1531,13 +1543,99 @@ def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pa
     )
 
 
-def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
-    """Uncited pedagogy is free prose; cited facts must be extractive, never inferred."""
-    return [
-        clause.strip() for clause in text.split(";")
-        if clause.strip().casefold() not in {"", "none", "n/a", "no sources"}
-        and (sources or _has_cited_fact(clause))
-    ]
+# A claim unit in prose ends at a blank line or before a new list item (``- ``, ``* ``, ``(2) ``, ``3. ``).
+# Both start at a line break, and a sentence end starts at its stop, so each scan is linear.
+_UNIT_BREAK = re.compile(r"\n[ \t\r]*(?:\n[ \t\r\n]*|(?=(?:[-*\u2022]|\(?\d{1,3}[.)])[ \t]))")
+_SENTENCE_END = re.compile(r"[.!?][\"'»”’)\]]*[ \t\r\n]+")
+
+
+def _split_outside_citations(text: str, boundary: re.Pattern[str]) -> Iterator[str]:
+    """Split ``text`` after each ``boundary`` match that falls outside every citation and word-gloss span."""
+    spans = _cited_fact_spans(text)
+    covered = 0  # The furthest span end among spans starting before the current boundary.
+    index = 0
+    start = 0
+    for match in boundary.finditer(text):
+        while index < len(spans) and spans[index][0] < match.end():
+            covered = max(covered, spans[index][1])
+            index += 1
+        if covered > match.start():
+            continue
+        yield text[start:match.end()]
+        start = match.end()
+    yield text[start:]
+
+
+# A note on code, CI or tests starts its paragraph or list item with one of these labels (#3003).
+_NOTE_LABEL = re.compile(r"(?:Code|CI|Tests):[ \t]")
+# The bullet is escaped: with a literal U+2022 here the pinned Semgrep cannot parse this file.
+_LIST_MARKER = re.compile(r"[ \t\r\n]*(?:[-*\u2022]|\(?\d{1,3}[.)])[ \t]+")
+# Any Cyrillic letter, which every Ukrainian word token holds.
+_CYRILLIC_LETTER = re.compile(r"[\u0400-\u04ff]")
+
+
+def _unit_body(unit: str) -> str:
+    """A paragraph or list item without its leading list marker."""
+    marker = _LIST_MARKER.match(unit)
+    return unit[marker.end():] if marker else unit
+
+
+# The operational facts a note may state, and nothing else (#3003 review F8): counts of tests, asserts,
+# commits or files in a state, or the status of a code span, run, job, CI Gate, head or commit.
+_NOTE_SHA = r"`?[0-9a-f]{7,40}`?"
+_NOTE_COUNT = (
+    r"\d+(?:[ ](?:tests?|asserts?|assertions?|commits?|files?|lines?|checks?|jobs?|cases?|findings?))?"
+    r"[ ](?:passed|failed|skipped|errored|added|removed|changed|unchanged)"
+)
+_NOTE_SUBJECT = (
+    rf"(?:`[^`\s]+`|(?:[Mm]erge-group[ ])?(?:[Rr]un|[Jj]ob)[ ]\d+|(?:[Tt]he[ ])?CI(?:[ ]Gate)?"
+    rf"|(?:[Hh]ead|[Cc]ommit)[ ]{_NOTE_SHA})"
+)
+_NOTE_STATUS = r"(?:passed|failed|succeeded|is[ ](?:green|red|pending|unchanged)|was[ ](?:cancelled|added|removed|changed))"
+_NOTE_FACT = re.compile(rf"(?:{_NOTE_COUNT}|{_NOTE_SUBJECT}[ ]{_NOTE_STATUS})(?:[ ](?:on|at|since)[ ]{_NOTE_SHA})?")
+# Facts end at a period or semicolon, or are listed with commas and "and".
+_NOTE_FACT_END = re.compile(r"[.;](?:[ ]|\Z)|,[ ](?:and[ ])?|[ ]and[ ]")
+
+
+def _labelled_note(unit: str) -> bool:
+    """A note on code, CI or tests: it starts with a label, names no source term, holds no Ukrainian word, and
+    each of its sentences states one operational fact form (#3003 review F8). Other labelled text is prose.
+    """
+    body = _unit_body(unit).lstrip()
+    label = _NOTE_LABEL.match(body)
+    if label is None or _has_cited_fact(unit) or _CYRILLIC_LETTER.search(unit):
+        return False
+    facts = [fact for fact in _NOTE_FACT_END.split(" ".join(body[label.end():].split())) if fact]
+    return bool(facts) and all(_NOTE_FACT.fullmatch(fact) for fact in facts)
+
+
+def _cited_fact_clauses(text: str, *, sources: bool) -> list[tuple[str, tuple[str, ...]]]:
+    """Uncited pedagogy is free prose; cited facts must be extractive, never inferred.
+
+    Returns each cited clause with its claim parts. A ``sources`` value is a list of semicolon-separated
+    excerpts, each its own part. Other prose first drops each labelled note on code, CI or tests (#3003);
+    a semicolon clause that cites a source is then one claim whose parts are its paragraphs, list items
+    (without their markers) and sentences. Only these later splits avoid citations and word-gloss pairings.
+    """
+    def kept_part(part: str) -> bool:
+        return part.strip().casefold() not in {"", "none", "n/a", "no sources"}
+
+    if sources:
+        return [(clause.strip(), (clause.strip(),)) for clause in text.split(";") if kept_part(clause)]
+    kept = "".join(unit for unit in _split_outside_citations(text, _UNIT_BREAK) if not _labelled_note(unit))
+    groups = []
+    for clause in kept.split(";"):
+        if not _has_cited_fact(clause):
+            continue
+        parts = tuple(
+            part.strip()
+            for unit in _split_outside_citations(clause, _UNIT_BREAK)
+            for part in _split_outside_citations(_unit_body(unit), _SENTENCE_END)
+            if kept_part(part)
+        )
+        if parts:
+            groups.append((clause.strip(), parts))
+    return groups
 
 
 # A raw line break with the spaces and tabs around it (a wrapped line, JSON indentation) counts as one space.
@@ -1575,6 +1673,178 @@ class _ClaimMatcher:
             if re.search(pattern, haystack) is not None:
                 return True
         return False
+
+
+# A prose sentence that reports a Sources result in its own words (#3003). It is supported only when the
+# whole sentence parses as one or more of these tool segments and each segment's outcome holds in the
+# successful calls of that tool, read from each call's own JSON result. Anything else needs an excerpt.
+_RESULT_WORD = r"(?:[\u0400-\u04ff][\u0300\u0301]*)+(?:['’ʼ\-\u2010\u2011](?:[\u0400-\u04ff][\u0300\u0301]*)+)*"
+_RESULT_WORDS = rf"{_RESULT_WORD}(?:(?:,[ \t]+|,?[ \t]+and[ \t]+){_RESULT_WORD})*"
+_RESULT_TOOL = re.compile(r"\b(?:verify|query|search|inspect|check|translate|vet|get)_\w+")
+_RESULT_THEM = r"(?:any|all|each)[ \t]+of[ \t]+them"
+_RESULT_GRAMMAR = {
+    "verify_words": re.compile(rf"verify_words[ \t]+found[ \t]+(?P<words>{_RESULT_WORDS})"),
+    "check_russian_shadow": re.compile(
+        rf"check_russian_shadow[ \t]+returned[ \t]+no[ \t]+(?:Russian[ \t]+)?match(?:es)?[ \t]+for[ \t]+"
+        rf"(?:(?P<words>{_RESULT_WORDS})|(?P<them>{_RESULT_THEM}))"
+    ),
+    # The claim covers every check_text call and takes no scope: a phrase or quote after it needs an excerpt.
+    "check_text": re.compile(r"check_text[ \t]+returned[ \t]+no[ \t]+problems(?P<suspicions>[ \t]+or[ \t]+suspicions)?"),
+}
+_RESULT_SEGMENT_END = re.compile(r"(?:,[ \t]+and|,)[ \t]*\Z")
+
+
+def _result_word_key(word: str) -> str:
+    """One spelling of a Ukrainian word for lookup: no stress marks, NFC, one apostrophe, casefolded.
+
+    Stress marks are removed after decomposition: under NFC a stressed ``г`` or ``к`` composes into
+    another letter (U+0453, U+045C) that no longer carries a mark to remove.
+    """
+    folded = unicodedata.normalize("NFD", word).replace("\u0301", "").replace("\u0300", "")
+    return unicodedata.normalize("NFC", folded).replace("’", "'").replace("ʼ", "'").casefold()
+
+
+def _result_views(event: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
+    """The JSON objects of this one call that carry ``key``, at the top level or in its ``result``.
+
+    A relay event keeps the call's top-level JSON text blocks and ``structuredContent`` apart from the
+    flattened excerpts; a single text result is read as JSON once. A JSON string nested inside a result is
+    never read as another result.
+    """
+    views = event.get("structured")
+    if views is None:
+        text = event.get("result")
+        views = ()
+        if isinstance(text, str) and text.lstrip(" \t\r\n").startswith("{"):
+            try:
+                views = (json_depth.loads(text, max_depth=_JSON_MAX_DEPTH),)
+            except (ValueError, RecursionError):
+                views = ()
+    found = []
+    for view in views if isinstance(views, (list, tuple)) else ():
+        if not isinstance(view, Mapping):
+            continue
+        nested = view.get("result")
+        holder = view if key in view else nested if isinstance(nested, Mapping) and key in nested else None
+        if holder is not None:
+            found.append(holder)
+    return found
+
+
+def _result_segment_holds(
+    tool: str, match: re.Match[str], cited: list[str], calls: Sequence[Mapping[str, Any]],
+) -> bool:
+    groups = match.groupdict()
+    keys = [_result_word_key(word) for word in re.findall(_RESULT_WORD, groups.get("words") or "")]
+    if tool == "verify_words":
+        for key in keys:
+            outcomes = []
+            for call in calls:
+                for view in _result_views(call, "matches"):
+                    matches = view["matches"]
+                    # The result lists every word it checked; a provider stream can cut the arguments (review F15).
+                    args = _result_arguments(call.get("arguments"))
+                    fallback_words = args.get("words") if isinstance(args, Mapping) else None
+                    words = view.get("words", fallback_words)
+                    if not isinstance(matches, Mapping) or not isinstance(words, list) or not all(
+                        isinstance(word, str) for word in words
+                    ):
+                        return False
+                    asked = any(_result_word_key(word) == key for word in words)
+                    analyses = [value for name, value in matches.items() if _result_word_key(str(name)) == key]
+                    if analyses or asked:
+                        outcomes.append(any(isinstance(value, list) and value for value in analyses))
+            # Found by at least one call, and no call that checked it failed to find it.
+            if not outcomes or not all(outcomes):
+                return False
+        cited.extend(keys)
+        return bool(keys)
+    if tool == "check_russian_shadow":
+        if groups.get("them"):
+            keys = list(cited)
+        if not keys:
+            return False
+        for key in keys:
+            verdicts = [
+                view["matches_russian"]
+                for call in calls
+                if isinstance((args := _result_arguments(call.get("arguments"))), Mapping)
+                and isinstance(args.get("word"), str)
+                and _result_word_key(args["word"]) == key
+                for view in _result_views(call, "matches_russian")
+            ]
+            if not verdicts or any(verdict is not False for verdict in verdicts):
+                return False
+        cited.extend(key for key in keys if key not in cited)
+        return True
+    if tool == "check_text":
+        fields = ("problems", "suspicions") if groups.get("suspicions") else ("problems",)
+        checked = 0
+        for call in calls:
+            for field in fields:
+                views = _result_views(call, field)
+                if not views or any(view[field] != [] or not _check_text_count_zero(view, field) for view in views):
+                    return False
+            checked += 1
+        return checked > 0
+    return False
+
+
+def _check_text_count_zero(view: Mapping[str, Any], field: str) -> bool:
+    """Whether a check_text result's uncapped summary counts no ``field`` (#3003 review F13).
+
+    Sources caps problems and suspicions together, so an empty list alone can hide a counted finding; a result
+    without these counts cannot show its list is whole.
+    """
+    summary = view.get("summary")
+    if not isinstance(summary, Mapping):
+        return False
+    if field == "problems":
+        counts = summary.get("problems_per_check")
+        return isinstance(counts, Mapping) and all(type(count) is int and count == 0 for count in counts.values())
+    count = summary.get("suspicions_count")
+    return type(count) is int and count == 0
+
+
+def _tool_result_claim_supported(claim: str, events: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a sentence reporting Sources results in its own words holds in the captured results (#3003).
+
+    The sentence, already without its list marker, must consist only of known tool segments. Each segment is
+    checked against the successful captured calls of the tool it names.
+    """
+    # Composed, so a letter written with a combining mark (``ї`` as ``і`` and U+0308) reads as one letter.
+    text = re.sub(r"[.!]\Z", "", unicodedata.normalize("NFC", claim).strip())
+    starts = [name.start() for name in _RESULT_TOOL.finditer(text)]
+    if not starts or starts[0] != 0:
+        return False
+    cited: list[str] = []
+    for start, end in zip(starts, [*starts[1:], len(text)], strict=True):
+        segment = _RESULT_SEGMENT_END.sub("", text[start:end].rstrip()) if end < len(text) else text[start:end]
+        named = _RESULT_TOOL.match(segment)
+        tool = named.group(0) if named else ""
+        grammar = _RESULT_GRAMMAR.get(tool)
+        match = grammar.fullmatch(segment) if grammar else None
+        if match is None:
+            return False
+        calls = [
+            event for event in events
+            if event.get("tool") == tool
+            and event.get("status", "ok") == "ok"
+        ]
+        if not _result_segment_holds(tool, match, cited, calls):
+            return False
+    return True
+
+
+def _result_arguments(value: Any) -> Any:
+    """Decode JSON-text tool arguments (as AGY retains them) for result-form matching only (#3003 review F17, F20)."""
+    if isinstance(value, Mapping):
+        return value
+    if isinstance(value, str):
+        decoded = next(_json_text_block_object(value), None)
+        if decoded is not None:
+            return decoded
+    return value
 
 
 def _captured_output(value: Any) -> str | None:
@@ -1620,6 +1890,71 @@ def _json_text_block_values(text: str) -> Iterator[str]:
             yield value
 
 
+def _json_text_block_object(text: str) -> Iterator[dict[str, Any]]:
+    """A JSON text block that is one object, decoded once."""
+    if not text.lstrip(" \t\n\r").startswith("{"):
+        return
+    try:
+        decoded = json_depth.loads(text, max_depth=_JSON_MAX_DEPTH)
+    except (ValueError, RecursionError):
+        return
+    if isinstance(decoded, dict):
+        yield decoded
+
+
+# The structured result field of an MCP result: ``structuredContent`` as sent, ``structured_content`` in a
+# ``codex exec --json`` item (#3003 review F6).
+_STRUCTURED_KEYS = ("structuredContent", "structured_content")
+
+
+def _mcp_result_envelope(value: Any) -> bool:
+    """Whether a decoded object is a whole MCP call result rather than a tool's own JSON result."""
+    return isinstance(value, Mapping) and (
+        isinstance(value.get("content"), list) or any(isinstance(value.get(key), dict) for key in _STRUCTURED_KEYS)
+    )
+
+
+def _structured_result_views(value: Any, *, envelope_text: bool = True) -> tuple[dict[str, Any], ...]:
+    """A provider-reported call result's own JSON objects, for result forms (#3003).
+
+    That is an MCP result's structured content and its text blocks that are one JSON object, inside a Codex
+    rollout ``{"Ok": ...}`` envelope or not, or a result that is itself one JSON object or JSON text. A result
+    text that is a whole MCP result (AGY keeps one as text) is read as that result, once. A failed result has
+    none, and a JSON string nested inside a result is never decoded.
+    """
+    from lu_machinery.agent_runtime.tool_calls import tool_output_failed
+
+    if tool_output_failed(value) or (isinstance(value, Mapping) and "Err" in value):
+        return ()
+    if isinstance(value, Mapping) and set(value) == {"Ok"}:
+        return _structured_result_views(value["Ok"], envelope_text=envelope_text)
+
+    def text_views(text: str) -> list[dict[str, Any]]:
+        decoded = list(_json_text_block_object(text))
+        if envelope_text and len(decoded) == 1 and _mcp_result_envelope(decoded[0]):
+            return list(_structured_result_views(decoded[0], envelope_text=False))
+        return decoded
+
+    if isinstance(value, str):
+        return tuple(text_views(value))
+    if isinstance(value, Mapping) and not ({"content", *_STRUCTURED_KEYS} & set(value)):
+        return (dict(value),)
+    blocks = value.get("content") if isinstance(value, Mapping) else value
+    views: list[dict[str, Any]] = []
+    if isinstance(blocks, str):
+        views.extend(_json_text_block_object(blocks))
+    elif isinstance(blocks, list):
+        whole = len(blocks) == 1 and not isinstance(value, Mapping)
+        for block in blocks:
+            if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                views.extend(text_views(block["text"]) if whole else _json_text_block_object(block["text"]))
+    if isinstance(value, Mapping):
+        for key in _STRUCTURED_KEYS:
+            if isinstance(value.get(key), dict):
+                views.append(value[key])
+    return tuple(views)
+
+
 def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
     """Decode a hash-verified trace produced outside the reviewer boundary."""
     from lu_machinery.agent_runtime.tool_calls import tool_output_failed
@@ -1642,6 +1977,8 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
             raise ContractError("invalid retained Sources response")
         result = event["result"]
         texts: tuple[str, ...] = ()
+        # The call's own JSON objects, for tool-result claims; nested strings are never decoded as results.
+        views: list[dict[str, Any]] = []
         if not tool_output_failed(result):
             candidates: list[str] = []
             for block in result["content"]:
@@ -1652,13 +1989,16 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
                     text = block["text"]
                     candidates.append(text)
                     candidates.extend(_json_text_block_values(text))
+                    views.extend(_json_text_block_object(text))
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
                 candidates.append(json.dumps(structured, ensure_ascii=False, separators=(",", ":")))
                 candidates.extend(text for text in _structured_source_texts(structured) if text.strip())
+                views.append(structured)
             texts = tuple(dict.fromkeys(candidates))
         captured.append({
             "receipt_id": f"relay-{index}", "tool": event["tool"], "arguments": event["arguments"], "result": texts,
+            "structured": tuple(views),
         })
     return tuple(captured)
 
@@ -1696,7 +2036,19 @@ def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple
             "tool": params.get("ToolName"),
             "arguments": params.get("Arguments"),
             "result": None if failed else _captured_output(info.get("output")),
+            "structured": () if failed else _structured_result_views(info.get("output")),
         })
+    # ``codex exec --json`` reports one call as ``item.started`` and then ``item.completed`` with the same item
+    # id; only the completion is the call (#3003 review F9). A start that never completes stays, with no result.
+    def item_id(event: Mapping[str, Any]) -> str | None:
+        item = event.get("item")
+        return item["id"] if isinstance(item, dict) and isinstance(item.get("id"), str) else None
+
+    completed = {item_id(event) for event in events if event.get("type") == "item.completed"} - {None}
+    events = [
+        event for event in events
+        if event.get("type") not in {"item.started", "item.updated"} or item_id(event) not in completed
+    ]
     for index, call in enumerate(normalize_tool_calls(events)):
         name = call.get("name", "")
         if name.startswith(("mcp__sources__", "mcp_sources_")):
@@ -1705,6 +2057,7 @@ def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple
                 "tool": re.sub(r"^mcp(?:__sources__|_sources_)", "", name),
                 "arguments": call.get("arguments"),
                 "result": _captured_output(call.get("result")),
+                "structured": _structured_result_views(call["result"]) if "result" in call else (),
             })
     return tuple(captured)
 
@@ -1915,28 +2268,37 @@ def validate_item_claims(
 
         for path, text in leaves(row):
             claim_field = ".".join(path)
-            for claim in _cited_fact_clauses(text, sources=path[-1] == "sources"):
-                claims_total += 1
+            sources = path[-1] == "sources"
+            for clause, claims in _cited_fact_clauses(text, sources=sources):
+                claims_total += len(claims)
+                # A cited clause is supported as one excerpt, as on the base, or else part by part through the
+                # result forms only (#3003). An excerpt is never matched in parts, so a fragment cannot borrow
+                # the output of another word than the one its clause names.
                 if any(
                     isinstance(event.get("tool"), str)
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"
-                    and any(claim_matches(claim, text) for text in result_texts(event))
+                    and any(claim_matches(clause, text) for text in result_texts(event))
                     for event in candidates
                 ):
                     continue
-                unsupported = True
-                claims_unsupported += 1
-                dropped.append({
-                    "item_id": row.get("id"),
-                    "claim": {claim_field: claim},
-                    "reason": "claim_not_in_captured_output",
-                    "captured_event_ids": [event.get("receipt_id") for event in candidates],
-                    "uncaptured_event_ids": [
-                        event.get("receipt_id") for event in indexed.values()
-                        if not result_texts(event)
-                    ],
-                })
+                for claim in claims:
+                    # A ``sources`` excerpt stays literal. A result form is read from every captured call, never
+                    # only the receipts a reply cites, so a cited clean call cannot hide a contradicting one.
+                    if not sources and _tool_result_claim_supported(claim, list(indexed.values())):
+                        continue
+                    unsupported = True
+                    claims_unsupported += 1
+                    dropped.append({
+                        "item_id": row.get("id"),
+                        "claim": {claim_field: claim},
+                        "reason": "claim_not_in_captured_output",
+                        "captured_event_ids": [event.get("receipt_id") for event in candidates],
+                        "uncaptured_event_ids": [
+                            event.get("receipt_id") for event in indexed.values()
+                            if not result_texts(event)
+                        ],
+                    })
         return unsupported
 
     def _validate_claim(

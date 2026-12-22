@@ -1,23 +1,34 @@
-"""Reap proven-ended Claude session scratch; age never authorizes removal (#8783)."""
+"""Reap Claude session scratch that no session owns (#8783, #3080).
+
+A folder named after its session ID goes once that session is proven ended; age
+never authorizes it. Newer Claude versions name the folder ``s/<12 digits>``,
+which nothing ties to a session. Such a folder goes only when nothing was written
+to it for a week, no process names or holds it, and every running Claude started
+after its last write, so none of them can have been the one that filled it.
+Until then, or while some process cannot be checked, each report lists it with its size.
+"""
 
 from __future__ import annotations
 
 import argparse
 import errno
 import json
+import math
 import os
 import re
 import shutil
 import stat
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import psutil
 
 from lu_machinery.common import json_depth
+from lu_machinery.hygiene.tmp_sweep import HolderProbe, liveness_snapshot
 
 # Deepest JSON this module reads (json_depth): Claude session registry and rollover lease records.
 _JSON_MAX_DEPTH = 128
@@ -38,12 +49,22 @@ def _mod(*parts: str) -> str:
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _SESSION_RE = re.compile(r"(?<![a-zA-Z0-9-])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![a-zA-Z0-9-])", re.I)
+_NUMBERED_RE = re.compile(r"\d{12}")
+_NUMBERED_PATH_RE = re.compile(r"/claude-\d+/s/(\d{12})(?!\d)")
+NUMBERED_IDLE_S = 7 * 86400
+
+
+# (pid, path) of every file or folder a process holds, whether all processes could be read, and the probe's outcome.
+Holders = Callable[[Path], tuple[list[tuple[int, Path]], bool, HolderProbe]]
 
 
 @dataclass(frozen=True)
 class ProcessEvidence:
     live_sessions: frozenset[str] = frozenset()
     complete: bool = False
+    # Numbered folders some process names, and when the oldest running Claude started (0: unknown, inf: none runs).
+    live_folders: frozenset[str] = field(default=frozenset(), compare=False)
+    oldest_claude: float = field(default=0.0, compare=False)
 
 
 def _pid_domain() -> str:
@@ -161,6 +182,13 @@ def process_evidence() -> ProcessEvidence:
     """
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
     sessions, registered, complete = _registry_evidence(config / "sessions")
+    folders: set[str] = set()
+    oldest = math.inf
+    for pid in registered:  # proven live even when the scan below misses or does not recognize it
+        try:
+            oldest = min(oldest, psutil.Process(pid).create_time())
+        except (psutil.Error, OSError):
+            oldest = 0.0
     try:
         for process in psutil.process_iter():
             args: list[str] = []
@@ -178,9 +206,15 @@ def process_evidence() -> ProcessEvidence:
             except (psutil.Error, OSError):
                 if not is_claude:
                     continue
-            if is_claude and process.pid not in registered:
-                complete = False
+            if is_claude:
+                if process.pid not in registered:
+                    complete = False
+                try:
+                    oldest = min(oldest, process.create_time())
+                except (psutil.Error, OSError):
+                    oldest = 0.0
             sessions.update(match.lower() for value in args for match in _SESSION_RE.findall(value))
+            folders.update(match for value in args for match in _NUMBERED_PATH_RE.findall(value))
             # Optional positive matches cannot invalidate unrelated processes.
             for read in (
                 lambda process=process: process.environ().values(),
@@ -188,10 +222,13 @@ def process_evidence() -> ProcessEvidence:
                 lambda process=process: [item.path for item in process.open_files()],
             ):
                 with suppress(psutil.Error, OSError):
-                    sessions.update(match.lower() for value in read() for match in _SESSION_RE.findall(value))
+                    for value in read():
+                        sessions.update(match.lower() for match in _SESSION_RE.findall(value))
+                        folders.update(_NUMBERED_PATH_RE.findall(value))
     except (psutil.Error, OSError):
         complete = False
-    return ProcessEvidence(frozenset(sessions), complete)
+        oldest = 0.0
+    return ProcessEvidence(frozenset(sessions), complete, frozenset(folders), oldest)
 
 
 def _open_path(path: Path) -> int:
@@ -311,21 +348,29 @@ def _grant_owner_write(fd: int, depth: int = 0) -> None:
             os.close(child)
 
 
-def _tree_bytes(fd: int, depth: int = 0) -> int:
+def _tree_facts(fd: int, depth: int = 0) -> tuple[int, float]:
+    """Bytes of regular files, and when anything below was last written.
+
+    Reads do not count: a scanner that reads every file moves every atime. A
+    directory counts by its mtime alone, as the system temp cleaner moves its ctime.
+    """
     if depth >= 128:
         raise OSError(errno.ELOOP, "scratch tree exceeds traversal depth")
-    total = 0
+    total, used = 0, os.fstat(fd).st_mtime
     for name in os.listdir(fd):
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISREG(info.st_mode):
-            total += info.st_size
-        elif stat.S_ISDIR(info.st_mode):
+        if stat.S_ISDIR(info.st_mode):
             child = os.open(name, _DIR_FLAGS, dir_fd=fd)
             try:
-                total += _tree_bytes(child, depth + 1)
+                size, newest = _tree_facts(child, depth + 1)
             finally:
                 os.close(child)
-    return total
+            total, used = total + size, max(used, newest)
+            continue
+        used = max(used, info.st_mtime, info.st_ctime)
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+    return total, used
 
 
 def _reason(session: str, evidence: ProcessEvidence, confirmed: set[str]) -> str:
@@ -338,20 +383,36 @@ def _reason(session: str, evidence: ProcessEvidence, confirmed: set[str]) -> str
     return "process_gone"
 
 
+def _numbered_reason(folder: Path, used: float, evidence: ProcessEvidence, holders: Holders) -> str:
+    if folder.name in evidence.live_folders:
+        return "live_session"
+    if time.time() - used < NUMBERED_IDLE_S:
+        return "too_recent"
+    if used >= evidence.oldest_claude:
+        return "unknown_session"
+    # psutil lists no directory descriptors, so the temp sweep's own scan has the last word.
+    # This process holds the folder open itself while it looks.
+    references, complete, _probe = holders(folder)
+    if any(pid != os.getpid() and (ref == folder or folder in ref.parents) for pid, ref in references):
+        return "live_session"
+    return "idle_unowned" if complete else "holders_unknown"
+
+
 def sweep_sessions(
     root: Path | None = None,
     *,
     rollover_roots: Iterable[Path] = (),
     apply: bool = False,
     probe: Callable[[], ProcessEvidence] = process_evidence,
+    holders: Holders = liveness_snapshot,
 ) -> dict:
-    """Sweep root/session and root/project/session; keep unknown entries.
+    """Sweep root/session, root/project/session and root/s/<12 digits>; keep unknown entries.
 
     Reports use relative entries locally and counts/bytes in the public summary.
     Missing roots are empty; all other per-entry errors are recorded, never fatal.
     Recheck ownership immediately before apply. Never create roots or lock files.
     """
-    root = root or Path(f"/tmp/claude-{os.getuid()}")
+    root = Path(os.path.abspath(root or f"/tmp/claude-{os.getuid()}"))
     report: dict = {"mode": "apply" if apply else "dry-run", "entries": [], "summary": {}}
     rows = report["entries"]
     evidence = probe()
@@ -363,6 +424,7 @@ def sweep_sessions(
 
     def visit(parent_fd: int, name: str, relative: str, *, project: bool = False) -> None:
         row = {"entry": relative, "bytes": 0, "action": "kept", "reason": "unknown_entry"}
+        numbered = relative == f"s/{name}" and _NUMBERED_RE.fullmatch(name) is not None
         try:
             info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
@@ -379,11 +441,17 @@ def sweep_sessions(
                         for child in sorted(os.listdir(fd)):
                             visit(fd, child, f"{relative}/{child}", project=True)
                         return
-                    elif _SESSION_RE.fullmatch(name):
-                        row["bytes"] = _tree_bytes(fd)
-                        reason = _reason(name.lower(), evidence, confirmed)
-                        if apply and reason in {"confirmed_rollover", "process_gone"}:
-                            reason = _reason(name.lower(), probe(), confirmed)
+                    elif numbered or _SESSION_RE.fullmatch(name):
+                        row["bytes"], used = _tree_facts(fd)
+                        removable = {"idle_unowned"} if numbered else {"confirmed_rollover", "process_gone"}
+                        reason = (_numbered_reason(root / relative, used, evidence, holders) if numbered
+                                  else _reason(name.lower(), evidence, confirmed))
+                        if apply and reason in removable:
+                            fresh = probe()
+                            reason = (_numbered_reason(root / relative, _tree_facts(fd)[1], fresh, holders) if numbered
+                                      else _reason(name.lower(), fresh, confirmed))
+                            if numbered and reason in removable and _tree_facts(fd)[1] != used:
+                                reason = "too_recent"  # written and closed while the holder scan ran
                             current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                             held = os.fstat(fd)
                             if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
@@ -391,7 +459,7 @@ def sweep_sessions(
                             elif not shutil.rmtree.avoids_symlink_attacks:
                                 reason = "unsafe_platform"
                         row["reason"] = reason
-                        if reason in {"confirmed_rollover", "process_gone"}:
+                        if reason in removable:
                             row["action"] = "would_remove"
                             if apply:
                                 _grant_owner_write(fd)
@@ -437,18 +505,18 @@ def sweep_sessions(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Report and remove proven-ended Claude session scratch.\nUse at hygiene time; never use age as evidence of session death.",
+        description="Report and remove proven-ended Claude session scratch.\nUse at hygiene time. A numbered folder (s/<12 digits>) names no session: it goes after 7 days without a write,\nwhen no process names it and every running Claude started after its last write.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""Examples:
   .venv/bin/python -m {_mod('maintenance', 'claude_session_scratch')}
   .venv/bin/python -m {_mod('maintenance', 'claude_session_scratch')} --apply
 Outputs:
-  JSON counts/bytes on stdout; --apply deletes only proven-ended session directories.
+  JSON counts/bytes on stdout; --apply deletes only proven-ended or idle, unowned session directories.
   Live, unknown and symlink entries are kept. No report files are written.
 Exit codes:
   0 report complete; 1 per-entry errors (remaining entries still processed).
 Related:
-  #8783; {_mp('orchestration/scheduled_worktree_cleanup.py')}; thread_handoff.py
+  #8783, #3080; {_mp('orchestration/scheduled_worktree_cleanup.py')}; thread_handoff.py
 """,
     )
     parser.add_argument(

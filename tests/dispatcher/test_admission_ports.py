@@ -550,8 +550,8 @@ def test_headroom_stop_refuses_matching_models_only(headroom_box, capsys, monkey
     from lu_machinery.dispatcher import headroom
     from lu_machinery.fleet.claude_account_lane import no_claude_account
 
-    assert headroom_box.dispatch(model="claude-sonnet-5-5") == 2
-    assert "MODEL_HEADROOM: claude-sonnet-5-5" in capsys.readouterr().err
+    assert headroom_box.dispatch(model="claude-opus-5-5") == 2
+    assert "MODEL_HEADROOM: claude-opus-5-5" in capsys.readouterr().err
     assert headroom_box.dispatch(agent="codex", model=CURRENT_SOL) == 0
     # A Claude model on another route is outside the native plan cap.
     for model in ("claude-opus-5-5-high",):
@@ -595,6 +595,90 @@ def test_pause_lifts_by_itself_after_until(headroom_box):
     assert headroom_box.dispatch() == 0
 
 
+def _commit(repo):
+    for args in (("add", "uv.lock"), ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x")):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, timeout=10)
+
+
+def _helper_repo(box, monkeypatch):
+    """A public repository whose planned worktree does not exist yet and starts at its one commit."""
+    box.policy({})
+    repo = box.root / "repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text("version = 1\n")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=10)
+    _commit(repo)
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=10).strip()
+    monkeypatch.setattr(git, "resolve_repo", lambda *_a: (repo, {"key": "public", "github": "example/repo"}))
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (repo / "planned", "fixture", head))
+    return repo
+
+
+_HELPER_WRITE = ("--mode", "workspace-write", "--worktree", "--owned-path", "uv.lock")
+
+
+@pytest.mark.parametrize("model", ["claude-haiku-5-5", "haiku"])
+@pytest.mark.parametrize(("flags", "refusal"), [
+    pytest.param((), "MECHANICAL_TASK_REFUSED", id="untyped-read"),
+    pytest.param(_HELPER_WRITE, "MECHANICAL_TASK_REFUSED", id="untyped-implementation"),
+    pytest.param((*_HELPER_WRITE, "--research-task-family", "code", "--research-role", "implementation"),
+                 "MECHANICAL_TASK_REFUSED", id="generic-implementation"),
+    pytest.param((*_HELPER_WRITE, "--research-task-family", "bounded_implementation", "--research-role",
+                  "driver", "--verify-command", "true"), "BOUNDED_DRIVER_BRIEF_REFUSED", id="bounded-driving"),
+    pytest.param(("--research-role", "advisory"), "MECHANICAL_TASK_REFUSED", id="advisory"),
+    pytest.param((*_HELPER_WRITE, "--research-task-family", "routine_mechanical", "--research-role", "driver"),
+                 "MECHANICAL_TASK_REFUSED", id="driving"),
+    pytest.param(("--review-profile", "code", "--risk", "low"), "holds no review", id="review"),
+    pytest.param((*_HELPER_WRITE, "--research-task-family", "routine_mechanical", "--research-role", "implementation"),
+                 None, id="routine-mechanical"),
+    pytest.param(("--owned-path", "uv.lock", "--research-task-family", "routine_mechanical"), None,
+                 id="routine-mechanical-read"),
+    pytest.param(("--owned-path", "uv.lock", "--research-task-family", "mechanical_classification", "--research-role",
+                  "classification", "--verify-command", "true"), None, id="classification"),
+    pytest.param((*_HELPER_WRITE, "--research-task-family", "bounded_implementation", "--research-role",
+                  "implementation", "--verify-command", "true"), None, id="bounded-implementation"),
+    pytest.param(("--owned-path", "uv.lock", "--research-task-family", "readonly_recon", "--research-role", "recon",
+                  "--verify-command", "true"), None, id="recon"),
+])
+def test_dispatch_admits_haiku_for_typed_helper_work_only(headroom_box, monkeypatch, capsys, model, flags, refusal):
+    """#2643: dispatch launched Haiku for untyped work because the helper-only gate was never called there."""
+    _helper_repo(headroom_box, monkeypatch)
+    result = headroom_box.dispatch(*flags, "--dry-run", agent="claude", model=model)
+    output = capsys.readouterr()
+    assert result == (0 if refusal is None else 2), output.err
+    assert refusal is None or refusal in output.err
+    assert headroom_box.launches == [] or refusal is None
+
+
+def test_an_advisor_envelope_does_not_widen_what_haiku_may_do(headroom_box, monkeypatch, capsys):
+    """#2643 defect class: a valid envelope admits a helper-only model to an excluded role."""
+    from lu_machinery.dispatcher import checks
+
+    _helper_repo(headroom_box, monkeypatch)
+    envelope = SimpleNamespace(owned_paths=["uv.lock"], state_record=lambda *_a, **_k: {})
+    monkeypatch.setattr(checks.advisory, "load_envelope", lambda *_a, **_k: envelope)
+    flags = ("--owned-path", "uv.lock", "--research-task-family", "mechanical_classification", "--advisory-task", "envelope")
+    assert headroom_box.dispatch(*flags, "--research-role", "driver", "--dry-run", agent="claude", model="haiku") == 2
+    assert "MECHANICAL_TASK_REFUSED" in capsys.readouterr().err
+    assert headroom_box.dispatch(
+        *flags, "--research-role", "classification", "--dry-run", agent="claude", model="haiku") == 0
+
+
+def test_helper_content_is_read_from_the_commit_the_task_starts_at(headroom_box, monkeypatch, capsys):
+    """#2643 defect class: the gate reads the primary checkout while Haiku runs on another commit."""
+    repo = _helper_repo(headroom_box, monkeypatch)
+    (repo / "uv.lock").write_text("назва = 1\n")
+    _commit(repo)
+    start = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=10).strip()
+    subprocess.run(["git", "-C", str(repo), "reset", "-q", "--hard", "HEAD~1"], check=True, timeout=10)
+    flags = (*_HELPER_WRITE, "--research-task-family", "routine_mechanical", "--dry-run")
+    assert headroom_box.dispatch(*flags, agent="claude", model="haiku") == 0
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (repo / "planned", "fixture", start))
+    capsys.readouterr()
+    assert headroom_box.dispatch(*flags, agent="claude", model="haiku") == 2
+    assert "without Cyrillic" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("defect", [None, "missing_pair", "trial_pair", "input", "head", "role", "label", "write"])
 def test_trial_shadow_requires_qualified_matching_task(headroom_box, monkeypatch, capsys, defect):
     """Trial admission must reject unqualified or mismatched task evidence."""
@@ -609,7 +693,7 @@ def test_trial_shadow_requires_qualified_matching_task(headroom_box, monkeypatch
              "decided_by": "cto", "evidence": {"window_start": (now - timedelta(days=2)).isoformat(),
                  "window_end": (now - timedelta(days=1)).isoformat(), "dispatch_records": []}}
     (box.root / "model-roles.json").write_text(json.dumps({"bans": [], "trials": [entry]}))
-    qualified = {"task_id": "qualified", "run_nonce": "qualified-run", "model": "claude-sonnet-5-5",
+    qualified = {"task_id": "qualified", "run_nonce": "qualified-run", "model": "claude-opus-5-5",
                  "agent": "claude", "mode": "read-only", "research_role": "authoring", "status": "done",
                  "repository_id": "example/repo", "worktree_base_sha": "a" * 40,
                  "prompt_sha256": store.digest(b"Explain the result")}
@@ -720,7 +804,7 @@ def test_unpinned_dispatch_goes_to_the_pool_behind_pace_not_one_ahead_of_it(monk
     monkeypatch.setattr(admission, "default_account", lambda agent: ("a", "builtin"))
     monkeypatch.setattr(admission, "account_refusal", lambda agent, model, label, record: None)
 
-    args = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--prompt", "x"])
+    args = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--prompt", "x"])
     record = cli.choose_account(args, "claude")
 
     assert (record["chosen"], record["source"], record["reason"], args.claude_account) == ("b", "pace", "largest_deficit", "b")
@@ -731,7 +815,7 @@ def test_unpinned_dispatch_goes_to_the_pool_behind_pace_not_one_ahead_of_it(monk
     target = datetime.fromisoformat(budget["pools"]["claude:b"]["target_at"].replace("Z", "+00:00"))
     assert target == now + timedelta(hours=36)
 
-    pinned = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5",
+    pinned = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5",
                                             "--prompt", "x", "--claude-account", "a", "--account-reason", "owner order"])
     assert cli.choose_account(pinned, "claude") | {"schema": None} == {
         "schema": None, "agent": "claude", "chosen": "a", "source": "explicit", "reason": "owner order"}

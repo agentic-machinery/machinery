@@ -375,7 +375,13 @@ def resolve_repo(key: str | None = None) -> tuple[Path, dict]:
         return main_checkout_root(product_root()).resolve(), item
     if not item.get("local_name", "").strip():
         raise ValueError("repository registry entry requires a local name")
-    return (repos_root() / item["local_name"]).resolve(), item
+    sibling = repos_root() / item["local_name"]
+    if item.get("external"):
+        if sibling.is_symlink() or (sibling / ".git").is_symlink() or not (sibling / ".git").is_dir():
+            raise ValueError("external repository requires a primary sibling checkout")
+        if verification_origin(sibling) not in canonical_origins(item):
+            raise ValueError("external checkout origin does not match the registered repository")
+    return sibling.resolve(), item
 
 
 def publish_start(repo: Path, repository: dict, branch: str, task_id: str, *, label: str = "publish branch") -> tuple[str, str]:
@@ -1847,11 +1853,12 @@ def _require_public_push(tree: Path, remote: str, ref: str, commit: str) -> None
     """Refuse unless the public push gate would allow pushing ``commit`` to ``ref`` on ``remote``.
 
     Reuses ``git_push.scan_push`` (the pre-push message scan) and ``lint_opsec_leaks.py
-    --commit-range`` (the pre-push gate's blob scan). Any refusal or any failure to run either
+    --commit-range`` (the pre-push gate's blob scan). A registered private repository reached on the route
+    ``scan_push`` trusts needs neither: nothing public is sent. Any refusal or any failure to run either
     scan raises ``_Kept`` and does not push. The detail is a fixed phrase.
     """
     from lu_machinery.opsec import git_push
-    from lu_machinery.opsec.prepublish import OVERRIDE, PublishBlocked
+    from lu_machinery.opsec.prepublish import OVERRIDE, PublishBlocked, is_private
 
     def refuse() -> None:
         raise _Kept("opsec_refused", OPSEC_REFUSAL_DETAIL)
@@ -1875,6 +1882,9 @@ def _require_public_push(tree: Path, remote: str, ref: str, commit: str) -> None
         try:
             with git_push.deadline(git_push.scan_timeout(environment)):
                 git_push.scan_push([remote, remote], line, environment)
+                if (GIT_BINARY and is_private(git_push.destination(remote))
+                        and git_push.trusted_route(git_push.Repository(GIT_BINARY, environment), remote, remote)):
+                    return
         except PublishBlocked:
             refuse()
         except git_push.ScanTimeout:

@@ -361,7 +361,7 @@ def forecast_pool(
     cto_res = _number(row.get("cto_reserve_pct")) or 0.0
     cfg_owner = _number((pool_cfg or {}).get("owner_reserve_pct"))
     owner_res = cfg_owner if cfg_owner is not None else (_number(row.get("owner_reserve_pct")) or 0.0)
-    floor_pct = max(MIN_FLOOR_PCT, cto_res, owner_res)
+    floor_pct = subscriptions.protected_balance(row, owner_res)
     remaining, spendable = max(0.0, 100.0 - used), max(0.0, max(0.0, 100.0 - used) - floor_pct)
     wb = _number(row.get("burn_pct_per_hour"))
     wb = wb if wb is not None and wb >= 0 else None
@@ -596,6 +596,19 @@ def tick(
             if not dry_run:
                 _write_json(resolved_state, "account_watch_state.json", state)
             return report
+
+        if enabled and config and config.get("pacing") and not dry_run:
+            from lu_machinery.common.task_store_paths import tasks_dir
+            from lu_machinery.dispatcher.allowance_pacing import observe
+
+            try:
+                for pool, nonce, task in observe(tasks_dir(), budget, now, config):
+                    note(state, f"pace:{pool}:{nonce}", "pacing_handoff", pool, [task],
+                         f"Account watch: {pool} may exhaust before reset. Save a handoff now.")
+            except (OSError, ValueError, RuntimeError, OverflowError):
+                report["snapshot_error"] = "pacing_ledger_fault"
+                note(state, f"ledger:{now:%Y-%m-%d}", "ledger_fault", "snapshot", ["claude-cto"],
+                     "Account watch: pacing ledger unavailable. Check admission before launching more work.")
 
         queue, sub_cfg, queue_changed, last_forecasts = load_queue(resolved_state), (config or {}).get("subscription_pools") or {}, False, {}
         today = f"{now:%Y-%m-%d}"

@@ -525,7 +525,7 @@ def test_planning_scorecard_includes_agy_gemini_b_when_configured(monkeypatch):
 
 
 def _review(tasks: Path, task_id: str, correctness: str, priorities: list[str], **fields) -> None:
-    _record(tasks, task_id, **{"mode": "read-only", "agent": "claude", "model": "opus",
+    _record(tasks, task_id, **{"mode": "read-only", "agent": "claude", "model": "claude-opus-5-5",
                                "resolved_model": "claude-opus-5-5", "resolved_model_known": True,
                                "review_profile": "code", "review_risk": "medium", **fields})
     findings = [{"id": f"F{i}", "priority": p, "body": f"finding body {i}"} for i, p in enumerate(priorities)]
@@ -1471,12 +1471,12 @@ def test_model_version_and_effort_are_never_collapsed_or_defaulted(tmp_path, mon
         "flash-medium": dict(agent="agy", model="gemini-3.8-flash-medium", effort=None),
         "flash-id": dict(agent="agy", model="gemini-3.8-flash-high", effort=None),
         "bare-alias": dict(agent="claude", model="opus", effort=None),
-        "observed": dict(agent="claude", model="opus", effort="xhigh", resolved_model="claude-opus-5-5",
+        "observed": dict(agent="claude", model="opus", effort="xhigh", resolved_model="claude-opus-5-6",
                          resolved_model_known=True),
         "unobserved": dict(agent="claude", model="opus", effort="high", resolved_model="claude-sonnet-5-5",
                            resolved_model_known=False),
         "context": dict(agent="claude", model="claude-opus-5-5[1m]", effort="not-exposed"),
-        "unknown-version": dict(agent="claude", model="claude-opus-5-6", effort="High"),
+        "unknown-version": dict(agent="claude", model="claude-opus-5-7", effort="High"),
         "free-effort": dict(agent="codex", model="gpt-6.1-sol", effort="request-0", research_task_family="docs"),
         "cursor-display": dict(agent="cursor", model="Grok 4.7 256K High", resolved_model="Grok 4.7 256K High",
                                resolved_model_known=True, effort=None),
@@ -1555,10 +1555,10 @@ def test_model_version_and_effort_are_never_collapsed_or_defaulted(tmp_path, mon
         "flash-medium": ("gemini-3.8-flash-high", "medium"),
         "flash-id": ("gemini-3.8-flash-high", "unset"),
         "bare-alias": ("opus", "unset"),
-        "observed": ("claude-opus-5-5", "xhigh"),
+        "observed": ("claude-opus-5-6", "xhigh"),
         "unobserved": ("opus", "high"),
         "context": ("claude-opus-5-5", "not-exposed"),
-        "unknown-version": ("claude-opus-5-6", "high"),
+        "unknown-version": ("claude-opus-5-7", "high"),
         "free-effort": ("gpt-6.1-sol", "request-0"),
         "cursor-display": ("grok-4.7", "unset"),
         "cursor-fast": ("unknown", "unset"),
@@ -1591,8 +1591,8 @@ def test_model_version_and_effort_are_never_collapsed_or_defaulted(tmp_path, mon
     assert [(e["effort"], e["tasks"]) for e in flash["by_effort"]] == [("medium", 1), ("unknown", 1)]
     assert {(r["model"], e["effort"]) for r in window["models"] for e in r["by_effort"]} == {
         ("grok-4.7", "high"), ("grok-4.7", "unknown"), ("gemini-3.8-flash-high", "medium"),
-        ("gemini-3.8-flash-high", "unknown"), ("opus", "unknown"), ("claude-opus-5-5", "xhigh"),
-        ("opus", "high"), ("claude-opus-5-5", "unknown"), ("claude-opus-5-6", "high"),
+        ("gemini-3.8-flash-high", "unknown"), ("opus", "unknown"), ("claude-opus-5-6", "xhigh"),
+        ("opus", "high"), ("claude-opus-5-5", "unknown"), ("claude-opus-5-7", "high"),
         ("gpt-6.1-sol", "unknown"), ("unknown", "unknown"), ("unrecognized", "unknown"),
         ("gemini-4-hydrogen", "unknown"), ("gemini-4-neon", "medium"), ("gemini-4-neon", "unknown"),
         ("claude-sonnet-4.6-thinking", "unknown"), ("sonnet", "unknown"), ("composer-2.5", "unknown"),
@@ -1618,7 +1618,7 @@ def test_model_version_and_effort_are_never_collapsed_or_defaulted(tmp_path, mon
     metrics = snapshot["metrics"]["windows"]["all"]
     exported = {(r["model"], e["effort"]) for r in metrics["models"] for e in r["by_effort"]}
     assert ("gpt-6.1-sol", "unknown") in exported and ("other", "high") in exported
-    assert not {"request-0", "claude-opus-5-6"} & {value for pair in exported for value in pair}
+    assert not {"request-0", "claude-opus-5-7"} & {value for pair in exported for value in pair}
     page = stats.page_window(snapshot["windows"]["all"])
     dropped = ("by_class", "tokens", "fresh_input_tokens_per_landed", "output_tokens_per_landed",
                "unparsed_samples")
@@ -1930,7 +1930,7 @@ def test_aliases_map_to_the_model_they_ran_only_when_unambiguous(tmp_path):
     """Defect class: a harness alias shown as a separate model, mapped to a version it may not have run, or a
     routed catalog model missing from the page because it ran nothing in the window."""
     batch_state, tasks = _state(tmp_path)
-    _record(tasks, "opus-observed", agent="claude", model="claude-opus-5-5", finished_at=_at(3))
+    _record(tasks, "opus-observed", agent="claude", model="claude-opus-5-6", finished_at=_at(3))
     _record(tasks, "opus-alias", agent="claude", model="opus", finished_at=_at(2))
     _record(tasks, "sonnet-alias-early", agent="claude", model="sonnet", finished_at=_at(5))
     _record(tasks, "sonnet-observed", agent="claude", model="claude-sonnet-5-5", finished_at=_at(3))
@@ -1945,14 +1945,14 @@ def test_aliases_map_to_the_model_they_ran_only_when_unambiguous(tmp_path):
 
     seen = {(r["model"], r["role"]): (r["identity"], r["tasks"]) for r in window["models"]}
     assert seen == {
-        ("claude-opus-5-5", "write"): ("catalog", 2), ("claude-opus-5-5", "review"): ("catalog", 1),
+        ("claude-opus-5-6", "write"): ("catalog", 2), ("claude-opus-5-6", "review"): ("catalog", 1),
         ("claude-sonnet-5-5", "write"): ("catalog", 1), ("sonnet", "write"): ("alias", 1),
         ("auto", "write"): ("harness_choice", 1), ("unknown", "write"): ("unreported", 1),
         ("gemini-4-hydrogen", "write"): ("catalog", 1),
     }
-    assert [(a["model"], a["identity"]) for a in window["authors"]] == [("claude-opus-5-5", "catalog")]
+    assert [(a["model"], a["identity"]) for a in window["authors"]] == [("claude-opus-5-6", "catalog")]
     idle = window["idle_catalog_models"]
-    assert idle and not {"gemini-4-hydrogen", "claude-opus-5-5"} & set(idle)
+    assert idle and not {"gemini-4-hydrogen", "claude-opus-5-6"} & set(idle)
     assert all(stats.identity(model) == "catalog" for model in idle)
 
 
@@ -2088,7 +2088,7 @@ def test_pinned_astra_rows_counted_separately(tmp_path, monkeypatch):
 
 def _findings_review(tasks: Path, task_id: str, correctness: str, findings: list[tuple[str, str]], **fields) -> None:
     """A review of record whose reply is a ``code-review-findings.v1`` object with (priority, path) findings."""
-    _record(tasks, task_id, **{"mode": "read-only", "agent": "claude", "model": "opus",
+    _record(tasks, task_id, **{"mode": "read-only", "agent": "claude", "model": "claude-opus-5-5",
                                "resolved_model": "claude-opus-5-5", "resolved_model_known": True,
                                "review_profile": "code", "review_risk": "medium", "repo": "machinery",
                                "review_author_model": "grok-4.7", **fields})

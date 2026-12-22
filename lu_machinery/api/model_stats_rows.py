@@ -1849,7 +1849,35 @@ _FINDING_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _OUTCOME_LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _GIT_HEAD_SHA = re.compile(r"[0-9a-f]{40}\Z")
 _OUTCOME_REVIEWER_MODEL = "reviewer_model"
+_OUTCOME_FINDING_CLASS = "finding_class"
+# Canonical slug for optional review-to-lint defect-class tags on finding-outcome label rows.
+_FINDING_CLASS_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
 _OUTCOME_RUN_KEYS = frozenset({"head", "started_at"})
+
+
+def valid_finding_class(value: object) -> bool:
+    """Whether ``value`` is a valid ``finding_class`` slug (``^[a-z0-9][a-z0-9_-]{1,63}$``)."""
+    return isinstance(value, str) and _FINDING_CLASS_RE.fullmatch(value) is not None
+
+
+class FindingOutcomeLabel(tuple[str, str, datetime]):
+    """3-tuple ``(reviewer_model, label, recorded_at)`` preserving optional ``finding_class`` metadata."""
+
+    finding_class: str | None
+
+    def __new__(
+        cls,
+        reviewer_model: str,
+        label: str,
+        recorded_at: datetime,
+        finding_class: str | None = None,
+    ) -> FindingOutcomeLabel:
+        self = super().__new__(cls, (reviewer_model, label, recorded_at))
+        self.finding_class = finding_class
+        return self
+
+    def __getnewargs__(self) -> tuple[str, str, datetime, str | None]:
+        return (self[0], self[1], self[2], self.finding_class)
 _VERDICT_OUTCOME_FIELDS = frozenset({"schema", "kind", "task_id", "repository", "pr", "head", "started_at",
                                      "recorded_at"})
 _OUTCOME_KEYS = {
@@ -1883,7 +1911,9 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
         if not (expected <= entry.keys() <= (expected | {_OUTCOME_REVIEWER_MODEL})):
             return False
     else:
-        optional = _OUTCOME_RUN_KEYS | ({_OUTCOME_REVIEWER_MODEL} if kind == "label" else frozenset())
+        optional = _OUTCOME_RUN_KEYS | (
+            {_OUTCOME_REVIEWER_MODEL, _OUTCOME_FINDING_CLASS} if kind == "label" else frozenset()
+        )
         if not (expected <= entry.keys() <= (expected | optional)):
             return False
     has_head, has_started = "head" in entry, "started_at" in entry
@@ -1900,6 +1930,8 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
         reviewer = entry[_OUTCOME_REVIEWER_MODEL]
         if not isinstance(reviewer, str) or not reviewer or model_label(reviewer, "") != reviewer or reviewer == "unknown":
             return False
+    if _OUTCOME_FINDING_CLASS in entry and not valid_finding_class(entry[_OUTCOME_FINDING_CLASS]):
+        return False
     pr, repository = entry["pr"], entry["repository"]
     if not (entry["schema"] == OUTCOME_SCHEMA and valid_task_id(entry["task_id"])
             and isinstance(repository, str) and REPOSITORY_SLUG.fullmatch(repository) is not None
@@ -1936,13 +1968,14 @@ def finding_outcome(*, kind: str, task_id: str, repository: str, pr: int, findin
                     head: str | None = None, started_at: str | None = None, reviewer_model: str | None = None,
                     label: str | None = None, evidence: str | None = None, recorded_by: str | None = None,
                     contested_by: str | None = None, outcome: str | None = None,
-                    resolved_by: str | None = None, resolved_head: str | None = None) -> dict[str, Any]:
+                    resolved_by: str | None = None, resolved_head: str | None = None,
+                    finding_class: str | None = None) -> dict[str, Any]:
     """One outcome-ledger line: the author's ``label`` for one blocking finding of the published review ``task_id``
-    (carrying ``head``, ``started_at``, and ``reviewer_model`` at write time), a later review's ``contest`` of that
-    label (carrying the target run's ``head`` and ``started_at``), or a later approving verdict's diff-based
-    ``resolution`` (``confirmed`` or ``refuted``). The evidence line is kept only as its SHA-256: the text stays in
-    the PR and the delta brief. Raises ValueError when a field has the wrong shape, so a malformed line is never
-    written."""
+    (carrying ``head``, ``started_at``, and ``reviewer_model`` at write time, plus optional ``finding_class``), a
+    later review's ``contest`` of that label (carrying the target run's ``head`` and ``started_at``), or a later
+    approving verdict's diff-based ``resolution`` (``confirmed`` or ``refuted``). The evidence line is kept only as
+    its SHA-256: the text stays in the PR and the delta brief. Raises ValueError when a field has the wrong shape,
+    so a malformed line is never written."""
     entry: dict[str, Any] = {"schema": OUTCOME_SCHEMA, "kind": kind, "task_id": task_id, "repository": repository,
                              "pr": pr, "finding_id": finding_id, "head": head, "started_at": started_at,
                              "recorded_at": recorded_at}
@@ -1951,14 +1984,20 @@ def finding_outcome(*, kind: str, task_id: str, repository: str, pr: int, findin
             raise ValueError("finding outcome field has the wrong shape")
         entry.update(reviewer_model=reviewer_model, label=label, recorded_by=recorded_by,
                      evidence_sha256=None if evidence is None else hashlib.sha256(evidence.encode()).hexdigest())
+        if finding_class is not None:
+            if not valid_finding_class(finding_class):
+                raise ValueError(
+                    f"finding outcome field has the wrong shape: finding_class must match {_FINDING_CLASS_RE.pattern}"
+                )
+            entry[_OUTCOME_FINDING_CLASS] = finding_class
     elif kind == "resolution":
-        if any(value is not None for value in (label, evidence, recorded_by, contested_by)):
+        if any(value is not None for value in (label, evidence, recorded_by, contested_by, finding_class)):
             raise ValueError("finding outcome field has the wrong shape")
         entry.update(reviewer_model=reviewer_model, outcome=outcome, resolved_by=resolved_by,
                      resolved_head=resolved_head)
     else:
         if any(value is not None for value in (reviewer_model, label, evidence, recorded_by, outcome,
-                                               resolved_by, resolved_head)):
+                                               resolved_by, resolved_head, finding_class)):
             raise ValueError("finding outcome field has the wrong shape")
         entry["contested_by"] = contested_by
     if not _outcome_ok(entry, require_run_binding=True):
@@ -2044,7 +2083,7 @@ def _outcome_lines(path: Path, counts: Counter[str]) -> list[dict[str, Any]]:
 
 
 class OutcomeConflict(ValueError):
-    """The finding already has another label: a finding takes one label."""
+    """The finding already has another label, or a different or absent ``finding_class`` than requested."""
 
 
 def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str, Any]],
@@ -2052,8 +2091,9 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
     """Append, under ``rows.lock``, each entry the outcome ledger does not hold yet; the count added.
 
     A label line is one per (review task, repository, PR, finding, head, started_at), the repository by its identity
-    across a transfer: the same label again adds nothing and keeps the first line and its evidence, and another label
-    raises OutcomeConflict before anything is written. A label that release 0.1.84 does not admit also appends an
+    across a transfer: the same label again adds nothing and keeps the first line and its evidence (omitting
+    ``finding_class`` on a retry is a no-op), while another label — or the same label with an added or different
+    ``finding_class`` — raises OutcomeConflict before anything is written. A label that release 0.1.84 does not admit also appends an
     occupying line bound to that same head and start, with no reviewer. That writer then refuses a different label
     for the run and attributes none; the line is not an outcome. An unbound line would share one legacy key across
     runs, so a later run of the same finding would not be protected.
@@ -2112,6 +2152,18 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
             if held is not None and snapshot["kind"] == "label" and held["label"] != snapshot["label"]:
                 raise OutcomeConflict(
                     f"finding {snapshot['finding_id']} of {snapshot['task_id']} is already labelled {held['label']}")
+            if (
+                held is not None
+                and snapshot["kind"] == "label"
+                and held["label"] == snapshot["label"]
+                and _OUTCOME_FINDING_CLASS in snapshot
+                and held.get(_OUTCOME_FINDING_CLASS) != snapshot[_OUTCOME_FINDING_CLASS]
+            ):
+                stored = held.get(_OUTCOME_FINDING_CLASS)
+                raise OutcomeConflict(
+                    f"finding {snapshot['finding_id']} of {snapshot['task_id']} is already labelled {held['label']} "
+                    + (f"with finding_class {stored}" if stored else "without a finding_class")
+                )
             if held is not None and snapshot["kind"] == "verdict_label" and held["label"] != snapshot["label"]:
                 raise OutcomeConflict(f"verdict of {snapshot['task_id']} is already labelled {held['label']}")
             if (held is not None and snapshot["kind"] == "verdict_requirement"
@@ -2274,7 +2326,9 @@ def read_finding_outcomes(batch_state_dir: Path) -> tuple[
                 else:
                     held = labels.get(finding_key)
                     if held is None:
-                        labels[finding_key] = (model_id(reviewer), entry["label"], moment)
+                        labels[finding_key] = FindingOutcomeLabel(
+                            model_id(reviewer), entry["label"], moment, entry.get(_OUTCOME_FINDING_CLASS),
+                        )
                     elif held[1] != entry["label"]:
                         counts["conflicting_labels"] += 1
             elif entry["kind"] == "resolution":
@@ -2292,6 +2346,47 @@ def read_finding_outcomes(batch_state_dir: Path) -> tuple[
                 if previous is None or moment < previous:
                     contests[finding_key] = moment
     return labels, contests, counts
+
+
+def read_finding_class_entries(batch_state_dir: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
+    """Read attributed, run-bound ``kind == 'label'`` rows carrying ``finding_class``.
+
+    Deduplicates by finding key ``(task_id, repository_identity, pr, finding_id, head, started_at)`` so
+    the first recorded label (including unknown-label holds) matches ``read_finding_outcomes``. Preserves
+    the recorded ``repository`` slug for reporting. Never touches the model catalog. Raises
+    ``FleetRepoError`` when the fleet repository registry cannot be read.
+    """
+    counts: Counter[str] = Counter()
+    seen: set[OutcomeFindingKey] = set()
+    entries: list[dict[str, Any]] = []
+    identity = _identity_per_read()
+    for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
+        if entry["kind"] != "label":
+            continue
+        if entry.get(_OUTCOME_REVIEWER_MODEL) is None or "head" not in entry:
+            counts["unattributed_labels"] += 1
+            continue
+        repo_id = identity(entry["repository"])
+        finding_key: OutcomeFindingKey = (
+            entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
+            entry["head"], cast(datetime, timestamp(entry["started_at"])),
+        )
+        if finding_key in seen:
+            continue
+        seen.add(finding_key)
+        finding_class = entry.get(_OUTCOME_FINDING_CLASS)
+        if finding_class is None or entry["label"] not in FINDING_OUTCOME_LABELS:
+            continue
+        entries.append({
+            "repository": entry["repository"],
+            "repo_id": repo_id,
+            "pr": entry["pr"],
+            "finding_id": entry["finding_id"],
+            "label": entry["label"],
+            "finding_class": finding_class,
+            "recorded_at": cast(datetime, timestamp(entry["recorded_at"])),
+        })
+    return entries, counts
 
 
 def read_finding_resolutions(batch_state_dir: Path) -> tuple[dict[OutcomeFindingKey, dict[str, Any]], Counter[str]]:

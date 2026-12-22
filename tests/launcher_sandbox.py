@@ -80,7 +80,7 @@ LAUNCHER_TEST_FILES = (
 
 
 SEAT_CONTAMINATION = {
-    "LAUNCHER_MODEL": "claude-sonnet-5-5",
+    "LAUNCHER_MODEL": "claude-fable-5-1",
     "LAUNCHER_EFFORT": "medium",
     "LAUNCHER_DRY_RUN": "0",
     "LAUNCHER_SEAT_SENTINEL": "polluted-parent",

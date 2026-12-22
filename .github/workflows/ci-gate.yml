@@ -337,12 +337,55 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The ratchet's shrink check reads the baseline at HEAD^ as well as
+          # HEAD and origin/main, and skips a ref it cannot read.
+          fetch-depth: 2
 
       - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
         id: python
         with:
           uv-version: ${{ env.UV_VERSION }}
           uv-sha256: ${{ env.UV_LINUX_X86_64_SHA256 }}
+
+      - name: Fetch origin/main for the shrink check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::GH_TOKEN is empty; refusing unauthenticated fetch"
+            exit 1
+          fi
+          basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          if [ -z "$basic" ]; then
+            echo "::error::Failed to encode GH_TOKEN for git fetch"
+            exit 1
+          fi
+          # No --depth: on a push to main the checkout is the main tip, and a
+          # depth-1 fetch of it would move the shallow boundary to HEAD and
+          # drop HEAD^. Scope the token to this one fetch via GIT_CONFIG_*
+          # (never persisted to disk or passed in argv).
+          echo "Fetching origin/main authenticated via host-scoped http.extraheader."
+          GIT_TERMINAL_PROMPT=0 \
+          GIT_CONFIG_COUNT=2 \
+          GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+          GIT_CONFIG_VALUE_0='' \
+          GIT_CONFIG_KEY_1=http.https://github.com/.extraheader \
+          GIT_CONFIG_VALUE_1="AUTHORIZATION: basic ${basic}" \
+            git fetch --no-tags --no-recurse-submodules origin \
+              +refs/heads/main:refs/remotes/origin/main
+          unset basic GH_TOKEN
+          for ref in HEAD HEAD^ origin/main; do
+            if ! git rev-parse --verify --quiet "${ref}^{commit}" > /dev/null; then
+              echo "::error::${ref} is not available; the baseline shrink check would be skipped"
+              exit 1
+            fi
+          done
+          if git cat-file -e "origin/main:lu_machinery/lint/ruff_baseline.json"; then
+            echo "origin/main has the Ruff ratchet baseline; growth against it fails."
+          else
+            echo "origin/main has no Ruff ratchet baseline yet; this landing freezes the census."
+          fi
 
       - name: Install Ruff (uv.lock lint group)
         run: |
@@ -373,6 +416,9 @@ jobs:
             exit 1
           fi
           "$ruff" check --no-cache --config pyproject.toml --output-format=github lu_machinery
+
+      - name: Run Ruff bug-oriented ratchet
+        run: python -m lu_machinery.lint.ruff_ratchet --ruff-bin "$RUNNER_TEMP/ruff-venv/bin/ruff"
 
       - name: Refuse unbounded JSON readers
         run: python -m lu_machinery.lint.json_readers
@@ -619,6 +665,11 @@ jobs:
           else
             echo "origin/main has no test-wait baseline yet; this landing freezes the census."
           fi
+          if git cat-file -e "origin/main:lu_machinery/lint/test_dates_baseline.json"; then
+            echo "origin/main has the test-date baseline; growth against it fails."
+          else
+            echo "origin/main has no test-date baseline yet; this landing freezes the census."
+          fi
 
       - name: Run test-wait lint L4
         run: |
@@ -638,6 +689,9 @@ jobs:
             exit 1
           fi
           python -m lu_machinery.lint.lint_test_waits
+
+      - name: Run test date-bomb lint
+        run: python -m lu_machinery.lint.lint_test_dates
 
   fleet-security:
     name: Fleet security

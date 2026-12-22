@@ -70,6 +70,62 @@ saves the choice. Codex requires explicit provisioning. A missing provider
 defaults to Claude with a warning. A missing or unreadable Claude account
 refuses the start. Never switch accounts automatically.
 
+### CTO idle wake
+
+`lu-cto-idle-wake.timer` runs `context_guard tick --lane cto` every 5 minutes. When
+work waits and the seat is idle, the tick types one `INBOX WAKE` line into the
+service pane, at most once per 15 minutes. It never restarts, exits or hands off
+the seat. The host provisioning installs and enables the timer, and
+`cto_service run` starts it on every seat start, so a stopped timer returns with
+the next session.
+
+| Waiting work | Wakes after |
+| --- | --- |
+| Unread `claude-cto` mail | two idle ticks (5 to 10 minutes) |
+| Settled CTO tasks that `seat-wait` has not yet reported to the seat | 15 minutes idle, once two ticks in a row see waiting work |
+| Fewer live CTO tasks than the seat's `LU_DRIVER_MIN_WORKERS` | as above |
+
+The second tick leaves fresh work to a healthy `seat-wait`, which wakes the seat
+itself.
+An unset target is no reason to wake. A busy turn, a draft in the input box,
+recent human input, tmux copy mode or an unreadable pane blocks the wake. The
+wake needs the Claude seat. A Codex seat starts the timer but gets no line.
+
+**See its state.** `inbox_wake` holds the last check, counts, idle start, last
+wake and number of wakes. `guard.log` gives the reason for each tick that waited.
+
+```bash
+systemctl --user list-timers lu-cto-idle-wake.timer
+state="${XDG_STATE_HOME:-$HOME/.local/state}/learn-ukrainian/context-guard"
+jq .cto.inbox_wake "$state/state.json"
+tail -n 20 "$state/guard.log"
+```
+
+`checked_at` older than 10 minutes means the timer is not running.
+`CTO_WAKE_TIMER_UNAVAILABLE` in `journalctl --user -u lu-cto.service` means that
+the host has no such timer. The seat still starts.
+
+`lu-cto-wake.timer`, without `idle`, is an older unit outside host provisioning.
+This timer replaces it. Do not start both.
+
+**Pause it.** Until the next seat start or boot, run
+`systemctl --user stop lu-cto-idle-wake.timer`, and `start` to resume. For a pause that
+outlasts a restart, set `lanes.cto.until` in the lane pause file. That pause also
+defers seat starts. An unreadable pause file stops the wake.
+
+**Drill.** Run it on the CTO host after installing a release or changing the timer.
+Leave the terminal alone during the drill, because recent input defers the wake.
+
+1. Nothing pending: with an empty inbox, no settled task waiting and enough live
+   workers, let the seat idle for 30 minutes. `wake_count` must not change.
+2. One message: record `date -u` and `wake_count`, end the seat's `seat-wait`
+   process and publish one message to `claude-cto`. Within 20 minutes `wake_count`
+   must rise by one, and the seat must start a turn and acknowledge the message.
+3. Restart: stop the timer, run `lu-start-cto --restart`, and confirm that
+   `systemctl --user is-active lu-cto-idle-wake.timer` prints `active`.
+
+Put the times, counts and log lines on the issue.
+
 ### Other driver sessions
 
 Launch a driver with an exact numeric stream and an explicit role. The command

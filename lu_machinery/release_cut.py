@@ -130,6 +130,8 @@ _NON_WHEEL_MACHINERY_PATHS = frozenset({
     "lu_machinery/config/package_boundary.yaml",
     "lu_machinery/lint/boundary_baseline.json",
     "lu_machinery/lint/mypy_baseline.json",
+    "lu_machinery/lint/ruff_baseline.json",
+    "lu_machinery/lint/test_dates_baseline.json",
     "lu_machinery/lint/test_waits_baseline.json",
 })
 _RUNTIME_EXACT_PATHS = frozenset({

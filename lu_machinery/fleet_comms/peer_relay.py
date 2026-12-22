@@ -89,7 +89,7 @@ _REVIEW_FIELDS = {
         "domain", "claude_account", "required_capability", "first_seat_model",
     },
     "review-dispatch": _REVIEW_TARGET | _REVIEW_POLICY | {
-        "agent", "model", "effort", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
+        "agent", "model", "effort", "job_kind", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
     },
     "review-budget": _REVIEW_TARGET | {"profile"},
     "review-wait": frozenset({"review_task", "review_nonce", "timeout", "reply"}),
@@ -107,7 +107,7 @@ _DRIVER_STATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _SAFE_LOWER_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _HANDOFF_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#/-]{0,255}")
 _COORDINATOR_DISPATCH_FIELDS = frozenset({
-    "idempotency_key", "agent", "model", "mode", "task_id", "effort", "repo", "base", "branch",
+    "idempotency_key", "agent", "model", "mode", "job_kind", "task_id", "effort", "repo", "base", "branch",
     "pinned_head", "expected_head", "pr", "owned_path", "research_owned_path", "sparse_include",
     "full_checkout", "refuse_on_overlap", "dry_run",
     "hard_timeout", "silence_timeout", "initial_response_timeout",
@@ -129,14 +129,27 @@ _COORDINATOR_FIELDS = {
     "handoff-receipt": frozenset({"stream", "handoff_ref", "outcome"}),
     "driver-state-show": frozenset({"item_id"}),
     "driver-state-note": frozenset({"item_id"}),
+    "driver-state-render": frozenset({"lane", "all", "verbose"}),
+    "driver-state-handoff": frozenset({"lane", "done_when", "alias", "source"}),
+    "turn-review-resolve": frozenset({
+        "repo", "pr", "head", "author_model", "profile", "domain", "risk",
+        "claude_account", "owned_path", "subject_seat", "subject_family",
+        "required_capability", "first_seat_model",
+    }),
+    "turn-review-budget": frozenset({"repo", "pr", "profile"}),
+    "turn-review-record": frozenset({"review_task", "pr"}),
+    "turn-review-finding": frozenset({"review_task", "pr", "finding", "label"}),
     "seat-receive": frozenset({"recipient"}),
     "seat-ack": frozenset({"delivery_id", "fence_token", "recipient"}),
 }
-_BODY_VERBS = frozenset({"publish", "review-dispatch", "review-finding", "turn-dispatch", "driver-state-note"})
+_BODY_VERBS = frozenset({
+    "publish", "review-dispatch", "review-finding", "turn-dispatch",
+    "driver-state-note", "driver-state-handoff", "turn-review-finding",
+})
 _FIELDS = {
-    "publish": frozenset({"verb", "task", "channel", "recipients", "idempotency_key", *_OPTIONAL}),
-    "receive": frozenset({"verb", "task"}),
-    "ack": frozenset({"verb", "task", "delivery_id", "fence_token"}),
+    "publish": frozenset({"verb", "task", "nonce", "channel", "recipients", "idempotency_key", *_OPTIONAL}),
+    "receive": frozenset({"verb", "task", "nonce"}),
+    "ack": frozenset({"verb", "task", "nonce", "delivery_id", "fence_token"}),
     "scope": frozenset({"verb", "task"}),
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _REVIEW_FIELDS.items()},
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _COORDINATOR_FIELDS.items()},
@@ -193,9 +206,20 @@ def parse_request(raw: str | None) -> dict[str, Any]:
             raise Refused("relay_request_invalid")
         for value in (*recipients, *(request[name] for name in _OPTIONAL if name in request)):
             _token(value)
-        if request.get("kind", "message") != "message":  # supervisory kinds stay with supervisors
+        # Supervisory kinds stay with supervisors; status requires the coordinator's run nonce.
+        kind = request.get("kind", "message")
+        if kind not in ("message", "status"):
             raise Refused("relay_request_invalid")
+        if kind == "status":
+            _token(request.get("nonce"), _NONCE)
+        elif "nonce" in request:
+            raise Refused("relay_request_invalid")
+    elif verb == "receive":
+        if "nonce" in request:
+            _token(request["nonce"], _NONCE)
     elif verb == "ack":
+        if "nonce" in request:
+            _token(request["nonce"], _NONCE)
         _token(request.get("delivery_id"))
         fence = request.get("fence_token")
         if type(fence) is not int or not 0 < fence < 2**53:
@@ -320,7 +344,7 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
                     or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in reason)):
                 raise Refused("relay_request_invalid")
         for key in (
-            "effort", *_ACCOUNT_FLAGS, "provider", "research_role", "research_task_family", "research_track",
+            "effort", "job_kind", *_ACCOUNT_FLAGS, "provider", "research_role", "research_task_family", "research_track",
             "language_lane", "review_author_model", "review_mode", "advisory_task", "advisory_role",
             "advisory_binding", "trial_role", "trial_qualified_task",
         ):
@@ -387,6 +411,29 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
             raise Refused("relay_request_invalid")
     elif verb in {"driver-state-show", "driver-state-note"}:
         _token(request.get("item_id"), _DRIVER_STATE_ID)
+    elif verb == "driver-state-render":
+        if "lane" in request:
+            _token(request["lane"], _DRIVER_STATE_ID)
+        for key in ("all", "verbose"):
+            if key in request and type(request[key]) is not bool:
+                raise Refused("relay_request_invalid")
+        if request.get("all") and request.get("verbose"):
+            raise Refused("relay_request_invalid")
+    elif verb == "driver-state-handoff":
+        if "lane" in request:
+            _token(request["lane"], _DRIVER_STATE_ID)
+        if "done_when" in request:
+            done_when = request["done_when"]
+            if (not isinstance(done_when, str) or not done_when.strip() or len(done_when) > 256
+                    or done_when.startswith("-") or not done_when.isprintable()
+                    or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in done_when)):
+                raise Refused("relay_request_invalid")
+        if "alias" in request:
+            _token(request["alias"], _DRIVER_STATE_ID)
+        if "source" in request:
+            _token(request["source"], _HANDOFF_REF)
+    elif verb in {"turn-review-resolve", "turn-review-budget", "turn-review-record", "turn-review-finding"}:
+        _validate_coordinator_review_fields(request)
     elif verb == "seat-receive":
         if "recipient" in request:
             _token(request["recipient"])
@@ -397,6 +444,59 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
             raise Refused("relay_request_invalid")
         if "recipient" in request:
             _token(request["recipient"])
+
+
+def _validate_coordinator_review_fields(request: Mapping[str, Any]) -> None:
+    from lu_machinery.review.model_catalog import REVIEW_SELECTION_PROFILES, VALID_REVIEW_PROFILES, VALID_RISKS
+
+    verb = request["verb"]
+    if type(request.get("pr")) is not int or not 0 < request["pr"] < 2**31:
+        raise Refused("relay_request_invalid")
+    if verb in {"turn-review-resolve", "turn-review-budget"}:
+        repo = request.get("repo")
+        if (not isinstance(repo, str) or ".." in repo
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", repo)):
+            raise Refused("relay_request_invalid")
+    if verb == "turn-review-resolve":
+        _token(request.get("head"), _HEAD)
+        _token(request.get("author_model"))
+        for key in ("profile", "domain", "risk"):
+            if key not in request:
+                raise Refused("relay_request_invalid")
+        for key, values in (
+            ("profile", REVIEW_SELECTION_PROFILES),
+            ("domain", REVIEW_SELECTION_PROFILES if request.get("profile") == "ukrainian" else VALID_REVIEW_PROFILES),
+            ("risk", VALID_RISKS),
+        ):
+            if not isinstance(request[key], str) or request[key] not in values:
+                raise Refused("relay_review_policy_unsupported")
+        for key in ("claude_account", "first_seat_model"):
+            if key in request:
+                _token(request[key])
+        for key in ("owned_path", "subject_seat", "subject_family"):
+            if key in request:
+                items = request[key]
+                if (not isinstance(items, list) or len(items) > 64
+                        or not all(isinstance(item, str) and item.isprintable()
+                                   and 0 < len(item) <= 256 for item in items)):
+                    raise Refused("relay_request_invalid")
+        if "required_capability" in request:
+            capabilities = request["required_capability"]
+            if not isinstance(capabilities, list) or len(capabilities) > 16:
+                raise Refused("relay_request_invalid")
+            for item in capabilities:
+                _token(item)
+    elif verb == "turn-review-budget":
+        if "profile" in request and (not isinstance(request["profile"], str)
+                                     or request["profile"] not in VALID_REVIEW_PROFILES):
+            raise Refused("relay_review_policy_unsupported")
+    elif verb == "turn-review-record":
+        _token(request.get("review_task"), _TASK)
+    elif verb == "turn-review-finding":
+        _token(request.get("review_task"), _TASK)
+        _token(request.get("label"))
+        if "finding" in request:
+            _token(request["finding"])
 
 
 def _validate_review_fields(request: Mapping[str, Any]) -> None:
@@ -422,7 +522,7 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
         _token(request.get("review_nonce"), _NONCE)
     if verb == "review-finding":
         _token(request.get("label"))
-    for key in ("agent", "model", "effort", "review_task", "finding", "label", "author_model",
+    for key in ("agent", "model", "effort", "job_kind", "review_task", "finding", "label", "author_model",
                 "first_seat_model", *_ACCOUNT_FLAGS):
         if key in request:
             _token(request[key])
@@ -489,6 +589,8 @@ def _authorize(request: Mapping[str, Any], record: Mapping[str, Any]) -> None:
     if "orchestrator" in record and (request["verb"] == "scope" or request["verb"] in _REVIEW_FIELDS):
         raise Refused("relay_turn_writer_refused")
     if request["verb"] == "publish":
+        if request.get("kind", "message") == "status" and "orchestrator" not in record:
+            raise Refused("relay_request_invalid")
         allowed = {CTO_RECIPIENT, *filter(None, (_dispatcher(record),))}
         if not set(request["recipients"]) <= allowed:
             raise Refused("relay_recipient_refused")
@@ -689,16 +791,9 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_head_moved")
 
     if local_brief is None and verb != "review-wait":
-        from lu_machinery import host_context
-        from lu_machinery.common.repo_root import configure_native_hook_roots
-
         # SSH can read task state without a shell's product and sibling checkout settings.
         # Only the authority's binding supplies those roots, after verifying the task and PR.
-        if host_context.CONTEXT_ENV in os.environ or os.path.lexists(host_context.DEFAULT_PATH):
-            try:
-                configure_native_hook_roots(Path.cwd())
-            except (OSError, ValueError):
-                raise Refused("relay_review_host_context_unavailable") from None
+        _configure_authority_host_context("relay_review_host_context_unavailable")
 
     if verb == "review-wait":
         if child is None:
@@ -941,7 +1036,7 @@ def _dispatch_review(
     argv = ["dispatch", "--mode=read-only", "--worktree", "--require-review-verdict", "--review-mode=cross_family",
             f"--repo={repo}", f"--pr={pr}", f"--pinned-head={head}", f"--branch={branch}", f"--review-author-model={model}",
             f"--review-profile={request['profile']}", f"--prompt={body}"]
-    for key in ("agent", "model", "effort", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS):
+    for key in ("agent", "model", "effort", "job_kind", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS):
         if key in request:
             argv.append(f"--{key.replace('_', '-')}={request[key]}")
     for key in ("owned_path", "subject_seat", "subject_family"):
@@ -1130,7 +1225,7 @@ def _coordinator_env(record: Mapping[str, Any]) -> Iterator[None]:
 
 def _coordinator_dispatch_fingerprint(request: Mapping[str, Any], body: str) -> str:
     payload = {
-        "fields": {key: value for key, value in request.items() if key not in {"verb", "task", "nonce"}},
+        "fields": {key: value for key, value in request.items() if key not in {"verb", "task", "nonce", "job_kind"}},
         "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
     }
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -1149,7 +1244,7 @@ def _coordinator_dispatch_argv(request: Mapping[str, Any], body: str, *, child_t
     if child_task_id is not None:
         argv.append(f"--task-id={child_task_id}")
     for key in (
-        "effort", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
+        "effort", "job_kind", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
         "hard_timeout", "silence_timeout", "initial_response_timeout",
         *_ACCOUNT_FLAGS, "account_reason", "provider", "data_class", "max_budget_usd", "max_tokens",
         "research_role", "research_task_family", "research_track", "language_lane",
@@ -1449,37 +1544,217 @@ def _coordinator_handoff_receipt(server: str, record: Mapping[str, Any], stream:
     return _emit_json_bounded(receipt)
 
 
-def _coordinator_driver_state(server: str, record: Mapping[str, Any], request: Mapping[str, Any], body: str) -> int:
-    from lu_machinery.dispatcher import store
+def _configure_authority_host_context(refusal_code: str) -> None:
+    """Load validated host roots when invoked from an SSH forced command without shell env settings."""
+    from lu_machinery import host_context
+    from lu_machinery.common.repo_root import configure_native_hook_roots
+
+    if host_context.CONTEXT_ENV in os.environ or os.path.lexists(host_context.DEFAULT_PATH):
+        try:
+            configure_native_hook_roots(Path.cwd())
+        except (OSError, ValueError):
+            raise Refused(refusal_code) from None
+
+
+def _resolve_coordinator_public_repo(identifier: object, *, fallback_key: str | None = None) -> tuple[str, str]:
+    """Resolve a coordinator review target to a registered, active, public fleet repository."""
+    from lu_machinery.dispatcher import agy_sandbox
+    from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_active_fleet_repo
+
+    if not isinstance(identifier, str) or not identifier:
+        raise Refused("relay_review_repository_unavailable")
+    try:
+        active = resolve_active_fleet_repo(identifier)
+    except (OSError, FleetRepoError):
+        raise Refused("relay_review_repository_unavailable") from None
+    repository = getattr(active, "active_github", None)
+    if not isinstance(repository, str) or not repository:
+        raise Refused("relay_review_repository_unavailable")
+    repo_obj = getattr(active, "repo", None)
+    if repo_obj is not None:
+        if repo_obj.authorized_visibility != "public":
+            raise Refused("relay_review_cross_repository")
+        repo_key = repo_obj.key
+    else:
+        repo_key = fallback_key or identifier
+    if not isinstance(repo_key, str) or not repo_key or not agy_sandbox.public_repository(repository):
+        raise Refused("relay_review_cross_repository")
+    return repo_key, repository
+
+
+def _coordinator_review_operation(
+    server: str, record: Mapping[str, Any], request: Mapping[str, Any], body: str,
+) -> int:
+    """Run one bounded review-loop operation on main for an active placed coordinator turn."""
+    from lu_machinery.dispatcher import git, store
+    from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.orchestration.fleet_repos import same_repository
+    from lu_machinery.review import record_cf_verdict as recorder
 
     verb = request["verb"]
-    item_id = request["item_id"]
+    number = request["pr"]
+    child: dict[str, Any] | None = None
+    if verb in {"turn-review-record", "turn-review-finding"}:
+        child = _coordinator_child(request["review_task"], None, record, allow_history=True)
+        if (child.get("mode") != "read-only" or child.get("require_review_verdict") is not True
+                or child.get("review_mode", "cross_family") != "cross_family"
+                or child.get("pr") != number):
+            raise Refused("relay_review_child_not_owned")
+        head = child.get("pinned_head")
+        branch = child.get("review_branch")
+        if not isinstance(head, str) or not _HEAD.fullmatch(head):
+            raise Refused("relay_review_head_unavailable")
+        if not isinstance(branch, str) or not branch:
+            raise Refused("relay_review_branch_mismatch")
+        repo_id = child.get("repo") or child.get("repository")
+        repo_key, repository = _resolve_coordinator_public_repo(
+            repo_id, fallback_key=child.get("repo") if isinstance(child.get("repo"), str) else None,
+        )
+        if not same_repository(repository, child.get("repository")):
+            raise Refused("relay_review_cross_repository")
+    else:
+        repo_key, repository = _resolve_coordinator_public_repo(request["repo"])
+        head = request.get("head")
+        branch = None
+
+    try:
+        pr = pr_ownership._gh_pr(
+            repository, number, fields="number,state,headRefOid,headRefName,isCrossRepository",
+        )
+    except (OSError, subprocess.SubprocessError, pr_ownership.OwnershipError):
+        raise Refused("relay_review_pr_unavailable") from None
+    if pr.get("number") != number:
+        raise Refused("relay_review_pr_mismatch")
+    if pr.get("isCrossRepository") is not False:
+        raise Refused("relay_review_cross_repository")
+    if pr.get("state") != "OPEN":
+        raise Refused("relay_review_pr_not_open")
+    pr_head = pr.get("headRefOid")
+    if not isinstance(pr_head, str) or not _HEAD.fullmatch(pr_head):
+        raise Refused("relay_review_head_unavailable")
+    if branch is not None and pr.get("headRefName") != branch:
+        raise Refused("relay_review_branch_mismatch")
+    if verb in {"turn-review-resolve", "turn-review-record"} and pr_head != head:
+        raise Refused("relay_review_head_moved")
+    if verb == "turn-review-budget":
+        head = pr_head
+    assert isinstance(head, str)
+
+    root, _ = git.resolve_repo(repo_key)
+    mutating = verb in {"turn-review-record", "turn-review-finding"}
+
+    def _run_review_tool() -> int:
+        _review_receipt(
+            record, verb, number, head,
+            **({"review_task": child["task_id"]} if child is not None else {}),
+        )
+        with chdir(root), _login_bin_path(), _coordinator_env(record):
+            if verb == "turn-review-resolve":
+                from lu_machinery.review import closeout_cli
+
+                try:
+                    code, result = closeout_cli.resolve_placed_pr(
+                        repo_key, repository, number, head, request["author_model"], request,
+                    )
+                except closeout_cli.CloseoutStateError:
+                    raise Refused("relay_review_resolution_unavailable") from None
+                return _emit_json_bounded(result, code=code)
+            if verb == "turn-review-budget":
+                args = ["--repository", repository, "--pr", str(number)]
+                if "profile" in request:
+                    args.append(f"--review-profile={request['profile']}")
+                return recorder.budget_check_main(args, head=head)
+            assert child is not None
+            args = [f"--task-id={child['task_id']}", f"--pr={number}"]
+            if verb == "turn-review-finding":
+                args = ["finding-outcome", *args, f"--label={request['label']}"]
+                if "finding" in request:
+                    args.append(f"--finding={request['finding']}")
+                if body:
+                    args.append(f"--evidence={body}")
+                return int(recorder.main(args))
+            if child.get("status") != "done" or not _has_sealed_digest(child):
+                raise Refused("relay_review_reply_unsealed")
+            return int(recorder.main([*args, "--review-mode=cross_family"]))
+
+    if mutating:
+        # Hold the parent task lock across mutating review writes so settlement cannot begin mid-write.
+        with store.task_state_lock(store.record_path(record["task_id"])):
+            _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+            return _run_review_tool()
+    with store.task_state_lock(store.record_path(record["task_id"])):
+        _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
+    return _run_review_tool()
+
+
+def _coordinator_driver_state(
+    server: str, record: Mapping[str, Any], stream: str, request: Mapping[str, Any], body: str,
+) -> int:
+    from lu_machinery.dispatcher import environment, store
+
+    verb = request["verb"]
+    if verb in {"driver-state-render", "driver-state-handoff"}:
+        try:
+            own_lane = environment.stream_lane(stream)
+        except (OSError, ValueError):
+            raise Refused("relay_coordinator_identity_unavailable") from None
+        if "lane" in request and request["lane"] != own_lane:
+            raise Refused("relay_driver_state_lane_mismatch")
     if verb == "driver-state-note":
         if not body.strip():
             raise Refused("relay_driver_state_note_empty")
         if "\x00" in body:
             raise Refused("relay_body_invalid")
+    elif verb == "driver-state-handoff":
+        if not body.strip():
+            raise Refused("relay_driver_state_statement_empty")
+        if "\x00" in body:
+            raise Refused("relay_body_invalid")
+    actor = f"{record['task_id']}-{record['run_nonce']}"
+
+    def _run_tracker() -> subprocess.CompletedProcess[bytes]:
+        with _login_bin_path():
+            cli_path = store._driver_state_cli()
+            if not cli_path:
+                raise Refused("relay_driver_state_unavailable")
+            if verb == "driver-state-show":
+                argv = [cli_path, "show", f"--actor={actor}", "--", request["item_id"]]
+            elif verb == "driver-state-note":
+                argv = [cli_path, "note", f"--actor={actor}", "--", request["item_id"], body]
+            elif verb == "driver-state-render":
+                # Restrict recent owner answers to own_lane so other lanes' answers never cross the peer boundary.
+                argv = [cli_path, "render", f"--actor={actor}", f"--lane={own_lane}", "--lane-only"]
+                if request.get("all"):
+                    argv.append("--all")
+                elif request.get("verbose"):
+                    argv.append("--verbose")
+            else:
+                done_when = request.get("done_when") or "Next turn reconciles this handoff note"
+                argv = [
+                    cli_path, "add", f"--actor={actor}", f"--lane={own_lane}", "--kind=handoff_note",
+                    f"--owner={own_lane}", f"--done-when={done_when}", f"--statement={body}",
+                ]
+                if "alias" in request:
+                    argv.append(f"--alias={request['alias']}")
+                if "source" in request:
+                    argv.append(f"--source={request['source']}")
+            try:
+                return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                    argv,
+                    capture_output=True,
+                    timeout=store._DRIVER_STATE_TIMEOUT_S,
+                    check=False,
+                )
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                raise Refused("relay_driver_state_unavailable") from None
+
+    if verb in {"driver-state-note", "driver-state-handoff"}:
+        # Hold the parent task lock across mutating tracker writes so settlement cannot begin mid-write.
         with store.task_state_lock(store.record_path(record["task_id"])):
             _placed_coordinator_record(record["task_id"], record["run_nonce"], server)
-    actor = f"{record['task_id']}-{record['run_nonce']}"
-    with _login_bin_path():
-        cli_path = store._driver_state_cli()
-        if not cli_path:
-            raise Refused("relay_driver_state_unavailable")
-        argv = (
-            [cli_path, "show", f"--actor={actor}", "--", item_id]
-            if verb == "driver-state-show"
-            else [cli_path, "note", f"--actor={actor}", "--", item_id, body]
-        )
-        try:
-            completed = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                argv,
-                capture_output=True,
-                timeout=store._DRIVER_STATE_TIMEOUT_S,
-                check=False,
-            )
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            raise Refused("relay_driver_state_unavailable") from None
+            completed = _run_tracker()
+    else:
+        completed = _run_tracker()
     if completed.returncode != 0:
         raise Refused("relay_driver_state_failed", returncode=completed.returncode)
     if len(completed.stdout) > REPLY_MAX_BYTES:
@@ -1534,6 +1809,12 @@ def _serve_coordinator(server: str, request: Mapping[str, Any], body: str) -> in
     """Execute one bounded coordinator relay verb without holding the parent lock across slow calls."""
     record, stream = _placed_coordinator_record(request["task"], request["nonce"], server)
     verb = request["verb"]
+    if verb in {
+        "turn-dispatch", "handoff-receipt", "driver-state-show", "driver-state-note",
+        "driver-state-render", "driver-state-handoff", "turn-review-resolve",
+        "turn-review-budget", "turn-review-record", "turn-review-finding",
+    }:
+        _configure_authority_host_context("relay_coordinator_host_context_unavailable")
     if verb == "turn-dispatch":
         return _coordinator_turn_dispatch(server, request, body)
     if verb == "turn-wait":
@@ -1548,8 +1829,10 @@ def _serve_coordinator(server: str, request: Mapping[str, Any], body: str) -> in
         return _coordinator_turn_context(record, request)
     if verb == "handoff-receipt":
         return _coordinator_handoff_receipt(server, record, stream, request)
-    if verb in {"driver-state-show", "driver-state-note"}:
-        return _coordinator_driver_state(server, record, request, body)
+    if verb in {"driver-state-show", "driver-state-note", "driver-state-render", "driver-state-handoff"}:
+        return _coordinator_driver_state(server, record, stream, request, body)
+    if verb in {"turn-review-resolve", "turn-review-budget", "turn-review-record", "turn-review-finding"}:
+        return _coordinator_review_operation(server, record, request, body)
     if verb in {"seat-receive", "seat-ack"}:
         return _coordinator_seat_inbox(server, record, stream, request)
     raise Refused("relay_request_invalid")
@@ -1586,6 +1869,19 @@ def _has_sealed_digest(record: Mapping[str, Any]) -> bool:
     return isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) is not None
 
 
+def _check_coordinator_inbox_auth(request: Mapping[str, Any], record: Mapping[str, Any], server: str) -> dict[str, Any]:
+    """Require the coordinator's run nonce for task-inbox receive/ack; keep legacy inbox for ordinary writers."""
+    if "orchestrator" in record:
+        nonce = request.get("nonce")
+        if not isinstance(nonce, str):
+            raise Refused("relay_coordinator_not_authorized")
+        coord_record, _ = _placed_coordinator_record(request["task"], nonce, server)
+        return coord_record
+    if "nonce" in request:
+        raise Refused("relay_request_invalid")
+    return dict(record)
+
+
 def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     """Main's half: check one request and run it for the placed task, fenced against the task's settlement."""
     from lu_machinery.dispatcher import store
@@ -1594,10 +1890,14 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     try:
         request = parse_request(raw)
         body = _read_body(stdin) if request["verb"] in _BODY_VERBS else ""
-        if request["verb"] in _COORDINATOR_FIELDS:
+        if request["verb"] in _COORDINATOR_FIELDS or (
+            request["verb"] == "publish" and request.get("kind") == "status"
+        ):
             _placed_coordinator_record(request["task"], request["nonce"], server)
         else:
-            _placed_record(request["task"], server)  # an unknown task never creates a lock file
+            pre_record = _placed_record(request["task"], server)  # an unknown task never creates a lock file
+            if request["verb"] in {"receive", "ack"}:
+                _check_coordinator_inbox_auth(request, pre_record, server)
     except Refused as exc:
         return _refusal(exc.code, **exc.details)
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
@@ -1618,7 +1918,12 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     out, err = io.StringIO(), io.StringIO()
     with store.task_state_lock(store.record_path(request["task"])), redirect_stdout(out), redirect_stderr(err):
         try:
-            record = _placed_record(request["task"], server)
+            if request["verb"] == "publish" and request.get("kind") == "status":
+                record, _ = _placed_coordinator_record(request["task"], request["nonce"], server)
+            else:
+                record = _placed_record(request["task"], server)
+                if request["verb"] in {"receive", "ack"}:
+                    record = _check_coordinator_inbox_auth(request, record, server)
             _authorize(request, record)
         except Refused as exc:
             code = _refusal(exc.code, **exc.details)
@@ -1780,6 +2085,18 @@ def placed_review() -> bool:
     return bool(os.environ.get(PLACED_WORKTREE_ENV))
 
 
+def placed_coordinator() -> bool:
+    """True only inside a placed coordinator turn (both worktree and turn-bound LU_INBOX_WORKER are present)."""
+    from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+
+    if not placed_review():
+        return False
+    task = os.environ.get(TASK_ID_ENV, "").strip()
+    if not task:
+        return False
+    return extract_coordinator_worker_nonce(task, os.environ.get("LU_INBOX_WORKER", "").strip()) is not None
+
+
 def placed_head() -> str:
     from lu_machinery.dispatcher import git, ownership
 
@@ -1868,6 +2185,39 @@ def coordinator_identity(alias: str, *, task: str | None = None, nonce: str | No
     if not isinstance(resolved_nonce, str) or not _NONCE.fullmatch(resolved_nonce):
         raise ValueError("relay_coordinator_identity_unavailable")
     return resolved_task, resolved_nonce
+
+
+def coordinator_call(
+    verb: str,
+    fields: Mapping[str, Any],
+    body: str | None = None,
+    *,
+    task: str | None = None,
+    nonce: str | None = None,
+) -> tuple[int, str]:
+    """Send one bounded coordinator relay request and return ``(returncode, stdout)`` or raise ``ValueError``."""
+    alias = os.environ.get(RELAY_ENV, "").strip()
+    if not _ALIAS.fullmatch(alias):
+        raise ValueError("relay_coordinator_identity_unavailable")
+    resolved_task, resolved_nonce = coordinator_identity(alias, task=task, nonce=nonce)
+    request = {key: value for key, value in fields.items() if value is not None}
+    request.update(verb=verb, task=resolved_task, nonce=resolved_nonce)
+    try:
+        parse_request(json.dumps(request, separators=(",", ":"), sort_keys=True))
+    except Refused as exc:
+        raise ValueError(exc.code) from None
+    try:
+        response = _ssh(alias, request, body)
+    except _ConfigRefused as exc:
+        raise ValueError(exc.code) from None
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("relay_unreachable") from None
+    if response.returncode == 255:
+        detail = _ssh_stderr_summary(response.stderr)
+        raise ValueError(f"relay_unreachable: {detail}" if detail else "relay_unreachable")
+    if len(response.stdout) > REPLY_MAX_BYTES:
+        raise ValueError("relay_reply_too_large")
+    return response.returncode, response.stdout.decode("utf-8", "replace")
 
 
 def coordinator_forward(

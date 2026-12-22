@@ -7,7 +7,7 @@ tracker, and never call the handoff complete because a one-shot worker acknowled
 ## §8. Handoff
 
 End on your seat's handoff signal (the canary FAIL-HANDOFF for gemini; the SessionStart and
-`thread-rollover` chain for Claude and Sonnet), not on a compact count. The driver-state database
+`thread-rollover` chain for Claude), not on a compact count. The driver-state database
 is the lane's handoff.
 
 ### Record work throughout the cycle

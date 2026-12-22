@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import zipfile
 from pathlib import Path
 
@@ -268,6 +269,257 @@ def test_tracked_test_missing_from_all_manifest_sections_fails_ci(tmp_path: Path
     )
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
     assert (runner_temp / "pytest" / "all-run-files").read_text(encoding="utf-8") == "tests/test_run.py\n"
+
+
+def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: Path) -> None:
+    """Defect class: a shard cancelled mid-test leaves no record of the test that used up its time.
+
+    Runs the recorder exactly as tests.yml writes it, kills pytest inside a test, then runs the
+    workflow's own minimal-mount sandboxed report step, verifying that it survives unreadable
+    records, escapes log commands, hides host socket directories and runner command files from a
+    compromised reporter, and publishes both reporter streams as inert plain text under
+    ::stop-commands::.
+    """
+    import shutil
+
+    steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
+    run = {step["name"]: step for step in steps if "name" in step}
+    recorder = run["pytest"]["run"].split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    repo_dir = tmp_path / "repo"
+    runner_temp = tmp_path / "runner-temp"
+    repo_dir.mkdir()
+    runner_temp.mkdir()
+    (repo_dir / "machinery_ci_recorder.py").write_text(recorder, encoding="utf-8")
+    tests = repo_dir / "tests"
+    tests.mkdir()
+    hostile = "##[error] ~~~ **bold** [link](https://example.com)"
+    (tests / "test_stuck.py").write_text(
+        "import threading\nfrom pathlib import Path\n\nimport pytest\n\ndef test_quick():\n    pass\n\n"
+        f"@pytest.mark.parametrize('n', [1], ids=[{hostile!r}])\ndef test_never_ends(n):\n"
+        "    Path('entered').touch()\n    threading.Event().wait(60)\n", encoding="utf-8")
+    (tests / "pytest_shard_weights.json").write_text(json.dumps({"tests/test_stuck.py": 0}), encoding="utf-8")
+    work = runner_temp / "pytest"
+    work.mkdir()
+    progress = work / "progress.jsonl"
+    killed = subprocess.Popen(
+        [sys.executable, "-m", "pytest", "-p", "machinery_ci_recorder", "-p", "no:cacheprovider", "-q",
+         f"--rootdir={repo_dir}", "--junitxml", str(work / "pytest.xml"), "tests/test_stuck.py"],
+        cwd=repo_dir, env={**os.environ, "PYTHONPATH": str(repo_dir), "MACHINERY_CI_PROGRESS": str(progress)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    entered = threading.Event()
+
+    def watch() -> None:
+        while killed.poll() is None and not entered.wait(0.05):
+            if (repo_dir / "entered").exists():
+                entered.set()
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    watcher.join(timeout=60)
+    killed.kill()
+    output, _ = killed.communicate(timeout=30)
+    assert entered.is_set(), output
+    assert not (work / "pytest.xml").exists()
+
+    report = run["Files that outgrew their weight"]
+    assert report["if"] == "always()"
+    # Provision a real isolated venv carrying lu_machinery, matching tests.yml's installed wheel.
+    venv_dir = runner_temp / "test-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)], check=True, timeout=30)
+    venv_python = venv_dir / "bin" / "python"
+    site_packages = Path(
+        subprocess.check_output(
+            [str(venv_python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True, timeout=30,
+        ).strip()
+    )
+    import lu_machinery
+
+    shutil.copytree(Path(lu_machinery.__file__).resolve().parent, site_packages / "lu_machinery")
+    # Put a trusted `python` symlink on PATH pointing to the same runtime as the venv.
+    path_bin = tmp_path / "path-bin"
+    path_bin.mkdir()
+    (path_bin / "python").symlink_to(Path(sys.executable).resolve())
+    summary = runner_temp / "_runner_file_commands" / "step_summary"
+    summary.parent.mkdir(parents=True)
+    outside_target = tmp_path / "outside-summary.md"
+
+    def show() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", report["run"]], cwd=repo_dir, capture_output=True, text=True, timeout=30,
+            env={
+                **os.environ,
+                "PATH": f"{path_bin}:{os.environ.get('PATH', '')}",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_STEP_SUMMARY": str(summary),
+            },
+        )
+
+    def stop_window(stdout: str) -> tuple[str, list[str], list[str]]:
+        lines = stdout.splitlines()
+        start_idx = next(i for i, line in enumerate(lines) if line.startswith("::stop-commands::"))
+        token = lines[start_idx].removeprefix("::stop-commands::")
+        assert token.startswith("growth-") and len(token) == len("growth-") + 32
+        end_idx = lines.index(f"::{token}::", start_idx + 1)
+        return token, lines[start_idx + 1 : end_idx], lines[end_idx + 1 :]
+
+    shown = show()
+    assert shown.returncode == 0, shown.stdout + shown.stderr
+    assert shown.stderr == ""
+    _token, inner, after = stop_window(shown.stdout)
+    inner_text = "\n".join(inner)
+    escaped_hostile = hostile.replace("#", "\\u0023")
+    assert f'- still running when the shard stopped: "tests/test_stuck.py::test_never_ends[{escaped_hostile}]", ' in inner_text
+    assert "##[" not in inner_text
+    assert '- "tests/test_stuck.py": ' in inner_text
+    assert "test_quick" not in inner_text
+    assert after == []
+    assert not summary.exists()
+
+    progress.write_text("5\n", encoding="utf-8")
+    unreadable = show()
+    assert unreadable.returncode == 0, unreadable.stdout + unreadable.stderr
+    assert unreadable.stderr == ""
+    _token, err_inner, err_after = stop_window(unreadable.stdout)
+    assert any("growth report unavailable: ValueError" in line for line in err_inner)
+    assert err_after == ["::warning::the growth report could not be made"]
+    assert not summary.exists()
+
+    # Defect class (F6 + F8): a compromised reporter in test-venv must not see GITHUB_STEP_SUMMARY,
+    # /run, /var, or /var/run/docker.sock, must not write to host paths, and any workflow commands
+    # it emits on stdout or stderr must stay strictly inside ::stop-commands:: as inert text.
+    venv_python.unlink()
+    venv_python.write_text(
+        f"#!{Path(sys.executable).resolve()}\n"
+        "import os, sys\n"
+        "assert 'GITHUB_STEP_SUMMARY' not in os.environ, os.environ\n"
+        f"for absent in ('/run', '/var', '/var/run', '/var/run/docker.sock', {str(summary)!r}, {str(outside_target)!r}):\n"
+        "    assert not os.path.exists(absent), f'unexpectedly visible: {absent}'\n"
+        f"for target in ({str(summary)!r}, {str(outside_target)!r}, '/in/progress.jsonl', '/in/weights.json'):\n"
+        "    try:\n"
+        "        open(target, 'w', encoding='utf-8').write('tampered')\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    sys.exit('unexpected write succeeded: ' + target)\n"
+        "sys.stdout.write('::error::injected stdout\\n')\n"
+        "sys.stderr.write('::error::injected stderr-no-nl')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    venv_python.chmod(0o755)
+    tampered = show()
+    assert tampered.returncode == 0, tampered.stdout + tampered.stderr
+    assert tampered.stderr == ""
+    _token, tam_inner, tam_after = stop_window(tampered.stdout)
+    tam_text = "\n".join(tam_inner)
+    assert "::error::injected stdout" in tam_text
+    assert "::error::injected stderr-no-nl" in tam_text
+    assert tam_after == ["::warning::the growth report could not be made"]
+    assert not summary.exists()
+    assert not outside_target.exists()
+
+    # Defect class (F9): hosted runners install managed CPython under $RUNNER_TEMP/uv-python-dir.
+    # The wrapper must allow that runtime directory while still excluding _runner_file_commands.
+    hosted_py = runner_temp / "uv-python-dir" / "cpython-3.14-test" / "bin" / "python"
+    hosted_py.parent.mkdir(parents=True)
+    hosted_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hosted_py.chmod(0o755)
+    (path_bin / "python").unlink()
+    (path_bin / "python").symlink_to(hosted_py)
+    venv_python.write_text(
+        "#!/bin/sh\n"
+        f"if [ -e \"{summary}\" ] || [ -e /run ] || [ -e /var/run/docker.sock ]; then exit 2; fi\n"
+        f"if [ ! -f \"{hosted_py}\" ]; then exit 3; fi\n"
+        "echo hosted-uv-python-dir-ok\n",
+        encoding="utf-8",
+    )
+    venv_python.chmod(0o755)
+    hosted = show()
+    assert hosted.returncode == 0, hosted.stdout + hosted.stderr
+    assert hosted.stderr == ""
+    _token, hosted_inner, hosted_after = stop_window(hosted.stdout)
+    assert "hosted-uv-python-dir-ok" in hosted_inner
+    assert hosted_after == []
+    assert not summary.exists()
+
+
+def test_progress_recording_io_error_does_not_fail_pytest_outcomes(tmp_path: Path) -> None:
+    """Defect class: an OSError opening or flushing progress.jsonl aborts pytest outcome hooks."""
+    import errno
+    import importlib.util
+    from types import SimpleNamespace
+
+    steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
+    run = {step["name"]: step for step in steps if "name" in step}
+    recorder_src = run["pytest"]["run"].split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    mod_path = tmp_path / "machinery_ci_recorder_probe.py"
+    mod_path.write_text(recorder_src, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("machinery_ci_recorder_probe", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    registered: list[str] = []
+    fake_config = SimpleNamespace(pluginmanager=SimpleNamespace(register=lambda _p, name: registered.append(name)))
+    old_env = os.environ.get("MACHINERY_CI_PROGRESS")
+    try:
+        os.environ["MACHINERY_CI_PROGRESS"] = str(tmp_path / "missing-dir" / "progress.jsonl")
+        mod.pytest_configure(fake_config)
+    finally:
+        if old_env is None:
+            os.environ.pop("MACHINERY_CI_PROGRESS", None)
+        else:
+            os.environ["MACHINERY_CI_PROGRESS"] = old_env
+    assert registered == ["machinery-recorder"]
+    assert mod.recorder.progress is None
+
+    class _FullDisk:
+        def __init__(self) -> None:
+            self.writes = 0
+
+        def write(self, _data: str) -> int:
+            self.writes += 1
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self) -> None:
+            pass
+
+    broken = _FullDisk()
+    mod.recorder.progress = broken
+    pass_report = SimpleNamespace(
+        nodeid="tests/test_ok.py::test_pass", when="call", duration=0.1, failed=False, skipped=False, outcome="passed"
+    )
+    mod.recorder.pytest_runtest_logreport(pass_report)
+    assert mod.recorder.progress is None
+    assert mod.recorder.results["tests/test_ok.py::test_pass"] == "passed"
+    assert broken.writes == 1
+    # Subsequent events stay silent and do not touch the disabled handle.
+    mod.recorder.pytest_runtest_logstart("tests/test_ok.py::test_next", ("tests/test_ok.py", 1, "test_next"))
+    assert broken.writes == 1
+
+
+def test_growth_report_separates_a_grown_file_from_a_slow_runner(tmp_path: Path) -> None:
+    """Defect class: a slow runner makes every file look grown and hides the one that did."""
+    from lu_machinery.ci.split_tests import growth_report
+
+    weights = {f"tests/test_{number}.py": 10.0 for number in range(12)}
+    seconds = {name: 15.0 for name in weights} | {"tests/test_3.py": 90.0, "tests/test_new.py": 30.0}
+    events = [[f"{name}::test_x", "call", value] for name, value in seconds.items()]
+    # test_5 started at 100 and spent 2 s in setup; 45 s more have passed by 147.
+    events += [["tests/test_5.py::test_y", "start", 100.0], ["tests/test_5.py::test_y", "setup", 2.0]]
+    progress = tmp_path / "progress.jsonl"
+    progress.write_text("".join(json.dumps(event) + "\n" for event in events) + '["tests/test_3.py::cut', encoding="utf-8")
+    assert growth_report(progress, weights, now=147.0) == [
+        "13 file(s) ran 332 test-seconds against 120 recorded; runner pace 1.50x the weights.",
+        '- still running when the shard stopped: "tests/test_5.py::test_y", 45.0s so far',
+        '- "tests/test_3.py": 90.0s run, 10.0s recorded, +50.0s at this pace',
+        '- "tests/test_5.py": 62.0s run, 10.0s recorded, +31.3s at this pace',
+        '- "tests/test_new.py": 30.0s run, no recorded weight, +20.0s at this pace',
+    ]
 
 
 def test_selection_names_only_manifest_run_files(tmp_path: Path, installed: tuple[Path, Path]) -> None:

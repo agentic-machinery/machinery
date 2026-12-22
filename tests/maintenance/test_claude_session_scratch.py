@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from lu_machinery.hygiene.tmp_sweep import HolderProbe, process_snapshot
 from lu_machinery.maintenance import claude_session_scratch as scratch
 
 SESSION = "12345678-1234-1234-1234-123456789abc"
@@ -113,6 +116,127 @@ def test_confirmed_ended_session_removed_with_complete_registry(tmp_path: Path) 
     result = scratch.sweep_sessions(root, rollover_roots=[_confirmed(tmp_path)], apply=True, probe=lambda: DEAD)
     assert not directory.exists()
     assert result["entries"][0]["reason"] == "confirmed_rollover"
+
+
+def _numbered(tmp_path: Path, name: str = "123456789012") -> tuple[Path, Path]:
+    root = tmp_path / f"claude-{os.getuid()}"
+    pad = root / "s" / name / "scratchpad"
+    pad.mkdir(parents=True)
+    (pad / "payload").write_bytes(b"x" * 100)
+    return root, pad.parent
+
+
+def _evidence(oldest: float, *folders: str) -> scratch.ProcessEvidence:
+    return scratch.ProcessEvidence(live_folders=frozenset(folders), oldest_claude=oldest)
+
+
+def _holders(complete: bool = True) -> scratch.Holders:
+    """The real process scan at the moment of the question, with its completeness set."""
+    return lambda _folder: (process_snapshot()[0], complete, HolderProbe("unset"))
+
+
+def test_numbered_scratch_goes_only_when_idle_and_unowned(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): s/<12 digits> was an unknown name, so it stayed forever and its size read 0."""
+    root, folder = _numbered(tmp_path)
+    (root / "s" / "notes").mkdir()
+    now = time.time()
+    payload = folder / "scratchpad" / "payload"
+    os.utime(payload, (now + 30 * 86400, payload.stat().st_mtime))  # a scanner read it: no sign of an owner
+    week = scratch.NUMBERED_IDLE_S
+
+    def reason(at: float, evidence: scratch.ProcessEvidence, *, apply: bool = True) -> str:
+        monkeypatch.setattr(scratch, "time", SimpleNamespace(time=lambda: at))
+        report = scratch.sweep_sessions(root, apply=apply, probe=lambda: evidence, holders=_holders())
+        rows = {row["entry"]: row for row in report["entries"]}
+        assert rows[f"s/{folder.name}"]["bytes"] == 100
+        return rows[f"s/{folder.name}"]["reason"]
+
+    later = now + week + 60
+    assert reason(now + week - 60, _evidence(math.inf)) == "too_recent"
+    assert reason(later, _evidence(now - 60)) == "unknown_session"  # a Claude that ran when it was last used
+    assert reason(later, _evidence(0.0)) == "unknown_session"  # start times unknown
+    assert reason(later, _evidence(now + 60, folder.name)) == "live_session"
+    assert reason(later, _evidence(now + 60), apply=False) == "idle_unowned" and folder.is_dir()
+    assert reason(later, _evidence(now + 60)) == "idle_unowned"
+    assert not folder.exists() and (root / "s" / "notes").is_dir()
+
+
+def test_numbered_scratch_used_during_the_sweep_is_kept(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a session that starts using the folder between the proof and the removal."""
+    root, folder = _numbered(tmp_path)
+    now = time.time()
+    monkeypatch.setattr(scratch, "time", SimpleNamespace(time=lambda: now + scratch.NUMBERED_IDLE_S + 60))
+    answers = iter([_evidence(math.inf), _evidence(math.inf, folder.name)])
+    report = scratch.sweep_sessions(root, apply=True, probe=lambda: next(answers), holders=_holders())
+    assert report["summary"]["removed"] == 0 and folder.is_dir()
+
+
+def test_numbered_scratch_a_process_holds_open_is_kept(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a directory held open from elsewhere, which psutil does not list, or an unreadable process."""
+    root, folder = _numbered(tmp_path)
+    now = time.time()
+    monkeypatch.setattr(scratch, "time", SimpleNamespace(time=lambda: now + scratch.NUMBERED_IDLE_S + 60))
+
+    def reason(holders: scratch.Holders) -> str:
+        report = scratch.sweep_sessions(root, apply=True, probe=lambda: _evidence(math.inf), holders=holders)
+        return next(row["reason"] for row in report["entries"] if row["entry"] == f"s/{folder.name}")
+
+    hold = "import os, sys; os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY); print('ready', flush=True); sys.stdin.read()"
+    with subprocess.Popen([sys.executable, "-c", hold, str(folder / "scratchpad")], cwd=tmp_path,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+        assert reason(_holders()) == "live_session"
+        child.communicate(timeout=30)
+    assert reason(_holders(complete=False)) == "holders_unknown"
+    assert folder.is_dir()
+    assert reason(_holders()) == "idle_unowned" and not folder.exists()
+
+
+def test_process_scan_finds_numbered_folders_and_the_oldest_claude(registry, monkeypatch) -> None:
+    """Defect class (#3080): ownership evidence that misses a shell inside the folder or a Claude's start."""
+    path = f"/tmp/claude-{os.getuid()}/s/123456789012/scratchpad"
+    young, old = FakeProcess(args=["claude"]), FakeProcess(args=["claude"])
+    young.started, old.started = 500.0, 200.0
+    shell = FakeProcess(args=["bash"], env={"PWD": path})
+    monkeypatch.setattr(scratch.psutil, "process_iter", lambda: iter([young, old, shell]))
+    evidence = scratch.process_evidence()
+    assert (evidence.live_folders, evidence.oldest_claude) == (frozenset({"123456789012"}), 200.0)
+
+    monkeypatch.setattr(scratch.psutil, "process_iter", lambda: iter([shell]))
+    assert scratch.process_evidence().oldest_claude == math.inf
+    old.started = None
+    monkeypatch.setattr(scratch.psutil, "process_iter", lambda: iter([old]))
+    assert scratch.process_evidence().oldest_claude == 0.0
+
+
+def test_numbered_scratch_written_during_the_last_holder_scan_is_kept(tmp_path: Path, monkeypatch) -> None:
+    """Defect class (#3080): a file written and closed during the scan leaves no holder, so fresh data was deleted."""
+    root, folder = _numbered(tmp_path)
+    now = time.time()
+    monkeypatch.setattr(scratch, "time", SimpleNamespace(time=lambda: now + scratch.NUMBERED_IDLE_S + 60))
+    scans = []
+
+    def holders(location: Path):
+        scans.append(location)
+        if len(scans) == 2:
+            (folder / "scratchpad" / "fresh").write_text("new")
+        return _holders()(location)
+
+    report = scratch.sweep_sessions(root, apply=True, probe=lambda: _evidence(math.inf), holders=holders)
+    assert len(scans) == 2 and report["summary"]["removed"] == 0
+    assert (folder / "scratchpad" / "fresh").read_text() == "new"
+
+
+def test_a_registered_claude_the_scan_misses_still_ages_the_folders(registry, monkeypatch) -> None:
+    """Defect class (#3080): a live session proven by the registry alone did not count as a running Claude."""
+    monkeypatch.setattr(scratch, "_kernel_start", lambda _pid: "100")
+    monkeypatch.setattr(scratch.psutil, "process_iter", lambda: iter([]))
+    process = FakeProcess(pid=123)
+    process.started = 200.0
+    monkeypatch.setattr(scratch.psutil, "Process", lambda _pid: process)
+    assert scratch.process_evidence().oldest_claude == 200.0
+    process.started = None
+    assert scratch.process_evidence().oldest_claude == 0.0
 
 
 def test_unknown_kept_regardless_of_age(tmp_path: Path) -> None:
@@ -282,6 +406,13 @@ class FakeProcess:
 
     def environ(self):
         return self.env
+
+    started: float | None = 1.0
+
+    def create_time(self):
+        if self.started is None:
+            raise scratch.psutil.AccessDenied(1)
+        return self.started
 
     def cwd(self):
         return "/"

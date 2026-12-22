@@ -613,6 +613,7 @@ def _operating_readers():
         launcher_aliases,
     )
     from lu_machinery.review import contract_canary, model_catalog
+    from lu_machinery.signals import registry as signals_registry
 
     def cooldown() -> int | None:
         chain = failover.load_failover_chain("codex", effective_model="gpt-6.2-sol")
@@ -652,6 +653,7 @@ def _operating_readers():
         "fleet_taxonomy.yaml": lambda: fleet_taxonomy.load_fleet_taxonomy().areas["infra"].aliases,
         "issue_streams.yaml": lambda: issue_stream_audit.load_registry().get("fixture"),
         "launcher_stream_aliases.tsv": lambda: launcher_aliases.load_launcher_aliases().get("fixture"),
+        "signals.yaml": lambda: signals_registry.load_registry(check_imports=False, check_runbooks=False).global_mode,
         "stack_pins.yaml": lambda: load_pin_rows(packaged_config_path("stack_pins.yaml"))[0]["pinned"],
         "terminal_abandon_succession.yaml": lambda: ignored_task_output.succession_streams()[0].get("codex-fixture"),
     }
@@ -691,6 +693,7 @@ def _operating_readers():
         ("fleet_taxonomy.yaml", "areas: {infra: {aliases: [fixture]}}", ("fixture",), "areas: []", "areas"),
         ("issue_streams.yaml", "streams: {fixture: {epics: [987654321]}}", [987654321], "streams: []", "streams"),
         ("launcher_stream_aliases.tsv", "fixture\tinfra-harness\tinfra\n", "infra-harness", "invalid", "line:1"),
+        ("signals.yaml", "global_mode: observe", "observe", "global_mode: invalid", "global_mode"),
         ("stack_pins.yaml", "1.2.3", "1.2.3", "pins: {}", "pins"),
         ("terminal_abandon_succession.yaml", 'streams: {"epic:987654321": {initiators: [codex-fixture]}}',
          "epic:987654321", "streams: []", "streams"),

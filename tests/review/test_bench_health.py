@@ -29,12 +29,12 @@ GROK = "grok-4.7-native"
 DEFAULT_COUNTS = {
     "anthropic": [GROK, "openai_frontier"],
     # C-10093: Sol never reviews Google-authored code or infra.
-    "google": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
-    "openai": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
-    "moonshot": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
-    "zhipu": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
-    "xai": ["openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
-    "deepseek": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
+    "google": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy"],
+    "openai": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy"],
+    "moonshot": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy"],
+    "zhipu": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy"],
+    "xai": ["openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy"],
+    "deepseek": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy"],
 }
 
 
@@ -117,13 +117,9 @@ def test_bench_exclusions_match_automatic_resolver(risk, profile, capsys):
             own = [] if family == "google" else neon
             sol = [] if family == "google" else ["openai_frontier"]  # C-10093
             assert results[family] == [*grok_seat, *sol, "claude-opus-5-5", "claude-opus-5-5-agy", *own]
-    if risk == "high":
-        rule = f"performed only by {CURRENT_SOL}, claude-opus-5-5, gemini-4-neon, grok-4.7"
-        assert rule in exclusions["openai"]["claude-sonnet-5-5"]
     if risk == "critical":
         assert set(exclusions["anthropic"]) == set(REVIEW_CANDIDATES) - set(results["anthropic"])
         assert not {"glm-5.3", "composer-2.5", "pool", "pool-xs"} & set(exclusions["anthropic"])
-        assert "Sonnet is excluded" in exclusions["openai"]["claude-sonnet-5-5"]
 
 
 @pytest.mark.parametrize("risk", ["low", "medium", "high", "critical"])
@@ -245,7 +241,7 @@ def test_bench_health_preserves_egress_gate(policy, monkeypatch):
     "route,names",
     [
         ("codex", {"openai_frontier"}),
-        ("claude", {"claude-opus-5-5", "claude-sonnet-5-5"}),
+        ("claude", {"claude-opus-5-5"}),
     ],
 )
 def test_bench_health_preserves_capacity_gate(status, reason, route, names, capsys):
@@ -283,9 +279,11 @@ def test_bench_health_preserves_capacity_gate(status, reason, route, names, caps
                     assert name not in excluded[family]
 
 
-def test_bench_health_preserves_critical_role_gate():
-    results = check_bench_health(routing_snapshot={}, review_profile="infra", risk="critical")
-    assert all("claude-sonnet-5-5" not in seats for seats in results.values())
+@pytest.mark.parametrize("risk", ["low", "medium", "high", "critical"])
+def test_bench_never_counts_a_retired_sonnet_seat(risk):
+    """#2643 defect class: the bench counts a retired reviewer as available capacity."""
+    results = check_bench_health(routing_snapshot={}, review_profile="infra", risk=risk)
+    assert not [seat for seats in results.values() for seat in seats if "sonnet" in seat]
 
 
 @pytest.mark.parametrize("risk", ["high", "critical"])

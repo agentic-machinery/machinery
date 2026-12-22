@@ -61,8 +61,8 @@ def test_account_writer_binds_review_broker_to_the_launched_process(tmp_path, mo
     scratch = tmp_path / "long-private-directory-for-host-broker" / "account-writer-scratch"
     scratch.mkdir(parents=True)
     decision = placement.place(
-        placement.PlacementSettings(enabled=True), task_class=placement.ClassReserve("agy:workspace-write", 1, 1),
-        snapshots=dict, open_charges=lambda _: 0, quarantined=lambda _: False, now=0, server=server,
+        placement.PlacementSettings(enabled=True), task_class=placement.ClassReserve("agy:workspace-write", 1),
+        snapshots=dict, quarantined=lambda _: False, now=0, server=server,
     )
     record = {"task_id": task, "run_nonce": nonce, "agent": "agy", "mode": "workspace-write", "status": "running",
               "agy_account": "b", "worktree_path": str(worktree), "trace_id": "b" * 32, "span_id": "c" * 16,

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery import host_context
+from lu_machinery.agent_runtime import codex_accounts
 from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
@@ -121,6 +122,15 @@ def _refused_only(out: Path, line: str) -> bool:
     stderr.unlink(missing_ok=True)
     return refused
 
+
+# What a fully provisioned peer reports: every model main's catalog admits and every account label.
+RUNS_EVERYTHING = {
+    "models": hands_serve.runnable_models(),
+    "accounts": ["agy:a", "agy:b", "claude:a", "claude:b", "claude:kk", "claude:szb",
+                 "codex:api", "codex:b-api", "codex:b-sub", "codex:sub"],
+}
+
+
 class Hands(placement.InProcessHands):
     def __init__(self, scratch):
         super().__init__(PEER, provider=self.outputs)
@@ -139,6 +149,8 @@ class Hands(placement.InProcessHands):
         self.artifacts = {}
         self.final_text = "Placed review complete."
         self.origin = ORIGIN
+        self.cannot_run = None
+        self.asked = []
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
 
     def hello(self):
@@ -148,9 +160,16 @@ class Hands(placement.InProcessHands):
             "available_memory_bytes": 12 * 1024**3,
             "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8,
             "memory_psi_some_avg10": 0.0, "memory_psi_some_avg60": 0.0, "memory_psi_some_avg300": 0.0,
-            "memory_psi_some_total": 0, "memory_psi_age_s": 0.0,
+            "memory_psi_some_total": 0, "memory_psi_age_s": 0.0, **RUNS_EVERYTHING,
+            "repositories": [self.origin],
             **self.capabilities,
         }
+
+    def can_run(self, origin_url, head, mode):
+        self.asked.append((origin_url, head, mode))
+        if isinstance(self.cannot_run, Exception):
+            raise self.cannot_run
+        return self.cannot_run
 
     def prepare(self, h, task_id, nonce, spec):
         assert spec["origin_url"] == self.origin
@@ -486,7 +505,6 @@ def test_busy_main_cannot_veto_idle_peer_write(world, local_origin, monkeypatch,
     [
         ("available_memory_bytes", 0, "below_memory_floor"),
         ("available_memory_bytes", 5 * 1024**3, "does_not_fit"),
-        ("available_cpu", 0, "does_not_fit"),
     ],
 )
 def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resource, value, expected_reason):
@@ -1039,15 +1057,147 @@ def test_incompatible_peer_never_starts_or_falls_back_to_main(world, monkeypatch
     assert store.read(TASK, missing_ok=True) is None
 
 
-@pytest.mark.parametrize("args", [(), ("--language-lane", "ukrainian")])
-def test_private_repo_placement_never_starts_or_falls_back_to_main(world, args):
-    world.enable()
-    world.hands.capabilities["sources_available"] = True
-    world.metadata["role"] = "private-code"
-    code, output = world.dispatch("--server", PEER, *args)
-    assert code == 2 and "placement_repo_private_unsupported" in output.err
-    assert not world.hands.hello_calls and not world.hands.audit
+@pytest.mark.parametrize(("answer", "reason"), [
+    ("review_test_environment_unavailable: primary .venv required",) * 2,
+    (placement.HandsReplyLost("can_run"), "can_run_unknown"),
+    (placement.HandsUnreachable("can_run"), "can_run_unknown"),
+    (placement.HandsRefused("verb_unknown"), "verb_unknown"),
+])
+def test_a_review_the_peer_would_refuse_runs_on_main(world, monkeypatch, answer, reason):
+    """Defect class: placement picks a peer that refuses the review at import, so the review never runs (#3162)."""
+    world.enable(weight="normal")
+    head = run_git(world.repo, "rev-parse", "HEAD").strip()
+    code, output = world.dispatch("--dry-run")
+    assert code == 0 and json.loads(output.out)["server"] == PEER, output.err
+    assert world.hands.asked == [(ORIGIN, head, "read-only")]
+    world.hands.cannot_run = answer
+    code, output = world.dispatch("--dry-run")
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert plan["server"] == plan["placement"]["server"] == placement.MAIN
+    assert plan["placement"]["reason"] == "main fallback" and plan["placement"]["refused"] == {PEER: reason}
+    assert PEER not in plan["placement"]["scores"] and plan["argv"] == ["local-provider"]
+    code, output = world.dispatch("--server", PEER)
+    assert code == 2 and f"placement_server_ineligible: {PEER}: {reason}" in output.err
+    assert store.read(TASK, missing_ok=True) is None and world.index.count(PEER) == 0
+    code, output = world.dispatch()
+    assert code == 0, output.err
+    record = store.read(TASK)
+    assert record["server"] == placement.MAIN and record["placement"]["refused"] == {PEER: reason}
+    assert "placement_prepare" not in record and world.index.count(PEER) == 0
+
+
+def test_a_fallback_to_main_still_needs_room_on_main(world, monkeypatch):
+    """Defect class: a run planned for a peer skips main's load check and then overloads main (#3162)."""
+    world.enable(weight="normal")
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=1000, cpu_count=1, proc_available=True))
+    assert world.dispatch("--dry-run")[0] == 0
+    world.hands.cannot_run = "placed_site_deps_invalid"
+    code, output = world.dispatch("--dry-run")
+    assert code == 3 and "MemAvailable" in output.err, output.err
+
+
+def make_private(world, monkeypatch):
+    """The dispatched repository as the registry describes a private one."""
+    slug = world.metadata["github"]
+    world.metadata.update(role="private-code", visibility="private")
+    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda _: False)
+    monkeypatch.setattr(worker.agy_sandbox, "private_repository", lambda name: name == slug)
+
+
+@pytest.mark.parametrize("server", [(), ("--server", PEER)])
+def test_a_private_repository_runs_on_a_peer_like_a_public_one(world, monkeypatch, server):
+    """Defect class: a private repository is refused placement, so its work can only run on main (#3162)."""
+    world.enable(weight="normal")
+    make_private(world, monkeypatch)
+    code, output = world.dispatch(*server)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["placement"]["server"], record["status"]) == (PEER, "done"), record.get("error")
+    assert world.hands.provider_execs == 1
+
+
+@pytest.mark.parametrize("server", [(), ("--server", PEER)])
+def test_a_private_repository_write_places_on_a_peer(world, local_origin, monkeypatch, server):
+    """Defect class: only the read-only half of private work may leave main (#3162)."""
+    world.enable(("codex:workspace-write",), weight="normal")
+    make_private(world, monkeypatch)
+    code, output = world.dispatch("--mode", "workspace-write", "--base", "origin/main", *server, "--dry-run")
+    assert code == 0 and json.loads(output.out)["server"] == PEER, output.err
+
+
+@pytest.mark.parametrize(("repositories", "missing"), [([], "repository_missing"), (None, "repositories_unreported"),
+                                                       (["https://example.invalid/other.git"], "repository_missing")])
+def test_a_peer_without_a_checkout_of_the_repository_is_never_chosen(world, monkeypatch, repositories, missing):
+    """Defect class: work placed on a peer with no checkout of its repository dies there (``origin_unknown``) (#3162)."""
+    world.enable(weight="prefer")
+    make_private(world, monkeypatch)
+    world.hands.capabilities["repositories"] = repositories
+    code, output = world.dispatch("--dry-run")
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert plan["server"] == placement.MAIN and plan["placement"]["refused"] == {PEER: missing}
+    code, output = world.dispatch("--server", PEER)
+    assert code == 2 and f"placement_server_ineligible: {PEER}: {missing}" in output.err
     assert store.read(TASK, missing_ok=True) is None
+
+
+@pytest.mark.parametrize(("remote", "config", "pushed"), [
+    ("https://github.com/sample-org/private-repo.git", None, True),
+    ("https://github.com/sample-org/public-repo.git", None, False),
+    ("https://github.com/sample-org/unknown-repo.git", None, False),
+    ("https://github.com/sample-org/private-repo.git", ("http.sslVerify", "false"), False),
+])
+def test_only_a_trusted_private_landing_skips_the_public_leak_scan(tmp_path, monkeypatch, remote, config, pushed):
+    """Defect class: a private repository's placed commits are refused by the scan for public text, or a public,
+    unknown or redirectable destination skips it (#3162)."""
+    from lu_machinery.opsec import git_push, prepublish
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    run_git(tree, "init", "-b", "main")
+    run_git(tree, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-m", "Start")
+    run_git(tree, "update-ref", "refs/remotes/origin/main", "HEAD")
+    if config:
+        run_git(tree, "config", *config)
+    product = tmp_path / "product"
+    linter = product / "scripts/audit/lint_opsec_leaks.py"
+    linter.parent.mkdir(parents=True)
+    linter.write_text("raise SystemExit(1)")  # the leak scan finds something in this range
+    monkeypatch.setattr(git, "product_root", lambda: product)
+    monkeypatch.setattr(prepublish, "is_private", lambda dest: dest == "github.com/sample-org/private-repo")
+    monkeypatch.setattr(git_push, "scan_push", lambda *_a, **_k: None)
+    real_git = git._verification_git
+    monkeypatch.setattr(git, "_verification_git", lambda path, *args, **kwargs: (
+        "" if args[0] == "fetch" else real_git(path, *args, **kwargs)))
+    commit = run_git(tree, "rev-parse", "HEAD")
+    if pushed:
+        git._require_public_push(tree, remote, "refs/heads/work", commit)
+    else:
+        with pytest.raises(git._Kept):
+            git._require_public_push(tree, remote, "refs/heads/work", commit)
+
+
+def test_an_unregistered_repository_never_starts_on_a_peer(world, monkeypatch):
+    """Defect class: lifting the private refusal also places a repository the registry does not know (#3162)."""
+    world.enable()
+    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda _: False)
+    monkeypatch.setattr(worker.agy_sandbox, "private_repository", lambda _: False)
+    code, output = world.dispatch("--server", PEER)
+    assert code == 2 and "placement_repo_unregistered" in output.err
+    assert not world.hands.count("prepare") and store.read(TASK, missing_ok=True) is None
+
+
+def test_an_unverifiable_origin_keeps_automatic_work_on_main(world):
+    """Defect class: a checkout whose origin cannot be verified fails a dispatch that main could run (#3162)."""
+    world.enable(weight="prefer")
+    run_git(world.repo, "config", "alias.x", "status")
+    code, output = world.dispatch("--dry-run")
+    assert code == 0 and json.loads(output.out)["server"] == placement.MAIN, output.err
+    code, output = world.dispatch("--server", PEER)
+    assert code == 2 and "URL rewrites cannot be verified" in output.err
+    assert not world.hands.hello_calls and store.read(TASK, missing_ok=True) is None
 
 
 def test_placed_read_only_artifacts_survive_peer_release(world):
@@ -1300,18 +1450,85 @@ def test_implicit_dispatch_preserves_main_and_never_chooses_manual_only_peer(wor
     assert store.read(TASK, missing_ok=True) is None
 
 
-def test_main_memory_refusal_does_not_replace_an_atomic_peer_worker_limit(world, monkeypatch):
+def open_charge(world, task):
+    world.index.durable_root.mkdir(parents=True, exist_ok=True)
+    world.index.open(placement.Charge(PEER, task, "a" * 32, placement.run_hash(task, "a" * 32), 1, "x"))
+
+
+def test_main_memory_refusal_does_not_replace_the_peers_own_admission(world, monkeypatch):
+    """Defect classes: main's full pool refuses a peer run; or a peer with memory headroom and healthy pressure is
+    refused for its load average (no free CPU) or a fixed worker count (``worker_limit`` is 1) (#2960)."""
     world.enable()
+    world.hands.capabilities = {"available_cpu": 0}
+    monkeypatch.setattr(worker, "reconcile_placement", lambda *_: None)
+    for number in range(3):
+        open_charge(world, f"earlier-{number}")
     monkeypatch.setattr(dispatch_admission, "_pool_check",
                         lambda *a, **k: dispatch_admission.PoolOutcome(None, None, "codex:read-only", 1, failure="main pool full"))
     code, output = world.dispatch("--dry-run")
     assert code == 3 and "main pool full" in output.err
     code, output = world.dispatch("--server", PEER)
     assert code == 0, output.err
-    assert world.index.count(PEER) == 1
-    code, output = world.dispatch("--server", PEER, task="second-review")
-    assert code == 2 and "worker_limit" in output.err
-    assert world.index.count(PEER) == 1 and not world.hands.provider_execs
+    assert store.read(TASK)["placement"]["refused"] == {}
+    assert world.index.count(PEER) == 4 and not world.hands.provider_execs
+
+
+def test_dispatches_that_read_the_same_free_memory_cannot_all_take_it(world, monkeypatch):
+    """Defect class: without a worker count, every dispatch that planned on one memory reading is admitted (#2960)."""
+    world.enable()
+    # 1 GiB runner reserve, 4 GiB floor and one 2 GiB class reserve: room for one more worker, not two.
+    world.hands.capabilities = {"available_memory_bytes": 7 * 1024**3}
+    read = world.hands.hello
+
+    def racing_hello():
+        reply = read()
+        open_charge(world, "racing-task")
+        return reply
+
+    monkeypatch.setattr(worker, "reconcile_placement", lambda *_: None)
+    with monkeypatch.context() as racing:
+        racing.setattr(world.hands, "hello", racing_hello)
+        code, output = world.dispatch("--server", PEER)
+    assert code == 2 and f"{PEER}: does_not_fit" in output.err
+    assert world.index.count(PEER) == 1 and store.read(TASK, missing_ok=True) is None
+    # A reading taken with that charge already open covers it, so its room is the next worker's.
+    code, output = world.dispatch("--server", PEER, task="later-task")
+    assert code == 0, output.err
+    assert world.index.count(PEER) == 2
+
+
+@pytest.mark.parametrize(("lacks", "args", "missing"), [
+    ("models", (), f"model_missing:{MODEL}"),
+    ("accounts", (), "account_binding_missing:codex:sub"),
+    ("accounts", ("--codex-account", "b"), "account_binding_missing:codex:b-sub"),
+])
+def test_dispatch_never_places_a_task_on_a_peer_without_its_model_or_account(
+    world, tmp_path, monkeypatch, lacks, args, missing,
+):
+    """Defect class: dispatch plans without the task's resolved model or account label, so the peer run dies (#3162)."""
+    world.enable(weight="prefer")
+    # Main's own binding of the named account; the test never reads this host's.
+    login = tmp_path / "codex-b"
+    login.mkdir(mode=0o700)
+    accounts = tmp_path / "codex_accounts.json"
+    accounts.write_text(json.dumps({"schema_version": 1, "accounts": {
+        "b-sub": {"codex_home": str(login), "budget_usd": 200}}}))
+    accounts.chmod(0o600)
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setattr(codex_accounts, "_require_login", lambda *_: None)
+    monkeypatch.setattr(cli.admission, "codex_account", lambda agent, label: {
+        "codex_account": codex_accounts.resolve_codex_account_label(label)})
+    code, output = world.dispatch(*args, "--dry-run")
+    assert code == 0 and json.loads(output.out)["server"] == PEER, output.err
+    item = missing.partition(":")[2]
+    world.hands.capabilities = {lacks: [name for name in RUNS_EVERYTHING[lacks] if name != item]}
+    code, output = world.dispatch(*args, "--dry-run")
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert plan["server"] == placement.MAIN and plan["placement"]["refused"] == {PEER: missing}
+    code, output = world.dispatch(*args, "--server", PEER)
+    assert code == 2 and f"placement_server_ineligible: {PEER}: {missing}" in output.err
+    assert store.read(TASK, missing_ok=True) is None
 
 
 @pytest.mark.parametrize(("path", "allowed"), [("owned.txt", True), ("outside.txt", False)])
@@ -2123,7 +2340,7 @@ def test_peer_hello_without_pressure_marks_peer_ineligible_while_main_stays_usab
     legacy_hello = {
         "protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot",
         "available_memory_bytes": 12 * 1024**3, "available_cpu": 4,
-        "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8,
+        "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8, **RUNS_EVERYTHING, "repositories": [ORIGIN],
     }
     monkeypatch.setattr(world.hands, "hello", lambda: legacy_hello)
     code, output = world.dispatch()
@@ -2165,14 +2382,13 @@ def test_fill_server2_first_default_placement_and_main_pinning(
     plan_rw = json.loads(out_rw.out)
     assert plan_rw["server"] == PEER and plan_rw["placement"]["reason"] == "peer preferred"
 
-    # 2) When PEER hits its worker_limit, automatic placement falls back cleanly to main.
-    world.index.durable_root.mkdir(parents=True, exist_ok=True)
-    world.index.open(placement.Charge(PEER, "existing-peer-task", "a" * 32, placement.run_hash("existing-peer-task", "a" * 32), 1, "x"))
+    # 2) When PEER has no memory headroom, automatic placement falls back cleanly to main.
+    world.hands.capabilities = {"available_memory_bytes": 6 * 1024**3}
     code_full, out_full = world.dispatch("--task-id", "peer-full", "--dry-run")
     assert code_full == 0, out_full.err
     plan_full = json.loads(out_full.out)
-    assert plan_full["server"] == placement.MAIN and plan_full["placement"]["refused"] == {PEER: "worker_limit"}
-    world.index.remove(PEER, "existing-peer-task", "a" * 32)
+    assert plan_full["server"] == placement.MAIN and plan_full["placement"]["refused"] == {PEER: "does_not_fit"}
+    world.hands.capabilities = {}
 
     # 3) When PEER is unreachable, automatic placement falls back cleanly to main.
     with monkeypatch.context() as down:
@@ -2182,7 +2398,7 @@ def test_fill_server2_first_default_placement_and_main_pinning(
         plan_down = json.loads(out_down.out)
         assert plan_down["server"] == placement.MAIN and plan_down["placement"]["refused"] == {PEER: "snapshot_missing"}
 
-    # 4) Main-only pinning stays intact: --branch/--pr write takeovers, private repos, and Ukrainian-without-Sources.
+    # 4) Main-only pinning stays intact: --branch/--pr write takeovers and Ukrainian-without-Sources.
     run_git(local_origin, "branch", "topic-pin", "main")
     for task_name, extra in (
         ("pin-branch", ("--mode", "workspace-write", "--base", "origin/main", "--branch", "topic-pin")),
@@ -2201,12 +2417,12 @@ def test_fill_server2_first_default_placement_and_main_pinning(
         plan_uk = json.loads(out_uk.out)
         assert plan_uk["server"] == placement.MAIN and plan_uk["placement"]["refused"] == {PEER: "sources_unavailable"}
 
-    # Private repository stays pinned to main.
+    # A private repository is not pinned to main (#3162).
     world.metadata["visibility"] = "private"
     world.metadata["private"] = True
-    code_priv, out_priv = world.dispatch("--task-id", "pin-priv", "--dry-run")
+    code_priv, out_priv = world.dispatch("--task-id", "private-fill", "--dry-run")
     assert code_priv == 0, out_priv.err
-    assert json.loads(out_priv.out)["server"] == placement.MAIN
+    assert json.loads(out_priv.out)["server"] == PEER
 
 
 def test_peer_memory_floor_admits_until_floor_and_falls_back_to_main(
@@ -2300,3 +2516,84 @@ def test_main_refuses_bundle_even_with_valid_turn_response(tmp_path):
     worker._settle_placed_provider(run, spec, {"orchestrator": {"stream": "epic:9"}},
                                    SimpleNamespace(n=1, returncode=0), tmp_path / "stdout", tmp_path / "stderr", None)
     assert failure == ["orchestrator_product_write"]
+
+
+def test_placed_no_deliverable_settlements_always_record_settle_cause(tmp_path, monkeypatch):
+    """Defect class: placed no_deliverable settlements (missing commits bundle, empty provider response, or crash
+    recovery projection) omit no_deliverable_reason, causing settlement_cause_not_recorded unknowns in telemetry."""
+    from lu_machinery.api import telemetry_router
+    from lu_machinery.telemetry import emit as telemetry_emit
+    from lu_machinery.telemetry import query as telemetry_query
+    from tests.telemetry import heldout_fixtures as telemetry_fixtures
+
+    # 1. Placed workspace-write run with no commits bundle abandons with placement_commits_missing.
+    abandoned: list[tuple[str, str | None]] = []
+    output = (b'{"event":"init","model":"gemini-4-neon-high"}\n'
+              b'{"event":"result","result":{"status":"SUCCESS","response":"Done.\\nchanges: \\"none\\""}}\n')
+    run_missing_commits = SimpleNamespace(
+        imported_output=lambda n, name: output if name == "stdout" else None,
+        abandon=lambda status, error: abandoned.append((status, error)),
+        fail=lambda error: abandoned.append(("failed", error)),
+        read=lambda: {"launches": {"1": {}}},
+    )
+    spec = TaskSpec("placed-no-commits", "agy", "gemini-4-neon-high", "high", "workspace-write", tmp_path,
+                    tmp_path / "prompt", tmp_path / "final", agy_account="b")
+    monkeypatch.setattr(store, "replace", lambda *_a, **_kw: None)
+    rec_commits = {"task_id": "placed-no-commits", "run_nonce": "a" * 32, "repo": "pub", "mode": "workspace-write",
+                   "placement": {"server": PEER}}
+    worker._settle_placed_provider(run_missing_commits, spec, rec_commits,
+                                   SimpleNamespace(n=1, returncode=0), tmp_path / "s1.out", tmp_path / "s1.err", None)
+    assert abandoned == [("no_deliverable", "placement_commits_missing")]
+    worker._project_placement(rec_commits, {"status": abandoned[0][0], "error": abandoned[0][1]})
+    assert rec_commits["no_deliverable_reason"] == "placement_commits_missing"
+    ev_commits = telemetry_emit.settlement_event(rec_commits, repos=telemetry_fixtures.REPOS)
+    assert ev_commits["settle_cause"] == "placement_commits_missing"
+    assert telemetry_query._outcome(ev_commits) == "failed"
+    assert telemetry_query._unknown_reason(ev_commits) is None
+
+    # 2. Placed run whose stripped final response is empty records missing_final_message.
+    abandoned.clear()
+    empty_output = (b'{"event":"init","model":"gemini-4-neon-high"}\n'
+                    b'{"event":"result","result":{"status":"SUCCESS","response":" \\nchanges: \\"none\\""}}\n')
+    run_empty = SimpleNamespace(
+        imported_output=lambda n, name: empty_output if name == "stdout" else None,
+        abandon=lambda status, error: abandoned.append((status, error)),
+        fail=lambda error: abandoned.append(("failed", error)),
+        read=lambda: {"launches": {"1": {}}},
+    )
+    rec_empty = {"task_id": "placed-empty", "run_nonce": "b" * 32, "repo": "pub", "mode": "workspace-write",
+                 "placement": {"server": PEER}}
+    worker._settle_placed_provider(run_empty, spec, rec_empty,
+                                   SimpleNamespace(n=1, returncode=0), tmp_path / "s2.out", tmp_path / "s2.err", None)
+    assert len(abandoned) == 1
+    assert abandoned[0][0] == "no_deliverable"
+    assert (abandoned[0][1] or "").partition(":")[0] == "missing_final_message"
+    worker._project_placement(rec_empty, {"status": abandoned[0][0], "error": abandoned[0][1]})
+    ev_empty = telemetry_emit.settlement_event(rec_empty, repos=telemetry_fixtures.REPOS)
+    assert ev_empty["settle_cause"] == "missing_final_message"
+    assert telemetry_query._outcome(ev_empty) == "failed"
+    assert telemetry_query._unknown_reason(ev_empty) is None
+
+    # 3. Crash-recovery projection handles legacy prose errors and missing errors without leaving cause null.
+    for raw_error, expected_cause in (
+        ("provider returned no successful final response", "missing_final_message"),
+        ("Unstructured Legacy Error!", "placement_no_deliverable"),
+        (None, "placement_no_deliverable"),
+    ):
+        rec = {"task_id": "placed-recover", "run_nonce": "c" * 32, "repo": "pub", "mode": "workspace-write",
+               "placement": {"server": PEER}}
+        worker._project_placement(rec, {"status": "no_deliverable", "error": raw_error})
+        ev = telemetry_emit.settlement_event(rec, repos=telemetry_fixtures.REPOS)
+        assert ev["settle_cause"] == expected_cause
+        assert telemetry_query._outcome(ev) == "failed"
+        assert telemetry_query._unknown_reason(ev) is None
+        _symptom, _cause, known, _next = telemetry_router._describe_item(
+            {"stage": "run", "status": "no_deliverable", "settle_cause": expected_cause},
+            is_refused=False, is_cancelled=False, is_unknown=False,
+        )
+        assert known is True
+
+    # 4. Non-no_deliverable projection clears any stale no_deliverable_reason.
+    stale = {"placement": {"server": PEER}, "no_deliverable_reason": "placement_commits_missing"}
+    worker._project_placement(stale, {"status": "done", "error": None})
+    assert "no_deliverable_reason" not in stale

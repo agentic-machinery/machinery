@@ -70,8 +70,24 @@ def _allowlist_lookup() -> dict[tuple[str, str], int]:
     return {(path, snippet): max_count for path, snippet, max_count in _ALLOWLIST}
 
 
+def _default_root() -> Path:
+    """Checkout to check when ``repo_root`` is omitted.
+
+    A checkout working directory (``pyproject.toml`` or ``.git`` beside
+    ``lu_machinery/`` or ``scripts/``) wins over an inherited ``LU_PRODUCT_ROOT``
+    pointing at another repository or primary checkout.
+    """
+
+    cwd = Path.cwd().resolve()
+    if ((cwd / "pyproject.toml").is_file() or (cwd / ".git").exists()) and (
+        (cwd / "lu_machinery").is_dir() or (cwd / "scripts").is_dir()
+    ):
+        return cwd
+    return product_root().resolve()
+
+
 def iter_scan_paths(repo_root: Path | None = None) -> list[Path]:
-    root = (repo_root or product_root()).resolve()
+    root = (repo_root or _default_root()).resolve()
     found: list[Path] = []
     for pattern in _SCAN_GLOBS:
         found.extend(root.glob(pattern))
@@ -85,7 +101,7 @@ def iter_scan_paths(repo_root: Path | None = None) -> list[Path]:
 
 def find_raw_rm_rf(repo_root: Path | None = None) -> list[tuple[str, str]]:
     """Return ``(path:line, snippet)`` findings not covered by the allowlist."""
-    root = (repo_root or product_root()).resolve()
+    root = (repo_root or _default_root()).resolve()
     allowlist = _allowlist_lookup()
     usage: dict[tuple[str, str], int] = {}
     findings: list[tuple[str, str]] = []

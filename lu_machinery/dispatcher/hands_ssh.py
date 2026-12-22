@@ -49,6 +49,7 @@ from lu_machinery.dispatcher.placement import (
 )
 
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_REASON = re.compile(_CODE.pattern + r"(?:: [A-Za-z0-9 ._/-]{1,120})?")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
 # ssh logs this at ``LogLevel=VERBOSE`` once user authentication succeeded: from then on the request is on its way,
@@ -64,10 +65,12 @@ _PRESSURE_HELLO_FIELDS = (
     "memory_psi_some_total",
     "memory_psi_age_s",
 )
+# What the peer can run (#3162): model IDs, account labels and the origins it has a checkout of. None: it did not say.
+_CAPABILITY_HELLO_FIELDS = ("models", "accounts", "repositories")
 HELLO_FIELDS = (
     "protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
     "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available",
-    *_PRESSURE_HELLO_FIELDS,
+    *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS,
 )
 
 
@@ -203,9 +206,9 @@ class SshHands:
         reply, _ = self._call("hello")
         if reply.get("server") != self.server:
             raise PlacementError("placement_hello_mismatch", "server")
-        # Older peers omit sources_available and memory PSI pressure fields.
-        # An explicit null for sources_available is malformed; null pressure fields mean unknown PSI on the peer.
-        reply = {"sources_available": False, **dict.fromkeys(_PRESSURE_HELLO_FIELDS), **reply}
+        # Older peers omit sources_available, memory PSI pressure and capability fields.
+        # An explicit null for sources_available is malformed; a null pressure or capability field means unknown.
+        reply = {"sources_available": False, **dict.fromkeys(_PRESSURE_HELLO_FIELDS + _CAPABILITY_HELLO_FIELDS), **reply}
         hello: dict[str, Any] = {name: reply.get(name) for name in HELLO_FIELDS}
         counts = [hello[name] for name in ("protocol_version", "available_memory_bytes", "ops_slice_memory_bytes",
                                            "runner_slice_memory_bytes")]
@@ -231,8 +234,21 @@ class SshHands:
             if type(age_val) not in (int, float) or not math.isfinite(age_val) or age_val < 0.0:
                 raise PlacementError("placement_hello_invalid")
             hello["memory_psi_age_s"] = float(age_val)
+        for name in _CAPABILITY_HELLO_FIELDS:
+            names = hello[name]
+            if names is not None and not (isinstance(names, list) and all(isinstance(item, str) for item in names)):
+                raise PlacementError("placement_hello_invalid")
         hello["available_cpu"] = float(cpu)
         return hello
+
+    def can_run(self, origin_url: str, head: str, mode: str) -> str | None:
+        """Why the peer could not prepare this commit for a worker, or ``None`` when it can."""
+        reply, _ = self._call("can_run", {"origin_url": origin_url, "head": head, "mode": mode})
+        reason = reply.get("reason")
+        if set(reply) != {"ok", "reason"} or not (
+                reason is None or (isinstance(reason, str) and _REASON.fullmatch(reason))):
+            raise HandsReplyLost("can_run")
+        return reason
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:
         reply, _ = self._call("prepare", {"h": h, "task_id": task_id, "nonce": nonce, "spec": dict(spec)})

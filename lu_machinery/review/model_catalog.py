@@ -1053,10 +1053,6 @@ def validate_catalog(data: Any) -> dict[str, Any]:
                 seen.add(candidate_name)
                 model_id = candidates[candidate_name]["model_id"]
                 rung_models.add(model_id)
-                if risk == "critical" and model_id.startswith("claude-sonnet-"):
-                    raise ModelCatalogError(
-                        f"review_ladders.{risk}: Sonnet is excluded from security review by core.md P2"
-                    )
                 if refusal := risk_reviewer_refusal(model_id, risk, catalog):
                     raise ModelCatalogError(f"review_ladders.{risk} candidate {candidate_name!r}: {refusal}")
                 if models[model_id]["lifecycle"] != "active":

@@ -354,31 +354,31 @@ def test_steering_guards_bad_params_and_default_orient_compat(tmp_path):
 @pytest.mark.parametrize(("task_fields", "age", "limit", "expected"), [
     pytest.param(
         ({"server": "main"}, {"server": "main"}), 1, 4,
-        "live=2; main live=2 free=unknown; host-peer live=0 free=4", id="idle-peer",
+        "live=2; main live=2; host-peer live=0", id="idle-peer",
     ),
     pytest.param(
         ({"server": "main"}, {"server": "host-peer"}), 1, 4,
-        "live=2; main live=1 free=unknown; host-peer live=1 free=3", id="both-live",
+        "live=2; main live=1; host-peer live=1", id="both-live",
     ),
     pytest.param(
         ({"placement": {"server": "host-peer"}}, {"placement": {"server": "main"}, "server": "host-peer"},
          {"placement": {}, "server": "main"}), 1, 4,
-        "live=3; main live=2 free=unknown; host-peer live=1 free=3", id="admission-holds",
+        "live=3; main live=2; host-peer live=1", id="admission-holds",
     ),
     pytest.param(
         ({"server": "main"}, {}, {"server": ["host-peer"]}, {"server": "unconfigured"}), 1, 4,
-        "live=4; main live>=1 free=unknown; host-peer live=unknown free=unknown; unknown_attribution=3",
+        "live=4; main live>=1; host-peer live=unknown; unknown_attribution=3",
         id="unknown-attribution",
     ),
     pytest.param(
-        ({"server": "main"},), 61, 4, "live=?; main live=unknown free=unknown; host-peer live=unknown free=unknown",
+        ({"server": "main"},), 61, 4, "live=?; main live=unknown; host-peer live=unknown",
         id="expired-observation",
     ),
     pytest.param(
-        ({"server": "host-peer"},), 1, 0, "live=1; main live=0 free=unknown; host-peer live=1 free=0", id="over-limit",
+        ({"server": "host-peer"},), 1, 0, "live=1; main live=0; host-peer live=1", id="over-limit",
     ),
     pytest.param(
-        ({"server": "main"},), 1, "bad", "live=1; main live=1 free=unknown; placement=unknown", id="invalid-settings",
+        ({"server": "main"},), 1, "bad", "live=1; main live=1; placement=unknown", id="invalid-settings",
     ),
 ])
 def test_steering_workers_exposes_idle_peer_and_unknown_attribution(tmp_path, monkeypatch, task_fields, age, limit, expected):

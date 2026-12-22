@@ -12,6 +12,8 @@ from urllib.parse import unquote
 import yaml
 
 from lu_machinery.agent_runtime import bounded_advisory as advisory
+from lu_machinery.agent_runtime.mechanical_admission import MechanicalAdmissionRefused, refuse_mechanical_task
+from lu_machinery.agent_runtime.retired_seat_admission import CommitTree, worktree_trees
 from lu_machinery.ai_agent_bridge.routing_guard import (
     SAVANT_MODEL,
     SAVANT_PROVIDER,
@@ -217,7 +219,6 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     if not red_team_only and (refusal := retired_model_refusal(normalized_model, catalog)):
         raise ValueError(refusal)
     if agent == "agy":
-        from lu_machinery.agent_runtime.adapters.agy import is_retired_agy_launch_model
         from lu_machinery.dispatcher.providers.agy import _agy_model_ids, transport_model
 
         # A generic effort suffix still names a catalog model (gemini-4-argon-xhigh), but agy
@@ -228,8 +229,6 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
             names = sorted(name for name in listed if canonical_model_id(name, catalog) == identity)
             raise ValueError(f"model {model!r} is not an AGY selector the model catalog lists for "
                              f"{identity}; listed: {', '.join(names) or 'none'}")
-        if is_retired_agy_launch_model(wire_model):
-            raise ValueError(f"model {model!r} is retired for AGY dispatch")
     # Operator 2026-11-17: an effort outside the model's catalog list is refused, never mapped.
     if refusal := effort_refusal(identity, options.get("effort"), catalog):
         raise ValueError(refusal)
@@ -372,6 +371,31 @@ def check_bounded_advisory(args, model: str, repo: Path, prompt: bytes) -> dict:
         raise ValueError(str(exc)) from None
 
 
+def check_helper_admission(args, model: str, repo: Path, worktree: Path, start: str, prompt: bytes) -> bool:
+    """Whether ``model`` is a helper-only model, admitted for this typed task (#2643).
+
+    A helper-only model has no default work, and neither a driver brief nor an advisor envelope widens what it
+    may do. Owned content is read where the task will run: the reused worktree, or the planned start commit.
+    """
+    from lu_machinery.dispatcher.admission import review_typed
+
+    catalog = load_model_catalog()
+    identity = canonical_model_id(_normalize_native_claude_alias(args.agent, model), catalog)
+    if identity is None or "mechanical_only" not in catalog["models"][identity]["roles"]:
+        return False
+    try:
+        refuse_mechanical_task(
+            (identity,), mode=args.mode, task_family=args.research_task_family, task_role=args.research_role,
+            paths=[*args.owned_path, *args.research_owned_path], review=review_typed(vars(args)) or bool(args.risk),
+            language_lane=bool(args.language_lane), research_track=args.research_track,
+            task_prompt=prompt.decode("utf-8", "surrogateescape"),
+            trees=lambda: worktree_trees(worktree) if worktree.is_dir() else [CommitTree(repo, start)],
+        )
+    except MechanicalAdmissionRefused as exc:
+        raise ValueError(str(exc)) from None
+    return True
+
+
 def check_advisory_role(args, agent: str, model: str) -> dict:
     """Record a read-only advisory decision's catalog role and the digest it binds.
 
@@ -436,7 +460,9 @@ def check_private_input(spec: TaskSpec, repo_key: str) -> None:
         if not private_payload and _is_private_repo(entry):
             raise ValueError("savant_repository_refused: private repositories require a private data class")
     private = {key: item for key, item in repos.items() if _is_private_repo(item)}
-    roots = [git.resolve_repo(key)[0] for key in private]
+    # A non-target sibling need not be checked out to protect its declared path.
+    roots = [(git.repos_root() / item["local_name"]).resolve() if item.get("external")
+             else git.resolve_repo(key)[0] for key, item in private.items()]
     if not private_payload:
         if git.resolve_repo(repo_key)[0] in roots:
             return _handle_private_input(spec, "private input is not permitted for this agent")

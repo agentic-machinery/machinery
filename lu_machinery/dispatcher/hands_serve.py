@@ -76,6 +76,7 @@ _SLICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.slice")
 _UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
 _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
 _LOCK_POLL_S = 0.05
+_PROBE_STALE_S = 3600.0
 # Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
 _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
 
@@ -86,6 +87,47 @@ def sources_available() -> bool:
         verify_run.DEFAULT_SOURCES + "/health", method="GET", timeout=2.0, guarded=True,
     )
     return status == 200 and elapsed < 2.0
+
+
+def runnable_models() -> list[str] | None:
+    """The model IDs a worker here admits: this server's own catalog, its overlay included, without retired models.
+    ``None`` when the catalog cannot be read."""
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    try:
+        models = load_model_catalog()["models"]
+    except (OSError, ValueError):
+        return None
+    return sorted(name for name, entry in models.items() if entry["lifecycle"] != "retired")
+
+
+def runnable_accounts() -> list[str]:
+    """``<agent>:<label>`` for every account a worker here can bind: labels only, never a path, identity or secret.
+
+    A default label needs no binding and is always listed; its login is not probed. Any other label is listed only
+    when this server's private binding file binds it to a private directory that exists.
+    """
+    from lu_machinery.agent_runtime import agy_accounts, attempt_boundary, codex_accounts
+
+    def claude_home(label: str) -> None:
+        with attempt_boundary._open_claude_directory(attempt_boundary.load_claude_account_binding(label).config_dir):
+            pass
+
+    found = [f"agy:{agy_accounts.DEFAULT_AGY_ACCOUNT}", f"claude:{attempt_boundary.DEFAULT_CLAUDE_ACCOUNT}",
+             f"codex:{codex_accounts.DEFAULT_CODEX_ACCOUNT}"]
+    bound: tuple[tuple[str, tuple[str, ...], Callable[[str], object]], ...] = (
+        ("agy", agy_accounts.AGY_BOUND_ACCOUNTS, agy_accounts.agy_account_home),
+        ("claude", tuple(label for label in attempt_boundary.CLAUDE_ACCOUNT_LABELS
+                         if label != attempt_boundary.DEFAULT_CLAUDE_ACCOUNT),
+         claude_home),
+        ("codex", codex_accounts.CODEX_BOUND_ACCOUNTS, codex_accounts.codex_account_home),
+    )
+    for agent, labels, binding in bound:
+        for label in labels:
+            with suppress(OSError, ValueError):  # each reader's typed refusal is a ValueError
+                binding(label)
+                found.append(f"{agent}:{label}")
+    return sorted(found)
 
 
 def memory_pressure(proc_root: Path = Path("/proc")) -> dict[str, float | int | None]:
@@ -247,6 +289,10 @@ def _is_bool(value: object) -> bool:
     return isinstance(value, bool)
 
 
+def _is_mode(value: object) -> bool:
+    return isinstance(value, str) and value in placement.PLACED_MODES
+
+
 def _is_launch(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_LAUNCH
 
@@ -269,9 +315,12 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "name": _matches(placement._BLOB), "sha256": _matches(placement._SHA256),
     "launch_digest": _matches(placement._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
+    "origin_url": _matches(_URL), "head": _matches(_COMMIT),
+    "mode": _is_mode,
 }
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
+    "can_run": frozenset({"origin_url", "head", "mode"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
     "start": frozenset({"h", "n", "launch_digest"}),
@@ -386,7 +435,7 @@ class Host:
 
     # -- systemd
 
-    def _systemd(self, *argv: str) -> subprocess.CompletedProcess[str]:
+    def _systemd(self, *argv: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
         tool = shutil.which(argv[0])
         if tool is None:
             raise Refusal("systemd_unavailable")
@@ -394,7 +443,7 @@ class Host:
             # A fixed argv list; no shell. ``--user``: this server's own manager, never the system one.
             return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 [tool, "--user", *argv[1:]], capture_output=True, text=True, check=False,
-                timeout=self.settings.systemd_timeout_s, stdin=subprocess.DEVNULL)
+                timeout=self.settings.systemd_timeout_s, input=stdin)
         except subprocess.TimeoutExpired:
             raise NoAnswer("systemd_timeout") from None
 
@@ -436,7 +485,10 @@ class Host:
     def hello(self) -> dict[str, Any]:
         """The C3 contract's ``hello`` (``hands_ssh.HELLO_FIELDS``) and this server's name.
 
-        ``available_cpu`` is the CPUs this process may run on less the one-minute load average, never below 0.
+        ``available_cpu`` is the CPUs this process may run on less the one-minute load average, never below 0. It is
+        informational: the protocol requires the field, and placement decides from memory (#2960).
+        ``models``, ``accounts`` and ``repositories`` (the origins with a checkout here) name what a worker here can
+        run, so main never places a task this server lacks the model, account binding or checkout for (#3162).
         ``runner_slice`` is read at its nested cgroup path (``slice_cgroup``). A slice with no cgroup is inactive
         and uses no memory: it reads 0 bytes, and main then deducts the whole runner reservation, never less.
         """
@@ -451,6 +503,8 @@ class Host:
             "ops_slice_memory_bytes": ops_slice,
             "runner_slice_memory_bytes": self._memory_current(slice_cgroup(self.settings.runner_slice)) or 0,
             "sources_available": sources_available(),
+            "models": runnable_models(), "accounts": runnable_accounts(),
+            "repositories": sorted(url for url, path in self.settings.repositories.items() if path.is_dir()),
             **memory_pressure(),
         }
 
@@ -460,6 +514,30 @@ class Host:
             return int((self.settings.cgroup_root / cgroup / "memory.current").read_text(encoding="ascii"))
         except FileNotFoundError:
             return None
+
+    def can_run(self, origin_url: str, head: str, mode: str) -> dict[str, Any]:
+        """Whether a worker here could prepare commit ``head`` of ``origin_url``: ``reason`` is ``None`` or the
+        refusal ``exec`` would end with (#3162).
+
+        The checks run in a transient unit, as ``exec`` does: a unit's environment differs from this session's.
+        """
+        if origin_url not in self.settings.repositories:
+            raise Refusal("origin_unknown")
+        python = sys.executable
+        if not SAFE_PATH.fullmatch(python):
+            raise Refusal("interpreter_path_unsafe")
+        done = self._systemd(
+            "systemd-run", "--collect", "--quiet", "--wait", "--pipe",
+            f"--property=RuntimeMaxSec={math.ceil(self.settings.systemd_timeout_s)}",
+            "--", python, "-I", "-m", _UNIT_SELF, "--settings", str(self.settings_path), "can_run",
+            stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode}))
+        try:
+            reply = json_depth.loads(done.stdout, max_depth=2) if done.returncode == 0 else None
+        except (ValueError, RecursionError):
+            reply = None
+        if not isinstance(reply, dict) or set(reply) != {"reason"}:
+            raise NoAnswer("can_run_unconfirmed")
+        return reply
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> dict[str, Any]:
         if placement.run_hash(task_id, nonce) != h:
@@ -783,6 +861,42 @@ class Host:
 
     # -- inside the unit
 
+    def check_can_run(self, origin_url: str, head: str, mode: str) -> str | None:
+        """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``."""
+        from lu_machinery.dispatcher import agy_sandbox
+
+        primary, timeout = self.settings.repositories[origin_url].resolve(strict=True), self.settings.git_timeout_s
+        if not _has_commit(primary, head, timeout):
+            result = _fetch_commits(primary, origin_url, [head], timeout)
+            if result != "fetched":
+                return result
+        probes = self.root / "probes"
+        probes.mkdir(mode=0o700, exist_ok=True)
+        for name in _names(probes):  # a probe systemd stopped at its time limit leaves its directory
+            with suppress(OSError):
+                if time.time() - (probes / name).lstat().st_mtime > max(
+                        _PROBE_STALE_S, 2 * self.settings.systemd_timeout_s):
+                    shutil.rmtree(probes / name)
+        with tempfile.TemporaryDirectory(dir=probes) as temp:
+            checkout, scratch = Path(temp) / "checkout", Path(temp) / "scratch"
+            checkout.mkdir()
+            scratch.mkdir()
+            try:
+                _export_manifests(primary, head, checkout)
+            except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused):
+                return "commit_unreadable"
+            try:
+                _site_dependencies(site_deps.check_placed, primary, checkout)
+                if mode == "read-only":
+                    agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch))
+            except Refusal as exc:
+                return exc.code
+            except agy_sandbox.Refused as exc:
+                return str(exc)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return "review_test_environment_unavailable"  # the boundary hides these details too
+        return None
+
     def gate(self, h: str, n: int) -> int:
         """``ExecStartPre``: record this invocation and its cgroup, then pass only an unfenced launch whose digest
         this server recomputes from the run's identity, its own name and the committed input bytes."""
@@ -952,10 +1066,7 @@ class Host:
             checkout = run / "checkout"
             if (checkout / site_deps.SITE / "package-lock.json").is_file():
                 placement.validate_request(blobs, task_id, nonce, put_quota_bytes=self.settings.put_quota_bytes)
-                try:
-                    site_deps.provision_placed(primary, checkout)
-                except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
-                    raise Refusal("placed_site_deps_invalid") from exc
+            _site_dependencies(site_deps.provision_placed, primary, checkout)
             before = change_capture.snapshot(checkout, protected)
             # A missing input belongs to validate_request's typed refusal, not a KeyError here.
             if "spec" in blobs:
@@ -1025,6 +1136,50 @@ class Host:
                  *(("product_clone", clone) for clone in self.settings.repositories.values()),
                  ("runtime", Path(sys.prefix)), ("home", Path(os.path.expanduser("~")))]
         return next((name for name, root in roots if root.is_absolute() and path.is_relative_to(root)), "other")
+
+
+def _site_dependencies(step: Callable[[Path, Path], None], primary: Path, checkout: Path) -> None:
+    """Run one ``site_deps`` step for a checkout that has a site; its refusals are ``placed_site_deps_invalid``."""
+    if not (checkout / site_deps.SITE / "package-lock.json").is_file():
+        return
+    try:
+        step(primary, checkout)
+    except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
+        raise Refusal("placed_site_deps_invalid") from exc
+
+
+def _export_manifests(primary: Path, head: str, target: Path) -> None:
+    """Write what the dependency checks read of commit ``head``: its top-level files and every npm manifest.
+
+    The commit is unreviewed: its blobs are copied raw, because a Git checkout would run the filters its
+    ``.gitattributes`` names. Links stay links. No exported name may repeat or lie below another, so every parent
+    directory is one this made and nothing is written through a link."""
+    from lu_machinery.dispatcher import write_boundary
+
+    refusal = "commit_unreadable"
+    listing = write_boundary._plain_git(primary, "ls-tree", "-r", "-z", "--full-tree", head,
+                                        env=write_boundary._NO_LAZY_FETCH, refusal=refusal)
+    entries: list[tuple[bool, str, str]] = []
+    for record in filter(None, os.fsdecode(listing).split("\0")):
+        meta, _, name = record.partition("\t")
+        mode, kind, oid = meta.split()
+        parts = name.split("/")
+        if kind != "blob" or (len(parts) > 1 and parts[-1] not in site_deps.INSTALL_INPUTS):
+            continue
+        if any(part.lower() in {"", ".", "..", ".git"} for part in parts):
+            raise ValueError("the tree names a path outside itself")
+        entries.append((mode == "120000", name, oid))
+    names = {name for _, name, _ in entries}
+    if len(names) != len(entries) or any(str(parent) in names for name in names for parent in Path(name).parents):
+        raise ValueError("the tree names one path twice")
+    for (link, name, _), data in zip(
+            entries, write_boundary._cat_blobs(primary, [oid for *_, oid in entries], refusal), strict=True):
+        path = target / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if link:
+            path.symlink_to(os.fsdecode(data))
+        else:
+            path.write_bytes(data)
 
 
 def slice_cgroup(name: str) -> str:
@@ -1190,8 +1345,30 @@ def _has_commit(repository: Path, commit: str, timeout: float) -> bool:
     return done.returncode == 0 and done.stdout == b"commit\n"
 
 
+def _private_fetch_login(origin: str, path: str) -> tuple[list[str], dict[str, str]]:
+    """Git settings and environment that let one fetch read a registered private repository; empty for any other.
+
+    The settings name ``gh`` as the helper for this one URL. The token is never read, copied or recorded here."""
+    from lu_machinery.common.git_credentials import verification_credentials
+    from lu_machinery.dispatcher import agy_sandbox
+
+    if not agy_sandbox.private_repository(path.strip("/").removesuffix(".git")):
+        return [], {}
+    try:
+        settings = verification_credentials(origin)
+    except (OSError, ValueError):
+        settings = []
+    if not settings:
+        return [], {}
+    # The fetch has a temporary HOME, so gh is told where this server's login is.
+    config = os.environ.get("GH_CONFIG_DIR") or str(
+        Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "gh")
+    return settings, {"GH_CONFIG_DIR": config}
+
+
 def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: float) -> str:
-    """Fetch only the requested object IDs over anonymous HTTPS, with no ref updates."""
+    """Fetch only the requested object IDs over HTTPS, with no ref updates: anonymously, or with this server's own
+    GitHub login for a registered private repository (#3162)."""
     try:
         url = urlsplit(origin)
         if (url.scheme != "https" or not url.hostname or url.username is not None
@@ -1199,6 +1376,7 @@ def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: floa
             return "origin_fetch_unsupported"
     except ValueError:
         return "origin_fetch_unsupported"
+    credentials, login = _private_fetch_login(origin, url.path)
 
     objects = _git(primary, "rev-parse", "--path-format=absolute", "--git-path", "objects", timeout=timeout)
     if objects.returncode:
@@ -1213,14 +1391,14 @@ def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: floa
     try:
         with tempfile.TemporaryDirectory(prefix="hands-fetch-") as temp:
             env = {"PATH": os.defpath, "HOME": temp, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "https", "GIT_TERMINAL_PROMPT": "0"}
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "https", "GIT_TERMINAL_PROMPT": "0", **login}
             subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 ["git", "init", "--quiet", "--bare", "--template="], cwd=temp, env=env, check=True,
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
             env["GIT_OBJECT_DIRECTORY"] = os.fsdecode(objects.stdout.removesuffix(b"\n"))
             with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 ["git", "--no-lazy-fetch", "-c", "http.followRedirects=false", "-c", "credential.interactive=false",
-                 "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-prune",
+                 "-c", "fetch.fsckObjects=true", *(arg for setting in credentials for arg in ("-c", setting)), "fetch", "--no-tags", "--no-recurse-submodules", "--no-prune",
                  "--no-write-fetch-head", "--no-auto-maintenance", *negotiation, "--", origin, *commits],
                 cwd=temp, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 start_new_session=True,
@@ -1269,6 +1447,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         verb = request["verb"]
         if verb == "hello":
             header = host.hello()
+        elif verb == "can_run":
+            header = host.can_run(request["origin_url"], request["head"], request["mode"])
         elif verb == "prepare":
             header = host.prepare(request["h"], request["task_id"], request["nonce"], request["spec"])
         elif verb == "put":
@@ -1303,7 +1483,7 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog=_UNIT_SELF, description=__doc__.splitlines()[0])
     parser.add_argument("--settings", required=True)
-    parser.add_argument("unit_verb", nargs="?", choices=("gate", "seal", "exec"))
+    parser.add_argument("unit_verb", nargs="?", choices=("gate", "seal", "exec", "can_run"))
     parser.add_argument("h", nargs="?")
     parser.add_argument("n", nargs="?")
     args = parser.parse_args(argv)
@@ -1331,6 +1511,12 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # an error that proves nothing about what happened: no reply, exit 1
             print(f"hands_serve: internal error {type(exc).__name__}", file=sys.stderr)
             return 1
+    if args.unit_verb == "can_run":
+        if args.h is not None:
+            return 2
+        os.environ.pop(PRODUCT_ROOT_ENV, None)  # exec validates the host's own binding without it, too
+        print(json.dumps({"reason": host.check_can_run(**json_depth.loads(sys.stdin.read(), max_depth=2))}))
+        return 0
     if (args.h is None or not _H.fullmatch(args.h) or args.n is None or not args.n.isdigit()
             or str(int(args.n)) != args.n):
         return 2

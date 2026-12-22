@@ -126,7 +126,7 @@ def test_reported_forms_use_agy_slug_map(slug, label, backend):
     ],
 )
 def test_other_claude_names_stay_unsupported(model):
-    with pytest.raises(ValueError, match="Unsupported AGY model"):
+    with pytest.raises(ValueError, match=r"is retired in the model catalog|Unsupported AGY model"):
         agy.AgyAdapter()._resolve_model_flag(model)
 
 
@@ -185,7 +185,7 @@ def test_out_of_tree_scratch_guard_never_reads_the_product_overlay(tmp_path, mon
 def test_sonnet_agy_pin_refusal_precedes_hooks_and_cli(tmp_path, monkeypatch, model):
     """Defect class: retired AGY Sonnet slugs or display labels remain routable on AGY."""
     monkeypatch.setattr(agy, "require_hook_config", lambda *a, **k: pytest.fail("hooks ran before model refusal"))
-    with pytest.raises(ValueError, match="Unsupported AGY model"):
+    with pytest.raises(ValueError, match="is retired in the model catalog"):
         build(tmp_path, model, "danger", {"owned_paths": ["scripts/delegate.py"]})
 
 
@@ -805,8 +805,9 @@ def test_argon_preserves_nested_first_mismatch_observation(tmp_path, selector, n
 
 def test_retired_sonnet_agy_stream_keeps_identity_enforcement_while_refusing_launch(tmp_path):
     """Defect class: retiring an AGY Claude launch pin disables stream identity enforcement on recorded plans or Opus substitution detection."""
-    assert agy.AgyAdapter.resolve_model_slug("claude-sonnet-5-5-high") is None
-    assert agy.AgyAdapter.resolve_model_slug("Claude Sonnet 5.5 (High)") is None
+    for pin in ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"):
+        with pytest.raises(ValueError, match="is retired in the model catalog"):
+            agy.AgyAdapter.resolve_model_slug(pin)
 
     # Recorded Sonnet plan with missing provider-init model must still fail closed.
     sonnet_plan, sonnet_terminal = _identity_stream_plan(tmp_path / "sonnet", "claude-sonnet-5-5-high")

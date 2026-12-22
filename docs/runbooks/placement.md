@@ -40,7 +40,7 @@ and writes the shared handoff. A refusal stops the takeover. Coordinator and
 queue custody do not use this relay. A read-only review can still name its
 branch and PR.
 
-For eligible public work, stage files before dispatch in the task store under
+For eligible work, stage files before dispatch in the task store under
 `<task-id>.inputs/`. Refer to them in the brief as
 `$LU_TASKS_DIR/<task-id>.inputs/path`. On the peer, this variable and the dispatch
 context point to this launch's private directory. A write worker can read its
@@ -58,11 +58,62 @@ request fail with `placement_requires_main`. An empty directory leaves placement
 unchanged. A change to staged files after admission stops the launch. The peer
 checks each file's size and digest before exposing read-only copies.
 
-The peer reports CPU available after one-minute load and available memory. Placement
-checks these against the configured class reserves, accounting for the runner memory
-reserve. A busy main does not apply its local worker load or memory checks to a
-peer run. Main still enforces the release controls, account and meter checks and
-the peer's worker limit.
+The peer reports its available memory and memory pressure (PSI). Placement subtracts the
+unused runner memory reserve and the memory floor (`admission.min_mem_available_gib`), and
+the rest must hold the class's `memory_bytes`. The refusals are `below_memory_floor`,
+`does_not_fit`, `memory_pressure_high` and `pressure_unknown`. Load average and the number
+of workers refuse nothing, because agent workers mostly wait on model APIs. The peer still
+reports `available_cpu` for information. In `placement.json`, `worker_limit` and a class's
+`cpu` are accepted keys with no effect. Each worker keeps its own memory cap.
+
+Dispatches that plan on the same memory reading share its room. When the slot is reserved
+under the admission lock, workers admitted since that reading count against it, and a
+dispatch that no longer fits is refused with `does_not_fit`.
+
+The peer also reports the model IDs in its own model catalog, runtime overlay included and
+retired models left out, and the account labels bound to a directory it has. It sends labels only, never a
+path, identity or secret. Placement refuses a peer that cannot run the task and names what is
+missing, for example `placement_server_ineligible: <peer>: account_binding_missing:codex:api`
+or `model_missing:<model id>`. A default label (`claude:a`, `codex:sub`, `agy:a`) needs no
+binding file, so the peer always reports it without checking its login. The report reads the
+same default configuration files as the workers. If the peer's units override those locations
+through environment variables, set the same variables for the SSH session.
+
+Before main reserves anything, it asks the chosen peer whether it can prepare the exact
+start commit (`can_run`). The peer answers from a transient user unit, so the check sees the
+environment a worker gets, and it runs the code that prepares a placed run:
+
+- For a repository with `site/package-lock.json`, the npm manifests and locks must match the
+  peer's checkout, and its installed packages must match the lock (`placed_site_deps_invalid`).
+- For a read-only run, the repository's test environment must be available
+  (`review_test_environment_unavailable: <cause>` or `review_test_environment_stale: <cause>`).
+  For machinery, this installs the locked test packages into a directory that is then removed.
+- The commit must be present or fetchable (`commit_missing`, `commit_fetch_failed`).
+
+When the peer refuses, automatic work runs on main if main has room. The task record shows
+`placement.reason` as `main fallback` and the peer's reason under `placement.refused`. A peer
+that does not answer within its `systemd_timeout_s` counts as `can_run_unknown`. An explicit
+`--server <peer>` fails with `placement_server_ineligible: <peer>: <reason>`. To give the work
+back to the peer, fix the named cause there: refresh the checkout and its `node_modules`, or
+create the repository's `.venv`.
+
+The machinery test environment needs the uv version that `pyproject.toml` requires. The
+launcher tries the user's and the system's uv, then any uv on the unit's `PATH` whose file and
+parent directories only root can write. A user copy of another version therefore does not hide a pinned one.
+
+A private repository places like a public one. The peer needs a checkout of the repository
+under `repositories` in its Hands settings, and it reports the origins it has. A peer
+without it is refused with `repository_missing`, and automatic work then stays on main. The
+peer fetches commits it lacks anonymously, except for a registered private repository, where
+it uses its own GitHub login through `gh`. Three kinds of private work stay on main:
+
+- A run that stages a private task's result (`placement_private_input_unsupported`).
+- A run with a private `--data-class`.
+- A read-only `--pr` run on a private repository, because placed read-only runs can read only
+  public pull requests.
+
+A busy main does not apply its local worker load or memory checks to a peer run. Main still
+enforces the release controls and the account and meter checks.
 
 Each placed task records the absolute settings path selected during admission. The
 supervisor and recovery commands use the recorded path even if the override is unset

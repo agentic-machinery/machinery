@@ -631,7 +631,7 @@ def launcher_dry_run(args: list[str]) -> tuple[bool, dict]:
     """The product start script sources the release launcher core; the dry run prints the exec line."""
     mode = args[0] if args else "interactive"
     extra = (
-        ["--epic", "epics"] if mode == "driver" else ["--model", "claude-sonnet-5-5"]
+        ["--epic", "epics"] if mode == "driver" else []
     )
     result = run(
         ["./start-claude.sh", *extra],

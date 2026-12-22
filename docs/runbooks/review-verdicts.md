@@ -31,8 +31,10 @@ ledger (`review-finding-outcome.v1`).
 
    ```bash
    "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict finding-outcome \
-     --task-id <id> --pr <N> --finding <F> --label <label> [--evidence <line>]
+     --task-id <id> --pr <N> --finding <F> --label <label> [--evidence <line>] [--finding-class <slug>]
    ```
+
+   See [`review-to-lint.md`](review-to-lint.md) for the optional `--finding-class` defect-class slug table, compatibility note, and 2-PR lint-filing procedure.
 
    - `fixed` → `confirmed`
    - `wrong`, `invented`, `no_live_trigger` → `refuted`

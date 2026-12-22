@@ -1014,7 +1014,7 @@ def test_hook_failure_overlay_changes_only_worker_guard_settings(configuration):
 
 
 def test_catalog_authorizes_no_claude_review_through_cursor():
-    """#10464 AC-01/AC-02: no Claude review seat on Cursor; Sonnet reviews routine code only."""
+    """#10464 AC-01/AC-02: no Claude review seat on Cursor; #2643: retired Sonnet on no ladder or transport."""
     catalog = load_model_catalog()
     candidates = catalog["review_candidates"]
     family = {name: catalog["models"][row["model_id"]]["family"] for name, row in candidates.items()}
@@ -1027,7 +1027,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
             for name in rung:
                 assert not (family[name] == "anthropic" and candidates[name]["transport"] == "cursor"), (risk, name)
         on_ladder = {name for rung in ladders[risk] for name in rung}
-        assert ("claude-sonnet-5-5" in on_ladder) == (risk in {"medium", "low"}), risk
+        assert not [name for name in on_ladder if "sonnet" in name], risk
         assert "claude-opus-5-5" in on_ladder, risk
         # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
         assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
@@ -1047,14 +1047,14 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
     assert "cursor" not in catalog["budget_substitution_models"]
     assert catalog["models"]["claude-fable-5-1"]["lifecycle"] == "active"
     assert catalog["models"]["claude-fable-5-1"]["transports"] == ["native_claude"]
-    assert "cursor" in catalog["models"]["claude-sonnet-5-5"]["transports"]
+    assert catalog["models"]["claude-sonnet-5-5"]["transports"] == []
 
 
 # Literal digests bind the #10205 Cursor wire pin and allowlist revision and
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "2eba3d98583572265ddc5442965a521946e1cacf3b6dda47facd7a51a5104eba",
+    "v2-baseline.json.gz": "a44085729e381c5e8344b98f2e7cf3f328d474db564b3a70bc63d2392ba5379f",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
@@ -1165,6 +1165,8 @@ _V2_BASELINE = json.loads(gzip.decompress(_V2_BASELINE_PATH.read_bytes()))
 # The #2315 recapture (2026-12-08, C-10093/C-10094) turns the Grok switch on with its approval audit and excludes
 # Sol from Google-authored code/infra review; every receipt was recaptured, and only the catalog rows that change
 # (the grok endpoint, the Sol rows' exclusion, the Grok and policy notes) were replaced.
+# The #2643 recapture (2026-12-20) retires Sonnet 5.5 and restates the Haiku helper notes. Only those catalog rows
+# were replaced; the changed receipts lose their Sonnet trace rows or refuse an explicit Sonnet pin.
 CURRENT_BASELINE = approved_need_login_1893_baseline(approved_review_effort_1667_baseline(_V2_BASELINE["baseline"]))
 CURRENT_INPUTS = _V2_BASELINE["inputs"]
 CURRENT_CATALOG_REVIEW_DATE = "2026-11-23"
@@ -1312,7 +1314,7 @@ def assert_frozen_surfaces(actual, *, surfaces):
             for candidate in UKRAINIAN_REVIEW_CANDIDATES:
                 expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
             # #2608: the native read-only boundary exposes the installed browser package.
-            for candidate in ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "claude-sonnet-5-5"):
+            for candidate in ("openai_frontier", "openai_frontier_b", "claude-opus-5-5"):
                 expected["review_candidates"][candidate]["capabilities"].append("browser")
             # #2356 AC-04 adds a second pinned code and infra reviewer to each first rung.
             expected["review_candidates"]["gemini-4-neon-high-b"] = {
@@ -1337,6 +1339,10 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
+            # #3160: the Claude seat model. It names no reviewer, so every routing table and receipt stays frozen.
+            opus56 = value["models"].pop("claude-opus-5-6")
+            opus56.pop("notes", None)
+            assert hashlib.sha256(encode(opus56)).hexdigest() == "9c00712120dc1963c9c2c900e6b749b8ef3ce6f166c7dbf1ad61c32252d52a9b"
             # C-12101 Step 1: trial-only Gemini Helium entry leaves all routing tables and reviewer receipts intact.
             helium = value["models"].pop("gemini-helium")
             assert hashlib.sha256(encode(helium)).hexdigest() == "fbd418f1eb6493ac188692c582d9eab66a3065733dcec403b08a8567f51d73b4"
@@ -1379,6 +1385,7 @@ def refresh_current_baseline():
     # Keep the frozen rows and roles that assert_frozen_surfaces checks independently.
     catalog["models"].pop("subq-savant-1.4")
     catalog["models"].pop("gemini-helium")
+    catalog["models"].pop("claude-opus-5-6")
     catalog["models"].pop("gpt-6.3-astra")
     catalog["budget_substitution_models"]["codex"].pop("gpt-6.3-astra", None)
     catalog["orchestrator_seats"]["codex"].pop("cto")

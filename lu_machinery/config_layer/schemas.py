@@ -173,7 +173,7 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"schema_version", "subscription_pools", "credit_pools"}),
-        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch"}),
+        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing"}),
     )
     if root["schema_version"] != "pool-pace.v1":
         _fail(file_path, "schema_version", f"must be 'pool-pace.v1', got {root['schema_version']!r}")
@@ -667,6 +667,12 @@ def _validate_fleet_repos(data: Any, file_path: Path) -> None:
     repos = _require_dict(root["repos"], file_path, "repos")
     if not repos:
         _fail(file_path, "repos", "must declare at least one repository")
+    from lu_machinery.common.git_credentials import validated_repository_rows
+
+    try:
+        repos = validated_repository_rows(repos)
+    except ValueError as exc:
+        _fail(file_path, "repos", str(exc))
     for key, entry in repos.items():
         row = _require_dict(entry, file_path, f"repos.{key}")
         _require_str(row.get("github"), file_path, f"repos.{key}.github")
@@ -1651,6 +1657,74 @@ def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
     }
 
 
+def _validate_signals(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    if "global_mode" in root:
+        gm = _require_str(root["global_mode"], file_path, "global_mode")
+        if gm not in {"observe", "propose", "act"}:
+            _fail(file_path, "global_mode", f"must be observe, propose, or act; got {gm!r}")
+    from lu_machinery.signals.registry import validate_registry_data
+    from lu_machinery.signals.types import RegistryValidationError
+
+    try:
+        validate_registry_data(
+            root,
+            check_imports=False,
+            check_runbooks=False,
+            allow_thresholds=True,
+        )
+    except RegistryValidationError as exc:
+        msg = str(exc)
+        key_path = "signals.yaml"
+        if ":" in msg:
+            head = msg.split(":", 1)[0].strip()
+            if head and " " not in head:
+                key_path = head
+        _fail(file_path, key_path, msg)
+
+
+def _validate_tool_readiness(data: Any, file_path: Path) -> None:
+    from lu_machinery.ops.tool_readiness import ReadinessError, parse_config
+
+    try:
+        parse_config(data)
+    except ReadinessError as exc:
+        _fail(file_path, str(exc), "invalid tool readiness configuration")
+
+
+def _validate_job_routing(data: Any, file_path: Path) -> None:
+    table = _require_dict(data, file_path, "<root>")
+    if table.get("schema_version") != "job-routing.v1":
+        _fail(file_path, "schema_version", "expected job-routing.v1")
+    routes = _require_dict(table.get("routes"), file_path, "routes")
+    for model, route in routes.items():
+        agent = _require_dict(route, file_path, f"routes.{model}").get("agent")
+        _require_str(agent, file_path, f"routes.{model}.agent")
+    _require_str_list(table.get("never"), file_path, "never")
+    credit = _require_dict(table.get("credit_preference"), file_path, "credit_preference")
+    _require_str_list(credit.get("models"), file_path, "credit_preference.models")
+    _require_str(credit.get("pool"), file_path, "credit_preference.pool")
+    for index, value in enumerate(_require_list(table.get("pool_limits"), file_path, "pool_limits")):
+        key = f"pool_limits[{index}]"
+        limit = _require_dict(value, file_path, key)
+        _require_str(limit.get("model"), file_path, f"{key}.model")
+        _require_str_list(limit.get("only"), file_path, f"{key}.only")
+    jobs = _require_dict(table.get("jobs"), file_path, "jobs")
+    for kind, value in jobs.items():
+        key = f"jobs.{kind}"
+        job = _require_dict(value, file_path, key)
+        if kind == "code_review" and job == {"via": "reviewer_resolver"}:
+            continue
+        _require_str_list(job.get("modes"), file_path, f"{key}.modes")
+        tiers = _require_list(job.get("tiers"), file_path, f"{key}.tiers")
+        if not tiers:
+            _fail(file_path, f"{key}.tiers", "expected at least one tier")
+        for index, tier in enumerate(tiers):
+            models = _require_str_list(tier, file_path, f"{key}.tiers[{index}]")
+            if not all(model in routes for model in models):
+                _fail(file_path, f"{key}.tiers[{index}]", "each model needs a route")
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "agent_budgets.yaml": _validate_agent_budgets,
@@ -1671,6 +1745,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "fleet_repos.yaml": _validate_fleet_repos,
     "fleet_taxonomy.yaml": _validate_fleet_taxonomy,
     "issue_streams.yaml": _validate_issue_streams,
+    "job_routing.yaml": _validate_job_routing,
     "launcher_stream_aliases.tsv": _validate_launcher_stream_aliases,
     "model_catalog.yaml": _validate_model_catalog,
     "npm-audit-ignore.yaml": _validate_audit_ignore,
@@ -1682,8 +1757,10 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "review_parameters.yaml": _validate_review_parameters,
     "review_tiers.yaml": _validate_review_tiers,
     "routing_defaults.yaml": _validate_routing_defaults,
+    "signals.yaml": _validate_signals,
     "stack_pins.yaml": _validate_stack_pins,
     "terminal_abandon_succession.yaml": _validate_terminal_abandon_succession,
+    "tool_readiness.yaml": _validate_tool_readiness,
 }
 _REGISTRY.update(_BUILTIN_SCHEMAS)
 
@@ -1752,3 +1829,25 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
         for index, row in enumerate(merged["pins"]):
             if row.get("cli_health") != original_pins[row["name"]].get("cli_health"):
                 _fail(path, f"pins[{index}].cli_health", "CLI commands are pinned to the installed package")
+    elif name == "signals.yaml":
+        base_signals = {
+            row["id"]: row
+            for row in base.get("signals", ())
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+        merged_signals = {
+            row["id"]: row
+            for row in merged.get("signals", ())
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+        for sig_id, orig in base_signals.items():
+            cur = merged_signals.get(sig_id)
+            if cur is None:
+                _fail(path, "signals", f"packaged signal {sig_id!r} cannot be removed by a runtime override")
+            for guard_flag in ("security_sensitive", "learner_visible", "lost_data_risk", "escalate_owner_immediately"):
+                if orig.get(guard_flag) is True and cur.get(guard_flag) is not True:
+                    _fail(
+                        path,
+                        f"signals[{sig_id}].{guard_flag}",
+                        f"runtime override cannot weaken {guard_flag} on packaged signal {sig_id!r}",
+                    )

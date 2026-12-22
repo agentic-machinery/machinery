@@ -39,8 +39,8 @@ unknown. Never infer an empty queue or permission to dispatch from it.
 
 Know your `SESSION_EPIC`, stream and handoff slot; the launcher already claimed the lease, so
 never open or resume it. Session health by seat: **gemini** has a canary lane
-(`.venv/bin/python -m lu_machinery.session_canary.gemini_lane mint --epic <epic>`); **Claude** and
-**Sonnet** use the native SessionStart and PostCompact hooks plus `thread-rollover`.
+(`.venv/bin/python -m lu_machinery.session_canary.gemini_lane mint --epic <epic>`); **Claude**
+uses the native SessionStart and PostCompact hooks plus `thread-rollover`.
 
 ## §0b. Fleet Comms inbox count — cold start
 

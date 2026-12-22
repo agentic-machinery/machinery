@@ -157,9 +157,12 @@ def test_fixture_week_regression_is_the_top_bottleneck_with_every_denominator(ba
     # Last week starts before the oldest retained day: its share is stated, and the change says it is partial.
     assert result["weeks"]["last_week"]["retained_share"] < 1 == result["weeks"]["this_week"]["retained_share"]
     assert _metric(document, "lead_time_p50_s")["change"]["basis"] == "matched_retained_window"
-    assert _metric(document, "merge_queue_ejections")["this_week"]["reason"] == "no_recorded_denominator"
+    assert "merge_queue_ejections" not in {metric["id"] for metric in result["metrics"]}
+    assert "merge_queue_ejections" not in result["gaps"]
+    assert "merge_queue_reentry_rate" in result["removed_metrics"]["merge_queue_ejections"]
     text = process_report.render_text(document)
     assert "Top bottleneck: Lead time, dispatch to merge (p50): 1.00 h -> 5.00 h" in text
+    assert "Removed metrics: merge_queue_ejections" in text
 
 
 def test_unknown_items_are_counted_as_unknown_never_as_success(batch_state: Path) -> None:
@@ -1118,3 +1121,86 @@ def test_coordinator_shift_delivery_idempotency_key_avoids_opsec_host_port_match
     route_body = response.json()
     assert route_body["result"]["coordinator_shifts"]["delivery_idempotency_key"] == "coordinator-shift-report-2026-11-28"
     assert scan_body(route_body, operation="GET /api/telemetry/v1/process-report") == []
+
+
+def test_lead_time_joins_unique_opened_pr_when_task_settled_before_merge(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: lead time is reported as unknown when a workspace-write task opened a PR and settled before
+    merge (delivery_prs null, opened_prs recorded), or guesses when multiple openers claim the same PR."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    root = tmp_path / "batch_state"
+    root.mkdir()
+    events: list[tuple[datetime, dict[str, Any]]] = []
+
+    def land(pr: int, merged: datetime) -> None:
+        events.append((merged, emit_mod.pr_landed_event(
+            repo="pub", visibility="public", pr=pr, head_sha=f"{pr:040x}",
+            merged_at=_gh(merged), timeline=None, attempts=None, now=merged,
+        )))
+
+    def settle(task_id: str, nonce: str, at: datetime, *, requested_at: datetime | None,
+               opened_prs: list[str] | None = None, delivery_prs: list[str] | None = None) -> None:
+        record: dict[str, Any] = {
+            "task_id": task_id, "run_nonce": nonce, "status": "done", "mode": "workspace-write", "repo": "pub",
+        }
+        if requested_at is not None:
+            record["requested_at"] = requested_at.isoformat()
+        if opened_prs is not None:
+            record["opened_prs"] = opened_prs
+        if delivery_prs is not None:
+            record["delivery_prs"] = delivery_prs
+            record["delivery_pr"] = delivery_prs[0]
+        events.append((at, emit_mod.settlement_event(record, now=at, repos=REPOS)))
+
+    # 1. Unique workspace-write opener settled before merge (delivery_prs=None, opened_prs=[501]): known (2h).
+    t1_merged = THIS_WEEK + timedelta(hours=4)
+    settle("opener-501", "n1", t1_merged - timedelta(hours=1),
+           requested_at=t1_merged - timedelta(hours=2), opened_prs=["example-org/pub#501"])
+    land(501, t1_merged)
+
+    # 2. Ambiguous multiple openers for PR 502 with no delivery_prs: must stay unknown, never guess.
+    t2_merged = THIS_WEEK + timedelta(hours=5)
+    settle("opener-502-a", "n2a", t2_merged - timedelta(hours=2),
+           requested_at=t2_merged - timedelta(hours=3), opened_prs=["example-org/pub#502"])
+    settle("opener-502-b", "n2b", t2_merged - timedelta(hours=1),
+           requested_at=t2_merged - timedelta(hours=2), opened_prs=["example-org/pub#502"])
+    land(502, t2_merged)
+
+    # 3. Both an earlier opener and a later delivering run exist for PR 503: delivery_prs wins (1h, not 4h).
+    t3_merged = THIS_WEEK + timedelta(hours=6)
+    settle("opener-503", "n3a", t3_merged - timedelta(hours=3),
+           requested_at=t3_merged - timedelta(hours=4), opened_prs=["example-org/pub#503"])
+    settle("deliverer-503", "n3b", t3_merged - timedelta(minutes=1),
+           requested_at=t3_merged - timedelta(hours=1), delivery_prs=["example-org/pub#503"])
+    land(503, t3_merged)
+
+    # 4. Unique opener without requested_at for PR 504: must stay unknown.
+    t4_merged = THIS_WEEK + timedelta(hours=7)
+    settle("opener-504", "n4", t4_merged - timedelta(hours=1),
+           requested_at=None, opened_prs=["example-org/pub#504"])
+    land(504, t4_merged)
+
+    _write(root, events)
+    doc = _report(root)
+    lead = _metric(doc, "lead_time_p50_s")["this_week"]
+    assert (lead["denominator"], lead["known"], lead["unknown"]) == (4, 2, 2)
+    # Known durations are 1h (3600s) for PR 503 (delivery_prs wins over 4h opener) and 2h (7200s) for PR 501.
+    assert lead["value"] == 3600.0
+    assert lead["detail"]["p95_s"] == 7200.0
+
+
+def test_merge_queue_ejections_removed_with_reason_and_rework_gap_kept(batch_state: Path) -> None:
+    """Defect class: a removed gap metric lingers without a recorded reason, or rework_after_merge is dropped
+    instead of staying explicitly unknown."""
+    doc = _report(batch_state)
+    result = doc["result"]
+    metric_ids = [metric["id"] for metric in result["metrics"]]
+    assert "merge_queue_ejections" not in metric_ids
+    assert "rework_after_merge" in metric_ids
+    assert result["gaps"] == {"rework_after_merge": "no_recorded_source"}
+    assert "merge_queue_ejections" in result["removed_metrics"]
+    assert "merge_queue_reentry_rate" in result["removed_metrics"]["merge_queue_ejections"]
+    prom = process_report.render_prometheus(doc)
+    assert 'metric="merge_queue_ejections"' not in prom
+    assert 'lu_process_metric_value{metric="rework_after_merge"' not in prom

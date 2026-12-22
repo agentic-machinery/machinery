@@ -26,6 +26,12 @@ _USES_ACTION_RE = re.compile(r"uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za
 # extracted programmatically when referenced in workflows or pre-commit configs.
 KNOWN_WORKFLOW_TOOLS: dict[str, tuple[str, str]] = {
     "ruff": ("linter", "osv:pypi"),
+    "ruff-check": ("linter", "osv:pypi"),
+    "ruff-ratchet": ("linter", "osv:pypi"),
+    "lint-test-dates": ("linter", "internal:local-hook"),
+    "lint-test-waits": ("linter", "internal:local-hook"),
+    "json-readers": ("linter", "internal:local-hook"),
+    "state-path-literals": ("linter", "internal:local-hook"),
     "mypy": ("typechecker", "osv:pypi"),
     "pyright": ("typechecker", "osv:npm"),
     "pytest": ("test-runner", "osv:pypi"),
