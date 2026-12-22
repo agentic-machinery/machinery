@@ -11,11 +11,18 @@ already loaded that plugin.
 """
 
 import sys
+from types import ModuleType
 
-try:
-    from lu_machinery.ci import pytest_dispatch_cap as plugin
-except ModuleNotFoundError as error:
-    if (error.name or "").partition(".")[0] != "lu_machinery":
-        raise
-    plugin = sys.modules[__name__]  # no hooks: the run starts and says that it is not counted
-    print("TEST SLOTS: lu_machinery is not installed here, so this run takes no host test slots", file=sys.stderr)
+
+def __getattr__(name: str) -> ModuleType:
+    """:data:`plugin`, resolved when pytest loads the entry point: only a pytest run can import the plugin."""
+    if name != "plugin":
+        raise AttributeError(name)
+    try:
+        from lu_machinery.ci import pytest_dispatch_cap
+    except ModuleNotFoundError as error:
+        if (error.name or "").partition(".")[0] != "lu_machinery":
+            raise
+        print("TEST SLOTS: lu_machinery is not installed here, so this run takes no host test slots", file=sys.stderr)
+        return sys.modules[__name__]  # no hooks: the run starts and says that it is not counted
+    return pytest_dispatch_cap
