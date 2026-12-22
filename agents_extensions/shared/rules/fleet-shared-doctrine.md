@@ -103,6 +103,8 @@ notes never override these Ukrainian learner-content review floors.
 #### Opus 5.6 `/effort` decision topology (operator 2026-09-22, written for Opus 5.5)
 
 Opus 5.6 has the same levels and the same API default (`medium`) as Opus 5.5, so the choices below carry over.
+Measured for Opus 5.5 (2026-09-22) and not repeated for 5.6: `medium` matched or beat Opus 5 at `high` on multistep
+repository coding with about half the tokens, and each level thinks more than on Opus 5, most of all `xhigh` and `max`.
 
 | Level | When |
 |---|---|

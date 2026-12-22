@@ -2,7 +2,7 @@
 
 > **Gemini may drive epics (2026-10-08 approval)** through `start-gemini-driver.sh`
 > (see `docs/runbooks/epic-orchestrator-roster.md`). Design input stays
-> with `gpt-6.2-sol` and `claude-opus-5-6`; designated approval is the Opus / Sol / Neon High
+> with `gpt-6.3-astra` and `claude-opus-5-6`; designated approval is the Opus / Astra / Neon High
 > council (`operator-expectations.md` item 12). Standalone sessions take bounded, fully
 > specified work and Ukrainian content review.
 

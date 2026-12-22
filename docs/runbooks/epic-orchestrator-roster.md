@@ -82,10 +82,10 @@ already enforces today:
 Driver stream leases remain separate from worker dispatch. Full charter:
 `docs/runbooks/cursor-driver.md`.
 
-**Opus 5.6 @ high is the DEFAULT Anthropic driver seat** (#3160,
-replacing Opus 5.5). `./start-claude-driver.sh --epic <epic>`
-pins `claude-opus-5-6` with `--effort high` by default; pass
-`--effort …` to override effort. Sonnet is retired and refused (#2643). Fable 5.1 is parked: not routed by default, explicit pin only; reintroduction or a successor model is an operator decision.
+**Claude driver model.** `lu_machinery/config/driver_lanes.json` names each lane's model and effort,
+today `claude-opus-5-6` @ `high` for every Claude lane (#3160, replacing Opus 5.5).
+`./start-claude-driver.sh --epic <epic>` launches it; pass `--model …` or `--effort …` to override.
+Sonnet 5.6 takes bounded worker briefs, never a driver lane; Sonnet 5.5 and older are refused (#2643). Fable is not routed.
 (Opus 5.6's API default is `medium`). Keep the SUMMONED cadence —
 1-2 short scheduled sessions/day, dispatch-heavy, never a resident polling loop
 (see model-assignment.md § Orchestration operating pattern). Both Anthropic wrappers
@@ -107,7 +107,7 @@ values are also refused because they can replace the admitted startup model.
 Folk content **review** uses the review-loop Ukrainian seats (no DeepSeek, and Grok is never a judge seat).
 
 **Recommended against as a driver seat (least-bite — the live `model_catalog.orchestrator_seats` policy is authoritative):**
-- **Fable 5.1** — parked: not routed by default, explicit pin only (`--model claude-fable-5-1`); reintroduction or a successor model is an operator decision. **Opus 5.6 is the orchestrator and complex-coding/deep-review dispatch seat**
+- **Fable** is not routed. **Opus 5.6 is the orchestrator and complex-coding/deep-review dispatch seat**
   (`claude-opus-5-6`). Designated approval is given by the operator, or by
   the council of `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12).
 - **Kimi** — retired (OO-58, #11327). Do not dispatch K2.7, `k3-256k` or K3. **Codex** was
