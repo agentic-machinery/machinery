@@ -2194,11 +2194,17 @@ def _host_uvs(repository: Path, worktree: Path) -> list[Path]:
     return found
 
 
+# The version line of the project's own editable entry in uv.lock, which every post-release bump changes.
+_LOCK_OWN_VERSION = re.compile(rb'(\n\[\[package\]\]\nname = "lu-machinery"\nversion = ")\d{1,9}\.\d{1,9}\.\d{1,9}'
+                               rb'("\nsource = \{ editable = "\." \}\n)')
+
+
 def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
     """Stage CI's wheel-only test closure in private scratch, never installing from a PR.
 
     Only the fetched main commit supplies uv inputs. Compare the reviewed lock first:
     a changed lock needs a new trusted baseline, never a silently stale environment.
+    Only the project's own version may differ: the project is never installed here (#3170).
     """
     import sysconfig
 
@@ -2207,8 +2213,8 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
     head = _verification_git(repository, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
     lock = _verification_git(repository, "cat-file", "blob", f"{head}:uv.lock", strip=False).encode()
     candidate = worktree / "uv.lock"
-    if (candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size != len(lock)
-            or candidate.read_bytes() != lock):
+    if (candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size > len(lock) + 32
+            or _LOCK_OWN_VERSION.sub(rb"\1\2", candidate.read_bytes()) != _LOCK_OWN_VERSION.sub(rb"\1\2", lock)):
         raise Refused("review_test_environment_stale: uv.lock differs from origin/main")
     project = scratch.resolve(strict=True) / "review-test-project"
     project.mkdir(mode=0o700)
