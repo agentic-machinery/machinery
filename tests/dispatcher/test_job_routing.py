@@ -56,7 +56,7 @@ def test_config_layer_refuses_a_job_tier_without_a_route(tmp_path):
 def test_model_on_the_pool_behind_pace_beats_an_equal_model_on_an_over_pace_pool():
     """Defect class: a red (unspent) pool's eligible model loses to an over-pace pool's model in the same row."""
     record = choose("everyday_code", budget(claude_b=pool("claude:b", 0.27)))
-    assert (record["model"], record["pool"]) == ("claude-opus-5-5", "claude:b")
+    assert (record["model"], record["pool"]) == ("claude-opus-5-6", "claude:b")
     record = choose("everyday_code", budget(codex_b=pool("codex:b", 0.27)))
     assert (record["model"], record["pool"]) == ("gpt-6.2-sol", "codex:b")
 
@@ -119,7 +119,7 @@ def test_imminent_reset_orders_accounts_but_never_beats_a_larger_deficit_of_anot
     assert (record["model"], record["pool"]) == ("gpt-6.2-sol", "codex:b")
     # Within the provider the last-day account still goes first (the existing account choice).
     record = choose("everyday_code", budget(claude_a=last_day, claude_b=pool("claude:b", 0.4)))
-    assert (record["model"], record["pool"]) == ("claude-opus-5-5", "claude:a")
+    assert (record["model"], record["pool"]) == ("claude-opus-5-6", "claude:a")
 
 
 def test_each_spend_down_account_is_ranked_by_its_own_measured_burn():
@@ -131,7 +131,7 @@ def test_each_spend_down_account_is_ranked_by_its_own_measured_burn():
 
 
 SOL, ASTRA, LUNA = "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"
-OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-5-5"
+OPUS, HAIKU = "claude-opus-5-6", "claude-haiku-5-5"
 NEON, HELIUM = "gemini-4-neon", "gemini-helium"
 
 
