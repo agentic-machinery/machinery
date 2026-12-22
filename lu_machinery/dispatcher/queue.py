@@ -305,7 +305,9 @@ class Submission:
 
         if self.request is None:
             return
-        if self.ticket is not None and _held(self.ticket) is None:  # before this try could retire the cancelled run
+        # Its run was already ended (this try outlived its waiting process): do not retire that record and start after
+        # all. A run that ends later refuses this start by its record.
+        if self.ticket is not None and (_started(self.ticket) or _held(self.ticket) is None):
             raise ValueError(_GONE)
         target = placement.MAIN if decision is None else decision.server
         if decision is not None and self.request["server"] is None:
@@ -320,15 +322,13 @@ class Submission:
 
     @contextlib.contextmanager
     def publishing(self, args: argparse.Namespace, target: str) -> Iterator[None]:
-        """Around the publication of the start: no job may queue, join, pass or be cancelled between check and start."""
+        """Around the publication of the start: no job may queue, join or be cancelled between check and start."""
         if self.request is None:
             yield
             return
         with _locked():
             if self.ticket is None:
                 self._join(self.request)
-            elif _held(self.ticket) is None:
-                raise ValueError(_GONE)
             self._in_order(args, target)
             yield
             if self.ticket is not None and _started(self.ticket):  # it has its capacity: hold nobody back

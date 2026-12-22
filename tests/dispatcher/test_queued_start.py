@@ -59,7 +59,7 @@ def test_a_cancelled_queued_start_never_runs_and_its_waiting_process_ends(host):
     [ticket] = (json.loads(path.read_text()) for path in (host.tasks / "admission-queue").glob("*.json"))
     assert json.loads(host.cli("cancel", task_id).stdout)["status"] == "cancelled"
     host.limit(2)
-    wait_until(lambda: worker._identity(ticket["pid"]) != ticket["process_start"], timeout=15)
+    wait_until(lambda: worker._identity(ticket["pid"]) != ticket["process_start"])
     record = json.loads((host.tasks / f"{task_id}.json").read_text())
     assert (record["status"], record["run_nonce"]) == ("cancelled", nonce)
 

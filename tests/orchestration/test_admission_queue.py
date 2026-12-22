@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.dispatcher import admission, cli, host_admission, placement, queue, store
+from lu_machinery.dispatcher import admission, cli, host_admission, placement, queue, store, worker
 from lu_machinery.dispatcher.providers.claude import model_id
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration import dispatch_admission as adm
@@ -56,7 +56,7 @@ def _refusal(limit="load", reason=FULL):
 
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
-            decision=None, meanwhile=None):
+            decision=None, before=None, meanwhile=None):
     """Run one dispatch through the queue's real hooks up to a refusal; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -66,7 +66,11 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
         submission.bind(args, "codex", repo, task_id, brief)
         with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
                                       refusal_reason=store.RefusalReason.HOST_PREFLIGHT):
+            if before is not None:
+                before()
             submission.arrive(args, "codex", decision)
+            if (ended := store.read(task_id, missing_ok=True)) is not None:
+                worker.retire_unspawned_run(ended)  # as dispatch does for an id whose last run never started
             if meanwhile is not None:
                 meanwhile()
             with submission.publishing(args, "main" if decision is None else decision.server):
@@ -296,25 +300,36 @@ def test_an_old_waiting_process_leaves_the_job_queued_again_alone(waiting, monke
     assert queue.tickets() == [new] and store.read("new", missing_ok=True) is None
 
 
-def test_a_start_cancelled_and_queued_again_during_its_try_does_not_run_or_change_the_new_one(waiting, monkeypatch):
-    """Defect class: a try that began before the cancel publishes its start, or overwrites the new job's ticket."""
+@pytest.mark.parametrize("end", ["failed", "cancelled"])
+def test_a_try_whose_job_ended_and_was_queued_again_does_not_run_or_change_the_new_one(waiting, monkeypatch, end):
+    """Defect class: a try outlives its cancelled or lost ticket and starts it after all, or changes the new job's."""
     old = _submit("old", refusal=_refusal()).ticket
 
     def replace():
-        queue.cancel("old", old["run_nonce"])
+        if end == "cancelled":
+            queue.cancel("old", old["run_nonce"])
+        else:
+            queue._save({**old, "process_start": "another-boot:1"})
         _submit("new", refusal=_refusal("write_workers"))
 
-    assert _retry(monkeypatch, old, meanwhile=replace).again  # its process then finds no ticket of its own
+    # A lost run may be relaunched under its id, so this try must notice before it retires the record.
+    when = "meanwhile" if end == "cancelled" else "before"
+    assert _retry(monkeypatch, old, **{when: replace}).again  # its process then finds no ticket of its own
     [new] = queue.tickets()
     assert (new["task_id"], new["limits"], new["tries"]) == ("new", ["write_workers"], 0)
-    assert store.read("old")["status"] == "cancelled"
+    assert store.read("old")["status"] == end
 
 
 def test_the_last_check_and_the_start_are_one_step(waiting):
     """Defect class: two copies pass the early checks together, one queues, the other starts, and the job runs twice."""
     copy = _submit("copy", meanwhile=lambda: _submit("first", refusal=_refusal()))
     assert copy.joined and copy.ticket["task_id"] == "first" and store.read("copy", missing_ok=True) is None
-    late = _submit("late", brief=b"late", meanwhile=lambda: _submit("other", brief=b"other", refusal=_refusal()))
+    queue.cancel("first")
+
+    def an_earlier_one_queues():
+        queue._save({**_submit("earlier", brief=b"earlier", refusal=_refusal()).ticket, "order": 0})
+
+    late = _submit("late", brief=b"late", meanwhile=an_earlier_one_queues)
     assert late.ticket["limits"] == ["queue_order"] and store.read("late", missing_ok=True) is None
 
 
