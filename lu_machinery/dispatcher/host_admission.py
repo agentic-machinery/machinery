@@ -1212,7 +1212,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
             placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
-            gate: contextlib.AbstractContextManager[None] | None = None):
+            gate=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's

@@ -1812,7 +1812,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        queued = {} if submission is None else {"gate": submission.publishing(args, str(gate_fields["server"]))}
+        queued: dict[str, object] = {} if submission is None else {"gate": submission.publishing(args, str(gate_fields["server"]))}
         if submission is not None and submission.run_nonce is not None:
             queued["run_nonce"] = submission.run_nonce
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
