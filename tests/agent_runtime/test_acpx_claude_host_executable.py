@@ -57,7 +57,7 @@ _SESSION_ID = "0f6c2f8e-1d2b-4c3a-9e8f-7a6b5c4d3e2f"
 _REAL_GATE = acpx_module._require_host_claude_code
 
 
-def _fake_claude(root: Path, version_line: str, *, name: str = "2.1.296", exit_code: int = 0) -> Path:
+def _fake_claude(root: Path, version_line: str, *, name: str = "2.1.328", exit_code: int = 0) -> Path:
     """A native-install shaped tree: <root>/share/claude/versions/<name>."""
     versions = root / "share" / "claude" / "versions"
     versions.mkdir(parents=True, exist_ok=True)
@@ -77,7 +77,7 @@ def host(tmp_path, monkeypatch):
     # A private primary group by default, independent of the runner's accounts.
     _fake_accounts(monkeypatch, members=("caller",))
 
-    def install(version_line: str = "2.1.296 (Claude Code)", **kwargs) -> Path:
+    def install(version_line: str = "2.1.328 (Claude Code)", **kwargs) -> Path:
         executable = _fake_claude(root, version_line, **kwargs)
         monkeypatch.setattr(claude_module, "_default_claude_bin", lambda: str(executable))
         return executable
@@ -95,21 +95,21 @@ def _refusal(**kwargs) -> ClaudeCodeExecutableRefusal:
 
 
 def test_host_claude_code_meeting_the_opus_floor_is_pinned_by_real_path(host):
-    executable = host.install("2.1.280 (Claude Code)", name="2.1.280")
+    executable = host.install("2.1.328 (Claude Code)", name="2.1.328")
     metadata = acpx_module._require_host_claude_code(model="claude-opus-5-5", adapter_label="X")
     assert metadata["claude_code_executable"] == str(executable.resolve())
-    assert metadata["claude_code_version"] == "2.1.280"
-    assert metadata["claude_code_version_floor"] == "2.1.280"
+    assert metadata["claude_code_version"] == "2.1.328"
+    assert metadata["claude_code_version_floor"] == "2.1.328"
     assert metadata["claude_code_executable_identity"] == acpx_module._claude_code_identity(executable.lstat())
 
 
 def test_too_old_host_claude_code_is_a_typed_readable_refusal_for_opus_only(host):
-    host.install("2.1.279 (Claude Code)", name="2.1.279")
+    host.install("2.1.327 (Claude Code)", name="2.1.327")
     refusal = _refusal(model="claude-opus-5-5")
     assert isinstance(refusal, AcpxShadowRefusalError)
     assert refusal.reason == "too_old"
     assert refusal.failure_code == "acp_adapter_incompatible"
-    assert "2.1.279" in str(refusal) and "2.1.280" in str(refusal) and "claude update" in str(refusal)
+    assert "2.1.327" in str(refusal) and "2.1.328" in str(refusal) and "claude update" in str(refusal)
     # The same executable still serves a model without the Opus floor.
     assert acpx_module._require_host_claude_code(model="claude-haiku-5-5", adapter_label="X")
 
@@ -407,9 +407,9 @@ def test_too_old_host_refuses_the_opus_launch_before_any_plan(worktree_dir, host
     monkeypatch.setattr(acpx_module, "_require_host_claude_code", _REAL_GATE)
     monkeypatch.setattr(acpx_module, "_require_claude_acp_launcher", lambda *, adapter_label: "/repo/launcher")
     monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
-    host.install("2.1.279 (Claude Code)", name="2.1.279")
+    host.install("2.1.327 (Claude Code)", name="2.1.327")
 
-    with pytest.raises(ClaudeCodeExecutableRefusal, match=r"older than 2\.1\.280") as raised:
+    with pytest.raises(ClaudeCodeExecutableRefusal, match=r"older than 2\.1\.328") as raised:
         _build(tmp_path, model="claude-opus-5-5")
     assert raised.value.reason == "too_old"
     with pytest.raises(AcpxShadowRefusalError, match="claude-sonnet-5-5"):
@@ -1343,7 +1343,7 @@ def test_launcher_refusals_name_no_absolute_host_path(launcher_checkouts, monkey
 
 def test_host_refusals_and_post_run_text_name_no_absolute_host_path(host, tmp_path, monkeypatch):
     messages = []
-    executable = host.install("2.1.279 (Claude Code)", name="2.1.279")
+    executable = host.install("2.1.327 (Claude Code)", name="2.1.327")
     messages.append(str(_refusal(model="claude-opus-5-5")))
     executable = host.install("no version here", name="2.1.300")
     messages.append(str(_refusal(model=None)))
