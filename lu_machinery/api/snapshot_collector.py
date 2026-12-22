@@ -54,6 +54,7 @@ from lu_machinery.api import (
     fleet_workers_router,
     git_hygiene_router,
     journal_router,
+    lesson_acceptance,
     milestones_router,
     model_stats_router,
     ops_router,
@@ -610,6 +611,7 @@ class SnapshotCollector:
         self._next_repo_leftovers_due: float = 0.0
         self._in_flight: set[str] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._lesson_read: asyncio.Task[Any] | None = None
         self._started_at = time.time()
         self._cycle_count = 0
         self._last_write_error: str | None = None
@@ -713,7 +715,8 @@ class SnapshotCollector:
                     jobs.append(("prep:owner-waits", lambda: journal_router.warm_owner_waits(self.ctx), 20.0))
             if any(k.startswith("model-stats:planning") for k in keys):
                 jobs.append(("prep:planning", self._prep_planning, 30.0))
-            if any(k.startswith("milestones:") for k in keys):
+            # milestones:monitor only renders what is stored, and more often: GitHub keeps the default record's pace.
+            if "milestones:default" in keys:
                 jobs.append(("prep:milestones", self._prep_milestones, 30.0))
         elif wave == 4:
             jobs.extend([
@@ -956,7 +959,7 @@ class SnapshotCollector:
         if wave == 3 and any(k.startswith("git:pull-requests") for k in keys):
             await self._run_bounded_sync_job("prep:pull-requests", self._prep_pull_requests, 30.0)
         jobs = self._prep_jobs_for_wave(wave, keys)
-        if wave == 3 and any(k.startswith("milestones:") for k in keys) and self._milestones_history_due():
+        if wave == 3 and "milestones:default" in keys and self._milestones_history_due():
             if blocking_history:
                 jobs.append((
                     "prep:milestones-history",
@@ -971,6 +974,10 @@ class SnapshotCollector:
                         _MILESTONES_HISTORY_TIMEOUT_S,
                     )
                 )
+        if wave == 3 and "milestones:monitor" in keys:
+            # In the background, at startup too: a slow report must not hold back the wave. The next render shows it.
+            self._lesson_read = self._spawn_bg(self._run_bounded_sync_job(
+                "prep:lesson-acceptance", partial(lesson_acceptance.refresh_if_due, self.ctx), 20.0))
         if not jobs:
             return
         await asyncio.gather(*(self._run_bounded_sync_job(k, fn, t) for k, fn, t in jobs))
@@ -1085,7 +1092,7 @@ class SnapshotCollector:
     async def _execute_spec(self, spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
         if self._job_runner is not None:
             return await self._job_runner(spec)
-        if spec.key.startswith("milestones:") and self._spec_github_yielded(spec):
+        if spec.key == "milestones:monitor" or (spec.key.startswith("milestones:") and self._spec_github_yielded(spec)):
             return await asyncio.to_thread(self._render_cache_only_milestones, spec)
         if spec.key.startswith("model-stats:planning") and self._spec_github_yielded(spec):
             return await asyncio.to_thread(self._render_cache_only_planning, spec)
@@ -1164,6 +1171,9 @@ class SnapshotCollector:
                                       or not proof.matches(self._visibility())):
                 raise VisibilityUnconfirmed
             unavailable, parsed = _is_response_unavailable(status_code, headers, body)
+            if spec.key == "milestones:monitor" and isinstance(parsed, dict) and parsed.get("status") == "partial":
+                # One repository's failed read: every row states its own gap, so the view is stored with its real age.
+                unavailable = False
             if status_code >= 500:
                 self._record_status_safe(
                     key=spec.key, attempt_at=started_epoch, state="error",
@@ -1348,10 +1358,11 @@ class SnapshotCollector:
             else:
                 await asyncio.sleep(self._heartbeat_interval_s)
 
-    def _spawn_bg(self, coro: Awaitable[Any]) -> None:
+    def _spawn_bg(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
         task: asyncio.Task[Any] = asyncio.create_task(coro)  # type: ignore[arg-type]
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     async def _collect_analytics(self, specs: list[SnapshotSpec]) -> dict[str, bool]:
         """Only the parent writes. Never relabel a response after a visibility change."""
@@ -1462,7 +1473,12 @@ class SnapshotCollector:
             github_client.caller_budget_scope(self.github_caller_budget, process_wide=True),
             CollectorTaskBatch(self._task_index).use(),
         ):
-            return await self._run_pass()
+            results = await self._run_pass()
+            if self._lesson_read is not None:
+                # No later tick shows a lesson report that arrived after this pass rendered.
+                await self._lesson_read
+                results["milestones:monitor"] = await self.collect_one(SNAPSHOT_SPECS_BY_KEY["milestones:monitor"])
+            return results
 
     async def _run_pass(self) -> dict[str, bool]:
         self.writer.open()
