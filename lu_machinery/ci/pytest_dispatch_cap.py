@@ -9,10 +9,9 @@ than two xdist processes, and a full-suite run takes one host-wide lock. A
 ``--collect-only`` run executes no test, so it never takes the lock (#9434).
 An exact ``-m repo_wide`` selection runs the bounded invariant registry and
 also skips the lock (#9670); other full-tree filters remain locked.
-Legacy worker environments set ``PYTEST_PLUGINS``, and ``build_agent_env`` forwards only
-``ci.pytest_dispatch_cap`` while the dispatch marker is set, so the cap still
-loads when a worker copies CI's ``--override-ini addopts=-v`` and drops the
-``addopts`` ``-p`` registration. Operator shells and CI leave the dispatch
+Dispatch v2 registers this plugin in every write worker's pytest runs through an
+entry point (``dispatcher/worker_site``, #3227), so it loads whatever a
+repository's ``addopts`` say. Operator shells and CI leave the dispatch
 variable unset. CI is unchanged. An operator shell with no live inherited
 hold is refused before startup when the worker count xdist would start is
 above the cap, and the error names the governed ``test_slots run`` command.
@@ -159,6 +158,11 @@ def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _started_by_a_test() -> bool:
+    """Whether a test of a run that holds slots started this pytest. Its sample suite is not the repository's."""
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get(_test_slots().HOLDER_ENV))
 
 
 def is_full_suite(config: pytest.Config) -> bool:
@@ -609,7 +613,7 @@ def pytest_cmdline_main(config: pytest.Config) -> Generator[None, object, object
     cap_armed = armed and xdist_available()
     if cap_armed:
         _arm_maxprocesses(config)
-    if armed and is_full_suite(config) and not collection_only(config):
+    if armed and is_full_suite(config) and not collection_only(config) and not _started_by_a_test():
         _acquire_for_config(config)
     if hasattr(config, "workerinput"):
         _join_as_worker(config)

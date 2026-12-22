@@ -198,7 +198,7 @@ reopening. Keep the pause if any check fails.
 
 | Caller | How |
 | --- | --- |
-| Dispatch-worker pytest runs | Use `.venv/bin/python -m lu_machinery.common.test_slots run -- <command>`; dispatch v2 does not inject the nested-pytest plugin. When loaded explicitly, `ci.pytest_dispatch_cap` holds slots when `LEARN_UKRAINIAN_DISPATCH_TASK_ID` is set. This covers every documented command, such as `.venv/bin/python -m pytest -n 2 -q <files>`, the pre-commit pytest hooks and `lu_machinery/ci/components.py`. It skips `--collect-only` and `--help`. A nested run queues for nothing and starts at most the inherited count of workers. A wait timeout is a pytest usage error (exit 4) naming `test_slots_wait_timeout`. |
+| Dispatch-worker pytest runs | Automatic for write workers on every server: dispatch v2 loads `ci.pytest_dispatch_cap` into each pytest run ([how](#how-the-plugin-reaches-a-worker)). It holds slots when `LEARN_UKRAINIAN_DISPATCH_TASK_ID` is set. This covers every documented command, such as `.venv/bin/python -m pytest -n 2 -q <files>`, the pre-commit pytest hooks and `lu_machinery/ci/components.py`. It skips `--collect-only` and `--help`. A nested run queues for nothing and starts at most the inherited count of workers. A wait timeout is a pytest usage error (exit 4) naming `test_slots_wait_timeout`. |
 | Any other test command | `.venv/bin/python -m lu_machinery.common.test_slots run -- <command>` waits for slots, rewrites a visible `-n`/`--numprocesses` (including `auto`) to the slots held, caps a hidden `-n auto` through `PYTEST_XDIST_AUTO_NUM_WORKERS`, and execs the command, so the command itself holds the slots until it exits. A repo pytest the command starts with a hidden explicit `-n` is capped by the plugin above. |
 | Shared read-only review boundary | Governed test runs acquire slots from the launcher-bound host pool. See [Sandboxed reviews](#sandboxed-reviews). |
 | Dispatch admission | `dispatch.py dispatch` refuses a new write worker while more than `DISPATCH_MAX_TEST_SLOT_QUEUE` runs (default 4) wait for slots. The refusal uses the usual admission message and exit 3. |
@@ -209,6 +209,19 @@ subject to the local over-cap refusal, including when slots are turned on. Setti
 an evasion of that refusal, as are `-p no:xdist`, `--noconftest`, and an `addopts` override that
 drops `ci.pytest_dispatch_cap`. A same-user copy of a live holder marker is still accepted when the
 task ids do not conflict; that is the existing descendant contract, not a second lease.
+
+### How the plugin reaches a worker
+
+`dispatcher/environment.py` `child_env` puts one package directory, `lu_machinery/dispatcher/worker_site`, on a
+write worker's `PYTHONPATH`. It holds a pytest entry point and nothing else. Local and placed workers use the same
+code. The task supervisor does not get it, and no inherited `PYTHONPATH` passes through.
+
+- The entry point replaces the old `PYTEST_PLUGINS` export, which was dropped because pytest aborts when it cannot
+  import a plugin named there. A run that does not see the directory (`-I`, its own `PYTHONPATH`) starts without
+  the plugin instead.
+- An environment without `lu_machinery` starts the run, prints that it takes no slots, and is not counted. Use
+  `test_slots run` there.
+- A pytest that a test starts runs inside its parent's slots. It does not take the full-suite lock.
 
 ## Sandboxed reviews
 

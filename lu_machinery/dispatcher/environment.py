@@ -161,6 +161,8 @@ _AUTH = {
     "opencode": ("DEEPSEEK_API_KEY",),
 }
 _NPM_SHIMS = Path(__file__).resolve().parent / "npm_shims"
+# Holds only the entry point that loads the test-slot plugin into a worker's pytest runs (#3227).
+WORKER_SITE = Path(__file__).resolve().parent / "worker_site"
 # Any checkout's npm shim directory, named by this file's location (design-v1 amendment 1).
 _NPM_SHIM_PARTS = (Path(os.path.abspath(__file__)).parents[1].name, "dispatcher", "npm_shims")
 
@@ -344,6 +346,9 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         # directory from TMPDIR, so whatever they leave goes when the task settles. Only dispatched workers get
         # this: a seat or hook outside a task keeps its own TMPDIR.
         env["TMPDIR"] = env["LU_TASK_SCRATCH"]
+        # Every pytest the worker starts takes host test slots. Only the provider gets this, never its supervisor,
+        # and no inherited PYTHONPATH is added to it.
+        env["PYTHONPATH"] = str(WORKER_SITE)
     elif spec.agent == "codex" and spec.mode == "read-only":
         # Its read-only boundary exposes this private temp lease; the worker creates and removes it.
         env["TMPDIR"] = str(dispatch_lease(spec.task_id))

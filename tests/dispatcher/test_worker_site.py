@@ -1,0 +1,105 @@
+"""The pytest runs of a dispatched write worker take host test slots by themselves (#3227)."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from lu_machinery.dispatcher.environment import WORKER_SITE, child_env
+from lu_machinery.dispatcher.types import TaskSpec
+from tests.helpers.product_tree import configured_roots  # noqa: F401
+
+HOLDS_A_SLOT = """
+import os
+from lu_machinery.common import test_slots
+def test_the_run_holds_a_slot():
+    assert os.environ["LU_TEST_SLOTS_HOLDER"]
+    assert test_slots.status()["slots_in_use"] == 1
+"""
+
+# Waits for a second run to overlap this one, which a pool of one slot must prevent.
+NEVER_OVERLAPS = """
+import os, time
+from pathlib import Path
+def test_runs_alone():
+    mine = Path("running-" + str(os.getpid()))
+    mine.touch()
+    deadline = time.monotonic() + 2
+    try:
+        while time.monotonic() < deadline:
+            assert list(Path().glob("running-*")) == [mine]
+            time.sleep(0.05)
+    finally:
+        mine.unlink()
+"""
+
+STARTS_A_NESTED_RUN = """
+import subprocess, sys
+def test_starts_pytest(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\\n")
+    (tmp_path / "test_inner.py").write_text("def test_inner(): pass\\n")
+    inner = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=tmp_path, capture_output=True, text=True)
+    assert inner.returncode == 0, inner.stdout + inner.stderr
+"""
+
+
+@pytest.fixture
+def worker_env(tmp_path: Path, sources_product_root) -> dict[str, str]:
+    """A write worker's environment, with a private one-slot pool in place of the host's."""
+    spec = TaskSpec("slots-task", "codex", "model", None, "workspace-write", tmp_path, tmp_path / "brief",
+                    tmp_path / "result")
+    return {**child_env(spec), "LU_TEST_SLOTS": "on", "LU_TEST_SLOTS_DIR": str(tmp_path / "pool"),
+            "LU_TEST_SLOTS_COUNT": "1", "LU_TEST_SLOTS_WAIT_S": "60", "TMPDIR": str(tmp_path),
+            "LU_PYTEST_FULL_SUITE_LOCK": str(tmp_path / "full.lock")}
+
+
+def _start(root: Path, body: str, env: dict[str, str], *command: str) -> subprocess.Popen[str]:
+    root.mkdir(exist_ok=True)
+    (root / "pytest.ini").write_text("[pytest]\n")
+    (root / "test_sample.py").write_text(body)
+    return subprocess.Popen([sys.executable, *(command or ("-m", "pytest", "-q", "test_sample.py"))], cwd=root, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def _finish(run: subprocess.Popen[str]) -> str:
+    output, _ = run.communicate(timeout=120)
+    assert run.returncode == 0, output
+    return output
+
+
+@pytest.mark.parametrize("command", [
+    (), ("-m", "pytest", "-q", "-p", "lu_machinery.ci.pytest_dispatch_cap", "test_sample.py"),
+], ids=["plain", "also_in_addopts"])
+def test_a_plain_pytest_in_a_worker_takes_a_slot(tmp_path, worker_env, command) -> None:
+    """Defect class: a worker's own pytest command starts outside the host pool."""
+    _finish(_start(tmp_path / "suite", HOLDS_A_SLOT, worker_env, *command))
+
+
+def test_background_runs_of_one_worker_share_the_pool(tmp_path, worker_env) -> None:
+    """Defect class: pytest processes a worker starts side by side exceed the pool."""
+    runs = [_start(tmp_path / "suite", NEVER_OVERLAPS, worker_env) for _ in range(2)]
+    for run in runs:
+        _finish(run)
+
+
+def test_a_nested_run_neither_waits_for_its_parent_nor_is_refused(tmp_path, worker_env) -> None:
+    """Defect class: a test's own pytest waits for the slot, or the full-suite lock, that its parent run holds."""
+    _finish(_start(tmp_path / "suite", STARTS_A_NESTED_RUN, worker_env, "-m", "pytest", "-q"))
+
+
+def test_a_run_without_lu_machinery_starts_and_says_it_is_not_counted(tmp_path, worker_env) -> None:
+    """Defect class: pytest aborts in every environment that cannot import the plugin (#8795)."""
+    code = "import sys; sys.modules['lu_machinery'] = None; import pytest; sys.exit(pytest.main(['-q']))"
+    output = _finish(_start(tmp_path / "suite", "def test_a(): pass\n", worker_env, "-c", code))
+    assert "takes no host test slots" in output
+
+
+def test_only_a_write_worker_gets_the_plugin_path(tmp_path, sources_product_root, monkeypatch) -> None:
+    """Defect class: the export reaches a read-only boundary, or carries the dispatcher's own import path."""
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "elsewhere"))
+    for mode, expected in (("workspace-write", str(WORKER_SITE)), ("read-only", None)):
+        spec = TaskSpec("slots-task", "claude", "model", None, mode, tmp_path, tmp_path / "brief", tmp_path / "result")
+        assert child_env(spec).get("PYTHONPATH") == expected
+    assert os.environ["PYTHONPATH"] == str(tmp_path / "elsewhere")

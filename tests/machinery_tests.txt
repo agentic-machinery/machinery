@@ -777,6 +777,7 @@ tests/opsec/test_override_command_scope.py
 tests/opsec/test_publish_hostname.py
 tests/opsec/test_publish_workflow_inputs.py
 tests/dispatcher/test_task_store_records.py
+tests/dispatcher/test_worker_site.py
 tests/dispatcher/test_worktree_links.py
 tests/dispatcher/test_worktree_registry.py
 tests/dispatcher/test_write_boundary.py
