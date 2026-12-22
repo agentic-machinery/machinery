@@ -718,7 +718,7 @@
    "limit": 1
   },
   "lu_machinery/api/state_router.py": {
-   "interval_timeout": 23,
+   "interval_timeout": 22,
    "limit": 6,
    "provider_account": 90,
    "threshold": 13
@@ -771,7 +771,7 @@
   },
   "lu_machinery/ci/cache_hygiene.py": {
    "interval_timeout": 2,
-   "limit": 6
+   "limit": 5
   },
   "lu_machinery/ci/check_agent_attribution.py": {
    "interval_timeout": 2,
@@ -926,7 +926,7 @@
   "lu_machinery/common/github_client.py": {
    "host_port": 2,
    "interval_timeout": 21,
-   "limit": 12,
+   "limit": 11,
    "threshold": 3
   },
   "lu_machinery/common/github_usage.py": {
@@ -2191,7 +2191,7 @@
    "limit": 11
   },
   "lu_machinery/research/research_quality.py": {
-   "limit": 67
+   "limit": 64
   },
   "lu_machinery/retro_ledger.py": {
    "interval_timeout": 2,
@@ -2491,8 +2491,7 @@
   "lu_machinery/telemetry/anomaly_report.py": {
    "host_port": 1,
    "interval_timeout": 1,
-   "limit": 3,
-   "threshold": 2
+   "limit": 3
   },
   "lu_machinery/telemetry/coordinator_shift_report.py": {
    "interval_timeout": 5,
@@ -2519,7 +2518,7 @@
   },
   "lu_machinery/telemetry/process_report.py": {
    "interval_timeout": 5,
-   "limit": 3
+   "limit": 2
   },
   "lu_machinery/telemetry/query.py": {
    "interval_timeout": 3,

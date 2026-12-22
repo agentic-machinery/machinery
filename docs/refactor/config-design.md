@@ -87,8 +87,8 @@ python -m lu_machinery.config_layer get driver_lanes.json lanes.cto.model lanes.
 ```
 
 It prints one value per line, in the order asked. Where the file holds a list, as `lanes` does, a
-key step selects the item with that `name`. An unknown key, a value that is not a scalar, or a value containing a
-line break prints nothing to standard output and exits non-zero. The launcher reads it like this:
+key step selects the item with that `name`. An unknown key, a value that is not a scalar, an empty value, or a value
+containing a line break prints nothing to standard output and exits non-zero. The launcher reads it like this:
 
 ```bash
 values="$("$PYTHON" -I -m lu_machinery.config_layer get driver_lanes.json lanes.cto.model lanes.cto.effort)" || exit 78
@@ -121,7 +121,7 @@ cache.
   of literals per file and kind. A higher number fails and names the line. The author then moves the value
   to configuration or marks it with a reason. A lower number passes, so parallel slices do not block
   each other.
-- **The end state, marked as a strict expected failure** with today's count, 5,681. When the count reaches
+- **The end state, marked as a strict expected failure** with today's count, 5,672. When the count reaches
   zero this test passes, the strict mark turns that into a failure, and the last slice deletes the mark and
   the baseline.
 

@@ -156,7 +156,7 @@ def number_kind(name: str) -> str | None:
 def trivial_number(value: str, name: str) -> bool:
     """Zero switches something off. One is a policy value only in a named constant."""
     constant = re.split(r"[.]", name)[0]
-    return value in {"0", "0.0", "-1"} or (value in {"1", "1.0"} and constant != constant.upper())
+    return value in {"0", "0.0", "-1"} or (value in {"1", "1.0"} and (not constant or constant != constant.upper()))
 
 
 def string_findings(text: str, name: str, vocabulary: Vocabulary, *, code: bool = True) -> Iterator[tuple[str, str, str]]:
@@ -417,7 +417,8 @@ def scan_mapping(text: str, vocabulary: Vocabulary) -> list[tuple[int, str, str,
                     found.append((line, kind, name, node.value, "value"))
                 return
             if "\n" in node.value:
-                found.extend((line + 1 + at, *rest) for at, *rest in scan_lines(node.value, vocabulary, "#"))
+                block = node.style in ("|", ">")  # the text starts on the line after the indicator
+                found.extend((line + at if block else line, *rest) for at, *rest in scan_lines(node.value, vocabulary, "#"))
                 return
             found.extend((line, kind, name, value, use) for kind, value, use in string_findings(node.value, name, vocabulary))
 

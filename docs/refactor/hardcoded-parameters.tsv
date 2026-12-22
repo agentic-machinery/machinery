@@ -1654,7 +1654,6 @@ lu_machinery/api/state_router.py	245	interval_timeout	_FLEET_BURN_CACHE_TTL_S	30
 lu_machinery/api/state_router.py	345	interval_timeout	.reset_imminent_hours	6	value		low:pinned
 lu_machinery/api/state_router.py	346	threshold	reset_imminent_threshold_hours	6	value		low:pinned
 lu_machinery/api/state_router.py	350	interval_timeout	hours	6	value		low:pinned
-lu_machinery/api/state_router.py	351	interval_timeout	.reset_imminent_hours	1	value		low:pinned
 lu_machinery/api/state_router.py	351	interval_timeout	.reset_imminent_hours	48	value	credit_lanes.yaml:reset_hold_hours	medium:shadow
 lu_machinery/api/state_router.py	412	threshold	burn_pct	50	gate		low:pinned
 lu_machinery/api/state_router.py	414	threshold	burn_pct	75	gate		low:pinned
@@ -1974,7 +1973,6 @@ lu_machinery/ci/cache_hygiene.py	53	interval_timeout	GH_TIMEOUT_SECONDS	60	value
 lu_machinery/ci/cache_hygiene.py	54	interval_timeout	DEFAULT_UV_GRACE_HOURS	24.0	value		low:pinned
 lu_machinery/ci/cache_hygiene.py	149	limit	max_depth	512	value		medium:split
 lu_machinery/ci/cache_hygiene.py	170	limit	max_depth	512	value		medium:split
-lu_machinery/ci/cache_hygiene.py	171	limit	.per_page	1	value		medium:split
 lu_machinery/ci/cache_hygiene.py	171	limit	max_depth	512	value		medium:split
 lu_machinery/ci/check_agent_attribution.py	126	interval_timeout	GIT_TIMEOUT_SECONDS	120	value		low:pinned
 lu_machinery/ci/check_agent_attribution.py	127	interval_timeout	API_TIMEOUT_SECONDS	30	value		medium:split
@@ -2259,7 +2257,6 @@ lu_machinery/common/github_client.py	3550	interval_timeout	timeout	5	value		medi
 lu_machinery/common/github_client.py	4499	interval_timeout	timeout	30	value		medium:split
 lu_machinery/common/github_client.py	4620	interval_timeout	timeout	30	value		medium:split
 lu_machinery/common/github_client.py	4733	interval_timeout	timeout	30	value		medium:split
-lu_machinery/common/github_client.py	4887	limit	.per_page	1	value		medium:split
 lu_machinery/common/github_client.py	5080	interval_timeout	timeout	30	value		medium:split
 lu_machinery/common/github_client.py	5091	limit	.--limit	1000	value		low:pinned
 lu_machinery/common/github_client.py	5417	limit	size	7 * 1024	gate		low:pinned
@@ -5000,9 +4997,6 @@ lu_machinery/research/research_quality.py	328	limit	.max	2	value		low:pinned
 lu_machinery/research/research_quality.py	340	limit	.max	2	value		low:pinned
 lu_machinery/research/research_quality.py	342	limit	.max	2	value		low:pinned
 lu_machinery/research/research_quality.py	343	limit	.max	2	value		low:pinned
-lu_machinery/research/research_quality.py	354	limit	.max	1	value		low:pinned
-lu_machinery/research/research_quality.py	374	limit	.max	1	value		low:pinned
-lu_machinery/research/research_quality.py	375	limit	.max	1	value		low:pinned
 lu_machinery/research/research_quality.py	390	limit	.max	2	value		low:pinned
 lu_machinery/research/research_quality.py	392	limit	.max	2	value		low:pinned
 lu_machinery/research/research_quality.py	393	limit	.max	2	value		low:pinned
@@ -5553,8 +5547,6 @@ lu_machinery/telemetry/anomaly_report.py	37	limit	_MAX_RESPONSE_BYTES	4 * 1024 *
 lu_machinery/telemetry/anomaly_report.py	38	limit	_JSON_MAX_DEPTH	128	value		medium:split
 lu_machinery/telemetry/anomaly_report.py	66	limit	min	5	gate		low:pinned
 lu_machinery/telemetry/anomaly_report.py	230	interval_timeout	timeout	5.0	value		medium:split
-lu_machinery/telemetry/anomaly_report.py	294	threshold	.unknown_share	1.0	value		low:pinned
-lu_machinery/telemetry/anomaly_report.py	461	threshold	.share	1.0	value		low:pinned
 lu_machinery/telemetry/coordinator_shift_report.py	62	limit	_MAX_USAGE_COUNT	2 ** 63 - 1	value		low:pinned
 lu_machinery/telemetry/coordinator_shift_report.py	63	limit	_MAX_REPORT_BYTES	4096	value		low:pinned
 lu_machinery/telemetry/coordinator_shift_report.py	64	interval_timeout	_DEFAULT_SILENCE_MINUTES	60	value		low:pinned
@@ -5598,7 +5590,6 @@ lu_machinery/telemetry/otlp.py	276	limit	MAX_AUDIT_LIST	20	value		low:pinned
 lu_machinery/telemetry/process_report.py	47	interval_timeout	WEEK	days=7	value		low:pinned
 lu_machinery/telemetry/process_report.py	52	interval_timeout	_MICROSECOND	microseconds=1	value		medium:split
 lu_machinery/telemetry/process_report.py	57	interval_timeout	.seconds	300.0	value		low:pinned
-lu_machinery/telemetry/process_report.py	57	limit	.rounds	1.0	value		low:pinned
 lu_machinery/telemetry/process_report.py	65	limit	min_samples	5	value		low:pinned
 lu_machinery/telemetry/process_report.py	69	limit	max_unknown_failures	30	value		low:pinned
 lu_machinery/telemetry/process_report.py	328	interval_timeout	days	7	value		medium:split

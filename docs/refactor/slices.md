@@ -52,15 +52,15 @@ conflicts, merge `main` and run `baseline` again. Never edit it by hand.
 | S12 | Paths come from the host file | 184 | 59 | 0 | S11 | |
 | S13 | One admission policy file (#2798) | 68 | 8 | 0 | | D2, D3 |
 | S14 | One Monitor refresh schedule | 213 | 3 | 0 | | |
-| S15 | Limits in the rest of the Monitor API | 514 | 67 | 0 | S14, S16 | |
+| S15 | Limits in the rest of the Monitor API | 513 | 67 | 0 | S14, S16 | |
 | S16 | `process_limits.yaml`, first used by dispatcher and runtime | 640 | 138 | 0 | S13 | |
 | S17 | Limits in orchestration, hygiene, operations and storage | 598 | 119 | 0 | S16 | |
-| S18 | Limits in communications, fleet, research, review and telemetry | 564 | 90 | 0 | S16 | |
-| S19 | Limits in CI, publishing, release, security and shared code | 530 | 85 | 0 | S16 | |
+| S18 | Limits in communications, fleet, research, review and telemetry | 558 | 90 | 0 | S16 | |
+| S19 | Limits in CI, publishing, release, security and shared code | 528 | 85 | 0 | S16 | |
 | S20 | JSON depth has one default | 862 | 349 | 0 | S15 to S19 | |
 | S21 | Systemd units are a configuration home | 52 | 26 | 0 | | D5 |
 | S22 | The guard becomes absolute | 0 | 2 | | all | D5 |
-| **Total** | | **5,681** | **616** | **1,118** | | |
+| **Total** | | **5,672** | **616** | **1,118** | | |
 
 Files overlap between slices, so the file column does not add up to the total. S05 rows are counted in
 tests, which the inventory does not scan.
@@ -156,6 +156,6 @@ codemod deletes the argument. It runs after the other number slices to avoid con
   literal fails. **Accept:** the end-state test passes unmarked, and a planted literal of each kind fails it. **Owned
   paths:** `docs/refactor`, `tests/guards/test_no_hardcoded_parameters.py`.
 
-The private infrastructure repository has eight slices of its own (2,301 literals), held by the
+The private infrastructure repository has eight slices of its own (2,297 literals), held by the
 coordinator. Its seat and model slice depends on S01, and the rest depend on the home that this repository
 defines first.

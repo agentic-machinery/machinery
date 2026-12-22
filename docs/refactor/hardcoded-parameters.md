@@ -2,7 +2,7 @@
 
 Card: agentic-machinery/machinery#3170. Scanned commit: `8fc970915`. Design: [config-design.md](config-design.md). Work: [slices.md](slices.md).
 
-**5,681 parameter literals sit in 616 files outside configuration. A configuration file already holds
+**5,672 parameter literals sit in 616 files outside configuration. A configuration file already holds
 the value of 1,194 of them.** Those copies are the urgent part: editing the configuration does not
 change what the code does.
 
@@ -27,15 +27,15 @@ For today's tree, run the script:
 | Repository or tracker issue (`repository`) | 51 | 25 | 49 | 20 | 2 | 29 |
 | Host or port (`host_port`) | 189 | 77 | 5 | 36 | 102 | 51 |
 | Filesystem path (`path`) | 184 | 59 | 0 | 0 | 129 | 55 |
-| Interval or timeout (`interval_timeout`) | 1,958 | 452 | 38 | 0 | 885 | 1,073 |
-| Threshold (`threshold`) | 117 | 58 | 1 | 0 | 3 | 114 |
-| Limit or cap (`limit`) | 1,976 | 457 | 25 | 0 | 1,025 | 951 |
-| **Total** | **5,681** | **616** | **1,194** | **1,118** | **2,201** | **2,362** |
+| Interval or timeout (`interval_timeout`) | 1,957 | 452 | 38 | 0 | 885 | 1,072 |
+| Threshold (`threshold`) | 115 | 57 | 1 | 0 | 3 | 112 |
+| Limit or cap (`limit`) | 1,970 | 457 | 25 | 0 | 1,023 | 947 |
+| **Total** | **5,672** | **616** | **1,194** | **1,118** | **2,199** | **2,355** |
 
-The private infrastructure repository was scanned with the same script: 2,301 literals in 378 files, 799
+The private infrastructure repository was scanned with the same script: 2,297 literals in 378 files, 799
 of them with a value that configuration also holds. By kind: model id 34, effort 4, provider or account
 161, recipient 102, repository 28, host or port 215, path 581, interval or timeout 853, threshold
-22, limit 301. Its rows and slices describe a deployment, so they are not published here. The coordinator
+22, limit 297. Its rows and slices describe a deployment, so they are not published here. The coordinator
 has them.
 
 ## Risk codes
@@ -44,8 +44,8 @@ has them.
 | --- | --- | --: |
 | `high:gate` | Code compares against the literal, so after a configuration change it refuses or misroutes | 242 |
 | `high:shadow`, `medium:shadow` | Configuration holds the same value, so the two can disagree | 876 + 64 |
-| `medium:split` | The same name and value appear in several files and in no configuration | 2,137 |
-| `low:pinned` | One copy, in no configuration; changing it needs a release | 2,273 |
+| `medium:split` | The same name and value appear in several files and in no configuration | 2,135 |
+| `low:pinned` | One copy, in no configuration; changing it needs a release | 2,266 |
 | `low:text` | The value is inside a help text or message, which goes stale | 89 |
 
 A shared value does not prove a shared meaning. The `config` column names the keys so that a worker can
