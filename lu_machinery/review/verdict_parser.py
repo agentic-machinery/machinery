@@ -649,35 +649,6 @@ def unsupported_verdict_tokens(response: str) -> list[str]:
     return tokens
 
 
-# A ledger entry of the review-loop reply (``references/brief.md`` reply format, ``references/policy.md``
-# ledger) starts at its finding id, optionally bulleted or bold, and runs to the next entry, a blank
-# line, or the verdict and score lines. The severity sits right after the id (``F2 [P1] ...``,
-# ``F2 (P1) ...``) or after the plain-words disposition a delta round writes (``F2 still open: [P1] ...``).
-_LEDGER_ENTRY_START = re.compile(
-    r"^\s*(?:[-*]\s+)?\**(F[1-9][0-9]{0,3})(?![0-9])\**"
-    r"(?:\s*[:\u2014\u2013-]+)?(?:\s*(?:still|remains?)\s+open\s*[:\u2014\u2013-]?)?"
-    r"(?:\s*(?:\[(P[0-3])\]|\((P[0-3])\)))?"
-)
-_LEDGER_ENTRY_END = re.compile(r"^\s*$|^\s*(?:VERDICT|SCORE):")
-
-
-def finding_entries(reply: str, finding_id: str) -> list[tuple[str | None, str]]:
-    """Every ledger entry for ``finding_id`` in a reviewer reply, in order: its severity and its full text.
-
-    The severity is None when the entry states none; consumers decide what that means.
-    """
-    entries: list[tuple[str, str | None, list[str]]] = []
-    for line in _commonmark_lines(reply):
-        start = _LEDGER_ENTRY_START.match(line)
-        if start:
-            entries.append((start[1], start[2] or start[3], [line]))
-        elif entries and _LEDGER_ENTRY_END.match(line):
-            entries.append(("", None, []))
-        elif entries and entries[-1][0]:
-            entries[-1][2].append(line)
-    return [(severity, "\n".join(lines)) for found, severity, lines in entries if found == finding_id]
-
-
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len({key for key, _ in pairs}) != len(pairs):
         raise ValueError("duplicate key")
@@ -692,26 +663,3 @@ def load_findings_json(text: str) -> Any:
     """Decode one review JSON value while rejecting duplicate keys and non-JSON constants."""
     return json_depth.loads(text, max_depth=_JSON_MAX_DEPTH, object_pairs_hook=_unique_object,
                             parse_constant=_not_json_constant)
-
-
-def structured_finding_entries(reply: str, finding_id: str) -> list[tuple[str, str]] | None:
-    """Each finding with ``finding_id`` in a schema-bound reply: its typed priority, and its title and body.
-
-    The caller has already decided, from the run's recorded output schema, that the reply is
-    bound to ``code-review-findings.v1``; the text is never sniffed (#12549). None when the
-    reply is not exactly one valid object (bare or one whole fence): unreadable JSON, a
-    non-JSON constant, a duplicate key, a schema failure or any text beside the object.
-    """
-    from lu_machinery.fleet_comms.review_publication import ReviewPublicationError
-    from lu_machinery.review.review_contract import ContractError, _whole_reply_fence
-
-    try:
-        payload = load_findings_json(_whole_reply_fence(reply))
-        if not isinstance(payload, dict):
-            return None
-        _, evidence = checked_findings_payload(payload)
-    except (ValueError, RecursionError, ContractError, ReviewPublicationError):
-        return None
-    findings = evidence.findings if evidence is not None else ()
-    return [(finding.priority, f"{finding.title}\n{finding.body}") for finding in findings
-            if finding.finding_id == finding_id]

@@ -9,7 +9,6 @@ import pytest
 from lu_machinery.fleet_comms.review_publication import (
     ReviewPublicationError,
     normalize_verdict,
-    parse_verdict_token,
     resolve_verdict_and_evidence,
 )
 from lu_machinery.review.review_contract import ContractError, parse_reviewer_json
@@ -30,16 +29,6 @@ from lu_machinery.review.review_contract import ContractError, parse_reviewer_js
 )
 def test_normalize_verdict_accepts_canonical_states(raw: str, expected: str) -> None:
     assert normalize_verdict(raw) == expected
-
-
-def test_parse_verdict_token_from_text() -> None:
-    body = "notes...\nVERDICT: CHANGES_REQUESTED\nmore"
-    assert parse_verdict_token(body) == "CHANGES_REQUESTED"
-
-
-def test_parse_verdict_token_missing() -> None:
-    with pytest.raises(ReviewPublicationError, match="verdict_missing"):
-        parse_verdict_token("no formal marker here")
 
 
 @pytest.mark.parametrize("correctness", ["correct", "incorrect", "uncertain"])

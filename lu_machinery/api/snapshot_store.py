@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
@@ -2196,7 +2196,3 @@ def parse_observed_at_epoch(payload: object) -> float | None:
         if parsed is not None:
             return parsed.astimezone(UTC).timestamp()
     return None
-
-
-def encode_query(params: Mapping[str, str]) -> str:
-    return urlencode(sorted(params.items()))
