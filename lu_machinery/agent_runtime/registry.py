@@ -81,7 +81,7 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "claude": {
         "adapter": f"{_ADAPTERS}.claude:ClaudeAdapter",
-        "default_model": "claude-opus-5-5",
+        "default_model": "claude-opus-5-6",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
@@ -96,7 +96,7 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "claude-desktop": {
         "adapter": f"{_ADAPTERS}.claude:ClaudeAdapter",
-        "default_model": "claude-opus-5-5",
+        "default_model": "claude-opus-5-6",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
@@ -111,7 +111,7 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "claude-infra": {
         "adapter": f"{_ADAPTERS}.claude:ClaudeAdapter",
-        "default_model": "claude-opus-5-5",
+        "default_model": "claude-opus-5-6",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
@@ -125,7 +125,7 @@ AGENTS: dict[str, AgentEntry] = {
     },
     "claude-monitor": {
         "adapter": f"{_ADAPTERS}.claude:ClaudeAdapter",
-        "default_model": "claude-opus-5-5",
+        "default_model": "claude-opus-5-6",
         "cost_tier": "high",
         "capabilities": frozenset(
             {
