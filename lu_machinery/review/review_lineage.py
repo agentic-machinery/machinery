@@ -298,12 +298,12 @@ def bound_published_run(
         raise LineageRefused(f"{evidence['task_id']}: missing or ambiguous run nonce")
     run = matches[0]
     require_run_binding(evidence, run.record, repository=repository, number=number, branch=branch)
-    derived = _finished_verdict(run)
+    markers = [marker for _, marker in _trusted_markers(comments, login)
+               if marker["task"] == run.task_id and marker["started"] == _started(run.record)]
+    derived = _finished_verdict(run, markers)
     if derived is None:
         raise LineageRefused(f"{run.task_id}: no finished attested review")
-    sha, verdict, _, model, family, started = derived
-    markers = [marker for _, marker in _trusted_markers(comments, login)
-               if marker["task"] == run.task_id and marker["started"] == started]
+    sha, verdict, _, model, family, _ = derived
     publishable = recorder.published_verdicts(verdict, run.reply or "", run.record)
     if not markers or any((m["sha"], m["model"], m["family"]) != (sha, model, family)
                           or m["verdict"] not in publishable for m in markers):
@@ -532,7 +532,21 @@ def _profile(item: Mapping[str, Any]) -> str:
     return "ukrainian" if is_ukrainian_review(item) else "code"
 
 
-def _finished_verdict(run: ReviewRun) -> tuple[str, str, int | str, str, str, str] | None:
+def _published_model(run: ReviewRun, markers: Sequence[Mapping[str, Any]]) -> str | None:
+    """The model on an intact verdict of record for this run, from already trusted markers."""
+    started = _started(run.record)
+    head = run.record.get("worktree_base_sha")
+    models = {
+        str(marker["model"]) for marker in markers
+        if (marker["task"], marker["started"], marker["sha"]) == (run.task_id, started, head)
+        and not marker.get("void") and not recorder.is_second_review(marker)
+    }
+    return models.pop() if len(models) == 1 else None
+
+
+def _finished_verdict(
+    run: ReviewRun, markers: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, str, int | str, str, str, str] | None:
     """Head, verdict, finding count, reviewer model and family, and start of a finished run whose evidence holds.
 
     The head obeys the recorder's own rules: a full SHA, and the pinned head when one is recorded.
@@ -550,7 +564,7 @@ def _finished_verdict(run: ReviewRun) -> tuple[str, str, int | str, str, str, st
         return None
     try:
         verdict, findings = recorder._review_verdict_and_count(run.reply)
-        model, family = recorder.reviewer_identity(run.record)
+        model, family = recorder.reviewer_identity(run.record, published_model=_published_model(run, markers))
     except recorder.RecordError:
         return None
     return sha, verdict, findings, model, family, started
@@ -563,7 +577,7 @@ def _supersede(
     witnesses = []
     orphans = []
     for run in runs:
-        evidence = _finished_verdict(run)
+        evidence = _finished_verdict(run, markers)
         if evidence is None:
             continue
         sha, verdict, findings, model, family, started = evidence
@@ -820,10 +834,12 @@ def _attested_provider_crash(run: ReviewRun) -> bool:
 class ProviderCrashRecovery:
     failed: ReviewRun
     replacement: ReviewRun | None
+    replacement_markers: tuple[Mapping[str, Any], ...] = ()
 
     def replacement_finished(self) -> bool:
         run = self.replacement
-        return run is not None and _supervised_review_binding(run) and _finished_verdict(run) is not None
+        return (run is not None and _supervised_review_binding(run)
+                and _finished_verdict(run, self.replacement_markers) is not None)
 
 
 def provider_crash_recovery(
@@ -863,7 +879,11 @@ def provider_crash_recovery(
     if any(m["task"] == failed.task_id and m["started"] == _started(failed.record)
            for _, m in markers):
         return None
-    return ProviderCrashRecovery(failed, replacement)
+    replacement_markers = tuple(
+        m for _, m in markers if replacement is not None
+        and m["task"] == replacement.task_id and m["started"] == _started(replacement.record)
+    )
+    return ProviderCrashRecovery(failed, replacement, replacement_markers)
 
 
 def _attested_rate_limit(run: ReviewRun) -> bool:
@@ -965,7 +985,7 @@ def _binds_retry(
     try:
         retry_start = _timestamp(retry.record.get("started_at"))
         retry_finish = _timestamp(retry.record.get("finished_at"))
-        evidence = _finished_verdict(retry)
+        evidence = _finished_verdict(retry, markers)
         if (
             retry_start is None
             or retry_start <= settled
@@ -1086,11 +1106,9 @@ def check_lineage(
                 classified.add((run.task_id, events[0].started))
                 continue
             verdict = recorder._review_verdict_and_count(run.reply)[0]
-            published_model = next((m["model"] for m in published
-                                    if not m.get("void") and not recorder.is_second_review(m)), None)
             model, family = recorder.reviewer_identity(
                 run.record, historical_second_review=bool(published) and all(recorder.is_second_review(m) for m in published),
-                published_model=published_model,
+                published_model=_published_model(run, published),
             )
         except LineageRefused:
             raise

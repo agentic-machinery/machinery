@@ -44,7 +44,7 @@ def eligible_ukrainian_seat(route: str, family: str, model: str) -> bool:
 
 
 def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
-    """A recorded same-model Ukrainian approval may contribute to a seat."""
+    """A recorded Ukrainian approval may contribute to its current or former seat."""
     from lu_machinery.identity import resolve_author_family
     from lu_machinery.review.language_lane import is_ukrainian_review
 
@@ -54,7 +54,7 @@ def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
         and isinstance(family, str)
         and family in UKRAINIAN_SEAT_FAMILIES
         and resolve_author_family(model) == family
-        and (family != ANTHROPIC or model == anthropic_ukrainian_model())
+        and (family != ANTHROPIC or model in ("claude-opus-5-5", anthropic_ukrainian_model()))
         and marker.get("review_mode", "cross_family") == "cross_family"
         and is_ukrainian_review(marker)
     )

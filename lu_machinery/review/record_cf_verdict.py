@@ -208,6 +208,8 @@ SINGLE_FAMILY_HARNESSES = {"kimi": "moonshot"}
 # value are not runtime reports, so a receipt carrying them proves no model.
 RUNTIME_REPORTED_MODEL_SOURCES = frozenset({"cursor-stream-json", "cursor-transcript", "cursor-stderr-json"})
 HISTORICAL_CURSOR_GROK_MODEL = "grok-4.7"
+HISTORICAL_OPUS_MODEL = "claude-opus-5-5"
+HISTORICAL_OPUS_MODELS = (HISTORICAL_OPUS_MODEL, "claude-opus-5-5-high")
 # Kimi never reviews. Native Grok requires its own runtime attestation (#9769).
 NATIVE_NON_REVIEWER_FAMILIES = frozenset({"xai", "moonshot"})
 # Review rounds per PR lineage, counted on the reviewed heads of the current PR.
@@ -3890,8 +3892,8 @@ def reviewer_identity(
 ) -> tuple[str, str]:
     """The attested reviewer model and family of a review task record, or a refusal.
 
-    Only readers of a bound, trusted publication may pass its model. A published
-    Cursor-Grok verdict keeps its identity after the seat moved to native Grok.
+    Only readers of a bound, trusted publication may pass its model. Published
+    Cursor-Grok and Opus 5.5 verdicts keep their identities after their seats move.
     """
     if any(task.get(key) for key in ("trial_label", "trial_role", "trial_qualified_task")):
         raise RecordError("MODEL_ROLE_TRIAL_REFUSED: a trial never supplies review of record")
@@ -3930,6 +3932,11 @@ def reviewer_identity(
         raise RecordError("reviewer family unknown")
     if cursor and reported != model and model == published_model == HISTORICAL_CURSOR_GROK_MODEL:
         return published_model, family
+    # Publication rows normalize the AGY selector to the catalog ID. Preserve the
+    # task's original spelling so callers can still compare it with the verdict marker.
+    if (family == "anthropic" and agent in {"claude", "agy"} and model in HISTORICAL_OPUS_MODELS
+            and published_model in (model, HISTORICAL_OPUS_MODEL)):
+        return model, family
     # A historical second-review receipt still names its model. That model is not a reviewer of record.
     if not (historical_second_review and is_second_review_only(model)):
         _require_formal_reviewer(
@@ -4394,10 +4401,11 @@ def _normalized_started(record: Mapping[str, Any]) -> str | None:
         return None
 
 
-def _published_cursor_grok_model(
-    task_id: str, started: str, publications: Sequence[Mapping[str, Any]],
+def _historical_published_model(
+    task_id: str, started: str, publications: Sequence[Mapping[str, Any]], *,
+    model: str, family: str, seat: str,
 ) -> str:
-    """Read the trusted marker for this run. The local publication ledger omits model and family."""
+    """Read the trusted marker for this exact run, including rows that omit reviewer identity."""
     from lu_machinery.common.github_client import GitHubRateLimited
 
     repository, number = publications[0]["repository"], publications[0]["pr"]
@@ -4406,7 +4414,7 @@ def _published_cursor_grok_model(
         login = adapter.identity()
         comments = adapter.comments(_review_github(repository).active, number)
     except (SweepError, GitHubRateLimited) as exc:
-        raise RecordError(f"historical Cursor-Grok verdict lookup failed: {type(exc).__name__}") from exc
+        raise RecordError(f"historical {seat} verdict lookup failed: {type(exc).__name__}") from exc
     ledger_keys = {(entry["head"], entry["verdict"], entry["published_at"]) for entry in publications}
     identities: set[tuple[str, str]] = {
         (marker["model"], marker["family"])
@@ -4417,9 +4425,8 @@ def _published_cursor_grok_model(
         and created == comments[index].get("updated_at")
         and (marker["sha"], marker["verdict"], created) in ledger_keys
     }
-    if identities != {(HISTORICAL_CURSOR_GROK_MODEL, "xai")}:
-        raise RecordError(f"no matching trusted historical Cursor-Grok verdict of review {task_id} on PR {number}")
-    (model, _), = identities
+    if identities != {(model, family)}:
+        raise RecordError(f"no matching trusted historical {seat} verdict of review {task_id} on PR {number}")
     return model
 
 
@@ -4513,7 +4520,13 @@ def record_finding_outcome(
             published_model = None
             if (task.get("agent") == "cursor"
                     and canonical_cursor_model(task.get("resolved_model")) == HISTORICAL_CURSOR_GROK_MODEL):
-                published_model = _published_cursor_grok_model(task_id, started, published)
+                published_model = _historical_published_model(
+                    task_id, started, published, model=HISTORICAL_CURSOR_GROK_MODEL, family="xai", seat="Cursor-Grok",
+                )
+            elif (opus_model := task.get("model")) in HISTORICAL_OPUS_MODELS:
+                published_model = _historical_published_model(
+                    task_id, started, published, model=opus_model, family="anthropic", seat="Opus 5.5",
+                )
             attested_model, _ = reviewer_identity(task, published_model=published_model)
             reviewer_model = model_stats_rows.model_id(attested_model)
             if reviewer_model == "unknown":
@@ -4780,7 +4793,8 @@ def _store_resolutions(
             if not findings:
                 continue
             try:
-                attested_model, _ = reviewer_identity(record)
+                published_model = target.get("reviewer_model") if target.get("reviewer_family") == "anthropic" else None
+                attested_model, _ = reviewer_identity(record, published_model=published_model)
             except RecordError:
                 skipped.append(f"{target['task_id']} (reviewer unattested)")
                 continue

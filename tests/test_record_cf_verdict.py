@@ -1859,6 +1859,41 @@ def _outcomes(tmp_path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def test_published_opus_55_finding_keeps_its_identity_in_labels_and_resolutions(monkeypatch, tmp_path):
+    """Defect class: labels and later approvals cannot account for findings by a former Opus reviewer."""
+    from tests.review.record_support import OTHER, REPOSITORY
+
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path)
+    old_model = "claude-opus-5-5-high"
+    started = "2026-09-23T12:00:00.000001+00:00"
+    posted = "2026-09-23T13:00:00Z"
+    reply = _blocking_reply(["P1"])
+    write_task(tasks, pr=42, reply=reply, started_at=started, agent="agy", model=old_model)
+    comments.append({
+        "id": 1,
+        "body": recorder.build_comment(
+            sha=SHA, task_id="review-one", started=started, verdict="CHANGES_REQUESTED",
+            model=old_model, family="anthropic", reply=reply,
+        ),
+        "user": {"login": "fleet"}, "author_association": "MEMBER",
+        "created_at": posted, "updated_at": posted,
+    })
+    assert recorder.import_publications(days=1, dry_run=False, task_root=tasks, only=(REPOSITORY, 42))["added"] == 1
+    earlier = recorder._pr_verdict_entries(comments, "fleet", repository=REPOSITORY, number=42, selector=None)[0]
+    later_start = "2026-09-23T14:00:00.000001+00:00"
+    monkeypatch.setattr(recorder, "_diff_changed_paths", lambda *_: frozenset())
+    resolution = recorder._store_resolutions(
+        tasks, "review-two", review_root=tmp_path, head=OTHER, started=later_start,
+        publications=[*earlier, ({"task_id": "review-two", "head": OTHER}, later_start)],
+    )
+    assert resolution == "stored against review-one: F1=refuted"
+
+    outcome = recorder.record_finding_outcome(
+        "review-one", pr_number=42, finding_id="F1", label="fixed", evidence=None, task_root=tasks,
+    )
+    assert (outcome["status"], outcome["reviewer_model"]) == ("recorded", "claude-opus-5-5")
+
+
 def test_historical_cursor_grok_verdict_loses_finding_outcome_or_carry_over_after_seat_moved(
     monkeypatch, tmp_path, capsys,
 ):

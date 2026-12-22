@@ -97,6 +97,34 @@ def report(*pairs, exclude_head=None):
 ORPHAN_REJECTION = "VERDICT: REQUEST_CHANGES\nF1 [P1] scripts/unit.py:1 the guard drops a case."
 
 
+@pytest.mark.parametrize("agent,old_model", [("claude", "claude-opus-5-5"), ("agy", "claude-opus-5-5-high")])
+def test_published_opus_55_round_keeps_its_identity_after_opus_56_takes_the_seat(agent, old_model):
+    """Defect class: the live catalog invalidates an already published Opus 5.5 round during repair."""
+    old_run, old_comment = review(
+        "opus-55-r1", EARLY, ORPHAN_REJECTION, minute=1, family="anthropic", model=old_model,
+    )
+    old_run = ReviewRun(old_run.task_id, {**old_run.record, "model": old_model, "agent": agent, "pr": 42}, old_run.reply)
+    current = review("opus-56-r2", APPROVED, "VERDICT: APPROVE", minute=2, family="anthropic")
+
+    assert lineage((old_run, old_comment), current) == (["anthropic"], [])
+    with pytest.raises(LineageRefused, match="holds no review"):
+        lineage((old_run, {**old_comment, "user": {"login": "another-reviewer"}}), current)
+    with pytest.raises(recorder.RecordError, match="holds no review"):
+        recorder.reviewer_identity(old_run.record)
+
+
+def test_published_opus_55_ukrainian_approval_still_counts_for_its_family():
+    """Defect class: replacing the Ukrainian seat's Opus model invalidates its published quorum."""
+    old_model = "claude-opus-5-5"
+    old_run, old_comment = review(
+        "opus-55-ukrainian", APPROVED, "VERDICT: APPROVE", minute=1, family="anthropic",
+        profile="ukrainian", model=old_model, author_models=[CURRENT_SOL, "gemini-4-neon-high"],
+    )
+    old_run = ReviewRun(old_run.task_id, {**old_run.record, "model": old_model}, old_run.reply)
+
+    assert lineage((old_run, old_comment)) == (["anthropic"], [])
+
+
 class UnhashableString(str):
     __hash__ = None
 
