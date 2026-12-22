@@ -382,7 +382,7 @@ def test_launch_env_pins_the_host_executable_over_caller_values(worktree_dir, mo
     assert "ANTHROPIC_API_KEY" not in env
     assert env["PATH"] == plan.env_overrides["PATH"]
     assert plan.metadata["claude_code_version"] == "2.1.296"
-    assert plan.metadata["claude_code_version_floor"] == "2.1.280"
+    assert plan.metadata["claude_code_version_floor"] == "2.1.328"
     pairs = list(zip(plan.cmd, plan.cmd[1:], strict=False))
     if sealed:
         policy = json.loads(plan.cmd[plan.cmd.index("--permission-policy") + 1])
