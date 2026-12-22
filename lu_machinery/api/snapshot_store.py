@@ -1941,6 +1941,7 @@ def _apply_dynamic_aging(
                     resets_at=None,
                     resets_in_s=None,
                     target_at=None,
+                    deadline_at=None,
                 )
                 fh = row.get("five_hour")
                 if isinstance(fh, dict) and fh.get("status") != "none":

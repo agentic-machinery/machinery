@@ -1587,10 +1587,10 @@ def _answer_merged_refusal(record: dict, merged: dict) -> None:
     cause = _outside_cause(merged["paths"], owned) if owned else None
     record.update(status="done", error=None)
     record.pop("no_deliverable_reason", None)
-    change_report.enforce(record)
     cause = cause or _record_grants_used(record, merged["paths"])
     if cause:
         record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
+    change_report.enforce(record)
 
 
 # Refusals that a merged pull request answers: the local branch could not show the delivery, or the tree
@@ -3414,7 +3414,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     # staging on a failed launch, even when the provider never opened stdout.
     error_text = errors.decode(errors="replace")
     provider = providers.load(spec.agent)
-    parse_options = {"output_schema": change_report.transport(schema)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
+    parse_options = {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
     parsed = provider.parse(output.decode(errors="replace"), error_text, code,
                             final.decode(errors="replace") if final is not None else None, **parse_options)
     tail = ""
@@ -3584,9 +3584,6 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     # The verified handoff on main is the deliverable. A bundle is a protocol violation.
     if "orchestrator" in record and run.imported_output(n, placement.COMMITS_BLOB) is not None:
         run.fail("orchestrator_product_write")
-        return
-    if record.get("changes_report") is None:
-        run.fail(change_report.MISSING)
         return
     store.replace(record, store.record_path(spec.task_id), require_existing=True)
     if "orchestrator" not in record and spec.mode == "workspace-write":
@@ -4219,7 +4216,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             stderr = stderr_path.read_text(errors="replace")
             change_capture.record_tools(record, stdout, spec.worktree)
             parse_options: dict[str, object] = (
-                {"output_schema": change_report.transport(schema)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
+                {"output_schema": change_report.transport(schema, reply=True)} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
             )
             if observe_agy_model_request is not None:
                 parse_options["observe_model_request"] = observe_agy_model_request

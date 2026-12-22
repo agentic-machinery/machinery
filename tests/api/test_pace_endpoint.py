@@ -328,7 +328,7 @@ def test_pace_endpoint_local_guard_no_probes_and_fast_warm_latency(tmp_path, mon
             "burn_pp_per_h", "affordable_pp_per_h", "headroom_pp_per_h",
             "headroom_workers", "recent_burn_pp_per_h", "recent_avg_workers",
             "in_flight", "projected_at_reset_pct",
-            "runs_out_at", "resets_at", "target_at", "five_hour", "sign_in", "reading",
+            "runs_out_at", "resets_at", "target_at", "deadline_at", "five_hour", "sign_in", "reading",
         } <= set(acct)
         assert {"used_pct", "resets_at"} <= set(acct["five_hour"])
         assert acct["status"] in state_router.PACE_STATUSES
@@ -648,6 +648,76 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
     assert guarded["status"] == "runs_dry"
     assert guarded["headroom_pp_per_h"] is None
     assert guarded["headroom_workers"] is None
+
+
+@pytest.mark.parametrize(
+    ("plan", "used_pct", "deadline_h", "expected_status"),
+    [
+        # The plan's deadline (a limit reset that expires before the weekly reset) is the deadline.
+        ({"deadline": 67.0}, 24.0, 67.0, "leaves_unused"),
+        ({"deadline": 67.0, "cto_reserve_pct": 1.0}, 24.0, 67.0, "leaves_unused"),
+        ({"deadline": 67.0}, 80.0, 67.0, "runs_dry"),
+        # No usable deadline: the weekly reset stays the deadline.
+        (None, 24.0, 138.0, "runs_dry"),
+        ({"cto_reserve_pct": 1.0}, 24.0, 138.0, "runs_dry"),
+        ({"deadline": -1.0}, 24.0, 138.0, "runs_dry"),
+        ({"deadline": 67.0, "after": 5.0}, 24.0, 138.0, "runs_dry"),
+        ({"deadline": 67.0, "window_resets_at": 100.0}, 24.0, 138.0, "runs_dry"),
+    ],
+    ids=["deadline", "deadline-and-reserve", "dry-before-deadline", "no-plan", "reserve-only", "expired", "not-started", "other-window"],
+)
+def test_pace_view_and_routing_budget_use_the_same_configured_deadline(
+    tmp_path, monkeypatch, plan, used_pct, deadline_h, expected_status,
+):
+    """Defect class: two views of one account count to different deadlines. The pace view counted to the
+    weekly reset ("runs dry, drop workers") while the routing budget paced to the earlier deadline in the
+    drain plan file ("behind target")."""
+    read_at = _iso(_NOW)
+    reset = _iso(_NOW + timedelta(hours=138))  # 30h into the 168h window
+    cache_file = tmp_path / "codexbar.json"
+    cache_file.write_text(json.dumps({"written_at": read_at, "pools": {}}), encoding="utf-8")
+    monkeypatch.setenv(subscriptions.CACHE_ENV, str(cache_file))
+    ends_file = tmp_path / "subscription_ends.json"
+    ends_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("LU_SUBSCRIPTION_ENDS_FILE", str(ends_file))
+    reading = {
+        "freshness": "fresh",
+        "fetched_at": read_at,
+        "windows": {"weekly": {"used_pct": used_pct, "resets_at": reset, "window_minutes": 10080}},
+    }
+    monkeypatch.setattr(
+        subscriptions, "get_provider_usage_data",
+        lambda provider, *, kick_refresh=False: reading if provider == "claude:a" else None,
+    )
+    if plan is not None:
+        entry = {
+            key: value if key == "cto_reserve_pct" else _iso(_NOW + timedelta(hours=value))
+            for key, value in {"window_resets_at": 138.0, **plan}.items()
+        }
+        plan_file = tmp_path / "drain.json"
+        plan_file.write_text(json.dumps({"claude:a": entry}), encoding="utf-8")
+        monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(plan_file))
+
+    config = subscriptions.read_pace_config()
+    snap = subscriptions.subscriptions_snapshot(now=_NOW)
+    budget = subscriptions.pool_statuses(snap, config=config, now=_NOW, readings=subscriptions.PaceReadings())["claude:a"]
+    pace = state_router.build_pace_snapshot(now=_NOW, snapshot=snap, config=config, pool_states={"claude:a": budget})
+    row = next(item for item in pace["accounts"] if item["pool"] == "claude:a")
+
+    assert row["resets_at"] == reset
+    assert row["deadline_at"] == _iso(_NOW + timedelta(hours=deadline_h))
+    assert row["affordable_pp_per_h"] == pytest.approx((100.0 - used_pct) / deadline_h)
+    assert row["status"] == expected_status
+    if deadline_h < 138.0:
+        assert budget["target_at"] == row["deadline_at"]
+        assert row["affordable_pp_per_h"] == pytest.approx(budget["required_burn_pct_per_hour"])
+        assert row["headroom_pp_per_h"] == pytest.approx(budget["pace_deficit_pct_per_hour"])
+        assert row["projected_unused_pct"] == pytest.approx(budget["projected_left_at_target_pct"], abs=0.05)
+        assert row["target_used_pct"] == budget["target_used_pct"]
+        assert row["runs_out_at"] == budget["runs_out_at"]
+        if budget["runs_out_at"] is not None:
+            left = subscriptions._moment(row["deadline_at"]) - subscriptions._moment(budget["runs_out_at"])
+            assert row["runs_out_before_reset_s"] == pytest.approx(left.total_seconds(), abs=1)
 
 
 def test_pace_headroom_workers_quiet_window_with_new_workers_uses_recent_burn(tmp_path, monkeypatch):
@@ -1005,6 +1075,7 @@ def test_pace_route_contract_and_snapshot_store_aging(tmp_path, monkeypatch):
         and a["recent_burn_pp_per_h"] is None
         and a["recent_avg_workers"] is None
         and a["target_at"] is None
+        and a["deadline_at"] is None
         and a["in_flight"] is None
         for a in aged["accounts"]
     )
@@ -1124,6 +1195,14 @@ assert.match(out, /unknown \(too early in window\)/);
 assert.match(out, /burn 0\.95 pp\/h · affordable 0\.43 pp\/h/);
 assert.match(out, /burn unknown · affordable 0\.59 pp\/h/);
 assert.match(out, /burn unknown · affordable unknown/);
+// An earlier configured deadline is named; the weekly reset alone is not
+const early = {deadline_at: "2026-12-20T07:59:00Z", resets_at: "2026-12-22T08:00:00Z", projected_at_reset_pct: 76, projected_unused_pct: 24};
+assert.equal(api.formatPaceProjection({...early, status: "leaves_unused"}, nowMs), "ends near 76%, 24% unused by Sun 07:59 UTC");
+assert.equal(
+  api.formatPaceProjection({...early, status: "runs_dry", runs_out_at: "2026-12-19T13:33:00Z", runs_out_before_reset_s: 18 * 3600}, nowMs),
+  "runs dry Sat 13:33 UTC, 18 h before the Sun 07:59 UTC deadline",
+);
+assert.equal(api.formatPaceProjection({...early, deadline_at: early.resets_at, status: "leaves_unused"}, nowMs), "ends near 76%, 24% unused");
 // Per-pool headroom next to projection
 assert.match(out, /pace-headroom is-neg">headroom -0\.52 pp\/h \(drop 2 workers\)<\/span>/);
 assert.match(out, /pace-headroom is-pos">headroom \+0\.33 pp\/h \(\+2 workers\)<\/span>/);
