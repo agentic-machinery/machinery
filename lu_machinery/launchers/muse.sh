@@ -13,8 +13,8 @@ Options:
   --epic SELECTOR    Required: devops or monitor, or their supported aliases.
                      devops: infra.devops; monitor: infra.monitor, ops-api,
                      ops.api, operator-api. infra/harness remain refused.
-  --model MODEL      Single ordered trial pin: muse-wonder-full-1.0.
-  --effort LEVEL     none|minimal|low|medium|high|xhigh|max|ultra; default high.
+  --model MODEL      Single ordered trial pin: agents.muse in config/agent_defaults.yaml.
+  --effort LEVEL     none|minimal|low|medium|high|xhigh|max|ultra; default agents.muse.
   --harness muse     Native CLI only.
   --dry-run          Validate admission and print the planned argv.
   --                Positional prompt text only; provider flags are refused.
@@ -34,7 +34,7 @@ EXIT CODES:
 
 Examples:
   ./start-muse-driver.sh --help
-  ./start-muse-driver.sh --epic monitor --effort high --dry-run
+  ./start-muse-driver.sh --epic monitor --dry-run
   LAUNCHER_DRY_RUN=1 ./start-muse-driver.sh --epic infra.devops
 
 Unproven guards: shell, credential, publish, destructive-command, filesystem.
@@ -46,7 +46,7 @@ EOF
 launcher_adapter_validate() {
   [ "$LC_MODE" = driver ] || { launcher_error 'MUSE_DRIVER_ONLY'; exit 4; }
   [ "$LC_HARNESS" = muse ] || { launcher_error 'MUSE_HARNESS_UNSUPPORTED'; exit 2; }
-  [ "$LC_MODEL" = muse-wonder-full-1.0 ] || { launcher_error 'MUSE_MODEL_UNCERTIFIED'; exit 4; }
+  [ -n "$LC_SEAT_MODEL" ] && [ "$LC_MODEL" = "$LC_SEAT_MODEL" ] || { launcher_error 'MUSE_MODEL_UNCERTIFIED'; exit 4; }
   [ "$LC_DRIVER_FORCE" = 0 ] || { launcher_error 'MUSE_FORCE_FORBIDDEN'; exit 4; }
   [ "${LC_DRIVER_LEASE_ENABLED:-1}" = 1 ] || { launcher_error 'MUSE_LEASE_REQUIRED'; exit 4; }
   local arg lane stream expected_stream py classification visibility

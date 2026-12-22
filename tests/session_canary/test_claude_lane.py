@@ -5,16 +5,19 @@ from __future__ import annotations
 import io
 import json
 import re
+import subprocess
 import sys
 import uuid
 from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.common.repo_root import machinery_path, machinery_root
 from lu_machinery.hooks import session_start_gate
+from lu_machinery.review.model_catalog import configured_seat
 from lu_machinery.session_canary import claude_lane as lane
 from lu_machinery.session_canary import shared_hydration
+from tests.helpers.lane_overrides import INVENTED_MODEL, UNCERTIFIED_MODEL, override_directory
 from tests.session_canary.test_shared_hydration import _published, _remote_stream
 
 
@@ -119,6 +122,30 @@ def test_compact_refuses_a_model_the_catalog_gives_no_seat(launch, tmp_path, mon
     monkeypatch.setenv("LEARN_UKRAINIAN_REQUESTED_MODEL_ID", model)
     launch.payload["model"] = model
     with pytest.raises(ValueError, match="unverified_model"):
+        lane._restore_identity(launch.payload)
+
+
+@pytest.mark.parametrize("model, admitted", ((INVENTED_MODEL, True), (UNCERTIFIED_MODEL, False)))
+def test_compact_and_launcher_judge_an_overridden_seat_model_alike(launch, tmp_path, monkeypatch, model, admitted):
+    """Defect class (#3170 D1): the launcher starts a configured model that the compaction check then refuses, or
+    either one admits a model the catalog does not certify."""
+    monkeypatch.setenv("LU_CONFIG_DIR", str(override_directory(tmp_path, {"cto": {"model": INVENTED_MODEL}})))
+    record = tmp_path / ".agent/sessions" / f"{launch.sid}.json"
+    record.write_text(json.dumps({**json.loads(record.read_text()), "observed_model_id": model}))
+    monkeypatch.setenv("LEARN_UKRAINIAN_REQUESTED_MODEL_ID", model)
+    launch.payload["model"] = model
+    launcher = subprocess.run(
+        [sys.executable, "-m", "lu_machinery.review.model_catalog", "--check-retired-model", model, "--driver", "claude"],
+        cwd=machinery_root().parent, capture_output=True, text=True, check=False, timeout=30,
+    )
+    if admitted:
+        assert configured_seat("claude", "epics")[0] == model
+        assert launcher.returncode == 0, launcher.stderr
+        lane._restore_identity(launch.payload)
+        return
+    refusal = f"model '{model}' is not certified for the claude driver."
+    assert launcher.returncode == 4 and launcher.stderr == refusal + "\n"
+    with pytest.raises(ValueError, match=re.escape(refusal)):
         lane._restore_identity(launch.payload)
 
 

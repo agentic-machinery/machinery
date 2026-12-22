@@ -924,7 +924,7 @@ def test_retired_model_check_uses_the_rule_not_the_helper_venv(tmp_path: Path) -
     script = (
         f'source "{LIB / "launcher_core.sh"}" && '
         'LC_DURABLE_HELPER_ROOT="$1" LC_PROVIDER=claude LC_MODEL=claude-opus-5-5 && '
-        "launcher_normalize_model"
+        "launcher_check_model"
     )
     selected = subprocess.run(
         ["bash", "-c", script, "probe", str(helper)],
