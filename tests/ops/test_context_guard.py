@@ -2760,6 +2760,24 @@ def test_idle_seat_wakes_for_waiting_work_without_mail_and_never_for_nothing(
     assert expected in h.fake.typed("cto")[0]
 
 
+@pytest.mark.parametrize("fresh", [cg.SeatWork(settled=1, live=4), cg.SeatWork(settled=0, live=3)],
+                         ids=["settled", "below-target"])
+def test_fresh_work_after_a_long_idle_is_left_to_seat_wait_for_one_tick(tmp_path: Path, fresh: cg.SeatWork) -> None:
+    """Defect class: the first tick that sees work types over the turn seat-wait is starting and strands a draft."""
+    h = Harness(tmp_path, cto=claude_pane(25))
+    h.guard.registry = load_registry()
+    _seat_target(h, "4")
+    nothing = cg.SeatWork(settled=0, live=4)
+    typed = []
+    # A long idle, work that seat-wait takes within a tick (twice), then work that stays.
+    for work in (*[nothing] * 5, fresh, nothing, fresh, nothing, fresh, fresh):
+        h.guard.seat_work = lambda work=work: work
+        h.tick("cto")
+        typed.append(len(h.fake.typed("cto")))
+        h.advance(5)
+    assert typed == [0] * 10 + [1]
+
+
 def test_work_wake_waits_while_the_seat_works_or_is_paused(tmp_path: Path) -> None:
     """Defect class: a wake interrupts a working seat, counts busy time as idle, or ignores the operator's pause."""
     h = Harness(tmp_path, cto=claude_pane(25))

@@ -82,9 +82,11 @@ the next session.
 | Waiting work | Wakes after |
 | --- | --- |
 | Unread `claude-cto` mail | two idle ticks (5 to 10 minutes) |
-| Settled CTO tasks that `seat-wait` has not yet reported to the seat | 15 minutes idle, on the next tick |
-| Fewer live CTO tasks than the seat's `LU_DRIVER_MIN_WORKERS` | 15 minutes idle, on the next tick |
+| Settled CTO tasks that `seat-wait` has not yet reported to the seat | 15 minutes idle, once two ticks in a row see waiting work |
+| Fewer live CTO tasks than the seat's `LU_DRIVER_MIN_WORKERS` | as above |
 
+The second tick leaves fresh work to a healthy `seat-wait`, which wakes the seat
+itself.
 An unset target is no reason to wake. A busy turn, a draft in the input box,
 recent human input, tmux copy mode or an unreadable pane blocks the wake. The
 wake needs the Claude seat. A Codex seat starts the timer but gets no line.

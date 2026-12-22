@@ -71,7 +71,8 @@ respawn or owner alert is triggered by this path.
 The same path wakes the seat for work that arrives without mail (#3179): settled
 CTO tasks that ``seat-wait`` has not reported yet, or fewer live CTO tasks than
 the seat's own ``LU_DRIVER_MIN_WORKERS``. These need about 15 minutes of idle
-time. Every wake shares the one 15-minute limit. An active ``cto`` lane pause
+time and must wait on two consecutive ticks, because a healthy ``seat-wait``
+wakes the seat for fresh work itself. Every wake shares the one 15-minute limit. An active ``cto`` lane pause
 stops them all. ``lu-cto-idle-wake.timer`` runs ``tick --lane cto`` every 5 minutes,
 and ``cto_service`` starts that timer on every seat start.
 
@@ -1312,6 +1313,7 @@ class Guard:
             idle=idle,
             idle_with_unread_since=None,
             idle_with_unread_ticks=0,
+            idle_with_work_ticks=0,
             idle_since=None,
             pane_id=pane_id,
             agent_id=agent_id,
@@ -1435,6 +1437,10 @@ class Guard:
         )
         since = (prev_since if consecutive else stamp) if unread else None
         ticks = (prev_ticks + 1 if consecutive else 1) if unread else 0
+        # A healthy seat-wait wakes the seat for fresh work itself, so work must outlast one tick.
+        raw_work_ticks = wake.get("idle_with_work_ticks") if watched else 0
+        prev_work_ticks = raw_work_ticks if type(raw_work_ticks) is int and raw_work_ticks > 0 else 0
+        work_ticks = prev_work_ticks + 1 if work.settled or short is not None else 0
         idle_age = self._safe_seconds_since(wake.get("idle_since")) if watched else None
         if idle_age is None or idle_age < 0:
             wake["idle_since"], idle_age = stamp, 0.0
@@ -1447,20 +1453,22 @@ class Guard:
             idle=True,
             idle_with_unread_since=since,
             idle_with_unread_ticks=ticks,
+            idle_with_work_ticks=work_ticks,
             pane_id=snap.pane,
             agent_id=snap.agent,
             wake_count=wake_count,
         )
         wake.setdefault("last_wake_at", None)
 
-        if not unread and not work.settled and short is None:
+        if not unread and not work_ticks:
             return
         if ticks < INBOX_WAKE_TICKS and not (
-            (work.settled or short is not None) and idle_age >= WORK_WAKE_IDLE_SECONDS
+            work_ticks >= INBOX_WAKE_TICKS and idle_age >= WORK_WAKE_IDLE_SECONDS
         ):
             self.log(
                 f"{lane.name} inbox-wake: idle {int(idle_age)}s with {unread} unread (tick {ticks}/{INBOX_WAKE_TICKS}), "
-                f"settled={work.settled}, live={work.live}, target={worker_target}; waiting"
+                f"settled={work.settled}, live={work.live}, target={worker_target} "
+                f"(tick {work_ticks}/{INBOX_WAKE_TICKS}); waiting"
             )
             return
 
