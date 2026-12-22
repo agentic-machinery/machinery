@@ -46,7 +46,7 @@ from tests.agent_runtime.test_claude_account_worker import accounts as accounts
 from tests.conftest import HOST_BINDING_ENV_VARS
 from tests.dispatcher.conftest import CURRENT_SOL
 from tests.dispatcher.test_placement_faults import World, finish, outputs
-from tests.host_context.conftest import build_host_layout
+from tests.host_context.conftest import build_host_layout, installed_hook_env
 from tests.wait_helpers import wait_until
 
 TASK = "cto-test-run"
@@ -93,6 +93,8 @@ def finish(name, env):
 if tool == "systemd-run":
     split = args.index("--")
     options, main = args[1:split], args[split + 1:]
+    if "--pipe" in options:  # a transient check: systemd-run passes its stdin and waits
+        sys.exit(subprocess.run(main, timeout=60).returncode)
     unit = next(opt.split("=", 1)[1] for opt in options if opt.startswith("--unit="))
     props = dict(opt.split("=", 1)[1].split("=", 1) for opt in options if opt.startswith("--property="))
     doc = {"props": props, "main": main, "invocation": uuid.uuid4().hex, "active": "activating"}
@@ -199,7 +201,10 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     "write", "read-only", "missing", "stale", "symlink", "wrong_version", "bad_link", "linked_scope", "linked_bin",
 ])
 def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys):
-    """Mode-dependent environment drift: a read-only or write provider starts without locked browser packages."""
+    """Mode-dependent environment drift: a read-only or write provider starts without locked browser packages.
+
+    Defect class: ``can_run`` drifts from ``exec``, so main places a run this server then refuses (#3162). A bad
+    checkout (not a bad primary) can only appear after placement, so ``can_run`` accepts those cases."""
     for key in (*HOST_BINDING_ENV_VARS, "LEARN_UKRAINIAN_DEP_STORE"):
         monkeypatch.delenv(key, raising=False)
     for key in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, hs.MONITOR_HOST_ID_ENV, PRODUCT_ROOT_ENV):
@@ -260,6 +265,11 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         (peer.primary / "node_modules/@scope/ui").unlink()
         (peer.primary / "node_modules/@scope/ui").symlink_to(peer.primary / "packages/ui")
 
+    answer, _ = peer.call("can_run", origin_url=ORIGIN, head=peer.head, mode=mode)
+    refused = case in {"missing", "stale", "wrong_version", "bad_link"}
+    assert answer == {"ok": True, "reason": "placed_site_deps_invalid" if refused else None}
+    assert not list((peer.root / "state/probes").iterdir())
+
     def provider(*, worktree, blobs, **kwargs):
         assert worktree == checkout
         assert case in {"write", "read-only"}
@@ -280,6 +290,83 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         assert "placed_site_deps_invalid" in capsys.readouterr().err
     else:
         assert status == 0
+
+
+def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_path, monkeypatch):
+    """Defect class: main places a read-only run on a peer whose write boundary refuses the repository (#3162)."""
+    layout = build_host_layout(tmp_path / "host")
+    layout.data["repos"]["kube-dojo"] = str(peer.primary)
+    for name, value in installed_hook_env(layout).items():
+        monkeypatch.setenv(name, value)
+    git = ["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    (peer.primary / "pyproject.toml").write_text("[project]\n")
+    subprocess.run([*git, "add", "pyproject.toml"], check=True, timeout=60)
+    subprocess.run([*git, "commit", "-qm", "python project"], check=True, timeout=60)
+    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+    # The peer's checkout can lag: only the commit under review still has the manifest.
+    subprocess.run([*git, "reset", "-q", "--hard", "HEAD~1"], check=True, timeout=60)
+
+    def reason(commit: str, mode: str) -> str | None:
+        reply, _ = peer.call("can_run", origin_url=ORIGIN, head=commit, mode=mode)
+        assert reply.pop("ok") is True
+        return reply["reason"]
+
+    missing = "review_test_environment_unavailable: primary .venv required"
+    assert reason(head, "read-only") == missing and hands_ssh._REASON.fullmatch(missing)
+    assert reason(head, "workspace-write") is None
+    assert reason(peer.head, "read-only") is None
+    # An interpreter outside the trusted installations: exec refuses it after placement.
+    venv = peer.primary / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("")
+    interpreter = tmp_path / "other/python"
+    interpreter.parent.mkdir()
+    shutil.copy2("/bin/sh", interpreter)
+    (venv / "bin/python").symlink_to(interpreter)
+    assert reason(head, "read-only") == "review_test_environment_unavailable"
+    monkeypatch.setattr(hs, "_fetch_commits", lambda *_: "commit_missing")
+    assert peer.host.check_can_run(ORIGIN, "0" * 40, "read-only") == "commit_missing"
+    assert peer.call("can_run", origin_url="https://example.invalid/other.git", head=head, mode="read-only")[0] == {
+        "ok": False, "code": "origin_unknown"}
+
+
+def test_the_peer_check_runs_no_filter_an_unreviewed_commit_names(peer, tmp_path):
+    """Defect class: reading an unreviewed commit runs a host command its ``.gitattributes`` picks, or writes
+    outside the probe through a link (#3162)."""
+    ran, outside, target = tmp_path / "ran", tmp_path / "outside", tmp_path / "export"
+    outside.mkdir()
+    target.mkdir()
+
+    def git(*args, data=None):
+        return subprocess.run(["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               *args], input=data, check=True, capture_output=True, timeout=60).stdout.strip()
+
+    git("config", "filter.host.smudge", f"touch {ran}; cat")
+    blob = {text: git("hash-object", "-w", "--stdin", data=text).decode()
+            for text in (b"* filter=host\n", b"{}\r\n", os.fsencode(outside))}
+    attributes, manifest, link = blob.values()
+
+    def commit(*rows):
+        # mktree takes the malformed trees a hostile client can push.
+        tree = git("mktree", data="".join(f"{row}\n" for row in rows).encode()).decode()
+        return git("commit-tree", tree, "-m", "unreviewed").decode()
+
+    inner = git("mktree", data=f"100644 blob {manifest}\tpackage.json\n".encode()).decode()
+    head = commit(f"100644 blob {attributes}\t.gitattributes", f"100644 blob {manifest}\tpackage.json",
+                  f"120000 blob {link}\tpackage-lock.json", f"040000 tree {inner}\tsite")
+    hs._export_manifests(peer.primary, head, target)
+    assert (target / "package.json").read_bytes() == (target / "site/package.json").read_bytes() == b"{}\r\n"
+    assert os.readlink(target / "package-lock.json") == str(outside) and not ran.exists()
+
+    linked = git("mktree", data=f"120000 blob {link}\tpackage.json\n".encode()).decode()
+    deep = git("mktree", data=f"040000 tree {linked}\tsub\n".encode()).decode()
+    site, plain = f"120000 blob {link}\tsite", f"100644 blob {manifest}\tpackage.json"
+    for rows in ((site, f"040000 tree {inner}\tsite"), (site, f"040000 tree {linked}\tsite"),
+                 (site, f"040000 tree {deep}\tsite"), (f"100644 blob {manifest}\tsite", f"040000 tree {inner}\tsite"),
+                 (plain, plain), (f"120000 blob {link}\tpackage.json", plain), (site, site),
+                 (f"040000 tree {inner}\t..",), (f"040000 tree {inner}\t.GIT",)):
+        assert peer.host.check_can_run(ORIGIN, commit(*rows), "workspace-write") == "commit_unreadable", rows
+    assert not list(outside.iterdir()) and not list((peer.root / "state/probes").iterdir())
 
 
 def test_placed_exec_names_registered_clone_as_product_root(
@@ -1301,7 +1388,7 @@ def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytes
 
     monkeypatch.setattr(hands_ssh, "_run", run)
     calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
-        ("hello", (), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
+        ("hello", (), {}), ("can_run", (ORIGIN, "0" * 40, "read-only"), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
         ("put", (H, "spec", WHEEL, 1, 0, b"x"), {"timeout": 1}), ("get", (H, 1, "final", 0, 1), {"timeout": 1}),
         ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}),
     ]

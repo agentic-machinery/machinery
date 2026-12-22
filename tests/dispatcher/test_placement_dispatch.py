@@ -149,6 +149,8 @@ class Hands(placement.InProcessHands):
         self.artifacts = {}
         self.final_text = "Placed review complete."
         self.origin = ORIGIN
+        self.cannot_run = None
+        self.asked = []
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
 
     def hello(self):
@@ -162,6 +164,12 @@ class Hands(placement.InProcessHands):
             "repositories": [self.origin],
             **self.capabilities,
         }
+
+    def can_run(self, origin_url, head, mode):
+        self.asked.append((origin_url, head, mode))
+        if isinstance(self.cannot_run, Exception):
+            raise self.cannot_run
+        return self.cannot_run
 
     def prepare(self, h, task_id, nonce, spec):
         assert spec["origin_url"] == self.origin
@@ -1047,6 +1055,47 @@ def test_incompatible_peer_never_starts_or_falls_back_to_main(world, monkeypatch
     assert code == 2 and "hello_mismatch" in output.err
     assert not world.hands.audit and not world.messages
     assert store.read(TASK, missing_ok=True) is None
+
+
+@pytest.mark.parametrize(("answer", "reason"), [
+    ("review_test_environment_unavailable: primary .venv required",) * 2,
+    (placement.HandsReplyLost("can_run"), "can_run_unknown"),
+    (placement.HandsUnreachable("can_run"), "can_run_unknown"),
+    (placement.HandsRefused("verb_unknown"), "verb_unknown"),
+])
+def test_a_review_the_peer_would_refuse_runs_on_main(world, monkeypatch, answer, reason):
+    """Defect class: placement picks a peer that refuses the review at import, so the review never runs (#3162)."""
+    world.enable(weight="normal")
+    head = run_git(world.repo, "rev-parse", "HEAD").strip()
+    code, output = world.dispatch("--dry-run")
+    assert code == 0 and json.loads(output.out)["server"] == PEER, output.err
+    assert world.hands.asked == [(ORIGIN, head, "read-only")]
+    world.hands.cannot_run = answer
+    code, output = world.dispatch("--dry-run")
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert plan["server"] == plan["placement"]["server"] == placement.MAIN
+    assert plan["placement"]["reason"] == "main fallback" and plan["placement"]["refused"] == {PEER: reason}
+    assert PEER not in plan["placement"]["scores"] and plan["argv"] == ["local-provider"]
+    code, output = world.dispatch("--server", PEER)
+    assert code == 2 and f"placement_server_ineligible: {PEER}: {reason}" in output.err
+    assert store.read(TASK, missing_ok=True) is None and world.index.count(PEER) == 0
+    code, output = world.dispatch()
+    assert code == 0, output.err
+    record = store.read(TASK)
+    assert record["server"] == placement.MAIN and record["placement"]["refused"] == {PEER: reason}
+    assert "placement_prepare" not in record and world.index.count(PEER) == 0
+
+
+def test_a_fallback_to_main_still_needs_room_on_main(world, monkeypatch):
+    """Defect class: a run planned for a peer skips main's load check and then overloads main (#3162)."""
+    world.enable(weight="normal")
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=1000, cpu_count=1, proc_available=True))
+    assert world.dispatch("--dry-run")[0] == 0
+    world.hands.cannot_run = "placed_site_deps_invalid"
+    code, output = world.dispatch("--dry-run")
+    assert code == 3 and "MemAvailable" in output.err, output.err
 
 
 def make_private(world, monkeypatch):

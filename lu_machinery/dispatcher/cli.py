@@ -1499,7 +1499,7 @@ def _dispatch(args) -> int:
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
     takeover_base = None
-    if placed:
+    if placed and placement_decision is not None:
         from lu_machinery.dispatcher import agy_sandbox
 
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
@@ -1516,6 +1516,10 @@ def _dispatch(args) -> int:
                 if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", takeover_base):
                     raise placement.PlacementError("placement_takeover_base_ambiguous")
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
+            placement_decision = host_admission.confirm_placement(
+                placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode)
+        placed = placement_decision.server != placement.MAIN  # main's own capacity is then checked below
+        gate_fields.update(server=placement_decision.server, placement=placement_decision.to_record())
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
     options = {key: str(value) for key, value in vars(args).items()
