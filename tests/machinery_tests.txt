@@ -20,6 +20,7 @@
 #   Each needs the product checkout, which this repository does not hold.
 
 # [run]
+tests/guards/test_no_hardcoded_parameters.py
 tests/host_context/test_host_context.py
 tests/host_context/test_state_paths.py
 tests/common/test_json_depth.py

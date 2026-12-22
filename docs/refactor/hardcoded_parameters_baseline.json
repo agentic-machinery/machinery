@@ -1,0 +1,2611 @@
+{
+ "schema": "hardcoded-parameters-baseline.v1",
+ "files": {
+  "agents_extensions/shared/hooks/audit-primary-checkout-dirt.py": {
+   "limit": 2
+  },
+  "agents_extensions/shared/hooks/check-agent-inbox.sh": {
+   "recipient_channel": 2
+  },
+  "agents_extensions/shared/hooks/context-hook-state.py": {
+   "interval_timeout": 1
+  },
+  "agents_extensions/shared/hooks/context-monitor.sh": {
+   "interval_timeout": 1
+  },
+  "agents_extensions/shared/hooks/context-rollover-lib.sh": {
+   "interval_timeout": 1
+  },
+  "agents_extensions/shared/hooks/guard-admin-merge.py": {
+   "interval_timeout": 1
+  },
+  "agents_extensions/shared/hooks/guard-pr-merge.py": {
+   "interval_timeout": 4,
+   "limit": 3
+  },
+  "agents_extensions/shared/hooks/guard-primary-checkout-write.py": {
+   "limit": 2
+  },
+  "agents_extensions/shared/hooks/guard-reviewer-publish.py": {
+   "limit": 1
+  },
+  "agents_extensions/shared/hooks/guard-secret-print.py": {
+   "interval_timeout": 1,
+   "limit": 6,
+   "path": 2
+  },
+  "agents_extensions/shared/hooks/post-compact.sh": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "recipient_channel": 1
+  },
+  "agents_extensions/shared/hooks/precompact-handoff-guard.sh": {
+   "interval_timeout": 1
+  },
+  "agents_extensions/shared/hooks/session-setup.sh": {
+   "host_port": 10,
+   "interval_timeout": 8,
+   "limit": 5,
+   "model_id": 1,
+   "path": 4,
+   "provider_account": 3,
+   "recipient_channel": 2,
+   "repository": 1
+  },
+  "agents_extensions/shared/hooks/shell_redirects.py": {
+   "limit": 2
+  },
+  "agents_extensions/shared/hooks/shell_shlex.py": {
+   "limit": 1
+  },
+  "agents_extensions/shared/hooks/tool-timing.sh": {
+   "host_port": 1
+  },
+  "agents_extensions/shared/skills/test-prune/scripts/ci_test_env.sh": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "path": 1
+  },
+  "agents_extensions/shared/skills/test-prune/scripts/prune_evidence.py": {
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "agents_extensions/shared/skills/test-prune/scripts/prune_pytest_plugin.py": {
+   "limit": 1
+  },
+  "lu_machinery/agent_deploy/plan.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "provider_account": 10
+  },
+  "lu_machinery/agent_deploy/release.v1.json": {
+   "interval_timeout": 34,
+   "limit": 2,
+   "provider_account": 1
+  },
+  "lu_machinery/agent_identity.py": {
+   "provider_account": 5,
+   "recipient_channel": 3
+  },
+  "lu_machinery/agent_runtime/acp_health.py": {
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/acp_text_agent.mjs": {
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/agent_runtime/acpx_discuss.py": {
+   "interval_timeout": 2,
+   "limit": 10,
+   "recipient_channel": 11
+  },
+  "lu_machinery/agent_runtime/acpx_pilot.py": {
+   "interval_timeout": 2,
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/adapters/_output_schema.py": {
+   "limit": 2
+  },
+  "lu_machinery/agent_runtime/adapters/acpx.py": {
+   "effort": 9,
+   "host_port": 1,
+   "interval_timeout": 11,
+   "limit": 19,
+   "model_id": 11,
+   "path": 4,
+   "provider_account": 16
+  },
+  "lu_machinery/agent_runtime/adapters/agy.py": {
+   "host_port": 1,
+   "interval_timeout": 2,
+   "limit": 7,
+   "model_id": 46,
+   "path": 6,
+   "provider_account": 2
+  },
+  "lu_machinery/agent_runtime/adapters/claude.py": {
+   "effort": 1,
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 1,
+   "model_id": 1,
+   "provider_account": 1
+  },
+  "lu_machinery/agent_runtime/adapters/codex.py": {
+   "interval_timeout": 1,
+   "limit": 5
+  },
+  "lu_machinery/agent_runtime/adapters/codex_events.py": {
+   "limit": 2
+  },
+  "lu_machinery/agent_runtime/adapters/cursor.py": {
+   "host_port": 4,
+   "interval_timeout": 5,
+   "limit": 6,
+   "model_id": 1,
+   "provider_account": 3,
+   "threshold": 3
+  },
+  "lu_machinery/agent_runtime/adapters/deepseek.py": {
+   "effort": 10,
+   "limit": 3,
+   "model_id": 2,
+   "provider_account": 1
+  },
+  "lu_machinery/agent_runtime/adapters/gemini.py": {
+   "model_id": 1
+  },
+  "lu_machinery/agent_runtime/adapters/glm.py": {
+   "effort": 11,
+   "limit": 2,
+   "model_id": 5
+  },
+  "lu_machinery/agent_runtime/adapters/grok_build.py": {
+   "effort": 4,
+   "interval_timeout": 1,
+   "limit": 6,
+   "model_id": 2,
+   "provider_account": 2
+  },
+  "lu_machinery/agent_runtime/adapters/muse.py": {
+   "effort": 6,
+   "interval_timeout": 1,
+   "limit": 3,
+   "model_id": 3,
+   "provider_account": 2
+  },
+  "lu_machinery/agent_runtime/agent_github_identity.py": {
+   "interval_timeout": 5,
+   "limit": 3
+  },
+  "lu_machinery/agent_runtime/agy_accounts.py": {
+   "limit": 2,
+   "provider_account": 11
+  },
+  "lu_machinery/agent_runtime/agy_hook_config.py": {
+   "interval_timeout": 1,
+   "limit": 3,
+   "threshold": 1
+  },
+  "lu_machinery/agent_runtime/attempt_boundary.py": {
+   "interval_timeout": 10,
+   "limit": 9,
+   "model_id": 1,
+   "path": 2,
+   "provider_account": 5,
+   "threshold": 1
+  },
+  "lu_machinery/agent_runtime/attempt_forwarder.py": {
+   "host_port": 2,
+   "limit": 2
+  },
+  "lu_machinery/agent_runtime/attempt_network.py": {
+   "host_port": 2,
+   "interval_timeout": 5,
+   "limit": 5
+  },
+  "lu_machinery/agent_runtime/attempt_safe_read.py": {
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/bounded_advisory.py": {
+   "limit": 3
+  },
+  "lu_machinery/agent_runtime/codex_accounts.py": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "provider_account": 13
+  },
+  "lu_machinery/agent_runtime/codex_hook_entry.sh": {
+   "interval_timeout": 1,
+   "recipient_channel": 2
+  },
+  "lu_machinery/agent_runtime/codex_hook_policy.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/codex_hook_probe.py": {
+   "effort": 1,
+   "host_port": 1,
+   "interval_timeout": 6,
+   "limit": 7,
+   "model_id": 1,
+   "provider_account": 1
+  },
+  "lu_machinery/agent_runtime/env_sanitize.py": {
+   "interval_timeout": 1,
+   "limit": 4,
+   "path": 1,
+   "provider_account": 23
+  },
+  "lu_machinery/agent_runtime/failover.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/agent_runtime/failure_codes.py": {
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/grok_hook_bridge.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/grok_reviewer_permissions.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/json_parse.py": {
+   "limit": 2
+  },
+  "lu_machinery/agent_runtime/lane_probe.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/agent_runtime/model_pause.py": {
+   "interval_timeout": 8,
+   "limit": 3,
+   "provider_account": 11
+  },
+  "lu_machinery/agent_runtime/primary_tree_watch.py": {
+   "interval_timeout": 2,
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/registry.py": {
+   "effort": 6,
+   "model_id": 19,
+   "recipient_channel": 1
+  },
+  "lu_machinery/agent_runtime/retired_seat_admission.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/review_mcp.py": {
+   "interval_timeout": 2,
+   "limit": 7,
+   "provider_account": 1
+  },
+  "lu_machinery/agent_runtime/routes.py": {
+   "provider_account": 2
+  },
+  "lu_machinery/agent_runtime/runner.py": {
+   "interval_timeout": 17,
+   "limit": 3,
+   "path": 1,
+   "provider_account": 2
+  },
+  "lu_machinery/agent_runtime/secret_print_hook.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/agent_runtime/shims/git": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/agent_runtime/target_admission.py": {
+   "recipient_channel": 1
+  },
+  "lu_machinery/agent_runtime/telemetry.py": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "provider_account": 1
+  },
+  "lu_machinery/agent_runtime/tool_calls.py": {
+   "limit": 6
+  },
+  "lu_machinery/agent_runtime/tool_config.py": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "path": 2
+  },
+  "lu_machinery/agent_runtime/unicode_printable_gen.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/agent_runtime/usage.py": {
+   "interval_timeout": 7,
+   "limit": 2,
+   "provider_account": 4,
+   "threshold": 1
+  },
+  "lu_machinery/agent_runtime/watchdog.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/ai_agent_bridge/_acp_compat.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "recipient_channel": 1
+  },
+  "lu_machinery/ai_agent_bridge/_acp_execution.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/ai_agent_bridge/_ask_contract.py": {
+   "effort": 5,
+   "limit": 2
+  },
+  "lu_machinery/ai_agent_bridge/_cli.py": {
+   "effort": 6,
+   "interval_timeout": 12,
+   "limit": 1,
+   "model_id": 11
+  },
+  "lu_machinery/ai_agent_bridge/_config.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/ai_agent_bridge/_discuss.py": {
+   "interval_timeout": 2,
+   "limit": 3,
+   "model_id": 2,
+   "recipient_channel": 2
+  },
+  "lu_machinery/ai_agent_bridge/_dispatch_wrappers.py": {
+   "interval_timeout": 5,
+   "limit": 2,
+   "model_id": 1,
+   "repository": 1
+  },
+  "lu_machinery/ai_agent_bridge/_gemini_review.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/ai_agent_bridge/_inbox_watch.py": {
+   "interval_timeout": 5,
+   "limit": 3,
+   "provider_account": 1
+  },
+  "lu_machinery/ai_agent_bridge/_job_host_forward.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/ai_agent_bridge/_model.py": {
+   "effort": 1,
+   "interval_timeout": 1,
+   "model_id": 1
+  },
+  "lu_machinery/ai_agent_bridge/_monitor_cache.py": {
+   "limit": 2
+  },
+  "lu_machinery/ai_agent_bridge/_opencode.py": {
+   "effort": 11,
+   "interval_timeout": 5,
+   "limit": 11,
+   "model_id": 5
+  },
+  "lu_machinery/ai_agent_bridge/_review_safety.py": {
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/ai_agent_bridge/_ui_agy.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/ai_agent_bridge/_ui_codex.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/ai_agent_bridge/monitor_client.py": {
+   "host_port": 1,
+   "interval_timeout": 1,
+   "limit": 5
+  },
+  "lu_machinery/ai_agent_bridge/routing_guard.py": {
+   "model_id": 3
+  },
+  "lu_machinery/ai_llm/agent_runtime_call.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/ai_llm/claude_call.py": {
+   "effort": 1,
+   "limit": 1,
+   "model_id": 1
+  },
+  "lu_machinery/ai_llm/codex_call.py": {
+   "effort": 1,
+   "limit": 1
+  },
+  "lu_machinery/ai_llm/cooldown.py": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "model_id": 1
+  },
+  "lu_machinery/ai_llm/fallback.py": {
+   "limit": 3,
+   "model_id": 3
+  },
+  "lu_machinery/api/account_logins.py": {
+   "interval_timeout": 2,
+   "limit": 7,
+   "provider_account": 2
+  },
+  "lu_machinery/api/ai_accounts.py": {
+   "interval_timeout": 9,
+   "limit": 7,
+   "provider_account": 6
+  },
+  "lu_machinery/api/claude_account_usage.py": {
+   "interval_timeout": 10,
+   "limit": 5,
+   "provider_account": 2
+  },
+  "lu_machinery/api/cluster_router.py": {
+   "interval_timeout": 3
+  },
+  "lu_machinery/api/comms_router.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "recipient_channel": 2
+  },
+  "lu_machinery/api/config.py": {
+   "host_port": 2
+  },
+  "lu_machinery/api/credits_router.py": {
+   "limit": 2
+  },
+  "lu_machinery/api/cto_retros_router.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/api/dashboards/ai-accounts.html": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/api/dashboards/comms.html": {
+   "limit": 3,
+   "recipient_channel": 4
+  },
+  "lu_machinery/api/dashboards/fleet.html": {
+   "limit": 1,
+   "recipient_channel": 4
+  },
+  "lu_machinery/api/dashboards/index.html": {
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/api/dashboards/journal.html": {
+   "limit": 1
+  },
+  "lu_machinery/api/dashboards/machinery.js": {
+   "interval_timeout": 7,
+   "limit": 1,
+   "provider_account": 2,
+   "threshold": 1
+  },
+  "lu_machinery/api/dashboards/model-stats.html": {
+   "interval_timeout": 1,
+   "limit": 2,
+   "provider_account": 7
+  },
+  "lu_machinery/api/dashboards/news.html": {
+   "limit": 1
+  },
+  "lu_machinery/api/dashboards/projects.html": {
+   "interval_timeout": 5,
+   "threshold": 1
+  },
+  "lu_machinery/api/dashboards/releases.html": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/api/dashboards/routing.html": {
+   "interval_timeout": 1,
+   "limit": 2,
+   "provider_account": 2
+  },
+  "lu_machinery/api/dashboards/subscriptions.html": {
+   "provider_account": 11
+  },
+  "lu_machinery/api/dashboards/telemetry.html": {
+   "interval_timeout": 10,
+   "limit": 4
+  },
+  "lu_machinery/api/delegate_router.py": {
+   "interval_timeout": 5,
+   "limit": 10
+  },
+  "lu_machinery/api/docs_router.py": {
+   "limit": 3
+  },
+  "lu_machinery/api/epics_router.py": {
+   "interval_timeout": 5,
+   "limit": 7,
+   "repository": 1
+  },
+  "lu_machinery/api/fleet_router.py": {
+   "interval_timeout": 9,
+   "limit": 16
+  },
+  "lu_machinery/api/fleet_workers_collect.py": {
+   "interval_timeout": 2,
+   "limit": 1
+  },
+  "lu_machinery/api/fleet_workers_models.py": {
+   "limit": 1
+  },
+  "lu_machinery/api/fleet_workers_router.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/api/git_hygiene_router.py": {
+   "interval_timeout": 12,
+   "limit": 11
+  },
+  "lu_machinery/api/goatcounter_prometheus.py": {
+   "interval_timeout": 3,
+   "limit": 2
+  },
+  "lu_machinery/api/issues_router.py": {
+   "interval_timeout": 4,
+   "limit": 2
+  },
+  "lu_machinery/api/journal_router.py": {
+   "interval_timeout": 14,
+   "limit": 6,
+   "path": 7
+  },
+  "lu_machinery/api/knowledge_router.py": {
+   "limit": 1
+  },
+  "lu_machinery/api/lane_health.py": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "threshold": 2
+  },
+  "lu_machinery/api/launchd_supervisor.py": {
+   "host_port": 4,
+   "interval_timeout": 7,
+   "limit": 2,
+   "path": 1
+  },
+  "lu_machinery/api/load_samples.py": {
+   "interval_timeout": 2,
+   "limit": 2,
+   "threshold": 1
+  },
+  "lu_machinery/api/main.py": {
+   "host_port": 1,
+   "interval_timeout": 12,
+   "limit": 8,
+   "repository": 1,
+   "threshold": 1
+  },
+  "lu_machinery/api/milestones_router.py": {
+   "interval_timeout": 11,
+   "limit": 7
+  },
+  "lu_machinery/api/model_stats_router.py": {
+   "interval_timeout": 7,
+   "limit": 4,
+   "model_id": 4,
+   "threshold": 1
+  },
+  "lu_machinery/api/model_stats_rows.py": {
+   "interval_timeout": 7,
+   "limit": 5,
+   "provider_account": 6,
+   "repository": 2,
+   "threshold": 1
+  },
+  "lu_machinery/api/news_router.py": {
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/api/observer_presence.py": {
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 2
+  },
+  "lu_machinery/api/occupancy.py": {
+   "threshold": 1
+  },
+  "lu_machinery/api/occupancy_local.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/api/ops_router.py": {
+   "host_port": 4,
+   "interval_timeout": 9,
+   "limit": 6,
+   "provider_account": 2
+  },
+  "lu_machinery/api/opsec_sanitize.py": {
+   "limit": 2
+  },
+  "lu_machinery/api/opsec_scan.py": {
+   "host_port": 3,
+   "path": 7
+  },
+  "lu_machinery/api/orient_steering.py": {
+   "host_port": 9,
+   "interval_timeout": 18,
+   "limit": 14,
+   "threshold": 5
+  },
+  "lu_machinery/api/panel_values.py": {
+   "limit": 1
+  },
+  "lu_machinery/api/planning.py": {
+   "host_port": 3,
+   "interval_timeout": 13,
+   "limit": 7,
+   "provider_account": 12
+  },
+  "lu_machinery/api/pool_burn_attribution.py": {
+   "limit": 7,
+   "provider_account": 2
+  },
+  "lu_machinery/api/product_contribution.py": {
+   "limit": 2
+  },
+  "lu_machinery/api/project_state_collect.py": {
+   "interval_timeout": 4,
+   "provider_account": 1
+  },
+  "lu_machinery/api/project_state_local.py": {
+   "host_port": 1,
+   "interval_timeout": 1
+  },
+  "lu_machinery/api/project_state_router.py": {
+   "interval_timeout": 4,
+   "limit": 4
+  },
+  "lu_machinery/api/project_state_sanitize.py": {
+   "provider_account": 2,
+   "threshold": 1
+  },
+  "lu_machinery/api/project_state_store.py": {
+   "interval_timeout": 1,
+   "threshold": 1
+  },
+  "lu_machinery/api/project_status.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/api/release_snapshot.py": {
+   "interval_timeout": 4,
+   "limit": 2
+  },
+  "lu_machinery/api/releases_router.py": {
+   "interval_timeout": 1,
+   "limit": 5
+  },
+  "lu_machinery/api/repository_authority.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/api/resilience.py": {
+   "interval_timeout": 4,
+   "limit": 4
+  },
+  "lu_machinery/api/route_contracts.py": {
+   "host_port": 1,
+   "recipient_channel": 3
+  },
+  "lu_machinery/api/runtime_router.py": {
+   "host_port": 5,
+   "interval_timeout": 10,
+   "limit": 15,
+   "provider_account": 7
+  },
+  "lu_machinery/api/session_streams_router.py": {
+   "interval_timeout": 5,
+   "limit": 1,
+   "provider_account": 1,
+   "recipient_channel": 2
+  },
+  "lu_machinery/api/snapshot_collector.py": {
+   "host_port": 4,
+   "interval_timeout": 18,
+   "limit": 4
+  },
+  "lu_machinery/api/snapshot_store.py": {
+   "interval_timeout": 168,
+   "limit": 10,
+   "provider_account": 1,
+   "threshold": 1
+  },
+  "lu_machinery/api/state_helpers.py": {
+   "interval_timeout": 6,
+   "limit": 1
+  },
+  "lu_machinery/api/state_router.py": {
+   "interval_timeout": 22,
+   "limit": 6,
+   "provider_account": 90,
+   "threshold": 13
+  },
+  "lu_machinery/api/subscription_usage.py": {
+   "interval_timeout": 16,
+   "limit": 3,
+   "provider_account": 60,
+   "threshold": 7
+  },
+  "lu_machinery/api/subscriptions.py": {
+   "interval_timeout": 14,
+   "limit": 6,
+   "provider_account": 24,
+   "threshold": 6
+  },
+  "lu_machinery/api/telemetry/footer.py": {
+   "threshold": 1
+  },
+  "lu_machinery/api/telemetry/transcript_tokens.py": {
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/api/telemetry_router.py": {
+   "host_port": 2,
+   "interval_timeout": 12,
+   "limit": 6,
+   "recipient_channel": 1
+  },
+  "lu_machinery/api/worktrees_router.py": {
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/bakeoff/review_eval.py": {
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/bakeoff/run_b1_writer.py": {
+   "effort": 5,
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/bakeoff/score_b1_writer_output.py": {
+   "limit": 3
+  },
+  "lu_machinery/ci/audit_dependencies.py": {
+   "host_port": 2,
+   "interval_timeout": 6,
+   "limit": 6
+  },
+  "lu_machinery/ci/cache_hygiene.py": {
+   "interval_timeout": 2,
+   "limit": 5
+  },
+  "lu_machinery/ci/check_agent_attribution.py": {
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/ci/check_issue_task_quality.py": {
+   "interval_timeout": 4,
+   "limit": 3,
+   "repository": 2
+  },
+  "lu_machinery/ci/check_large_files.py": {
+   "interval_timeout": 3,
+   "threshold": 1
+  },
+  "lu_machinery/ci/ci_timings.py": {
+   "interval_timeout": 2,
+   "limit": 7,
+   "path": 1,
+   "repository": 1
+  },
+  "lu_machinery/ci/comment_issue_task_quality.py": {
+   "limit": 1
+  },
+  "lu_machinery/ci/component_shadow.py": {
+   "interval_timeout": 6,
+   "limit": 9,
+   "model_id": 1,
+   "repository": 1
+  },
+  "lu_machinery/ci/components.py": {
+   "interval_timeout": 11,
+   "limit": 7
+  },
+  "lu_machinery/ci/coverage_diff.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/ci/coverage_ref.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/ci/data_tier.py": {
+   "interval_timeout": 15,
+   "limit": 8,
+   "path": 4,
+   "threshold": 1
+  },
+  "lu_machinery/ci/dependency_change_scope.py": {
+   "interval_timeout": 2,
+   "limit": 1
+  },
+  "lu_machinery/ci/deploy_paths.py": {
+   "limit": 1
+  },
+  "lu_machinery/ci/flake_ledger.py": {
+   "interval_timeout": 2,
+   "limit": 3,
+   "threshold": 1
+  },
+  "lu_machinery/ci/frontend_change_scope.py": {
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/ci/gate.py": {
+   "interval_timeout": 4,
+   "limit": 2
+  },
+  "lu_machinery/ci/junit_results.py": {
+   "limit": 3
+  },
+  "lu_machinery/ci/metadata_commit.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/ci/pg_skip_guard.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/ci/pr_affected_tests.py": {
+   "interval_timeout": 8,
+   "limit": 6,
+   "threshold": 2
+  },
+  "lu_machinery/ci/pr_issue_link.py": {
+   "limit": 5
+  },
+  "lu_machinery/ci/pr_size_warning.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/ci/pytest_dispatch_cap.py": {
+   "limit": 1,
+   "path": 1
+  },
+  "lu_machinery/ci/pytest_report.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/ci/pytest_shards.py": {
+   "limit": 2
+  },
+  "lu_machinery/ci/queue_review_gate.py": {
+   "interval_timeout": 3,
+   "limit": 4
+  },
+  "lu_machinery/ci/secret_scan_scope.py": {
+   "interval_timeout": 5,
+   "limit": 2
+  },
+  "lu_machinery/ci/setup_bubblewrap.sh": {
+   "host_port": 2,
+   "interval_timeout": 2,
+   "limit": 2,
+   "path": 3
+  },
+  "lu_machinery/ci/slot_inventory.py": {
+   "threshold": 1
+  },
+  "lu_machinery/ci/split_tests.py": {
+   "interval_timeout": 3,
+   "limit": 17,
+   "threshold": 1
+  },
+  "lu_machinery/ci/stack_currency_report.py": {
+   "host_port": 3,
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/ci/stall_watch.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/ci/test_env.sh": {
+   "interval_timeout": 4,
+   "limit": 2
+  },
+  "lu_machinery/cli_health/check.py": {
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 11,
+   "recipient_channel": 1
+  },
+  "lu_machinery/common/admission_memory.py": {
+   "interval_timeout": 4,
+   "limit": 1,
+   "path": 1
+  },
+  "lu_machinery/common/flake_quarantine.py": {
+   "interval_timeout": 7,
+   "limit": 5
+  },
+  "lu_machinery/common/git_credentials.py": {
+   "limit": 1
+  },
+  "lu_machinery/common/github_client.py": {
+   "host_port": 2,
+   "interval_timeout": 21,
+   "limit": 11,
+   "threshold": 3
+  },
+  "lu_machinery/common/github_usage.py": {
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/common/journal_severity.py": {
+   "limit": 2
+  },
+  "lu_machinery/common/json_depth.py": {
+   "threshold": 1
+  },
+  "lu_machinery/common/profile.py": {
+   "limit": 3
+  },
+  "lu_machinery/common/repo_root.py": {
+   "repository": 1
+  },
+  "lu_machinery/common/schema_check.py": {
+   "limit": 2
+  },
+  "lu_machinery/common/scratch.py": {
+   "path": 1
+  },
+  "lu_machinery/common/task_scratch.py": {
+   "interval_timeout": 8,
+   "limit": 3
+  },
+  "lu_machinery/common/task_store_paths.py": {
+   "interval_timeout": 2,
+   "limit": 3
+  },
+  "lu_machinery/common/test_slots.py": {
+   "interval_timeout": 8,
+   "limit": 12,
+   "path": 3
+  },
+  "lu_machinery/common/test_thread_caps.py": {
+   "limit": 6
+  },
+  "lu_machinery/config.py": {
+   "path": 1
+  },
+  "lu_machinery/config_layer/agent_defaults.py": {
+   "model_id": 2
+  },
+  "lu_machinery/config_layer/cli.py": {
+   "repository": 1
+  },
+  "lu_machinery/config_layer/loader.py": {
+   "limit": 2
+  },
+  "lu_machinery/config_layer/schemas.py": {
+   "effort": 5,
+   "interval_timeout": 2,
+   "limit": 33,
+   "provider_account": 7,
+   "recipient_channel": 6,
+   "threshold": 1
+  },
+  "lu_machinery/context_canary.py": {
+   "limit": 4,
+   "threshold": 2
+  },
+  "lu_machinery/control_plane/cto_report.py": {
+   "interval_timeout": 2,
+   "limit": 1
+  },
+  "lu_machinery/control_plane/driver_tracker.py": {
+   "interval_timeout": 8,
+   "limit": 6,
+   "path": 7,
+   "provider_account": 3,
+   "repository": 1
+  },
+  "lu_machinery/control_plane/health.py": {
+   "limit": 1
+  },
+  "lu_machinery/control_plane/news_store.py": {
+   "interval_timeout": 3,
+   "limit": 14,
+   "recipient_channel": 3
+  },
+  "lu_machinery/control_plane/storage.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/core_bare_watchdog.sh": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/credits/check.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/credits/schema.py": {
+   "limit": 1
+  },
+  "lu_machinery/credits/sync.py": {
+   "interval_timeout": 2,
+   "limit": 4
+  },
+  "lu_machinery/cto_safe_mode.py": {
+   "limit": 2,
+   "recipient_channel": 1
+  },
+  "lu_machinery/cursor_cold_start.py": {
+   "host_port": 1,
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/deploy_codex_home.py": {
+   "effort": 2,
+   "model_id": 12
+  },
+  "lu_machinery/dispatcher/admission.py": {
+   "limit": 3,
+   "model_id": 1
+  },
+  "lu_machinery/dispatcher/agy_canary.py": {
+   "limit": 1
+  },
+  "lu_machinery/dispatcher/agy_sandbox.py": {
+   "host_port": 5,
+   "interval_timeout": 12,
+   "limit": 18,
+   "path": 29,
+   "provider_account": 2
+  },
+  "lu_machinery/dispatcher/allowance_pacing.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/dispatcher/change_audit.py": {
+   "recipient_channel": 2
+  },
+  "lu_machinery/dispatcher/change_capture.py": {
+   "interval_timeout": 1,
+   "limit": 2,
+   "path": 1
+  },
+  "lu_machinery/dispatcher/change_report.py": {
+   "limit": 2
+  },
+  "lu_machinery/dispatcher/checks.py": {
+   "limit": 2
+  },
+  "lu_machinery/dispatcher/cli.py": {
+   "interval_timeout": 6,
+   "limit": 1,
+   "model_id": 11,
+   "provider_account": 1
+  },
+  "lu_machinery/dispatcher/environment.py": {
+   "limit": 1,
+   "path": 1,
+   "provider_account": 3
+  },
+  "lu_machinery/dispatcher/git.py": {
+   "interval_timeout": 18,
+   "limit": 9,
+   "recipient_channel": 2
+  },
+  "lu_machinery/dispatcher/hands_serve.py": {
+   "interval_timeout": 9,
+   "limit": 10
+  },
+  "lu_machinery/dispatcher/hands_ssh.py": {
+   "host_port": 2,
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/dispatcher/host_admission.py": {
+   "interval_timeout": 4,
+   "limit": 5
+  },
+  "lu_machinery/dispatcher/output_schema.py": {
+   "limit": 1
+  },
+  "lu_machinery/dispatcher/ownership.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/dispatcher/pace_ledger.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/dispatcher/placement.py": {
+   "host_port": 3,
+   "interval_timeout": 4,
+   "limit": 19,
+   "model_id": 1,
+   "provider_account": 1,
+   "threshold": 1
+  },
+  "lu_machinery/dispatcher/pool_pace.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/dispatcher/pool_selector.py": {
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 4,
+   "provider_account": 3
+  },
+  "lu_machinery/dispatcher/providers/__init__.py": {
+   "limit": 2,
+   "path": 1,
+   "provider_account": 7
+  },
+  "lu_machinery/dispatcher/providers/agy.py": {
+   "interval_timeout": 1,
+   "limit": 6
+  },
+  "lu_machinery/dispatcher/providers/claude.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "model_id": 1,
+   "provider_account": 1
+  },
+  "lu_machinery/dispatcher/providers/codex.py": {
+   "limit": 2
+  },
+  "lu_machinery/dispatcher/providers/cursor.py": {
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/dispatcher/providers/grok.py": {
+   "effort": 1,
+   "host_port": 1,
+   "interval_timeout": 1,
+   "limit": 1,
+   "recipient_channel": 1
+  },
+  "lu_machinery/dispatcher/providers/muse.py": {
+   "limit": 1
+  },
+  "lu_machinery/dispatcher/providers/opencode.py": {
+   "effort": 1,
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 14,
+   "model_id": 4,
+   "path": 6,
+   "provider_account": 7,
+   "threshold": 2
+  },
+  "lu_machinery/dispatcher/providers/stream_json.py": {
+   "limit": 1
+  },
+  "lu_machinery/dispatcher/review_attempt.py": {
+   "effort": 1,
+   "interval_timeout": 2,
+   "limit": 1
+  },
+  "lu_machinery/dispatcher/runtime_context.py": {
+   "limit": 3,
+   "model_id": 2
+  },
+  "lu_machinery/dispatcher/scratch.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/dispatcher/site_deps.py": {
+   "interval_timeout": 6,
+   "limit": 18,
+   "path": 2
+  },
+  "lu_machinery/dispatcher/store.py": {
+   "interval_timeout": 5,
+   "limit": 5,
+   "model_id": 1
+  },
+  "lu_machinery/dispatcher/task_inputs.py": {
+   "limit": 1
+  },
+  "lu_machinery/dispatcher/watchdog.py": {
+   "interval_timeout": 8
+  },
+  "lu_machinery/dispatcher/worker.py": {
+   "interval_timeout": 12,
+   "limit": 8,
+   "provider_account": 7
+  },
+  "lu_machinery/dispatcher/write_boundary.py": {
+   "host_port": 4,
+   "interval_timeout": 13,
+   "limit": 30,
+   "path": 18,
+   "provider_account": 1
+  },
+  "lu_machinery/docs/catalogue.py": {
+   "interval_timeout": 2,
+   "limit": 9
+  },
+  "lu_machinery/docs/docs_inventory.py": {
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/docs/find.py": {
+   "interval_timeout": 4,
+   "limit": 25,
+   "model_id": 1,
+   "threshold": 9
+  },
+  "lu_machinery/docs/store_census.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/driver_blockers.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/driver_state.py": {
+   "interval_timeout": 2,
+   "limit": 7,
+   "provider_account": 1,
+   "recipient_channel": 1
+  },
+  "lu_machinery/fleet/account_watch.py": {
+   "host_port": 2,
+   "interval_timeout": 3,
+   "provider_account": 31,
+   "recipient_channel": 13
+  },
+  "lu_machinery/fleet/agent_success.py": {
+   "interval_timeout": 4
+  },
+  "lu_machinery/fleet/capacity_pick.py": {
+   "host_port": 1,
+   "interval_timeout": 2,
+   "limit": 7,
+   "provider_account": 19,
+   "threshold": 1
+  },
+  "lu_machinery/fleet/claude_account_lane.py": {
+   "interval_timeout": 2,
+   "provider_account": 1
+  },
+  "lu_machinery/fleet/credit_lane.py": {
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 3,
+   "model_id": 3,
+   "provider_account": 13,
+   "threshold": 4
+  },
+  "lu_machinery/fleet/driver_breadth_report.py": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "model_id": 3
+  },
+  "lu_machinery/fleet/hramatka_hygiene_check.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "repository": 3,
+   "threshold": 1
+  },
+  "lu_machinery/fleet/hramatka_scope_gate.py": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "repository": 3
+  },
+  "lu_machinery/fleet/idle_settle.py": {
+   "limit": 2
+  },
+  "lu_machinery/fleet/ignored_task_output.py": {
+   "interval_timeout": 8,
+   "limit": 4
+  },
+  "lu_machinery/fleet/pr_identity.py": {
+   "interval_timeout": 2,
+   "limit": 1
+  },
+  "lu_machinery/fleet/pr_owner_check.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/fleet/prepaid_status.py": {
+   "limit": 1,
+   "model_id": 15,
+   "provider_account": 16,
+   "threshold": 4
+  },
+  "lu_machinery/fleet/quota_history.py": {
+   "host_port": 1,
+   "interval_timeout": 2,
+   "limit": 2,
+   "provider_account": 7
+  },
+  "lu_machinery/fleet/regenerable_output.py": {
+   "interval_timeout": 8,
+   "limit": 4,
+   "repository": 3
+  },
+  "lu_machinery/fleet/reset_reserve.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "provider_account": 18,
+   "threshold": 1
+  },
+  "lu_machinery/fleet/sibling_git.py": {
+   "interval_timeout": 6,
+   "path": 1
+  },
+  "lu_machinery/fleet/terminal_abandon.py": {
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/fleet/usage.py": {
+   "host_port": 2,
+   "interval_timeout": 2,
+   "limit": 2,
+   "provider_account": 4
+  },
+  "lu_machinery/fleet_comms/adapter_conformance.py": {
+   "limit": 3
+  },
+  "lu_machinery/fleet_comms/agent_success_metrics.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/fleet_comms/artifacts.py": {
+   "interval_timeout": 9,
+   "limit": 8
+  },
+  "lu_machinery/fleet_comms/authority.py": {
+   "interval_timeout": 6,
+   "limit": 13,
+   "recipient_channel": 8
+  },
+  "lu_machinery/fleet_comms/bottleneck_alerts.py": {
+   "interval_timeout": 1,
+   "recipient_channel": 6,
+   "threshold": 1
+  },
+  "lu_machinery/fleet_comms/cli.py": {
+   "host_port": 2,
+   "interval_timeout": 8,
+   "limit": 14,
+   "recipient_channel": 3,
+   "repository": 1
+  },
+  "lu_machinery/fleet_comms/cold_start_board.py": {
+   "host_port": 1,
+   "interval_timeout": 2,
+   "limit": 14
+  },
+  "lu_machinery/fleet_comms/coordinator_watch.py": {
+   "host_port": 1,
+   "interval_timeout": 11,
+   "limit": 4,
+   "recipient_channel": 1
+  },
+  "lu_machinery/fleet_comms/efficiency_metrics.py": {
+   "interval_timeout": 4,
+   "limit": 9,
+   "recipient_channel": 2,
+   "threshold": 3
+  },
+  "lu_machinery/fleet_comms/exchange_rows.py": {
+   "limit": 2
+  },
+  "lu_machinery/fleet_comms/external_reviews.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/fleet_comms/fleet_overview.py": {
+   "host_port": 3,
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/fleet_comms/github_pr_metrics.py": {
+   "interval_timeout": 1,
+   "limit": 4,
+   "repository": 1
+  },
+  "lu_machinery/fleet_comms/message_plane.py": {
+   "interval_timeout": 1,
+   "limit": 4,
+   "recipient_channel": 1
+  },
+  "lu_machinery/fleet_comms/peer_relay.py": {
+   "interval_timeout": 10,
+   "limit": 13,
+   "provider_account": 1,
+   "recipient_channel": 1
+  },
+  "lu_machinery/fleet_comms/request_executor.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "recipient_channel": 1
+  },
+  "lu_machinery/fleet_comms/review_ground_truth.py": {
+   "limit": 2
+  },
+  "lu_machinery/fleet_comms/routing_reservations.py": {
+   "interval_timeout": 3,
+   "limit": 11
+  },
+  "lu_machinery/fleet_comms/seat_wait.py": {
+   "interval_timeout": 5,
+   "limit": 7,
+   "path": 1,
+   "recipient_channel": 6
+  },
+  "lu_machinery/gh_merge_queue_status.py": {
+   "interval_timeout": 3,
+   "limit": 5
+  },
+  "lu_machinery/github_graphql_budget.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/github_rest_cache.py": {
+   "limit": 2
+  },
+  "lu_machinery/goal_driver/stop_hook.py": {
+   "host_port": 1,
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/guardrails/assert_primary_on_main.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/guardrails/delegate_ownership.py": {
+   "interval_timeout": 5,
+   "limit": 9,
+   "recipient_channel": 1
+  },
+  "lu_machinery/guardrails/primary_dirt_audit.py": {
+   "interval_timeout": 4,
+   "limit": 7
+  },
+  "lu_machinery/guardrails/primary_write_guard.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/guardrails/worktree_containment.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/hooks/measure_hook_stack.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/hooks/session_start_gate.py": {
+   "limit": 2
+  },
+  "lu_machinery/host_context.py": {
+   "interval_timeout": 4,
+   "limit": 2,
+   "path": 1
+  },
+  "lu_machinery/hygiene/batch_state_retention.py": {
+   "interval_timeout": 4,
+   "limit": 2
+  },
+  "lu_machinery/hygiene/branch_sweep.py": {
+   "interval_timeout": 18,
+   "limit": 4
+  },
+  "lu_machinery/hygiene/check_core_bare.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/hygiene/check_node_modules_integrity.py": {
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/hygiene/check_primary_integrity.py": {
+   "interval_timeout": 1,
+   "limit": 2,
+   "repository": 1
+  },
+  "lu_machinery/hygiene/check_tmp_usability.py": {
+   "limit": 1,
+   "path": 1
+  },
+  "lu_machinery/hygiene/check_venv_integrity.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/hygiene/check_worktree_cleanup_integrity.py": {
+   "interval_timeout": 3,
+   "limit": 1
+  },
+  "lu_machinery/hygiene/codex_rollout_reconcile.py": {
+   "interval_timeout": 4,
+   "limit": 1
+  },
+  "lu_machinery/hygiene/disk_census.py": {
+   "interval_timeout": 2,
+   "limit": 3,
+   "threshold": 1
+  },
+  "lu_machinery/hygiene/fetch_refspecs.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/hygiene/inventory_home_sessions.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/hygiene/issue_upkeep.py": {
+   "interval_timeout": 3,
+   "limit": 9,
+   "threshold": 1
+  },
+  "lu_machinery/hygiene/lane_disk_retention.py": {
+   "interval_timeout": 3
+  },
+  "lu_machinery/hygiene/lint_control_plane_sqlite.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/hygiene/lint_source_db_writable_connects.py": {
+   "interval_timeout": 9,
+   "limit": 11
+  },
+  "lu_machinery/hygiene/lint_tmp_paths.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/hygiene/preserved_retention.py": {
+   "interval_timeout": 4,
+   "limit": 4
+  },
+  "lu_machinery/hygiene/pytest_retention.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/hygiene/remote_branch_cleanup.py": {
+   "interval_timeout": 3,
+   "limit": 2,
+   "repository": 2
+  },
+  "lu_machinery/hygiene/retention_engine.py": {
+   "interval_timeout": 4,
+   "limit": 1
+  },
+  "lu_machinery/hygiene/root_entry_guard.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/hygiene/tmp_sweep.py": {
+   "interval_timeout": 8,
+   "limit": 3,
+   "path": 5
+  },
+  "lu_machinery/hygiene/tmp_sweep_ledger.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/hygiene/uv_cache_status.py": {
+   "interval_timeout": 9,
+   "limit": 4
+  },
+  "lu_machinery/inbox_pending.py": {
+   "limit": 2
+  },
+  "lu_machinery/intake/advisories.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/intake/cli_watch.py": {
+   "host_port": 2,
+   "interval_timeout": 3,
+   "limit": 4
+  },
+  "lu_machinery/intake/drift.py": {
+   "host_port": 4,
+   "interval_timeout": 8,
+   "limit": 5,
+   "repository": 15
+  },
+  "lu_machinery/intake/http_safe.py": {
+   "host_port": 2,
+   "interval_timeout": 4,
+   "limit": 5
+  },
+  "lu_machinery/intake/kubedojo.py": {
+   "host_port": 5,
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/intake/persist.py": {
+   "host_port": 3,
+   "interval_timeout": 5,
+   "limit": 9,
+   "recipient_channel": 3
+  },
+  "lu_machinery/intake/secnews.py": {
+   "host_port": 2,
+   "interval_timeout": 1
+  },
+  "lu_machinery/intake/stack_inventory.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/intake/triage.py": {
+   "interval_timeout": 1,
+   "limit": 5,
+   "model_id": 1,
+   "path": 2,
+   "provider_account": 2
+  },
+  "lu_machinery/launchers/codex.sh": {
+   "effort": 1,
+   "interval_timeout": 4,
+   "model_id": 6
+  },
+  "lu_machinery/launchers/muse.sh": {
+   "effort": 1,
+   "interval_timeout": 1,
+   "model_id": 2,
+   "provider_account": 1
+  },
+  "lu_machinery/lib/claude_weekly_used.py": {
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 3,
+   "provider_account": 1,
+   "threshold": 1
+  },
+  "lu_machinery/lib/codex_cc_route.sh": {
+   "host_port": 3,
+   "model_id": 4
+  },
+  "lu_machinery/lib/driver_scope.sh": {
+   "interval_timeout": 12,
+   "limit": 2,
+   "path": 1
+  },
+  "lu_machinery/lib/git_identity.py": {
+   "provider_account": 12
+  },
+  "lu_machinery/lib/handoff_identity.sh": {
+   "recipient_channel": 1
+  },
+  "lu_machinery/lib/job_memory_scope.sh": {
+   "limit": 1
+  },
+  "lu_machinery/lib/launcher_core.sh": {
+   "effort": 5,
+   "interval_timeout": 12,
+   "limit": 1,
+   "model_id": 26,
+   "provider_account": 2
+  },
+  "lu_machinery/lib/lu-start-cto.workspace.sh": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/lib/readonly_sqlite.py": {
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/lib/rules_core.py": {
+   "provider_account": 2
+  },
+  "lu_machinery/lib/session_record.py": {
+   "limit": 2
+  },
+  "lu_machinery/lib/session_supervisor.sh": {
+   "interval_timeout": 3,
+   "path": 1
+  },
+  "lu_machinery/lib/thread_rollover_link.sh": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/lint/boundary_ratchet.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/lint/lint_prompts.py": {
+   "interval_timeout": 1,
+   "model_id": 6
+  },
+  "lu_machinery/lint/lint_test_assertions.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/lint/lint_test_dates.py": {
+   "interval_timeout": 2,
+   "limit": 4
+  },
+  "lu_machinery/lint/lint_test_waits.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/lint/mypy_ratchet.py": {
+   "interval_timeout": 2,
+   "limit": 2
+  },
+  "lu_machinery/lint/ruff_ratchet.py": {
+   "interval_timeout": 3,
+   "limit": 3
+  },
+  "lu_machinery/maintenance/batch_state_retention.py": {
+   "interval_timeout": 4,
+   "limit": 4
+  },
+  "lu_machinery/maintenance/claude_session_scratch.py": {
+   "interval_timeout": 1,
+   "limit": 3,
+   "path": 2
+  },
+  "lu_machinery/maintenance/github_cache.py": {
+   "interval_timeout": 3
+  },
+  "lu_machinery/maintenance/task_log_retention.py": {
+   "interval_timeout": 5,
+   "limit": 2
+  },
+  "lu_machinery/model_families.py": {
+   "model_id": 5
+  },
+  "lu_machinery/ops/clear_stale_git_lock.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/ops/context_cost_report.py": {
+   "host_port": 2,
+   "interval_timeout": 1,
+   "limit": 4,
+   "provider_account": 9
+  },
+  "lu_machinery/ops/context_guard.py": {
+   "interval_timeout": 11,
+   "limit": 7,
+   "provider_account": 1,
+   "recipient_channel": 9
+  },
+  "lu_machinery/ops/cto_service.py": {
+   "interval_timeout": 3,
+   "limit": 3,
+   "provider_account": 9
+  },
+  "lu_machinery/ops/digest_codex_rollout.py": {
+   "limit": 6,
+   "provider_account": 1
+  },
+  "lu_machinery/ops/driver_lanes.py": {
+   "limit": 2
+  },
+  "lu_machinery/ops/error_digest.py": {
+   "interval_timeout": 6,
+   "limit": 7,
+   "recipient_channel": 2
+  },
+  "lu_machinery/ops/host_stack_drift.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/ops/lane_relaunch.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/ops/lu_slice_apply.sh": {
+   "path": 1
+  },
+  "lu_machinery/ops/smoketest_bridge_stdout_only.sh": {
+   "interval_timeout": 1,
+   "model_id": 1
+  },
+  "lu_machinery/ops/tool_readiness.py": {
+   "interval_timeout": 8,
+   "limit": 7,
+   "recipient_channel": 1
+  },
+  "lu_machinery/ops/verify_pages.py": {
+   "host_port": 12,
+   "interval_timeout": 5,
+   "limit": 12,
+   "path": 3
+  },
+  "lu_machinery/ops/verify_run.py": {
+   "host_port": 8,
+   "interval_timeout": 6,
+   "limit": 5,
+   "path": 1,
+   "threshold": 1
+  },
+  "lu_machinery/opsec/gh_snapshot.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/opsec/git_push.py": {
+   "interval_timeout": 3,
+   "limit": 2
+  },
+  "lu_machinery/opsec/needles.py": {
+   "limit": 1
+  },
+  "lu_machinery/opsec/prepublish.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/orchestration/admission_shadow.py": {
+   "interval_timeout": 3,
+   "limit": 5
+  },
+  "lu_machinery/orchestration/agent_ledger.py": {
+   "limit": 2
+  },
+  "lu_machinery/orchestration/archived_thread_cleanup.py": {
+   "interval_timeout": 5,
+   "limit": 2
+  },
+  "lu_machinery/orchestration/backup_failure_alert.py": {
+   "interval_timeout": 1,
+   "limit": 4,
+   "recipient_channel": 3
+  },
+  "lu_machinery/orchestration/claudex_supervisor.py": {
+   "interval_timeout": 5,
+   "limit": 2
+  },
+  "lu_machinery/orchestration/codex_transport_health.py": {
+   "effort": 1,
+   "interval_timeout": 2,
+   "limit": 1,
+   "model_id": 1
+  },
+  "lu_machinery/orchestration/coordinator_handoff.py": {
+   "interval_timeout": 2,
+   "limit": 4,
+   "recipient_channel": 1
+  },
+  "lu_machinery/orchestration/cto_start_probe.py": {
+   "interval_timeout": 1,
+   "limit": 1,
+   "provider_account": 8
+  },
+  "lu_machinery/orchestration/curriculum_coordinator.py": {
+   "limit": 2
+  },
+  "lu_machinery/orchestration/curriculum_lifecycle_pilot.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/orchestration/curriculum_readiness.py": {
+   "limit": 2,
+   "path": 2
+  },
+  "lu_machinery/orchestration/dead_worker_state.py": {
+   "limit": 4
+  },
+  "lu_machinery/orchestration/disk_watermark_alert.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "threshold": 1
+  },
+  "lu_machinery/orchestration/dispatch_admission.py": {
+   "interval_timeout": 13,
+   "limit": 14,
+   "provider_account": 9,
+   "recipient_channel": 2,
+   "threshold": 4
+  },
+  "lu_machinery/orchestration/dispatch_isolation.py": {
+   "interval_timeout": 3,
+   "limit": 4,
+   "path": 1,
+   "recipient_channel": 3
+  },
+  "lu_machinery/orchestration/dispatch_settle.py": {
+   "interval_timeout": 1,
+   "limit": 5
+  },
+  "lu_machinery/orchestration/driver_agent_type.py": {
+   "provider_account": 2
+  },
+  "lu_machinery/orchestration/execution_safe_git.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/orchestration/fleet_repos.py": {
+   "interval_timeout": 1,
+   "limit": 2,
+   "repository": 1
+  },
+  "lu_machinery/orchestration/handoff_ready.py": {
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 2
+  },
+  "lu_machinery/orchestration/install_archived_thread_cleanup_launchd.py": {
+   "interval_timeout": 3
+  },
+  "lu_machinery/orchestration/install_backup_timer.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/orchestration/install_data_tier_timer.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/orchestration/install_mac_observer_launchd.py": {
+   "interval_timeout": 2,
+   "path": 1
+  },
+  "lu_machinery/orchestration/install_mac_project_state_launchd.py": {
+   "interval_timeout": 2,
+   "path": 1
+  },
+  "lu_machinery/orchestration/install_worktree_cleanup_launchd.py": {
+   "interval_timeout": 3,
+   "path": 1
+  },
+  "lu_machinery/orchestration/integration_sweep.py": {
+   "interval_timeout": 1,
+   "limit": 2,
+   "model_id": 6
+  },
+  "lu_machinery/orchestration/issue_quality_report.py": {
+   "interval_timeout": 4,
+   "limit": 3,
+   "recipient_channel": 1
+  },
+  "lu_machinery/orchestration/issue_stream_audit.py": {
+   "interval_timeout": 7,
+   "limit": 10
+  },
+  "lu_machinery/orchestration/lifecycle_observation.py": {
+   "limit": 1
+  },
+  "lu_machinery/orchestration/merge_closeout.py": {
+   "interval_timeout": 2,
+   "limit": 4
+  },
+  "lu_machinery/orchestration/merge_queue_keeper.py": {
+   "interval_timeout": 26,
+   "limit": 10,
+   "repository": 1,
+   "threshold": 1
+  },
+  "lu_machinery/orchestration/observer_heartbeat.py": {
+   "host_port": 4,
+   "interval_timeout": 3,
+   "limit": 2
+  },
+  "lu_machinery/orchestration/opencode_session_retention.py": {
+   "interval_timeout": 3,
+   "limit": 3
+  },
+  "lu_machinery/orchestration/orchestrator_control.py": {
+   "effort": 5,
+   "interval_timeout": 4,
+   "limit": 3
+  },
+  "lu_machinery/orchestration/plane_tunnel_gate.py": {
+   "host_port": 1,
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/orchestration/pool_headroom.py": {
+   "limit": 1
+  },
+  "lu_machinery/orchestration/postmerge_criteria.py": {
+   "interval_timeout": 5,
+   "limit": 3,
+   "recipient_channel": 8
+  },
+  "lu_machinery/orchestration/pr_ownership.py": {
+   "interval_timeout": 6,
+   "limit": 7,
+   "recipient_channel": 3
+  },
+  "lu_machinery/orchestration/precompact_handoff_check.py": {
+   "limit": 3
+  },
+  "lu_machinery/orchestration/process_identity.py": {
+   "interval_timeout": 1,
+   "path": 1
+  },
+  "lu_machinery/orchestration/product_policy.py": {
+   "limit": 2,
+   "model_id": 1
+  },
+  "lu_machinery/orchestration/prompt_contracts.py": {
+   "limit": 1
+  },
+  "lu_machinery/orchestration/reaper_lifecycle.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/orchestration/red_ci_known_failures.py": {
+   "limit": 2
+  },
+  "lu_machinery/orchestration/release_pause.py": {
+   "effort": 2,
+   "interval_timeout": 3,
+   "limit": 9,
+   "recipient_channel": 1
+  },
+  "lu_machinery/orchestration/run_scheduled_backup.sh": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/orchestration/safe_git_context.py": {
+   "interval_timeout": 4
+  },
+  "lu_machinery/orchestration/scheduled_worktree_cleanup.py": {
+   "interval_timeout": 9,
+   "limit": 5
+  },
+  "lu_machinery/orchestration/session_markers.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/orchestration/sources_watchdog.py": {
+   "host_port": 3,
+   "interval_timeout": 11,
+   "limit": 3
+  },
+  "lu_machinery/orchestration/stale_task_records.py": {
+   "interval_timeout": 6,
+   "limit": 5
+  },
+  "lu_machinery/orchestration/stalled_work.py": {
+   "interval_timeout": 12,
+   "limit": 1,
+   "recipient_channel": 8
+  },
+  "lu_machinery/orchestration/task_closeout.py": {
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/orchestration/task_family/cli.py": {
+   "limit": 1
+  },
+  "lu_machinery/orchestration/task_family/codex_state.py": {
+   "interval_timeout": 18
+  },
+  "lu_machinery/orchestration/task_family/executor.py": {
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/orchestration/task_family/git_safety.py": {
+   "interval_timeout": 8,
+   "limit": 5
+  },
+  "lu_machinery/orchestration/task_family/graph.py": {
+   "limit": 1
+  },
+  "lu_machinery/orchestration/task_family/rollover_registry.py": {
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/orchestration/task_family/storage.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/orchestration/task_identity.py": {
+   "limit": 19
+  },
+  "lu_machinery/orchestration/task_lifecycle.py": {
+   "interval_timeout": 3,
+   "limit": 10,
+   "path": 1
+  },
+  "lu_machinery/orchestration/task_record_causes.py": {
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/orchestration/task_record_store.py": {
+   "limit": 4
+  },
+  "lu_machinery/orchestration/thread_handoff.py": {
+   "host_port": 3,
+   "interval_timeout": 9,
+   "limit": 8,
+   "model_id": 1,
+   "provider_account": 1,
+   "recipient_channel": 3,
+   "threshold": 2
+  },
+  "lu_machinery/orchestration/tmp_leak_sweep.py": {
+   "interval_timeout": 4,
+   "path": 1
+  },
+  "lu_machinery/orchestration/validate_fleet_taxonomy.py": {
+   "limit": 2
+  },
+  "lu_machinery/orchestration/worker_leftovers.py": {
+   "interval_timeout": 5,
+   "limit": 2
+  },
+  "lu_machinery/orchestration/worktree_artifacts.py": {
+   "interval_timeout": 8,
+   "limit": 1
+  },
+  "lu_machinery/orchestration/worktree_claims.py": {
+   "interval_timeout": 4,
+   "limit": 1
+  },
+  "lu_machinery/orchestration/worktree_git.py": {
+   "host_port": 1,
+   "interval_timeout": 6,
+   "limit": 8
+  },
+  "lu_machinery/orchestration/worktree_prep.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/orientation_packet.py": {
+   "limit": 6
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-data-tier.service": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-data-tier.timer": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-issue-quality-report.service": {
+   "interval_timeout": 1,
+   "recipient_channel": 2
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-issue-quality-report.timer": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-preserved-retention.service": {
+   "interval_timeout": 3
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-preserved-retention.timer": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.service": {
+   "interval_timeout": 3,
+   "path": 3
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-tmp-sweep.timer": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-tool-readiness.service": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/packaging/systemd/learn-ukrainian-tool-readiness.timer": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/path_safety.py": {
+   "path": 1
+  },
+  "lu_machinery/pre_commit/check_no_bare_python.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/pre_commit/check_plan_immutability.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/pre_commit/product_entry.py": {
+   "limit": 2
+  },
+  "lu_machinery/publish/github.py": {
+   "interval_timeout": 51,
+   "limit": 46,
+   "repository": 3
+  },
+  "lu_machinery/publish/merge_guard.py": {
+   "interval_timeout": 1,
+   "limit": 4
+  },
+  "lu_machinery/publish/recovery.py": {
+   "interval_timeout": 2,
+   "limit": 3
+  },
+  "lu_machinery/release_advance.py": {
+   "interval_timeout": 27,
+   "limit": 14,
+   "recipient_channel": 1
+  },
+  "lu_machinery/release_cut.py": {
+   "effort": 1,
+   "host_port": 2,
+   "interval_timeout": 47,
+   "limit": 30,
+   "model_id": 3,
+   "path": 4,
+   "provider_account": 7,
+   "recipient_channel": 1
+  },
+  "lu_machinery/research/consumption.py": {
+   "limit": 1
+  },
+  "lu_machinery/research/observability.py": {
+   "interval_timeout": 5,
+   "limit": 6
+  },
+  "lu_machinery/research/registry.py": {
+   "limit": 11
+  },
+  "lu_machinery/research/research_quality.py": {
+   "limit": 64
+  },
+  "lu_machinery/retro_ledger.py": {
+   "interval_timeout": 2,
+   "limit": 4
+  },
+  "lu_machinery/review/app_bot_authorship.py": {
+   "recipient_channel": 1
+  },
+  "lu_machinery/review/bench_health.py": {
+   "limit": 1
+  },
+  "lu_machinery/review/capability_failure.py": {
+   "limit": 1,
+   "recipient_channel": 1
+  },
+  "lu_machinery/review/capacity.py": {
+   "provider_account": 1
+  },
+  "lu_machinery/review/closeout_cli.py": {
+   "interval_timeout": 4,
+   "limit": 5,
+   "model_id": 5
+  },
+  "lu_machinery/review/contract_canary.py": {
+   "interval_timeout": 3,
+   "limit": 2,
+   "model_id": 3,
+   "threshold": 1
+  },
+  "lu_machinery/review/evidence.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/review/findings_db.py": {
+   "interval_timeout": 1,
+   "threshold": 1
+  },
+  "lu_machinery/review/first_pass_report.py": {
+   "interval_timeout": 2,
+   "limit": 3
+  },
+  "lu_machinery/review/isolation.py": {
+   "host_port": 1,
+   "interval_timeout": 17,
+   "limit": 12,
+   "model_id": 1,
+   "path": 18
+  },
+  "lu_machinery/review/model_catalog.py": {
+   "effort": 5,
+   "interval_timeout": 1,
+   "limit": 2,
+   "model_id": 4
+  },
+  "lu_machinery/review/planted_defects/runner.py": {
+   "effort": 7,
+   "interval_timeout": 4,
+   "limit": 1,
+   "model_id": 4,
+   "threshold": 1
+  },
+  "lu_machinery/review/product_hooks.py": {
+   "limit": 2
+  },
+  "lu_machinery/review/record_cf_verdict.py": {
+   "interval_timeout": 14,
+   "limit": 6,
+   "model_id": 1,
+   "repository": 2
+  },
+  "lu_machinery/review/render_contract.py": {
+   "limit": 1
+  },
+  "lu_machinery/review/repair_round.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/review/review_contract.py": {
+   "interval_timeout": 3,
+   "limit": 2
+  },
+  "lu_machinery/review/review_lineage.py": {
+   "limit": 2
+  },
+  "lu_machinery/review/reviewer_resolver.py": {
+   "interval_timeout": 1,
+   "limit": 3,
+   "model_id": 1,
+   "provider_account": 8
+  },
+  "lu_machinery/review/reviewer_scheduler.py": {
+   "provider_account": 7
+  },
+  "lu_machinery/review/role_resolution.py": {
+   "limit": 1,
+   "provider_account": 9
+  },
+  "lu_machinery/review/second_seat.py": {
+   "limit": 1
+  },
+  "lu_machinery/review/seeds/score.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/review/subject_seat.py": {
+   "model_id": 5,
+   "recipient_channel": 1
+  },
+  "lu_machinery/review/target_resolution.py": {
+   "interval_timeout": 4,
+   "limit": 1
+  },
+  "lu_machinery/review/tiers.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/review/ukrainian_seats.py": {
+   "model_id": 1
+  },
+  "lu_machinery/review/verdict_parser.py": {
+   "limit": 1
+  },
+  "lu_machinery/secret_redactor.py": {
+   "limit": 3
+  },
+  "lu_machinery/security/__main__.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/security/advisory_match.py": {
+   "host_port": 4,
+   "interval_timeout": 2,
+   "limit": 30
+  },
+  "lu_machinery/security/alerts.py": {
+   "interval_timeout": 1,
+   "limit": 9
+  },
+  "lu_machinery/session_canary/claude_lane.py": {
+   "limit": 2,
+   "model_id": 1
+  },
+  "lu_machinery/session_canary/codex_lane.py": {
+   "limit": 3,
+   "model_id": 2,
+   "provider_account": 4
+  },
+  "lu_machinery/session_canary/diary.py": {
+   "limit": 8
+  },
+  "lu_machinery/session_canary/gemini_lane.py": {
+   "limit": 1,
+   "model_id": 1
+  },
+  "lu_machinery/session_canary/handoff_select.py": {
+   "interval_timeout": 1,
+   "limit": 9,
+   "provider_account": 3,
+   "threshold": 1
+  },
+  "lu_machinery/session_canary/muse_lane.py": {
+   "limit": 1,
+   "model_id": 1,
+   "provider_account": 2
+  },
+  "lu_machinery/session_canary/recall_core.py": {
+   "interval_timeout": 1,
+   "limit": 6,
+   "provider_account": 2,
+   "threshold": 2
+  },
+  "lu_machinery/session_canary/shared_hydration.py": {
+   "host_port": 1,
+   "interval_timeout": 6,
+   "limit": 5
+  },
+  "lu_machinery/session_end.sh": {
+   "host_port": 1,
+   "limit": 1
+  },
+  "lu_machinery/session_start.sh": {
+   "host_port": 3,
+   "limit": 2
+  },
+  "lu_machinery/session_streams/cli.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/session_streams/db.py": {
+   "interval_timeout": 3,
+   "limit": 1
+  },
+  "lu_machinery/session_streams/handoff.py": {
+   "interval_timeout": 1,
+   "limit": 1
+  },
+  "lu_machinery/session_streams/inventory.py": {
+   "limit": 1,
+   "recipient_channel": 1
+  },
+  "lu_machinery/session_streams/receipts.py": {
+   "limit": 1
+  },
+  "lu_machinery/session_streams/store.py": {
+   "interval_timeout": 1,
+   "limit": 6
+  },
+  "lu_machinery/session_supervisor/__init__.py": {
+   "interval_timeout": 3,
+   "limit": 11,
+   "model_id": 1
+  },
+  "lu_machinery/session_supervisor/remote.py": {
+   "host_port": 4,
+   "interval_timeout": 2,
+   "limit": 6
+  },
+  "lu_machinery/signals/detectors/alerts.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/signals/detectors/telemetry.py": {
+   "host_port": 1,
+   "interval_timeout": 3,
+   "limit": 2
+  },
+  "lu_machinery/signals/ledger.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/signals/loop.py": {
+   "limit": 1,
+   "recipient_channel": 7,
+   "threshold": 1
+  },
+  "lu_machinery/signals/notify.py": {
+   "host_port": 1,
+   "interval_timeout": 10,
+   "limit": 1,
+   "provider_account": 1,
+   "recipient_channel": 11
+  },
+  "lu_machinery/signals/registry.py": {
+   "interval_timeout": 2,
+   "limit": 13
+  },
+  "lu_machinery/signals/types.py": {
+   "interval_timeout": 2
+  },
+  "lu_machinery/sql/operation_authority_v1.sql": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/start-claude-cto.sh": {
+   "effort": 2,
+   "model_id": 2
+  },
+  "lu_machinery/start-codex-cto.sh": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/start-kube-dojo-driver.sh": {
+   "effort": 1,
+   "model_id": 1,
+   "recipient_channel": 1,
+   "repository": 1
+  },
+  "lu_machinery/storage/artifacts.py": {
+   "interval_timeout": 8,
+   "limit": 4,
+   "path": 1
+  },
+  "lu_machinery/storage/build_classification_table.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/storage/cli.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/storage/data_volume_guard.sh": {
+   "path": 1
+  },
+  "lu_machinery/storage/generation_backups.py": {
+   "interval_timeout": 4,
+   "limit": 2
+  },
+  "lu_machinery/storage/generations.py": {
+   "interval_timeout": 3,
+   "limit": 4,
+   "threshold": 2
+  },
+  "lu_machinery/storage/paths.py": {
+   "interval_timeout": 5,
+   "limit": 5
+  },
+  "lu_machinery/storage/test_baseline.py": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "lu_machinery/storage/topology.py": {
+   "limit": 3,
+   "path": 3
+  },
+  "lu_machinery/telemetry/anomaly_report.py": {
+   "host_port": 1,
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/telemetry/coordinator_shift_report.py": {
+   "interval_timeout": 5,
+   "limit": 4,
+   "provider_account": 2
+  },
+  "lu_machinery/telemetry/cost_rates.yaml": {
+   "model_id": 7
+  },
+  "lu_machinery/telemetry/cost_report.py": {
+   "interval_timeout": 2,
+   "limit": 1,
+   "threshold": 2
+  },
+  "lu_machinery/telemetry/emit.py": {
+   "interval_timeout": 1,
+   "limit": 9,
+   "threshold": 1
+  },
+  "lu_machinery/telemetry/otlp.py": {
+   "host_port": 2,
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/telemetry/process_report.py": {
+   "interval_timeout": 5,
+   "limit": 2
+  },
+  "lu_machinery/telemetry/query.py": {
+   "interval_timeout": 3,
+   "limit": 7
+  },
+  "lu_machinery/telemetry/reader.py": {
+   "limit": 5
+  },
+  "lu_machinery/telemetry/tool_usage.py": {
+   "host_port": 1,
+   "limit": 8
+  },
+  "lu_machinery/tools/safe_git.sh": {
+   "interval_timeout": 2,
+   "limit": 1
+  },
+  "lu_machinery/utils/claude_version.py": {
+   "interval_timeout": 1
+  },
+  "lu_machinery/verify_review.py": {
+   "interval_timeout": 1,
+   "limit": 3
+  },
+  "lu_machinery/work/sources_public.py": {
+   "limit": 2,
+   "repository": 1
+  },
+  "lu_machinery/wt.sh": {
+   "host_port": 1,
+   "limit": 1
+  },
+  "packaging/systemd/dropins/lu.slice.d/20-cpu.conf": {
+   "interval_timeout": 1,
+   "limit": 2
+  },
+  "packaging/systemd/learn-ukrainian-api.service": {
+   "host_port": 2,
+   "interval_timeout": 2
+  },
+  "packaging/systemd/learn-ukrainian-context-guard.service": {
+   "interval_timeout": 1,
+   "path": 2
+  },
+  "packaging/systemd/learn-ukrainian-context-guard.timer": {
+   "interval_timeout": 2
+  },
+  "packaging/systemd/learn-ukrainian-git-maintenance.service": {
+   "interval_timeout": 2,
+   "limit": 4
+  },
+  "packaging/systemd/learn-ukrainian-git-maintenance.timer": {
+   "interval_timeout": 1
+  },
+  "packaging/systemd/learn-ukrainian-lane-relaunch.service": {
+   "interval_timeout": 1,
+   "path": 2
+  },
+  "packaging/systemd/learn-ukrainian-merge-queue-keeper.timer": {
+   "interval_timeout": 2
+  },
+  "packaging/systemd/learn-ukrainian-opencode-retention.service": {
+   "interval_timeout": 1,
+   "path": 1
+  },
+  "packaging/systemd/learn-ukrainian-opencode-retention.timer": {
+   "interval_timeout": 2
+  },
+  "packaging/systemd/learn-ukrainian-project-state-reporter.service": {
+   "path": 1
+  },
+  "packaging/systemd/learn-ukrainian-project-state-reporter.timer": {
+   "interval_timeout": 2
+  },
+  "packaging/systemd/learn-ukrainian-quota-history.service": {
+   "interval_timeout": 1
+  },
+  "packaging/systemd/learn-ukrainian-quota-history.timer": {
+   "interval_timeout": 2
+  },
+  "packaging/systemd/learn-ukrainian-reconcile.timer": {
+   "interval_timeout": 3
+  },
+  "packaging/systemd/learn-ukrainian-work.service": {
+   "interval_timeout": 1
+  },
+  "packaging/systemd/learn-ukrainian-worktree-gc.timer": {
+   "interval_timeout": 2
+  }
+ }
+}
