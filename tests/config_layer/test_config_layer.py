@@ -1107,3 +1107,35 @@ def test_fleet_repos_credits_map_schema_validation(tmp_path: Path) -> None:
         }
         with pytest.raises(ConfigOverrideError, match=r"repos\.demo\.credits_map"):
             _validate_fleet_repos(bad, tmp_path / "fleet_repos.yaml")
+
+
+@pytest.mark.parametrize(
+    ("override", "field"),
+    [
+        ("snapshots: {'ops:alerts': {stale_after_s: 30}}", "snapshots.ops:alerts.stale_after_s"),
+        ("snapshots: {'ops:alerts': {interval_s: 120}}", "snapshots.ops:alerts.stale_after_s"),
+        ("snapshots: {'ops:alerts': {stale_after_s: unknown}}", "snapshots.ops:alerts.stale_after_s"),
+        ("snapshots: {'ops:alerts': {timeout_s: 0}}", "snapshots.ops:alerts.timeout_s"),
+        ("snapshots: {'ops:alerts': {retries: 1}}", "snapshots.ops:alerts.retries"),
+        ("routing_budget: {stale_after_s: 120}", "snapshots.routing-budget:acp.stale_after_s"),
+        ("meters: {refresh_s: 1800}", "meters.stale_after_s"),
+        ("lesson_report: {stale_after_s: 300}", "lesson_report.stale_after_s"),
+        ("metrics: {stale_after_s: 45}", "metrics.stale_after_s"),
+        ("collector: {heartbeat_stale_after_s: 10}", "collector.heartbeat_stale_after_s"),
+        ("collector: {restart_backoff_s: []}", "collector.restart_backoff_s"),
+        ("collector: {restart_backoff_s: [1, 0]}", "collector.restart_backoff_s[1]"),
+        ("collector: {concurrency: 1.5}", "collector.concurrency"),
+        ("snapshots: {'invented:row': {interval_s: 1, stale_after_s: 2, timeout_s: 1}}", "snapshots"),
+        ("visibility: {stale_after_s: 211}", "visibility.stale_after_s"),
+        ("visibility: {future_skew_s: 6}", "visibility.future_skew_s"),
+        ("{merge_mode: replace, schema_version: monitor-schedule.v1}", "collector"),
+    ],
+)
+def test_monitor_schedule_refuses_an_unusable_row(tmp_path: Path, override: str, field: str) -> None:
+    """Defect class: a reading is stale before its next refresh, a missing key is accepted, or a host extends
+    how long a proof that a repository is public stays good."""
+    directory = _make_override_dir(tmp_path)
+    _write_override(directory, "monitor_schedule.yaml", override)
+    with pytest.raises(ConfigOverrideError) as exc:
+        load_config("monitor_schedule.yaml", override_dir=directory)
+    assert exc.value.key_path == field
