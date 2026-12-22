@@ -17,9 +17,8 @@ non-author reviewer), toolful and **exact-head**: attested `resolved_model`, a v
 attested SHA equal to the current PR head. A moved head makes it stale. Discussion on a thread,
 ACP asks and council panels are not review; never record an APPROVE over a pipeline
 `CHANGES_REQUESTED`. A review `ask-<lane> --review` or `--type review` runs a toolful native CLI
-with synchronous dispatch and wait; its legacy `--background` flag is rejected. About 1000 changed
-lines excluding tests is a review-size signal, not a finding
-(`agents_extensions/shared/rules/workflow.md` § Merge policy).
+with synchronous dispatch and wait; its legacy `--background` flag is rejected. An oversized
+diff is a finding, `split` ([policy §3](../../review-loop/references/policy.md#3-findings)).
 
 For a code or infra change, resolve the reviewer with the recipe in `review-loop` step 2, which first
 initializes the target and then resolves with the exact author model, review profile and risk; for
