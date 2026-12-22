@@ -488,9 +488,29 @@ def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatc
     assert peer.host.check_can_run(ORIGIN, head, "read-only") is None
     # One deadline for every step, inside the unit's 60 s. The second fetch got only what the first one left.
     assert budgets == [now[0], now[0]]
-    assert now[0] - started == pytest.approx(55)
+    assert now[0] - started == pytest.approx(50)
     peer.host._repository_environment(peer.primary, ORIGIN, peer.primary)
     assert budgets[2] is None  # ``exec`` allows the whole installation time
+
+
+def test_a_probe_that_reaches_its_time_limit_still_answers(peer, monkeypatch):
+    """Defect class (#3215 F9): any slow step of the probe, a local read of the manifests too, left main without an
+    answer. A probe that ends early without one is still unconfirmed."""
+    now, elapsed = [1000.0], [0.0]
+    monkeypatch.setattr(hs, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))
+    limits = []
+
+    def systemd(*argv: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+        limits.extend(int(arg.rpartition("=")[2]) for arg in argv if "RuntimeMaxSec" in arg)
+        now[0] += elapsed[0]
+        return subprocess.CompletedProcess(argv, 1, "", "")  # systemd stopped the unit, or it crashed
+
+    monkeypatch.setattr(peer.host, "_systemd", systemd)
+    with pytest.raises(hs.NoAnswer, match="can_run_unconfirmed"):
+        peer.host.can_run(ORIGIN, peer.head, "read-only")
+    elapsed[0] = limits[0]
+    assert peer.host.can_run(ORIGIN, peer.head, "read-only") == {"reason": "can_run_timeout"}
+    assert limits[0] < peer.host.settings.systemd_timeout_s  # the unit ends before the call that waits for it
 
 
 def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_path, monkeypatch):

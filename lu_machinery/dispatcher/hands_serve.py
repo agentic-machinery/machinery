@@ -526,9 +526,10 @@ class Host:
         python = sys.executable
         if not SAFE_PATH.fullmatch(python):
             raise Refusal("interpreter_path_unsafe")
+        # The unit's limit holds for every step in it. It ends before this call gives up, so main always gets an answer.
+        limit, started = int(self.settings.systemd_timeout_s * 11 / 12), time.monotonic()
         done = self._systemd(
-            "systemd-run", "--collect", "--quiet", "--wait", "--pipe",
-            f"--property=RuntimeMaxSec={math.ceil(self.settings.systemd_timeout_s)}",
+            "systemd-run", "--collect", "--quiet", "--wait", "--pipe", f"--property=RuntimeMaxSec={limit}",
             "--", python, "-I", "-m", _UNIT_SELF, "--settings", str(self.settings_path), "can_run",
             stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode}))
         try:
@@ -536,6 +537,8 @@ class Host:
         except (ValueError, RecursionError):
             reply = None
         if not isinstance(reply, dict) or set(reply) != {"reason"}:
+            if time.monotonic() - started >= limit:
+                return {"reason": "can_run_timeout"}
             raise NoAnswer("can_run_unconfirmed")
         return reply
 
@@ -865,8 +868,8 @@ class Host:
         """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``."""
         from lu_machinery.dispatcher import agy_sandbox
 
-        # Every step that can wait ends before systemd stops this unit, so main gets an answer, never silence.
-        deadline = time.monotonic() + self.settings.systemd_timeout_s * 11 / 12
+        # The downloads share this time. What is left of the unit's limit is for the local checks between them.
+        deadline = time.monotonic() + self.settings.systemd_timeout_s * 5 / 6
         primary, timeout = self.settings.repositories[origin_url].resolve(strict=True), self.settings.git_timeout_s
         if not _has_commit(primary, head, timeout):
             result = _fetch_commits(primary, origin_url, [head], min(timeout, deadline - time.monotonic()))
