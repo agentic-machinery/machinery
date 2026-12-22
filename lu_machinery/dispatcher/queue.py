@@ -341,7 +341,8 @@ def main(argv: Sequence[str]) -> int:
     payload = json_depth.loads(sys.stdin.read(), max_depth=placement._JSON_MAX_DEPTH)
     brief = base64.b64decode(payload["brief"])
     while True:
-        time.sleep(config.DISPATCH_QUEUE_POLL_S)
+        # No start may follow another sooner, and no try can learn more than a new pressure sample tells.
+        time.sleep(max(config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S, config.DISPATCH_MEMORY_PSI_MAX_AGE_S))
         if (ticket := _load(directory() / name)) is None:
             return 0
         if _ahead(ticket, ticket["server"]):

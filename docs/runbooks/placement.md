@@ -200,7 +200,8 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   test slots or a release hold, and a pinned peer without room. Every refusal names its limits after `limit hit:` and in the
   `limits_hit` field of its admission record.
 - **What does not:** disk pressure, a subscription limit, a release pause and every other refusal end the command as
-  before. So do dry runs, orchestrator turns and relayed or in-process calls, whose callers retry by their own rules.
+  before. So do dry runs, orchestrator turns, relayed or in-process calls and a start with `--expected-head` (the
+  release-pause resume), whose callers retry by their own rules.
 - **Same job twice:** the key is the brief's SHA-256 with the agent, model, mode, repository, PR, branch and pinned
   head. A second submission joins the queued one and prints the same task id and nonce.
 - **Order:** reviews first, then oldest first. Writers and readers wait separately, and so do starts pinned to
@@ -213,6 +214,6 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
 
 One small process per queued start holds the command, brief and environment in memory; the ticket in
 `admission-queue/` under the task store holds neither the brief nor any environment value. The process tries again
-every `queue_poll_s` seconds (`admission_limits.json`). If a reboot or a kill ends it, the next submission
+every `min_meter_launch_interval_s` seconds (`admission_limits.json`). If a reboot or a kill ends it, the next submission
 of any job, or a `status` or `wait` for that task, records the start as failed with `queue_waiter_lost`; dispatch it again.
 A start queued by an orchestrator turn that ends first is recorded as failed with `orchestrator_parent_not_running`.

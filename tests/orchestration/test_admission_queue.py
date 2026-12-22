@@ -10,7 +10,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery import config
 from lu_machinery.dispatcher import admission, cli, host_admission, placement, queue, store
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration import dispatch_admission as adm
@@ -36,7 +35,7 @@ def waiting(tmp_path, monkeypatch):
     tasks.mkdir()
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.delenv(queue.TICKET_ENV, raising=False)
-    monkeypatch.setattr(config, "DISPATCH_QUEUE_POLL_S", 0.0, raising=False)
+    monkeypatch.setattr(queue.time, "sleep", lambda _seconds: None)
     spawned: list[SimpleNamespace] = []
 
     def spawn(_cmd, **_kwargs):
