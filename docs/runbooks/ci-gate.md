@@ -160,6 +160,19 @@ For an offline local TruffleHog scan of the work tree or the whole public histor
 (before a credential, identity, transport or hook change, or after a suspected leak),
 see [`secret-scanning.md`](secret-scanning.md).
 
+## Pull request size
+
+In machinery, `Plan PR pytest shards` measures each pull request before it plans the shards. The budget, the
+mode and the paths that never count are in `lu_machinery/config/review_size_budget.yaml`: code counts;
+learner content, data, lockfiles and generated files do not. Test lines are reported beside the budget.
+
+- Above `warn_code_lines` it reports `Split this PR` as an annotation. With `mode: block` it also fails
+  the job above `block_code_lines`.
+- A `Size justification: <reason>` line in the PR body lets one self-contained change through; the reviewer
+  judges the reason. CI reads the body from the event, so push or reopen the PR after adding it.
+- Each run logs one JSON line and one `PR size` annotation. Check a branch before opening its PR with
+  `.venv/bin/python -m lu_machinery.ci.pr_size_warning --repo "$PWD" --base <sha> --head <sha>`.
+
 ## Run the machinery Semgrep baseline check locally
 
 From the machinery worktree, commit the candidate and run:

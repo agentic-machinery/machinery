@@ -1954,73 +1954,8 @@
     },
     {
       "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"bool\", target has type \"None | list[Any] | str\")"
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"bool\", target has type \"None | list[Any] | str\")"
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"bool\", target has type \"None | list[Any] | str\")"
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"dict[str, int]\", target has type \"None | list[Any] | str\")"
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "call-overload",
-      "message": "No overload variant of \"__getitem__\" of \"list\" matches argument type \"str\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
       "code": "call-overload",
       "message": "No overload variant of \"next\" matches argument type \"list[bytes]\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "index",
-      "message": "Invalid index type \"str\" for \"str\"; expected type \"SupportsIndex | slice[None | SupportsIndex, None | SupportsIndex, None | SupportsIndex]\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "index",
-      "message": "Value of type \"None | list[Any] | str\" is not indexable"
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "operator",
-      "message": "Unsupported operand types for > (\"list[Any]\" and \"str\")"
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "union-attr",
-      "message": "Item \"str\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "union-attr",
-      "message": "Item \"str\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/ci/pr_size_warning.py",
-      "code": "var-annotated",
-      "message": "Need type annotation for \"result\""
     },
     {
       "path": "lu_machinery/ci/slot_inventory.py",
