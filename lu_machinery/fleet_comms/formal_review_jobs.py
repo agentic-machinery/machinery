@@ -269,8 +269,3 @@ class FormalReviewJobService:
         if number < 1:
             raise FormalReviewJobsError(f"pr must be a positive integer, got {number}")
         return number
-
-
-def open_formal_review_jobs(root: Path | None = None) -> FormalReviewJobService:
-    """Factory for read-only historical formal review job inspection."""
-    return FormalReviewJobService(root=root)

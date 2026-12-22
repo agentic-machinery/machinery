@@ -4,8 +4,8 @@ Sealed-only publication planning (``SealedVerdict``, ``PublicationPlan``,
 ``parse_sealed_verdict_payload``, ``plan_publication``, and comment builders)
 was retired under decision C-7371.  This module preserves the shared verdict
 normalization and canonical ``code-review-findings.v1`` evidence parser used by
-``review_contract``, ``verdict_parser``, ``record_cf_verdict``,
-``review_ground_truth``, and ``model_stats_rows``.
+``review_contract``, ``verdict_parser``, ``record_cf_verdict``, and
+``model_stats_rows``.
 """
 
 from __future__ import annotations

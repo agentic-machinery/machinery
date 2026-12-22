@@ -121,15 +121,3 @@ def _handle_model_check_failure(result, model: str, _time):
         print(f"⚠️  Model '{model}' exists but quota is exhausted.")
     else:
         print(f"⚠️  Model '{model}' check failed (exit {result.returncode}): {stderr[:200]}")
-
-
-def _detect_model_error(stderr: str, model: str) -> str | None:
-    """Detect model-specific errors from AGY stderr.
-
-    Returns a user-friendly error message, or None if not a model error.
-    """
-    s = stderr.lower()
-    if "not found" in s or "not available" in s or "invalid model" in s:
-        _MODEL_CACHE[model] = (False, __import__("time").time())
-        return f"Model '{model}' is not available on this account. Switch accounts or use a different model."
-    return None

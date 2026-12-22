@@ -78,8 +78,6 @@ SEAT_ALIASES: dict[str, str] = {
 # Canonical native CLI seat (preferred Grok transport).
 NATIVE_GROK_SEAT = "grok"
 
-# Demoted Hermes/OpenRouter Grok path (disfavored for judges; still live).
-HERMES_GROK_SEAT = "grok-hermes"
 
 # Historical alias that must remain dual-readable with the native seat.
 LEGACY_NATIVE_GROK_ALIAS = "grok-build"
@@ -118,11 +116,6 @@ def seat_read_aliases(name: str | None) -> tuple[str, ...]:
 def is_native_grok_seat(name: str | None) -> bool:
     """True for the native grok CLI seat (canonical or permanent alias)."""
     return normalize_seat(name) == NATIVE_GROK_SEAT
-
-
-def is_hermes_grok_seat(name: str | None) -> bool:
-    """True for the demoted Hermes-backed Grok path."""
-    return normalize_seat(name) == HERMES_GROK_SEAT
 
 
 def tools_writer_runtime_agent(writer_or_reviewer: str) -> str:
@@ -263,13 +256,6 @@ def get_valid_agents(*, assignments_path: Path | None = None) -> tuple[str, ...]
         if slot not in combined:
             combined.append(slot)
     return tuple(combined)
-
-
-def get_valid_post_agents(*, assignments_path: Path | None = None) -> tuple[str, ...]:
-    valids = get_valid_agents(assignments_path=assignments_path)
-    if "user" not in valids:
-        return (*valids, "user")
-    return valids
 
 
 def get_valid_recipient_agents(*, assignments_path: Path | None = None) -> tuple[str, ...]:
