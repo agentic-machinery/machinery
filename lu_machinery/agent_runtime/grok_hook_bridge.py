@@ -94,7 +94,10 @@ def main() -> int:
         # The runner ends an overdue guard itself, so its own bound is the sum of their deadlines.
         guards = GUARD_SETS.get(argv[-1], ())
         timeout = sum(seconds for _, seconds in guards) + 5 if guards else 10
-        result = subprocess.run(argv, input=json.dumps(translated), text=True, check=False, timeout=timeout)
+        # guard_argv returns only an installed guard, or the installed runner with a known set name; no shell runs.
+        result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+            argv, input=json.dumps(translated), text=True, check=False, timeout=timeout,
+        )
         return 0 if result.returncode == 0 else 2
     except (ImportError, OSError, ValueError, TypeError, RecursionError, subprocess.TimeoutExpired) as exc:
         detail = f": {exc}" if isinstance(exc, GuardInvocationError) else ""
