@@ -4,12 +4,14 @@ Read-only native Claude runs inside the whole-process write boundary, not a per-
 """
 
 import contextlib
+import fcntl
 import ipaddress
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -457,6 +459,46 @@ def test_full_review_refuses_installer_timeout_without_leaking_the_command(tmp_p
     with pytest.raises(ReviewIsolationError, match=r"^full_review_interpreter_unavailable$"):
         boundary.wrap(["/bin/sh"], {})
     assert not os.path.lexists(workspace / ".venv")
+
+
+def test_a_registered_clone_gets_the_environment_main_locks(tmp_path, monkeypatch):
+    """Defect class (#3193): a clone without ``.venv`` refuses every review, and nothing on that server makes one.
+
+    A failed install leaves no ``.venv`` that a review would trust, and an existing one is never replaced."""
+    primary, _ = _trusted_test_project(tmp_path)
+    ran = tmp_path / "ran"
+    uv = tmp_path / "home/.local/bin/uv"
+    uv.parent.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(agy_sandbox.os, "defpath", "/bin")
+    monkeypatch.setenv("PATH", "/bin")
+
+    def install(status):
+        uv.write_text(f"""#!/bin/sh
+echo "$1" >> {ran}
+if [ "$1" = venv ]; then mkdir "$UV_PROJECT_ENVIRONMENT"; exit 0; fi
+cp uv.lock "$UV_PROJECT_ENVIRONMENT/installed"
+exit {status}
+""")
+        uv.chmod(0o755)
+
+    (primary / "uv.lock").write_text("not main's\n")
+    install(1)
+    (primary / ".git/lu-venv-killed").mkdir()
+    with pytest.raises(agy_sandbox.Refused, match="locked uv sync failed"):
+        agy_sandbox.provision_primary_venv(primary)
+    assert not (primary / ".venv").exists() and not list((primary / ".git").glob("lu-venv-*"))
+    install(0)
+    with (primary / ".git/lu-venv.lock").open("ab") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        with pytest.raises(agy_sandbox.Refused, match="another installation holds the lock"):
+            agy_sandbox.provision_primary_venv(primary, time.monotonic())
+    agy_sandbox.provision_primary_venv(primary)
+    assert (primary / ".venv/installed").read_text() == "trusted\n"
+    (primary / ".venv/installed").write_text("kept")
+    ran.unlink()
+    agy_sandbox.provision_primary_venv(primary)
+    assert (primary / ".venv/installed").read_text() == "kept" and not ran.exists()
 
 
 def test_registered_node_review_without_python_environment_still_launches(tmp_path, monkeypatch):

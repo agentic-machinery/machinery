@@ -638,3 +638,43 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     assert json.loads(raw_out) == expected
     for forbidden in ("codex:b", "/home/", ".secret"):
         assert forbidden not in raw_out
+
+
+@pytest.mark.parametrize("parent, run, answered_by", [
+    (TASK, "e" * 32, "here"), (TASK, "f" * 32, "main"), ("unrelated-writer", "e" * 32, "main"), (None, "e" * 32, "main"),
+])
+def test_a_placed_worker_waits_for_its_own_child_where_the_child_runs(
+    tmp_path, monkeypatch, capsys, parent, run, answered_by,
+):
+    """Defect class (#3193): main was asked for a task that a placed worker dispatched on its own server, and refused
+    it as unknown. The worker also gets that child's sealed reply. Main still answers for every other run, such as a
+    relayed review with the same task ID."""
+    scope = {"task_id": TASK, "run_nonce": NONCE, "status": "running", "mode": "workspace-write", "repository": REPO}
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.delenv("LU_INBOX_WORKER", raising=False)
+    monkeypatch.setattr(peer_relay, "task_scope", lambda alias, task, **_: dict(scope))
+    (tmp_path / f"{TASK}.json").write_text(json.dumps({  # another run, dispatched on this server under the same ID
+        **scope, "schema_version": 2, "run_nonce": "c" * 32, "status": "done", "repository_id": REPO,
+    }), encoding="utf-8")
+    linkage = cli._parent_linkage("child")
+    assert linkage == {"parent_task_id": TASK, "parent_run_nonce": NONCE}
+    if parent is not None:
+        (tmp_path / "child.result").write_bytes(b"sealed reply")
+        (tmp_path / "child.json").write_text(json.dumps({
+            **linkage, "parent_task_id": parent, "schema_version": 2, "task_id": "child", "run_nonce": "e" * 32,
+            "status": "done", "mode": "read-only", "repository": REPO, "repository_id": REPO,
+            "result_sha256": hashlib.sha256(b"sealed reply").hexdigest(),
+        }), encoding="utf-8")
+    relayed = []
+    monkeypatch.setattr(peer_relay, "print_review_call", lambda verb, request, **kw: relayed.append(
+        (request["review_task"], request["review_nonce"])) or 0)
+    assert cli.main(["wait", "child", "--run-nonce", run, "--reply"]) == 0
+    if answered_by == "main":
+        assert relayed == [("child", run)]
+        return
+    assert relayed == [] and json.loads(capsys.readouterr().out)["result"] == "sealed reply"
+    scope["run_nonce"] = "d" * 32  # a later run of the parent does not own this child
+    assert cli.main(["wait", "child", "--run-nonce", run, "--reply"]) == 0
+    assert json.loads(capsys.readouterr().out)["result_unavailable"] == "parent_run_mismatch"
