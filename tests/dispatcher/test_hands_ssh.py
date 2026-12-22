@@ -197,6 +197,22 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     return PeerHost(tmp_path / "peer", monkeypatch)
 
 
+def test_a_check_loads_only_the_modules_it_needs(peer: PeerHost) -> None:
+    """#3233 (defect class: an import added for one verb is paid by every ``check``, which main sends for each placed
+    worker every few seconds): the whole forced command, as sshd starts it, loads no other part of the package."""
+    assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
+    request = json.dumps({"v": 1, "verb": "check", "h": H})
+    done = subprocess.run(
+        [sys.executable, "-I", "-X", "importtime", "-m", "lu_machinery.dispatcher.hands_serve", "--settings",
+         str(peer.settings_path)], env={**os.environ, "SSH_ORIGINAL_COMMAND": request}, capture_output=True, text=True,
+        check=True, timeout=60)
+    assert json.loads(done.stdout)["launches"]["1"]["loaded"] is True
+    loaded = {line.rpartition("|")[2].strip() for line in done.stderr.splitlines() if line.startswith("import time:")}
+    assert {name for name in loaded if name.startswith("lu_machinery.")} == {
+        "lu_machinery.common", "lu_machinery.common.json_depth", "lu_machinery.dispatcher",
+        "lu_machinery.dispatcher.placement_base"}
+
+
 @pytest.mark.parametrize("case", [
     "write", "read-only", "missing", "stale", "symlink", "wrong_version", "bad_link", "linked_scope", "linked_bin",
 ])
