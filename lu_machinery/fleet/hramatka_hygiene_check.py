@@ -45,14 +45,15 @@ from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import main_checkout_root, product_root
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.fleet import pr_identity
-from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos, resolve_active_fleet_repo
+from lu_machinery.orchestration.fleet_repos import (
+    FleetRepoError,
+    load_fleet_repos,
+    registered_repo,
+    resolve_active_fleet_repo,
+)
 from lu_machinery.orchestration.task_record_store import read_task_record
 
 POLICY_VERSION = "hramatka-hygiene-v1"
-
-PUBLIC_REPOSITORY = "learn-ukrainian/learn-ukrainian.github.io"
-PUBLIC_EPIC = 4542
-PRIVATE_BOARD = 349
 
 DEFAULT_HIGH_WATER_PERCENT = 95
 GH_TIMEOUT_SECONDS = 15.0
@@ -209,7 +210,7 @@ def _branch_has_open_pr(
     repo_root: Path,
     branch: str | None,
     *,
-    repo: str = PUBLIC_REPOSITORY,
+    repo: str | None = None,
     timeout: float = GH_TIMEOUT_SECONDS,
 ) -> bool:
     """Return True only when ``branch`` provably has an OPEN same-repo PR.
@@ -223,6 +224,11 @@ def _branch_has_open_pr(
     """
     if not branch:
         return False
+    if repo is None:
+        try:
+            repo = registered_repo("public", repos=load_fleet_repos()).github
+        except FleetRepoError:
+            return False
     has_open_pr, _error = pr_identity.probe_open_pr_for_branch(
         repo_root=repo_root,
         repo=repo,
@@ -379,10 +385,10 @@ def _receipt(
 
 def hygiene_check(
     *,
-    public_repo: str = PUBLIC_REPOSITORY,
-    public_epic: int = PUBLIC_EPIC,
+    public_repo: str | None = None,
+    public_epic: int | None = None,
     private_repo: str | None = None,
-    private_board: int = PRIVATE_BOARD,
+    private_board: int | None = None,
     high_water_percent: int = DEFAULT_HIGH_WATER_PERCENT,
     disk_path: Path | None = None,
     repo_root: Path | None = None,
@@ -395,7 +401,7 @@ def hygiene_check(
 
     Never raises once the product checkout is selected. A path left ``None`` defaults to the primary
     checkout of the product (``product_root()``), so ``ProductRootError`` is raised, before any check,
-    when none is configured.
+    when none is configured. A repository or tracker left ``None`` comes from the fleet registry.
     """
     reasons: list[str] = []
     disk_path = disk_path or main_checkout_root(product_root())
@@ -404,13 +410,33 @@ def hygiene_check(
     if reader is _gh_issue:
         reader = functools.partial(_gh_issue, cwd=repo_root)
 
+    try:
+        repos = load_fleet_repos()
+        if public_repo is None:
+            public_repo = registered_repo("public", repos=repos).github
+        if public_epic is None:
+            public_epic = registered_repo("public", repos=repos).tracker("hramatka_epic")
+        if private_board is None:
+            private_board = registered_repo("infra-private", repos=repos).tracker("hramatka_board")
+    except FleetRepoError as exc:
+        return _receipt(
+            status=Status.UNKNOWN,
+            epic_charter_ok=None,
+            queue_pointer_ok=None,
+            zombie_worktrees=[],
+            zombie_worktrees_detectable=False,
+            df=None,
+            reasons=[f"tracker is unavailable in the fleet registry: {exc}"],
+            high_water_percent=high_water_percent,
+        )
+
     # An explicit --private-repo is the one spelling the pointer may use.
     pointer_repos: tuple[str, ...] = () if private_repo is None else (private_repo,)
     if private_repo is None:
         try:
             # Read at the active slug. The stored pointer may also name the original repository
             # slug, which GitHub redirects after the transfer.
-            active = resolve_active_fleet_repo("infra-private", repos=load_fleet_repos())
+            active = resolve_active_fleet_repo("infra-private", repos=repos)
             private_repo = active.active_github
             pointer_repos = tuple(dict.fromkeys((active.active_github, active.repo.transfer_slugs[0])))
         except FleetRepoError:
@@ -491,10 +517,10 @@ def hygiene_check(
 
 def main(argv: list[str] | None = None, *, reader: IssueReader = _gh_issue) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--public-repo", default=PUBLIC_REPOSITORY, help="owner/name of the public repo")
-    parser.add_argument("--public-epic", type=int, default=PUBLIC_EPIC, help="public Hramatka epic issue number")
+    parser.add_argument("--public-repo", help="owner/name of the public repo (default: the public registry entry)")
+    parser.add_argument("--public-epic", type=int, help="public Hramatka epic issue number (default: its registry tracker)")
     parser.add_argument("--private-repo", help="owner/name of the private repo (default: the infra-private registry entry)")
-    parser.add_argument("--private-board", type=int, default=PRIVATE_BOARD, help="private priority-board issue number")
+    parser.add_argument("--private-board", type=int, help="private priority-board issue number (default: its registry tracker)")
     parser.add_argument(
         "--high-water-percent",
         type=int,

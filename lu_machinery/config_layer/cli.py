@@ -156,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Outputs: effective values with provenance or validation receipts on stdout.\n"
             "No state or configuration file is modified (read-only).\n"
             "Exit codes: 0 valid, 1 invalid override or trust error, 2 CLI syntax error.\n"
-            "Related: agentic-machinery/machinery#2358, docs/runbooks/runtime-config-layer.md."
+            "Related: machinery#2358, docs/runbooks/runtime-config-layer.md."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

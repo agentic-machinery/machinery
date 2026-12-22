@@ -20,6 +20,7 @@ from packaging.requirements import Requirement
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError
+from lu_machinery.orchestration.fleet_repos import learn_ukrainian_slug
 from lu_machinery.orchestration.worktree_artifacts import REGENERABLE_CACHE_DIRECTORIES
 
 DEPENDENCY_DIRECTORY = "node_modules"  # npm ci recreates dependencies from the tracked sibling package-lock.json.
@@ -80,11 +81,12 @@ def _release_is_recoverable(worktree: Path, stem: str, pointer: dict[str, Any]) 
     tag, url = pointer.get("release_tag"), pointer.get("asset_url")
     if not isinstance(tag, str) or not tag:
         return False
-    prefix = "https://github.com/learn-ukrainian/learn-ukrainian.github.io/releases/download/"
+    repository = learn_ukrainian_slug()
+    prefix = f"https://github.com/{repository}/releases/download/"
     if not isinstance(url, str) or not url.startswith(f"{prefix}{quote(tag, safe='')}/"):
         return False
     result = github_client.run(
-        ["gh", "api", f"repos/learn-ukrainian/learn-ukrainian.github.io/releases/tags/{quote(tag, safe='')}"],
+        ["gh", "api", f"repos/{repository}/releases/tags/{quote(tag, safe='')}"],
         cwd=worktree,
         check=True,
         capture_output=True,
@@ -154,7 +156,7 @@ def committed_release_pins(worktree: Path, tracked: set[str]) -> dict[str, tuple
             if not isinstance(pointer_data, dict):
                 continue
             if not str(pointer_data.get("asset_url", "")).startswith(
-                "https://github.com/learn-ukrainian/learn-ukrainian.github.io/releases/download/"
+                f"https://github.com/{learn_ukrainian_slug()}/releases/download/"
             ):
                 continue
             if not all(pointer_data.get(key) for key in ("release_tag", "gz_sha256", "gz_bytes")):

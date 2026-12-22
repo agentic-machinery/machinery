@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from lu_machinery import state_paths
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import product_root, state_root
+from lu_machinery.orchestration.fleet_repos import registered_repo
 from lu_machinery.review.verdict_parser import ACCEPTED_VERDICT_TOKENS, recognized_verdicts, unsupported_verdict_tokens
 from lu_machinery.secret_redactor import redact_text
 
@@ -153,7 +154,7 @@ def _write_review_deep_pr_prompt(pr_number: str, prompt_directory: Path, *, pr: 
     if pr is None:
         pr = _run_json_command(["gh", "pr", "view", pr_number, "--json", "title,files,url,headRefOid"])
     title = str(pr.get("title") or "").strip()
-    url = str(pr.get("url") or f"https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/{pr_number}")
+    url = str(pr.get("url") or f"https://github.com/{registered_repo().github}/pull/{pr_number}")
     head = str(pr.get("headRefOid") or "").strip()
     files = _serialize_files(pr.get("files"))
     prompt = prepend_read_only_contract(

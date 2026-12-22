@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -779,3 +781,127 @@ def test_parse_ascii_positive_int_refuses_values_longer_than_19_digits():
         assert fleet_repos.parse_ascii_positive_int("42\n") is None
     finally:
         sys.set_int_max_str_digits(prev_limit)
+
+
+@pytest.fixture
+def invented_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A consumer profile whose fleet registry holds invented repositories and trackers; returns its writer."""
+    rows = {
+        "public": {"github": "invented-org/site", "default": True, "trackers": {"hramatka_epic": 71}},
+        "infra-private": {"github": "invented-org/board", "trackers": {"hramatka_board": 72}},
+        "machinery": {"github": "invented-org/tools", "trackers": {"drift": 73}},
+        "kube-dojo": {"github": "invented-org/dojo"},
+    }
+
+    def write() -> None:
+        registry = {"repos": {key: {"local_name": key, "role": "public-labs", **row} for key, row in rows.items()}}
+        (tmp_path / "repos.yaml").write_text(json.dumps(registry), encoding="utf-8")
+        clear_repository_cache()
+
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({
+        "schema": "lu-machinery.profile", "version": 1, "profile_id": "invented", "github_slug": "invented-org/site",
+        "config": {"fleet_repos": "repos.yaml"},
+    }), encoding="utf-8")
+    monkeypatch.setenv("LU_PROFILE_PATH", str(profile))
+    write()
+    yield rows, write
+    clear_repository_cache()
+
+
+def _drift():
+    from lu_machinery.intake.drift import collect_drift
+
+    commands: list[list[str]] = []
+    result = collect_drift(
+        monitor_reader=lambda: None, alerts_reader=lambda: None, journal_reader=lambda _since: None,
+        gh_runner=lambda command: commands.append(list(command)) or [],
+    )
+    return result, " ".join(word for command in commands for word in command)
+
+
+def test_repositories_and_trackers_follow_the_registry_of_the_plane(invented_registry, monkeypatch):
+    """Defect class: code keeps its own copy of a slug or issue number after the registry changes."""
+    from lu_machinery.ci import ci_timings
+    from lu_machinery.fleet import hramatka_hygiene_check, hramatka_scope_gate
+    from lu_machinery.fleet_comms import github_pr_metrics
+    from lu_machinery.orchestration import merge_queue_keeper
+
+    rows, write = invented_registry
+    scope = hramatka_scope_gate._default_scope_gate()
+    assert (scope.public_repository, scope.public_epic, scope.private_board.display()) == (
+        "invented-org/site", 71, "invented-org/board#72")
+
+    reads: list[tuple[str, int]] = []
+
+    def reader(repo: str, number: int) -> dict[str, object]:
+        reads.append((repo, number))
+        raise hramatka_hygiene_check.GhUnavailable("stop after the first read")
+
+    here = Path(__file__).parent
+    paths = {"disk_path": here, "repo_root": here, "dispatch_worktrees_root": here}
+    hramatka_hygiene_check.hygiene_check(reader=reader, **paths)
+    assert reads == [("invented-org/site", 71)]
+
+    result, commands = _drift()
+    assert {item.link for item in result.items} == {"https://github.com/invented-org/tools/issues/73"}
+    assert all(f"invented-org/{name}" in commands for name in ("site", "tools", "dojo"))
+
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    monkeypatch.setattr(ci_timings.subprocess, "run", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no git")))
+    assert ci_timings.resolve_repository(None) == "invented-org/site"
+    assert merge_queue_keeper.build_parser().parse_args([]).repo == "invented-org/site"
+    calls: list[list[str]] = []
+    monkeypatch.setattr(github_pr_metrics.github_client, "run",
+                        lambda command, **_kw: calls.append(command) or subprocess.CompletedProcess(command, 0, "[]", ""))
+    github_pr_metrics.collect_github_pr_metrics()
+    assert "invented-org/site" in calls[0]
+
+    del rows["machinery"]["trackers"], rows["infra-private"]["trackers"], rows["kube-dojo"]
+    write()
+    with pytest.raises(FleetRepoError, match=r"repos\.infra-private\.trackers\.hramatka_board is missing"):
+        hramatka_scope_gate._default_scope_gate()
+    receipt = hramatka_hygiene_check.hygiene_check(reader=reader, **paths)
+    assert receipt["status"] == "unknown" and "hramatka_board is missing" in receipt["reasons"][0]
+    with pytest.raises(FleetRepoError, match=r"repos\.kube-dojo is missing"):
+        _drift()
+
+
+def test_the_pinned_product_identity_follows_only_the_installed_registry(invented_registry, tmp_path, monkeypatch):
+    """Defect class: a profile repoints the privacy, deletion or review rules of Learn Ukrainian at another repository."""
+    from lu_machinery.work.sources_public import public_repository_id
+
+    installed = yaml.safe_load(fleet_repos._PACKAGED_CONFIG_PATH.read_text(encoding="utf-8"))["repos"]["public"]["github"]
+    assert public_repository_id() == fleet_repos.learn_ukrainian_slug() == installed != "invented-org/site"
+
+    rows, write = invented_registry
+    monkeypatch.setattr(fleet_repos, "_PACKAGED_CONFIG_PATH", tmp_path / "repos.yaml")
+    assert public_repository_id() == "invented-org/site"
+    with pytest.raises(FleetRepoError, match="sources_server is required for Learn Ukrainian"):
+        load_fleet_repos(tmp_path / "repos.yaml")
+    del rows["public"]
+    write()
+    with pytest.raises(FleetRepoError, match=r"repos\.public\.github is unavailable"):
+        public_repository_id()
+
+
+@pytest.mark.parametrize("trackers", [[7], {"epic": 0}, {"epic": True}, {"epic": "7"}, {" ": 7}])
+def test_invalid_trackers_are_refused_by_the_loader_and_the_schema(tmp_path, trackers):
+    """Defect class: a malformed issue number passes validation and is read as another issue."""
+    from lu_machinery.config_layer import ConfigOverrideError, validate_config
+
+    data = {"version": 1, "repos": {"one": {
+        "github": "invented-org/one", "local_name": "one", "role": "public-labs", "default": True, "trackers": trackers}}}
+    path = tmp_path / "fleet_repos.yaml"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(FleetRepoError, match="trackers must map names to positive issue numbers"):
+        load_fleet_repos(path)
+    with pytest.raises(ConfigOverrideError, match="trackers"):
+        validate_config("fleet_repos.yaml", data, path)
+
+
+def test_the_packaged_hramatka_tracker_is_an_epic_of_its_stream():
+    """Defect class: the tracker and the stream registry name different epics, so the scope gate misroutes."""
+    config = fleet_repos._PACKAGED_CONFIG_PATH.parent
+    epics = yaml.safe_load((config / "issue_streams.yaml").read_text(encoding="utf-8"))["streams"]["hramatka"]["epics"]
+    assert load_fleet_repos(config / "fleet_repos.yaml")["public"].tracker("hramatka_epic") in epics

@@ -49,8 +49,7 @@
    "model_id": 1,
    "path": 4,
    "provider_account": 3,
-   "recipient_channel": 2,
-   "repository": 1
+   "recipient_channel": 2
   },
   "agents_extensions/shared/hooks/shell_redirects.py": {
    "limit": 2
@@ -356,8 +355,7 @@
   "lu_machinery/ai_agent_bridge/_dispatch_wrappers.py": {
    "interval_timeout": 5,
    "limit": 2,
-   "model_id": 1,
-   "repository": 1
+   "model_id": 1
   },
   "lu_machinery/ai_agent_bridge/_gemini_review.py": {
    "interval_timeout": 1,
@@ -519,8 +517,7 @@
   },
   "lu_machinery/api/epics_router.py": {
    "interval_timeout": 5,
-   "limit": 7,
-   "repository": 1
+   "limit": 7
   },
   "lu_machinery/api/fleet_router.py": {
    "interval_timeout": 9,
@@ -576,11 +573,10 @@
    "host_port": 1,
    "interval_timeout": 12,
    "limit": 8,
-   "repository": 1,
    "threshold": 1
   },
   "lu_machinery/api/milestones_router.py": {
-   "interval_timeout": 11,
+   "interval_timeout": 10,
    "limit": 7
   },
   "lu_machinery/api/model_stats_router.py": {
@@ -593,7 +589,6 @@
    "interval_timeout": 7,
    "limit": 5,
    "provider_account": 6,
-   "repository": 2,
    "threshold": 1
   },
   "lu_machinery/api/news_router.py": {
@@ -779,8 +774,7 @@
   },
   "lu_machinery/ci/check_issue_task_quality.py": {
    "interval_timeout": 4,
-   "limit": 3,
-   "repository": 2
+   "limit": 3
   },
   "lu_machinery/ci/check_large_files.py": {
    "interval_timeout": 3,
@@ -789,8 +783,7 @@
   "lu_machinery/ci/ci_timings.py": {
    "interval_timeout": 2,
    "limit": 7,
-   "path": 1,
-   "repository": 1
+   "path": 1
   },
   "lu_machinery/ci/comment_issue_task_quality.py": {
    "limit": 1
@@ -798,8 +791,7 @@
   "lu_machinery/ci/component_shadow.py": {
    "interval_timeout": 6,
    "limit": 9,
-   "model_id": 1,
-   "repository": 1
+   "model_id": 1
   },
   "lu_machinery/ci/components.py": {
    "interval_timeout": 11,
@@ -942,9 +934,6 @@
   "lu_machinery/common/profile.py": {
    "limit": 3
   },
-  "lu_machinery/common/repo_root.py": {
-   "repository": 1
-  },
   "lu_machinery/common/schema_check.py": {
    "limit": 2
   },
@@ -973,9 +962,6 @@
   "lu_machinery/config_layer/agent_defaults.py": {
    "model_id": 2
   },
-  "lu_machinery/config_layer/cli.py": {
-   "repository": 1
-  },
   "lu_machinery/config_layer/loader.py": {
    "limit": 2
   },
@@ -999,8 +985,7 @@
    "interval_timeout": 8,
    "limit": 6,
    "path": 7,
-   "provider_account": 3,
-   "repository": 1
+   "provider_account": 3
   },
   "lu_machinery/control_plane/health.py": {
    "limit": 1
@@ -1274,13 +1259,11 @@
   "lu_machinery/fleet/hramatka_hygiene_check.py": {
    "interval_timeout": 2,
    "limit": 1,
-   "repository": 3,
    "threshold": 1
   },
   "lu_machinery/fleet/hramatka_scope_gate.py": {
    "interval_timeout": 1,
-   "limit": 1,
-   "repository": 3
+   "limit": 1
   },
   "lu_machinery/fleet/idle_settle.py": {
    "limit": 2
@@ -1311,8 +1294,7 @@
   },
   "lu_machinery/fleet/regenerable_output.py": {
    "interval_timeout": 8,
-   "limit": 4,
-   "repository": 3
+   "limit": 4
   },
   "lu_machinery/fleet/reset_reserve.py": {
    "interval_timeout": 2,
@@ -1359,8 +1341,7 @@
    "host_port": 2,
    "interval_timeout": 8,
    "limit": 14,
-   "recipient_channel": 3,
-   "repository": 1
+   "recipient_channel": 3
   },
   "lu_machinery/fleet_comms/cold_start_board.py": {
    "host_port": 1,
@@ -1393,8 +1374,7 @@
   },
   "lu_machinery/fleet_comms/github_pr_metrics.py": {
    "interval_timeout": 1,
-   "limit": 4,
-   "repository": 1
+   "limit": 4
   },
   "lu_machinery/fleet_comms/message_plane.py": {
    "interval_timeout": 1,
@@ -1488,8 +1468,7 @@
   },
   "lu_machinery/hygiene/check_primary_integrity.py": {
    "interval_timeout": 1,
-   "limit": 2,
-   "repository": 1
+   "limit": 2
   },
   "lu_machinery/hygiene/check_tmp_usability.py": {
    "limit": 1,
@@ -1545,8 +1524,7 @@
   },
   "lu_machinery/hygiene/remote_branch_cleanup.py": {
    "interval_timeout": 3,
-   "limit": 2,
-   "repository": 2
+   "limit": 2
   },
   "lu_machinery/hygiene/retention_engine.py": {
    "interval_timeout": 4,
@@ -1582,8 +1560,7 @@
   "lu_machinery/intake/drift.py": {
    "host_port": 4,
    "interval_timeout": 8,
-   "limit": 5,
-   "repository": 15
+   "limit": 5
   },
   "lu_machinery/intake/http_safe.py": {
    "host_port": 2,
@@ -1656,7 +1633,7 @@
    "effort": 5,
    "interval_timeout": 12,
    "limit": 1,
-   "model_id": 26,
+   "model_id": 16,
    "provider_account": 2
   },
   "lu_machinery/lib/lu-start-cto.workspace.sh": {
@@ -1882,8 +1859,7 @@
   },
   "lu_machinery/orchestration/fleet_repos.py": {
    "interval_timeout": 1,
-   "limit": 2,
-   "repository": 1
+   "limit": 2
   },
   "lu_machinery/orchestration/handoff_ready.py": {
    "host_port": 1,
@@ -1935,7 +1911,6 @@
   "lu_machinery/orchestration/merge_queue_keeper.py": {
    "interval_timeout": 26,
    "limit": 10,
-   "repository": 1,
    "threshold": 1
   },
   "lu_machinery/orchestration/observer_heartbeat.py": {
@@ -2154,8 +2129,7 @@
   },
   "lu_machinery/publish/github.py": {
    "interval_timeout": 51,
-   "limit": 46,
-   "repository": 3
+   "limit": 46
   },
   "lu_machinery/publish/merge_guard.py": {
    "interval_timeout": 1,
@@ -2258,8 +2232,7 @@
   "lu_machinery/review/record_cf_verdict.py": {
    "interval_timeout": 14,
    "limit": 6,
-   "model_id": 1,
-   "repository": 2
+   "model_id": 1
   },
   "lu_machinery/review/render_contract.py": {
    "limit": 1
@@ -2329,8 +2302,7 @@
    "limit": 9
   },
   "lu_machinery/session_canary/claude_lane.py": {
-   "limit": 2,
-   "model_id": 1
+   "limit": 2
   },
   "lu_machinery/session_canary/codex_lane.py": {
    "limit": 3,
@@ -2441,17 +2413,14 @@
    "interval_timeout": 1
   },
   "lu_machinery/start-claude-cto.sh": {
-   "effort": 2,
-   "model_id": 2
+   "effort": 2
   },
   "lu_machinery/start-codex-cto.sh": {
    "interval_timeout": 1
   },
   "lu_machinery/start-kube-dojo-driver.sh": {
    "effort": 1,
-   "model_id": 1,
-   "recipient_channel": 1,
-   "repository": 1
+   "recipient_channel": 1
   },
   "lu_machinery/storage/artifacts.py": {
    "interval_timeout": 8,
@@ -2543,8 +2512,7 @@
    "limit": 3
   },
   "lu_machinery/work/sources_public.py": {
-   "limit": 2,
-   "repository": 1
+   "limit": 2
   },
   "lu_machinery/wt.sh": {
    "host_port": 1,

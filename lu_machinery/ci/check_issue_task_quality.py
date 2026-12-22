@@ -825,8 +825,8 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--body", type=str, help="Inline markdown body")
     parser.add_argument(
         "--repo",
-        default="learn-ukrainian/learn-ukrainian.github.io",
-        help="owner/repo for --issue (default: learn-ukrainian/learn-ukrainian.github.io); other pinned checkouts may use this CLI",
+        default=fleet_repos.registered_repo().github,
+        help="owner/repo for --issue (default: %(default)s); other pinned checkouts may use this CLI",
     )
     parser.add_argument(
         "--trivial",

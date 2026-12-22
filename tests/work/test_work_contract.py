@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from lu_machinery.work.sources_public import (
-    DEFAULT_PUBLIC_REPOSITORY,
     SectionResult,
     admit_public_repository_id,
     fetch_fleet_reviews,
@@ -14,7 +13,7 @@ from lu_machinery.work.sources_public import (
 
 pytestmark = pytest.mark.usefixtures("monitor_roots")
 
-REPO = DEFAULT_PUBLIC_REPOSITORY
+REPO = public_repository_id()
 
 
 def test_public_repository_identity_ignores_env_override(monkeypatch):

@@ -23,6 +23,7 @@ from lu_machinery.api.occupancy_sanitize import opaque_host_id, safe_field
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import cache_get_or_compute_async, cache_retain, ctx_scoped_ttl_key
 from lu_machinery.orchestration import issue_stream_audit as audit
+from lu_machinery.orchestration.fleet_repos import registered_repo
 from lu_machinery.session_streams.inventory import resolve_streams_yaml, streams_yaml_sha256
 from lu_machinery.session_streams.model import (
     EntryRef,
@@ -816,6 +817,7 @@ async def remote_epics_graph(
 
         epics_nodes: list[dict[str, Any]] = []
         issues_by_epic: dict[str, Any] = {}
+        repository = registered_repo().github
 
         for stream_id, spec in streams_data.items():
             if not isinstance(spec, dict):
@@ -886,7 +888,7 @@ async def remote_epics_graph(
                                 "number": n,
                                 "title": " ".join(str(open_issue_titles.get(str(n)) or f"Issue #{n}").split()),
                                 "state": "open",
-                                "url": f"https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/{n}",
+                                "url": f"https://github.com/{repository}/issues/{n}",
                             }
                             for n in capped_items
                         ],
