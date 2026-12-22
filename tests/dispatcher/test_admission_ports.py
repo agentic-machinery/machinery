@@ -660,13 +660,15 @@ def test_dispatch_admits_haiku_for_typed_helper_work_only(headroom_box, monkeypa
     pytest.param("claude-sonnet-5-6", ("--review-profile", "code", "--risk", "low"), "holds no review", id="review"),
     pytest.param("claude-sonnet-5-6", (*_HELPER_WRITE, "--research-task-family", "routine_mechanical"),
                  "MECHANICAL_TASK_REFUSED", id="helper-family"),
-    pytest.param("claude-sonnet-5-6", (*_BOUNDED_BRIEF, "--owned-path", "lu_machinery/dispatcher/cli.py"),
+    pytest.param("claude-sonnet-5-6", (*_BOUNDED_BRIEF, "--owned-path", "start-claude.sh"),
                  "security-sensitive", id="security-code"),
-    pytest.param("claude-sonnet-5-6", (*_BOUNDED_BRIEF, "--language-lane"), "REFUSED", id="ukrainian"),
+    pytest.param("claude-sonnet-5-6", (*_BOUNDED_BRIEF, "--research-track", "l2-uk-en"),
+                 "Ukrainian", id="ukrainian"),
 ])
 def test_dispatch_admits_sonnet_for_bounded_work_only(headroom_box, monkeypatch, capsys, model, flags, refusal):
     """Defect class (#3160): Sonnet 5.6 runs work outside a bounded brief, or Sonnet 5.5 runs at all."""
-    _helper_repo(headroom_box, monkeypatch)
+    repo = _helper_repo(headroom_box, monkeypatch)
+    (repo / "start-claude.sh").write_text("true\n")  # an owned path must exist
     result = headroom_box.dispatch(*flags, "--dry-run", agent="claude", model=model)
     output = capsys.readouterr()
     assert result == (0 if refusal is None else 2), output.err
