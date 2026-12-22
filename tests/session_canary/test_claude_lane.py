@@ -112,8 +112,10 @@ def test_native_compact_requires_model_even_when_startup_omits_it(launch, tmp_pa
 
 
 @pytest.mark.parametrize("model", ("claude-opus-5", "claude-haiku-5-5", "claude-unknown-9", "gpt-6.2-sol"))
-def test_compact_refuses_a_model_the_catalog_gives_no_seat(launch, monkeypatch, model):
-    """A retired, helper, unknown or other-family model keeps the seat when the check trusts the launch value alone."""
+def test_compact_refuses_a_model_the_catalog_gives_no_seat(launch, tmp_path, monkeypatch, model):
+    """A retired, helper, unknown or other-family model keeps the seat when launch, record and event only agree."""
+    record = tmp_path / ".agent/sessions" / f"{launch.sid}.json"
+    record.write_text(json.dumps({**json.loads(record.read_text()), "observed_model_id": model}))
     monkeypatch.setenv("LEARN_UKRAINIAN_REQUESTED_MODEL_ID", model)
     launch.payload["model"] = model
     with pytest.raises(ValueError, match="unverified_model"):
