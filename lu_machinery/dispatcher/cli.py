@@ -300,6 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-admission", metavar="REASON",
         help="Override host admission with a recorded non-empty reason. Disk and subscription meter limits still apply.",
     )
+    # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
+    dispatch.add_argument(
+        "--no-queue", action="store_true", default=argparse.SUPPRESS,
+        help="Refuse at once when the host is full or an earlier start waits, instead of waiting in the queue; for a "
+             "caller whose start is worthless later (default: wait)",
+    )
     dispatch.add_argument(
         "--task-card", metavar="CARD",
         help="Task card, e.g. '#583', owner/name#583 or a card file. Each '## Dependencies' line must "
@@ -1032,11 +1038,6 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             raise ValueError("expected_head_conflict: --expected-head cannot be combined with --cwd or --pinned-head")
     task_id = args.task_id or uuid.uuid4().hex
     path = store.record_path(task_id)
-    # Never waiting: an orchestrator turn (its launcher retries) and a start with --expected-head (the release-pause
-    # resume, which reads the started task's record at once and would cancel a queued one as unproven).
-    if (submission is not None and orchestrator is None and expected_head is None
-            and not (args.dry_run or args.print_advisory_binding)):
-        submission.bind(args, agent, task_id, prompt)
     if verified_task_inputs and any(item.source_task_id == task_id for item in verified_task_inputs):
         raise ValueError(f"{task_inputs.REFUSAL_PREFIX}: source_and_target_same_task")
     args.owned_path = list(dict.fromkeys(args.owned_path))
@@ -1111,6 +1112,11 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if args.print_advisory_binding and (not args.task_id or source == "-"):
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
     repo, info = target or git.resolve_repo(args.repo)
+    # Never waiting: an orchestrator turn (its launcher retries) and a start with --expected-head (the release-pause
+    # resume, which reads the started task's record at once and would cancel a queued one as unproven).
+    if (submission is not None and orchestrator is None and expected_head is None
+            and not (args.dry_run or args.print_advisory_binding)):
+        submission.bind(args, agent, info["key"], task_id, brief.encode())
     raw_owned_paths = list(args.owned_path or ())
     if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
         raise ValueError("external repository writes require --owned-path")
@@ -1362,7 +1368,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         gate_fields.update(owned_path_overlap=overlap, owned_path_overlap_not_checked=not_checked)
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
         if submission is not None:
-            submission.arrive(args, agent, placement_decision.server if placement_decision is not None else placement.MAIN)
+            submission.arrive(args, agent, placement_decision)
         host_admission.precheck(
             args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
         )
@@ -1806,7 +1812,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        queued = {} if submission is None or submission.run_nonce is None else {"run_nonce": submission.run_nonce}
+        queued = {} if submission is None else {"gate": submission.publishing(args, str(gate_fields["server"]))}
+        if submission is not None and submission.run_nonce is not None:
+            queued["run_nonce"] = submission.run_nonce
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
         # A turn's run nonce exists before its lease is claimed, which names it; the hold, record and scope keep it.
         turn = {} if orchestrator is None else {"run_nonce": turn_run_nonce, "turn_ttl_s": turn_ttl_s}

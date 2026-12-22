@@ -1206,7 +1206,8 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 @contextlib.contextmanager
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
-            placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None):
+            placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
+            gate: contextlib.AbstractContextManager[None] | None = None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1219,7 +1220,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     that record or with this run's unclaimed hold read back, releases the lease here. So does one whose launch was
     refused before any of its processes started (``launch["refused_before_start"]``) when this run's record reads
     back as that failed, pid-less launch holding this lease (C-6991). Otherwise only the turn's settlement does. ``linkage`` (the parent fields of a task dispatched from inside another run) is in the hold
-    before anything spawns.
+    before anything spawns. ``gate`` (``queue.Submission.publishing``) is held, outermost, only while the hold is
+    decided and published.
     """
     from lu_machinery.orchestration import task_record_store
 
@@ -1238,7 +1240,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         locked = None
         locked_eval = None
         try:
-            with _capacity_lock(placed) as capacity_pool:
+            with gate or contextlib.nullcontext(), _capacity_lock(placed) as capacity_pool:
                 sampled_ns = time.monotonic_ns()
                 is_review = bool(review) and mode == "read-only" and orchestrator is None
                 check_turn_child_cap(

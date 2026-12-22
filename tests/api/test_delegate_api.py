@@ -403,7 +403,8 @@ def test_starts_waiting_for_capacity_are_listed_for_local_reads_only(tmp_path, m
     (tasks / "admission-queue").mkdir()
     ticket = {
         "file": "a.json", "task_id": "private-waiting", "run_nonce": "n", "agent": "codex", "model": "gpt-6.2-sol",
-        "mode": "workspace-write", "repo": "private", "server": None, "submitter": "private-parent", "brief_sha256": "0" * 64,
+        "mode": "workspace-write", "repo": "private", "server": None, "servers": ["main"], "submitter": "private-parent",
+        "brief_sha256": "0" * 64,
         "queued_at": "2026-12-22T14:00:00+00:00", "order": time.time_ns() - 300 * 10**9, "tries": 2, "write": True,
         "review": False, "host_full": True, "limits": ["load", "/private/path"], "pid": 0, "process_start": None,
     }
