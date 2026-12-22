@@ -1362,8 +1362,7 @@ def _placed_projects(repo: Path, worktree: Path, trusted: Path | None) -> Iterat
 def check_placed(repo: Path, worktree: Path, trusted: Path | None = None) -> None:
     """Refuse what ``provision_placed`` would refuse for a fresh checkout, without installing anything.
     ``worktree`` needs only the checkout's npm manifests and locks."""
-    for _ in _placed_projects(repo, worktree, trusted):
-        pass
+    list(_placed_projects(repo, worktree, trusted))  # each step of the iterator is one project's check
 
 
 def _install_trusted(store: Path, trusted: Path, relative: Path, target: Path) -> Path:
@@ -1394,8 +1393,7 @@ def provision_placed(repo: Path, worktree: Path, trusted: Path | None = None) ->
         if primary is not None:
             modules = primary / "node_modules"
             facts["inventory"] = _sha256(modules / ".package-lock.json")
-        else:
-            assert trusted is not None  # _placed_projects names no primary only with these
+        elif trusted is not None:
             relative = project.relative_to(worktree)
             facts["trusted"] = {name: _sha256(trusted / relative / name) for name in INSTALL_INPUTS
                                 if (trusted / relative / name).is_file()}

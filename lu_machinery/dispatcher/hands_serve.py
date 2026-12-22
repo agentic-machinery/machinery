@@ -77,8 +77,6 @@ _UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
 _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
 _LOCK_POLL_S = 0.05
 _PROBE_STALE_S = 3600.0
-# The refresh of main must leave ``can_run``'s unit time for its checks.
-_MAIN_FETCH_TIMEOUT_S = 20.0
 # Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
 _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
 
@@ -903,12 +901,13 @@ class Host:
     def _refresh_main(self, primary: Path, origin: str) -> str | None:
         """The origin's main commit, with ``refs/remotes/origin/main`` moved to it: nothing else updates this clone.
 
-        When the origin does not answer in time, the main commit fetched last stays the trusted one."""
+        When the origin does not answer in time, the main commit fetched last stays the trusted one. The fetch may
+        take a third of ``can_run``'s unit time, which leaves the rest for its checks."""
         ref, timeout = "refs/remotes/origin/main", self.settings.git_timeout_s
         tips: list[str] = []
         try:
             if _fetch_commits(primary, origin, ["+refs/heads/main:refs/heads/main"],
-                              min(timeout, _MAIN_FETCH_TIMEOUT_S), tips=tips) == "fetched" and tips:
+                              min(timeout, self.settings.systemd_timeout_s / 3), tips=tips) == "fetched" and tips:
                 _git(primary, "update-ref", ref, tips[0], timeout=timeout)
             done = _git(primary, "rev-parse", "--verify", f"{ref}^{{commit}}", timeout=timeout)
         except NoAnswer:
@@ -1216,7 +1215,7 @@ def _export_manifests(primary: Path, head: str, target: Path, *, vendored: bool 
     if vendored:
         locks = [(oid, name) for _, kind, oid, name in records if kind == "blob" and name.split("/")[-1] == "package-lock.json"]
         for (_, name), data in zip(locks, write_boundary._cat_blobs(primary, [oid for oid, _ in locks], refusal), strict=True):
-            packages = json_depth.loads(data, max_depth=512)["packages"]
+            packages = json_depth.loads(data, max_depth=json_depth.MAX_DEPTH_CEILING)["packages"]
             archives |= {os.path.normpath(Path(name).parent / entry["resolved"].removeprefix("file:"))
                          for entry in packages.values() if str(entry.get("resolved", "")).startswith("file:")}
     entries: list[tuple[bool, str, str]] = []

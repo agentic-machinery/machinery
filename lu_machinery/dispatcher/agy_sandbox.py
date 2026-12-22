@@ -121,6 +121,7 @@ _SOURCES_PHASE = {"initialize": "initialize", "notifications/initialized": "init
 _MAX_LINE = 8 << 20
 _CANARY_TIMEOUT = 60
 _GIT_TIMEOUT = 120
+_UV_SYNC_TIMEOUT = 180
 # Explicit inputs stay outside the worktree. Each one is one read-only file bind, not a directory.
 INPUT_MOUNT = "/agy-inputs"
 MAX_INPUTS = 8
@@ -2233,7 +2234,7 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
              "--python", str(Path(sys.executable).resolve(strict=True))],
             executable=uv, cwd=project,
             env={"HOME": str(Path.home()), "PATH": os.defpath, "UV_PROJECT_ENVIRONMENT": str(project / ".venv")},
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=180, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=_UV_SYNC_TIMEOUT, check=False,
         )
         if result.returncode == 0:
             break
@@ -2289,7 +2290,7 @@ def provision_primary_venv(repository: Path) -> None:
                 # Fixed argv lists for a trusted uv; no shell.
                 if all(subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                         argv, executable=uv, cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                        timeout=180, check=False).returncode == 0 for argv in commands):
+                        timeout=_UV_SYNC_TIMEOUT, check=False).returncode == 0 for argv in commands):
                     os.rename(target, local)
                     return
     raise Refused("review_test_environment_unavailable: locked uv sync failed")
