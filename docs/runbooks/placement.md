@@ -212,8 +212,9 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   It passes over a server that an earlier start waits for.
 - **Following it:** `dispatch status`, `wait` and `cancel` accept the task id while it is queued. The Monitor's
   Fleet page and the `queued` field of `/api/delegate/active` list position, age and limit, for local reads only.
-- **Cancelling late:** while the worktree is being made, `cancel` marks the ticket and the start ends before its worker
-  runs. Its record is then `failed` with "cancelled while queued", because the tree still needs its cleanup.
+- **Cancelling late:** while the worktree is being made, `cancel` marks the ticket (`"cancelling": true`) and the
+  start ends before its worker runs; `wait` then reports the end. If a tree was made, that record is `failed` with
+  "cancelled while queued", because the tree still needs its cleanup.
 - **At once or not at all:** `--no-queue` and `--force-admission` refuse instead of waiting, also while the same job is
   queued: cancel that one first. `--no-queue` still respects the order. Account watch uses it, because its start is
   worthless after the allowance resets.
@@ -221,7 +222,7 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
 One small process per queued start holds the command, brief and environment in memory; the ticket in
 `admission-queue/` under the task store holds neither the brief nor any environment value. The process tries again
 every `min_meter_launch_interval_s` seconds, or `max_sample_age_s` of memory pressure if that is longer
-(`admission_limits.json`). If a reboot or a kill ends it, the next submission
-of any job, or a `status` or `wait` for that task, records the start as failed with `queue_waiter_lost`; dispatch it again. While the task store cannot be written, the
-ticket stays and the next look tries again.
+(`admission_limits.json`). If a reboot or a kill ends it, the next submission of any job, or a `status` or `wait`
+for that task, records the start as failed with `queue_waiter_lost`; dispatch it again. While the task store cannot
+be written, the ticket stays and the next look tries again.
 A start queued by an orchestrator turn that ends first is recorded as failed with `orchestrator_parent_not_running`.

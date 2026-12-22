@@ -225,13 +225,12 @@ def cancel(task_id: str, run_nonce: str | None = None) -> dict[str, Any] | None:
         if ticket is None or ticket.get("launching"):  # from here on it is a task with a worker to stop
             return None
         if starting := _started(ticket):  # its tree is being made: that try looks before it starts a worker
-            _save({**ticket, "cancelling": True})
+            ticket["cancelling"] = True
+            _save(ticket)
         else:
             _settle(ticket, "cancelled", _CANCELLED)
     if starting:
-        from lu_machinery.dispatcher import worker
-
-        return worker.wait(task_id, ticket["run_nonce"], timeout=10, poll_interval=0.05)[0]
+        return view(ticket)
     record = store.read(task_id, ticket["run_nonce"])
     return record if record is not None and record["status"] == "cancelled" else None
 

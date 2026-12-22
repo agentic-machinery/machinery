@@ -402,7 +402,6 @@ def test_a_cancel_while_the_tree_is_made_stops_the_start_before_its_worker(waiti
     """Defect class: cancel is refused between the reservation and the worker, and the job runs after it."""
     ticket = _submit("job", refusal=_refusal()).ticket
     submission = _retry(monkeypatch, ticket)
-    monkeypatch.setattr(worker, "wait", lambda task_id, nonce, **_k: (queue.find(task_id, nonce), 124))
     assert queue.cancel("job")["cancelling"] is True
     with pytest.raises(ValueError, match="cancelled while queued"):
         submission.launching()
