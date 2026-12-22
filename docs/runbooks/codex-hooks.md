@@ -67,12 +67,15 @@ Re-verified against the current OpenAI Codex Hooks reference on 2026-07-26:
   present in `tool_input.workdir` or `tool_input.cwd`.
 
 The Codex manifest therefore sends each tool event through one tracked,
-deterministic entry point:
-`lu_machinery/agent_runtime/codex_hook_entry.sh`. The Bash-command venv guard has
-its own 3-second fail-closed deadline. `PreToolUse` local policy checks then run
-sequentially with their former 3–5 second individual deadlines. The two
-independent, network-backed merge guards run concurrently with separate
-20-second aggregate deadlines, and their results are emitted in a fixed order.
+deterministic entry point. For `PreToolUse` that is the native hook entry, which runs
+`codex_hook_policy.py` itself. In the CTO seat, and for the other events, it is
+`lu_machinery/agent_runtime/codex_hook_entry.sh`; for `PreToolUse` the shell entry adds
+the seat's identity check and then starts the same policy. The policy runs the venv
+guard, the local guards and the two merge guards in order in its own process
+([`guard_runner.py`](../../lu_machinery/agent_runtime/guard_runner.py)), each with its
+own 3–5 second fail-closed deadline; the merge guards share 20 seconds. Only when the
+event text contains `merge` do the two network-backed merge guards run as concurrent
+processes with separate 20-second deadlines. Results are emitted in a fixed order.
 `PostToolUse` telemetry, pytest stamping and, for `Bash`, the primary-checkout
 dirt audit run sequentially (the audit's pre-call snapshot runs in the
 `PreToolUse` policy only after every guard allowed the call; see
@@ -80,8 +83,7 @@ dirt audit run sequentially (the audit's pre-call snapshot runs in the
 prior seven-process Bash fan-out and the unsupported failure-event duplicate
 without letting one slow merge guard starve the other.
 
-`codex_hook_policy.py` converts an individual guard timeout into exit code `2`
-with a concrete reason. Per the Codex `PreToolUse` contract, exit `2` blocks the
+An overdue guard ends the policy with exit code `2` and a concrete reason. Per the Codex `PreToolUse` contract, exit `2` blocks the
 tool call; a timeout therefore fails closed. The entry also fails closed for
 `PreToolUse` when the policy cannot start, import or finish: it preserves allow
 (exit `0`, no stdout) and deny (exit `2`, stdout forwarded), and converts every
