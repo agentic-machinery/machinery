@@ -93,6 +93,26 @@ def test_register_confirms_branch_and_head_and_a_malformed_registry_is_refused(s
         raise AssertionError("a malformed registry must be refused")
 
 
+def test_a_clone_without_the_ignored_registry_directory_gets_an_empty_registry(tmp_path):
+    """Defect class (#3193): a new clone has no ignored runtime state, so every dispatch into it was refused.
+
+    Only a registry that does not exist is made: a broken one is still an unknown to resolve."""
+    from lu_machinery.dispatcher import git
+
+    registry, tree = tmp_path / REGISTRY, tmp_path / "tree"
+    assert git.archive_worktree(registry, tree, "gone") is False
+    assert not registry.exists()  # nothing to record, so nothing is made
+    git.register_worktree(registry, tree, agent="claude", task_id="first", initiator=None, purpose="p", branch="b",
+                          sha="0" * 40)
+    data = json.loads(registry.read_text())
+    assert (data["worktrees"][str(tree)]["state"], data["artifacts"]) == ("active", {})
+    registry.unlink()
+    registry.symlink_to("missing.json")
+    with pytest.raises(FileNotFoundError):
+        git.archive_worktree(registry, tree, "gone")
+    assert registry.is_symlink()
+
+
 def test_a_creation_that_fails_after_git_made_the_tree_leaves_the_record_active(sandbox, monkeypatch):
     from lu_machinery.dispatcher import git
 

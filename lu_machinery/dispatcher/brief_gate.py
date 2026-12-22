@@ -6,14 +6,16 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import unicodedata
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.safe_open import safe_open_below
-from lu_machinery.config_layer import ConfigLayerError, load_config_data
+from lu_machinery.config_layer import ConfigLayerError, load_config, load_config_data
 from lu_machinery.dispatcher import git
 from lu_machinery.guardrails.delegate_ownership import owned_path_matcher, sanitize_for_display
 from lu_machinery.review.model_catalog import REVIEW_SELECTION_PROFILES, VALID_RISKS
@@ -261,6 +263,23 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
     return result
 
 
+def _warn_broad_scope(repo: Path, sha: str, directories: list[str]) -> None:
+    """Say when the owned directories hold far more files than one small PR changes. Never refuses."""
+    try:
+        budget = load_config("review_size_budget.yaml").data
+        rows = git._verification_git(repo, "--literal-pathspecs", "ls-tree", "-rz", "--name-only", "--full-tree", sha,
+                                     "--", *directories, strip=False)
+    except (ConfigLayerError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"dispatcher: owned-path breadth not checked ({type(exc).__name__})", file=sys.stderr)
+        return
+    files = [path for path in rows.split("\0")
+             if path and not any(fnmatchcase(path, pattern) for pattern in budget["exclude"])]
+    if len(files) > budget["warn_owned_files"]:
+        print(f"dispatcher: broad brief: its owned directories hold {len(files)} files (warn above "
+              f"{budget['warn_owned_files']}). Own the files the outcome changes, or split it into several briefs: "
+              f"{sanitize_for_display(', '.join(directories))}", file=sys.stderr)
+
+
 def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
     """Inspect the planned start commit, including ancestors of files that do not exist yet."""
     owned = {path.removesuffix("/") for path in args.owned_path if _literal(path.removesuffix("/"))}
@@ -297,6 +316,8 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
         result.refuse("brief_base_unreadable", "cannot inspect the planned Git tree")
         return
     modes = {row.split("\t", 1)[1]: row.split(" ", 1)[0] for row in rows.split("\0") if row}
+    if directories := sorted(path for path in owned if modes.get(path) == "040000"):
+        _warn_broad_scope(repo, sha, directories)
     if getattr(args, "rules", None) == "short":
         # A literal ownership claim also covers descendants. Even a name ending in .py can be a tree.
         from lu_machinery.dispatcher.store import RefusalError, RefusalReason

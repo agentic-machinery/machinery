@@ -60,6 +60,12 @@ If the operator would not miss it, do not dispatch it. A simple manual procedure
    in a [test-prune category](../../test-prune/references/categories.md). Cite the test and the missing class or
    the category slug, with the covering test, `git grep` or quoted line that shows it. The author names the
    class, rewrites the test or drops it; it is never carried. Untouched tests are out of scope.
+7. **Size finding `split`** (round 1). Judge the PR's size from its `PR size` CI annotation, whose limits are in
+   `lu_machinery/config/review_size_budget.yaml`. Above `block_code_lines`, a PR whose `Size justification` is
+   missing or does not show one self-contained change gets a New P1 titled `split`. Its trigger: the PR author
+   (`actor`), this PR (`entry_point`), its diff (`producer`), and a change no single round can read fully
+   (`consequence`). `smallest_fix` names the parts to land separately. Between `warn_code_lines` and that limit
+   it is a P3 note. Learner content never counts: a lesson is one self-contained change of any length.
 
 **What blocks and what carries** (code and infra, every round):
 

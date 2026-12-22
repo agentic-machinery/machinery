@@ -53,6 +53,22 @@ def evaluate(tree, text, *paths):
     return report.refusals
 
 
+@pytest.mark.parametrize(("directory", "count", "warned"), [
+    ("src/wide", 41, True), ("src/wide", 40, False), ("curriculum/a1", 41, False),
+])
+def test_owned_directory_far_wider_than_a_small_pr_warns_without_refusing(tree, capsys, directory, count, warned):
+    """Defect: a brief that owns a whole package looks as narrow as one that owns its files, or a lesson
+    directory or the warning itself blocks a dispatch."""
+    repo, _ = tree
+    (repo / directory).mkdir(parents=True)
+    for number in range(count):
+        (repo / directory / f"part_{number}.txt").touch()
+    run_git(repo, "add", ".")
+    run_git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "wide")
+    assert evaluate((repo, run_git(repo, "rev-parse", "HEAD")), BRIEF, directory) == []
+    assert ("broad brief" in capsys.readouterr().err) is warned
+
+
 def test_missing_owned_path_at_exact_start_ignores_untracked_checkout_files(tree):
     (tree[0] / "missing.py").touch()
     assert [code for code, _ in evaluate(tree, BRIEF, "missing.py")] == ["brief_path_missing"]
