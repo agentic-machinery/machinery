@@ -218,11 +218,15 @@ def _rendered(inline: Token) -> str:
                    if child.type in {"text", "code_inline", "image", "softbreak", "hardbreak"})
 
 
+def _is_comment(html: str) -> bool:
+    return html.startswith("<!--") and html.endswith("-->") and html.count("-->") == 1
+
+
 def derive_delivery(card_text: str) -> tuple[str, str] | None:
     """``(delivery, terminal goal)`` from a card's only ``Terminal goal`` section; None unless it is unambiguous.
 
     One heading of the whole card may mention a terminal goal, quoted ones included. It must stand at the top level
-    and hold one paragraph, or a list of one item, that names a known goal. A card with a raw HTML heading gives none.
+    and hold one source line, plain or as a list of one item, that names a known goal. A card with a raw HTML heading gives none.
     """
     from markdown_it import MarkdownIt
 
@@ -238,13 +242,15 @@ def derive_delivery(card_text: str) -> tuple[str, str] | None:
     if tokens[start].level != 0 or _words(_rendered(tokens[start + 1])) != "terminal goal":
         return None
     section = list(takewhile(lambda token: token.type != "heading_open", tokens[start + 3:]))
-    blocks = [token for token in section if not re.fullmatch(r"\s*(?:<!--.*?-->\s*)+", token.content, re.DOTALL)
-              or token.type != "html_block"]
+    blocks = [token for token in section if token.type != "html_block" or not _is_comment(token.content.strip())]
     if [token.type for token in blocks if "list" not in token.type] != ["paragraph_open", "inline", "paragraph_close"]:
         return None
     if sum(token.type == "list_item_open" for token in blocks) > 1:
         return None
-    text = _rendered(next(token for token in blocks if token.type == "inline"))
+    line = next(token for token in blocks if token.type == "inline")
+    if line.map is None or line.map[1] - line.map[0] != 1:
+        return None
+    text = _rendered(line)
     goal = re.sub(r"^\[[ xX]\]\s+", "", text.strip()).rstrip(".").strip()
     delivery = _TERMINAL_GOAL_DELIVERY.get(goal.casefold())
     return None if delivery is None else (delivery, goal)

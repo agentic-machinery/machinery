@@ -547,6 +547,11 @@ def test_delivery_derived_from_task_card_terminal_goal_and_recorded(
     "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n> ready\n",
     "## Dependencies\nNone.\n\n## Terminal goal\n- merge\n- pr\n",
     "## Dependencies\nNone.\n\n## Terminal goal\nmerge or pr\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nfull\nsend\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nfull  \nsend\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\n- full\n  send\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\n**full\nsend**\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\n<!-- a --> pr <!-- b -->\nmerge\n",
 ])
 def test_missing_delivery_without_valid_card_terminal_goal_stays_refused(
     admission_dispatch, tmp_path, capsys, card_body,
@@ -586,6 +591,7 @@ def test_advisory_binding_covers_the_delivery_taken_from_the_card(admission_disp
     "## **Terminal goal**\nmerge\n",
     "##  Terminal   goal: ##\n\n<!-- one of: merge, pr -->\nmerge\n",
     "Terminal goal\n---\n- [x] `merge`.\n",
+    "## Terminal goal\n<!-- one of:\nmerge, pr -->\n\nmerge\n",
     "# Terminal goal\n**merge**\n\n## Next\nText with a merge.\n",
 ])
 def test_delivery_is_read_from_any_valid_spelling_of_one_goal_section(section):
