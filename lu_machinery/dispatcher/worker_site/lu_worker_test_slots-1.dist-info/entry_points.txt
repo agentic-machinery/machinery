@@ -1,0 +1,2 @@
+[pytest11]
+lu_machinery.ci.pytest_dispatch_cap = lu_worker_test_slots:plugin

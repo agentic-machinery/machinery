@@ -9,10 +9,9 @@ than two xdist processes, and a full-suite run takes one host-wide lock. A
 ``--collect-only`` run executes no test, so it never takes the lock (#9434).
 An exact ``-m repo_wide`` selection runs the bounded invariant registry and
 also skips the lock (#9670); other full-tree filters remain locked.
-Legacy worker environments set ``PYTEST_PLUGINS``, and ``build_agent_env`` forwards only
-``ci.pytest_dispatch_cap`` while the dispatch marker is set, so the cap still
-loads when a worker copies CI's ``--override-ini addopts=-v`` and drops the
-``addopts`` ``-p`` registration. Operator shells and CI leave the dispatch
+Dispatch v2 registers this plugin in every write worker's pytest runs through an
+entry point (``dispatcher/worker_site``, #3227), so it loads whatever a
+repository's ``addopts`` say. Operator shells and CI leave the dispatch
 variable unset. CI is unchanged. An operator shell with no live inherited
 hold is refused before startup when the worker count xdist would start is
 above the cap, and the error names the governed ``test_slots run`` command.
@@ -46,6 +45,7 @@ import atexit
 import fcntl
 import os
 from collections.abc import Generator, Mapping
+from contextlib import suppress
 from pathlib import Path
 from types import ModuleType
 
@@ -54,7 +54,7 @@ import pytest
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
 from lu_machinery.common.test_thread_caps import THREAD_CAPS
 from lu_machinery.common.test_thread_caps import apply as apply_thread_caps
-from lu_machinery.host_context import hook_environment, load_hook_context
+from lu_machinery.host_context import HostContextError, hook_environment, invocation_checkout, load_hook_context
 
 DISPATCH_TASK_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 LOCK_ENV = "LU_PYTEST_FULL_SUITE_LOCK"
@@ -134,11 +134,24 @@ def repository_root(invocation_dir: Path) -> Path:
         raise pytest.UsageError(PRODUCT_UNRESOLVED) from None
 
 
-def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
-    """True when ``raw`` covers this checkout's tests tree.
+def _bounded_roots(invocation_dir: Path) -> set[Path]:
+    """The checkouts whose ``tests`` tree is a full suite: the product, and the checkout the run started in.
 
-    The tree is ``<repository_root>/tests``, resolved from this module, not from
-    pytest's rootdir. ``.``, ``tests``, and absolute forms are compared after
+    A write worker of any repository runs this plugin (#3227), and its environment need not name a product.
+    """
+    roots: set[Path] = set()
+    with suppress(pytest.UsageError):
+        roots.add(repository_root(invocation_dir))
+    with suppress(HostContextError):  # broken Git metadata: no checkout to bound
+        if checkout := invocation_checkout(invocation_dir):
+            roots.add(checkout[0])
+    return roots
+
+
+def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
+    """True when ``raw`` covers a whole tests tree of :func:`_bounded_roots`.
+
+    Pytest's rootdir is not used. ``.``, ``tests``, and absolute forms are compared after
     resolving against ``invocation_dir``. A node id is never the whole suite.
     """
     if "::" in raw:
@@ -148,17 +161,19 @@ def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
         candidate = invocation_dir / candidate
     try:
         resolved = _resolved(candidate)
-        root = repository_root(invocation_dir)
-        tests_root = _resolved(root / "tests")
+        return any(resolved == root or _resolved(root / "tests").is_relative_to(resolved)
+                   for root in _bounded_roots(invocation_dir))
     except OSError:
         return False
-    if resolved in (root, tests_root):
-        return True
+
+
+def _started_by_a_test() -> bool:
+    """Whether a test started this pytest inside its own run's slots. Its sample suite is not the repository's."""
+    slots = _test_slots()
     try:
-        tests_root.relative_to(resolved)
-    except ValueError:
-        return False
-    return True
+        return bool(os.environ.get("PYTEST_CURRENT_TEST")) and slots.inherited_hold() is not None
+    except slots.SlotError:
+        return False  # the run is refused with this reason when it asks for slots
 
 
 def is_full_suite(config: pytest.Config) -> bool:
@@ -609,7 +624,7 @@ def pytest_cmdline_main(config: pytest.Config) -> Generator[None, object, object
     cap_armed = armed and xdist_available()
     if cap_armed:
         _arm_maxprocesses(config)
-    if armed and is_full_suite(config) and not collection_only(config):
+    if armed and is_full_suite(config) and not collection_only(config) and not _started_by_a_test():
         _acquire_for_config(config)
     if hasattr(config, "workerinput"):
         _join_as_worker(config)
