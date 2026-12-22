@@ -35,7 +35,7 @@ If a scorecard row conflicts with LANGUAGE-LANES, egress, or review-gate rules �
 | **Egress** | Where prompt/code data may leave (Western lab, China-route, local-only). |
 | **CF review** | Cross-**family** formal review of a change; discussion/panel alone does **not** satisfy the gate. |
 | **Consequential** | Work that can merge to `main`, change learner-facing Atlas/curriculum, alter security/CI gates, or spend non-trivial quota on multi-agent implementation. |
-| **Ceiling model** | Opus 5.5 (`claude-opus-5-5`) / GPT-6.3 Astra (`gpt-6.3-astra`) for hard design/diagnostic/architecture (#2542; falls back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`). Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council of `claude-opus-5-5`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542). Retired `gpt-6-astra` is not routable; pin-only `gpt-6.2-astra` holds no advisory, approval or review-of-record role. |
+| **Ceiling model** | Opus 5.6 (`claude-opus-5-6`) / GPT-6.3 Astra (`gpt-6.3-astra`) for hard design/diagnostic/architecture (#2542; falls back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`). Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council of `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542). Retired `gpt-6-astra` is not routable; pin-only `gpt-6.2-astra` holds no advisory, approval or review-of-record role. |
 | **Provisional / validated / deprecated** | Scorecard assignment confidence (see scorecard § evidence). |
 
 ---
@@ -71,8 +71,8 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 ## 4. Cost discipline (Opus / Astra 6.3 advisors; future xAI ceiling)
 
 - **Cursor Auto.** Run it only for a well-defined coding task with `--research-role implementation`, write access, owned paths and a PASS DoR card (operator decision 2026-09-30). Use `cursor-agent` only on the designated primary host.
-- **Grok 4.7.** Use xAI's Grok CLI for coding. Run `dispatch --agent grok --model grok-4.7 --effort high`. See [model assignment](model-assignment.md) for the formal-review gate.
-- **Utilize, do not trim (operator 2026-08-08 / #6468):** free/behind seats (Cursor, AGY, Claude routine, Grok workers) with open in-scope work must be pulled before feeding Codex near_cap mechanical jobs. Pool and Z.AI/GLM are retired (operator 2026-10-23). Kimi is retired (OO-58, #11327). Cutting subscriptions is a last resort after sustained measured zero use, not a response to multi-driver complexity. Concurrent drivers share free pools; coordinate via `/api/delegate/active`.
+- **Grok.** Closed for the fleet (operator decision 2026-12-21): never dispatch it, in any role.
+- **Utilize, do not trim (operator 2026-08-08 / #6468):** free/behind seats (Cursor, AGY, Claude routine) with open in-scope work must be pulled before feeding Codex near_cap mechanical jobs. Pool and Z.AI/GLM are retired (operator 2026-10-23). Kimi is retired (OO-58, #11327). Cutting subscriptions is a last resort after sustained measured zero use, not a response to multi-driver complexity. Concurrent drivers share free pools; coordinate via `/api/delegate/active`.
 - **DeepSeek:** latest V4.1 Flash coding through opencode is allowed on the direct DeepSeek API or OpenRouter with a named US provider allow-list. Never send private-repository content or secrets. Review-of-record and Ukrainian work need measured evidence first; Pro and older ids stay retired. `ask-deepseek` is consult-only for non-language work. Budget substitution never selects DeepSeek. `lu_machinery/ai_agent_bridge/routing_guard.py` still refuses `openrouter/deepseek` until that allow-list exists.
 - **OpenRouter:** harness for DeepSeek and other routed models. Pool is retired. Gemma is live for hramatka only, through OpenCode, and is not a review, consultation or Ukrainian-language seat. Not a general multi-model bus.
 - **Timed pauses:** near_cap/paused lanes carry **return-at** — auto-return, never permanent neglect.
@@ -82,18 +82,17 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 - **Escalation triggers (immediate):** security; high blast radius; unclear invariants; architectural ambiguity with multiple viable options; release-level uncertainty.
 - **Escalation after evidence-backed attempts:** repeated failed **root-cause** fixes (not blind “retry 2×”).
 - **Do not** escalate merely because the task is “important.”
-- **SuperGrok Heavy** (and similar plans): **verified capacity entitlement** for longer/more parallel Grok worker runs — **not** a stable capability rank. Re-check when plan or routing changes.
 - **Future xAI ceiling-class:** candidate ceiling advisor/hard coder **after bakeoff**; do not auto-promote to orchestrator.
 
 ### Effort guidance (per model)
 
 | Model | Effort |
 |---|---|
-| GPT-6.3 Astra (OpenAI advisor and designated-approval council member with Opus 5.5 and Neon High, #2542) | **`high`** default: workspace-write authoring of complex or accountable code and content (#2630), read-only for advisory and council judgment (supports `low`–`max`); never a formal reviewer |
+| GPT-6.3 Astra (OpenAI advisor and designated-approval council member with Opus 5.6 and Neon High, #2542) | **`high`** default: workspace-write authoring of complex or accountable code and content (#2630), read-only for advisory and council judgment (supports `low`–`max`); never a formal reviewer |
 | GPT-6.2 Sol (coding, review, Ukrainian work and Luna bounded-execution envelopes) | **`high`** for accountable driving, everyday coding, adversarial review and Luna bounded envelopes |
 | GPT-6 Luna (bounded work and scouting) | **`high`** with exact owned paths and an objective scope ceiling from a complete Sol advisory envelope (always required, #9275); never sole authority |
-| **Opus 5.5** (default Claude model + driver seat, operator 2026-09-22) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`** (the API default — and Opus 5.5 at `medium` beats Opus 5 at `high` on coding and knowledge work). See subsection below. |
-| Opus 5.5 (advisory consults only) | **`high`**; `xhigh` only for a documented hard turn |
+| **Opus 5.6** (default Claude model + driver seat, operator 2026-12-21) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`**. See subsection below. |
+| Opus 5.6 (advisory consults only) | **`high`**; `xhigh` only for a documented hard turn |
 | Claude Haiku (typed helper work only: lockfile, pointer and smoke work, classification, recon and bounded implementation) | **`high`**; never sole authority |
 
 **Standing exceptions (do not step down):** skills whose frontmatter pins
@@ -101,7 +100,7 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 `batch-review`, `prompt-review` — retain their pinned effort. Historical model
 notes never override these Ukrainian learner-content review floors.
 
-#### Opus 5.5 `/effort` decision topology (operator 2026-09-22)
+#### Opus `/effort` decision topology (operator 2026-09-22, measured on Opus 5.5)
 
 Short form of the bundled Claude API Opus 5.5 migration guidance. The depth behind each level differs from Opus 5, so levels do not map 1:1 from Opus 5.
 
@@ -143,7 +142,7 @@ For work in the **repository review-gate scope** (consequential PRs that must pa
 2. Reviewer must be **qualified for the task family** (code/infra vs VESUM language vs folk).
 3. Use a qualified native toolful review lane and the review-worktree contract in `agents_extensions/shared/skills/local-code-review/SKILL.md`; sealed formal review is retired.
 4. Record provenance on the PR (implementer + reviewer model/family/harness; note advisor if material).
-5. **Conditional selection:** do not offer GPT-6.2 Sol as CF for OpenAI-authored PRs, or Opus 5.5 as CF for Anthropic-authored PRs, etc.
+5. **Conditional selection:** do not offer GPT-6.2 Sol as CF for OpenAI-authored PRs, or Opus 5.6 as CF for Anthropic-authored PRs, etc.
 
 Authoritative CF quality ladder remains in `model-assignment.md`; this doctrine does not lower that floor.
 
@@ -151,7 +150,7 @@ Authoritative CF quality ladder remains in `model-assignment.md`; this doctrine 
 
 ## 7. Language + evidence
 
-- **LANGUAGE-LANES** for Ukrainian authoring: `agy` / `codex` / `claude`. Review and judging use AGY Neon High, Codex Sol or native Claude Opus 5.5 with Sources MCP and `verify-ukrainian` (see model-assignment).
+- **LANGUAGE-LANES** for Ukrainian authoring: `agy` / `codex` / `claude`. Review and judging use AGY Neon High, Codex Sol or native Claude Opus 5.6 with Sources MCP and `verify-ukrainian` (see model-assignment).
 - **Gemini 4 Neon High (`gemini-4-neon-high`) via AGY** is the designated UA review specialist (Pro is retired, not subscribed); outputs remain **hypotheses until VESUM/`sources`-backed**.
 - Code review and CF seat eligibility follow `model-assignment.md` Code review row.
 - VESUM validates **morphology/attestation** — not arbitrary cultural or historical claims.
@@ -178,7 +177,7 @@ Record when relevant: **provider, intermediary, region/retention, data class**. 
 
 Models improve on an accelerated schedule. Classification is a **maintenance duty**, not a one-time opinion.
 
-- After **every major release** (including SuperGrok Heavy changes / new xAI ceiling): re-probe scorecard cells.
+- After **every major release** (a new xAI ceiling included): re-probe scorecard cells.
 - Else **quarterly** full re-score.
 - Public benchmarks = **priors only**; local bakeoffs + evidence ledger drive promotion.
 - Capability **peak is unknown**; **value** today is routing hygiene + harness + evidence, not waiting for AGI.
@@ -231,3 +230,4 @@ When a preferred lane is at quota/outage:
 | 2026-10-03 | Opus 5.5 and Sol 6.1 replace Fable / Astra as advisors and designated approvers (both approve, neither the author; operator decides on disagreement); Fable 5.1 stays selectable with no advisory, approval or review role (#9583) | claude/impl-9583 |
 | 2026-10-03 | Designated approval: Opus 5.5 and Sol 6.1 agreeing; when one of them authored the proposal, the other's approval completes it; any other author needs both; operator decides on disagreement (#9616) | claude/impl-9616 |
 | 2026-12-20 | Sonnet 5.5 is retired from every route; Haiku takes typed helper work only; Astra 6.3 row states its workspace-write authoring scope (#2643) | claude/cto-opus-2643 |
+| 2026-12-22 | Opus 5.6 replaces Opus 5.5 as default Claude model, driver, advisor and council member; Grok is closed for the fleet (learn-ukrainian/learn-ukrainian.github.io#14207, #3220) | claude/cto-opus56-hk-seat |
