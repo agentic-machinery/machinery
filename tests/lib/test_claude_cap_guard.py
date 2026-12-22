@@ -80,7 +80,7 @@ def launch_with_usage(
 # guard still fails a node. Would-exec cases stay on launcher_main.
 #
 # Full launcher_main sentinels (everything else listed below uses the guard):
-# - Weekly stop: pct 99 with no model on start-claude.sh; pct 99 --model fable on
+# - Weekly stop: pct 99 with no model on start-claude.sh; pct 99 --model opus on
 #   start-claude-driver.sh; pct 99 --model opus on start-claude-cto.sh.
 #   Driver --model haiku stays on launcher_main: the guard does not certify models.
 # - Forwarded selector: start-claude.sh pct 50 -- --model opus; driver -m opus with
@@ -967,11 +967,11 @@ def test_real_reader_unavailable_warns_without_disclosing_target(name, tmp_path)
         name,
         *args,
         "--model",
-        "fable",
+        "opus",
         root=checkout,
         env={"LU_MONITOR_LOOPBACK": unreachable, "LU_CLAUDE_CAP_OVERRIDE": "0"},
     )
     assert result.returncode == 0, result.stderr
     assert "warning: Claude weekly usage unknown or invalid" in result.stderr
-    assert "claude-fable-5-1" in _exec_line(result.stdout)
+    assert "claude-opus-5-5" in _exec_line(result.stdout)
     assert unreachable not in result.stdout + result.stderr
