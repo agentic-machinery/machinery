@@ -1592,13 +1592,14 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "advanced_ambiguous", "advanced_merge_edit", "advanced_wrong_default",
                                   "advanced_unregistered", "advanced_wrong_merge", "advanced_live_merge",
                                   "stacked_unpublished", "stacked_live", "stacked_retargeted", "fast_forward_outside",
-                                  "opsec_refused", "artifact_directory_refused"])
+                                  "opsec_refused", "artifact_directory_refused", "report_missing"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
     the run's current grants), and never overwrite or recreate other work. A worker that published its tip itself
     (its branch, or its merged pull request after the branch was deleted) gets no second push from main.
-    Main advancing after dispatch must neither count as outside work nor hide edits already merged into main."""
+    Main advancing after dispatch must neither count as outside work nor hide edits already merged into main.
+    A reply without its changes line lands like any other: refusing it threw the run's finished commits away."""
     remote = local_origin
     merged = case in {"worker_merged", "advanced_squash", "advanced_merge", "advanced_merged_outside",
                       "advanced_wrong_head", "advanced_wrong_base", "advanced_missing_pr", "advanced_lookup_error",
@@ -1721,7 +1722,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 run_git(remote, "update-ref", "refs/pull/8/head", tip)
                 if case != "advanced_live_merge":
                     run_git(remote, "update-ref", "-d", f"refs/heads/{branch}")
-        Path(argv[1]).write_text('Placed write complete.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        Path(argv[1]).write_text('Placed write complete.' + (
+            "" if case == "report_missing" else '\nchanges: {"files":["placed.txt"],"outside":[]}'))
         stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
         return SimpleNamespace(returncode=0)
 
@@ -1851,7 +1853,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             assert record["delivery_merge_sha"] == run_git(remote, "rev-parse", "main")
             assert run_git(remote, "rev-parse", "main^{tree}") == run_git(remote, "rev-parse", tip + "^{tree}")
         return
-    landed = case in {"lands", "granted_during_run", "cancel_during_landing", "advanced_unpublished", "stacked_unpublished"}
+    landed = case in {"lands", "granted_during_run", "cancel_during_landing", "advanced_unpublished", "stacked_unpublished",
+                      "report_missing"}
     if not landed:  # every refusal leaves nothing pushed and the task tree clean at its start head
         assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
         assert not run_git(Path(record["worktree_path"]), "status", "--porcelain") and not gated
@@ -1890,6 +1893,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     if case == "granted_during_run":
         assert [grant["owned_paths"] for grant in record["owned_path_grants"]] == [["granted.txt"]]
     assert Path(record["result_file"]).read_text() == "Placed write complete."
+    assert record.get("changes_report_warning") == ("changes_report_missing_or_invalid" if case == "report_missing" else None)
     assert world.hands.provider_execs == 1 and world.index.count(PEER) == 0
 
 
@@ -2162,9 +2166,11 @@ def test_agy_placement_rejects_changed_or_misaddressed_inputs(world, tmp_path, a
     assert not world.hands.provider_execs
 
 
-@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "schema-oom", "valid"])
+@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "schema-oom", "valid",
+                                  "report-missing", "report-malformed"])
 def test_agy_placement_requires_matching_receipt_model_and_structured_result(world, account_b, case):
-    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks (or OOM relabels a schema rejection)."""
+    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks (or OOM relabels a schema rejection).
+    The strict report half of the envelope once failed a valid review before its payload was read."""
     def launch(h, n):
         run = world.hands.runs[h]
         receipt = {"schema": 1, "task_id": TASK, "mode": "read-only", "status": "ran", "canary": {"passed": True},
@@ -2176,6 +2182,10 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
             payload.update(overall={"correctness": "correct", "confidence": 0.9, "explanation": "Approved.",
                                     "review_complete": True}, findings=[])
         result = {"status": "SUCCESS", "response": "ignore this text", "structured_output": {"payload": payload, "changes": "none"}}
+        if case == "report-missing":
+            del result["structured_output"]["changes"]
+        elif case == "report-malformed":
+            result["structured_output"]["changes"] = {"files": ["a"]}
         stream = json.dumps({"event": "init", "model": model}) + "\n" + json.dumps({"event": "result", "result": result})
         memory = (
             {"oom_kill": 1, "memory_peak_bytes": 7_500_000_000, "memory_max_bytes": 8 * 1024**3}
@@ -2193,9 +2203,10 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
                                   "--server", PEER, "--require-review-verdict", "--review-profile", "infra")
     assert code == 0, output.err
     record = world.supervise()
-    if case == "valid":
+    if case in {"valid", "report-missing", "report-malformed"}:
         assert record["status"] == "done", record["error"]
         assert json.loads(Path(record["result_file"]).read_text())["overall"]["review_complete"] is True
+        assert ("changes_report_warning" in record) is (case != "valid")
     else:
         assert record["status"] == "failed"
         assert not Path(record["result_file"]).exists()

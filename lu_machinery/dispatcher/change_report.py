@@ -73,17 +73,20 @@ def _root_definitions(payload: dict) -> dict:
     return definitions
 
 
-def transport(schema: dict) -> dict:
-    """Derive a wire schema only. Local references still address the payload schema."""
+def transport(schema: dict, *, reply: bool = False) -> dict:
+    """Derive a wire schema only. Local references still address the payload schema.
+
+    The provider is asked for the report; its ``reply`` is held to the payload alone (#3167).
+    """
 
     changes = {"type": "object", "additionalProperties": False, "required": ["files", "outside"],
                "properties": {k: {"type": "array", "items": {"type": "string"}} for k in ("files", "outside")}}
     payload = copy.deepcopy(schema)
     payload.pop("$schema", None)
     definitions = _root_definitions(payload)
-    return {"type": "object", "additionalProperties": False, "required": ["payload", "changes"],
+    return {"type": "object", "additionalProperties": False, "required": ["payload"] if reply else ["payload", "changes"],
             **({"$defs": definitions} if definitions else {}),
-            "properties": {"payload": payload, "changes": {"anyOf": [
+            "properties": {"payload": payload, "changes": {} if reply else {"anyOf": [
                 {"type": "string", "enum": ["none"]}, changes]}}}
 
 
@@ -114,19 +117,33 @@ def _unique(items):
 
 
 def extract(record: dict, text: str | None, *, structured: bool = False) -> str | None:
-    """Only the final attempt counts. Keep legacy payload errors diagnosable when a report is missing."""
+    """Only the final attempt counts. A bad report never costs the payload beside it; a bad payload stays as sent."""
     record["changes_report"] = None
     if not text:
         return text
     try:
         if structured:
-            obj = json_depth.loads(text, max_depth=512, object_pairs_hook=_unique)
-            if not isinstance(obj, dict) or set(obj) != {"payload", "changes"}:
+            repeated: list[dict] = []
+
+            def pairs(items):
+                result = dict(items)
+                if len(result) != len(items):
+                    repeated.append(result)
+                return result
+
+            obj = json_depth.loads(text, max_depth=512, object_pairs_hook=pairs)
+            if not isinstance(obj, dict) or "payload" not in obj or not set(obj) <= {"payload", "changes"}:
                 return text
+            value = obj.get("changes")
+            if any(item is not value for item in repeated):
+                return text  # a repeated key outside the report leaves the payload ambiguous
             text = json.dumps(obj["payload"], ensure_ascii=False, allow_nan=False)
-            value = obj["changes"]
+            if repeated:
+                return text
         else:
             body, sep, line = text.rstrip().rpartition("\n")
+            if not sep and line.startswith("changes:") and record.get("mode") == "read-only":
+                return ""  # a report alone is no reply, and the reply is a read-only task's whole deliverable
             if not sep or not line.startswith("changes:") or re.search(r"(?m)^changes:", body):
                 return text
             text = body.removesuffix("\r")
@@ -140,7 +157,7 @@ def extract(record: dict, text: str | None, *, structured: bool = False) -> str 
 
 
 def enforce(record: dict) -> None:
-    """A merge, retry or recovered placement cannot supply a missing declaration."""
+    """Warn on a delivered record without a valid report. The deliverable alone decides the status (#3167)."""
     audit = record.get("change_audit")
     report = audit.get("reported") if isinstance(audit, dict) else None
     if report == {"files": [], "outside": []}:
@@ -150,7 +167,5 @@ def enforce(record: dict) -> None:
             return
     except ValueError:
         pass
-    if record.get("status") in {"done", "failed", "no_deliverable"}:
-        record.pop("merged_delivery_recheck_until", None)
-        if record.get("status") == "done":
-            record.update(status="failed", error=MISSING)
+    if record.get("status") == "done":
+        record["changes_report_warning"] = MISSING
