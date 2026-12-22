@@ -20,6 +20,7 @@ is never moved: a failed pre-release is marked withdrawn and the next version re
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import fcntl
 import hashlib
@@ -5513,12 +5514,29 @@ def _product_test_marker() -> str:
     return f"({ADMISSION_MARKER}) and not repo_wide"
 
 
+def _only_repo_wide(source: bytes) -> bool:
+    """Whether every test of a file carries ``repo_wide``, so :func:`_product_test_marker` leaves none to run."""
+    def marked(nodes: Iterable[ast.expr]) -> bool:
+        return any(isinstance(node, ast.Attribute) and node.attr == "repo_wide" for node in nodes)
+
+    tests: list[bool] = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets):
+            if marked(node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else [node.value]):
+                return True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name.lower().startswith("test"):
+            tests.append(marked(node.decorator_list))
+    return bool(tests) and all(tests)
+
+
 def _consumer_selection(args: argparse.Namespace) -> int:
     try:
         if not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (args.base, args.head)):
             raise CutError("expected full machinery commit SHAs")
         targets, shipped = _wheel_targets(args.machinery, args.base, args.head, args.wheel)
         selected, imports, reads = _select_product_tests(args.product, targets, shipped)
+        # A run of nothing but deselected files collects no test and fails the gate (pytest exit 5).
+        selected = [path for path in selected if not _only_repo_wide((args.product / path).read_bytes())]
         history = bool(selected) and _needs_product_history(args.product, selected)
     except (CutError, OSError, subprocess.SubprocessError, ValueError, zipfile.BadZipFile) as exc:
         print(f"consumer selection failed: {exc}", file=sys.stderr)
