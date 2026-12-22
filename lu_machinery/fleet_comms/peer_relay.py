@@ -89,7 +89,7 @@ _REVIEW_FIELDS = {
         "domain", "claude_account", "required_capability", "first_seat_model",
     },
     "review-dispatch": _REVIEW_TARGET | _REVIEW_POLICY | {
-        "agent", "model", "effort", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
+        "agent", "model", "effort", "job_kind", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
     },
     "review-budget": _REVIEW_TARGET | {"profile"},
     "review-wait": frozenset({"review_task", "review_nonce", "timeout", "reply"}),
@@ -107,7 +107,7 @@ _DRIVER_STATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _SAFE_LOWER_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _HANDOFF_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:#/-]{0,255}")
 _COORDINATOR_DISPATCH_FIELDS = frozenset({
-    "idempotency_key", "agent", "model", "mode", "task_id", "effort", "repo", "base", "branch",
+    "idempotency_key", "agent", "model", "mode", "job_kind", "task_id", "effort", "repo", "base", "branch",
     "pinned_head", "expected_head", "pr", "owned_path", "research_owned_path", "sparse_include",
     "full_checkout", "refuse_on_overlap", "dry_run",
     "hard_timeout", "silence_timeout", "initial_response_timeout",
@@ -344,7 +344,7 @@ def _validate_coordinator_fields(request: Mapping[str, Any]) -> None:
                     or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in reason)):
                 raise Refused("relay_request_invalid")
         for key in (
-            "effort", *_ACCOUNT_FLAGS, "provider", "research_role", "research_task_family", "research_track",
+            "effort", "job_kind", *_ACCOUNT_FLAGS, "provider", "research_role", "research_task_family", "research_track",
             "language_lane", "review_author_model", "review_mode", "advisory_task", "advisory_role",
             "advisory_binding", "trial_role", "trial_qualified_task",
         ):
@@ -522,7 +522,7 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
         _token(request.get("review_nonce"), _NONCE)
     if verb == "review-finding":
         _token(request.get("label"))
-    for key in ("agent", "model", "effort", "review_task", "finding", "label", "author_model",
+    for key in ("agent", "model", "effort", "job_kind", "review_task", "finding", "label", "author_model",
                 "first_seat_model", *_ACCOUNT_FLAGS):
         if key in request:
             _token(request[key])
@@ -1036,7 +1036,7 @@ def _dispatch_review(
     argv = ["dispatch", "--mode=read-only", "--worktree", "--require-review-verdict", "--review-mode=cross_family",
             f"--repo={repo}", f"--pr={pr}", f"--pinned-head={head}", f"--branch={branch}", f"--review-author-model={model}",
             f"--review-profile={request['profile']}", f"--prompt={body}"]
-    for key in ("agent", "model", "effort", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS):
+    for key in ("agent", "model", "effort", "job_kind", "risk", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS):
         if key in request:
             argv.append(f"--{key.replace('_', '-')}={request[key]}")
     for key in ("owned_path", "subject_seat", "subject_family"):
@@ -1225,7 +1225,7 @@ def _coordinator_env(record: Mapping[str, Any]) -> Iterator[None]:
 
 def _coordinator_dispatch_fingerprint(request: Mapping[str, Any], body: str) -> str:
     payload = {
-        "fields": {key: value for key, value in request.items() if key not in {"verb", "task", "nonce"}},
+        "fields": {key: value for key, value in request.items() if key not in {"verb", "task", "nonce", "job_kind"}},
         "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
     }
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -1244,7 +1244,7 @@ def _coordinator_dispatch_argv(request: Mapping[str, Any], body: str, *, child_t
     if child_task_id is not None:
         argv.append(f"--task-id={child_task_id}")
     for key in (
-        "effort", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
+        "effort", "job_kind", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
         "hard_timeout", "silence_timeout", "initial_response_timeout",
         *_ACCOUNT_FLAGS, "account_reason", "provider", "data_class", "max_budget_usd", "max_tokens",
         "research_role", "research_task_family", "research_track", "language_lane",

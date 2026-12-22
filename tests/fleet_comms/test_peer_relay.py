@@ -1151,6 +1151,22 @@ def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tas
     assert _dir_snapshot(tasks_root) == before
 
 
+@pytest.mark.usefixtures("plane")
+def test_direct_turn_dispatch_cannot_drop_the_shadow_label_or_override_the_pin(monkeypatch):
+    calls = []
+
+    def forward(verb, fields, body, **kwargs):
+        calls.append((verb, fields))
+        return EXIT_OK
+
+    monkeypatch.setattr(peer_relay, "coordinator_forward", forward)
+    assert main(["coordinator-relay", "turn-dispatch", "--idempotency-key", "job",
+                 "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only",
+                 "--prompt", "fixture", "--job-kind", "advice"]) == EXIT_OK
+    assert calls == [("turn-dispatch", {"agent": "codex", "model": "gpt-6.2-sol", "mode": "read-only",
+                                        "idempotency_key": "job", "job_kind": "advice"})]
+
+
 def test_coordinator_turn_wait_rejects_timeouts_above_15_seconds(tasks, ssh, tmp_path, monkeypatch, capsys):
     """Defect class: turn-wait accepts timeouts above 15 seconds, risking SSH timeouts or parent lock holds."""
     from lu_machinery.dispatcher import worker
@@ -1708,8 +1724,9 @@ def test_coordinator_turn_dispatch_splits_review_cap_from_write_cap(tasks, tmp_p
         )
     assert len(launched) == 3
 
-    # Replay of an already-dispatched review key still succeeds at the review cap.
-    code_rep, out_rep, _ = serve(json.dumps({**review_base, "idempotency_key": "k-rev-1"}), b"Review #1")
+    # A shadow label on replay cannot spend a second slot or invalidate the original request.
+    replay = {**review_base, "idempotency_key": "k-rev-1", "job_kind": "code_review"}
+    code_rep, out_rep, _ = serve(json.dumps(replay), b"Review #1")
     rep = json.loads(out_rep)
     assert code_rep == EXIT_OK and rep["replayed"] is True and rep["task_id"] == launched[0][0]
 
@@ -1741,6 +1758,7 @@ def test_placed_b_turn_cli_dispatch_and_wait_use_main_child_ledger(tasks, ssh, m
     def launch(args):
         assert ownership.PLACED_WORKTREE_ENV not in os.environ
         assert args.repo == "public" and args.prompt == "fixture"
+        assert args.job_kind == ("code_review" if review else "hard_code")
         assert args.mode == ("read-only" if review else "workspace-write")
         assert bool(args.require_review_verdict) == review
         tasks(args.task_id, server=None, run_nonce=CHILD_NONCE, parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE)
@@ -1749,7 +1767,8 @@ def test_placed_b_turn_cli_dispatch_and_wait_use_main_child_ledger(tasks, ssh, m
 
     monkeypatch.setattr(cli, "_dispatch", launch)
     args = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--repo", "public",
-            "--prompt", "fixture", "--task-id", "child-b", "--worktree"]
+            "--prompt", "fixture", "--task-id", "child-b", "--worktree",
+            "--job-kind", "code_review" if review else "hard_code"]
     args += (["--mode", "read-only", "--require-review-verdict", "--pr", "17", "--branch", "feature",
               "--pinned-head", "c" * 40, "--review-profile", "infra", "--risk", "critical"]
              if review else ["--mode", "workspace-write", "--owned-path", "example.py"])

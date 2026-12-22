@@ -127,6 +127,15 @@ requirements. Qualification requires measured evidence and the approval
 already required for the resulting routing change; ending a trial alone
 does not add a model to a ladder.
 
+## Job-kind shadow trial (#3103)
+
+Keep supplying `--agent` and `--model`. Use `--job-kind hard_code` or another row from
+`lu_machinery/config/job_routing.yaml` when the task metadata alone is ambiguous.
+The dispatcher otherwise infers the kind from the mode, repository, review, research and scope fields.
+The task's `job_shadow` compares the table's preferred model and pool with the dispatch.
+`match` is null when there is no comparison, including resolver-owned code review and pre-start refusals.
+Pool data comes from the existing pacing snapshot. A recommendation confers no eligibility or authority.
+
 ## Worker resource policy
 
 **Default author and reviewer pairs (operator C-2903, 2026-10-27).** This is the single

@@ -741,7 +741,7 @@ def cmd_coordinator_relay(args: argparse.Namespace) -> int:
             "mode": args.mode,
         }
         for key in (
-            "task_id", "effort", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
+            "task_id", "effort", "job_kind", "repo", "base", "branch", "pinned_head", "expected_head", "pr",
             "hard_timeout", "silence_timeout", "initial_response_timeout",
             "claude_account", "codex_account", "agy_account", "account_reason", "provider", "data_class",
             "max_budget_usd", "max_tokens", "research_role", "research_task_family", "research_track",
@@ -877,7 +877,7 @@ def _add_coordinator_relay_parser(sub: Any) -> None:
     td.add_argument("--prompt", default="-", help="Prompt text or '-' to read stdin (default: '-')")
     td.add_argument("--task-id", default=None, help="Optional child task ID")
     for flag in (
-        "effort", "repo", "base", "branch", "pinned-head", "expected-head",
+        "effort", "job-kind", "repo", "base", "branch", "pinned-head", "expected-head",
         "claude-account", "codex-account", "agy-account", "account-reason", "provider",
         "research-role", "research-task-family", "research-track", "language-lane",
         "review-author-model", "review-mode", "task-card",

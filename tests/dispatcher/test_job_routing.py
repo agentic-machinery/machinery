@@ -1,0 +1,278 @@
+"""Job-kind routing: the approved table picks the model, pool pace picks among equals (#3103)."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from lu_machinery.dispatcher import job_routing, store
+from lu_machinery.review.model_catalog import load_model_catalog
+
+NOW = datetime(2026, 12, 20, 18, 42, tzinfo=UTC)
+ROUTES = {"claude:a": ("claude", "a"), "claude:b": ("claude", "b"), "codex:a": ("codex", "sub"),
+          "codex:b": ("codex", "b-sub"), "agy:gemini": ("agy", "a"), "agy:gemini:b": ("agy", "b")}
+
+
+def pool(name, deficit, *, reset_hours=100.0, used=50.0, **row):
+    """One fresh pool row whose measured burn misses the required burn by ``deficit`` %/h."""
+    agent, account = ROUTES[name]
+    return {"route": {"agent": agent, "account": account}, "status": "cool", "target_model": "rolling",
+            "weekly_resets_at": (NOW + timedelta(hours=reset_hours)).isoformat(), "used_pct": used,
+            "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 1.0 - deficit,
+            "pace_deficit_pct_per_hour": deficit, **row}
+
+
+def budget(**overrides):
+    """Every pool slightly over pace, except the ones a test names (``claude_b=pool(...)``)."""
+    pools = {name: pool(name, -0.1) for name in ROUTES}
+    pools.update({key.replace("_", ":"): row for key, row in overrides.items()})
+    return {"generated_at": NOW.isoformat(), "pools": pools}
+
+
+@pytest.fixture(autouse=True)
+def defaults(monkeypatch):
+    from lu_machinery.dispatcher import admission
+
+    monkeypatch.setattr(admission, "default_account", lambda agent: ("sub" if agent == "codex" else "a", "fixture"))
+
+
+def choose(kind, snapshot, **kwargs):
+    return job_routing.choose(kind, job_routing.load_table(), load_model_catalog(), snapshot, now=NOW, **kwargs)
+
+
+def test_config_layer_refuses_a_job_tier_without_a_route(tmp_path):
+    from lu_machinery.config_layer import ConfigOverrideError, load_config
+
+    table = job_routing.load_table()
+    table["jobs"]["everyday_code"]["tiers"] = [["unregistered"]]
+    path = tmp_path / "job_routing.yaml"
+    path.write_text(json.dumps(table))
+    with pytest.raises(ConfigOverrideError, match="each model needs a route"):
+        load_config(path.name, base_path=path)
+
+
+def test_model_on_the_pool_behind_pace_beats_an_equal_model_on_an_over_pace_pool():
+    """Defect class: a red (unspent) pool's eligible model loses to an over-pace pool's model in the same row."""
+    record = choose("everyday_code", budget(claude_b=pool("claude:b", 0.27)))
+    assert (record["model"], record["pool"]) == ("claude-opus-5-5", "claude:b")
+    record = choose("everyday_code", budget(codex_b=pool("codex:b", 0.27)))
+    assert (record["model"], record["pool"]) == ("gpt-6.2-sol", "codex:b")
+
+
+def test_spend_down_pool_is_compared_by_its_measured_burn():
+    """Defect class: a spend-down pool publishes no deficit, reads as 0 and beats every pool ahead of pace."""
+    codex_a = pool("codex:a", -0.5, spend_down=True, credit_balance=10.0, pace_deficit_pct_per_hour=None)
+    record = choose("everyday_code", budget(codex_a=codex_a, codex_b=pool("codex:b", -0.5)))
+    assert record["model"] != "gpt-6.2-sol"
+
+
+@pytest.mark.parametrize(("winner", "account"), [("claude:b", "kk"), ("codex:a", "api"), ("codex:b", "sub")])
+def test_api_credit_cannot_displace_the_best_subscription_account(winner, account):
+    snapshot = budget(**{winner.replace(":", "_"): pool(winner, 0.8)})
+    agent = ROUTES[winner][0]
+    snapshot["credit_pools"] = {f"{agent}:a:api_credit": {
+        "route": {"agent": agent, "account": account}, "use": "dispatch", "status": "cool",
+        "pace_deficit_pct_per_hour": 1.2,
+    }}
+    assert choose("everyday_code", snapshot)["pool"] == winner
+
+
+def test_unknown_balance_and_stale_review_seat_cannot_become_eligible_by_losing_their_rows():
+    unknown = pool("codex:a", 0.9, status="unknown", spend_down=True, credit_balance=None, spend_allowed=False)
+    stale = pool("claude:a", 0.9, status="unknown", stale=True, spend_allowed=False)
+    snapshot = budget(codex_a=unknown, codex_b=pool("codex:b", 0.5), claude_a=stale)
+    assert choose("everyday_code", snapshot)["pool"] == "codex:b"
+    assert choose("ukrainian_review", snapshot, author_model=NEON)["reason"] == "no_eligible_model"
+
+
+def test_unmeasured_default_cannot_borrow_its_siblings_deficit_to_win():
+    early = pool("claude:a", 0, burn_pct_per_hour=None, pace_deficit_pct_per_hour=None)
+    record = choose("everyday_code", budget(claude_a=early, claude_b=pool("claude:b", 0.5),
+                                            codex_b=pool("codex:b", 0.3)))
+    assert record["pool"] == "codex:b"
+    assert record["candidates"][OPUS]["deficit_pct_per_hour"] is None
+
+
+def test_pool_limited_model_stays_in_its_job_kinds_until_the_pool_is_back_on_pace():
+    """Defect class: a pool-limited model is chosen outside its allowed job kinds, or never returns."""
+    # Every other pool is further over pace, so only the limit keeps Astra out of hard code.
+    over = {name.replace(":", "_"): pool(name, -5.0) for name in ROUTES if not name.startswith("codex")}
+    assert choose("hard_code", budget(**over))["model"] != "gpt-6.3-astra"
+    assert choose("ukrainian_writing", budget(**over))["model"] == "gpt-6.3-astra"
+    # Per account: one Codex pool back on pace readmits the model there.
+    back = choose("hard_code", budget(**over, codex_b=pool("codex:b", 0.1)))
+    assert (back["model"], back["pool"]) == ("gpt-6.3-astra", "codex:b")
+
+
+def test_unmeasured_burn_keeps_the_pool_limit():
+    """Defect class: a pool with no measured burn reads as on pace and lifts the limit."""
+    unknown = {f"codex_{label}": pool(f"codex:{label}", 1.0, burn_pct_per_hour=None) for label in ("a", "b")}
+    assert choose("hard_code", budget(**unknown))["model"] != "gpt-6.3-astra"
+
+
+def test_imminent_reset_orders_accounts_but_never_beats_a_larger_deficit_of_another_provider():
+    """Defect class: a pool in its last day outranks another provider that is further behind pace."""
+    last_day = pool("claude:a", 0.1, reset_hours=3)
+    record = choose("everyday_code", budget(claude_a=last_day, codex_b=pool("codex:b", 0.4)))
+    assert (record["model"], record["pool"]) == ("gpt-6.2-sol", "codex:b")
+    # Within the provider the last-day account still goes first (the existing account choice).
+    record = choose("everyday_code", budget(claude_a=last_day, claude_b=pool("claude:b", 0.4)))
+    assert (record["model"], record["pool"]) == ("claude-opus-5-5", "claude:a")
+
+
+def test_each_spend_down_account_is_ranked_by_its_own_measured_burn():
+    """Defect class: spend-down reads as deficit 0, hiding that the account is far behind pace."""
+    codex_a = pool("codex:a", 0.6, spend_down=True, credit_balance=10.0, pace_deficit_pct_per_hour=None)
+    record = choose("everyday_code", budget(codex_a=codex_a, claude_b=pool("claude:b", 0.3)))
+    assert record["model"] == "gpt-6.2-sol"
+    assert record["candidates"]["gpt-6.2-sol"]["deficit_pct_per_hour"] == pytest.approx(0.6)
+
+
+SOL, ASTRA, LUNA = "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"
+OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-5-5"
+NEON, HELIUM = "gemini-4-neon", "gemini-helium"
+
+
+def test_unapproved_models_and_dropped_jobs_cannot_hide_behind_a_winning_first_choice():
+    """Exercise all 18 rows and each equal model, including fallback tiers and externally chosen seats."""
+    rows = {
+        "coordinator": [SOL, OPUS, NEON], "hard_code": [ASTRA, OPUS, NEON],
+        "machinery_security_code": [ASTRA], "security_code": [ASTRA, OPUS, NEON],
+        "everyday_code": [SOL, HELIUM, OPUS], "bounded_code": [HELIUM, SOL, HAIKU],
+        "fact_gathering": [HELIUM, HAIKU, LUNA], "mechanical": [HELIUM, HAIKU],
+        "ukrainian_writing": [ASTRA], "ukrainian_review": [NEON, OPUS],
+        "advice": [OPUS, NEON], "council": [ASTRA, OPUS, NEON], "code_review": [],
+        "kubedojo_coordinator": [OPUS], "kubedojo_writing": [OPUS, NEON],
+        "kubedojo_hard_writing": [ASTRA, OPUS, NEON], "kubedojo_review": [SOL, NEON, OPUS],
+        "kubedojo_research": [OPUS, NEON],
+    }
+    table = job_routing.load_table()
+    assert set(table["jobs"]) == set(rows)
+    assert set(table["routes"]) == {model for models in rows.values() for model in models}
+    for kind, models in rows.items():
+        result = choose(kind, budget(codex_a=pool("codex:a", 0.1)), named_model=ASTRA, author_model=NEON)
+        if kind == "code_review":
+            assert result["reason"] == "reviewer_resolver" and result["model"] is None
+        elif kind == "kubedojo_hard_writing":
+            assert result["model"] == ASTRA and result["tier"] == 1
+            assert list(choose(kind, budget())["candidates"]) == models
+        else:
+            assert list(result["candidates"]) == models
+            assert result["model"] in models and result["pool"] in ROUTES
+
+
+@pytest.mark.parametrize("banned", ["grok-4.7", "claude-sonnet-5-5", "gemini-4-hydrogen"])
+def test_never_list_wins_even_if_a_bad_row_and_route_both_include_the_model(banned):
+    table = job_routing.load_table()
+    table["jobs"]["everyday_code"]["tiers"][0].insert(0, banned)
+    table["routes"][banned] = table["routes"][OPUS]
+    result = job_routing.choose("everyday_code", table, load_model_catalog(), None)
+    assert result["candidates"][banned]["excluded"] == "not_routable"
+    assert result["model"] == SOL
+
+
+@pytest.mark.parametrize(("kind", "model"), [("everyday_code", SOL), ("machinery_security_code", ASTRA)])
+def test_funded_account_wins_even_when_sibling_resets_first_but_exhaustion_releases_it(kind, model):
+    a = pool("codex:a", -0.5, spend_down=True, credit_balance=1, pace_deficit_pct_per_hour=None)
+    snapshot = budget(codex_a=a, codex_b=pool("codex:b", 0.5, reset_hours=1))
+    result = choose(kind, snapshot)
+    assert result["candidates"][model]["pool"] == "codex:a"
+    assert result["candidates"][model]["account_reason"] == "funded_preference"
+    a.update(status="near_cap", credit_balance=0)
+    assert choose(kind, snapshot)["pool"] == "codex:b"
+
+
+def test_unknown_pace_cannot_admit_astra_or_invent_a_security_fallback():
+    stale = budget(codex_a=pool("codex:a", 5.0, spend_down=True, credit_balance=1))
+    stale["generated_at"] = (NOW - timedelta(hours=1)).isoformat()
+    for snapshot in (None, stale, {"generated_at": NOW.isoformat(), "pools": "damaged"}):
+        record = choose("hard_code", snapshot)
+        assert (record["model"], record["reason"]) == (OPUS, "row_order_pace_unknown")
+        assert choose("machinery_security_code", snapshot)["reason"] == "no_eligible_model"
+
+
+def test_fixed_review_seat_never_borrows_a_sibling_meter_or_reviews_its_own_family():
+    snapshot = budget(agy_gemini_b=pool("agy:gemini:b", 5), claude_a=pool("claude:a", 0.2))
+    assert choose("ukrainian_review", snapshot, author_model=ASTRA)["model"] == OPUS
+    assert choose("ukrainian_review", snapshot, author_model=HAIKU)["model"] == NEON
+    assert choose("ukrainian_review", snapshot)["reason"] == "author_family_unknown"
+    assert choose("council", snapshot, named_model=SOL)["reason"] == "no_eligible_model"
+
+
+@pytest.mark.parametrize(("mode", "fields", "kind"), [
+    ("workspace-write", {"orchestrator": {"stream": "example"}}, "coordinator"),
+    ("workspace-write", {"research_task_family": "bounded_implementation"}, "bounded_code"),
+    ("workspace-write", {"repo": "machinery", "owned_paths": ["lu_machinery/dispatcher/cli.py"]}, "machinery_security_code"),
+    ("workspace-write", {"research_task_family": "ukrainian-authoring"}, "ukrainian_writing"),
+    ("read-only", {"review_profile": "ukrainian"}, "ukrainian_review"),
+    ("read-only", {"pr": 42}, "code_review"),
+    ("read-only", {"research_task_family": "mechanical_classification"}, "mechanical"),
+    ("read-only", {"research_role": "advisory"}, "advice"),
+    ("read-only", {"repo": "kube-dojo"}, "kubedojo_research"),
+    ("read-only", {}, "fact_gathering"),
+])
+def test_unlabelled_dispatch_maps_metadata_without_using_the_actual_model(mode, fields, kind):
+    record = dict(agent="claude", model="opus", mode=mode, **fields)
+    store.observe_job(record, {"kind": None})
+    assert record["job_shadow"]["job_kind"] == kind
+    assert record["job_shadow"]["source"] == "inferred"
+
+
+def test_match_uses_canonical_model_and_pool_and_retains_the_original_wire_id():
+    for label in ("a", "b"):
+        task = dict(agent="claude", model="opus", claude_account=label, mode="read-only")
+        record = job_routing.shadow(task, "advice", None)
+        assert record["actual_model"] == "opus" and record["actual_pool"] == f"claude:{label}"
+        assert record["model"] == OPUS and record["match"] is (label == "a")
+
+
+def test_unknown_label_and_broken_observer_cannot_leak_exception_text_or_change_the_task(monkeypatch):
+    task = dict(agent="codex", model=SOL, mode="workspace-write")
+    assert job_routing.shadow(task, "unknown", None)["reason"] == "unknown_job_kind"
+    assert job_routing.shadow(task, "advice", None)["reason"] == "mode_mismatch"
+
+    def broken():
+        raise ValueError("private diagnostic")
+
+    monkeypatch.setattr(job_routing, "load_table", broken)
+    task["admission"] = {"pacing": {"pool": "codex:a"}}
+    saved = task.copy()
+    store.observe_job(task, {"kind": "hard_code"})
+    assert "private" not in json.dumps(task)
+    fallback = task.pop("job_shadow")
+    assert fallback["reason"] == "shadow_unavailable"
+    assert (fallback["actual_model"], fallback["actual_pool"]) == (SOL, "codex:a")
+    assert task == saved
+
+
+def test_shadow_cannot_exhaust_the_record_size_budget_or_hide_an_oversized_base(tmp_path, monkeypatch):
+    target = tmp_path / "shadow.json"
+    base = {"task_id": "shadow", "run_nonce": "nonce", "status": "running", "model": SOL}
+    monkeypatch.setenv("LU_TASK_RECORD_MAX_BYTES", "256")
+    store.replace(dict(base, job_shadow={"details": "x" * 512}), target)
+    assert json.loads(target.read_text()) == base
+    store.replace(dict(base, job_shadow={"model": SOL, "candidates": {"detail": "x" * 512}}), target)
+    assert json.loads(target.read_text()) == dict(base, job_shadow={"model": SOL})
+    with pytest.raises(store.TaskRecordTooLarge):
+        store.replace(dict(base, payload="x" * 512, job_shadow={"details": "x" * 512}), target)
+    assert json.loads(target.read_text()) == dict(base, job_shadow={"model": SOL})
+
+
+def test_isolated_observer_cannot_rewrite_the_live_record_or_send_nonfinite_data_to_storage(monkeypatch):
+    seen = []
+
+    def broken(task, *args, **kwargs):
+        seen.append(task)
+        task["model"] = OPUS
+        task["owned_paths"] = ()
+        return {"reading": float("nan")}
+
+    monkeypatch.setattr(job_routing, "shadow", broken)
+    record = dict(model=SOL, owned_paths=["example.py"], options={"model": SOL})
+    store.observe_job(record, {"kind": "hard_code"})
+    assert len(seen) == 1 and "options" not in seen[0]
+    assert record["job_shadow"]["reason"] == "shadow_unavailable"
+    assert record["model"] == SOL and record["owned_paths"] == ["example.py"]
+    json.dumps(record, allow_nan=False)
