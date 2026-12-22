@@ -668,21 +668,31 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
     """Whether a PR outside the writer's recorded branch is its own: ``<agent>/<task ID>`` plus any suffix.
 
     Whoever pushes writes both the branch name and the ``X-Agent`` lines, so neither proves ownership. Main's own
-    task records do, and no push can change them: the longest recorded writer ID that starts the name owns the
-    branch. The commit lines then keep another author's commits out of this writer's review.
+    records do, and no push can change them. The PR is another owner's when main handed it over, recorded its
+    branch for another writer, or holds a writer whose longer ID also starts the name. The commit lines then keep
+    another author's commits out of this writer's review.
     """
     from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.orchestration.fleet_repos import same_repository
     from lu_machinery.review import record_cf_verdict as recorder
 
     task, author = record["task_id"], f"{record.get('agent')}/{record['task_id']}"
     name = branch.partition("/")[2]
     if not branch.startswith(author) or not _TASK.fullmatch(name):
         return False
-    for end in range(len(task) + 1, len(name) + 1):
-        other = store.read(name[:end], missing_ok=True)
-        if other is not None and other.get("mode") != "read-only":
-            return False
+
+    def rival(other: dict[str, Any]) -> bool:
+        return (other["task_id"] != task and other.get("mode") != "read-only"
+                and (branch in (other.get("publish_branch"), other.get("worktree_branch"))
+                     or (len(other["task_id"]) > len(task) and name.startswith(other["task_id"])))
+                and (other.get("repository") is None or same_repository(other["repository"], repository)))
+
     try:
+        handoff = pr_ownership.load(pr_ownership.state_path())["handoffs"].get(pr_ownership.pr_key(repository, number))
+        if ((handoff and handoff.get("successor") != task)
+                or store.list_tasks(include_archive=True, strict=True, match_record=rival)):
+            return False
         listing: Any = recorder.Request("read-commits", repo=repository, number=number)
         commits = recorder._pages(listing)
         # An unsigned merge is how GitHub updates a PR branch; the commits it brings in are listed and checked too.
@@ -691,12 +701,12 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
             else len(commit["parents"]) > 1
             for commit in commits
         )
-    except (OSError, ValueError, KeyError, TypeError, recorder.RecordError):
+    except (OSError, ValueError, KeyError, TypeError, pr_ownership.OwnershipError, recorder.RecordError):
         raise Refused("relay_review_pr_unavailable") from None
 
 
 def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any]:
-    """This run's own review. Only an admitted ``review-dispatch`` creates one, so its branch was proved then."""
+    """This run's own review: ``review-dispatch`` checked the branch before naming this parent and run nonce."""
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.fleet_repos import same_repository
 

@@ -170,22 +170,44 @@ def test_a_writers_second_pr_is_reviewed_and_recorded_at_its_exact_head(second_p
     assert _serve(capsys, "review-record", **child, pr=18)[1]["error"] == "relay_review_head_moved"
 
 
-@pytest.mark.parametrize(("branch", "writer", "owned"), [
+def _writer(task, **fields):
+    return {"task_id": task, "mode": "workspace-write", "repository": REPO, "worktree_branch": f"codex/{task}", **fields}
+
+
+@pytest.mark.parametrize(("branch", "other", "owned"), [
     (f"{BRANCH}b", None, True),
-    (f"{BRANCH}-2-r1", ("placed-writer-2-r1", "read-only"), True),
-    (f"{BRANCH}-2", ("placed-writer-2", "workspace-write"), False),
-    (f"{BRANCH}-2-ci", ("placed-writer-2", "workspace-write"), False),
+    (f"{BRANCH}-2-r1", _writer(f"{TASK}-2-r1", mode="read-only"), True),
+    (f"{BRANCH}-2", _writer(f"{TASK}-2", repository="example/other"), True),
+    (f"{BRANCH}-2", _writer(f"{TASK}-2"), False),
+    (f"{BRANCH}-2-ci", _writer(f"{TASK}-2"), False),
+    (f"{BRANCH}-2", _writer("takeover", publish_branch=f"{BRANCH}-2"), False),
     ("claude/placed-writer-2", None, False),
     ("codex/other-placed-writer", None, False),
 ])
-def test_mains_task_records_decide_whose_branch_it_is(second_pr, capsys, branch, writer, owned):
+def test_mains_task_records_decide_whose_branch_it_is(second_pr, capsys, branch, other, owned):
     """Defect class: a worker claims another's PR by writing its own ID into the commits it pushes there."""
     second_pr.pr["headRefName"] = branch
-    if writer:
-        (second_pr.tasks / f"{writer[0]}.json").write_text(json.dumps({"task_id": writer[0], "mode": writer[1]}))
+    if other:
+        (second_pr.tasks / f"{other['task_id']}.json").write_text(json.dumps(other))
     code, reply = _dispatch_second(capsys, branch)
     assert bool(second_pr.launched) is owned
     assert (code, reply) == (0, None) if owned else reply["error"] == "relay_review_branch_mismatch"
+
+
+@pytest.mark.parametrize(("successor", "error"), [
+    (TASK, None), ("takeover", "relay_review_branch_mismatch"), (None, "relay_review_pr_unavailable"),
+])
+def test_a_handed_over_second_pr_belongs_to_its_successor(second_pr, monkeypatch, capsys, successor, error):
+    """Defect class: a worker keeps review rights over a PR main handed to another, or when main cannot tell."""
+    def load(path):
+        if successor is None:
+            raise pr_ownership.OwnershipError("ownership state unreadable")
+        return {"handoffs": {pr_ownership.pr_key(REPO, 18): {"successor": successor}}}
+
+    monkeypatch.setattr(pr_ownership, "load", load)
+    code, reply = _dispatch_second(capsys, f"{BRANCH}-2")
+    assert bool(second_pr.launched) is (error is None)
+    assert (code, reply) == (0, None) if error is None else reply["error"] == error
 
 
 @pytest.mark.parametrize(("commit", "changes", "error"), [
