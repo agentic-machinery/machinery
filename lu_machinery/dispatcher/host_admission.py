@@ -423,6 +423,30 @@ def plan_placement(
     return decision, (int(placement.memory_fit(chosen, task_class, floor_bytes)), covered[decision.server])
 
 
+def confirm_placement(
+    decision: placement.Decision, *, config: placement.PlacementConfiguration, server: str | None, origin: str,
+    head: str, mode: str,
+) -> placement.Decision:
+    """Ask the chosen peer to check this exact commit with its own import code, before anything is reserved (#3162).
+
+    ``hello`` cannot answer this: the review environment and the site packages depend on the start commit. A peer
+    that refuses, or does not answer, leaves automatic work on main with the reason; an explicit peer is refused.
+    """
+    try:
+        reason = config.hands(decision.server).can_run(origin, head, mode)
+    except placement.HandsRefused as exc:
+        reason = exc.code
+    except (placement.HandsUnreachable, placement.HandsReplyLost):
+        reason = "can_run_unknown"
+    if reason is None:
+        return decision
+    if server is not None:
+        raise placement.PlacementError("placement_server_ineligible", f"{decision.server}: {reason}")
+    return placement.Decision(
+        placement.MAIN, "main fallback", {name: score for name, score in decision.scores.items() if name != decision.server},
+        {**decision.refused, decision.server: reason})
+
+
 def _runs_on(agent: str, model: str | None, account: str | None) -> tuple[str, str | None]:
     """The catalog model ID and ``<agent>:<label>`` a server must report for this task (``Host.hello``)."""
     from lu_machinery.agent_runtime import agy_accounts, attempt_boundary, codex_accounts
