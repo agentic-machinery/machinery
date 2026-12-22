@@ -295,7 +295,8 @@ def test_a_running_codex_turn_shows_its_rollout_context(monkeypatch, tmp_path):
     projected = {key: turn[key] for key in ("task_id", "run_nonce", "status")}  # a snapshot row omits the log path
 
     assert coordinators._context_for_turn(ctx, projected, now) == 85.0
-    assert coordinators._context_for_turn(ctx, projected, now + timedelta(minutes=10)) is None
+    # Waiting on a long tool call changes nothing: the last measurement stands (#3195).
+    assert coordinators._context_for_turn(ctx, projected, now + timedelta(minutes=10)) == 85.0
     assert coordinators._context_for_turn(ctx, {**projected, "status": "done"}, now) is None
 
 

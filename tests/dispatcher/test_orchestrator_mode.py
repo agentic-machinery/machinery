@@ -1386,6 +1386,7 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
     refused for hours and the workers report to a settled turn that nobody reads (turn-kd-opus3)."""
     from lu_machinery.dispatcher import checks, cli, headroom, lineage, pool_selector
     from lu_machinery.fleet_comms import authority
+    from lu_machinery.orchestration import coordinator_handoff
 
     notes = {f"note-turn-{name}": _fresh_note(f"note-turn-{name}") for name in ("first", "second", "third")}
     monkeypatch.setenv(store.DRIVER_STATE_CLI_ENV, str(_fake_driver_state_cli(tmp_path, notes)))
@@ -1458,6 +1459,10 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
     first = start("turn-first", "Drive the stream.\n")
     children = [child(name, first) for name in processes]
     runs = [{"task_id": row["task_id"], "run_nonce": row["run_nonce"]} for row in children]
+    # A worker relaunched under its own task id also has the run that failed; only the live run is adopted.
+    ended = {**children[0], "run_nonce": "e" * 32, "status": "failed", "launch_mode": "scope",
+             "launch_unit": "lu-worker-worker-a", "worktree_disposition": "removed"}
+    (task_store / "worker-a.20260101T000000000000Z.archived.json").write_text(json.dumps(ended), encoding="utf-8")
     link = hand_off(first)
     assert (holder(), store.read("turn-first")["turn_lease_disposition"]) == ("turn-first", "held")
 
@@ -1468,13 +1473,12 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
             assert code == 3 and "children_unsettled: live=worker-a, worker-b" in error
     # Nor does the linked successor while a child cannot be read: only live children can be adopted.
     (unreadable := task_store / "worker-c.json").write_text("{", encoding="utf-8")
-    assert dispatch("turn-second", link)[0] == 3 and lineage.held_predecessor(link.encode(), STREAM) is None
+    assert dispatch("turn-second", link)[0] == 3
+    assert worker._release_stream(store.read("turn-first"), evidence_lost=False, adopted=True) is False
     unreadable.unlink()
     assert holder() == "turn-first"
 
     # The drill: with both workers live, the linked successor starts well inside a minute and takes both over.
-    assert dispatch("turn-second", link, "--dry-run")[0] == 0
-    assert holder() == "turn-first"
     began = time.monotonic()
     second = start("turn-second", link + "Carry on.\n")
     assert time.monotonic() - began < 60
@@ -1482,6 +1486,9 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
     assert store.read("turn-first")["turn_lease_disposition_reason"] == "adopted"
     assert [store.read(row["task_id"])["status"] for row in runs] == ["running", "running"]
     assert worker._scan_turn_children(second)["live"] == ["worker-a", "worker-b"]
+    # Its own next handoff hands them on as active wait handles.
+    active, _settled, unproven = coordinator_handoff._child_inventory(second)
+    assert ([row["task_id"] for row in active], unproven) == (["worker-a", "worker-b"], [])
 
     # The successor, and no other turn, reads the reply of a read-only child it adopted.
     (task_store / "worker-a.result").write_bytes(b"found it")

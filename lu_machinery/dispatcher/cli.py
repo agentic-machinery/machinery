@@ -1689,17 +1689,13 @@ def _dispatch(args) -> int:
         # A turn never falls back to a plain process (its run is bounded only by its scope), so a host that
         # cannot isolate it refuses before its stream's lease is claimed. reserve() claims that lease; a dry run
         # only reads it, writing nothing.
-        from lu_machinery.dispatcher import lineage
         from lu_machinery.orchestration import dispatch_isolation
 
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
             if not (probed := dispatch_isolation.probe_isolation()).ready:
                 raise host_admission.Refused(f"❌ orchestrator_isolation_unavailable: {probed.reason or 'unknown'}; "
                                              "a turn runs only in its own bounded scope", 3)
-            predecessor = lineage.held_predecessor(prompt, orchestrator["stream"])
-            if args.dry_run and (busy := host_admission.turn_lease_probe(orchestrator["stream"])) and not (
-                    # The probe names a holder only by its exact lease. The launch frees that one (below).
-                    predecessor and f"; holder_task={predecessor['task_id']} status=" in busy):
+            if args.dry_run and (busy := host_admission.turn_lease_probe(orchestrator["stream"])):
                 raise host_admission.Refused(f"❌ {busy}", 3)
     if args.dry_run:
         # The real run re-checks child_env after worktree creation in worker.py.
@@ -1802,9 +1798,6 @@ def _dispatch(args) -> int:
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
         # A turn's run nonce exists before its lease is claimed, which names it; the hold, record and scope keep it.
         turn = {} if orchestrator is None else {"run_nonce": turn_run_nonce, "turn_ttl_s": turn_ttl_s}
-        if orchestrator is not None and predecessor is not None:
-            # This turn adopts the live children (worker.start), so they no longer hold the claim it needs.
-            worker._release_stream(predecessor, evidence_lost=False, adopted=True)
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id,
                             refusal_reason=RefusalReason.SLOT_RESERVATION):
             hold = stack.enter_context(host_admission.reserve(

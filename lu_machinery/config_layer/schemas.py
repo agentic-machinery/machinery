@@ -145,10 +145,11 @@ def _validate_contract_canary_accounts(data: Any, file_path: Path) -> None:
 
 def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    keys = frozenset({"schema_version", "streams"})
+    keys = frozenset({"schema_version", "context_unknown_alert_seconds", "streams"})
     _check_keys(root, file_path, "", required=keys, allowed=keys)
     if root["schema_version"] != "coordinator-reporting.v1":
         _fail(file_path, "schema_version", "must be 'coordinator-reporting.v1'")
+    _require_int(root["context_unknown_alert_seconds"], file_path, "context_unknown_alert_seconds", min_val=1)
     required = frozenset({"epic", "name", "milestone"})
     seen: set[int] = set()
     for index, value in enumerate(_require_list(root["streams"], file_path, "streams")):

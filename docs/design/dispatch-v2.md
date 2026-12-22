@@ -107,10 +107,12 @@ no longer hold the stream claim, and the new turn takes them over:
 - Messages addressed to the predecessor go to the adopting turn while it runs. After
   several handoffs they go to the newest one.
 - It can read an adopted ordinary read-only child's reply with `dispatch wait --reply`.
+  A turn placed on a peer cannot do that yet.
 
 An unknown or unreadable child still holds the claim. A line that does not verify
 adopts nothing: the dispatcher prints the reason and the launch follows the usual
-claim rules. The turn's limit on concurrent children counts only the ones it
+claim rules. A dry run does not read the line, so it still reports the stream as
+leased. The turn's limit on concurrent children counts only the ones it
 dispatched itself, and `stage-result` still accepts only those.
 
 See the [orchestrator turn runbook](../../agents_extensions/shared/skills/drive-epic/references/orchestrator-turn.md)

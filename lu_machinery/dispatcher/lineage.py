@@ -21,7 +21,6 @@ from io import BufferedReader, FileIO
 from pathlib import Path
 from typing import Any, TypedDict
 
-from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import StateRootError
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.dispatcher import store
@@ -182,22 +181,14 @@ def handed_off_by(prompt: bytes, stream: str | None) -> dict[str, Any] | None:
     return turn
 
 
-def held_predecessor(prompt: bytes, stream: str) -> dict[str, Any] | None:
-    """The turn whose verified handoff ``prompt`` continues, when only its live children still hold its stream claim.
-
-    The successor adopts those children, so they need not hold it. None in every other case: the claim stays as it is.
-    """
-    from lu_machinery.dispatcher import worker
-
+def continues(prompt: bytes, stream: str, turn: dict[str, Any]) -> bool:
+    """Whether ``prompt`` proves its turn is the successor ``turn`` handed off to; an invalid link says why it is not."""
     try:
-        turn = handed_off_by(prompt, stream)
+        predecessor = handed_off_by(prompt, stream)
     except LineageRefusal as exc:
         print(f"dispatcher: the brief's Successor-of line adopts no children: {exc}", file=sys.stderr)
-        return None
-    if turn is None or not worker._children_hold_may_rerelease(turn):
-        return None
-    others = {**worker._scan_turn_children(turn), "live": []}
-    return None if worker._turn_lease_child_block_reason(turn, others) else turn
+        return False
+    return predecessor is not None and all(predecessor[key] == turn.get(key) for key in ("task_id", "run_nonce"))
 
 
 def adopt(successor: dict[str, Any], prompt: bytes) -> dict[str, Any] | None:
@@ -205,24 +196,27 @@ def adopt(successor: dict[str, Any], prompt: bytes) -> dict[str, Any] | None:
     try:
         predecessor = handed_off_by(prompt, _stream(successor))
     except LineageRefusal:
-        return None  # ``held_predecessor`` already said why
+        return None  # an invalid link adopts nothing (``continues``)
     if predecessor is not None and (children := live_children(predecessor)):
         successor[ADOPTED_CHILDREN_KEY] = children
     return predecessor
 
 
 def live_children(turn: dict[str, Any]) -> list[TaskIdentity]:
-    """The exact runs still working for ``turn``, those it adopted itself included."""
-    from lu_machinery.dispatcher import worker
+    """The exact runs still starting or working for ``turn``, those it adopted itself included.
 
-    scan = worker._scan_turn_children(turn)
-    return [{"task_id": child["task_id"], "run_nonce": child["run_nonce"]} for child in scan["children"]
-            if child["task_id"] in scan["live"] and child["run_nonce"]]
+    Each run is judged by its own record: a relaunched task id also has a run that ended.
+    """
+    from lu_machinery.orchestration import coordinator_handoff
+
+    active, _settled, unproven = coordinator_handoff._child_inventory(turn)
+    starting = [row for row in unproven if row["reason"] == "not_started" and row["run_nonce"]]
+    return [{"task_id": row["task_id"], "run_nonce": row["run_nonce"]} for row in (*active, *starting)]
 
 
 def _adoption_path(turn: dict[str, Any]) -> Path:
     # Beside the turn's context-handoff request. Its own supervisor still rewrites the record, which would drop a field.
-    return store.record_path(turn["task_id"]).with_suffix(".artifacts") / f"adopted-by-{turn['run_nonce']}.json"
+    return store.record_path(turn["task_id"]).with_suffix(".artifacts") / f"adopted-by-{turn['run_nonce']}"
 
 
 def record_adoption(predecessor: dict[str, Any], successor: TaskIdentity) -> None:
@@ -231,7 +225,7 @@ def record_adoption(predecessor: dict[str, Any], successor: TaskIdentity) -> Non
     path.parent.mkdir(mode=0o700, exist_ok=True)
     temporary = path.with_name(f".{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(json.dumps(successor) + "\n", encoding="utf-8")
+        temporary.write_text(f"{successor['task_id']} {successor['run_nonce']}\n", encoding="utf-8")
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -244,12 +238,12 @@ def adopter(task_id: str) -> dict[str, Any] | None:
     while current is not None and "orchestrator" in current and current["task_id"] not in seen:
         seen.add(current["task_id"])
         try:
-            link = json_depth.loads(_adoption_path(current).read_bytes(), max_depth=8)
+            successor, run_nonce = _adoption_path(current).read_text(encoding="utf-8").split()
         except FileNotFoundError:
             break
         # A successor whose launch was undone has no record, or another run's: it took nothing over.
-        current = store.read(link["task_id"], missing_ok=True)
-        if current is None or current.get("run_nonce") != link["run_nonce"]:
+        current = store.read(successor, missing_ok=True)
+        if current is None or current.get("run_nonce") != run_nonce:
             break
         found = current
     return found

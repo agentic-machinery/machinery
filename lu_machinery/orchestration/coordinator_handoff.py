@@ -38,6 +38,7 @@ from lu_machinery.api.telemetry.transcript_tokens import (
     read_context_occupancy,
 )
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import store
 from lu_machinery.lib.context_profiles import resolve_coordinator_profile
 from lu_machinery.lib.session_record import validate_session_id
@@ -46,7 +47,6 @@ from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
 REQUEST_SCHEMA = "lu.coordinator-context-handoff.v1"
 DEFAULT_HANDOFF_GRACE_SECONDS = 600
 WATCHDOG_CONTEXT_CHECK_INTERVAL_S = 15.0
-UNKNOWN_CONTEXT_ALERT_S = 300.0
 NOTIFICATION_SENDER = "coordinator-handoff"
 _LOG = logging.getLogger(__name__)
 # When each supervised run's context became unknown, and whether that spell was alerted. One supervisor process
@@ -266,9 +266,10 @@ def _child_inventory(
     and reason so child-dispatch refusal, handoff publication, and grace/ceiling enforcement
     always proceed without terminating or dropping any child.
     """
-    from lu_machinery.dispatcher import worker
+    from lu_machinery.dispatcher import lineage, worker
 
     scan = worker._scan_turn_children(record)
+    adopted = {(row["task_id"], row["run_nonce"]) for row in record.get(lineage.ADOPTED_CHILDREN_KEY) or ()}
     active: list[dict[str, Any]] = []
     settled: list[dict[str, Any]] = []
     unproven: list[dict[str, Any]] = []
@@ -312,7 +313,7 @@ def _child_inventory(
             unproven.append({**row, "reason": "not_started"})
             continue
         parent_nonce = proof.get("parent_run_nonce")
-        if parent_nonce is not None and parent_nonce != own_nonce:
+        if parent_nonce is not None and parent_nonce != own_nonce and (child_id, child_nonce) not in adopted:
             unproven.append({**row, "reason": "parent_run_nonce_unproven"})
             continue
         if isinstance(status, str) and status in store.ACTIVE:
@@ -622,7 +623,7 @@ def notify_handoff(
 def _alert_unknown_context(
     decision: Mapping[str, Any], *, now: float, plane_root: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Tell the CTO once per spell that a running turn's context has been unknown for five minutes.
+    """Tell the CTO once per spell that a running turn's context has been unknown for the configured time.
 
     A blind turn passes its handoff boundary unseen. A failed publication is retried on the next check. Returns
     the alert when this call published it, else None.
@@ -632,7 +633,7 @@ def _alert_unknown_context(
         _unknown_since.pop(key, None)
         return None
     since, alerted = _unknown_since.setdefault(key, (now, False))
-    if alerted or now - since < UNKNOWN_CONTEXT_ALERT_S:
+    if alerted:
         return None
     alert = {
         "schema": "lu.coordinator-context-unknown.v1", "action": "context_unknown", "urgent": True,
@@ -646,6 +647,8 @@ def _alert_unknown_context(
         from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityService, AuthorityServiceError
         from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root, validate_plane_root
 
+        if now - since < load_config_data("coordinator_reporting.yaml")["context_unknown_alert_seconds"]:
+            return None
         with AuthorityService(root=validate_plane_root(plane_root or default_plane_root())) as service:
             service.publish_message(
                 sender=NOTIFICATION_SENDER, body=json.dumps(alert, sort_keys=True), recipients=(DURABLE_CTO_RECIPIENT,),
@@ -674,10 +677,14 @@ def enforce_running_turn(
     Returns the ``check()`` decision, enriched with ``notification`` on first crossing, or with
     ``action == "terminate"`` when an unreceipted turn has exceeded its grace window or hard ceiling
     after a handoff request was published. Unknown, stale, or ambiguous readings never trigger a
-    handoff or termination; after five minutes they alert the CTO (``alert``).
+    handoff or termination; after the configured time they alert the CTO (``alert``).
     """
+    from lu_machinery.dispatcher import worker
+
     decision = check(task_id, run_nonce, now=now, occupancy=occupancy)
-    if notify and (alert := _alert_unknown_context(
+    # A turn placed on a peer writes its session there, so main reads nothing here even when the peer reads it.
+    unreadable_here = occupancy is None and worker._placed_server(store.read(task_id, run_nonce) or {}) is not None
+    if notify and not unreadable_here and (alert := _alert_unknown_context(
             decision, now=time.time() if now is None else now, plane_root=plane_root)):
         decision["alert"] = alert
     if decision.get("action") != "handoff":

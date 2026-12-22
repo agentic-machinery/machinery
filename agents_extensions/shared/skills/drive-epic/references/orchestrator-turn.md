@@ -98,7 +98,9 @@ Per-profile coordinator handoff boundaries (`lu_machinery/config/context_profile
 - **Fail-closed telemetry:** Below-threshold and unverified (`unknown`, `stale_sample`,
   `ambiguous_sample`, `transcript_unavailable`) readings never refuse child dispatches, publish a
   handoff request, or trigger termination. A reading that stays unknown for five minutes sends
-  `claude-cto` one urgent alert that names the reason. Ordinary workers and CTO seats are unaffected.
+  `claude-cto` one urgent alert that names the reason; the delay is `context_unknown_alert_seconds` in
+  `lu_machinery/config/coordinator_reporting.yaml`. A turn placed on a peer raises no such alert: main cannot
+  read its session. Ordinary workers and CTO seats are unaffected.
 
 You may also check occupancy directly at any point (the nonce is `run_nonce` in your record):
 

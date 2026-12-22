@@ -1,4 +1,6 @@
 schema_version: coordinator-reporting.v1
+# A running turn whose context size stays unknown this long alerts the CTO.
+context_unknown_alert_seconds: 300
 streams:
   - epic: 11254
     name: Machinery

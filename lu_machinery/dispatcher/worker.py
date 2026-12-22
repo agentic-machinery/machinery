@@ -1324,7 +1324,7 @@ def _release_stream(record: dict, *, evidence_lost: bool, adopted: bool = False)
     no child task is live, unknown or unreadable. ``evidence_lost`` (the record was found damaged, replaced or
     missing and had to be rebuilt) keeps the lease, as do a fallback launch, a probe error and anything unknown;
     so does a supervisor that dies first. ``adopted`` says a verified successor is taking the turn's live children
-    over (lineage.held_predecessor), so those alone no longer keep it. Only the exact lease this run claimed is
+    over (host_admission.claim_turn), so those alone no longer keep it. Only the exact lease this run claimed is
     released, at the Monitor that granted it; a Monitor outage or a lost answer keeps it held until its exact
     holder or an operator releases it. Once the published record is verified as this run's terminal turn,
     ``turn_lease_disposition`` and ``turn_lease_disposition_reason`` record whether the claim was released or why it

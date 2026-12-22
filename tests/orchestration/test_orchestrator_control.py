@@ -670,6 +670,11 @@ def test_a_context_unknown_for_five_minutes_alerts_the_cto_once_per_spell(turn, 
     stdout.write_bytes(b"")
     assert enforce(360.0) is None and enforce(659.0) is None and enforce(660.0) is not None
 
+    # A turn placed on a peer keeps its session there: main reads nothing, and that is no alert.
+    store.replace({**store.read(TURN), "placement": {"server": "peer-a"}})
+    monkeypatch.setattr(coordinator_handoff, "_unknown_since", {})
+    assert enforce(700.0) is None and enforce(7000.0) is None
+
     with AuthorityService(root=plane_root) as service:
         rows = service._conn.execute("SELECT recipient FROM authority_deliveries").fetchall()
     assert [row["recipient"] for row in rows] == [DURABLE_CTO_RECIPIENT] * 2
