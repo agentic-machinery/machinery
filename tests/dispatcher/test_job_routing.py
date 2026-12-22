@@ -141,7 +141,7 @@ def test_unapproved_models_and_dropped_jobs_cannot_hide_behind_a_winning_first_c
     rows = {
         "coordinator": [SOL, OPUS, NEON], "hard_code": [ASTRA, OPUS, NEON],
         "machinery_security_code": [ASTRA], "security_code": [ASTRA, OPUS, NEON],
-        "everyday_code": [SOL, HELIUM, OPUS], "bounded_code": [HELIUM, SOL, HAIKU],
+        "everyday_code": [SOL, HELIUM, OPUS], "bounded_code": [HELIUM, SOL, "claude-sonnet-5-6", HAIKU],
         "fact_gathering": [HELIUM, HAIKU, LUNA], "mechanical": [HELIUM, HAIKU],
         "ukrainian_writing": [ASTRA], "ukrainian_review": [NEON, REVIEW_OPUS],
         "advice": [OPUS, NEON], "council": [ASTRA, REVIEW_OPUS, NEON], "code_review": [],

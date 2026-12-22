@@ -326,15 +326,16 @@ def test_explicit_driver_opus_is_admitted(name, lane, via_env, launch_with_usage
 
 @pytest.mark.rules_core_absent
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh", "start-claude-cto.sh"))
-@pytest.mark.parametrize("model", ("sonnet", "claude-sonnet-5-5", "Sonnet[1m]", "opusplan"))
+@pytest.mark.parametrize("model", ("sonnet", "claude-sonnet-5-6", "claude-sonnet-5-5", "Sonnet[1m]", "opusplan"))
 @pytest.mark.parametrize("via_env", (False, True))
-def test_retired_sonnet_never_launches(name, model, via_env, launch_with_usage) -> None:
-    """#2643 defect class: a launcher alias or environment pin still starts retired Sonnet."""
+def test_sonnet_never_launches(name, model, via_env, launch_with_usage) -> None:
+    """Defect class: a launcher alias or environment pin starts a session on Sonnet, retired or bounded-work only."""
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
     result = launch_with_usage("0", *args, *(() if via_env else ("--model", model)), name=name,
                                env={"LAUNCHER_MODEL": model} if via_env else None)
     assert result.returncode == 2, result.stderr
-    assert "claude-sonnet-5-5' is retired in the model catalog" in result.stderr
+    refusal = "is retired in the model catalog" if model == "claude-sonnet-5-5" else "MECHANICAL_TASK_REFUSED"
+    assert refusal in result.stderr
     assert "would claim lease" not in result.stdout
     assert "would exec" not in result.stdout
 
