@@ -426,9 +426,10 @@ def parse(
         # it stopped, so the reply is every message after the last tool call, as streamed (#2015).
         text = "".join("".join(parts) for _, parts in final)
     usage = _accounting_usage(result, trustworthy=stream_clean and terminals == 1)
+    switched = tuple(model or "unknown" for model in answered) if len(answered) > 1 else ()
     if overloaded and stream_clean and terminals == 1 and error == "claude: terminal result unsuccessful" and isinstance(result.get("result"), str):
         return ParsedResult(None, usage, f"claude: {result['result']}", rate_limited=True,
-                            mcp_failures=mcp_failure_counts(mcp_failures))
+                            mcp_failures=mcp_failure_counts(mcp_failures), switched_models=switched)
     # A schema-bound run returns the receipt on structured_output. The result
     # string can be empty or a preamble; neither one is the receipt.
     if output_schema is not None and not stream_clean:
@@ -469,7 +470,7 @@ def parse(
         text, usage, error or (None if text else "claude: missing final text"),
         resolved_model=resolved_model, sources_mcp_call_count=len(sources_calls & completed),
         provider_terminal_error_code=error_code, mcp_failures=mcp_failure_counts(mcp_failures),
-        switched_models=tuple(model or "unknown" for model in answered) if len(answered) > 1 else (),
+        switched_models=switched,
     )
 
 
