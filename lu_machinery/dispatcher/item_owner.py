@@ -3,7 +3,8 @@
 The owner is the seat that keeps the item until its result is seen working: at dispatch, the task itself.
 The deputy is the first live seat of ``_seats``: the task or coordinator turn that dispatched it, its lane's
 current coordinator, the initiator's registered seat, else the CTO. When an owner task has ended,
-``hand_over`` records the next live seat as the owner and tells it through Fleet Comms.
+``hand_over`` records the next live seat as the owner and tells it through Fleet Comms. An item the CTO owns
+may have no deputy (None): no seat ranks after it here.
 
 A merged write task is still handed over: nothing in a task record shows its item working on the servers.
 Only a ``done`` read-only task or coordinator turn delivered its item, a sealed reply or a handoff.
@@ -23,8 +24,7 @@ from typing import Any
 from lu_machinery.dispatcher import store
 
 HANDOVER_KEY = "owner_handover"  # {"from": <old owner>, "at": <ISO-8601 UTC>, "message_id": <id, None until told>}
-_SENDER = "dispatcher"
-_CTO_DEPUTY_LANE = "infra"  # stands in while the CTO is not live; its seat is the lane's sender in driver_lanes.json
+_SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
 # An unreadable record or registry, or a Fleet plane that refuses: none of them may stop a dispatch or a settlement.
 _FAILURES = (OSError, ValueError, LookupError, TypeError, RuntimeError, sqlite3.Error)
 _LOG = logging.getLogger(__name__)
@@ -125,7 +125,6 @@ def _candidates(record: dict[str, Any]) -> Iterator[object]:
         yield _attempt(functools.partial(_lane_coordinator, stream))
     yield record.get("initiator")
     yield DURABLE_CTO_RECIPIENT
-    yield _attempt(_cto_deputy)
 
 
 def _attempt[T](lookup: Callable[[], T]) -> T | None:
@@ -157,16 +156,10 @@ def _lane_coordinator(stream: str) -> str | None:
     return None
 
 
-def _cto_deputy() -> str | None:
-    from lu_machinery.ops.driver_lanes import load_registry
-
-    return next((lane.sender for lane in load_registry().lanes if lane.epic == _CTO_DEPUTY_LANE), None)
-
-
 def _tell(owner: str, items: list[tuple[dict[str, Any], str | None]]) -> str | None:
     """Send ``owner`` one message naming its new items; its message id, or None when it was not sent."""
-    lines = [f"You now own {len(items)} item(s): the owner ended before the item was shown working. Merged is not "
-             "done. Keep each item until its result is seen working, then close it."]
+    lines = [f"You now own {len(items)} item(s) whose owner ended before the item was shown working.",
+             "Merged is not done: keep each item until its result is seen working, then close it."]
     for record, deputy in items:
         ticket = record.get("ticket") or "none"
         lines.append(f"- task {record['task_id']} ({record['status']}), ticket {ticket}, "

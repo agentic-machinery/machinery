@@ -123,7 +123,7 @@ def test_finished_owner_hands_an_unproven_item_to_its_deputy_once(item_seats, fi
     if not moves:
         assert _seats_of("work") == ("work", CTO) and item_seats.sent == []
         return
-    assert _seats_of("work") == (CTO, INFRA) == (record["owner"], record["deputy"])
+    assert _seats_of("work") == (CTO, None) == (record["owner"], record["deputy"])
     [(recipients, body, message_id)] = item_seats.sent
     assert recipients == [CTO] and "task work" in body and "o/r#7" in body
     handover = store.read("work")["owner_handover"]
@@ -135,7 +135,7 @@ def test_new_owner_is_recorded_while_fleet_is_down_and_told_by_the_cleanup(item_
     monkeypatch.setattr(worker, "_settle_left", lambda *_: None)
     item_seats.down = True
     item_owner.hand_over([item_seats.write("work")])
-    assert _seats_of("work") == (CTO, INFRA) and store.read("work")["owner_handover"]["message_id"] is None
+    assert _seats_of("work") == (CTO, None) and store.read("work")["owner_handover"]["message_id"] is None
     item_seats.down = False
     worker.settle_left_worktrees()
     worker.settle_left_worktrees()
