@@ -356,6 +356,7 @@ def parse(
     synthetic_billing_error = False
     saw_model_activity = False
     models: set[str] = set()
+    answered: dict[str, None] = {}  # main-thread models by last answer, so the final one answered last
     final: list[tuple[object, list[str]]] = []  # (message id, text blocks) of each message after the last tool call
     # Runtime evidence for Ukrainian reviews: Sources tool calls whose result came back without error.
     sources_calls, completed = set(), set()
@@ -403,7 +404,9 @@ def parse(
                 saw_model_activity |= model != "<synthetic>"
                 if "parent_tool_use_id" in event and event["parent_tool_use_id"] is None:
                     if model != "<synthetic>":
-                        models.add(_reported_model(model))
+                        models.add(reported := _reported_model(model))
+                        answered.pop(reported, None)
+                        answered[reported] = None
                     synthetic_billing_error = (
                         model == "<synthetic>" and event.get("error") == ClaudeProviderRefusal.BILLING
                     )
@@ -466,6 +469,7 @@ def parse(
         text, usage, error or (None if text else "claude: missing final text"),
         resolved_model=resolved_model, sources_mcp_call_count=len(sources_calls & completed),
         provider_terminal_error_code=error_code, mcp_failures=mcp_failure_counts(mcp_failures),
+        switched_models=tuple(model or "unknown" for model in answered) if len(answered) > 1 else (),
     )
 
 

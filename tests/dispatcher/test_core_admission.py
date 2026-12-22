@@ -211,6 +211,8 @@ _NEWEST_OPUS = "claude-opus-5-6"  # what the bare alias runs
         pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_NEWEST_OPUS, _HAIKU), _NEWEST_OPUS, "done", id="subagent-attested"),
         pytest.param("opus", (_NEWEST_OPUS, "claude-opus-5"), (), (_NEWEST_OPUS, "claude-opus-5"), None, "failed",
                      id="mid-run-refusal-fallback-accepted"),
+        pytest.param("opus", (_NEWEST_OPUS, "claude-opus-4-8"), (_HAIKU,), (_NEWEST_OPUS, "claude-opus-4-8", _HAIKU),
+                     None, "failed", id="answering-model-lost-after-cybersecurity-fallback"),
         pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_HAIKU,), None, "failed", id="subagent-usage-disagreement"),
         pytest.param("opus", (_NEWEST_OPUS,), (), (_NEWEST_OPUS,), _NEWEST_OPUS, "done", id="request-echo-instead-of-plain-executor"),
     ],
@@ -267,6 +269,8 @@ def test_claude_worker_settles_from_executed_model(
     assert (settled["resolved_model"], settled["resolved_model_known"], settled["resolved_model_source"]) == (
         (attested, True, "claude-stream-json") if attested else ("unknown", False, "pending")
     )
+    # Defect: a safeguard switch left no trace of the model that answered (#3160).
+    assert settled.get("switched_models") == (list(main_thread) if len(main_thread) > 1 else None)
 
 
 def _spawn_refused_record(tmp_path, monkeypatch, task_id):

@@ -2616,7 +2616,7 @@ def _record_stopped_command(record: dict, path: Path, note: StoppedCommand) -> N
 
 
 def _record_provider_findings(record: dict, parsed: ParsedResult) -> None:
-    """Keep the provider's Codex process rejection reasons and its MCP client failures on the record.
+    """Keep the provider's Codex process rejection reasons, model switches and MCP client failures on the record.
 
     Each distinct MCP failure is also one telemetry event naming the server, phase and task (#2466).
     """
@@ -2624,6 +2624,8 @@ def _record_provider_findings(record: dict, parsed: ParsedResult) -> None:
 
     if reasons := getattr(parsed, "exec_rejection_reasons", ()):
         record["codex_exec_rejection_reasons"] = list(reasons)
+    if parsed.switched_models:
+        record["switched_models"] = list(parsed.switched_models)
     if failures := parsed.mcp_failures:
         record["mcp_failures"] = [dict(failure) for failure in failures]
         for failure in failures:
