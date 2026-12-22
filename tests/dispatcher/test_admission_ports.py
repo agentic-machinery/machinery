@@ -615,6 +615,8 @@ def _helper_repo(box, monkeypatch):
 
 
 _HELPER_WRITE = ("--mode", "workspace-write", "--worktree", "--owned-path", "uv.lock")
+_BOUNDED_BRIEF = (*_HELPER_WRITE, "--research-task-family", "bounded_implementation", "--research-role",
+                  "implementation", "--verify-command", "true")
 
 
 @pytest.mark.parametrize("model", ["claude-haiku-5-5", "haiku"])
@@ -659,6 +661,29 @@ def test_dispatch_refuses_the_closed_grok_model_on_every_route(headroom_box, mon
     assert headroom_box.dispatch(*flags, "--dry-run", agent=agent, model=model) == 2
     assert "model grok-4.7 is closed" in capsys.readouterr().err
     assert headroom_box.launches == []
+
+
+@pytest.mark.parametrize(("model", "flags", "refusal"), [
+    pytest.param("claude-sonnet-5-6", _BOUNDED_BRIEF, None, id="bounded"),
+    pytest.param("sonnet", _BOUNDED_BRIEF, None, id="bounded-alias"),
+    pytest.param("claude-sonnet-5-5", _BOUNDED_BRIEF, "is retired in the model catalog", id="sonnet-5-5"),
+    pytest.param("claude-sonnet-5-6", _HELPER_WRITE, "MECHANICAL_TASK_REFUSED", id="untyped"),
+    pytest.param("claude-sonnet-5-6", ("--review-profile", "code", "--risk", "low"), "holds no review", id="review"),
+    pytest.param("claude-sonnet-5-6", (*_HELPER_WRITE, "--research-task-family", "routine_mechanical"),
+                 "MECHANICAL_TASK_REFUSED", id="helper-family"),
+    pytest.param("claude-sonnet-5-6", (*_BOUNDED_BRIEF, "--owned-path", "start-claude.sh"),
+                 "security-sensitive", id="security-code"),
+    pytest.param("claude-sonnet-5-6", (*_BOUNDED_BRIEF, "--research-track", "l2-uk-en"),
+                 "Ukrainian", id="ukrainian"),
+])
+def test_dispatch_admits_sonnet_for_bounded_work_only(headroom_box, monkeypatch, capsys, model, flags, refusal):
+    """Defect class (#3160): Sonnet 5.6 runs work outside a bounded brief, or Sonnet 5.5 runs at all."""
+    repo = _helper_repo(headroom_box, monkeypatch)
+    (repo / "start-claude.sh").write_text("true\n")  # an owned path must exist
+    result = headroom_box.dispatch(*flags, "--dry-run", agent="claude", model=model)
+    output = capsys.readouterr()
+    assert result == (0 if refusal is None else 2), output.err
+    assert refusal is None or refusal in output.err
 
 
 def test_an_advisor_envelope_does_not_widen_what_haiku_may_do(headroom_box, monkeypatch, capsys):

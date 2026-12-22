@@ -808,6 +808,24 @@ models:
       - https://platform.claude.com/docs/en/models/overview
       - https://platform.claude.com/docs/en/models/haiku-5-5/overview
       - https://platform.claude.com/docs/en/about-claude/pricing
+  claude-sonnet-5-6:
+    routing_wire_ids:
+      native_claude: claude-sonnet-5-6
+    family: anthropic
+    tier: frontier_practical
+    lifecycle: active
+    # mechanical_only puts it behind the typed-brief gate, the same as Haiku.
+    roles: [mechanical_only, bounded_implementation]
+    transports: [native_claude]
+    strengths: [well_scoped_code, english_prose]
+    weaknesses: [no_ukrainian_content, no_formal_review, no_design_or_approval, no_security_code, no_driver]
+    notes: >-
+      Bounded code and English prose only (#3160): a workspace-write
+      bounded_implementation brief with owned paths and a verify command, or an
+      explicit advisor envelope. Security, Ukrainian, review, design, advisory
+      and driver work is refused.
+    sources:
+      - https://platform.claude.com/docs/en/models/overview
   claude-sonnet-5-5:
     family: anthropic
     tier: frontier_practical

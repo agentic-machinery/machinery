@@ -257,6 +257,7 @@ def test_protected_tooling_cannot_request_an_ordinary_code_review_in_the_write_b
     assert not right.refusals
 
 
+@pytest.mark.usefixtures("grok_open")
 def test_unlisted_route_cannot_borrow_the_models_review_profile():
     with pytest.raises(store.RefusalError, match="review_profile_refused"):
         checks.check_model_admission("cursor", "grok-4.7-high", "read-only", {"review_profile": "code"}, b"Review")

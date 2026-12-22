@@ -392,13 +392,14 @@ def test_unknown_activity_and_unknown_model():
     for mode, model in (("workspace-write", "auto"), ("read-only", "grok-4.7-build"), ("read-only", "claude-opus-5-5")):
         with pytest.raises(ValueError, match=r"cursor_auto_outside_coding_task|CURSOR_MODEL_NOT_APPROVED|CURSOR_CLAUDE_REFUSED"):
             check_model_admission("cursor", model, mode, {}, b"")
-    check_model_admission("cursor", "grok-4.7-high", "read-only", {}, b"")
+    with pytest.raises(ValueError, match=r"model grok-4\.7 is closed"):
+        check_model_admission("cursor", "grok-4.7-high", "read-only", {}, b"")
     check_model_admission("claude", "opus", "read-only", {}, b"")
     check_model_admission("claude", "fable", "read-only", {}, b"")
     check_model_admission("codex", f"{CURRENT_SOL}-high", "read-only", {}, b"")
     check_model_admission("agy", "claude-opus-5-5-high", "read-only", {}, b"")
     for pin in (
-        "claude-opus-5-7", "claude-sonnet-5-6", "claude-fable-5-3", "claude-opus-5-7[1m]",
+        "claude-opus-5-7", "claude-sonnet-5-7", "claude-fable-5-3", "claude-opus-5-7[1m]",
         "gpt-6-luna-garbage", "gpt-6-luna-highest", "grok-4.7-build-fast",
     ):
         with pytest.raises(ValueError, match=re.escape(unknown_model_refusal(pin))):
@@ -481,9 +482,9 @@ def test_catalog_requires_activity_roles_for_reviewers_and_the_advisor(mutate, m
 def test_catalog_rejects_a_high_ladder_seat_outside_risk_reviewer_models():
     """#9538: the high ladder can list only the models risk_reviewer_models.high names."""
     broken = deepcopy(load_model_catalog())
-    broken["review_scheduler"]["risk_reviewer_models"]["high"].remove("grok-4.7")
+    broken["review_scheduler"]["risk_reviewer_models"]["high"].remove("gemini-4-neon")
     with pytest.raises(
-        ModelCatalogError, match=rf"review_ladders\.high candidate 'grok-4\.7-native'.*performed only by {re.escape(CURRENT_SOL)}, {CURRENT_OPUS}, gemini-4-neon"
+        ModelCatalogError, match=rf"review_ladders\.high candidate 'gemini-4-neon-high'.*performed only by {re.escape(CURRENT_SOL)}, {CURRENT_OPUS}"
     ):
         validate_catalog(broken)
 
@@ -813,7 +814,7 @@ def test_catalog_rejects_cursor_auto_as_formal_review_identity():
 
 def test_catalog_enforces_quality_floor_and_homogeneous_rungs():
     broken = deepcopy(load_model_catalog())
-    broken["models"]["grok-4.7"]["tier"] = "economical"
+    broken["models"]["gemini-4-neon"]["tier"] = "economical"
     with pytest.raises(ModelCatalogError, match="mixes quality tiers"):
         validate_catalog(broken)
 
@@ -952,7 +953,8 @@ def test_catalog_refuses_a_direct_bounded_worker_route():
         ("claude-opus-5-5[1m]", "claude-opus-5-5"),
         ("claude-opus-5-6", "claude-opus-5-6"),
         ("claude-opus-5-7", None),
-        ("claude-sonnet-5-6", None),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("claude-sonnet-5-7", None),
         ("claude-fable-5-3", None),
         ("claude-opus-5-6[1m]", "claude-opus-5-6"),
         ("claude-opus-5-7[1m]", None),
@@ -1014,7 +1016,7 @@ def test_retired_model_refusal_admits_non_retired_ids(model):
     ("model", "prefix", "kind"),
     [
         ("claude-opus-5-7", "claude-opus-5", "retired"),
-        ("claude-sonnet-5-6", "claude-sonnet-5", "retired"),
+        ("claude-sonnet-5-7", "claude-sonnet-5", "retired"),
         ("claude-fable-5-3", "claude-fable-5", "retired"),
         ("gemma-4-26b-a4b-it", "google-ais/gemma-4-31b-it", "active"),
         ("google-ais/gemma-4-26b-a4b-it", "google-ais/gemma-4-31b-it", "active"),
@@ -1337,7 +1339,7 @@ def test_unpinned_agy_review_runs_the_formal_review_default_not_the_work_model(m
     aliased = {**attempt, "review_profile": "code", "task_family": "ukrainian-review"}
     with pytest.raises(target_admission.ReviewAdmissionRefused, match="is retired in the model catalog"):
         target_admission.resolve_and_admit(("claude",), model="claude-sonnet-5-5", **aliased)
-    with pytest.raises(ValueError, match="UKRAINIAN_REVIEW_SEAT_REFUSED"):
+    with pytest.raises(ValueError, match=r"model grok-4\.7 is closed"):
         checks.check_model_admission("cursor", "grok-4.7-high", "read-only", review, b"review the change")
     checks.check_model_admission(
         "claude", CURRENT_OPUS, "read-only",
@@ -1438,12 +1440,12 @@ def test_driver_brief_population_follows_catalog_capabilities():
     from lu_machinery.review.model_catalog import driver_brief_models
 
     catalog = deepcopy(load_model_catalog())
-    assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-haiku-5-5"}
+    assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-haiku-5-5", "claude-sonnet-5-6"}
     catalog["models"]["claude-haiku-5-5"]["roles"].remove("bounded_implementation")
-    assert driver_brief_models(catalog) == {"gpt-6-luna"}
+    assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-sonnet-5-6"}
     catalog["models"]["claude-haiku-5-5"]["roles"].append("bounded_implementation")
     catalog["models"]["claude-haiku-5-5"]["lifecycle"] = "hold"
-    assert driver_brief_models(catalog) == {"gpt-6-luna"}
+    assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-sonnet-5-6"}
 
 
 @pytest.mark.parametrize(

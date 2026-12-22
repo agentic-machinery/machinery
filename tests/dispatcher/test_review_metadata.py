@@ -150,6 +150,7 @@ def test_review_metadata_loss_round_trip_enforces_risk_and_subjects(dispatch, mo
     ("sol", CURRENT_SOL, "--owned-path", "lu_machinery/dispatcher/providers/codex.py"),
     ("cursor", "grok-4.7-high", "--owned-path", "lu_machinery/dispatcher/providers/cursor.py"),
 ])
+@pytest.mark.usefixtures("grok_open")
 def test_subject_self_review_effective_identity_or_unknown_refused_before_launch(
     dispatch, capsys, monkeypatch, agent, model, flag, value,
 ):
@@ -496,6 +497,7 @@ def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, m
 
 
 @pytest.mark.usefixtures("neon_code_review_on")
+@pytest.mark.usefixtures("grok_open")
 def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypatch, tmp_path, capsys):
     """Defect class: dispatch treats a shared commit like a separable branch."""
     repo, origin = tmp_path / "repo", tmp_path / "origin.git"

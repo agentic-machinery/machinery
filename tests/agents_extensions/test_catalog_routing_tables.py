@@ -309,11 +309,11 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
         assert CURRENT_OPUS in on_ladder, risk
         # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
         assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
-        assert "grok-4.7-native" in on_ladder, risk
+        assert "grok-4.7-native" not in on_ladder, risk  # Grok is closed for the fleet.
     for risk in ("low", "medium", "high", "critical"):
         routes = catalog["roles"][f"code_review_{risk}"]["routes"]
         assert not [route for route in routes if route.endswith("/cursor_fallback")]
-        assert "xai_reviewer/native" in routes
+        assert "xai_reviewer/native" not in routes
     assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native"]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
     opus = catalog["models"][CURRENT_OPUS]

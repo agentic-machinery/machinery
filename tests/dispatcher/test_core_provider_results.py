@@ -68,6 +68,7 @@ _LEGACY_VERSION = 'if sys.argv[1:] == ["--version"]:\n    sys.exit(print("2026.1
     ["Grok 4.7 256K Medium"], ["Grok 4.7 256K High", "Grok 4.7 500K High"],
 ])
 @pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+@pytest.mark.usefixtures("grok_open")
 def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandbox, monkeypatch, mode, models):
     from lu_machinery.review import record_cf_verdict as recorder
 
@@ -119,6 +120,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
 
 
 
+@pytest.mark.usefixtures("grok_open")
 def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_attestation(sandbox, capsys):
     """Defect (#12014): a running Cursor author's PR was unreviewable until its task exited."""
     binary_dir = sandbox.repo.parent / "bin"
