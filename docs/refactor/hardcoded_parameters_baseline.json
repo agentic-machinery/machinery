@@ -46,7 +46,6 @@
    "host_port": 10,
    "interval_timeout": 8,
    "limit": 5,
-   "model_id": 1,
    "path": 4,
    "provider_account": 3,
    "recipient_channel": 2,
@@ -1173,8 +1172,7 @@
    "limit": 1
   },
   "lu_machinery/dispatcher/runtime_context.py": {
-   "limit": 3,
-   "model_id": 2
+   "limit": 3
   },
   "lu_machinery/dispatcher/scratch.py": {
    "interval_timeout": 1
@@ -1613,14 +1611,10 @@
    "provider_account": 2
   },
   "lu_machinery/launchers/codex.sh": {
-   "effort": 1,
-   "interval_timeout": 4,
-   "model_id": 6
+   "interval_timeout": 4
   },
   "lu_machinery/launchers/muse.sh": {
-   "effort": 1,
    "interval_timeout": 1,
-   "model_id": 2,
    "provider_account": 1
   },
   "lu_machinery/lib/claude_weekly_used.py": {
@@ -1631,8 +1625,7 @@
    "threshold": 1
   },
   "lu_machinery/lib/codex_cc_route.sh": {
-   "host_port": 3,
-   "model_id": 4
+   "host_port": 3
   },
   "lu_machinery/lib/driver_scope.sh": {
    "interval_timeout": 12,
@@ -1649,10 +1642,8 @@
    "limit": 1
   },
   "lu_machinery/lib/launcher_core.sh": {
-   "effort": 5,
    "interval_timeout": 12,
    "limit": 1,
-   "model_id": 16,
    "provider_account": 2
   },
   "lu_machinery/lib/lu-start-cto.workspace.sh": {
@@ -2329,15 +2320,13 @@
   },
   "lu_machinery/session_canary/codex_lane.py": {
    "limit": 3,
-   "model_id": 2,
    "provider_account": 4
   },
   "lu_machinery/session_canary/diary.py": {
    "limit": 8
   },
   "lu_machinery/session_canary/gemini_lane.py": {
-   "limit": 1,
-   "model_id": 1
+   "limit": 1
   },
   "lu_machinery/session_canary/handoff_select.py": {
    "interval_timeout": 1,
@@ -2347,7 +2336,6 @@
   },
   "lu_machinery/session_canary/muse_lane.py": {
    "limit": 1,
-   "model_id": 1,
    "provider_account": 2
   },
   "lu_machinery/session_canary/recall_core.py": {
@@ -2394,8 +2382,7 @@
   },
   "lu_machinery/session_supervisor/__init__.py": {
    "interval_timeout": 3,
-   "limit": 11,
-   "model_id": 1
+   "limit": 11
   },
   "lu_machinery/session_supervisor/remote.py": {
    "host_port": 4,
@@ -2435,14 +2422,10 @@
   "lu_machinery/sql/operation_authority_v1.sql": {
    "interval_timeout": 1
   },
-  "lu_machinery/start-claude-cto.sh": {
-   "effort": 2
-  },
   "lu_machinery/start-codex-cto.sh": {
    "interval_timeout": 1
   },
   "lu_machinery/start-kube-dojo-driver.sh": {
-   "effort": 1,
    "recipient_channel": 1,
    "repository": 1
   },

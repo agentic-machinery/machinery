@@ -1,489 +1,184 @@
-# Closeout Review Checklist
+# Closeout review checklist
 
-> **Scope**: the closeout gate for a change already made — freezes scope,
-> resolves the exact target, runs a non-mutating review, resolves a
-> cross-family reviewer, and requires separate behavior proof for
-> user-visible changes. For the exact-head review comment, use
-> `"$PY" -I -m lu_machinery.review.record_cf_verdict` after the toolful review settles.
-> Resolve `PY` with the [review-loop setup](../review-loop/SKILL.md#review-loop).
-> The `-I` flag keeps the worktree off Python's import path so the command loads
-> the installed recorder.
+For a change that is already made. `"$PY"` is the
+[bound interpreter](../full-send/references/delivery.md#interpreter). All state for one review lives in one file:
 
-All state for one review lives in a single JSON file so every step below
-can be a separate CLI call. Pick a path once per review and reuse it:
-
-```
+```bash
 STATE_FILE=.agent/review-closeout/<short-slug>.json
+closeout() { "$PY" -P -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" "$@"; }
 ```
 
-Every subcommand is `.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" ...`.
+`closeout` below is that command; a worker that may not define functions writes it out. `<subcommand> --help`
+lists every flag.
 
----
-
-## Step 1: Resolve the target — explicit mode, never inferred
+## Step 1: Resolve the target
 
 ```bash
-# local: staged + unstaged + untracked, diffed against HEAD
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
-  target --mode local --repo-root .
-
-# commit: one already-made commit vs its parent
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
-  target --mode commit --commit <sha> --repo-root .
-
-# branch: explicit base, merge-base semantics
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
-  target --mode branch --branch <branch> --base <base-ref> --repo-root .
-
-# pr: actual PR base (never an assumed default branch), merge-base semantics —
-# diffs against the fork point, not the base branch's possibly-since-moved tip
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
-  target --mode pr --pr <number> --repo-root .
+closeout target --mode local --repo-root .                                    # staged, unstaged, untracked
+closeout target --mode commit --commit <sha> --repo-root .                    # against its parent
+closeout target --mode branch --branch <branch> --base <base-ref> --repo-root .   # from the merge base
+closeout target --mode pr --pr <number> --repo-root .                         # from the PR's real base
 ```
 
-**A clean local working tree is not proof that a commit or PR was
-reviewed.** `mode=local` on a clean tree returns `clean_tree: true` with
-`base_sha`/`head_sha` both `null` — those `null`s are the structural guard:
-a report built from that target cannot claim it verified a specific commit
-or PR, because there is no SHA to point at. If the user asked you to review
-a commit or a PR, resolve that mode explicitly — do not read "nothing
-uncommitted right now" as "already reviewed."
+- **A clean tree does not prove that a commit or PR was reviewed.** `local` on a clean tree returns
+  `clean_tree: true` with null SHAs. Resolve the mode you were asked for.
+- `--repo <fleet-key>` keeps `--repo-root` only if its `origin` is that repository. Otherwise `HEAD`, relative
+  forms and `--mode local` are refused; a full SHA, branch name or PR number resolves in the catalog checkout.
+- `pr` mode may fetch the two SHAs it needs. Nothing here pushes.
 
-`--repo <fleet-key>` selects a catalog repository. When `--repo-root` is a
-checkout whose `origin` matches that repository (owner/name,
-case-insensitive), that checkout is kept, including a linked worktree, so
-`HEAD` is the worktree's `HEAD`. A missing, unparsable, or different origin
-is not kept: `HEAD`, branch-relative `~`/`^` forms, and `--mode local` are
-refused. A full SHA, a branch name, or a PR number still resolves in the
-catalog checkout. `gh pr view` is pinned to that checkout's `owner/name`.
-
-This step never pushes. `pr` mode may `git fetch` the two SHAs it needs
-(read-only) if they aren't already reachable locally — fetching to obtain a
-target is fine; pushing a branch just so a diff exists is not, and this CLI
-never does it.
-
----
-
-## Step 2: Freeze the scope baseline — before the first review pass
+## Step 2: Freeze the scope before the first review
 
 ```bash
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" freeze \
-  --issue "<issue/request reference>" \
-  --intended-behavior "<what this change is supposed to do>" \
-  --non-goals "<what it explicitly does not do>" \
-  --owner-boundary "<the paths/surfaces this change owns>" \
-  --review-profile "<code|infra>" \
-  --risk "<low|medium|high>"
+closeout freeze --issue "<reference>" --intended-behavior "<what it should do>" \
+  --non-goals "<what it does not do>" --owner-boundary "<paths it owns>" \
+  --review-profile "<code|infra>" --risk "<low|medium|high|critical>"
 ```
 
-This prints the frozen baseline block — display it verbatim before
-starting review. It captures the target's **every** changed path and
-non-test LOC count, with no file-extension allowlist: shell scripts,
-workflow YAML, config, schemas, and documentation are changed paths just
-as much as `.py`/`.ts` files, and none of them are silently excluded from
-scope or from review in the steps below.
+Show the printed baseline verbatim. It counts every changed path, shell, YAML, config, schemas and docs
+included. `target` and `freeze` run once per state file; a new target or scope needs a new `$STATE_FILE`.
 
-**The round-1 review brief freezes three things (#10665)**, and later rounds
-reuse them unchanged: the outcome (`--intended-behavior`, acceptance criteria,
-non-goals); the input contract, which says what executes, on which data, and who
-controls the input (a one-shot run on the frozen tree at a named SHA, or a
-reusable tool and the inputs its contract admits), with the input classes in
-scope; and the Step 5 dispositions. The author ships bounded class coverage with
-the change: one reproducer per class, the residuals deliberately not handled,
-and the checks already run with their CI run ids. The brief names input classes,
-never lists of individual spellings for the reviewer to try. Changing the
-outcome, the input contract or the dispositions after round 1 is a contract
-change (Step 6), and new code goes in a new PR. The brief
-template is `drive-epic` `references/review-merge-cleanup.md` §6; a review-typed
-dispatch whose brief has no heading naming the dispositions gets the typed
-warning `review_brief_no_dispositions` (stderr and task record), not a refusal.
+**The round-1 brief freezes three things**, and later rounds reuse them:
 
-For round 2 and later, the reviewer brief names the last reviewed head, the new
-exact head, the fix diff between them, and resolution evidence for each earlier
-blocker, and applies the
-[delta-round rule](../review-loop/references/policy.md#4-convergence).
+1. the outcome: intended behavior, acceptance criteria, non-goals;
+2. the input contract: what executes, on which data, who controls the input, and the input classes in scope
+   (classes, never lists of spellings to try);
+3. the Step 5 dispositions. A brief without a heading for them gets the warning `review_brief_no_dispositions`.
 
-Learner-content semantic review is unsupported here. A normal BIO request uses
-`$curriculum-lifecycle` / `$track-completion`, with `$post-build-review` as its
-single bounded semantic gate; do not freeze or resolve a content profile in
-this code/infra closeout state.
+The author ships one reproducer per class, the residuals left on purpose and the checks already run, with CI run
+IDs. Changing any of the three after round 1 is a contract change (Step 6). Use the
+[brief template](../drive-epic/references/review-merge-cleanup.md#review-brief-template-10665); round 2 onwards
+follows [delta rounds](../review-loop/references/brief.md#delta-rounds-round-2-and-later).
 
-**Both `target` and `freeze` are one-shot per state file.** Once a baseline
-is frozen, `target` refuses to re-resolve (it would silently swap out what
-the frozen baseline claims to describe) and `freeze` refuses a second call
-(it would silently reset the cycle history). Both fail closed with a
-non-zero exit and leave the state file untouched. Starting a genuinely new
-review — a different target, a redone freeze — means picking a new
-`$STATE_FILE`, not reusing one whose baseline is already frozen.
+## Step 3: Static checks that change nothing
 
----
+- Run checks in report mode only: no `--fix`, formatter, generator, migration or package install. A fix is a
+  finding, applied in Step 6 by the accountable agent.
+- Python: `.venv/bin/ruff check {files}`.
+- TypeScript and JavaScript: `node_modules/.bin/tsc --noEmit` and `node_modules/.bin/eslint {files}` from the
+  directory that owns `package-lock.json`. If a binary is missing, report the check as not run. Never guess a
+  package name, pass `-y`, `--yes` or `--package`, or fetch a tool.
+- Credential, identity, transport or hook changes: confirm that the author ran
+  `scripts/audit/secret_scan_local.py tree` (product checkout, offline) or run it. Quote only totals and
+  per-detector counts. Read the report only through `show-keys` and `count`, never `jq`, `cat` or `grep`, and
+  never quote a value, path, commit or line (`docs/runbooks/secret-scanning.md`).
+- The author reads the trusted charter, `git show <base>:agents_extensions/shared/rules/design-charter.md`, and
+  runs the installed reliability checklist on the exact diff. The brief carries the proof for each triggered
+  check. A failed check or unreadable checklist goes to the CTO.
 
-## Step 3: Deterministic / static checks (non-mutating)
+  ```bash
+  closeout checklist --base "$BASE_REF" --head "$HEAD_SHA" --repo-root .
+  ```
 
-Run linters and type checks in **check-only** mode. Review preparation
-must never mutate the source tree:
+## Step 4: Resolve the reviewer
 
-- Python: `.venv/bin/ruff check {files}` — **never `--fix`** during review
-  prep. A fix is a finding like any other; applying it is Step 6's job,
-  done explicitly, by the accountable agent.
-- TypeScript/JS: run `node_modules/.bin/tsc --noEmit` and `node_modules/.bin/eslint {files}`
-  (no `--fix`) from the directory owning `package-lock.json` (`npx --no -- <tool>` is equivalent
-  when the local binary is installed). If a binary is missing, report the check as not run; never
-  guess package names, pass `-y`/`--yes`/`--package`, or fetch tools during review (for example,
-  `tsc` comes from `typescript`, whereas the npm package `tsc` is unrelated).
-- Credential, identity, transport or hook changes: confirm the author ran
-  `scripts/audit/secret_scan_local.py tree` (offline) or run it yourself; quote
-  only its totals and per-detector counts, read the report only through its
-  `show-keys` and `count` subcommands (never `jq`, `cat` or `grep`), and never
-  quote a value, path, commit or line. Runbook:
-  `docs/runbooks/secret-scanning.md`.
-- Do not run formatters, code generators, migrations, package installs, or
-  any other command that changes files on disk as part of preparing this
-  review. If a deterministic check has an autofix flag, run it in
-  check/report mode only.
+Use the command in [review-loop step 2](../review-loop/SKILL.md#steps), with the profile and risk of Step 2. It
+walks the candidates and records why each was selected, excluded or advisory.
 
-Report failures; do not silently correct them here.
+- **Health is fail-open, egress is fail-closed.** To judge live health, save `lane_health` from
+  `/api/state/routing-budget` to a file and pass `--routing-snapshot-file`. Leave `--data-egress-policy` unset
+  unless the run is truly local-interactive.
+- **A change that governs a seat** (its adapter in `lu_machinery/agent_runtime/adapters/`, or its reviewer
+  hooks) passes each path as `--owned-path`, so that seat is excluded. For a shared file (`acpx.py`, `base.py`,
+  `guard-reviewer-publish.py`) name the seat with `--subject-seat` or `--subject-family`; never guess.
+- **A harness is not a family.** Give `--author-model "cursor:<concrete-model>"`, or `cursor` with
+  `--author-family` taken from session logs.
+- **`selected: null` never means that no review is needed.** Read `fail_closed_reason` and supply better input.
+- An `advisory` candidate only advises. Quote `trace` in the report so no substitution is silent.
+- A refusal of the profile or domain is a routing boundary, not leave to seat a semantic reviewer by hand.
 
-The author checks the trusted charter with
-`git show <base>:agents_extensions/shared/rules/design-charter.md`.
-Run the installed reliability checklist on the exact diff to identify triggered
-checks and owners. Include relevant proof in the review brief.
-Use the base ref and exact head from Step 1 as `BASE_REF` and `HEAD_SHA`.
+`verify_review.py` binds its digest to the whole reply. It checks an unchanged-file `follow_up` that has a
+runner rationale against a regular file at the exact head, and refuses blocking findings outside the diff,
+missing files and symlinks (`docs/review-protocol.md` in the product repository).
+
+## Step 5: Record and adjudicate every finding
 
 ```bash
-"$LU_PYTHON" -P -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
-  checklist --base "$BASE_REF" --head "$HEAD_SHA" --repo-root .
+closeout finding raise --id F1 --summary "<one line>" --source "reviewer:<concrete_model>"
+closeout finding adjudicate --id F1 --rationale "<why>" \
+  --disposition "<in_scope_blocker|follow_up|stop_and_escalate>"
+closeout finding apply --id F1      # or: finding skip --id F1 --rationale "<why>"
+closeout finding report
 ```
 
-Escalate a failed check or unreadable checklist to the CTO.
+- **`in_scope_blocker`** blocks under [policy §3](../review-loop/references/policy.md#3-findings), within
+  [§4](../review-loop/references/policy.md#4-convergence).
+- **`follow_up`** does not block under the same rules. It gets an owner.
+- **`stop_and_escalate`**: the fix would trip a Step 6 breaker, change the public or task contract, cross an
+  owner boundary or need a design decision; or the contract is materially ambiguous.
 
----
+Only an adjudicated `in_scope_blocker` can be applied, and the ledger only records the fix you made. If the
+reviewer is unavailable, raise the finding and leave it unadjudicated: never invent a disposition. The report
+shows every finding, `UNADJUDICATED` ones included.
 
-## Step 4: Resolve the cross-family reviewer
+- A blocker states a reproducible failure, its impact and the corrected behavior required. A code-level fix is
+  only a suggestion.
+- The author may answer `not_applicable` with proof. The priority stays, and the reviewer confirms or contests
+  it in the next round.
+- **Exact-head CI is execution evidence** when it answers the question; cite the run ID. "Could not run X
+  locally" is then a capability note, not a finding, and the reviewer still gives a verdict.
+- **Tests in the diff** follow policy §3 rule 6. Before calling a test mock-only, recognise `pytest.raises`,
+  helper, validator and awaited assertions, and `assert_not_called` refusal guards as real assertions. An
+  assertion that a value equals itself is reported and does not block.
 
-Pull a fresh routing snapshot, then resolve. Set `CLAUDE_ACCOUNT` to the account the review
-dispatch will run as (a, b, kk or szb) and pass that same `--claude-account` on the dispatch;
-unset, the flag is omitted and Claude seats are judged on the dispatch default account:
+## Step 6: Check the scope after every fix
 
 ```bash
-curl -s 'http://localhost:8765/api/state/routing-budget?fresh_codexbar=true' \
-  | .venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("lane_health", d)))' \
-  > /tmp/routing-snapshot.json
-
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" resolve-reviewer \
-  --author-model "<the author's actual model/seat, e.g. claude-opus-5-5, gpt-6.2-sol, grok-4.7>" \
-  --review-profile "<same profile as Step 2>" \
-  --risk "<same risk as Step 2>" \
-  --domain "<code|infra>" \
-  --data-egress-policy "<omit unless this run is genuinely local-interactive>" \
-  --routing-snapshot-file /tmp/routing-snapshot.json \
-  ${CLAUDE_ACCOUNT:+--claude-account "$CLAUDE_ACCOUNT"} \
-  --owned-path "<each changed per-seat adapter or reviewer hook; repeat the flag>"
+closeout check-expansion --repo-root . --current-head HEAD   # omit --current-head for mode=local
+closeout record-cycle --outstanding-count <N>
 ```
 
-When the frozen diff governs a seat — its adapter `<seat>*.py` under
-`lu_machinery/agent_runtime/adapters/`, or that seat's reviewer hooks —
-pass those paths as repeatable `--owned-path` values, or name the seat with
-repeatable `--subject-seat` / `--subject-family`. The resolver then excludes
-that seat and records why on the trace. An unambiguous path such as
-`lu_machinery/agent_runtime/adapters/grok_build.py` infers `grok`. A shared surface
-(`acpx.py`, `base.py`, `guard-reviewer-publish.py`) is ambiguous: pass
-`--subject-seat` or `--subject-family` instead of guessing. Omit all three
-when the change governs no seat; selection stays on the author-family ladder.
+Fixes to a commit, branch or PR land as commits, so a clean tree proves nothing: pass the reviewed head. Stop and
+treat the work as `stop_and_escalate` when:
 
-If the Monitor API isn't reachable, omit `--routing-snapshot-file` — the
-resolver is fail-open on health (no signal reads as healthy, so ladder
-order alone decides) but **fail-closed on domain/data-egress**: leaving
-`--data-egress-policy` unset excludes any candidate that requires a
-specific egress policy (e.g. a China-hosted lane), it does not admit them
-by default.
+- the [review budget](../review-loop/references/policy.md#4-convergence) requires a split, a new approach or
+  escalation;
+- `check-expansion` triggers: files or non-test lines added by review exceed twice the frozen baseline;
+- `record-cycle` triggers: two patch cycles in a row did not shrink the number of open findings;
+- the fix changes the contract or crosses the owner boundary of Step 2, or needs a design decision.
 
-`resolve-reviewer` rejects any profile or domain outside `code`/`infra` before
-walking the candidate ladder. That failure is a routing boundary, not an
-invitation to dispatch a semantic reviewer manually.
+Only active data loss, a crash, a broken install or upgrade, a release blocker or a concrete security exposure
+justifies going on past the expansion and finding-count breakers. Nothing overrides the review budget, and
+nothing lands on a security FAIL. Security code also follows the
+[security brief rules](../drive-epic/references/routing-and-dispatch.md#4-dispatch).
 
-**Multi-model harnesses (e.g. Cursor) are fail-closed, not a synthetic
-family.** A harness that can run more than one underlying model (Cursor)
-is never itself a model family — `--author-model cursor` alone resolves
-to nothing selectable. Disambiguate it one of two ways:
+## Step 7: Behavior proof, apart from code review
 
-```bash
-# Composite form: "<harness>:<concrete-model>"
---author-model "cursor:claude-opus-5-5"
+Report three layers: the static checks, the reviewer's verdict, and source-blind proof, which drives the change
+as a user would, without the diff. **A change to a CLI, API, UI or generated artifact is never done on code
+review alone.**
 
-# Or an explicit, validated author-family override (e.g. from session logs)
---author-model "cursor" --author-family "anthropic"
-```
+| Surface | Drive it with |
+| --- | --- |
+| Monitor API, Sources server, pinned host units | [verify](../verify/SKILL.md), and record the receipt |
+| Python CLI | The real entry point with real arguments; read stdout, stderr and exit code |
+| Other HTTP endpoint | `curl` the route; read status and body |
+| Browser UI | An available browser tool or the repository's E2E command; else reproducible manual steps |
+| Generated artifact | The real generator or deploy script; read its output and exit code |
+| Anything else | Say that no tool exists, then give the exact steps, inputs and observations |
 
-An unrecognized `--author-model`, a bare ambiguous harness with no
-disambiguation, or an `--author-family` that disagrees with the model
-embedded in `--author-model` all resolve to `selected: null` with a
-non-null `fail_closed_reason` — **do not treat a null `selected` as "no
-reviewer needed"**; it means the author's identity could not be resolved
-and you must supply better input before proceeding.
-
-Read the `selected` field for the formal, blocking reviewer. Read `advisory`
-for consult-only candidates — most notably `openai_frontier`: it always
-resolves to a concrete model (currently `gpt-6.2-sol`), and it is
-**advisory-only** when the author is OpenAI-family. An advisory verdict is
-useful input; it is never a substitute for the formal gate. `trace` shows
-every candidate walked and why it was excluded/selected/advisory — quote
-it in the report so a substitution is never silent.
-
-Dispatch the actual review to `selected.concrete_model` (or the advisory
-model, clearly labeled as advisory, if `selected` is null); for Ukrainian-content
-changes, follow the [Ukrainian profile](../review-loop/references/ukrainian.md)
-and use its Sources-enabled seats. The [review-loop brief](../review-loop/references/brief.md)
-gives the reviewer the trusted policy and reply contract.
-
-`verify_review.py` binds its digest to the whole reply.
-An unchanged-file `follow_up` with a nonempty runner rationale is checked
-against a regular Git file at the exact head. Blocking findings outside the
-diff, missing head files and symlinks remain refused. See
-[`docs/review-protocol.md`](../../../../docs/review-protocol.md) for the contract.
-
----
-
-## Step 5: Record and adjudicate findings — nothing dropped, nothing "as-is"
-
-For every finding, raise it, then adjudicate it:
+If the change has no runtime surface, say so. Record each surface in the state file; never hand-write
+`--behavior-proof-json`:
 
 ```bash
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" finding raise \
-  --id F1 --summary "<one-line summary>" --source "reviewer:<concrete_model>"
-
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" finding adjudicate \
-  --id F1 --disposition "<in_scope_blocker|follow_up|stop_and_escalate>" \
-  --rationale "<why this disposition>"
-```
-
-Disposition guide, subject to this round's scope under the review budget:
-
-- **`in_scope_blocker`** — a blocker under [policy §3](../review-loop/references/policy.md#3-findings), subject to [§4](../review-loop/references/policy.md#4-convergence).
-- **`follow_up`** — an eligible non-blocking finding under the same rules. Track it with an owner.
-- **`stop_and_escalate`** — fixing it would itself blow a breaker (Step 6):
-  it changes the public/task contract, crosses an owner boundary, needs a
-  canonical design decision, or the fix/review loop already failed to
-  converge; material ambiguity in the contract also escalates. Escalate
-  instead of patching around it.
-
-**Proportional verdicts (#10665).** Approval, blocking thresholds, uncertainty
-tie-breaks, P2 carry, delta-round duties (round 2 onwards), and
-authorized replacement delta reviews follow
-[policy §3](../review-loop/references/policy.md#3-findings) and
-[§4](../review-loop/references/policy.md#4-convergence).
-The author may answer a blocking finding with `not_applicable` and its proof
-(command and output, or code path) in the ledger; the priority stays as the
-reviewer set it, and the reviewer confirms or contests the claim in the delta
-round ([policy §3](../review-loop/references/policy.md#3-findings)).
-Every blocker states a reproducible failure, its impact and the required
-corrected behaviour; a code-level fix is a suggestion, not the requirement.
-**Exact-head CI is execution evidence.** Exact-head CI is valid execution
-evidence when it answers the review's execution questions; cite the run id. A
-reviewer that could not run something locally but has that evidence records a
-capability note ("could not run X locally") separately from material findings.
-A capability note is not a verdict: the reviewer still gives a verdict.
-Material findings and missing approval still block.
-
-**Tests in the diff (`docs/best-practices/test-quality.md`).** A new test must
-name the defect class it can fail for, in its name or docstring. A new or
-changed test in a [test-prune category](../test-prune/references/categories.md)
-is a finding the author fixes or drops before review; the reviewer raises it
-under [policy §3 rule 6](../review-loop/references/policy.md#3-findings), which
-names each category with an example. A test that only asserts a mock call is
-`mock-tautology`; duplicate parametrize values are `duplicate-parametrization`;
-an elapsed-time comparison used as a speed claim is `timing-flaky` (a
-bounded-liveness or stall guard is not one). One other pattern is a review
-diagnostic (reported, not blocking): an assertion that a value equals itself
-(`x == x`).
-
-Before calling a test mock-only, recognise `pytest.raises` bodies, helper
-assertions, validator assertions, awaited assertions and `assert_not_called`
-egress/refusal guards; each of those is a real assertion.
-
-**If the reviewer/challenger is unavailable**, raise the finding anyway (if
-you have one from your own read) and leave it unadjudicated — do not
-invent a disposition to unblock yourself, and do not apply it "as-is."
-`scripts.review.findings.FindingsLedger.apply` structurally refuses to
-apply anything that wasn't adjudicated to `in_scope_blocker`; there is no
-CLI path around that. Run `finding report` at any point to see every
-finding's full history, including ones still marked `UNADJUDICATED` — they
-must appear in your final report, not vanish from it.
-
-Only apply a fix for a finding once it is adjudicated `in_scope_blocker`:
-
-```bash
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" finding apply --id F1
-```
-
-(or `finding skip --id F1 --rationale "..."` for an explicit, rationale-carrying
-decision not to act on it.) Applying the fix itself is your explicit
-implementation action — the ledger only records that it happened.
-
----
-
-## Step 6: Re-check scope after any fix
-
-After applying findings, re-check the breakers before calling the review
-done. For `mode=local` the working tree alone is the signal:
-
-```bash
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" check-expansion --repo-root .
-```
-
-For `mode=commit`/`branch`/`pr`, fixes land as **commits**, not working-tree
-changes — a clean tree after committing a fix proves nothing. Pass the
-reviewed head explicitly (typically `HEAD` right after committing the fix)
-so the breaker measures the committed post-fix state. Branch and PR modes
-measure from the merge base with the stored base branch, excluding changes
-integrated from that branch. PR mode uses its origin tracking ref. Commit
-mode measures from the frozen parent. The diff runs in the repository
-stored by `target`; `--repo-root` is only the fallback when that
-stored root is absent. After `target --repo public --repo-root .` from a
-linked worktree, this command measures that worktree's `HEAD`:
-
-```bash
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
-  check-expansion --repo-root . --current-head HEAD
-```
-
-Then record the cycle:
-
-```bash
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" record-cycle --outstanding-count <N>
-```
-
-Apply the canonical
-[review budget](../review-loop/references/policy.md)
-before another fix or review. Its round limit applies even when findings shrink;
-the security FAIL exception never permits landing without approval and green CI.
-
-Stop and reclassify (treat as `stop_and_escalate`, do not keep patching) when:
-
-- the review budget requires a split, an approach change, or escalation;
-- `check-expansion` triggers — review-triggered files or non-test LOC
-  exceed 2x the frozen baseline;
-- `record-cycle` triggers — two review-triggered patch cycles in a row
-  failed to shrink the outstanding-finding count;
-- the fix changes the public/task contract or crosses the owner boundary
-  frozen in Step 2;
-- a canonical contract/design decision is required to proceed.
-
-For the expansion and finding-count breakers only, these justify proceeding: active
-data loss, a crash, a broken install/upgrade, a release blocker, or a
-concrete security exposure. "It would be nice to fix this too" is never
-one of them. None overrides the review budget or the security FAIL block.
-
-Security code (hooks, launchers, credentials, admission, sandbox, guards)
-also follows `drive-epic` `references/routing-and-dispatch.md` §4 (#10665),
-subject to the same review budget.
-
----
-
-## Step 7: Behavior proof (separate from code review)
-
-Distinguish three layers explicitly in your report:
-
-1. **Deterministic/static checks** — Step 3's linters/type checks.
-2. **Source-aware code review** — Steps 4-5's reviewer verdict.
-3. **Source-blind behavior proof** — actually driving the change as a user
-   would, with no reference to the diff.
-
-**CLI/API/UI/generated-artifact changes cannot be declared done from code
-review alone.** If the frozen target touches any user-visible surface (a CLI
-flag, an HTTP endpoint, UI, or a generated artifact like deployed skill
-mirrors or built docs), drive it exactly as a source-blind user would and
-record what you actually observed — not what the diff implies should
-happen. For the Monitor API, the Sources server, and the pinned host units,
-run `.venv/bin/python -m lu_machinery.ops.verify_run --area api`, `--area sources`,
-or `--area host`, as mapped in `agents_extensions/shared/skills/verify/SKILL.md`,
-and record the receipt. For every other surface, use whatever real,
-product-specific surface applies:
-
-Record each surface through the canonical closeout state; do not hand-author
-`--behavior-proof-json`. This binds the proof to the frozen target and derives
-its clause claim from the frozen `intended_behavior`. `freeze --review-profile
-ukrainian` stores a proof carrier for learner-content closeout and does not
-make this skill review learner content. `behavior-proof receipt` writes that
-carrier's receipt from the live pull-request comments.
-
-```bash
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
-  behavior-proof record --surface source_aware --status pass \
+closeout behavior-proof record --surface <source_aware|source_blind> --status pass \
   --command '<actual command>' --cwd . --exit-code 0 \
-  --observation '<what happened>' --evidence-ref '<durable evidence reference>'
-.venv/bin/python -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
-  behavior-proof record --surface source_blind --status pass \
-  --command '<actual user-facing command>' --cwd . --exit-code 0 \
-  --observation '<what happened>' --evidence-ref '<durable evidence reference>'
+  --observation '<what happened>' --evidence-ref '<durable reference>'
 ```
 
-The recorder emits `behavior_proof.schema_version: behavior-proof.v1`; the
-verifier rejects unversioned proof. Then pass `--behavior-proof-state-file
-"$STATE_FILE"` to `scripts/verify_review.py`. A `source_blind` `pass` records
-an explicit `blind_enforced: false` by default; its receipt is explicitly
-`declared-blind/unenforced` unless a target-bound isolation attestation is
-validated by the isolation interface. Any `blind_enforced: true` requires that
-attestation, including `n/a`; ordinary `n/a` has a non-empty reason and omits
-the field.
-
-- **Python CLI** (e.g. this closeout CLI itself): invoke the actual
-  entry point from a shell with real arguments —
-  `.venv/bin/python -m <module> <args>` — and read its stdout/stderr/exit
-  code, not the source.
-- **HTTP endpoint / Monitor API**: `curl` the real route and inspect the
-  response body/status code.
-- **Browser-facing UI**: use a browser-control capability that is actually
-  available in the current harness, or the repository's existing UI/E2E
-  command for that surface, and observe the rendered page. If neither is
-  available, document reproducible manual steps instead of naming a tool or
-  skill that the current environment does not provide.
-- **Generated artifact** (deployed skill mirrors, built docs, MDX output):
-  run the actual generator/deploy script (e.g. `lu_machinery/deploy_prompts.sh`,
-  `lu_machinery/lint/lint_agent_skills.py`, the relevant build script) and read
-  its output/exit code.
-- **No dedicated tooling exists for this specific surface**: say so
-  explicitly, then describe the exact manual steps you took (commands run,
-  inputs given, outputs observed) so the proof is reproducible from the
-  report alone.
-
-If nothing in the frozen target has a runtime surface (pure test/doc-only
-changes), say so explicitly instead of running a proof that has nothing to
-exercise.
-
----
+Then pass `--behavior-proof-state-file "$STATE_FILE"` to `scripts/verify_review.py`, which rejects unversioned
+proof. A `source_blind` pass is recorded as `declared-blind/unenforced`. `--blind-enforced` needs a target-bound
+isolation attestation, and `n/a` needs a reason. `behavior-proof receipt` writes the receipt of a `ukrainian`
+carrier from the live PR comments.
 
 ## Step 8: Report
 
-```
+```text
 ## Closeout Review Report
-
-### Scope baseline (frozen, Step 2)
-{verbatim baseline block}
-
-### Deterministic checks (Step 3)
-{ruff/tsc/eslint results — clean or failures, never auto-fixed here}
-
-### Reviewer resolution (Step 4)
-Selected: {concrete_model or "none — see trace"}
-Advisory: {advisory candidates, if any}
-Trace: {full candidate trace, so every exclusion/substitution is visible}
-
-### Findings (Step 5)
-{every finding: id, summary, disposition, rationale, applied/skipped/unadjudicated —
- from `finding report`, verbatim. Never omit an unadjudicated finding.}
-
-### Scope breakers (Step 6)
-{expansion/cycle breaker results; note any stop_and_escalate and why}
-
-### Behavior proof (Step 7)
-{what was exercised end-to-end, or "not applicable — no runtime surface changed"}
-
-### Summary
-{final disposition: closed out / stop_and_escalate with reason / blocked on X}
+### Scope baseline        {frozen block, verbatim}
+### Static checks         {results; failures are never fixed here}
+### Reviewer              {selected model or "none"; advisory; full trace}
+### Findings              {`finding report`, verbatim, unadjudicated ones included}
+### Scope breakers        {expansion and cycle results; any stop_and_escalate and why}
+### Behavior proof        {what was driven end to end, or "no runtime surface changed"}
+### Summary               {closed out | stop_and_escalate: reason | blocked on X}
 ```
-
-Put the report and supporting evidence in the result text. Workers write
-additional artifacts under their own worktrees. Dispatch v2 does not preserve
-these artifacts automatically. Explicitly retrieve and verify required artifacts
-before cleanup or reuse, and cite their verified durable locations in the result.

@@ -33,7 +33,9 @@ The operating reader checks trust again on every load. It keeps the last validat
 
 The launcher alias table replaces the whole TSV. Supply three tab-separated values per row (selector, stream key and lane). Selectors must be unique. External registries supplied explicitly keep their own validation and do not inherit package overrides.
 
-The repository registry exposes Monitor presentation settings. Repository identity, credentials and transport stay pinned. Driver thresholds, credit timing and endpoint limits are live. A settings file cannot change launcher commands, permitted models, endpoint eligibility or CLI probe commands.
+The repository registry exposes Monitor presentation settings. Repository identity, credentials and transport stay pinned. Driver thresholds, credit timing and endpoint limits are live. A settings file cannot change launcher commands, endpoint eligibility or CLI probe commands.
+
+A lane's `model`, `effort` and `account` in `driver_lanes.json` are settings. The model must be active, have the `orchestration` role and belong to the provider's family in `model_catalog.yaml`. The effort must be one the model offers. The account must be listed in `agent_defaults.yaml`. Launchers and the compaction check use the same rule. Every other lane field stays pinned. Lists replace whole, so an override of `lanes` repeats every lane in the packaged order. The next launch of the lane uses the change. A running session keeps its model. No launcher reads `account` yet.
 
 Monitor reads `agent_budgets.yaml` and `pool_pace.yaml` on each budget or pace computation. The existing HTTP snapshot refresh interval still applies. An explicit external YAML file keeps its own values.
 
@@ -52,10 +54,13 @@ In `driver_lanes.json`, `cto_note_max_chars` sets the CTO handoff note limit in 
 .venv/bin/python -m lu_machinery.config_layer list
 .venv/bin/python -m lu_machinery.config_layer show credit_lanes.yaml
 .venv/bin/python -m lu_machinery.config_layer show --overrides-only --json
+.venv/bin/python -m lu_machinery.config_layer get driver_lanes.json lanes.cto.model lanes.cto.effort
 .venv/bin/python -m lu_machinery.config_layer check
 ```
 
-Exit codes: `0` valid, `1` invalid override or trust error, `2` CLI syntax error.
+`get` prints one bare value per line for scripts. A step into a list is the item's `name`. A key without a single value prints nothing and exits `1`.
+
+Exit codes: `0` valid, `1` invalid override, trust error or unknown key, `2` CLI syntax error.
 
 ## Live Model, Route, and Account Defaults
 

@@ -236,6 +236,9 @@ def _validate_envelope_role_agrees(catalog: dict[str, Any]) -> None:
 
 def _validate_execution_routing(raw: Any, models: dict[str, Any]) -> None:
     execution_routing = _require_mapping(raw, "execution_routing")
+    if "short_rules" in execution_routing:
+        short_rules = _require_mapping(execution_routing["short_rules"], "execution_routing.short_rules")
+        _require_active_execution_model(models, short_rules.get("model_id"), "execution_routing.short_rules.model_id")
     route = _require_mapping(execution_routing.get("sol_advised_bounded"), "execution_routing.sol_advised_bounded")
     _require_exact_keys(route, EXECUTION_ROUTE_KEYS, "execution_routing.sol_advised_bounded")
 
@@ -358,6 +361,10 @@ def _validate_orchestrator_seats(raw: Any, models: dict[str, Any], catalog: dict
         if "fallback_model_id" in seat:
             fallback = _require_string(seat["fallback_model_id"], f"orchestrator_seats.{seat_name}.fallback_model_id")
             _require_routable_model(models, fallback, f"orchestrator_seats.{seat_name}.fallback_model_id")
+
+        if "session_models" in seat:
+            for model in _require_string_list(seat["session_models"], f"orchestrator_seats.{seat_name}.session_models"):
+                _require_active_execution_model(models, model, f"orchestrator_seats.{seat_name}.session_models")
 
         if seat_name == "cursor":
             model_id = seat["model_id"]
@@ -1499,6 +1506,79 @@ def effort_refusal(model: Any, effort: Any, catalog: dict[str, Any] | None = Non
             f"(model catalog models.{model_id}.efforts)")
 
 
+def driver_model_refusal(
+    provider: str, model: str, effort: str | None = None, catalog: dict[str, Any] | None = None,
+) -> str | None:
+    """Why the catalog does not let ``model`` drive a ``provider`` lane, or None.
+
+    The one rule for the launchers, the compaction check and a host override of ``driver_lanes.json``: an active
+    model of the provider's family with the orchestration role, at an effort it offers.
+    """
+    catalog = catalog or load_model_catalog()
+    seat = catalog["orchestrator_seats"].get(provider)
+    claude = provider == "claude"  # not-a-parameter: a launcher kind; only Claude Code has the [1m] suffix
+    spec = catalog["models"].get(model.removesuffix("[1m]") if claude else model)
+    if (
+        seat is None or spec is None or spec["lifecycle"] != "active" or "orchestration" not in spec["roles"]
+        or spec["family"] != catalog["models"][seat["model_id"]]["family"]
+    ):
+        return f"model {model!r} is not certified for the {provider} driver."
+    if effort and effort not in VALID_CODEX_EFFORTS:
+        return f"unknown effort {effort!r}; expected one of {', '.join(sorted(VALID_CODEX_EFFORTS))}"
+    return effort_refusal(model, effort or None, catalog)
+
+
+def session_model_refusal(
+    provider: str, model: str, effort: str | None = None, catalog: dict[str, Any] | None = None,
+) -> str | None:
+    """Why an interactive ``provider`` session may not run ``model``, or None. Only a seat with ``session_models`` limits it."""
+    catalog = catalog or load_model_catalog()
+    approved = catalog["orchestrator_seats"].get(provider, {}).get("session_models")
+    if approved is not None and model not in approved:
+        return f"{provider.capitalize()} model {model} rejected; approved models are {', '.join(approved)}."
+    return effort_refusal(model, effort or None, catalog)
+
+
+def configured_seat(provider: str, epic: str = "", alias: str = "default") -> tuple[str, str]:
+    """The configured ``(model, effort)`` of a ``provider`` session on lane ``epic``, a selector such as ``infra.devops``.
+
+    A Claude or Codex lane has its own row in ``driver_lanes.json``. Without a row, Claude takes the lead lane's and
+    Codex the agent default. Gemini has one certified variant; Muse has the agent default. ``alias`` replaces the
+    model by the one a Claude family name (``opus``) means. A missing value raises, never falls back.
+    """
+    from lu_machinery.config_layer.cli import config_values
+
+    if provider == "gemini":  # not-a-parameter: a launcher kind, not an account
+        seat = load_model_catalog()["orchestrator_seats"]["agy"]
+        return f"{seat['model_id']}-{seat['effort']}", seat["effort"]
+    from lu_machinery.ops.driver_lanes import load_registry
+    from lu_machinery.orchestration.launcher_aliases import load_launcher_bindings
+
+    lanes = [lane for lane in load_registry().lanes if lane.kind == provider]
+    # Lane rows hold the selector as an operator types it; an alias finds the row of the lane it means.
+    names = (epic, load_launcher_bindings().get(epic, ("", epic.removeprefix("infra.")))[1]) if epic else ()
+    lane = next((lane for name in names for lane in lanes if lane.epic == name), None)
+    if lane is None and provider == "claude":  # not-a-parameter: a launcher kind; the lead lane is a Claude lane
+        lane = next((lane for lane in lanes if lane.lead), None)
+        if lane is None:
+            raise ModelCatalogError("driver_lanes.json: no lead Claude lane")
+    if lane is not None:
+        return (lane.model if alias == "default" else _claude_alias(alias)), lane.effort
+    model, effort = config_values("agent_defaults.yaml", [f"agents.{provider}.default_{key}" for key in ("model", "effort")])
+    return model, effort
+
+
+def _claude_alias(alias: str) -> str:
+    """The catalog id a launcher's Claude family name means: the model that claims it, else the family's newest."""
+    from lu_machinery.dispatcher.providers.claude import model_id
+
+    claims = [name for name, spec in load_model_catalog()["models"].items() if spec.get("launcher_alias") == alias]
+    model = claims[0] if len(claims) == 1 else None if claims else model_id(alias)
+    if not model:
+        raise ModelCatalogError(f"no single catalog model for the alias {alias!r}")
+    return model
+
+
 def mode_refusal(model: Any, mode: Any, catalog: dict[str, Any] | None = None) -> str | None:
     """Refuse a sandbox mode outside the model's catalog ``modes`` list.
 
@@ -1741,10 +1821,13 @@ def _main() -> int:
         epilog=(
             "Examples:\n"
             f"  .venv/bin/python {entry} --resolve-glm-model glm --format glmcc\n"
-            f"  .venv/bin/python {entry} --check-retired-model claude-fable-5\n"
+            f"  .venv/bin/python {entry} --check-retired-model claude-fable-5 --driver claude --effort high\n"
+            f"  .venv/bin/python {entry} --configured-seat claude --epic devops\n"
             f"  .venv/bin/python {entry} --resolve-role bounded_advisor\n"
-            "Outputs: model id, tab-separated alias route fields, or role-resolution JSON on stdout; no writes.\n"
-            "Exit codes: 0 resolved or launcher-admitted; 2 refused model, invalid arguments or unknown route.\n"
+            "Outputs: model id, tab-separated alias route fields, a seat's model and effort lines, or\n"
+            "role-resolution JSON on stdout; no writes.\n"
+            "Exit codes: 0 resolved or launcher-admitted; 2 refused model, invalid arguments or unknown route;\n"
+            "4 model not certified for the driver.\n"
             f"Related: {related}."
         ),
     )
@@ -1755,6 +1838,16 @@ def _main() -> int:
         "--check-retired-model", metavar="MODEL",
         help="Launcher gate: refuse retired identities and mechanical-only pins; aliases/context suffixes resolve through the catalog",
     )
+    group.add_argument(
+        "--configured-seat", metavar="PROVIDER", choices=("claude", "codex", "gemini", "muse"),
+        help="Print the configured model and effort of a launcher seat, one per line",
+    )
+    parser.add_argument("--epic", default="", help="Lane of --configured-seat, e.g. devops; default: no lane")
+    parser.add_argument("--alias", default="default", help="Claude family name for --configured-seat, e.g. opus; default: the lane's model")
+    seat = parser.add_mutually_exclusive_group()
+    seat.add_argument("--driver", metavar="PROVIDER", help="With --check-retired-model: also require driver certification, e.g. codex")
+    seat.add_argument("--session", metavar="PROVIDER", help="With --check-retired-model: also require an approved session model, e.g. codex")
+    parser.add_argument("--effort", default="", help="Effort to check with --driver or --session, e.g. high; default: not checked")
     parser.add_argument(
         "--format", choices=("native", "glmcc"), default="native",
         help="Alias output: model id (native, default) or route fields (glmcc); roles always emit JSON",
@@ -1788,9 +1881,19 @@ def _main() -> int:
                 refusal = "MECHANICAL_TASK_REFUSED: mechanical-only models cannot launch driver/interactive seats; use a typed dispatch (#9996)"
         except (ModelCatalogError, ValueError) as exc:
             parser.error(str(exc))
+        code = 2
+        if not refusal and args.driver:
+            refusal, code = driver_model_refusal(args.driver, args.check_retired_model, args.effort), 4
+        elif not refusal and args.session:
+            refusal = session_model_refusal(args.session, args.check_retired_model, args.effort)
         if refusal:
             print(refusal, file=sys.stderr)
-            return 2
+            return code
+    elif args.configured_seat:
+        try:
+            print("\n".join(configured_seat(args.configured_seat, args.epic, args.alias)))
+        except ValueError as exc:
+            parser.error(str(exc))
     elif args.resolve_glm_model:
         try:
             model_id, routes = resolve_glm_model(args.resolve_glm_model)

@@ -240,6 +240,12 @@ def _refuse(reason: RefusalReason) -> RefusalError:
     return RefusalError(reason, f"{reason}: {reason.message}")
 
 
+def _short_rules_model() -> str:
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    return str(load_model_catalog()["execution_routing"]["short_rules"]["model_id"])
+
+
 def check_short_scope(paths: list[str]) -> None:
     """A positive source-file classification is required even for a not-yet-created file."""
     from lu_machinery.dispatcher import brief_gate, git
@@ -254,7 +260,7 @@ def check_short_scope(paths: list[str]) -> None:
         raise _refuse(RefusalReason.SHORT_SCOPE)
     if is_security_sensitive_change((), paths):
         raise _refuse(RefusalReason.SHORT_SECURITY)
-    inputs = ResolverInputs(author_model="gpt-6.3-astra", claude_account=no_claude_account(), owned_paths=tuple(paths))
+    inputs = ResolverInputs(author_model=_short_rules_model(), claude_account=no_claude_account(), owned_paths=tuple(paths))
     if is_ukrainian_content_change(inputs):
         raise _refuse(RefusalReason.SHORT_CONTENT)
     # Unlike lesson-only review routing, a single content path in a mixed scope excludes a worker.
@@ -276,7 +282,7 @@ def short_rules_block(agent: str, model: str, mode: str, provider: str | None, o
 
     if options.get("rules") != "short" or options.get("rules_sha256") != rules_core.SHORT_SHA256:
         raise _refuse(RefusalReason.SHORT_BINDING)
-    if (agent, model, provider) != ("codex", "gpt-6.3-astra", None):
+    if (agent, model, provider) != ("codex", _short_rules_model(), None):
         raise _refuse(RefusalReason.SHORT_PROVIDER)
     if providers.is_ukrainian_content_task(options) or rules_core.resolve_seat() == "content":
         raise _refuse(RefusalReason.SHORT_LANGUAGE)
