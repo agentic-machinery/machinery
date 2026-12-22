@@ -919,16 +919,37 @@ def release_inventory():
     return plan.decode(plan.resources.files("lu_machinery.agent_deploy").joinpath("release.v1.json").read_bytes())
 
 
-def test_release_requires_each_claude_python_guard_as_its_native_command():
+def test_release_requires_the_combined_bash_guards_as_native_commands():
     """Defect class: a mandatory Claude Python delegator run by the interpreter PATH selects,
     or release bytes drifting from the installed native hook command they must equal."""
-    from lu_machinery.agent_runtime.agy_hook_config import CLAUDE_GUARD_MODES, NATIVE_HOOK_DECLARATION
+    from lu_machinery.agent_runtime.agy_hook_config import (
+        CLAUDE_BASH_GUARDS,
+        NATIVE_HOOK_DECLARATION,
+        claude_bash_hook,
+    )
 
     commands = [hook["command"] for requirement in release_inventory()["required_hooks"]["claude"][".claude/settings.json"]
                 for hook in requirement["hooks"]]
     assert [command for command in commands if command.endswith(".py")] == []
-    declarations = {f"{NATIVE_HOOK_DECLARATION} {mode}" for mode in (*CLAUDE_GUARD_MODES, "claude-audit-hook")}
+    declarations = {f"{NATIVE_HOOK_DECLARATION} {mode}" for mode in (
+        "claude-bash-guards", "claude-guard-primary-checkout-write", "claude-audit-hook")}
     assert {command for command in commands if command.startswith(NATIVE_HOOK_DECLARATION)} == declarations
+    [bash] = [requirement["hooks"] for requirement in release_inventory()["required_hooks"]["claude"][".claude/settings.json"]
+              if requirement["path"][-1] == "PreToolUse" and requirement["group"] == {"matcher": "Bash"}]
+    assert bash == [claude_bash_hook()]
+    # The provider's timeout must outlast every guard's own deadline, or it cuts the last guards off.
+    assert bash[0]["timeout"] > sum(seconds for _, seconds in CLAUDE_BASH_GUARDS)
+
+
+# The Bash entries that product settings hold from releases up to 0.1.144.
+SEPARATE_BASH_HOOKS = [
+    {"type": "command", "command": '"$CLAUDE_PROJECT_DIR"/.claude/hooks/enforce-venv.sh', "timeout": 10, "onFailure": "block"},
+    {"type": "command", "command": "lu-machinery-hook-v2 claude-heal-core-bare", "timeout": 10},
+    *({"type": "command", "command": f"lu-machinery-hook-v2 claude-guard-{name}", "timeout": seconds, "onFailure": "block"}
+      for name, seconds in (("branch-switch-in-main", 10), ("admin-merge", 30), ("pr-merge", 30), ("secret-print", 10),
+                            ("primary-checkout-write", 10), ("public-github-text", 10))),
+    {"type": "command", "command": "lu-machinery-hook-v2 claude-audit-hook", "timeout": 10},
+]
 
 
 def test_claude_hook_commands_run_from_a_project_path_with_a_space(tmp_path):
@@ -984,6 +1005,43 @@ def deployed(tmp_path, host_layout, monkeypatch):
     commit_all(root, "consumer")
     deploy_cli(root)
     return root
+
+
+def _write_bash_hooks(root, hooks):
+    path = root / "agents_extensions/claude/settings.json"
+    settings = json.loads(path.read_text())
+    [group] = [group for group in settings["hooks"]["PreToolUse"] if group["matcher"] == "Bash"]
+    group["hooks"] = hooks
+    path.write_text(json.dumps(settings))
+
+
+@pytest.mark.parametrize("extra_combined", [False, True])
+def test_deploy_replaces_the_separate_bash_guards_with_the_combined_process(deployed, extra_combined):
+    """Defect class: product settings from an earlier release deploying the old guards, or losing their own hooks."""
+    own = [{"type": "command", "command": f"./own-{index}.sh", "timeout": 5} for index in range(2)]
+    combined = json.loads((deployed / ".claude/settings.json").read_text())["hooks"]["PreToolUse"]
+    [wanted] = [group["hooks"] for group in combined if group["matcher"] == "Bash"]
+    native = {"type": "command", "command": "lu-machinery-hook-v2 claude-bash-guards", "timeout": 140, "onFailure": "block"}
+    _write_bash_hooks(deployed, [own[0], *SEPARATE_BASH_HOOKS, own[1], *([native] if extra_combined else [])])
+    deploy_cli(deployed)
+    groups = json.loads((deployed / ".claude/settings.json").read_text())["hooks"]["PreToolUse"]
+    [hooks] = [group["hooks"] for group in groups if group["matcher"] == "Bash"]
+    assert hooks == [own[0], *wanted, own[1]]
+    assert len(wanted) == 1 and "--run-hook claude-bash-guards" in wanted[0]["command"]
+
+
+@pytest.mark.parametrize("index", range(len(SEPARATE_BASH_HOOKS)))
+@pytest.mark.parametrize("defect", ["missing", "edited"])
+def test_an_incomplete_set_of_separate_guards_is_not_folded(index, defect):
+    """Defect class: folding settings that dropped or weakened a guard, which hides the change from the deployer."""
+    from lu_machinery.agent_runtime.agy_hook_config import fold_claude_bash_hooks
+
+    hooks = [dict(hook) for hook in SEPARATE_BASH_HOOKS]
+    if defect == "missing":
+        del hooks[index]
+    else:
+        hooks[index]["timeout"] = 1
+    assert fold_claude_bash_hooks(hooks) == hooks
 
 
 def gate_verdict(gate, root):

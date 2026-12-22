@@ -89,6 +89,8 @@ CLAUDE_BASH_GUARDS: tuple[tuple[str, int], ...] = (
     ("guard-public-github-text", 10),
     ("audit-primary-checkout-dirt", 10),
 )
+# The sum of the deadlines plus the start of the process, so a guard's own deadline is always first.
+CLAUDE_BASH_TIMEOUT = sum(seconds for _, seconds in CLAUDE_BASH_GUARDS) + 10
 _CODEX_SHELL_HOOKS = {
     "codex-session-setup": "session-setup.sh",
     "codex-post-compact": "post-compact.sh",
@@ -319,6 +321,43 @@ def hook_mode_for_source(command: str) -> str | None:
     if "lu-machinery-hook-v1" in command:
         raise AgyHookConfigError("invalid_legacy_hook_command")
     return None
+
+
+def claude_bash_hook() -> dict[str, object]:
+    """The one PreToolUse entry that runs every Claude Bash guard."""
+    return {"type": "command", "command": f"{NATIVE_HOOK_DECLARATION} {CLAUDE_BASH_MODE}",
+            "timeout": CLAUDE_BASH_TIMEOUT, "onFailure": "block"}
+
+
+def _separate_claude_bash_hooks() -> list[dict[str, object]]:
+    """The entries that releases before the combined process required, one for each guard."""
+    hooks: list[dict[str, object]] = []
+    for name, seconds in CLAUDE_BASH_GUARDS:
+        command = f"{NATIVE_HOOK_DECLARATION} claude-{name}"
+        if name == "enforce-venv.sh":
+            command = f'"$CLAUDE_PROJECT_DIR"/.claude/hooks/{name}'
+        elif name == "audit-primary-checkout-dirt":
+            command = f"{NATIVE_HOOK_DECLARATION} claude-audit-hook"
+        blocking = {"onFailure": "block"} if name.startswith(("enforce-", "guard-")) else {}
+        hooks.append({"type": "command", "command": command, "timeout": seconds, **blocking})
+    return hooks
+
+
+def fold_claude_bash_hooks(hooks: list) -> list:
+    """Replace the complete set of separate guard entries with the combined one, in place of the first.
+
+    Product settings written for an earlier release keep working. Other hooks keep their order. An
+    incomplete or edited set is returned unchanged, so the caller's mandatory-hook check refuses it.
+    """
+    combined, separate = claude_bash_hook(), _separate_claude_bash_hooks()
+    bare = [{key: value for key, value in hook.items() if key != "statusMessage"} if isinstance(hook, dict) else hook
+            for hook in hooks]
+    if combined not in bare and not all(hook in bare for hook in separate):
+        return hooks
+    first = min(index for index, hook in enumerate(bare) if hook == combined or hook in separate)
+    kept = [None if hook == combined or hook in separate else hooks[index] for index, hook in enumerate(bare)]
+    kept[first] = combined
+    return [hook for hook in kept if hook is not None]
 
 
 @dataclass(frozen=True)

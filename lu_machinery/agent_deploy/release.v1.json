@@ -2157,55 +2157,9 @@
           },
           "hooks": [
             {
-              "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/enforce-venv.sh",
+              "command": "lu-machinery-hook-v2 claude-bash-guards",
               "onFailure": "block",
-              "timeout": 10,
-              "type": "command"
-            },
-            {
-              "command": "lu-machinery-hook-v2 claude-heal-core-bare",
-              "timeout": 10,
-              "type": "command"
-            },
-            {
-              "command": "lu-machinery-hook-v2 claude-guard-branch-switch-in-main",
-              "onFailure": "block",
-              "timeout": 10,
-              "type": "command"
-            },
-            {
-              "command": "lu-machinery-hook-v2 claude-guard-admin-merge",
-              "onFailure": "block",
-              "timeout": 30,
-              "type": "command"
-            },
-            {
-              "command": "lu-machinery-hook-v2 claude-guard-pr-merge",
-              "onFailure": "block",
-              "timeout": 30,
-              "type": "command"
-            },
-            {
-              "command": "lu-machinery-hook-v2 claude-guard-secret-print",
-              "onFailure": "block",
-              "timeout": 10,
-              "type": "command"
-            },
-            {
-              "command": "lu-machinery-hook-v2 claude-guard-primary-checkout-write",
-              "onFailure": "block",
-              "timeout": 10,
-              "type": "command"
-            },
-            {
-              "command": "lu-machinery-hook-v2 claude-guard-public-github-text",
-              "onFailure": "block",
-              "timeout": 10,
-              "type": "command"
-            },
-            {
-              "command": "lu-machinery-hook-v2 claude-audit-hook",
-              "timeout": 10,
+              "timeout": 140,
               "type": "command"
             }
           ],
