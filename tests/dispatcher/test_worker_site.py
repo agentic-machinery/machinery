@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+import lu_machinery
 from lu_machinery.dispatcher.environment import WORKER_SITE, child_env
 from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.dispatcher.worker import _supervisor_trace_env
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 HOLDS_A_SLOT = """
@@ -19,20 +21,18 @@ def test_the_run_holds_a_slot():
     assert test_slots.status()["slots_in_use"] == 1
 """
 
-# Waits for a second run to overlap this one, which a pool of one slot must prevent.
-NEVER_OVERLAPS = """
-import os, time
-from pathlib import Path
-def test_runs_alone():
-    mine = Path("running-" + str(os.getpid()))
-    mine.touch()
-    deadline = time.monotonic() + 2
-    try:
-        while time.monotonic() < deadline:
-            assert list(Path().glob("running-*")) == [mine]
-            time.sleep(0.05)
-    finally:
-        mine.unlink()
+# Runs until its standard input is closed.
+HOLDS_UNTIL_RELEASED = """
+import sys
+def test_waits():
+    print("holding", flush=True)
+    sys.stdin.read()
+"""
+
+IMPORTS_ITS_OWN_COPY = HOLDS_A_SLOT + """
+import lu_machinery
+def test_the_checkout_is_under_test():
+    assert lu_machinery.THIS_CHECKOUT
 """
 
 STARTS_A_NESTED_RUN = """
@@ -60,7 +60,7 @@ def _start(root: Path, body: str, env: dict[str, str], *command: str) -> subproc
     (root / "pytest.ini").write_text("[pytest]\n")
     (root / "test_sample.py").write_text(body)
     return subprocess.Popen([sys.executable, *(command or ("-m", "pytest", "-q", "test_sample.py"))], cwd=root, env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 def _finish(run: subprocess.Popen[str]) -> str:
@@ -79,9 +79,25 @@ def test_a_plain_pytest_in_a_worker_takes_a_slot(tmp_path, worker_env, command) 
 
 def test_background_runs_of_one_worker_share_the_pool(tmp_path, worker_env) -> None:
     """Defect class: pytest processes a worker starts side by side exceed the pool."""
-    runs = [_start(tmp_path / "suite", NEVER_OVERLAPS, worker_env) for _ in range(2)]
-    for run in runs:
-        _finish(run)
+    first = _start(tmp_path / "first", HOLDS_UNTIL_RELEASED, worker_env, "-m", "pytest", "-s", "test_sample.py")
+    assert first.stdout and any("holding" in line for line in first.stdout)
+    second = _start(tmp_path / "second", "def test_a(): pass\n", worker_env)
+    assert second.stdout and any("queue position" in line for line in second.stdout)  # it waits for the first run
+    _finish(first)  # closes its standard input
+    _finish(second)
+
+
+@pytest.mark.parametrize("conftest", [True, False], ids=["conftest", "no_conftest"])
+def test_a_run_in_a_machinery_checkout_tests_that_checkout(tmp_path, worker_env, conftest) -> None:
+    """Defect class: the entry point imports the installed lu_machinery before the checkout is on sys.path."""
+    suite = tmp_path / "suite"
+    (suite / "lu_machinery").mkdir(parents=True)
+    installed = str(Path(lu_machinery.__file__).parent)
+    (suite / "lu_machinery/__init__.py").write_text(f"THIS_CHECKOUT = True\n__path__.append({installed!r})\n")
+    if conftest:
+        (suite / "conftest.py").write_text(f"import sys\nsys.path.insert(0, {str(suite)!r})\n")
+    # -P keeps the working directory off sys.path, as the pytest command does.
+    _finish(_start(suite, IMPORTS_ITS_OWN_COPY, worker_env, "-P", "-m", "pytest", "-q", "test_sample.py"))
 
 
 def test_a_nested_run_neither_waits_for_its_parent_nor_is_refused(tmp_path, worker_env) -> None:
@@ -108,4 +124,5 @@ def test_only_a_write_worker_gets_the_plugin_path(tmp_path, sources_product_root
     for mode, expected in (("workspace-write", str(WORKER_SITE)), ("read-only", None)):
         spec = TaskSpec("slots-task", "claude", "model", None, mode, tmp_path, tmp_path / "brief", tmp_path / "result")
         assert child_env(spec).get("PYTHONPATH") == expected
+    assert "PYTHONPATH" not in _supervisor_trace_env({})  # the supervisor of a task that a write worker dispatches
     assert os.environ["PYTHONPATH"] == str(tmp_path / "elsewhere")

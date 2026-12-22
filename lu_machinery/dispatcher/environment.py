@@ -346,9 +346,6 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         # directory from TMPDIR, so whatever they leave goes when the task settles. Only dispatched workers get
         # this: a seat or hook outside a task keeps its own TMPDIR.
         env["TMPDIR"] = env["LU_TASK_SCRATCH"]
-        # Every pytest the worker starts takes host test slots. Only the provider gets this, never its supervisor,
-        # and no inherited PYTHONPATH is added to it.
-        env["PYTHONPATH"] = str(WORKER_SITE)
     elif spec.agent == "codex" and spec.mode == "read-only":
         # Its read-only boundary exposes this private temp lease; the worker creates and removes it.
         env["TMPDIR"] = str(dispatch_lease(spec.task_id))
@@ -389,4 +386,7 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
     if spec.mode == "workspace-write":
         # Dispatch v2 launches providers with this env, outside the legacy runner's identity setup.
         env.update(git_identity_env(spec.agent, getattr(spec, "model", None)))
+        # Every pytest the worker starts takes host test slots. Only the provider gets this, never a supervisor,
+        # and no inherited PYTHONPATH is added to it.
+        env["PYTHONPATH"] = str(WORKER_SITE)
     return env

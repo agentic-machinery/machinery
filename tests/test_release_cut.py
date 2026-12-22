@@ -1668,6 +1668,8 @@ def test_consumer_selection_catches_changed_and_deleted_wheel_dependencies(tmp_p
         reader: 'EXPECTED_FILES = ["lu_machinery/fleet/policy.json"]\n',
         "tests/test_scan.py": "from lu_machinery.fleet import old\npytestmark = [pytest.mark.repo_wide]\n",
         "tests/test_scans.py": "from lu_machinery.fleet import old\n@pytest.mark.repo_wide\ndef test_a(): pass\n",
+        "tests/test_z_mixed.py": "from lu_machinery.fleet import old\n@pytest.mark.repo_wide\ndef test_a(): pass\n"
+                                 "class Checks(TestCase):\n    def test_b(self): pass\n",
         "tests/test_unrelated.py": "def test_ok(): pass\n",
         "scripts/ci/history-tests.txt": history + "\n",
     }
@@ -1686,9 +1688,9 @@ def test_consumer_selection_catches_changed_and_deleted_wheel_dependencies(tmp_p
             "--wheel", str(wheel), "--base", base, "--head"]
     assert main([*argv, head]) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["tests"] == [history, regression, reader]
+    assert plan["tests"] == [history, regression, reader, "tests/test_z_mixed.py"]
     assert plan["needs_history"] is True
-    assert (plan["targets"], plan["imports"], plan["reads"]) == (3, 4, 1)  # two files hold only repo_wide scans
+    assert (plan["targets"], plan["imports"], plan["reads"]) == (3, 5, 1)  # two files hold only repo_wide scans
 
     assert main([*argv, unrelated]) == 0
     plan = json.loads(capsys.readouterr().out)

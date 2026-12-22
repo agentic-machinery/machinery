@@ -45,6 +45,7 @@ import atexit
 import fcntl
 import os
 from collections.abc import Generator, Mapping
+from contextlib import suppress
 from pathlib import Path
 from types import ModuleType
 
@@ -133,26 +134,24 @@ def repository_root(invocation_dir: Path) -> Path:
         raise pytest.UsageError(PRODUCT_UNRESOLVED) from None
 
 
-def _bounded_root(invocation_dir: Path) -> Path | None:
-    """:func:`repository_root`, else the checkout the run started in, else ``None``: there is no suite to bound.
+def _bounded_roots(invocation_dir: Path) -> set[Path]:
+    """The checkouts whose ``tests`` tree is a full suite: the product, and the checkout the run started in.
 
     A write worker of any repository runs this plugin (#3227), and its environment need not name a product.
     """
-    try:
-        return repository_root(invocation_dir)
-    except pytest.UsageError:
-        try:
-            checkout = invocation_checkout(invocation_dir)
-        except HostContextError:  # its Git metadata is broken, so it is no checkout to bound
-            return None
-        return checkout[0] if checkout else None
+    roots: set[Path] = set()
+    with suppress(pytest.UsageError):
+        roots.add(repository_root(invocation_dir))
+    with suppress(HostContextError):  # broken Git metadata: no checkout to bound
+        if checkout := invocation_checkout(invocation_dir):
+            roots.add(checkout[0])
+    return roots
 
 
 def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
-    """True when ``raw`` covers this checkout's tests tree.
+    """True when ``raw`` covers a whole tests tree of :func:`_bounded_roots`.
 
-    The tree is ``<repository_root>/tests``, resolved from this module, not from
-    pytest's rootdir. ``.``, ``tests``, and absolute forms are compared after
+    Pytest's rootdir is not used. ``.``, ``tests``, and absolute forms are compared after
     resolving against ``invocation_dir``. A node id is never the whole suite.
     """
     if "::" in raw:
@@ -162,19 +161,10 @@ def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
         candidate = invocation_dir / candidate
     try:
         resolved = _resolved(candidate)
-        root = _bounded_root(invocation_dir)
-        if root is None:
-            return False
-        tests_root = _resolved(root / "tests")
+        return any(resolved == root or _resolved(root / "tests").is_relative_to(resolved)
+                   for root in _bounded_roots(invocation_dir))
     except OSError:
         return False
-    if resolved in (root, tests_root):
-        return True
-    try:
-        tests_root.relative_to(resolved)
-    except ValueError:
-        return False
-    return True
 
 
 def _started_by_a_test() -> bool:

@@ -218,11 +218,13 @@ task ids do not conflict; that is the existing descendant contract, not a second
 
 `dispatcher/environment.py` `child_env` puts one package directory, `lu_machinery/dispatcher/worker_site`, on a
 write worker's `PYTHONPATH`. It holds a pytest entry point and nothing else. Local and placed workers use the same
-code. The task supervisor does not get it, and no inherited `PYTHONPATH` passes through.
+code. No task supervisor gets it, and no inherited `PYTHONPATH` passes through.
 
 - The entry point replaces the old `PYTEST_PLUGINS` export, which was dropped because pytest aborts when it cannot
   import a plugin named there. A run that does not see the directory (`-I`, its own `PYTHONPATH`) starts without
   the plugin instead.
+- The entry point adds the plugin after pytest has loaded the conftest files, so a run in a machinery checkout tests
+  that checkout and not the installed copy.
 - An environment without `lu_machinery` starts the run, prints that it takes no slots, and is not counted. Use
   `test_slots run` there.
 - A pytest that a test starts runs inside its parent's slots. It does not take the full-suite lock.
