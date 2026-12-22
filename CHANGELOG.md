@@ -9,6 +9,55 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.144"></a>
+## [0.1.144] - 2026-12-22
+
+### Added
+
+- Accept optional --model-reason on dispatch CLI (#3103) ([#3127](https://github.com/agentic-machinery/machinery/pull/3127))
+- Signal handling slice 1 registry, bounded loop, action ledger and detectors ([#3126](https://github.com/agentic-machinery/machinery/pull/3126))
+- Add shrink-only Ruff bug-oriented ratchet (#3135) ([#3143](https://github.com/agentic-machinery/machinery/pull/3143))
+- Add test date-bomb AST lint with shrink-only baseline (#3135) ([#3144](https://github.com/agentic-machinery/machinery/pull/3144))
+- Measure daily tool readiness and reconcile delayed checks ([#3140](https://github.com/agentic-machinery/machinery/pull/3140))
+- Wire review-to-lint finding_class loop (#3135 AC-03) ([#3145](https://github.com/agentic-machinery/machinery/pull/3145))
+- Wire Ruff and test-date ratchets into CI Gate and pre-commit (#3135) ([#3146](https://github.com/agentic-machinery/machinery/pull/3146))
+- Pace allowance reservations across pool windows ([#3147](https://github.com/agentic-machinery/machinery/pull/3147))
+- Support contributions to external repositories ([#3155](https://github.com/agentic-machinery/machinery/pull/3155))
+- Export each task's trace and tool usage over OTLP (#3022) ([#3085](https://github.com/agentic-machinery/machinery/pull/3085))
+- Retire Sonnet 5.5 and limit Haiku to helper work ([#3097](https://github.com/agentic-machinery/machinery/pull/3097))
+- Compare job-kind preferences with actual dispatches ([#3159](https://github.com/agentic-machinery/machinery/pull/3159))
+- Place by measured memory and real capability, private repositories included ([#3172](https://github.com/agentic-machinery/machinery/pull/3172))
+- Wake the idle seat for settled tasks and empty worker slots ([#3180](https://github.com/agentic-machinery/machinery/pull/3180))
+- Start the CTO seat and Claude lanes on Opus 5.6 from config ([#3186](https://github.com/agentic-machinery/machinery/pull/3186))
+
+### Changed
+
+- Record LU and KD open PR backlog dispositions (#3122) ([#3125](https://github.com/agentic-machinery/machinery/pull/3125))
+- Rebalance pytest shards and log files that outgrew them ([#3128](https://github.com/agentic-machinery/machinery/pull/3128))
+- Record PR backlog disposition for machinery and infra (#3122) ([#3123](https://github.com/agentic-machinery/machinery/pull/3123))
+- Sanitized tool census and hardened census_v3 script (#3118) ([#3131](https://github.com/agentic-machinery/machinery/pull/3131))
+- Add wave 1 lint plan and 30-day review baseline (#3135) ([#3138](https://github.com/agentic-machinery/machinery/pull/3138))
+- Cache dictionary locality by visible mount without blocking other stores ([#3137](https://github.com/agentic-machinery/machinery/pull/3137))
+- Map hardcoded parameters and guard against new ones ([#3184](https://github.com/agentic-machinery/machinery/pull/3184))
+
+### Fixed
+
+- Close lead-time, placed settlement-cause and queue-gap measures ([#3119](https://github.com/agentic-machinery/machinery/pull/3119))
+- Let placed coordinators dispatch, record reviews and hand off ([#3117](https://github.com/agentic-machinery/machinery/pull/3117))
+- Compute relative process-report until timestamp ([#3134](https://github.com/agentic-machinery/machinery/pull/3134))
+- Wake idle lead Claude pane on two unread-mail ticks ([#3136](https://github.com/agentic-machinery/machinery/pull/3136))
+- Register the Gemini KubeDojo coordinator slot ([#3120](https://github.com/agentic-machinery/machinery/pull/3120))
+- Wait for sandbox init exit before closing Sources relay ([#3139](https://github.com/agentic-machinery/machinery/pull/3139))
+- Commit read transaction before fsync and detector import ([#3142](https://github.com/agentic-machinery/machinery/pull/3142))
+- Refuse to end a Claude CTO turn while no inbox wake is armed ([#3116](https://github.com/agentic-machinery/machinery/pull/3116))
+- Match Ukrainian result prose against the reviewer's own captured calls, without a quoted scope ([#3130](https://github.com/agentic-machinery/machinery/pull/3130))
+- Register machinery overflow root #3151 ([#3152](https://github.com/agentic-machinery/machinery/pull/3152))
+- Check current checkout instead of primary LU_PRODUCT_ROOT (#3148) ([#3153](https://github.com/agentic-machinery/machinery/pull/3153))
+- Preserve model family on worker commits ([#3157](https://github.com/agentic-machinery/machinery/pull/3157))
+- Ask the peer whether it can run this commit before placing it ([#3181](https://github.com/agentic-machinery/machinery/pull/3181))
+- Pace accounts to the same deadline as the routing budget ([#3190](https://github.com/agentic-machinery/machinery/pull/3190))
+- Let a version-bump PR be reviewed when uv.lock moves only its own version ([#3201](https://github.com/agentic-machinery/machinery/pull/3201))
+
 <a id="v0.1.143"></a>
 ## [0.1.143] - 2026-12-22
 
@@ -3353,7 +3402,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.143...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.144...HEAD
+[0.1.144]: https://github.com/agentic-machinery/machinery/compare/v0.1.143...v0.1.144
 [0.1.143]: https://github.com/agentic-machinery/machinery/compare/v0.1.141...v0.1.143
 [0.1.142]: https://github.com/agentic-machinery/machinery/compare/v0.1.141...v0.1.142
 [0.1.141]: https://github.com/agentic-machinery/machinery/compare/v0.1.140...v0.1.141
