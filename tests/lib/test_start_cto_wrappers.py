@@ -58,7 +58,7 @@ def clean_selection(monkeypatch: pytest.MonkeyPatch, _launcher_parent_environmen
 @pytest.mark.parametrize("name", WRAPPERS)
 @pytest.mark.parametrize("case", ("default", "model", "effort", "environment", "precedence"))
 def test_cto_selection_and_dry_run(name: str, case: str, launch_with_usage) -> None:
-    model = "claude-opus-5-5" if name == WRAPPERS[0] else CURRENT_SOL
+    model = "claude-opus-5-6" if name == WRAPPERS[0] else CURRENT_SOL
     alternate = "claude-fable-5-1" if name == WRAPPERS[0] else model
     args: tuple[str, ...] = ()
     env: dict[str, str] = {}
@@ -232,7 +232,7 @@ def test_cto_epics_refusal_gates_execute_without_dry_run(
 
 @pytest.mark.parametrize(
     "name, model",
-    ((WRAPPERS[0], "claude-opus-5-5"), (WRAPPERS[0], "claude-opus-5-5[1m]"), (WRAPPERS[1], CURRENT_SOL)),
+    ((WRAPPERS[0], "claude-opus-5-6"), (WRAPPERS[0], "claude-opus-5-5[1m]"), (WRAPPERS[1], CURRENT_SOL)),
 )
 def test_scope_reentry_preserves_cto_defaults_and_explicit_opus(tmp_path: Path, name: str, model: str) -> None:
     root, env = _runtime_checkout(tmp_path)
@@ -248,6 +248,19 @@ launcher_load_rules_core() { printf 'REENTRY:%s|%s|%s|%s\\n' "${0##*/}" "$LC_EPI
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"REENTRY:{name}|epics|{model}|high\n" in result.stdout
     assert Path(env["FAKE_STARTS"]).read_text().splitlines() == ["start"]
+
+
+def test_cto_default_model_follows_the_lane_file(tmp_path: Path) -> None:
+    """#3160: a model written into the launcher keeps the seat on the old one after the lane file changes."""
+    root, env = _runtime_checkout(tmp_path)
+    core = root / "lu_machinery/lib/launcher_core.sh"
+    core.write_text(core.read_text() + "\nlauncher_load_rules_core() { printf 'MODEL:%s\\n' \"$LC_MODEL\"; exit 0; }\n")
+    lanes = root / "lu_machinery/config/driver_lanes.json"
+    data = json.loads(lanes.read_text())
+    next(lane for lane in data["lanes"] if lane["session"] == "cto")["model"] = "claude-fable-5-1"
+    lanes.write_text(json.dumps(data))
+    result = run_launcher(WRAPPERS[0], root=root, dry_run=False, env=env)
+    assert "MODEL:claude-fable-5-1\n" in result.stdout, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("name", WRAPPERS)

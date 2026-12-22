@@ -222,9 +222,9 @@ def test_unlabelled_dispatch_maps_metadata_without_using_the_actual_model(mode, 
 
 def test_match_uses_canonical_model_and_pool_and_retains_the_original_wire_id():
     for label in ("a", "b"):
-        task = dict(agent="claude", model="opus", claude_account=label, mode="read-only")
+        task = dict(agent="claude", model=f"{OPUS}[1m]", claude_account=label, mode="read-only")
         record = job_routing.shadow(task, "advice", None)
-        assert record["actual_model"] == "opus" and record["actual_pool"] == f"claude:{label}"
+        assert record["actual_model"] == f"{OPUS}[1m]" and record["actual_pool"] == f"claude:{label}"
         assert record["model"] == OPUS and record["match"] is (label == "a")
 
 

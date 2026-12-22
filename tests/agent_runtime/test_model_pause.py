@@ -537,7 +537,9 @@ def test_role_policy_validation_and_expiry(tmp_path, monkeypatch, case, expected
         task["model"] = "gpt-6.1-sol"
         (tasks / "role-run.json").write_text(json.dumps(task))
     elif case == "alias":
-        model = "opus[1m]"
+        model = "opus[1m]"  # The alias runs the newest catalog Opus.
+        entry["model"] = task["model"] = "claude-opus-5-6"
+        (tasks / "role-run.json").write_text(json.dumps(task))
     elif case == "unknown_model":
         entry["model"] = "unknown-model"
     elif case == "review_flags_trial":

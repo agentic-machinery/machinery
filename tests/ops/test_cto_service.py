@@ -111,6 +111,8 @@ exit 7
     assert armed == [("systemctl", "--user", "start", "lu-cto-idle-wake.timer")]
     # A suggested prompt would read as a human draft and block every wake.
     assert (cfg / "suggestion").read_text() == ("false" if provider == "claude" else "unset")
+    # A model rendered into the host start script overrides the configured seat model (#3160).
+    assert "--model" not in (cfg / "args").read_text().splitlines()
     assert not (cfg / "scanned").exists()
     assert "exit=7" in (cfg / "journal").read_text()
     assert (cfg / "args").read_text().splitlines()[-1] == (

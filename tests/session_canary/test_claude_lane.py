@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 import uuid
 from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.hooks import session_start_gate
 from lu_machinery.session_canary import claude_lane as lane
 from lu_machinery.session_canary import shared_hydration
@@ -40,13 +42,13 @@ def launch(tmp_path, monkeypatch, request):
         "CLAUDE_PROJECT_DIR": tmp_path, "LC_SESSION_ROOT": tmp_path, "LU_STATE_ROOT": tmp_path,
         "LU_DRIVER_STATE_FILE": tmp_path / ".claude" / f"{epic}-epic/DRIVER-STATE.md",
         "SESSION_SUPERVISOR_CAPSULE_PATH": capsule, "LEARN_UKRAINIAN_SESSION_ID": sid,
-        "LEARN_UKRAINIAN_REQUESTED_MODEL_ID": "claude-opus-5-5[1m]",
+        "LEARN_UKRAINIAN_REQUESTED_MODEL_ID": "claude-opus-5-6[1m]",
     }.items():
         monkeypatch.setenv(name, str(value))
     monkeypatch.setattr(lane, "stream_lane", lambda stream: epic if stream == "epic:123" else None)
     monkeypatch.setattr(shared_hydration, "_fetch_remote_stream", lambda *a, **kw: _published(monitor))
     args = SimpleNamespace(
-        record_session_id=sid, session_id=sid, source="startup", observed_model="claude-opus-5-5",
+        record_session_id=sid, session_id=sid, source="startup", observed_model="claude-opus-5-6",
         profile_id="native_claude", primary_checkout=str(tmp_path), repo_root=str(tmp_path), project_dir=str(tmp_path),
         transcript_path=str(transcript), agent_type=None,
     )
@@ -105,5 +107,21 @@ def test_native_compact_requires_model_even_when_startup_omits_it(launch, tmp_pa
         launch.payload["model"] = model
         with pytest.raises(ValueError, match="unverified_model"):
             lane._restore_identity(launch.payload)
-    launch.payload["model"] = {"id": "claude-opus-5-5"}
+    launch.payload["model"] = {"id": "claude-opus-5-6"}
     lane._restore_identity(launch.payload)
+
+
+@pytest.mark.parametrize("model", ("claude-opus-5", "claude-haiku-5-5", "claude-unknown-9", "gpt-6.2-sol"))
+def test_compact_refuses_a_model_the_catalog_gives_no_seat(launch, monkeypatch, model):
+    """A retired, helper, unknown or other-family model keeps the seat when the check trusts the launch value alone."""
+    monkeypatch.setenv("LEARN_UKRAINIAN_REQUESTED_MODEL_ID", model)
+    launch.payload["model"] = model
+    with pytest.raises(ValueError, match="unverified_model"):
+        lane._restore_identity(launch.payload)
+
+
+@pytest.mark.parametrize("name", ("session_canary/claude_lane.py", "start-claude-cto.sh"))
+def test_seat_files_name_no_model(name):
+    """A model id written into either file overrides the configured seat model at the next model change."""
+    text = machinery_path(name).read_text(encoding="utf-8")
+    assert not re.findall(r"\b(?:claude-)?(?:opus|sonnet|haiku|fable)-?\d[\w.-]*|\bgpt-\d[\w.-]*", text)

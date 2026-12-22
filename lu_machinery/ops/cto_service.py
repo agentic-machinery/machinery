@@ -283,7 +283,8 @@ else
     export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false
     role_text=$(cat "$role") || refuse CTO_ROLE_UNREADABLE
     [[ -n "$role_text" ]] || refuse CTO_ROLE_UNREADABLE
-    "$LAUNCHER" --epic epics --model "$MODEL" --effort "$EFFORT" "$KICK" \
+    # The launcher reads the model from config/driver_lanes.json, not from the rendered MODEL.
+    "$LAUNCHER" --epic epics --effort "$EFFORT" "$KICK" \
       -- --dangerously-skip-permissions --append-system-prompt "$role_text"
 fi
 """
