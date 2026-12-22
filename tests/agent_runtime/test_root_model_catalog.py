@@ -396,7 +396,7 @@ def test_unknown_activity_and_unknown_model():
     check_model_admission("codex", f"{CURRENT_SOL}-high", "read-only", {}, b"")
     check_model_admission("agy", "claude-opus-5-5-high", "read-only", {}, b"")
     for pin in (
-        "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-3", "claude-opus-5-6[1m]",
+        "claude-opus-5-7", "claude-sonnet-5-6", "claude-fable-5-3", "claude-opus-5-7[1m]",
         "gpt-6-luna-garbage", "gpt-6-luna-highest", "grok-4.7-build-fast",
     ):
         with pytest.raises(ValueError, match=re.escape(unknown_model_refusal(pin))):
@@ -949,10 +949,12 @@ def test_catalog_refuses_a_direct_bounded_worker_route():
         ("gemini-3.8-flash", "gemini-3.8-flash-high"),
         ("gemini-3.8-flash-low", "gemini-3.8-flash-high"),
         ("claude-opus-5-5[1m]", "claude-opus-5-5"),
-        ("claude-opus-5-6", None),
+        ("claude-opus-5-6", "claude-opus-5-6"),
+        ("claude-opus-5-7", None),
         ("claude-sonnet-5-6", None),
         ("claude-fable-5-3", None),
-        ("claude-opus-5-6[1m]", None),
+        ("claude-opus-5-6[1m]", "claude-opus-5-6"),
+        ("claude-opus-5-7[1m]", None),
         ("claude-opus-5-5-thinking-xhigh", "claude-opus-5-5"),
         ("gpt-6-luna-highest", None),
         ("grok-4.7-build", "grok-4.7"),
@@ -1010,7 +1012,7 @@ def test_retired_model_refusal_admits_non_retired_ids(model):
 @pytest.mark.parametrize(
     ("model", "prefix", "kind"),
     [
-        ("claude-opus-5-6", "claude-opus-5", "retired"),
+        ("claude-opus-5-7", "claude-opus-5", "retired"),
         ("claude-sonnet-5-6", "claude-sonnet-5", "retired"),
         ("claude-fable-5-3", "claude-fable-5", "retired"),
         ("gemma-4-26b-a4b-it", "google-ais/gemma-4-31b-it", "active"),

@@ -196,6 +196,7 @@ def test_claude_advisor_is_attached_only_to_the_approved_runs(tmp_path, model, m
 
 _OPUS = "claude-opus-5-5"
 _HAIKU = "claude-haiku-5-5"
+_NEWEST_OPUS = "claude-opus-5-6"  # what the bare alias runs
 
 
 @pytest.mark.parametrize(
@@ -207,11 +208,11 @@ _HAIKU = "claude-haiku-5-5"
                      "claude-sonnet-4-6", "failed", id="advised-fallback-model"),
         pytest.param("haiku", (), (), (_HAIKU,), None, "failed", id="request-echo-attested"),
         pytest.param("haiku", (), (_OPUS,), (_OPUS,), None, "failed", id="advisor-attested"),
-        pytest.param("opus", (_OPUS,), (_HAIKU,), (_OPUS, _HAIKU), _OPUS, "done", id="subagent-attested"),
-        pytest.param("opus", (_OPUS, "claude-opus-5"), (), (_OPUS, "claude-opus-5"), None, "failed",
+        pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_NEWEST_OPUS, _HAIKU), _NEWEST_OPUS, "done", id="subagent-attested"),
+        pytest.param("opus", (_NEWEST_OPUS, "claude-opus-5"), (), (_NEWEST_OPUS, "claude-opus-5"), None, "failed",
                      id="mid-run-refusal-fallback-accepted"),
-        pytest.param("opus", (_OPUS,), (_HAIKU,), (_HAIKU,), None, "failed", id="subagent-usage-disagreement"),
-        pytest.param("opus", (_OPUS,), (), (_OPUS,), _OPUS, "done", id="request-echo-instead-of-plain-executor"),
+        pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_HAIKU,), None, "failed", id="subagent-usage-disagreement"),
+        pytest.param("opus", (_NEWEST_OPUS,), (), (_NEWEST_OPUS,), _NEWEST_OPUS, "done", id="request-echo-instead-of-plain-executor"),
     ],
 )
 def test_claude_worker_settles_from_executed_model(
@@ -1874,7 +1875,7 @@ def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
 
     # Also verify the red_team_only branch normalizes native aliases before retired_model_refusal.
     rt_catalog = deepcopy(model_catalog.load_model_catalog())
-    rt_catalog["models"]["claude-opus-5-5"]["red_team_only"] = {
+    rt_catalog["models"]["claude-opus-5-6"]["red_team_only"] = {
         "expires_at": "2099-01-01T00:00:00Z",
         "review_mode": "red_team",
         "review_profile": "code",

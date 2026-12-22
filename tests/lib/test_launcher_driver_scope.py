@@ -351,7 +351,7 @@ launcher_normalize_effort() { :; }
 launcher_resolve_roots() { launcher_resolve_product_root; }
 launcher_project_python() { printf '%s\\n' "$TEST_PROJECT_PYTHON"; }
 launcher_publication_path() { :; }
-launcher_normalize_model() { :; }
+launcher_normalize_model() { [ "$LC_PROVIDER" != claude ] || LC_MODEL=claude-opus-5-6; }
 launcher_validate_mode() { :; }
 launcher_load_rules_core() { [ -s "$FAKE_STARTS" ] || exit 98; }
 launcher_prepare_driver_identity() { :; }

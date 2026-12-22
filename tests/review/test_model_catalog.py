@@ -1339,6 +1339,10 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
+            # #3160: the Claude seat model. It names no reviewer, so every routing table and receipt stays frozen.
+            opus56 = value["models"].pop("claude-opus-5-6")
+            opus56.pop("notes", None)
+            assert hashlib.sha256(encode(opus56)).hexdigest() == "9c00712120dc1963c9c2c900e6b749b8ef3ce6f166c7dbf1ad61c32252d52a9b"
             # C-12101 Step 1: trial-only Gemini Helium entry leaves all routing tables and reviewer receipts intact.
             helium = value["models"].pop("gemini-helium")
             assert hashlib.sha256(encode(helium)).hexdigest() == "fbd418f1eb6493ac188692c582d9eab66a3065733dcec403b08a8567f51d73b4"
@@ -1381,6 +1385,7 @@ def refresh_current_baseline():
     # Keep the frozen rows and roles that assert_frozen_surfaces checks independently.
     catalog["models"].pop("subq-savant-1.4")
     catalog["models"].pop("gemini-helium")
+    catalog["models"].pop("claude-opus-5-6")
     catalog["models"].pop("gpt-6.3-astra")
     catalog["budget_substitution_models"]["codex"].pop("gpt-6.3-astra", None)
     catalog["orchestrator_seats"]["codex"].pop("cto")

@@ -498,7 +498,7 @@ def test_help_is_machine_usable(name: str) -> None:
     assert "EXIT CODES:" in result.stdout
     assert "LAUNCHER_DRY_RUN=1" in result.stdout
     if name in {"start-claude.sh", "start-claude-driver.sh"}:
-        assert "Claude interactive default: claude-opus-5-5" in result.stdout
+        assert "interactive default: the lead lane's." in result.stdout
 
 
 @pytest.mark.parametrize("name", PUBLIC)
@@ -1988,7 +1988,7 @@ def test_claude_driver_injects_lane_agent_type() -> None:
         "exec",
         "claude",
         "--model",
-        "claude-opus-5-5[1m]",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--agent",
@@ -2136,7 +2136,7 @@ fi
         start_new_session=True,
     )
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 30  # start-up alone takes about 15 s on a loaded host
         while not heartbeats.exists() and time.monotonic() < deadline:
             assert process.poll() is None
             time.sleep(0.05)

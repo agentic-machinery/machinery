@@ -293,7 +293,7 @@ def test_default_driver_launches_opus(pct, launch_with_usage) -> None:
     result = launch_with_usage(pct, "--epic", "infra")
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
-    assert command[command.index("--model") + 1] == "claude-opus-5-5[1m]"
+    assert command[command.index("--model") + 1] == "claude-opus-5-6"
 
 
 @pytest.mark.rules_core_absent
@@ -305,7 +305,7 @@ def test_explicit_interactive_opus_is_admitted_below_the_stop(model, via_env, la
     result = launch_with_usage("98.999", *args, name="start-claude.sh", env=env)
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
-    assert command[command.index("--model") + 1].removesuffix("[1m]") == "claude-opus-5-5"
+    assert command[command.index("--model") + 1] == ("claude-opus-5-6" if model == "opus" else model)
     stopped = launch_with_usage("99", *args, name="start-claude.sh", env=env)
     assert stopped.returncode == 7
     assert "stop at 99%" in stopped.stderr
@@ -351,14 +351,24 @@ def test_an_empty_model_flag_never_clears_the_opus_pin(name, launch_with_usage) 
 
 
 @pytest.mark.rules_core_absent
-@pytest.mark.parametrize("model", ("claude-opus-5-5", "claude-opus-5-5[1m]", "opus", "opus-5-5", "opus-5.5"))
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    (
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("claude-opus-5-5[1m]", "claude-opus-5-5[1m]"),
+        ("opus", "claude-opus-5-6"),
+        ("opus-5-5", "claude-opus-5-5"),
+        ("opus-5.5", "claude-opus-5-5"),
+        ("opus-5-6[1m]", "claude-opus-5-6[1m]"),
+    ),
+)
 @pytest.mark.parametrize("flag", ("--model", "--model="))
-def test_cto_epics_explicit_cli_opus_is_admitted(model, flag, launch_with_usage) -> None:
+def test_cto_epics_explicit_cli_opus_is_admitted(model, expected, flag, launch_with_usage) -> None:
+    """#3160: an alias that already ends in [1m] got the suffix twice and was refused."""
     args = (flag, model) if flag == "--model" else (flag + model,)
     result = launch_with_usage("98.999", "--epic", "epics", *args, name="start-claude-cto.sh")
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
-    expected = "claude-opus-5-5" if model == "claude-opus-5-5" else "claude-opus-5-5[1m]"
     assert command[command.index("--model") + 1] == expected
     assert "slot=claude-epics" in result.stdout
 
@@ -384,7 +394,7 @@ def test_cto_default_opus_obeys_weekly_cap_and_override(override, launch_with_us
     assert result.returncode == (0 if override == "1" else 7), result.stderr
     if override == "1":
         assert "stop bypassed by operator override" in result.stderr
-        assert "--model claude-opus-5-5 " in _exec_line(result.stdout)
+        assert "--model claude-opus-5-6 " in _exec_line(result.stdout)
     else:
         assert "stop at 99%" in result.stderr
         assert "would exec" not in result.stdout
@@ -451,8 +461,8 @@ def test_stop_threshold_refuses_every_claude_launch(name, pct, model, request) -
 
 @pytest.mark.rules_core_absent
 @pytest.mark.parametrize("name, model, launched", (("start-claude.sh", "fable", "claude-fable-5-1"),
-                                                   ("start-claude.sh", "opus", "claude-opus-5-5[1m]"),
-                                                   ("start-claude-driver.sh", "opus", "claude-opus-5-5[1m]")))
+                                                   ("start-claude.sh", "opus", "claude-opus-5-6"),
+                                                   ("start-claude-driver.sh", "opus", "claude-opus-5-6")))
 @pytest.mark.parametrize("pct", ("99", "100", "unknown"))
 def test_operator_override_bypasses_only_the_stop(name, model, launched, pct, request) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
@@ -869,7 +879,7 @@ def test_claude_still_forwards_other_provider_arguments(launch_with_usage) -> No
     result = launch_with_usage("85", "--epic", "infra", "--", "--verbose", "synthetic prompt")
     assert result.returncode == 0, result.stderr
     command = _exec_line(result.stdout)
-    assert "--model claude-opus-5-5" in command
+    assert "--model claude-opus-5-6" in command
     assert "--verbose" in command
     assert "synthetic" in command
 
