@@ -1647,3 +1647,36 @@ def test_recent_preserves_audit_alert_without_exposing_file_names(tmp_path, monk
     assert response.status_code == 200
     assert response.json()["tasks"][0]["change_audit_alert"] is True
     assert "private-name" not in response.text
+
+
+def test_task_api_shows_owner_and_deputy_but_not_in_the_public_scope(tmp_path, monkeypatch):
+    """Defect class: Monitor hides who owns an item, or a public read names another repository's task."""
+    tasks = tmp_path / "tasks"
+    _pin_tasks_dir(monkeypatch, tasks)
+    seats = {"owner": "claude-cto", "deputy": "private-parent"}
+    _write_task(tasks / "work.json", _task_payload(
+        "work", repository="org/repo", owner_handover={"from": "private-parent"}, **seats))
+    with _snapshot_client() as running:
+        for path in ("/api/delegate/recent", "/api/delegate/tasks"):
+            [row] = running.get(path).json()["tasks"]
+            assert {key: row[key] for key in seats} == seats, path
+        assert running.get("/api/delegate/tasks/work").json()["task"].items() >= seats.items()
+    monkeypatch.setattr(delegate_router, "_confirmed_slugs", lambda: {"org/repo"})
+    [match] = delegate_router._public_task_metadata(_task_payload("work", **seats, owner_handover={})).keys() & {
+        "task_id", "owner", "deputy", "owner_handover"}
+    assert match == "task_id"
+
+
+def test_active_task_api_shows_owner_and_deputy(tmp_path, monkeypatch):
+    """Defect class: a running worker's owner is missing from the live task list or the collector's projection."""
+    from lu_machinery.api import snapshot_collector
+
+    tasks = tmp_path / "tasks"
+    _pin_tasks_dir(monkeypatch, tasks)
+    record = _task_payload("work", status="spawning", pid=None, owner="work", deputy="claude-infra")
+    _write_task(tasks / "work.json", record)
+    with _snapshot_client() as running:
+        [row] = running.get("/api/delegate/active").json()["tasks"]
+    assert (row["owner"], row["deputy"]) == ("work", "claude-infra")
+    projected = snapshot_collector._project_task(record)
+    assert (projected["owner"], projected["deputy"]) == ("work", "claude-infra")

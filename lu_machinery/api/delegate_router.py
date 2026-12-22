@@ -115,12 +115,17 @@ _TASK_CACHE_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deleg
 DELEGATE_REPOSITORY_ATTR_FIELDS = ("repository_id", "repository")
 
 
+# An item's owner or deputy can be a task of another repository, so a public-scope read withholds them.
+_SEAT_FIELDS = ("owner", "deputy", "owner_handover")
+
+
 def _task_observations(task: dict[str, Any]) -> dict[str, Any]:
     """Project recorded observations only; schema version is not an attestation."""
     fields = (
         "schema_version", "finished_at", "returncode", "head_sha", "remote_head_sha",
         "push_state", "commits_ahead", "worktree_dirty_on_exit",
         "claude_account", "codex_account", "agy_account", "delivery_pr", "research_role",
+        "owner", "deputy",
     )
     result = {key: task[key] for key in fields if key in task}
     if type(task.get("change_audit_alert")) is bool:
@@ -869,6 +874,9 @@ def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = No
         ):
             continue
         row = _task_summary_row(summary, status, alive, file_stat.st_mtime)
+        if allowed is not None:
+            for name in _SEAT_FIELDS:
+                row.pop(name, None)
         repo_name = _registered_repo_name(claimed, catalog)
         if repo_name is not None:
             row["repo"] = repo_name
@@ -1224,6 +1232,8 @@ def _public_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
     if (allowed := _confirmed_slugs()) is not None:
         # A confirmed task can also mention a foreign issue or include diagnostic prose.
         public.pop("error", None)
+        for name in _SEAT_FIELDS:
+            public.pop(name, None)
         if "linked_issues" in public:
             public["linked_issues"] = [
                 link for link in public["linked_issues"] if isinstance(link, dict)
@@ -1507,6 +1517,8 @@ def _panel_task(
         )
     out.update({
         "task_id": panel_values.task_reference(row.get("task_id")),
+        "owner": panel_values.task_reference(row.get("owner")),
+        "deputy": panel_values.task_reference(row.get("deputy")),
         "agent": panel_values.choice(row.get("agent"), panel_values.AGENTS, "unknown"),
         "model": panel_values.model(row.get("model")),
         "observed_model": panel_values.model(row.get("observed_model")),

@@ -1,0 +1,200 @@
+"""Keep one owner and one deputy on every dispatched task, and so on the ticket its record names (#3195).
+
+The owner is the seat that keeps the item until its result is seen working: at dispatch, the task itself.
+The deputy is the first live seat of ``_seats``: the task or coordinator turn that dispatched it, its lane's
+current coordinator, the initiator's registered seat, else the CTO. When an owner task has ended,
+``hand_over`` records the next live seat as the owner and tells it through Fleet Comms.
+
+A merged write task is still handed over: nothing in a task record shows its item working on the servers.
+Only a ``done`` read-only task or coordinator turn delivered its item, a sealed reply or a handoff.
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import json
+import logging
+import sqlite3
+from collections.abc import Callable, Iterable, Iterator
+from datetime import UTC, datetime
+from typing import Any
+
+from lu_machinery.dispatcher import store
+
+HANDOVER_KEY = "owner_handover"  # {"from": <old owner>, "at": <ISO-8601 UTC>, "message_id": <id, None until told>}
+_SENDER = "dispatcher"
+_CTO_DEPUTY_LANE = "infra"  # stands in while the CTO is not live; its seat is the lane's sender in driver_lanes.json
+# An unreadable record or registry, or a Fleet plane that refuses: none of them may stop a dispatch or a settlement.
+_FAILURES = (OSError, ValueError, LookupError, TypeError, RuntimeError, sqlite3.Error)
+_LOG = logging.getLogger(__name__)
+
+
+def at_dispatch(task_id: str, linkage: dict[str, Any], initiator: str | None) -> dict[str, str | None]:
+    """The ``owner`` and ``deputy`` fields of a task about to start."""
+    seats = _seats({**linkage, "task_id": task_id, "initiator": initiator}, functools.cache(_live))
+    return {"owner": task_id, "deputy": next(seats, None)}
+
+
+def hand_over(records: Iterable[dict[str, Any]]) -> None:
+    """Give each finished task's item to its next live seat and tell that seat; never raises.
+
+    A new owner gets one message for all the items it takes in this call. Settlement calls this for its own
+    task. The hourly cleanup calls it for every finished task, which retries an untold owner and moves the
+    items of an owner that ended since. Each passed record is updated with what was written.
+    """
+    live = functools.cache(_live)
+    moves: dict[str, list[tuple[dict[str, Any], str | None]]] = {}
+    for record in records:
+        try:
+            if _needs_owner(record, live):
+                seats = _seats(record, live)
+                if (owner := next(seats, None)) is not None:
+                    moves.setdefault(owner, []).append((record, next(seats, None)))
+        except _FAILURES as exc:
+            _LOG.warning("item owner not resolved for %s: %s", record.get("task_id"), type(exc).__name__)
+    for owner, items in moves.items():
+        message_id = _tell(owner, items)
+        for record, deputy in items:
+            try:
+                _record(record, owner, deputy, message_id)
+            except _FAILURES as exc:
+                _LOG.warning("item owner not recorded for %s: %s", record.get("task_id"), type(exc).__name__)
+
+
+def _needs_owner(record: dict[str, Any], live: Callable[[str], bool]) -> bool:
+    status, owner = record.get("status"), record.get("owner")
+    if not isinstance(status, str) or status not in store.TERMINAL or not isinstance(owner, str):
+        return False  # still running, or dispatched before tasks had owners
+    if status == "done" and (record.get("mode") == "read-only" or "orchestrator" in record):
+        return False
+    handover = record.get(HANDOVER_KEY)
+    return not live(owner) or (isinstance(handover, dict) and handover.get("message_id") is None)
+
+
+def _task(name: str) -> dict[str, Any] | None:
+    try:
+        store.record_path(name)
+    except ValueError:
+        return None  # not a task id
+    return store.read(name, missing_ok=True)
+
+
+def _live(name: str) -> bool:
+    """Whether ``name`` can own an item: a seat whose Fleet inbox is drained, or a task still at work."""
+    from lu_machinery.fleet_comms.authority import _load_roster
+
+    if name in _load_roster()[0]:
+        return True
+    record = _task(name)
+    return record is not None and record.get("status") in store.ACTIVE and not record.get("settling_at")
+
+
+def _seats(record: dict[str, Any], live: Callable[[str], bool]) -> Iterator[str]:
+    """The distinct live seats that may take ``record``'s item, best first."""
+    seen = {record["task_id"]}
+    for name in _candidates(record):
+        if not isinstance(name, str) or name in seen:
+            continue
+        seen.add(name)
+        try:
+            if live(name):
+                yield name
+        except _FAILURES as exc:
+            _LOG.warning("item seat %s skipped: %s", name, type(exc).__name__)
+
+
+def _candidates(record: dict[str, Any]) -> Iterator[object]:
+    from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
+
+    stream = record.get("parent_stream")
+    # An owner that is still live keeps the item: only its message is due.
+    for name in (record.get("owner"), record.get("deputy"), record.get("parent_task_id")):
+        if not isinstance(name, str):
+            continue
+        yield name
+        seat = _attempt(functools.partial(_task, name)) or {}
+        if name != record["task_id"] and "orchestrator" in seat:
+            from lu_machinery.dispatcher import lineage
+
+            yield (_attempt(functools.partial(lineage.adopter, name)) or {}).get("task_id")
+        elif name == record.get("parent_task_id"):
+            yield seat.get("owner")  # a dispatching worker that ended handed its own item on
+            stream = stream or seat.get("parent_stream")
+    if isinstance(stream, str):
+        yield _attempt(functools.partial(_lane_coordinator, stream))
+    yield record.get("initiator")
+    yield DURABLE_CTO_RECIPIENT
+    yield _attempt(_cto_deputy)
+
+
+def _attempt[T](lookup: Callable[[], T]) -> T | None:
+    """A lookup's answer, or None: an unreadable source falls through to the next seat, at worst the CTO."""
+    try:
+        return lookup()
+    except _FAILURES as exc:
+        _LOG.warning("item seat lookup failed: %s", type(exc).__name__)
+        return None
+
+
+def _lane_coordinator(stream: str) -> str | None:
+    """The turn holding the live lease of ``stream`` or of another root of the same registered stream."""
+    from lu_machinery.fleet_comms.coordinator_watch import load_registered_streams
+    from lu_machinery.session_streams.db import SessionStreamDatabase, default_database_path
+    from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS, SessionStreamStore
+
+    path = default_database_path()
+    if not path.is_file():
+        return None
+    streams, _, _ = load_registered_streams()
+    roots = next((spec.stream_ids for spec in streams.values() if stream in spec.stream_ids), (stream,))
+    now = datetime.now(UTC)
+    for lease in SessionStreamStore(SessionStreamDatabase(path)).list_remote_projections():
+        expires = store.parse_utc_timestamp(lease.get("expires_at"))
+        if (lease["stream_id"] in roots and lease.get("state") == "active" and expires is not None and expires > now
+                and lease.get("holder_harness") == TURN_HOLDER_HARNESS):
+            return lease.get("holder_task_id")
+    return None
+
+
+def _cto_deputy() -> str | None:
+    from lu_machinery.ops.driver_lanes import load_registry
+
+    return next((lane.sender for lane in load_registry().lanes if lane.epic == _CTO_DEPUTY_LANE), None)
+
+
+def _tell(owner: str, items: list[tuple[dict[str, Any], str | None]]) -> str | None:
+    """Send ``owner`` one message naming its new items; its message id, or None when it was not sent."""
+    lines = [f"You now own {len(items)} item(s): the owner ended before the item was shown working. Merged is not "
+             "done. Keep each item until its result is seen working, then close it."]
+    for record, deputy in items:
+        ticket = record.get("ticket") or "none"
+        lines.append(f"- task {record['task_id']} ({record['status']}), ticket {ticket}, "
+                     f"PR {record.get('delivery_pr') or 'none'}, was {record['owner']}, deputy {deputy or 'none'}")
+    key = json.dumps([owner, sorted([record["task_id"], record.get("run_nonce")] for record, _ in items)])
+    try:
+        from lu_machinery.fleet_comms.authority import open_authority_service
+
+        with open_authority_service() as service:
+            return service.publish_message(
+                sender=_SENDER, body="\n".join(lines), recipients=[owner],
+                idempotency_key="item-owner-" + hashlib.sha256(key.encode()).hexdigest(),
+                provenance={"Source": _SENDER, "Agent": _SENDER, "Via": "fleet-comms"},
+            ).message_id
+    except _FAILURES as exc:  # the new owner is still recorded, and the hourly cleanup tells it
+        _LOG.warning("item owner %s not told: %s", owner, type(exc).__name__)
+        return None
+
+
+def _record(record: dict[str, Any], owner: str, deputy: str | None, message_id: str | None) -> None:
+    path = store.record_path(record["task_id"])
+    with store.task_state_lock(path):
+        current = store.read(record["task_id"], record["run_nonce"])
+        if current is None or current.get("status") not in store.TERMINAL or current.get("owner") != record["owner"]:
+            return  # another pass moved it first
+        before = current.get(HANDOVER_KEY)
+        source = before["from"] if isinstance(before, dict) and owner == current["owner"] else current["owner"]
+        fields = {"owner": owner, "deputy": deputy,
+                  HANDOVER_KEY: {"from": source, "at": store.now(), "message_id": message_id}}
+        store.replace({**current, **fields}, path, require_existing=True, settlement_retry=True)
+    record.update(fields)
