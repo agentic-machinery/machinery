@@ -299,24 +299,23 @@ def _workers_section(ctx: Any, now: datetime) -> dict[str, Any]:
     if not isinstance(counts, dict) or age > bound:
         counts = None
 
-    # Placement configures limits for peers. Main has no all-worker slot limit.
-    limits: dict[str, int | None] = {placement.MAIN: None}
+    # No server has a worker limit: placement admits on measured memory (#2960), so only live counts are shown.
+    known = [placement.MAIN]
     placement_complete = False
     try:
         peers = placement.PlacementConfiguration.load().servers
     except placement.PlacementError:
         pass
     else:
-        limits.update((server, peers[server].worker_limit) for server in sorted(peers) if opaque_host_id(server))
-        placement_complete = len(limits) == len(peers) + 1
+        known += [server for server in sorted(peers) if opaque_host_id(server)]
+        placement_complete = len(known) == len(peers) + 1
 
-    unknown = None if counts is None else sum(n for server, n in counts.items() if server not in limits)
+    unknown = None if counts is None else sum(n for server, n in counts.items() if server not in known)
     servers = {}
-    for server, limit in limits.items():
+    for server in known:
         live = None if counts is None else counts.get(server, 0)
         # An unattributed worker could be on any server, so assigned counts are only lower bounds.
-        free = max(0, limit - live) if limit is not None and live is not None and not unknown else None
-        servers[server] = {"live": live if live or not unknown else None, "free": free}
+        servers[server] = {"live": live if live or not unknown else None}
     observed = (now - timedelta(seconds=age)).isoformat() if counts is not None else None
     return _section(observed, bound, now, reason=None if counts is not None else "worker_snapshot_not_live",
                     live=None if counts is None else sum(counts.values()), servers=servers,
@@ -1134,9 +1133,9 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str, include_free
         if not isinstance(server, str) or not opaque_host_id(server):
             continue
         row = _map(values)
-        live, free = _count(row.get("live")), _count(row.get("free"))
+        live = _count(row.get("live"))
         live_text = "=unknown" if live is None else f"{'>=' if unattributed else '='}{live}"
-        worker_parts.append(f"{server} live{live_text} free={free if free is not None else 'unknown'}")
+        worker_parts.append(f"{server} live{live_text}")
     if unattributed:
         worker_parts.append(f"unknown_attribution={unattributed}")
     if workers.get("placement_complete") is False:
