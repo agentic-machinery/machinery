@@ -73,17 +73,20 @@ def _root_definitions(payload: dict) -> dict:
     return definitions
 
 
-def transport(schema: dict) -> dict:
-    """Derive a wire schema only. Local references still address the payload schema."""
+def transport(schema: dict, *, reply: bool = False) -> dict:
+    """Derive a wire schema only. Local references still address the payload schema.
+
+    The provider is asked for the report; its ``reply`` is held to the payload alone (#3167).
+    """
 
     changes = {"type": "object", "additionalProperties": False, "required": ["files", "outside"],
                "properties": {k: {"type": "array", "items": {"type": "string"}} for k in ("files", "outside")}}
     payload = copy.deepcopy(schema)
     payload.pop("$schema", None)
     definitions = _root_definitions(payload)
-    return {"type": "object", "additionalProperties": False, "required": ["payload", "changes"],
+    return {"type": "object", "additionalProperties": False, "required": ["payload"] if reply else ["payload", "changes"],
             **({"$defs": definitions} if definitions else {}),
-            "properties": {"payload": payload, "changes": {"anyOf": [
+            "properties": {"payload": payload, "changes": {} if reply else {"anyOf": [
                 {"type": "string", "enum": ["none"]}, changes]}}}
 
 

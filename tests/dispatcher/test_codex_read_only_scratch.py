@@ -470,23 +470,30 @@ def test_schema_symlink_substitution_after_binding_refused(dispatch, agent):
         providers.load(spec.agent).build(spec, {})
 
 
+VALID_REVIEW = (
+    '{"schema_version":"code-review-findings.v1","findings":[],'
+    '"overall":{"correctness":"correct","explanation":"No defects.","confidence":0.9,"review_complete":true}}'
+)
+
+
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("output,status", [
-    ("{}", "failed"),
-    ("prose", "failed"),
-    ('{"schema_version":"code-review-findings.v1","findings":[],'
-     '"overall":{"correctness":"correct","explanation":"No defects.","confidence":0.9,"review_complete":true}}', "done"),
+@pytest.mark.parametrize("output,status,report", [
+    ("{}", "failed", {"changes": "none"}),
+    ("prose", "failed", {"changes": "none"}),
+    (VALID_REVIEW, "done", {"changes": "none"}),
+    (VALID_REVIEW, "done", {}),  # the report beside a valid review never decides it (#3167)
+    (VALID_REVIEW, "done", {"changes": {"files": ["a"]}}),
 ])
 @pytest.mark.parametrize("agent", ["sol", "agy"])
 @pytest.mark.usefixtures("agent_runtime_roots")
-def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output, status, agent):
+def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output, status, report, agent):
     """Defect classes: a schema-bound read-only review settles done on output its schema refuses; and a read-only
     Codex review crashes in the supervisor before its provider starts because building the launch depends on a
     product module, which a machinery-only runtime cannot import (the stand-in product tree here has no such hook)."""
     spec, _record = dispatch.invoke(path=None, agent=agent, review=True)
     path = store.record_path(spec.task_id)
     (path.parent / "logs").mkdir()
-    wire = json.dumps({"payload": json.loads(output), "changes": "none"}) if output.startswith("{") else output
+    wire = json.dumps({"payload": json.loads(output), **report}) if output.startswith("{") else output
     spec.final_file.write_text(wire)
     provider = providers.load(spec.agent)
     invocation = provider.build(spec, {})
@@ -526,6 +533,7 @@ def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output,
     worker.supervise(path, spec.options, 10)
     settled = json.loads(path.read_text())
     assert settled["status"] == status, settled.get("error")
+    assert ("changes_report_warning" in settled) is (report != {"changes": "none"})
     if agent == "sol":
         assert settled["codex_exec_rejection_reasons"] == ["exec_launch_failed_os_error_7"]
         assert "fixture-private-command" not in json.dumps(settled)

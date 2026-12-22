@@ -346,6 +346,15 @@ def test_merged_pull_request_is_done_whatever_the_change_report(checkout, status
     assert row["changes_report_warning"] == change_report.MISSING
 
 
+def test_refused_late_merge_carries_no_delivery_warning():
+    """Defect class: a merge outside the owned paths is refused, yet its record reads like a delivery with a warning."""
+    row = {"task_id": "audit", "run_nonce": "a" * 32, "status": "failed", "owned_paths": ["old"],
+           "merged_delivery_recheck_until": "future"}
+    worker._answer_merged_refusal(row, {"paths": ["elsewhere"]})
+    assert (row["status"], row["error"]) == ("no_deliverable", "outside_owned_paths: elsewhere")
+    assert "changes_report_warning" not in row
+
+
 def test_report_without_a_reply_is_not_a_read_only_deliverable():
     """Defect class: once a bad report no longer fails a task, a reply holding only that line would count as done."""
     row = {"mode": "read-only"}

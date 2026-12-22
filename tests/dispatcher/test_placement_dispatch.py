@@ -2166,9 +2166,11 @@ def test_agy_placement_rejects_changed_or_misaddressed_inputs(world, tmp_path, a
     assert not world.hands.provider_execs
 
 
-@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "schema-oom", "valid"])
+@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "schema-oom", "valid",
+                                  "report-missing", "report-malformed"])
 def test_agy_placement_requires_matching_receipt_model_and_structured_result(world, account_b, case):
-    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks (or OOM relabels a schema rejection)."""
+    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks (or OOM relabels a schema rejection).
+    The strict report half of the envelope once failed a valid review before its payload was read."""
     def launch(h, n):
         run = world.hands.runs[h]
         receipt = {"schema": 1, "task_id": TASK, "mode": "read-only", "status": "ran", "canary": {"passed": True},
@@ -2180,6 +2182,10 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
             payload.update(overall={"correctness": "correct", "confidence": 0.9, "explanation": "Approved.",
                                     "review_complete": True}, findings=[])
         result = {"status": "SUCCESS", "response": "ignore this text", "structured_output": {"payload": payload, "changes": "none"}}
+        if case == "report-missing":
+            del result["structured_output"]["changes"]
+        elif case == "report-malformed":
+            result["structured_output"]["changes"] = {"files": ["a"]}
         stream = json.dumps({"event": "init", "model": model}) + "\n" + json.dumps({"event": "result", "result": result})
         memory = (
             {"oom_kill": 1, "memory_peak_bytes": 7_500_000_000, "memory_max_bytes": 8 * 1024**3}
@@ -2197,9 +2203,10 @@ def test_agy_placement_requires_matching_receipt_model_and_structured_result(wor
                                   "--server", PEER, "--require-review-verdict", "--review-profile", "infra")
     assert code == 0, output.err
     record = world.supervise()
-    if case == "valid":
+    if case in {"valid", "report-missing", "report-malformed"}:
         assert record["status"] == "done", record["error"]
         assert json.loads(Path(record["result_file"]).read_text())["overall"]["review_complete"] is True
+        assert ("changes_report_warning" in record) is (case != "valid")
     else:
         assert record["status"] == "failed"
         assert not Path(record["result_file"]).exists()
