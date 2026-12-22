@@ -18,6 +18,7 @@ from lu_machinery.dispatcher.providers.claude import model_id
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
 from lu_machinery.orchestration import dispatch_admission as adm
+from lu_machinery.orchestration.task_record_store import archived_task_record_path
 from tests.helpers.product_tree import configured_roots as configured_roots
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
@@ -66,7 +67,7 @@ def _refusal(*limits, reason=FULL):
 
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
-            meanwhile=None):
+            meanwhile=None, early=False):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -76,6 +77,8 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
         submission.bind(args, "codex", repo, task_id, brief)
         with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
                                       refusal_reason=store.RefusalReason.HOST_PREFLIGHT):
+            if early:
+                raise refusal
             if (ended := store.read(task_id, missing_ok=True)) is not None:
                 worker.retire_unspawned_run(ended)  # as dispatch does for an id whose last run never started
             if meanwhile is not None:
@@ -354,16 +357,36 @@ def test_a_cancel_after_the_pid_is_known_goes_to_the_task(waiting, monkeypatch):
     assert not queue.cancelled("job", ticket["run_nonce"])
 
 
-def test_no_start_is_queued_under_an_id_another_run_took(waiting):
+@pytest.mark.parametrize("last_moment", [False, True])
+def test_no_start_is_queued_under_an_id_another_run_took(waiting, monkeypatch, last_moment):
     """Defect class (F18): two jobs with one id pass the early check, one starts, the other waits and can never end."""
     def the_other_job_starts():
         _hold("job", "other")
         _worker_starts("job")
 
-    refusal = _refusal()
+    if last_moment:  # after this start found the id free
+        monkeypatch.setattr(queue.Submission, "_join", lambda _self, request: "run_nonce" in request and the_other_job_starts())
     with pytest.raises(host_admission.Refused):
-        _submit("job", refusal=refusal, meanwhile=the_other_job_starts)
+        _submit("job", refusal=_refusal(), meanwhile=None if last_moment else the_other_job_starts)
     assert queue.tickets() == [] == waiting.spawned and store.read("job")["run_nonce"] == "other"
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_a_start_is_queued_only_under_an_id_it_can_use(waiting, archived):
+    """Defect class (F18): the id's last run never started, but its record is archived, so nothing can replace it."""
+    _lose_waiter(_submit("job", refusal=_refusal()).ticket)
+    assert queue.find("job") is None and adm.is_unspawned_terminal_record(store.read("job"))
+    if archived:
+        path = archived_task_record_path(waiting.tasks, "job")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store.record_path("job").rename(path)
+        with pytest.raises(host_admission.Refused):
+            _submit("job", brief=b"again", refusal=_refusal(), early=True)
+        assert queue.tickets() == []
+    else:
+        ticket = _submit("job", brief=b"again", refusal=_refusal(), early=True).ticket
+        assert store.read("job", missing_ok=True) is None  # the last run's record is out of the way
+        assert queue.cancel("job")["run_nonce"] == ticket["run_nonce"]
 
 
 def test_a_start_that_never_waits_cannot_take_a_queued_id(waiting, monkeypatch):

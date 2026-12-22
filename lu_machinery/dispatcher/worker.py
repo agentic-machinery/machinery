@@ -3900,7 +3900,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
     stdout_path, stderr_path = store.name_stream_logs(record, path)
     try:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
-        cancel_requested = cancel_requested or queue.cancelled(spec.task_id, str(record.get("run_nonce")))
+        if queue.cancelled(spec.task_id, str(record.get("run_nonce"))):
+            cancel_requested = True  # only ever set: a signal may set it during the look
         checkpoint()
         try:
             git.pin_settlement_registry()

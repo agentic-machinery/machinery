@@ -49,6 +49,7 @@ _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_h
 
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
+_ID_SPENT = "task id already exists; choose a new task id"
 _ID_TAKEN = "task id already queued for another job; choose a new task id"
 
 Ticket = dict[str, Any]
@@ -382,7 +383,7 @@ class Submission:
 
     def _enqueue(self, ticket: Ticket) -> Ticket:
         from lu_machinery.dispatcher import admission
-        from lu_machinery.dispatcher.worker import _identity
+        from lu_machinery.dispatcher.worker import _identity, retire_unspawned_run
         from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
 
         argv = self.argv
@@ -390,12 +391,15 @@ class Submission:
             argv = [*argv, f"--task-id={ticket['task_id']}"]
         payload = json.dumps({"argv": argv, "cwd": os.getcwd(), "brief": base64.b64encode(self.brief).decode()}).encode()
         ticket["run_nonce"] = uuid.uuid4().hex
+        # The id must be free now, as it must be for a start: a run whose id stays spent could neither start nor end.
+        if (previous := store.read(ticket["task_id"], missing_ok=True)) is not None:
+            if not dispatch_admission.is_unspawned_terminal_record(previous):
+                raise ValueError(_ID_SPENT)
+            retire_unspawned_run(previous)
         with _locked():
             self._join(ticket)
-            # Another job may have taken the id since dispatch checked it: this one could then neither start nor end.
-            if ((taken := store.read(ticket["task_id"], missing_ok=True)) is not None
-                    and not dispatch_admission.is_unspawned_terminal_record(taken)):
-                raise ValueError("task id already exists; choose a new task id")
+            if store.read(ticket["task_id"], missing_ok=True) is not None:
+                raise ValueError(_ID_SPENT)
             process, _launch = dispatch_isolation.spawn_detached_worker(
                 [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", ticket["file"], ticket["run_nonce"]],
                 task_id=f"queue-{ticket['task_id']}", run_nonce=ticket["run_nonce"],

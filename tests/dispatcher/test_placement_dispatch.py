@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -675,6 +676,14 @@ def test_a_supervisor_starts_no_worker_for_a_start_cancelled_while_queued(world,
     ticket = {"file": "a.json", "task_id": TASK, "run_nonce": store.read(TASK)["run_nonce"], "queued_at": "", "cancelling": True}
     queue.directory().mkdir()
     (queue.directory() / "a.json").write_text(json.dumps(ticket))
+    monkeypatch.setattr(worker.headroom, "check_plan", lambda *a, **k: pytest.fail("prepared a cancelled run"))
+    assert world.supervise()["status"] == "cancelled"
+
+
+def test_a_cancel_during_the_supervisors_look_at_the_queue_is_kept(world, monkeypatch):
+    """Defect class (#2996): the look's own answer overwrites the flag the signal handler just set, and the worker runs."""
+    assert world.dispatch()[0] == 0
+    monkeypatch.setattr(worker.queue, "cancelled", lambda *_a: os.kill(os.getpid(), signal.SIGTERM) or False)
     monkeypatch.setattr(worker.headroom, "check_plan", lambda *a, **k: pytest.fail("prepared a cancelled run"))
     assert world.supervise()["status"] == "cancelled"
 
