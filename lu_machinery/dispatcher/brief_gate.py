@@ -42,6 +42,13 @@ _FILE_REQUEST = re.compile(
 _INPUT = re.compile(r"""(?<![^\s`'"(,;:])(?P<root>[^\s`'"[\](){},;:]*\.inputs)(?P<path>/[^\s`'"\])},;:]*)?(?=$|[\s`'"\])},;:.])""")
 _TEST_MANIFEST = "tests/machinery_tests.txt"
 _REGISTRIES = ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json")
+_TERMINAL_GOAL = re.compile(
+    r"^#{2,3}[ \t]+Terminal goal[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE,
+)
+_TERMINAL_GOAL_DELIVERY = {
+    "merge": "full-send", "full-send": "full-send", "full send": "full-send",
+    "pr": "full-stop", "ready": "full-stop", "full-stop": "full-stop", "full stop": "full-stop",
+}
 
 
 @dataclass
@@ -50,6 +57,7 @@ class Result:
     instructions: str
     refusals: list[tuple[str, str]] = field(default_factory=list)
     appended: list[str] = field(default_factory=list)
+    derived: dict[str, dict[str, str]] = field(default_factory=dict)
     structured_write: bool = False
     staged_inputs: bool = False
 
@@ -197,8 +205,21 @@ def _review_words(result: Result, args: Namespace) -> None:
                 result.refuse("brief_review_profile_invalid", "use infra for protected tooling")
 
 
+def derive_delivery(card_text: str) -> tuple[str, str] | None:
+    """``(delivery, terminal goal)`` from a card's one-line ``## Terminal goal``; None for any other goal."""
+    section = _TERMINAL_GOAL.search(_without_code_fences(card_text, keep_unclosed=False))
+    if section is None:
+        return None
+    items = (re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?", "", line).strip().strip("`\"'*_").rstrip(".").strip()
+             for line in section.group(1).splitlines() if not line.lstrip().startswith(">"))
+    goals = [item for item in items if item]
+    if len(goals) != 1 or (delivery := _TERMINAL_GOAL_DELIVERY.get(goals[0].casefold())) is None:
+        return None
+    return delivery, goals[0]
+
+
 def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
-            mounts: frozenset[str] = frozenset()) -> Result:
+            mounts: frozenset[str] = frozenset(), card_text: str | None = None) -> Result:
     # Examples quoted for review are data, including any trailers and clauses they contain.
     result = Result(brief, _without_code_fences(brief, keep_unclosed=False))
     fields: dict[str, list[str]] = {}
@@ -239,7 +260,13 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
         if args.pr is not None and not args.branch:
             result.refuse("brief_delivery_missing", "a write to an existing PR needs its publish branch")
         if not (args.branch or full or any(fields.get("delivery", []))):
-            result.refuse("brief_delivery_missing", "specify Delivery, Full-send, Full-stop or a publish branch")
+            derived = derive_delivery(card_text) if card_text is not None else None
+            if derived is None:
+                result.refuse("brief_delivery_missing", "specify Delivery, Full-send, Full-stop or a publish branch")
+            else:
+                delivery, goal = derived
+                result.derived["delivery"] = {"value": delivery, "source": "task_card", "terminal_goal": goal}
+                result.prompt = result.prompt.rstrip("\r\n") + f"\n\nDelivery: {delivery}\n"
     if result.structured_write or getattr(args, "rules", None) == "short":
         _clauses(result)
     # Legacy single account failures retain their operational refusal audit record.

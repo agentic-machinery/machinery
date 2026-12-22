@@ -142,6 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Exit codes: 0 task started or plan printed, 1 hold publication failed, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full.\n"
         "Write briefs: use Card: or X-Agent: and name Delivery: PR, Full-send, Full-stop or --branch.\n"
+        "  Without one, a --task-card whose Terminal goal is merge, pr or ready sets the delivery.\n"
         "  Repeat --owned-path for each literal path. Declare intentional additions with New path: PATH,\n"
         "  removals with Delete path: PATH and test edits with Test path: PATH (one per line).\n"
         "  The dispatcher supplies standard clauses. --dry-run shows clause names or all brief errors.\n"
@@ -1047,7 +1048,14 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if verified_task_inputs and any(item.source_task_id == task_id for item in verified_task_inputs):
         raise ValueError(f"{task_inputs.REFUSAL_PREFIX}: source_and_target_same_task")
     args.owned_path = list(dict.fromkeys(args.owned_path))
-    report = brief_gate.inspect(args, brief, agent, path, mounts=frozenset(item["mount"] for item in bound_inputs))
+    target = None
+    card_text = None
+    if args.task_card and args.mode == "workspace-write" and not args.print_advisory_binding:
+        target = git.resolve_repo(args.repo)
+        with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+            card_text, _ = checks.read_task_card_text(args.task_card, target[1].get("github"))
+    report = brief_gate.inspect(args, brief, agent, path, mounts=frozenset(item["mount"] for item in bound_inputs),
+                                card_text=card_text)
     if verified_task_inputs:
         planned_inputs = {item.filename for item in verified_task_inputs} | {"empty or unavailable staging directory"}
         report.refusals = [
@@ -1057,10 +1065,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     # A structured write needs the same immutable tree for admission and launch.
     # Resolve it once, before operational checks can mask defects or publish a refusal record.
     planned_write = None
-    target = None
     publish_remote = None
     if (report.structured_write or short) and args.owned_path and not args.print_advisory_binding:
-        target = git.resolve_repo(args.repo)
+        target = target or git.resolve_repo(args.repo)
         repo, info = target
         planned_write, publish_remote = _write_plan(args, repo, info, agent, task_id)
         with record_refusal(args, agent, StartRefusal.BOUNDARY) if short else contextlib.nullcontext():
@@ -1365,7 +1372,10 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         gate_fields["placement"] = placement_decision.to_record()
     if args.task_card:
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
-            gate_fields["task_card"] = checks.check_task_card(args.task_card, args.allow_open_dependency, info.get("github"))
+            gate_fields["task_card"] = checks.check_task_card(
+                args.task_card, args.allow_open_dependency, info.get("github"), text=card_text)
+    if report.derived:
+        gate_fields["brief_gate"] = {"derived": report.derived}
     if args.mode != "read-only" and args.owned_path:
         overlap, not_checked = checks.owned_path_overlap(args.owned_path, task_id, info["key"])
         if not_checked:
@@ -1733,7 +1743,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         if orchestrator is not None:
             preview_hold["orchestrator"] = orchestrator
         plan["pacing"] = host_admission.pace_decision(spec, preview_hold, review=read_only_review, preview=True)
-        plan["brief_gate"] = {"refusals": [], "appended_clauses": report.appended}
+        plan["brief_gate"] = {"refusals": [], "appended_clauses": report.appended, "derived": report.derived}
         if spec.claude_account is not None:
             plan["claude_account"] = spec.claude_account
             if "claude_account_source" in account_fields:
@@ -1999,6 +2009,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             raise _LaunchRefusalExit(exc) from None
     if account_choice is not None and account_choice["source"] == "explicit":
         print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
+    if delivery := report.derived.get("delivery"):
+        print(f"dispatcher: delivery {delivery['value']} taken from the card's terminal goal "
+              f"({delivery['terminal_goal']})", file=sys.stderr)
     print(task_id, record["run_nonce"], sep="\n")
     return 0
 

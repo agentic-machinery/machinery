@@ -484,3 +484,61 @@ def test_job_shadow_cannot_turn_a_capacity_refusal_into_a_launch(admission_dispa
         assert record["admission"]["admitted"] is False
     [receipt] = [r["job_shadow"] for r in records if "job_shadow" in r]
     assert receipt["job_kind"] == "everyday_code" and receipt["actual_model"] is receipt["actual_pool"] is None
+
+
+@pytest.mark.parametrize(("goal", "expected"), [
+    ("merge", "full-send"),
+    ("Merge.", "full-send"),
+    ("- `merge`", "full-send"),
+    ("pr", "full-stop"),
+    ("ready", "full-stop"),
+    ("full-stop", "full-stop"),
+])
+def test_delivery_derived_from_task_card_terminal_goal_and_recorded(
+    admission_dispatch, tmp_path, capsys, goal, expected,
+):
+    """Defect class: structured write without Delivery: fails even when --task-card specifies ## Terminal goal (#2984 AC-01)."""
+    card = tmp_path / "card.md"
+    card.write_text(f"## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\n{goal}\n", encoding="utf-8")
+    brief = "Card: #2984\nX-Agent: codex/adm-worker\nFix the reader.\n"
+    flags = ("--prompt", brief, "--owned-path", SOURCE, "--task-card", str(card))
+
+    assert admission_dispatch.dispatch(*flags, "--dry-run") == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["brief_gate"]["derived"]["delivery"] == {
+        "value": expected,
+        "source": "task_card",
+        "terminal_goal": goal.lstrip("- ").strip("`.").strip(),
+    }
+
+    assert admission_dispatch.dispatch(*flags) == 0
+    err = capsys.readouterr().err
+    assert f"delivery {expected} taken from the card's terminal goal" in err
+    record, = admission_dispatch.spawned
+    assert record["brief_gate"]["derived"]["delivery"]["value"] == expected
+    prompt = Path(record["prompt_file"]).read_text(encoding="utf-8")
+    assert f"\nDelivery: {expected}\n" in prompt
+
+
+@pytest.mark.parametrize("card_body", [
+    None,
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\ndeploy\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\ncertify\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\ndecision-only\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\nmerge\npr\n",
+    "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n```markdown\n## Terminal goal\nmerge\n```\n",
+])
+def test_missing_delivery_without_valid_card_terminal_goal_stays_refused(
+    admission_dispatch, tmp_path, capsys, card_body,
+):
+    """Defect class: missing Delivery: is admitted without a card or with an unrecognized/missing Terminal goal (#2984 AC-02)."""
+    brief = "Card: #2984\nX-Agent: codex/adm-worker\nFix the reader.\n"
+    flags = ["--prompt", brief, "--owned-path", SOURCE, "--dry-run"]
+    if card_body is not None:
+        card = tmp_path / "card.md"
+        card.write_text(card_body, encoding="utf-8")
+        flags.extend(["--task-card", str(card)])
+    assert admission_dispatch.dispatch(*flags) == 2
+    assert "brief_delivery_missing" in capsys.readouterr().err
+    assert not admission_dispatch.spawned
