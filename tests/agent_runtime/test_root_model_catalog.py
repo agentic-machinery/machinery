@@ -74,10 +74,10 @@ def test_runtime_model_ids_require_nonempty_strings(value):
         validate_catalog(catalog)
 
 
-@pytest.mark.parametrize("runtime", ["claude-opus-5-5-fast", "claude-opus-5-5-FAST", "claude-opus-fast-high", "claude_opus_5_5_fast"])
+@pytest.mark.parametrize("runtime", ["claude-opus-5-6-fast", "claude-opus-5-6-FAST", "claude-opus-fast-high", "claude_opus_5_6_fast"])
 def test_review_runtime_model_ids_reject_fast_variants(runtime):
     catalog = deepcopy(load_model_catalog())
-    catalog["models"]["claude-opus-5-5"]["runtime_model_ids"] = [runtime]
+    catalog["models"]["claude-opus-5-6"]["runtime_model_ids"] = [runtime]
     with pytest.raises(ModelCatalogError, match="must not admit fast review variants"):
         validate_catalog(catalog)
 

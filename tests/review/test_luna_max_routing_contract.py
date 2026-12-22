@@ -2818,3 +2818,8 @@ def test_codex_a_prepaid_credits_selects_sub_over_b_sub_and_falls_back_without_c
         assert resolution.selected.quota_bucket == "codex:a"
         assert "--codex-account sub" in resolution.selected.invocation
         assert resolution.selected.credit is None
+
+
+# The xAI seat's whole-ladder contracts hold once its one catalog switch is on (#2133); the shipped,
+# switched-off catalog is pinned by the frozen receipts in test_model_catalog_roles.py.
+pytestmark = pytest.mark.usefixtures("grok_review_on")

@@ -1341,16 +1341,17 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
 # the selected seat is unchanged.
 # #2643 re-pins low and medium: each receipt only drops the two retired Sonnet 5.5 trace rows (native and AGY);
 # the selected seat and every other field are unchanged.
+# #3160 re-pins all three: the native Claude row names Opus 5.6 and the AGY Claude row is gone.
 @pytest.mark.parametrize(
     "author,risk,path,digest",
     [
-        (CURRENT_SOL, "medium", "ordinary.py", "956e3912327b53e6b0fb63be05dc4fc3e2205b01fd3eb6115691e48a5d8d6bd3"),
-        ("claude-opus-5-5", "low", "ordinary.py", "b409eed8eaf8a27281dda380b5d8b8283f5dbcec3b163995d43b27b322848cdd"),
+        (CURRENT_SOL, "medium", "ordinary.py", "b921fd897c259c2add89b0db4bc1f6eea4fdfb28dfe69b460a3707054d3288f8"),
+        ("claude-opus-5-5", "low", "ordinary.py", "b812b97f389c5611686fe93fdcdb28e5562ecb916d0eb43230da66d21d849a2c"),
         (
             CURRENT_SOL,
             "low",
             "lu_machinery/agent_runtime/target_admission.py",
-            "c6c66aa61457a2b06c11085b14257561fe1368a63c43199c292271d5212caf81",
+            "2cc46f6daff0f1920c34c89a45f403d24d619deb3c71122b7fbff8c9344fa140",
         ),
     ],
 )

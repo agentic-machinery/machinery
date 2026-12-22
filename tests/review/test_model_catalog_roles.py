@@ -813,17 +813,17 @@ def test_duplicate_routes_labels_and_missing_legacy_coverage(catalog):
     with pytest.raises(ModelCatalogError, match="duplicate expanded routes"):
         validate_catalog(catalog)
     catalog = deepcopy(load_model_catalog())
-    catalog["seats"]["anthropic_authority"]["routes"]["agy"]["legacy_name"] = "openai_frontier"
+    catalog["seats"]["openai_frontier"]["routes"]["native_b"]["legacy_name"] = "openai_frontier"
     with pytest.raises(ModelCatalogError, match="legacy receipt labels"):
         validate_catalog(catalog)
     catalog = deepcopy(load_model_catalog())
-    del catalog["seats"]["anthropic_authority"]["routes"]["agy"]["legacy_name"]
+    del catalog["seats"]["openai_frontier"]["routes"]["native_b"]["legacy_name"]
     with pytest.raises(ModelCatalogError, match="cover every legacy"):
         validate_catalog(catalog)
 
 
 def test_moving_last_resort_or_any_legacy_routing_value_is_rejected(catalog):
-    catalog["seats"]["anthropic_authority"]["routes"]["agy"]["last_resort"] = True
+    catalog["seats"]["openai_frontier"]["routes"]["native_b"]["last_resort"] = True
     with pytest.raises(ModelCatalogError, match="changes the legacy candidate"):
         validate_catalog(catalog)
 

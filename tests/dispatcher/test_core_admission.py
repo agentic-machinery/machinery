@@ -1897,7 +1897,7 @@ def test_dispatcher_agy_admission_refuses_sonnet_while_admitting_opus_and_hydrog
             checks.check_model_admission("agy", retired_model, "workspace-write", {}, b"")
 
     # Controls: active AGY Opus and retained Hydrogen pins remain admitted.
-    for active_model in ("claude-opus-5-6", "claude-opus-5-6-high", "gemini-4-hydrogen-medium"):
+    for active_model in ("claude-opus-5-5", "claude-opus-5-5-high", "gemini-4-hydrogen-medium"):
         checks.check_model_admission("agy", active_model, "workspace-write", {}, b"")
 
 
