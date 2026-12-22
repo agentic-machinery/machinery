@@ -885,20 +885,22 @@ def test_the_pinned_product_identity_follows_only_the_installed_registry(invente
         public_repository_id()
 
 
-def test_one_repository_owns_the_unsuffixed_keeper_state(invented_registry, tmp_path, monkeypatch):
-    """Defect class: two repositories share one queue history, whose entries are bare PR numbers."""
+def test_a_registry_change_moves_no_keeper_history(invented_registry, tmp_path, monkeypatch):
+    """Defect class: a registry edit hides a repository's queue history, or hands it to another repository."""
     from lu_machinery.orchestration.merge_queue_keeper import default_keeper_paths
 
-    (tmp_path / "state").mkdir()
+    written = tmp_path / "state/batch_state/merge_queue_keeper.json"
+    written.parent.mkdir(parents=True)
+    written.write_text("history of the previous keeper", encoding="utf-8")
     monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path / "state"))
-    owner = default_keeper_paths(tmp_path)
-    assert default_keeper_paths(tmp_path, "invented-org/site") == owner
     rows, write = invented_registry
     del rows["public"]["default"]
     rows["machinery"]["default"] = True
     write()
-    assert default_keeper_paths(tmp_path, "invented-org/site") == owner
-    assert not set(default_keeper_paths(tmp_path, "invented-org/tools")) & set(owner)
+    for owner in (fleet_repos.learn_ukrainian_slug(), "invented-org/site"):
+        assert default_keeper_paths(tmp_path, owner)[0].read_text(encoding="utf-8") == "history of the previous keeper"
+    new_default = default_keeper_paths(tmp_path, fleet_repos.registered_repo().github)
+    assert not set(new_default) & set(default_keeper_paths(tmp_path))
 
 
 def test_orient_reads_only_the_installed_public_repository(invented_registry, monkeypatch):

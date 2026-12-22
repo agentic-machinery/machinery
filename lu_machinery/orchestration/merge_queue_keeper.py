@@ -49,6 +49,7 @@ from lu_machinery.opsec.prepublish import (
 from lu_machinery.orchestration import pr_ownership
 from lu_machinery.orchestration.fleet_repos import (
     ascii_repo_slug,
+    learn_ukrainian_slug,
     parse_ascii_positive_int,
     registered_repo,
     same_repository,
@@ -4497,12 +4498,18 @@ _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 
 def _is_default_repo(repo: str) -> bool:
-    """Whether *repo* owns the unsuffixed state and lock: the configured product, else the registry default."""
+    """Whether *repo* keeps the unsuffixed state and lock, which hold its queue history.
+
+    That is Learn Ukrainian and the configured product. A registry default does not claim them.
+    """
+    norm = normalize_repository(repo)
+    if norm == normalize_repository(learn_ukrainian_slug()):
+        return True
     try:
-        owner = configured_github_slug()
+        configured_slug = configured_github_slug()
     except MachineryConfigError:
-        owner = None
-    return normalize_repository(repo) == normalize_repository(owner or registered_repo().github)
+        return False
+    return configured_slug is not None and norm == normalize_repository(configured_slug)
 
 
 def default_keeper_paths(repo_root: Path, repo: str | None = None) -> tuple[Path, Path]:
