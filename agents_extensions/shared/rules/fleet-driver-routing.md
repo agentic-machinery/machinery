@@ -44,7 +44,7 @@ Luna @ `high` handles routine bounded work and scouting under the driver-brief o
 from ordinary advice; do not spend advisory turns on ordinary implementation or review.
 
 **Standing routing preference (#9583, #2542):** advice and design input use Opus 5.6 / GPT-6.3 Astra;
-formal review stays on the review rotation (Opus 5.6 / Sol 6.2 / Neon High). Designated approval is given by the operator, or by
+formal review stays on the review rotation (the catalog's Opus seat, Sol 6.2, Neon High). Designated approval is given by the operator, or by
 the council of `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12) (#9616, #2391, #2542). Fable, retired `gpt-6-astra` and pin-only `gpt-6.2-astra` are not a last resort for any of these.
 
 Do **not** use an advisory seat on lockfiles, pointer publishes, rsync gates, or smoke
@@ -96,7 +96,7 @@ stampede one hot lane.
 | **DeepSeek V4.1 Flash** | Latest `deepseek-v4.1-flash` coding through opencode | Direct DeepSeek API or OpenRouter with a named US provider allow-list; never private-repository content or secrets. Pro and older are retired. Review-of-record and Ukrainian work need measured evidence first. `lu_machinery/ai_agent_bridge/routing_guard.py` still refuses `openrouter/deepseek` until a named US provider allow-list exists. `ask-deepseek` remains consult-only for non-language work. |
 | **Kimi** | retired (OO-58, #11327) | do not dispatch; every Kimi id is refused |
 | **AGY Gemini** | agentic scripts; Ukrainian review uses `gemini-4-neon-high` with Sources MCP and VESUM | `gemini-4-hydrogen-medium` (available fallback for well-defined work) |
-| **Claude Opus 5.6** | Claude-lane coding, English prose, eligible CF | GPT-6.3 Astra for hard advice and complex Codex coding, Sol 6.2 for eligible review |
+| **Claude Opus 5.6** | Claude-lane coding, English prose (formal review: the catalog's Opus seat) | GPT-6.3 Astra for hard advice and complex Codex coding, Sol 6.2 for eligible review |
 
 **OpenRouter:** use only active catalog routes with their data and provider restrictions.
 

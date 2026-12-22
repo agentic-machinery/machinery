@@ -91,7 +91,7 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 | GPT-6.3 Astra (OpenAI advisor and designated-approval council member with Opus 5.6 and Neon High, #2542) | **`high`** default: workspace-write authoring of complex or accountable code and content (#2630), read-only for advisory and council judgment (supports `low`–`max`); never a formal reviewer |
 | GPT-6.2 Sol (coding, review, Ukrainian work and Luna bounded-execution envelopes) | **`high`** for accountable driving, everyday coding, adversarial review and Luna bounded envelopes |
 | GPT-6 Luna (bounded work and scouting) | **`high`** with exact owned paths and an objective scope ceiling from a complete Sol advisory envelope (always required, #9275); never sole authority |
-| **Opus 5.6** (default Claude model + driver seat, operator 2026-12-21) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`**. See subsection below. |
+| **Opus 5.6** (default Claude model + driver seat, operator 2026-12-21) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`** (the API default — and Opus 5.5 at `medium` beats Opus 5 at `high` on coding and knowledge work). See subsection below. |
 | Opus 5.6 (advisory consults only) | **`high`**; `xhigh` only for a documented hard turn |
 | Claude Haiku (typed helper work only: lockfile, pointer and smoke work, classification, recon and bounded implementation) | **`high`**; never sole authority |
 
@@ -142,7 +142,7 @@ For work in the **repository review-gate scope** (consequential PRs that must pa
 2. Reviewer must be **qualified for the task family** (code/infra vs VESUM language vs folk).
 3. Use a qualified native toolful review lane and the review-worktree contract in `agents_extensions/shared/skills/local-code-review/SKILL.md`; sealed formal review is retired.
 4. Record provenance on the PR (implementer + reviewer model/family/harness; note advisor if material).
-5. **Conditional selection:** do not offer GPT-6.2 Sol as CF for OpenAI-authored PRs, or Opus 5.6 as CF for Anthropic-authored PRs, etc.
+5. **Conditional selection:** do not offer GPT-6.2 Sol as CF for OpenAI-authored PRs, or an Opus seat as CF for Anthropic-authored PRs, etc.
 
 Authoritative CF quality ladder remains in `model-assignment.md`; this doctrine does not lower that floor.
 
@@ -150,7 +150,7 @@ Authoritative CF quality ladder remains in `model-assignment.md`; this doctrine 
 
 ## 7. Language + evidence
 
-- **LANGUAGE-LANES** for Ukrainian authoring: `agy` / `codex` / `claude`. Review and judging use AGY Neon High, Codex Sol or native Claude Opus 5.6 with Sources MCP and `verify-ukrainian` (see model-assignment).
+- **LANGUAGE-LANES** for Ukrainian authoring: `agy` / `codex` / `claude`. Review and judging use AGY Neon High, Codex Sol or the catalog's Opus seat (native) with Sources MCP and `verify-ukrainian` (see model-assignment).
 - **Gemini 4 Neon High (`gemini-4-neon-high`) via AGY** is the designated UA review specialist (Pro is retired, not subscribed); outputs remain **hypotheses until VESUM/`sources`-backed**.
 - Code review and CF seat eligibility follow `model-assignment.md` Code review row.
 - VESUM validates **morphology/attestation** — not arbitrary cultural or historical claims.
