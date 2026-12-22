@@ -30,7 +30,7 @@ from lu_machinery.session_supervisor import cto_start_policy
 from lu_machinery.session_supervisor.remote import RemoteEpicClient, RemoteSupervisorError, lease_digest
 
 UNIT = "lu-cto.service"
-WAKE_TIMER = "lu-cto-wake.timer"
+WAKE_TIMER = "lu-cto-idle-wake.timer"
 PACKAGE = Path(__file__).resolve().parents[1]
 START_SECONDS = 600
 PROBE_SECONDS = 5

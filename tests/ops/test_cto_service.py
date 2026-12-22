@@ -96,7 +96,7 @@ exit 7
             return subprocess.CompletedProcess(args, 1, "", "no server running")
         if args[0] == "systemctl":
             armed.append(args)
-            return subprocess.CompletedProcess(args, 5, "", "Unit lu-cto-wake.timer not found.")
+            return subprocess.CompletedProcess(args, 5, "", "Unit lu-cto-idle-wake.timer not found.")
         assert args[:3] == ("systemd-run", "--user", "--scope")
         assert args[args.index("--") + 1:][:2] == ("tmux", "new-session")
         pane = subprocess.run(args[args.index("env"):args.index(";")], capture_output=True, timeout=10)
@@ -108,7 +108,7 @@ exit 7
     assert svc.main(["run"]) == 3
     assert calls[-2:] == ["systemd-run", "tmux"]
     # Every start arms the wake; a host without the timer still gets its seat (#3179).
-    assert armed == [("systemctl", "--user", "start", "lu-cto-wake.timer")]
+    assert armed == [("systemctl", "--user", "start", "lu-cto-idle-wake.timer")]
     # A suggested prompt would read as a human draft and block every wake.
     assert (cfg / "suggestion").read_text() == ("false" if provider == "claude" else "unset")
     assert not (cfg / "scanned").exists()

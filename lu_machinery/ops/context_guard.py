@@ -72,7 +72,7 @@ The same path wakes the seat for work that arrives without mail (#3179): settled
 CTO tasks that ``seat-wait`` has not reported yet, or fewer live CTO tasks than
 the seat's own ``LU_DRIVER_MIN_WORKERS``. These need about 15 minutes of idle
 time. Every wake shares the one 15-minute limit. An active ``cto`` lane pause
-stops them all. ``lu-cto-wake.timer`` runs ``tick --lane cto`` every 5 minutes,
+stops them all. ``lu-cto-idle-wake.timer`` runs ``tick --lane cto`` every 5 minutes,
 and ``cto_service`` starts that timer on every seat start.
 
 ``HANDOFF-DONE`` counts only as a standalone response line, never as the echo
