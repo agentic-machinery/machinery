@@ -432,6 +432,22 @@ def test_overlapping_refreshes_never_move_main_back(peer, monkeypatch):
                                    text=True, timeout=60).strip() == new
 
 
+def test_one_failed_fetch_does_not_keep_main_behind(peer, monkeypatch):
+    """Defect class (#3208 F7): a brief network failure left the older main, so a checkout with main's current site
+    lock was refused before placement."""
+    outcomes = ["commit_fetch_failed", "fetched"]
+
+    def fetch(primary: Path, origin: str, commits: list[str], timeout: float, *, tips: list[str]) -> str:
+        tips.extend([peer.head] if outcomes[0] == "fetched" else [])
+        return outcomes.pop(0)
+
+    monkeypatch.setattr(hs, "_fetch_commits", fetch)
+    assert peer.host._refresh_main(peer.primary, ORIGIN) == peer.head
+    outcomes += ["commit_fetch_failed"] * 3
+    assert peer.host._refresh_main(peer.primary, ORIGIN) == peer.head  # the last main it fetched
+    assert len(outcomes) == 1  # two attempts, then the probe goes on
+
+
 def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatch):
     """Defect class (#3208 F4): the probe's unit ends before a cold ``.venv`` is ready, so main lost the peer even for
     a write run, whose own unit has the time to make one."""
@@ -447,6 +463,7 @@ def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatc
 
     def fetch(primary: Path, origin: str, commits: list[str], timeout: float, **kwargs: Any) -> str:
         now[0] += 30 if commits == [head] else 1  # the peer has neither the task's commit nor an environment
+        kwargs.get("tips", []).append(peer.head)
         return "fetched"
 
     monkeypatch.setattr(hs, "_fetch_commits", fetch)

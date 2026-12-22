@@ -917,9 +917,11 @@ class Host:
         deadline = time.monotonic() + min(timeout, self._refresh_budget_s)
         tips: list[str] = []
         with suppress(NoAnswer, OSError), (primary / ".git/lu-main.lock").open("ab") as lock:
-            if (lock_until(lock, deadline) and (left := deadline - time.monotonic()) > 0 and _fetch_commits(
-                    primary, origin, ["+refs/heads/main:refs/heads/main"], left, tips=tips) == "fetched" and tips):
-                _git(primary, "update-ref", ref, tips[0], timeout=timeout)
+            for _ in range(2 if lock_until(lock, deadline) else 0):  # one retry: a brief failure must refuse nothing
+                if ((left := deadline - time.monotonic()) > 0 and _fetch_commits(
+                        primary, origin, ["+refs/heads/main:refs/heads/main"], left, tips=tips) == "fetched" and tips):
+                    _git(primary, "update-ref", ref, tips[0], timeout=timeout)
+                    break
         try:
             done = _git(primary, "rev-parse", "--verify", f"{ref}^{{commit}}", timeout=timeout)
         except NoAnswer:
