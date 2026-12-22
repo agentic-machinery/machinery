@@ -347,6 +347,10 @@ class Snapshot:
     memory_psi_age_s: float | None = None
 
 
+# The test-slot counts a server's ``hello`` carries for the Monitor (#3227). Placement does not read them.
+SLOT_COUNTS = ("pool_size", "slots_in_use", "queue_depth")
+
+
 def _hello_names(value: object) -> frozenset[str] | None:
     if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
         return None
@@ -610,7 +614,7 @@ class PlacementConfiguration:
 
 
 class HelloHands(Hands, Protocol):
-    def hello(self) -> Mapping[str, object]: ...
+    def hello(self, *, timeout: float | None = None) -> Mapping[str, object]: ...
 
     def can_run(self, origin_url: str, head: str, mode: str) -> str | None: ...
 

@@ -70,7 +70,7 @@ _CAPABILITY_HELLO_FIELDS = ("models", "accounts", "repositories")
 HELLO_FIELDS = (
     "protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
     "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available",
-    *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS,
+    *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS, "test_slots",
 )
 
 
@@ -197,18 +197,19 @@ class SshHands:
 
     # -- Hands
 
-    def hello(self) -> Mapping[str, object]:
+    def hello(self, *, timeout: float | None = None) -> Mapping[str, object]:
         """The peer's protocol, wheel, boot and capacity (``HELLO_FIELDS``), every value of its contract type.
 
         The peer must name itself as this server. Main compares the protocol and wheel with its configuration and
         refuses a mismatch; a reply of any other shape is ``placement_hello_invalid``.
         """
-        reply, _ = self._call("hello")
+        reply, _ = self._call("hello", timeout=timeout)
         if reply.get("server") != self.server:
             raise PlacementError("placement_hello_mismatch", "server")
-        # Older peers omit sources_available, memory PSI pressure and capability fields.
+        # Older peers omit sources_available, memory PSI pressure, capability fields and test_slots.
         # An explicit null for sources_available is malformed; a null pressure or capability field means unknown.
-        reply = {"sources_available": False, **dict.fromkeys(_PRESSURE_HELLO_FIELDS + _CAPABILITY_HELLO_FIELDS), **reply}
+        reply = {"sources_available": False, "test_slots": None,
+                 **dict.fromkeys(_PRESSURE_HELLO_FIELDS + _CAPABILITY_HELLO_FIELDS), **reply}
         hello: dict[str, Any] = {name: reply.get(name) for name in HELLO_FIELDS}
         counts = [hello[name] for name in ("protocol_version", "available_memory_bytes", "ops_slice_memory_bytes",
                                            "runner_slice_memory_bytes")]
@@ -238,6 +239,10 @@ class SshHands:
             names = hello[name]
             if names is not None and not (isinstance(names, list) and all(isinstance(item, str) for item in names)):
                 raise PlacementError("placement_hello_invalid")
+        slots = hello["test_slots"]
+        if slots is not None and not (isinstance(slots, dict) and set(slots) == set(placement.SLOT_COUNTS)
+                                      and all(type(value) is int and value >= 0 for value in slots.values())):
+            raise PlacementError("placement_hello_invalid")
         hello["available_cpu"] = float(cpu)
         return hello
 

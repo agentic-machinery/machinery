@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
 from lu_machinery.common import json_depth, test_slots
+from lu_machinery.dispatcher import placement
 from lu_machinery.hygiene import disk_census
 from lu_machinery.ops import tool_readiness
 
@@ -72,14 +73,34 @@ def retention_latest(ctx: MonitorContext = Depends(get_ctx)) -> dict:
     }
 
 
+SERVER_SLOTS_TTL_S = 30.0
+SERVER_SLOTS_TIMEOUT_S = 10.0
+
+
+def _server_slots() -> dict[str, object]:
+    """Test-slot counts of each placement server, or None for one that does not answer with them."""
+    counts: dict[str, object] = {}
+    try:
+        config = placement.PlacementConfiguration.load()
+    except placement.PlacementError:
+        return {"status": "unknown", "servers": counts}
+    for name in filter(opaque_host_id, sorted(config.servers)):
+        try:
+            counts[name] = config.hands(name).hello(timeout=SERVER_SLOTS_TIMEOUT_S).get("test_slots")
+        except (placement.PlacementError, placement.HandsUnreachable, placement.HandsReplyLost, placement.HandsRefused):
+            counts[name] = None
+    return {"status": "ok", "servers": counts}
+
+
 @router.get("/v1/test-slots")
-def test_slots_status(_ctx: MonitorContext = Depends(get_ctx)) -> dict:
+def test_slots_status(ctx: MonitorContext = Depends(get_ctx)) -> dict:
     """Host test-slot pool (#10662): holders by task, the FIFO queue and wait times; never a path.
 
     A plain ``def``: the status read touches files, so FastAPI runs it off the event loop.
     ``observed_at`` and ``age_s`` describe the source observation. A failed read
     leaves both unknown instead of presenting the request time as freshness;
-    ``requested_at`` records the request separately.
+    ``requested_at`` records the request separately. ``placement_servers`` has the slot counts of
+    each other server, at most ``SERVER_SLOTS_TTL_S`` old; the rest of the payload is this host's.
     """
     requested_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     payload = test_slots.status()
@@ -90,6 +111,8 @@ def test_slots_status(_ctx: MonitorContext = Depends(get_ctx)) -> dict:
     else:
         payload["observed_at"] = None
         payload["age_s"] = None
+    payload["placement_servers"] = cache_get_or_compute(
+        ctx_scoped_ttl_key(ctx, "ops", "server-test-slots"), SERVER_SLOTS_TTL_S, _server_slots)
     return payload
 
 

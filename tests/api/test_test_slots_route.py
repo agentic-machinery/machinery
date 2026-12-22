@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.ops_router import router
 from lu_machinery.common import test_slots
+from lu_machinery.dispatcher import placement
 
 ROUTE = "/api/ops/v1/test-slots"
 
@@ -23,6 +25,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path / "pool"))
     monkeypatch.setenv(test_slots.COUNT_ENV, "3")
     monkeypatch.delenv(test_slots.HOLDER_ENV, raising=False)
+    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(servers={}))
     app = FastAPI()
     app.state.ctx = fixture_context(tmp_path)
     app.include_router(router, prefix="/api/ops")
@@ -220,3 +223,20 @@ def test_alert_copy_and_owner_role_reuse_token_data_stale_text() -> None:
     assert ops_router.alert_owner_role("SecretAgeUnknown") == "Operator"
     assert ops_router.alert_copy("NotARealAlert") is None
     assert ops_router.alert_owner_role("UnrecognizedAlert") is None
+
+
+def test_route_reports_every_placement_server(client: TestClient, monkeypatch) -> None:
+    """Defect class (#3227): the second server's pool is full or bypassed and the Monitor shows only this host's."""
+    counts = {"pool_size": 8, "slots_in_use": 5, "queue_depth": 1}
+
+    def hello(*, timeout: float) -> dict:
+        return {"test_slots": counts}
+
+    def unreachable(*, timeout: float) -> dict:
+        raise placement.HandsUnreachable("hello")
+
+    hands = {"peer-1": SimpleNamespace(hello=hello), "peer-2": SimpleNamespace(hello=unreachable)}
+    monkeypatch.setattr(placement.PlacementConfiguration, "load",
+                        lambda: SimpleNamespace(servers=hands, hands=hands.__getitem__))
+    assert client.get(ROUTE).json()["placement_servers"] == {
+        "status": "ok", "servers": {"peer-1": counts, "peer-2": None}}

@@ -1566,7 +1566,7 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
         ops_slice_memory_bytes=0, runner_slice_memory_bytes=0, sources_available=False,
     )
     # Legacy peer omitting all pressure fields defaults cleanly to None without raising.
-    monkeypatch.setattr(hands, "_call", lambda _verb: (dict(base_reply), b""))
+    monkeypatch.setattr(hands, "_call", lambda _verb, **_: (dict(base_reply), b""))
     legacy_hello = hands.hello()
     assert tuple(legacy_hello) == HELLO_FIELDS
     assert legacy_hello["memory_psi_some_avg10"] is None
@@ -1582,12 +1582,13 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
         "memory_psi_some_total": 98765,
         "memory_psi_age_s": 0.0,
     }
-    monkeypatch.setattr(hands, "_call", lambda _verb: (valid_reply, b""))
+    monkeypatch.setattr(hands, "_call", lambda _verb, **_: (valid_reply, b""))
     parsed = hands.hello()
     assert parsed["memory_psi_some_avg10"] == 4.25
     assert parsed["memory_psi_some_avg60"] == 2.5
     assert parsed["memory_psi_some_total"] == 98765
     assert parsed["memory_psi_age_s"] == 0.0
+    assert parsed["test_slots"] is None
 
     # Malformed non-None pressure values fail closed with placement_hello_invalid.
     for bad_patch in (
@@ -1599,8 +1600,10 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
         {"memory_psi_some_total": -1},
         {"memory_psi_some_total": 1.5},
         {"memory_psi_age_s": -0.5},
+        {"test_slots": {"pool_size": 8, "slots_in_use": True, "queue_depth": 0}},
+        {"test_slots": {"pool_size": 8}},
     ):
-        monkeypatch.setattr(hands, "_call", lambda _verb, p=bad_patch: ({**valid_reply, **p}, b""))
+        monkeypatch.setattr(hands, "_call", lambda _verb, p=bad_patch, **_: ({**valid_reply, **p}, b""))
         with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
             hands.hello()
 
@@ -1638,8 +1641,11 @@ def test_hello_reports_this_servers_own_models_and_account_labels(
     peer.host = hs.Host(dataclasses.replace(peer.host.settings, repositories={
         ORIGIN: peer.primary, "https://example.invalid/org/gone.git": tmp_path / "gone"}), peer.host.settings_path)
     monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    monkeypatch.setenv("LU_TEST_SLOTS_DIR", str(tmp_path / "pool"))
+    monkeypatch.setenv("LU_TEST_SLOTS_COUNT", "3")
     hello = peer.host.hello()
     assert hello["repositories"] == [ORIGIN]
+    assert hello["test_slots"] == {"pool_size": 3, "slots_in_use": 0, "queue_depth": 0}
     assert hello["models"] == ["m-back", "m-new"]
     assert hello["accounts"] == ["agy:a", "claude:a", "claude:b", "codex:b-sub", "codex:sub"]
 

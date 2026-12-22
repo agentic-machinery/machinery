@@ -48,7 +48,7 @@ from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
 from lu_machinery import host_context
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, test_slots
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 from lu_machinery.dispatcher import admission, placement, site_deps
 from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
@@ -87,6 +87,14 @@ def sources_available() -> bool:
         verify_run.DEFAULT_SOURCES + "/health", method="GET", timeout=2.0, guarded=True,
     )
     return status == 200 and elapsed < 2.0
+
+
+def slot_counts() -> dict[str, int] | None:
+    """This server's test-slot pool as counts only (``test_slots.status``); ``None`` when it cannot be read."""
+    report = test_slots.status()
+    if report["error"] is not None:
+        return None
+    return {name: count for name in placement.SLOT_COUNTS if type(count := report[name]) is int}
 
 
 def runnable_models() -> list[str] | None:
@@ -505,6 +513,7 @@ class Host:
             "sources_available": sources_available(),
             "models": runnable_models(), "accounts": runnable_accounts(),
             "repositories": sorted(url for url, path in self.settings.repositories.items() if path.is_dir()),
+            "test_slots": slot_counts(),
             **memory_pressure(),
         }
 
