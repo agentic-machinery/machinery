@@ -691,7 +691,7 @@ def test_a_supervisor_starts_no_worker_for_a_start_cancelled_while_queued(world,
     assert world.dispatch("--server", server)[0] == 0
     ticket = {"file": "a.json", "task_id": TASK, "run_nonce": store.read(TASK)["run_nonce"], "queued_at": "", "cancelling": True,
               "review": False}
-    queue.directory().mkdir()
+    queue.directory().mkdir(exist_ok=True)
     (queue.directory() / "a.json").write_text(json.dumps(ticket))
     monkeypatch.setattr(worker.headroom, "check_plan", lambda *a, **k: pytest.fail("prepared a cancelled run"))
     assert world.supervise()["status"] == "cancelled"

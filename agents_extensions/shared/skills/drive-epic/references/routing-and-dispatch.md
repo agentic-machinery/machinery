@@ -88,6 +88,10 @@ bounded-work admission and advisory envelopes, and `model-assignment.md` holds s
 write dispatch adds `--mode workspace-write`, `--task-id`, `--branch` and repeatable
 `--owned-path`, and `--dry-run` prints the plan without creating a task record.
 
+A start refused for host capacity is queued, not dropped: dispatch exits 0 and prints the task id, the run nonce and
+the queue position. Keep both ids and `wait` on them; do not submit the brief again (`docs/runbooks/placement.md`
+§ Starts that wait for capacity).
+
 A takeover, or any worker pushing to an existing PR branch, is dispatched with
 `--branch <PR head branch>`, `--base origin/main` and the PR's files as `--owned-path`. A `--base`
 that settlement cannot verify (including a commit SHA) or that equals `--branch` is refused at

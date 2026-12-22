@@ -1,6 +1,6 @@
 """Dispatches that wait for host capacity instead of being refused and dropped (#2996).
 
-Off unless ``admission.queue_starts`` is true in ``admission_limits.json``.
+``admission.queue_starts`` in ``admission_limits.json`` turns this off.
 
 A start the admission checks refuse for host capacity becomes a ticket: one JSON file in the task store's
 ``admission-queue`` directory, named by its brief and route, so a repeated submission joins the first. The ticket
@@ -162,6 +162,11 @@ def view(ticket: Ticket) -> dict[str, Any]:
         "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
         "position": len(_ahead(ticket, ticket["servers"])) + 1,
     }
+
+
+def rows() -> list[dict[str, Any]]:
+    """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
+    return [view(ticket) for ticket in tickets() if not _answered(_own_record(ticket))]
 
 
 def _settle(ticket: Ticket, error: str) -> bool:

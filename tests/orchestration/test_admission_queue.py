@@ -439,13 +439,14 @@ def test_a_brief_that_cannot_reach_the_waiting_process_is_refused(waiting, monke
     assert queue.tickets() == [] and [record["requested_task_id"] for record in store.list_tasks()] == ["job"]
 
 
-def test_the_queue_is_off_unless_the_setting_is_true(waiting, monkeypatch, tmp_path):
-    """Defect class: landing the queue changes what a refused dispatch does before anyone turned it on."""
+def test_the_setting_turns_the_queue_off(waiting, monkeypatch):
+    """Defect class: an operator who turns the queue off still gets waiting starts, or it is shipped off."""
     monkeypatch.undo()
     monkeypatch.setenv("LU_TASKS_DIR", str(waiting.tasks))
-    assert queue.enabled() is False and queue.submission(["dispatch"]) is None
-    monkeypatch.setattr(queue, "enabled", lambda: True)
     assert queue.submission(["dispatch"]) is not None
+    off = SimpleNamespace(data={"admission": {"queue_starts": False}})
+    monkeypatch.setattr(queue.config_layer, "load_config", lambda _name: off)
+    assert queue.submission(["dispatch"]) is None
 
 
 def test_a_start_for_a_caller_that_collects_no_later_one_is_never_queued(waiting):
@@ -453,6 +454,9 @@ def test_a_start_for_a_caller_that_collects_no_later_one_is_never_queued(waiting
     with pytest.raises(host_admission.Refused):
         _submit("now", "--no-queue", refusal=_refusal("memory_pressure"))
     assert queue.tickets() == [] and [record["status"] for record in store.list_tasks()] == ["failed"]
+    _submit("waits", brief=b"other", refusal=_refusal())
+    with pytest.raises(host_admission.Refused, match="queue_order"):  # only a forced start passes the line
+        _submit("passes", "--no-queue")
 
 
 def test_programs_that_cannot_follow_a_queued_start_ask_for_none(tmp_path):

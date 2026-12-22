@@ -947,7 +947,7 @@ class AdmissionDecision:
 
     def refusal_line(self) -> str:
         """One line: the failed checks with value and threshold, and how to override."""
-        details = "; ".join(self.failures)
+        details = f"limit hit: {', '.join(self.limits_hit) or 'other'}; {'; '.join(self.failures)}"
         if self.mode in WRITE_CAPABLE_MODES and self.placed_write_workers is not None:
             details += f"; {self.live_write_workers} writers here, {self.placed_write_workers} placed elsewhere"
         if not self.meter_refused:
