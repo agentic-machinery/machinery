@@ -55,16 +55,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ROUTING_BUDGET_MAX_AGE_S = 900.0
-VISIBILITY_FRESHNESS_BOUND_S = 210.0
+# Read once: the collector and the server must agree on every row until the Monitor restarts.
+_SCHEDULE: Mapping[str, Any] = load_config_data("monitor_schedule.yaml")
+ROUTING_BUDGET_MAX_AGE_S = float(_SCHEDULE["routing_budget"]["stale_after_s"])
+VISIBILITY_FRESHNESS_BOUND_S = float(_SCHEDULE["visibility"]["stale_after_s"])
 # The milestone source is healthy up to this age (also milestones_router.FRESHNESS_BOUND_SECONDS).
-# This is the age of the data only: the visibility gate keeps its own 210 s.
-MILESTONES_STALE_AFTER_S = float(load_config_data("monitor_schedule.yaml")["milestones"]["stale_after_s"])
+# This is the age of the data only: the visibility gate keeps its own bound.
+MILESTONES_STALE_AFTER_S = float(_SCHEDULE["milestones"]["stale_after_s"])
 _VISIBILITY_KEY = "visibility:current"
 _CONFIRMED_PAIRS = "confirmed-public-pairs"
 VISIBILITY_DIGEST_HEADER = "x-snapshot-visibility-digest"
 VISIBILITY_OBSERVED_AT_HEADER = "x-snapshot-visibility-observed-at"
-_VISIBILITY_FUTURE_SKEW_TOLERANCE_S = 5.0
+_VISIBILITY_FUTURE_SKEW_TOLERANCE_S = float(_SCHEDULE["visibility"]["future_skew_s"])
 
 SNAPSHOT_MODE_ENV = "LU_MONITOR_SNAPSHOT_MODE"
 SNAPSHOT_COLLECTOR_ENV = "LU_MONITOR_SNAPSHOT_COLLECTOR"
@@ -84,13 +86,14 @@ PUSHED_PRESENCE_FILE = "pushed-presence.json"
 
 # v3 invalidates pre-upgrade snapshots written before the two-field public coordinator roster and detail snapshot.
 SNAPSHOT_SCHEMA_VERSION = 3
-_READ_BUSY_TIMEOUT_MS = 50
-_WRITE_BUSY_TIMEOUT_MS = 2000
-_PROCESS_REPORT_REFRESH_S = 120.0
-_ROUTING_STALE_AFTER_S = 90.0
+_READ_BUSY_TIMEOUT_MS = _SCHEDULE["store"]["read_busy_timeout_ms"]
+_WRITE_BUSY_TIMEOUT_MS = _SCHEDULE["store"]["write_busy_timeout_ms"]
+_EMPTY_RETRY_AFTER_S = _SCHEDULE["store"]["empty_retry_after_s"]
 _MODEL_STATS_WINDOWS: tuple[str, ...] = ("24h", "7d", "30d", "90d", "all")
-TELEMETRY_ERRORS_HOURS: tuple[int, ...] = (6, 24, 168, 336)
-_FLEET_REQUESTS_SNAPSHOT_LIMIT = 100
+TELEMETRY_ERRORS_HOURS: tuple[int, ...] = (6, 24, 168, 336)  # not-a-parameter: the windows named in the snapshot keys
+_TELEMETRY_DEFAULT_HOURS = 24  # not-a-parameter: the telemetry routes' own default window, which their keys leave out
+_FLEET_REQUESTS_SNAPSHOT_LIMIT = 100  # not-a-parameter: the route's largest page, so one snapshot answers every request
+_DELEGATE_TASKS_SNAPSHOT_LIMIT = 500  # not-a-parameter: the route's largest page, named in the snapshot key
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -1003,11 +1006,12 @@ class SnapshotSpec:
 
     key: str
     path: str
+    # From the snapshot's row in monitor_schedule.yaml.
+    interval_s: float
+    stale_after_s: float
+    timeout_s: float
     query: str = ""
     scope: ScopeKind = "public"
-    interval_s: float = 30.0
-    stale_after_s: float = 120.0
-    timeout_s: float = 20.0
     warming_detail: str = "snapshot not ready"
     # Optional key of a lightweight dynamic aging hook applied on read.
     aging_kind: str | None = None
@@ -1031,272 +1035,183 @@ _COORDINATOR_DETAIL_PREFIX = "/api/session-streams/v1/coordinators/"
 _COORDINATOR_ID_RE = re.compile(r"^(?:cto|epic:[1-9][0-9]*)$")
 
 
+def _row(key: str) -> dict[str, Any]:
+    """The schedule of one snapshot; a shared stale bound is named by its section."""
+    row = _SCHEDULE["snapshots"][key]
+    stale = row["stale_after_s"]
+    return {
+        "interval_s": float(row["interval_s"]),
+        "stale_after_s": float(_SCHEDULE[stale]["stale_after_s"] if isinstance(stale, str) else stale),
+        "timeout_s": float(row["timeout_s"]),
+    }
+
+
+def _spec(key: str, path: str, **fields: Any) -> SnapshotSpec:
+    return SnapshotSpec(key, path, **_row(key), **fields)
+
+
 def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
     specs: list[SnapshotSpec] = [
         # Wave 0: fast core local readings (seconds to warm, highest caller frequency)
-        SnapshotSpec("ops:alerts", "/api/ops/v1/alerts", interval_s=30.0, stale_after_s=120.0, wave=0),
-        SnapshotSpec("ops:disk", "/api/ops/v1/disk", interval_s=90.0, stale_after_s=300.0, wave=0),
-        SnapshotSpec("ops:tool-readiness", "/api/ops/v1/tool-readiness", interval_s=90.0, stale_after_s=300.0, wave=0),
-        SnapshotSpec("comms:metrics", "/api/comms/v1/metrics", interval_s=45.0, stale_after_s=150.0, wave=0),
-        SnapshotSpec("fleet:seats", "/api/fleet/seats", interval_s=45.0, stale_after_s=150.0, wave=0),
-        SnapshotSpec("fleet:deliveries", "/api/fleet/deliveries", interval_s=45.0, stale_after_s=150.0, wave=0),
-        SnapshotSpec(
-            "fleet:deliveries:25", "/api/fleet/deliveries", query="limit=25",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
-        ),
-        SnapshotSpec(
-            "fleet:deliveries:queued", "/api/fleet/deliveries", query="limit=1&state=queued&since=all",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
-        ),
-        SnapshotSpec(
-            "fleet:deliveries:running", "/api/fleet/deliveries", query="limit=1&state=running&since=all",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
-        ),
-        SnapshotSpec(
-            "fleet:requests", "/api/fleet/requests", query=f"limit={_FLEET_REQUESTS_SNAPSHOT_LIMIT}",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
-        ),
-        SnapshotSpec("comms:dead-letters", "/api/comms/v1/dead-letters", interval_s=60.0, stale_after_s=180.0, wave=0),
-        SnapshotSpec(
+        _spec("ops:alerts", "/api/ops/v1/alerts", wave=0),
+        _spec("ops:disk", "/api/ops/v1/disk", wave=0),
+        _spec("ops:tool-readiness", "/api/ops/v1/tool-readiness", wave=0),
+        _spec("comms:metrics", "/api/comms/v1/metrics", wave=0),
+        _spec("fleet:seats", "/api/fleet/seats", wave=0),
+        _spec("fleet:deliveries", "/api/fleet/deliveries", wave=0),
+        _spec("fleet:deliveries:25", "/api/fleet/deliveries", query="limit=25", wave=0),
+        _spec("fleet:deliveries:queued", "/api/fleet/deliveries", query="limit=1&state=queued&since=all", wave=0),
+        _spec("fleet:deliveries:running", "/api/fleet/deliveries", query="limit=1&state=running&since=all", wave=0),
+        _spec("fleet:requests", "/api/fleet/requests", query=f"limit={_FLEET_REQUESTS_SNAPSHOT_LIMIT}", wave=0),
+        _spec("comms:dead-letters", "/api/comms/v1/dead-letters", wave=0),
+        _spec(
             "comms:dead-letters:delivery:25", "/api/comms/v1/dead-letters",
-            query="since=7d&subject_kind=delivery&limit=25",
-            interval_s=60.0, stale_after_s=180.0, wave=0,
+            query="since=7d&subject_kind=delivery&limit=25", wave=0,
         ),
-        SnapshotSpec(
-            "comms:dead-letters:job:25", "/api/comms/v1/dead-letters",
-            query="since=7d&subject_kind=job&limit=25",
-            interval_s=60.0, stale_after_s=180.0, wave=0,
+        _spec(
+            "comms:dead-letters:job:25", "/api/comms/v1/dead-letters", query="since=7d&subject_kind=job&limit=25",
+            wave=0,
         ),
-        SnapshotSpec("epics:v1", "/api/epics/v1", interval_s=60.0, stale_after_s=180.0, wave=0),
-        SnapshotSpec("runtime:logins", "/api/runtime/logins", interval_s=90.0, stale_after_s=600.0, wave=0),
-        SnapshotSpec("runtime:agents", "/api/runtime/agents", interval_s=90.0, stale_after_s=300.0, wave=0),
-        SnapshotSpec(
-            "owner-waits:default", "/api/state/owner-waits/v1", scope="local_only",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
-        ),
-        SnapshotSpec(
-            "owner-waits:monitor", "/api/state/owner-waits/v1", query="view=monitor", scope="local_only",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
-        ),
-        SnapshotSpec(
-            "cto:retros", "/api/cto/retros", scope="local_only",
-            interval_s=120.0, stale_after_s=360.0, wave=0,
-        ),
-        SnapshotSpec(
+        _spec("epics:v1", "/api/epics/v1", wave=0),
+        _spec("runtime:logins", "/api/runtime/logins", wave=0),
+        _spec("runtime:agents", "/api/runtime/agents", wave=0),
+        _spec("owner-waits:default", "/api/state/owner-waits/v1", scope="local_only", wave=0),
+        _spec("owner-waits:monitor", "/api/state/owner-waits/v1", query="view=monitor", scope="local_only", wave=0),
+        _spec("cto:retros", "/api/cto/retros", scope="local_only", wave=0),
+        _spec(
             "journal:monitor:24h:100", "/api/journal", query="since=24h&limit=100&view=monitor", scope="local_only",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
+            wave=0,
         ),
-        SnapshotSpec(
-            "journal:monitor", "/api/journal", query="view=monitor", scope="local_only",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
-        ),
-        SnapshotSpec(
-            "journal:default", "/api/journal", scope="local_only",
-            interval_s=45.0, stale_after_s=150.0, wave=0,
-        ),
-        SnapshotSpec("delegate:active", "/api/delegate/active", interval_s=30.0, stale_after_s=90.0, wave=0),
-        SnapshotSpec(
-            "delegate:active:monitor", "/api/delegate/active", query="view=monitor",
-            interval_s=30.0, stale_after_s=90.0, wave=0,
-        ),
-        SnapshotSpec("fleet:workers", "/api/fleet/workers/v1", interval_s=30.0, stale_after_s=90.0, wave=0),
-        SnapshotSpec(
-            "coordinators:trusted", "/api/session-streams/v1/coordinators", scope="caller_scoped",
-            interval_s=45.0, stale_after_s=150.0, wave=3,
-        ),
-        SnapshotSpec("coordinators:details:trusted", "/api/session-streams/v1/coordinators", query="view=details", scope="local_only", interval_s=45.0, stale_after_s=150.0, wave=3),
+        _spec("journal:monitor", "/api/journal", query="view=monitor", scope="local_only", wave=0),
+        _spec("journal:default", "/api/journal", scope="local_only", wave=0),
+        _spec("delegate:active", "/api/delegate/active", wave=0),
+        _spec("delegate:active:monitor", "/api/delegate/active", query="view=monitor", wave=0),
+        _spec("fleet:workers", "/api/fleet/workers/v1", wave=0),
+        _spec("coordinators:trusted", "/api/session-streams/v1/coordinators", scope="caller_scoped", wave=3),
+        _spec("coordinators:details:trusted", "/api/session-streams/v1/coordinators", query="view=details", scope="local_only", wave=3),
         # Wave 1: task-store, routing-budget, worktrees, server health, ACP
-        SnapshotSpec(
+        _spec(
             "routing-budget:dispatch", "/api/state/routing-budget",
-            interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
             warming_detail="routing budget warming", aging_kind="routing_budget", wave=1,
         ),
-        SnapshotSpec(
+        _spec(
             "routing-budget:dispatch:subs", "/api/state/routing-budget", query="include_subscriptions=true",
-            interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
             warming_detail="routing budget warming", aging_kind="routing_budget", wave=1,
         ),
-        SnapshotSpec(
+        _spec(
             "routing-budget:acp", "/api/state/routing-budget", query="transport=acp",
-            interval_s=120.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
             warming_detail="routing budget warming", aging_kind="routing_budget", wave=1,
         ),
-        SnapshotSpec(
-            "state:pace:v1", "/api/state/pace/v1", scope="local_only",
-            interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=15.0,
-            aging_kind="pace", wave=1,
-        ),
-        SnapshotSpec(
-            "ai-accounts:v1", "/api/ai-accounts/v1",
-            interval_s=60.0, stale_after_s=900.0, timeout_s=30.0,
-            warming_detail="AI account figures warming", wave=1,
-        ),
-        SnapshotSpec("delegate:recent", "/api/delegate/recent", interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=1),
-        SnapshotSpec(
-            "delegate:tasks:all:500", "/api/delegate/tasks", query="status=all&limit=500",
-            interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=1,
-        ),
-        SnapshotSpec(
-            "fleet:acp:conversations", "/api/fleet/acp/conversations",
-            interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=1,
-        ),
-        SnapshotSpec(
-            "runtime:routing", "/api/runtime/routing",
-            interval_s=60.0, stale_after_s=_ROUTING_STALE_AFTER_S, timeout_s=30.0,
-            aging_kind="runtime_routing", wave=1,
-        ),
-        SnapshotSpec("worktrees", "/api/worktrees", interval_s=120.0, stale_after_s=300.0, timeout_s=30.0, wave=1),
+        _spec("state:pace:v1", "/api/state/pace/v1", scope="local_only", aging_kind="pace", wave=1),
+        _spec("ai-accounts:v1", "/api/ai-accounts/v1", warming_detail="AI account figures warming", wave=1),
+        _spec("delegate:recent", "/api/delegate/recent", wave=1),
+        _spec("delegate:tasks:all:500", "/api/delegate/tasks", query="status=all&limit=500", wave=1),
+        _spec("fleet:acp:conversations", "/api/fleet/acp/conversations", wave=1),
+        _spec("runtime:routing", "/api/runtime/routing", aging_kind="runtime_routing", wave=1),
+        _spec("worktrees", "/api/worktrees", wave=1),
         # Event windows travel with the trusted report so the child opens the log only once.
-        SnapshotSpec(
-            "telemetry:tasks:trusted", "/api/telemetry/v1/tasks", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
-        ),
-        SnapshotSpec(
-            "telemetry:errors:trusted", "/api/telemetry/v1/errors", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
-        ),
-        SnapshotSpec(
+        _spec("telemetry:tasks:trusted", "/api/telemetry/v1/tasks", scope="caller_scoped", wave=2),
+        _spec("telemetry:errors:trusted", "/api/telemetry/v1/errors", scope="caller_scoped", wave=2),
+        _spec(
             "telemetry:errors:monitor:trusted", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
+            wave=2,
         ),
         *(
             spec
             for hours in TELEMETRY_ERRORS_HOURS
-            if hours != 24
+            if hours != _TELEMETRY_DEFAULT_HOURS
             for spec in (
-                SnapshotSpec(
+                _spec(
                     f"telemetry:errors:{hours}h:trusted", "/api/telemetry/v1/errors",
-                    query=f"hours={hours}", scope="caller_scoped",
-                    interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
+                    query=f"hours={hours}", scope="caller_scoped", wave=2,
                 ),
-                SnapshotSpec(
+                _spec(
                     f"telemetry:errors:{hours}h:monitor:trusted", "/api/telemetry/v1/errors",
-                    query=f"hours={hours}&view=monitor", scope="caller_scoped",
-                    interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
+                    query=f"hours={hours}&view=monitor", scope="caller_scoped", wave=2,
                 ),
             )
         ),
-        SnapshotSpec(
-            "telemetry:capacity:trusted", "/api/telemetry/v1/capacity", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
-        ),
-        SnapshotSpec(
-            "telemetry:servers:trusted", "/api/telemetry/v1/servers", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=360.0, timeout_s=20.0, wave=1,
-        ),
+        _spec("telemetry:capacity:trusted", "/api/telemetry/v1/capacity", scope="caller_scoped", wave=2),
+        _spec("telemetry:servers:trusted", "/api/telemetry/v1/servers", scope="caller_scoped", wave=1),
         # Wave 2: heavy analytics (model-stats + trusted process report), isolated from wave 3 visibility gate
-        SnapshotSpec(
+        _spec(
             "telemetry:process-report:trusted", "/api/telemetry/v1/process-report", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=300.0, timeout_s=45.0,
             aging_kind="process_report", wave=2,
         ),
         # Wave 3: ALL visibility-gated specs, synchronized on 120 s cadence right after synchronous PR prep
-        SnapshotSpec(
+        _spec(
             "coordinators:public", "/api/session-streams/v1/coordinators", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, wave=3, visibility_gated=True,
+            wave=3, visibility_gated=True,
         ),
-        SnapshotSpec(
-            "telemetry:tasks:public", "/api/telemetry/v1/tasks", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+        _spec(
+            "telemetry:tasks:public", "/api/telemetry/v1/tasks", scope="caller_scoped", wave=3, visibility_gated=True,
         ),
-        SnapshotSpec(
-            "telemetry:errors:public", "/api/telemetry/v1/errors", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+        _spec(
+            "telemetry:errors:public", "/api/telemetry/v1/errors", scope="caller_scoped", wave=3, visibility_gated=True,
         ),
-        SnapshotSpec(
+        _spec(
             "telemetry:errors:monitor:public", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+            wave=3, visibility_gated=True,
         ),
         *(
             spec
             for hours in TELEMETRY_ERRORS_HOURS
-            if hours != 24
+            if hours != _TELEMETRY_DEFAULT_HOURS
             for spec in (
-                SnapshotSpec(
+                _spec(
                     f"telemetry:errors:{hours}h:public", "/api/telemetry/v1/errors",
-                    query=f"hours={hours}", scope="caller_scoped",
-                    interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
-                    wave=3, visibility_gated=True,
+                    query=f"hours={hours}", scope="caller_scoped", wave=3, visibility_gated=True,
                 ),
-                SnapshotSpec(
+                _spec(
                     f"telemetry:errors:{hours}h:monitor:public", "/api/telemetry/v1/errors",
-                    query=f"hours={hours}&view=monitor", scope="caller_scoped",
-                    interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0,
-                    wave=3, visibility_gated=True,
+                    query=f"hours={hours}&view=monitor", scope="caller_scoped", wave=3, visibility_gated=True,
                 ),
             )
         ),
-        SnapshotSpec(
+        _spec(
             "telemetry:capacity:public", "/api/telemetry/v1/capacity", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+            wave=3, visibility_gated=True,
         ),
-        SnapshotSpec(
+        _spec(
             "telemetry:servers:public", "/api/telemetry/v1/servers", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=20.0, wave=3, visibility_gated=True,
+            wave=3, visibility_gated=True,
         ),
-        SnapshotSpec(
+        _spec(
             "telemetry:process-report:public", "/api/telemetry/v1/process-report", scope="caller_scoped",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=45.0, wave=3, visibility_gated=True,
+            wave=3, visibility_gated=True,
         ),
-        SnapshotSpec(
-            "releases:v1:p1", "/api/releases/v1",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+        _spec("releases:v1:p1", "/api/releases/v1", wave=3, visibility_gated=True),
+        _spec("git:pull-requests", "/api/git/pull-requests", wave=3, visibility_gated=True),
+        _spec(
+            "git:pull-requests:monitor", "/api/git/pull-requests", query="view=monitor", wave=3, visibility_gated=True,
         ),
-        SnapshotSpec(
-            "git:pull-requests", "/api/git/pull-requests",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
-        ),
-        SnapshotSpec(
-            "git:pull-requests:monitor", "/api/git/pull-requests", query="view=monitor",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
-        ),
-        SnapshotSpec(
-            "milestones:default", "/api/milestones",
-            interval_s=120.0, stale_after_s=MILESTONES_STALE_AFTER_S, timeout_s=30.0,
-            aging_kind="milestones", wave=3, visibility_gated=True,
-        ),
-        SnapshotSpec(
+        _spec("milestones:default", "/api/milestones", aging_kind="milestones", wave=3, visibility_gated=True),
+        _spec(
             # Renders stored collections only; the live worker count in it is good for 60 s.
             "milestones:monitor", "/api/milestones", query="view=monitor",
-            interval_s=30.0, stale_after_s=MILESTONES_STALE_AFTER_S, timeout_s=30.0,
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
-        SnapshotSpec(
-            "model-stats:planning", "/api/fleet/model-stats/planning",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
-        ),
-        SnapshotSpec(
+        _spec("model-stats:planning", "/api/fleet/model-stats/planning", wave=3, visibility_gated=True),
+        _spec(
             "model-stats:planning:monitor", "/api/fleet/model-stats/planning", query="view=monitor",
-            interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S, timeout_s=30.0, wave=3, visibility_gated=True,
+            wave=3, visibility_gated=True,
         ),
         # Wave 4: composite views built after waves 0-3 warm all prerequisites
-        SnapshotSpec(
-            "monitor:brief:v1", "/api/monitor/brief/v1", scope="local_only",
-            interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=4,
-        ),
-        SnapshotSpec(
+        _spec("monitor:brief:v1", "/api/monitor/brief/v1", scope="local_only", wave=4),
+        _spec(
             "orient:steering", "/api/orient", query="lean=true&view=steering&cache_only=true", scope="local_only",
-            interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, wave=4,
+            wave=4,
         ),
-        SnapshotSpec(
-            "orient:full", "/api/orient",
-            interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, aging_kind="orient", wave=4,
-        ),
-        SnapshotSpec(
-            "orient:lean", "/api/orient", query="lean=true",
-            interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, aging_kind="orient", wave=4,
-        ),
+        _spec("orient:full", "/api/orient", aging_kind="orient", wave=4),
+        _spec("orient:lean", "/api/orient", query="lean=true", aging_kind="orient", wave=4),
     ]
     for window in _MODEL_STATS_WINDOWS:
         for view in ("page", "full", "samples"):
             specs.append(
-                SnapshotSpec(
+                _spec(
                     f"model-stats:{window}:{view}",
                     "/api/fleet/model-stats",
                     query=f"window={window}&view={view}",
-                    interval_s=300.0,
-                    stale_after_s=900.0,
-                    timeout_s=90.0,
                     aging_kind="model_stats",
                     wave=2,
                 )
@@ -1306,7 +1221,7 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
             specs[index] = replace(spec, scope="caller_scoped")
             specs.append(replace(
                 spec, key=f"{spec.key}:public", scope="caller_scoped", wave=3, visibility_gated=True,
-                interval_s=120.0, stale_after_s=VISIBILITY_FRESHNESS_BOUND_S,
+                **_row(f"{spec.key}:public"),
             ))
     return tuple(specs)
 
@@ -1318,7 +1233,7 @@ SNAPSHOTTED_PATHS: frozenset[str] = frozenset(spec.path for spec in SNAPSHOT_SPE
 # Prometheus heavy-collector exposition snapshots (merged with live in-process HTTP + process metrics).
 METRICS_PUBLIC_KEY = "metrics:public"
 METRICS_LOCAL_KEY = "metrics:local"
-METRICS_SNAPSHOT_STALE_AFTER_S = 180.0
+METRICS_SNAPSHOT_STALE_AFTER_S = float(_SCHEDULE["metrics"]["stale_after_s"])
 
 
 def _normalized_query(request: Request) -> dict[str, list[str]]:
@@ -1452,7 +1367,7 @@ def resolve_request_snapshot(
             limit = int(lim_raw)
         except ValueError:
             return None
-        if not 1 <= limit <= 500:
+        if not 1 <= limit <= _DELEGATE_TASKS_SNAPSHOT_LIMIT:
             return None
         return SNAPSHOT_SPECS_BY_KEY[f"delegate:tasks:all:500{audience}"], {"slice_tasks_limit": limit}
 
@@ -1616,8 +1531,8 @@ def resolve_request_snapshot(
         if path in {"/api/telemetry/v1/tasks", "/api/telemetry/v1/capacity"}:
             if set(params) - {"hours"}:
                 return None
-            ok_h, hours = _single_param(params, "hours", "24")
-            if not (ok_h and hours == "24"):
+            ok_h, hours = _single_param(params, "hours", str(_TELEMETRY_DEFAULT_HOURS))
+            if not (ok_h and hours == str(_TELEMETRY_DEFAULT_HOURS)):
                 return None
         elif params:
             return None
@@ -1632,7 +1547,7 @@ def resolve_request_snapshot(
     if path == "/api/telemetry/v1/errors":
         if set(params) - {"view", "hours"}:
             return None
-        ok_h, hours_raw = _single_param(params, "hours", "24")
+        ok_h, hours_raw = _single_param(params, "hours", str(_TELEMETRY_DEFAULT_HOURS))
         ok_v, view = _single_param(params, "view")
         if not (ok_h and ok_v and hours_raw is not None):
             return None
@@ -1642,7 +1557,7 @@ def resolve_request_snapshot(
             return None
         if hours_val not in TELEMETRY_ERRORS_HOURS:
             return None
-        suffix = "" if hours_val == 24 else f":{hours_val}h"
+        suffix = "" if hours_val == _TELEMETRY_DEFAULT_HOURS else f":{hours_val}h"
         if view is None:
             return SNAPSHOT_SPECS_BY_KEY[f"telemetry:errors{suffix}:{trust_suffix}"], {}
         if view == "monitor":
@@ -1866,7 +1781,7 @@ def _apply_dynamic_aging(
 ) -> tuple[bytes, str, bool]:
     """Return ``(body, etag, force_stale)`` after any contract-required aging."""
     slice_limit = options.get("slice_tasks_limit")
-    if isinstance(slice_limit, int) and slice_limit < 500:
+    if isinstance(slice_limit, int) and slice_limit < _DELEGATE_TASKS_SNAPSHOT_LIMIT:
         data = _load_json_dict(record.body)
         if data is not None and isinstance(data.get("tasks"), list):
             sliced = {"total": data.get("total"), "tasks": data["tasks"][:slice_limit]}
@@ -1973,7 +1888,7 @@ def _apply_dynamic_aging(
         return body, compute_etag(body), True
 
     if spec.aging_kind == "runtime_routing":
-        if age_s <= _ROUTING_STALE_AFTER_S:
+        if age_s <= spec.stale_after_s:
             return record.body, record.etag, False
         data = _load_json_dict(record.body)
         if data is not None and isinstance(data.get("recent"), dict):
@@ -1985,7 +1900,7 @@ def _apply_dynamic_aging(
         return record.body, record.etag, True
 
     if spec.aging_kind == "process_report":
-        if age_s < _PROCESS_REPORT_REFRESH_S:
+        if age_s < spec.interval_s:
             return record.body, record.etag, False
         data = _load_json_dict(record.body)
         if data is not None and isinstance(data.get("freshness"), dict):
@@ -2077,7 +1992,7 @@ def build_warming_response(spec: SnapshotSpec, *, reason: str = "snapshot_not_re
         content=content,
         headers={
             **panel_values.snapshot_headers(None, spec.stale_after_s, unavailable=True),
-            "Retry-After": "2",
+            "Retry-After": str(_EMPTY_RETRY_AFTER_S),
             "X-Snapshot-Source": "store-empty",
         },
     )

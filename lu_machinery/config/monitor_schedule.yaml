@@ -1,8 +1,14 @@
 # When the Monitor's collector reads a source, and how old a reading may get before it is stale.
-# Slice S14 (docs/refactor/slices.md) moves the other snapshots here.
+# The Monitor reads this file when it starts, so restart it after a change; lesson_report applies at once.
+# Names end in their unit: _s seconds, _ms milliseconds. A stale_after_s must exceed the row's interval.
 schema_version: monitor-schedule.v1
-milestones:
-  stale_after_s: 420
+
+# Bounds that several snapshots share. A row below names one instead of repeating its number.
+# How long a proof that a repository is public stays good. A host may lower these two, never raise them.
+visibility: {stale_after_s: 210, future_skew_s: 5}
+routing_budget: {stale_after_s: 900}
+milestones: {stale_after_s: 420, pending_retry_after_s: 3}
+
 # KubeDojo's own local service; the report lists every page and is about 3 MB for 1,655 pages.
 lesson_report:
   port: 8768
@@ -10,3 +16,148 @@ lesson_report:
   stale_after_s: 420
   timeout_s: 10
   max_bytes: 16777216
+
+# Open issues of every registered repository. The send ceilings count GitHub requests in a rolling hour,
+# scheduled and page-driven runs alike; ETag 304s count too.
+issues:
+  refresh_s: 300
+  stale_after_s: 420
+  timeout_s: 20
+  max_open: 2000  # the shared REST client's page ceiling
+  parallel_reads: 8
+  core_sends_per_hour: 480
+  search_sends_per_hour: 120
+  title_searches_per_run: 10  # exact-title dependency lookups that the memo cannot answer
+  title_memo_s: 1800  # a definitive answer is reused this long; failures are not kept
+  title_memo_max: 512
+# Subscription meters from the scorecard publisher; stale after two of its cycles.
+meters: {refresh_s: 30, stale_after_s: 1800, timeout_s: 2, max_bytes: 262144, history_hours: 2}
+# The active-worker snapshot refreshes every five seconds.
+workers: {stale_after_s: 10}
+
+metrics: {interval_s: 45, stale_after_s: 180, timeout_s: 45}
+host_load: {interval_s: 30, timeout_s: 10}
+repo_leftovers: {timeout_s: 45}
+
+store: {read_busy_timeout_ms: 50, write_busy_timeout_ms: 2000, empty_retry_after_s: 2}
+collector:
+  concurrency: 2
+  heartbeat_interval_s: 10
+  heartbeat_stale_after_s: 180  # the Monitor then restarts the collector
+  child_poll_s: 2
+  restart_backoff_s: [1, 2, 5, 15, 30]
+  malloc_arena_max: 2
+  core_sends_per_hour: 600
+  # Prep budgets (45 s and 90 s) plus time for startup, rendering and shutdown.
+  event_batch_timeout_s: 60
+  model_batch_timeout_s: 100
+
+# One row per snapshot, by its key in lu_machinery/api/snapshot_store.py.
+snapshots:
+  ops:alerts: {interval_s: 30, stale_after_s: 120, timeout_s: 20}
+  ops:disk: {interval_s: 90, stale_after_s: 300, timeout_s: 20}
+  ops:tool-readiness: {interval_s: 90, stale_after_s: 300, timeout_s: 20}
+  comms:metrics: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  fleet:seats: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  fleet:deliveries: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  fleet:deliveries:25: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  fleet:deliveries:queued: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  fleet:deliveries:running: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  fleet:requests: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  comms:dead-letters: {interval_s: 60, stale_after_s: 180, timeout_s: 20}
+  comms:dead-letters:delivery:25: {interval_s: 60, stale_after_s: 180, timeout_s: 20}
+  comms:dead-letters:job:25: {interval_s: 60, stale_after_s: 180, timeout_s: 20}
+  epics:v1: {interval_s: 60, stale_after_s: 180, timeout_s: 20}
+  runtime:logins: {interval_s: 90, stale_after_s: 600, timeout_s: 20}
+  runtime:agents: {interval_s: 90, stale_after_s: 300, timeout_s: 20}
+  owner-waits:default: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  owner-waits:monitor: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  cto:retros: {interval_s: 120, stale_after_s: 360, timeout_s: 20}
+  journal:monitor:24h:100: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  journal:monitor: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  journal:default: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  delegate:active: {interval_s: 30, stale_after_s: 90, timeout_s: 20}
+  delegate:active:monitor: {interval_s: 30, stale_after_s: 90, timeout_s: 20}
+  fleet:workers: {interval_s: 30, stale_after_s: 90, timeout_s: 20}
+  coordinators:trusted: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  coordinators:details:trusted: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  routing-budget:dispatch: {interval_s: 60, stale_after_s: routing_budget, timeout_s: 45}
+  routing-budget:dispatch:subs: {interval_s: 60, stale_after_s: routing_budget, timeout_s: 45}
+  routing-budget:acp: {interval_s: 120, stale_after_s: routing_budget, timeout_s: 45}
+  state:pace:v1: {interval_s: 60, stale_after_s: routing_budget, timeout_s: 15}
+  ai-accounts:v1: {interval_s: 60, stale_after_s: 900, timeout_s: 30}
+  delegate:recent: {interval_s: 60, stale_after_s: 180, timeout_s: 30}
+  delegate:tasks:all:500: {interval_s: 60, stale_after_s: 180, timeout_s: 30}
+  fleet:acp:conversations: {interval_s: 60, stale_after_s: 180, timeout_s: 30}
+  runtime:routing: {interval_s: 60, stale_after_s: 90, timeout_s: 30}
+  worktrees: {interval_s: 120, stale_after_s: 300, timeout_s: 30}
+  telemetry:tasks:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:errors:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:errors:monitor:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:errors:6h:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:errors:6h:monitor:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:errors:168h:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:errors:168h:monitor:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:errors:336h:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:errors:336h:monitor:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:capacity:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 30}
+  telemetry:servers:trusted: {interval_s: 120, stale_after_s: 360, timeout_s: 20}
+  telemetry:process-report:trusted: {interval_s: 120, stale_after_s: 300, timeout_s: 45}
+  coordinators:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 20}
+  telemetry:tasks:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:errors:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:errors:monitor:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:errors:6h:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:errors:6h:monitor:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:errors:168h:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:errors:168h:monitor:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:errors:336h:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:errors:336h:monitor:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:capacity:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  telemetry:servers:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 20}
+  telemetry:process-report:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 45}
+  releases:v1:p1: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  git:pull-requests: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  git:pull-requests:monitor: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  milestones:default: {interval_s: 120, stale_after_s: milestones, timeout_s: 30}
+  milestones:monitor: {interval_s: 30, stale_after_s: milestones, timeout_s: 30}
+  model-stats:planning: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  model-stats:planning:monitor: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  monitor:brief:v1: {interval_s: 60, stale_after_s: 180, timeout_s: 30}
+  orient:steering: {interval_s: 60, stale_after_s: 180, timeout_s: 15}
+  orient:full: {interval_s: 60, stale_after_s: 180, timeout_s: 15}
+  orient:lean: {interval_s: 60, stale_after_s: 180, timeout_s: 15}
+  model-stats:24h:page: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:24h:full: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:24h:samples: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:7d:page: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:7d:full: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:7d:samples: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:30d:page: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:30d:full: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:30d:samples: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:90d:page: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:90d:full: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:90d:samples: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:all:page: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:all:full: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  model-stats:all:samples: {interval_s: 300, stale_after_s: 900, timeout_s: 90}
+  delegate:active:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 20}
+  delegate:active:monitor:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 20}
+  delegate:recent:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  delegate:tasks:all:500:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 30}
+  model-stats:24h:page:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:24h:full:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:24h:samples:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:7d:page:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:7d:full:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:7d:samples:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:30d:page:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:30d:full:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:30d:samples:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:90d:page:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:90d:full:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:90d:samples:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:all:page:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:all:full:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
+  model-stats:all:samples:public: {interval_s: 120, stale_after_s: visibility, timeout_s: 90}
