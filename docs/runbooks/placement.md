@@ -28,6 +28,10 @@ defaults. An interrupted read is then retried within its transfer budget. A live
 answers these requests however long a call takes, so a long call is not cut. An upload keeps
 its own timeout as the bound, because its data can delay the answers on a slow link.
 
+A worker on a bound AGY account needs more: no part of the `LU_PLACEMENT_SETTINGS` path,
+parent directories included, may be a symbolic link. Otherwise its launch fails with
+`placement_settings_invalid`. Set the variable to the resolved path.
+
 With `settings.enabled` set to `true`, add `--server <peer> --dry-run` to a dispatch command
 to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or
