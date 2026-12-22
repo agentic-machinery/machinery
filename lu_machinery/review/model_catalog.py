@@ -365,9 +365,6 @@ def _validate_orchestrator_seats(raw: Any, models: dict[str, Any], catalog: dict
         if "session_models" in seat:
             for model in _require_string_list(seat["session_models"], f"orchestrator_seats.{seat_name}.session_models"):
                 _require_active_execution_model(models, model, f"orchestrator_seats.{seat_name}.session_models")
-        if "launcher_aliases" in seat:
-            for alias, model in _require_mapping(seat["launcher_aliases"], f"orchestrator_seats.{seat_name}.launcher_aliases").items():
-                _require_active_execution_model(models, model, f"orchestrator_seats.{seat_name}.launcher_aliases.{alias}")
 
         if seat_name == "cursor":
             model_id = seat["model_id"]
@@ -1572,13 +1569,14 @@ def configured_seat(provider: str, epic: str = "", alias: str = "default") -> tu
 
 
 def _claude_alias(alias: str) -> str:
-    """The catalog id a launcher's Claude family name means: its configured pin, else the family's newest model."""
+    """The catalog id a launcher's Claude family name means: the model that claims it, else the family's newest."""
     from lu_machinery.dispatcher.providers.claude import model_id
 
-    model = load_model_catalog()["orchestrator_seats"]["claude"].get("launcher_aliases", {}).get(alias) or model_id(alias)
+    claims = [name for name, spec in load_model_catalog()["models"].items() if spec.get("launcher_alias") == alias]
+    model = claims[0] if len(claims) == 1 else None if claims else model_id(alias)
     if not model:
-        raise ModelCatalogError(f"no catalog model for the alias {alias!r}")
-    return str(model)
+        raise ModelCatalogError(f"no single catalog model for the alias {alias!r}")
+    return model
 
 
 def mode_refusal(model: Any, mode: Any, catalog: dict[str, Any] | None = None) -> str | None:

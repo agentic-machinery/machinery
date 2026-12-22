@@ -752,7 +752,8 @@ launcher_configure_seat() {
     launcher_error "cannot read the configured $LC_PROVIDER model and effort."
     exit 2
   fi
-  { read -r model; read -r effort; } <<< "$values"
+  model="${values%%$'\n'*}"
+  effort="${values##*$'\n'}"
   LC_SEAT_MODEL="$model"
   [ -z "$alias" ] || LC_MODEL="$model"
   case "$LC_PROVIDER:$LC_MODE" in

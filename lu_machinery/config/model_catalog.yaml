@@ -654,6 +654,8 @@ models:
     # #9583: no architecture/advisory or review role; launchable model only.
     # Historical alias retained; explicit pins use only the native Claude CLI.
     aliases: [claude-fable-5-1-thinking-high]
+    # What `--model fable` means to a launcher. Fable 5.2 runs by exact id only (C-4965).
+    launcher_alias: fable
     roles: [long_horizon_coding, orchestration]
     transports: [native_claude]
     strengths: [highest_anthropic_capability, long_horizon_work, always_on_thinking]
@@ -1508,8 +1510,6 @@ orchestrator_seats:
     escalate_model_id: {role: openai_frontier_coder}
     escalate_effort: high
     escalate_when: deep_single_shot_execution
-    # Launcher aliases that do not mean the family's newest model. Fable 5.2 runs by exact id only (C-4965).
-    launcher_aliases: {fable: claude-fable-5-1}
     note: >-
       Opus 5.5 is the Claude authority seat and executes advanced
       work in architecture, hard coding and deep code review. The Claude CTO
@@ -1534,7 +1534,7 @@ orchestrator_seats:
     escalate_effort: high
     escalate_when: driver_and_bounded_execution
     # Models an interactive Codex session may run. A driver also needs the orchestration role.
-    session_models: [gpt-6-luna, gpt-6.2-sol]
+    session_models: [{role: bounded_recon}, {role: openai_frontier_coder}]
     # Scoped to the native CTO starter. Live selection stays disabled through the trial.
     cto:
       model_id: gpt-6.3-astra

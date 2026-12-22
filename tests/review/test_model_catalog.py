@@ -1370,7 +1370,7 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # #3196 S01: launcher and short-rules admission moved here from code. No reviewer reads these rows.
             assert value["execution_routing"].pop("short_rules") == {"model_id": "gpt-6.3-astra"}
             assert value["orchestrator_seats"]["codex"].pop("session_models") == ["gpt-6-luna", "gpt-6.2-sol"]
-            assert value["orchestrator_seats"]["claude"].pop("launcher_aliases") == {"fable": "claude-fable-5-1"}
+            assert value["models"]["claude-fable-5-1"].pop("launcher_alias") == "fable"
         assert value == expected, f"current surface differs: {surface}"
 
 
@@ -1395,7 +1395,7 @@ def refresh_current_baseline():
     catalog["orchestrator_seats"]["codex"].pop("cto")
     catalog["execution_routing"].pop("short_rules")
     catalog["orchestrator_seats"]["codex"].pop("session_models")
-    catalog["orchestrator_seats"]["claude"].pop("launcher_aliases")
+    catalog["models"]["claude-fable-5-1"].pop("launcher_alias")
     gemma = "google-ais/gemma-4-31b-it"
     catalog["models"][gemma] = previous["models"][gemma]
     catalog["review_scheduler"]["activity_roles"]["review"] = previous["review_scheduler"]["activity_roles"]["review"]

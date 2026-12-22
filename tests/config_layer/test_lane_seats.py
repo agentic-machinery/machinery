@@ -132,18 +132,19 @@ def test_catalog_lists_decide_the_alias_the_session_and_the_short_rules_model(
     directory = override_directory(tmp_path, {})
     catalog = json.loads((directory / "model_catalog.yaml").read_text(encoding="utf-8"))
     write_override(directory, "model_catalog.yaml", {
-        **catalog,
-        "execution_routing": {"short_rules": {"model_id": INVENTED_MODEL}},
-        "orchestrator_seats": {
-            "claude": {"launcher_aliases": {"fable": INVENTED_MODEL}}, "codex": {"session_models": [INVENTED_MODEL]},
+        "models": {
+            **catalog["models"], "claude-fable-5-1": {"launcher_alias": "other"},
+            INVENTED_MODEL: {**catalog["models"][INVENTED_MODEL], "launcher_alias": "fable"},
         },
+        "execution_routing": {"short_rules": {"model_id": INVENTED_MODEL}},
+        "orchestrator_seats": {"codex": {"session_models": [INVENTED_MODEL]}},
     })
     monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
     assert configured_seat("claude", alias="fable")[0] == INVENTED_MODEL
     assert session_model_refusal("codex", INVENTED_MODEL) is None
     assert "approved models are vendor-model-1" in session_model_refusal("codex", CURRENT_SOL)
     assert runtime_context._short_rules_model() == INVENTED_MODEL
-    with pytest.raises(ModelCatalogError, match="no catalog model"):
+    with pytest.raises(ModelCatalogError, match="no single catalog model"):
         configured_seat("claude", alias="no-such-family")
 
 
