@@ -14,6 +14,12 @@ dispatch stays on main and an explicit peer request fails with `placement_disabl
 and the path checked. An invalid settings file or an override pointing to a missing
 file fails with `placement_settings_invalid`.
 
+`settings.retry_interval_s` (default 15) is the time in seconds between two checks of a
+running placed worker, so a finished worker is noticed within that time. Each check starts a
+process on the server that runs the worker: a shorter interval costs that server CPU. After a
+stop or a cancel the checks come every `settings.stop_check_interval_s` (default 1), so these
+end as fast as before.
+
 Two optional settings bound how long a call waits for a server that disappeared.
 `settings.ssh_alive_interval_s` (default 15) is the silence in seconds after which ssh asks
 the server for a sign of life. `settings.ssh_alive_count_max` (default 3) is how many of
