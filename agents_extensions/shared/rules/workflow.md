@@ -404,10 +404,11 @@ automatic landing actor under the operator's 2026-09-23 decision. The accountabl
 in-stream PRs once the enqueue gate in item 3 is verified.
 
 **Merge-cadence soft check (#5737 — operator/orchestrator expectation, not a hard gate).**
-No lane should routinely land **>5 PRs/day against one feature area**. Prefer one shippable
-PR per dispatch brief over a spray of intermediate merges that each re-trigger full CI.
-When a feature naturally splits, the orchestrator sequences the units deliberately — workers
-do not self-decompose for merge cadence. Do not add a flaky automated enforcer for this;
+No lane should routinely land **>5 PRs/day against one feature area**. The small PRs of one
+ordered outcome are expected (§ Small PRs above) and are no reason to bundle them. The check
+is for the rest: PRs outside the outcome, and parts that do not work on their own, each
+re-triggering full CI. The brief names the split when the outcome is above the size limits;
+otherwise the worker splits at those limits. Do not add a flaky automated enforcer for this;
 spot-check via `X-Agent` trailers + stream issue links when CI queues back up.
 
 ## Two-tier handoffs (epic #1865 item #1, shipped 2026-05-11)
