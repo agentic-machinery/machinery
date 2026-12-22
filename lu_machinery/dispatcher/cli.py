@@ -2464,9 +2464,12 @@ def main(
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
+            own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)
+            if turn_nonce or own_review:
+                vars(args).pop("no_queue", None)  # the host never queues a relayed start, so no relay carries the flag
             if turn_nonce:
                 return peer_relay.turn_dispatch(args, agy_broker)
-            if (placed or agy_broker) and (args.pr is not None or args.require_review_verdict):
+            if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
             if initialize_process:
                 _initialize_process_roots()
