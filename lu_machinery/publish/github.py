@@ -207,7 +207,11 @@ SCHEMAS = {
 # name is a PATTERNS key (coverage-ref's sha, deploy-pages' run_id and run_attempt). Any other declared input makes
 # that workflow refuse every dispatch.
 _WORKSPACE_SMOKE = "personal-workspace-smoke.yml"
+# Builds a downloadable preview and never deploys. Its file is only trusted on that repository's main.
+_DESIGN_PREVIEW = "design-preview-artifact.yml"
+_DESIGN_PREVIEW_TARGET = ("github.com/kube-dojo/kube-dojo.github.io", "main")
 _NO_INPUT_WORKFLOWS = frozenset({
+    _DESIGN_PREVIEW,
     "publish-machinery-shfmt.yml",
     "rebind-smoke-report.yml",
     "security.yml",
@@ -6984,6 +6988,8 @@ def publish(
                 _require_workspace_head(
                     dest, fields["ref"], fields["inputs"]["expected_head"], readiness_runner, cwd, environment,
                 )
+            if fields["workflow"] == _DESIGN_PREVIEW and (dest, fields["ref"]) != _DESIGN_PREVIEW_TARGET:
+                raise gate.PublishBlocked("OPSEC: the design preview runs only on main of the KubeDojo repository.")
             argv.insert(3, fields["workflow"])
             option("ref")
             for name, value in fields.get("inputs", {}).items():
@@ -7441,7 +7447,8 @@ def _parse_args(argv):
                 "Start one allowlisted workflow on an explicit ref.\n"
                 "Inputs are that workflow file's workflow_dispatch inputs, passed as one JSON object.\n"
                 "personal-workspace-smoke.yml uses the registered private target's protected default branch.\n"
-                "Its sole input, expected_head, must be the full 40-hex head SHA of an open PR from that repository."
+                "Its sole input, expected_head, must be the full 40-hex head SHA of an open PR from that repository.\n"
+                "design-preview-artifact.yml runs only on main of kube-dojo/kube-dojo.github.io and takes no inputs."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
             sub.epilog = (
