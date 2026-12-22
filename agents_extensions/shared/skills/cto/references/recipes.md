@@ -331,7 +331,8 @@ helper directly with the literal bound interpreter path.
 
 ```bash
 /absolute/bound/python -m lu_machinery.publish issue-create --repo '<owner/repo>' \
-  --parent '<epic-number>' --title '<public title>' --body-file '<absolute private scratch path>/issue.md'
+  --parent '<epic-number>' --milestone '<milestone>' --title '<public title>' \
+  --body-file '<absolute private scratch path>/issue.md'
 ```
 
 `$LU_INBOX_WORKER` is the sender (your consumer identity), never a recipient; the CTO's own
