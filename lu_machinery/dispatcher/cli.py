@@ -2455,7 +2455,8 @@ def main(
             # Before admission: every later reader of the AGY binding gets this process's absolute path.
             pin_accounts_override(os.environ)
             # A relayed or in-process caller gets the refusal at once and retries by its own rules.
-            return _dispatch(args, queue.submission(words) if refusal_out is None and initialize_process else None)
+            submission = queue.submission(words) if refusal_out is None and initialize_process else None
+            return _dispatch(args) if submission is None else _dispatch(args, submission)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))
             return 0
