@@ -53,7 +53,7 @@ import pytest
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
 from lu_machinery.common.test_thread_caps import THREAD_CAPS
 from lu_machinery.common.test_thread_caps import apply as apply_thread_caps
-from lu_machinery.host_context import hook_environment, load_hook_context
+from lu_machinery.host_context import HostContextError, hook_environment, invocation_checkout, load_hook_context
 
 DISPATCH_TASK_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 LOCK_ENV = "LU_PYTEST_FULL_SUITE_LOCK"
@@ -133,6 +133,21 @@ def repository_root(invocation_dir: Path) -> Path:
         raise pytest.UsageError(PRODUCT_UNRESOLVED) from None
 
 
+def _bounded_root(invocation_dir: Path) -> Path | None:
+    """:func:`repository_root`, else the checkout the run started in, else ``None``: there is no suite to bound.
+
+    A write worker of any repository runs this plugin (#3227), and its environment need not name a product.
+    """
+    try:
+        return repository_root(invocation_dir)
+    except pytest.UsageError:
+        try:
+            checkout = invocation_checkout(invocation_dir)
+        except HostContextError:  # its Git metadata is broken, so it is no checkout to bound
+            return None
+        return checkout[0] if checkout else None
+
+
 def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
     """True when ``raw`` covers this checkout's tests tree.
 
@@ -147,7 +162,9 @@ def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
         candidate = invocation_dir / candidate
     try:
         resolved = _resolved(candidate)
-        root = repository_root(invocation_dir)
+        root = _bounded_root(invocation_dir)
+        if root is None:
+            return False
         tests_root = _resolved(root / "tests")
     except OSError:
         return False
@@ -161,8 +178,12 @@ def path_covers_full_suite(raw: str, *, invocation_dir: Path) -> bool:
 
 
 def _started_by_a_test() -> bool:
-    """Whether a test of a run that holds slots started this pytest. Its sample suite is not the repository's."""
-    return bool(os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get(_test_slots().HOLDER_ENV))
+    """Whether a test started this pytest inside its own run's slots. Its sample suite is not the repository's."""
+    slots = _test_slots()
+    try:
+        return bool(os.environ.get("PYTEST_CURRENT_TEST")) and slots.inherited_hold() is not None
+    except slots.SlotError:
+        return False  # the run is refused with this reason when it asks for slots
 
 
 def is_full_suite(config: pytest.Config) -> bool:

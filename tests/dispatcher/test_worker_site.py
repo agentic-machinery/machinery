@@ -96,6 +96,12 @@ def test_a_run_without_lu_machinery_starts_and_says_it_is_not_counted(tmp_path, 
     assert "takes no host test slots" in output
 
 
+def test_a_worker_without_a_product_root_can_run_one_file(tmp_path, worker_env) -> None:
+    """Defect class: the full-suite check refuses every targeted run where no product checkout is configured."""
+    env = {name: value for name, value in worker_env.items() if name not in ("LU_PRODUCT_ROOT", "LU_HOST_CONTEXT")}
+    _finish(_start(tmp_path / "suite", HOLDS_A_SLOT, env))
+
+
 def test_only_a_write_worker_gets_the_plugin_path(tmp_path, sources_product_root, monkeypatch) -> None:
     """Defect class: the export reaches a read-only boundary, or carries the dispatcher's own import path."""
     monkeypatch.setenv("PYTHONPATH", str(tmp_path / "elsewhere"))
