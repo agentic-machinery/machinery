@@ -25,6 +25,7 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -440,14 +441,22 @@ def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatc
     subprocess.run([*git, "commit", "-qm", "python"], check=True, timeout=60)
     head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
     budgets = []
-    monkeypatch.setattr(hs, "_fetch_commits", lambda *args, **kwargs: "git_timeout")
+    now = [1000.0]
+    monkeypatch.setattr(hs, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))
+    monkeypatch.setattr(hs, "_has_commit", lambda *args: False)
+
+    def fetch(primary: Path, origin: str, commits: list[str], timeout: float, **kwargs: Any) -> str:
+        now[0] += 30 if commits == [head] else 1  # the peer has neither the task's commit nor an environment
+        return "fetched"
+
+    monkeypatch.setattr(hs, "_fetch_commits", fetch)
     monkeypatch.setattr(worker.agy_sandbox, "provision_primary_venv", lambda primary, timeout: budgets.append(timeout))
     monkeypatch.setattr(worker.agy_sandbox, "_review_venv", lambda *args: peer.primary)
     monkeypatch.setattr(worker.agy_sandbox, "_review_reads", lambda venv: ())
     assert peer.host.check_can_run(ORIGIN, head, "workspace-write") is None and budgets == []
     assert peer.host.check_can_run(ORIGIN, head, "read-only") is None
-    limit = peer.host.settings.systemd_timeout_s
-    assert len(budgets) == 1 and limit / 2 < budgets[0] <= limit * 2 / 3  # what is left, less the later checks
+    # The checkout has no site, so nothing else needs the time that the two fetches left.
+    assert budgets == [peer.host.settings.systemd_timeout_s - 31 - 5]
     peer.host._repository_environment(peer.primary, ORIGIN, peer.primary)
     assert budgets[1] is None  # ``exec`` allows the whole installation time
 

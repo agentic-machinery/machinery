@@ -887,12 +887,11 @@ class Host:
             except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused):
                 return "commit_unreadable"
             try:
-                if mode == "read-only":  # a write run gets its environment in ``exec``, which has the time for it
-                    # The checks after it, one more refresh of main included, keep a third of the unit's time.
-                    self._repository_environment(primary, origin_url, checkout,
-                                                 deadline - self.settings.systemd_timeout_s / 3)
                 self._site_dependencies(site_deps.check_placed, primary, origin_url, checkout)
-                if mode == "read-only":
+                if mode == "read-only":  # a write run gets its environment in ``exec``, which has the time for it
+                    # Last, with all the time left but a margin for the check of the environment itself.
+                    self._repository_environment(primary, origin_url, checkout,
+                                                 deadline - self.settings.systemd_timeout_s / 12)
                     agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch))
             except Refusal as exc:
                 return exc.code
