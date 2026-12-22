@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -481,17 +482,6 @@ exit {status}
 """)
         uv.chmod(0o755)
 
-    def origin(url):
-        agy_sandbox._git(primary, "config", "remote.origin.url", url)
-
-    install(0)
-    origin("https://github.com/agentic-machinery/machinery.git")
-    agy_sandbox.provision_primary_venv(primary)  # its reviews stage their own
-    origin("https://github.com/unregistered/repo.git")
-    agy_sandbox.provision_primary_venv(primary)
-    assert not ran.exists()
-
-    origin("https://github.com/kube-dojo/kube-dojo.github.io.git")
     (primary / "uv.lock").write_text("not main's\n")
     install(1)
     (primary / ".git/lu-venv-killed").mkdir()
@@ -502,7 +492,7 @@ exit {status}
     with (primary / ".git/lu-venv.lock").open("ab") as other:
         fcntl.flock(other, fcntl.LOCK_EX)
         with pytest.raises(agy_sandbox.Refused, match="another installation holds the lock"):
-            agy_sandbox.provision_primary_venv(primary, 0)
+            agy_sandbox.provision_primary_venv(primary, time.monotonic())
     agy_sandbox.provision_primary_venv(primary)
     assert (primary / ".venv/installed").read_text() == "trusted\n"
     (primary / ".venv/installed").write_text("kept")

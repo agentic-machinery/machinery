@@ -1272,13 +1272,25 @@ def status(repo: Path) -> dict:
             "blobs": len(blobs), "bytes": sum(p.stat().st_size for p in blobs)}
 
 
+def _checkout_lock(project: Path) -> dict:
+    return _json_loads((project / "package-lock.json").read_bytes(), max_depth=512)
+
+
+def _workspace(project: Path, target: object) -> Path:
+    """The workspace a locked link names, proven to lie inside this checkout."""
+    if (not isinstance(target, str) or not target or Path(target).is_absolute()
+            or not (project / target).resolve(strict=True).is_relative_to(project.resolve())):
+        raise NotCacheable("external workspace")
+    return project / target
+
+
 def _placed_packages(project: Path, modules: Path) -> dict[str, str]:
     """Verify npm's installed inventory against the checkout lock and bind local workspace links."""
     inventory = modules / ".package-lock.json"
     if modules.is_symlink() or inventory.is_symlink():
         raise NotCacheable("linked install")
     modules = modules.resolve(strict=True)
-    locked = _json_loads((project / "package-lock.json").read_bytes(), max_depth=512)
+    locked = _checkout_lock(project)
     installed = _json_loads(inventory.read_bytes(), max_depth=512)
     if not all(isinstance(doc, dict) and isinstance(doc.get("packages"), dict) for doc in (locked, installed)):
         raise NotCacheable("missing npm inventory")
@@ -1303,9 +1315,7 @@ def _placed_packages(project: Path, modules: Path) -> dict[str, str]:
             target = entry.get("resolved")
             if not isinstance(target, str) or not target or target != actual.get("resolved"):
                 raise NotCacheable("unbound workspace")
-            workspace = project / target
-            if Path(target).is_absolute() or not workspace.resolve(strict=True).is_relative_to(project.resolve()):
-                raise NotCacheable("external workspace")
+            workspace = _workspace(project, target)
             links[rel] = os.path.relpath(workspace, (project / name).parent)
             if os.readlink(package) != links[rel]:
                 raise NotCacheable("workspace target mismatch")
@@ -1354,6 +1364,10 @@ def _placed_projects(repo: Path, worktree: Path, trusted: Path | None) -> Iterat
             if trusted is None:
                 raise
             _same_inputs(project, trusted / relative)
+            # The store may hold this lock's tree already, and its links lead into this checkout.
+            for entry in _checkout_lock(project)["packages"].values():
+                if entry.get("link"):
+                    _workspace(project, entry.get("resolved"))
             yield project, None
         else:
             yield project, primary

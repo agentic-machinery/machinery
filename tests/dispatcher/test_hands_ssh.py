@@ -362,6 +362,13 @@ def test_site_packages_follow_mains_lock_when_the_registered_clone_is_behind(pee
         assert json.loads((checkout / "site/node_modules/kit/package.json").read_text()) == {"version": "2.0.0"}
         assert (checkout / "node_modules/ui").resolve(strict=True) == checkout / "packages/ui"
     assert installs.read_text().split() == ["main", "site"]  # one install per project and lock, then the store
+    escape = peer.root / "escape"  # the store holds this lock's tree, but the workspace leaves the checkout (#3215 F8)
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(escape), main], check=True, timeout=60)
+    shutil.rmtree(escape / "packages/ui")
+    (escape / "packages/ui").symlink_to(peer.root, target_is_directory=True)
+    with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
+        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, escape)
+    assert not (escape / "node_modules").exists()
     subprocess.run([*git, "-C", str(checkout), "checkout", "-q", "--force", unreviewed], check=True, timeout=60)
     with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
         peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
@@ -389,7 +396,7 @@ def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, mon
     monkeypatch.setattr(subprocess, "Popen", local_transport)
     seen = []
 
-    def provision(primary: Path, timeout: float | None = None) -> None:
+    def provision(primary: Path, deadline: float | None = None) -> None:
         seen.append(subprocess.check_output(["git", "-C", str(primary), "rev-parse", "refs/remotes/origin/main"],
                                             text=True, timeout=60).strip())
         raise worker.agy_sandbox.Refused("review_test_environment_unavailable: locked uv sync failed")
@@ -406,6 +413,11 @@ def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, mon
     (peer.primary / ".venv").mkdir()
     peer.host._repository_environment(peer.primary, ORIGIN, origin)
     assert seen == [moved]
+    # Machinery's reviews build from main's lock whether or not its clone has a ``.venv`` (#3215 F12).
+    subprocess.run(["git", "-C", str(peer.primary), "update-ref", "refs/remotes/origin/main", peer.head], check=True, timeout=60)
+    online[0] = True
+    peer.host._repository_environment(peer.primary, "https://github.com/agentic-machinery/machinery.git", origin)
+    assert peer.host._refresh_main(peer.primary, ORIGIN, 0) == moved and seen == [moved]  # no time left: no fetch
 
 
 def test_overlapping_refreshes_never_move_main_back(peer, monkeypatch):
@@ -462,20 +474,23 @@ def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatc
     monkeypatch.setattr(hs, "_has_commit", lambda *args: False)
 
     def fetch(primary: Path, origin: str, commits: list[str], timeout: float, **kwargs: Any) -> str:
-        now[0] += 30 if commits == [head] else 1  # the peer has neither the task's commit nor an environment
+        # The peer has neither the task's commit nor an environment, and both fetches are slow (#3215 F9).
+        now[0] += 50 if commits == [head] else min(timeout, 12)
         kwargs.get("tips", []).append(peer.head)
         return "fetched"
 
     monkeypatch.setattr(hs, "_fetch_commits", fetch)
-    monkeypatch.setattr(worker.agy_sandbox, "provision_primary_venv", lambda primary, timeout: budgets.append(timeout))
-    monkeypatch.setattr(worker.agy_sandbox, "_review_venv", lambda *args: peer.primary)
+    monkeypatch.setattr(worker.agy_sandbox, "provision_primary_venv", lambda primary, deadline: budgets.append(deadline))
+    monkeypatch.setattr(worker.agy_sandbox, "_review_venv", lambda *args: budgets.append(args[3]) or peer.primary)
     monkeypatch.setattr(worker.agy_sandbox, "_review_reads", lambda venv: ())
     assert peer.host.check_can_run(ORIGIN, head, "workspace-write") is None and budgets == []
+    started = now[0]
     assert peer.host.check_can_run(ORIGIN, head, "read-only") is None
-    # The checkout has no site, so nothing else needs the time that the two fetches left.
-    assert budgets == [peer.host.settings.systemd_timeout_s - 31 - 5]
+    # One deadline for every step, inside the unit's 60 s. The second fetch got only what the first one left.
+    assert budgets == [now[0], now[0]]
+    assert now[0] - started == pytest.approx(55)
     peer.host._repository_environment(peer.primary, ORIGIN, peer.primary)
-    assert budgets[1] is None  # ``exec`` allows the whole installation time
+    assert budgets[2] is None  # ``exec`` allows the whole installation time
 
 
 def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_path, monkeypatch):

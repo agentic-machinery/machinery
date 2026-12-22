@@ -2949,13 +2949,15 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     On a bound host the root settings are validated and canonicalized (``environment.canonical_host_roots``,
     #2067): the supervisor imports product hooks, and a genuine conflict refuses this launch.
     A placed worker's launch variables name its own run and private task view. A task it dispatches here is not that
-    run, and with the new task's ID the host binding refuses the view (#3193), so they end at this boundary.
+    run, and with the new task's ID the host binding refuses the view (#3193), so on a bound host they end at this
+    boundary. Without a binding the view is this process's task store too, so the supervisor keeps it.
     """
+    from lu_machinery.common.repo_root import configured_host_state_root
     from lu_machinery.telemetry import emit
 
     env = canonical_host_roots({name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV})
-    if env.pop("LU_PLACED_LAUNCH", None):
-        for name in (ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):
+    if env.get("LU_PLACED_LAUNCH") and configured_host_state_root(env) is not None:
+        for name in ("LU_PLACED_LAUNCH", ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):
             env.pop(name, None)
     if emit.trace_of(record) is not None:
         env[emit.TRACEPARENT_ENV] = emit.traceparent(record)

@@ -899,10 +899,11 @@ def test_child_env_forwards_non_git_state_repos_and_profile_roots(tmp_path: Path
 pytestmark = [pytest.mark.usefixtures('configured_roots')]
 
 
-@pytest.mark.parametrize("bound", [True, False])
-def test_a_task_dispatched_by_a_placed_worker_uses_the_hosts_task_store(tmp_path, monkeypatch, bound):
+@pytest.mark.parametrize("case", ["placed", "ordinary", "unbound host"])
+def test_a_task_dispatched_by_a_placed_worker_uses_the_hosts_task_store(tmp_path, monkeypatch, case):
     """Defect class (#3193): the supervisor kept its parent's launch-private task view under its own task ID, so the
-    host binding refused every task-store read and the run crashed with ``StateRootError``."""
+    host binding refused every task-store read and the run crashed with ``StateRootError``. On a host without a
+    binding (#3215 F10) the dispatcher and its supervisor must still read one store."""
     from lu_machinery.common.task_store_paths import tasks_dir
     from lu_machinery.dispatcher import ownership
 
@@ -914,12 +915,20 @@ def test_a_task_dispatched_by_a_placed_worker_uses_the_hosts_task_store(tmp_path
     parent = {**host_layout.env, host_context.CONTEXT_ENV: str(host_layout.file), "LU_TASKS_DIR": str(view),
               "LU_PLACED_LAUNCH": f"parent:{run.name}:1", ownership.PLACED_WORKTREE_ENV: str(run / "checkout"),
               ownership.TASK_ID_ENV: "parent"}
-    if not bound:
+    if case == "unbound host":
+        monkeypatch.setattr(os, "environ", {
+            "PATH": os.environ["PATH"], "HOME": str(tmp_path), "LU_STATE_ROOT": str(state),
+            **{name: parent[name] for name in ("LU_TASKS_DIR", "LU_PLACED_LAUNCH", ownership.TASK_ID_ENV)}})
+        dispatcher = tasks_dir()
+        monkeypatch.setattr(os, "environ", {**worker._supervisor_trace_env({}), ownership.TASK_ID_ENV: "child"})
+        assert tasks_dir() == dispatcher
+        return
+    if case == "ordinary":
         del parent["LU_PLACED_LAUNCH"]
         parent["LU_TASKS_DIR"] = str(state / "batch_state/tasks")
     monkeypatch.setattr(os, "environ", dict(parent))
     child = {**worker._supervisor_trace_env({}), ownership.TASK_ID_ENV: "child"}
-    if not bound:  # an ordinary dispatch keeps its own settings
+    if case == "ordinary":  # it keeps its own settings
         assert child["LU_TASKS_DIR"] == parent["LU_TASKS_DIR"]
     monkeypatch.setattr(os, "environ", child)
     assert tasks_dir() == state / "batch_state/tasks"

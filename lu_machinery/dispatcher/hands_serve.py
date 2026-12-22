@@ -865,10 +865,11 @@ class Host:
         """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``."""
         from lu_machinery.dispatcher import agy_sandbox
 
-        deadline = time.monotonic() + self.settings.systemd_timeout_s
+        # Every step that can wait ends before systemd stops this unit, so main gets an answer, never silence.
+        deadline = time.monotonic() + self.settings.systemd_timeout_s * 11 / 12
         primary, timeout = self.settings.repositories[origin_url].resolve(strict=True), self.settings.git_timeout_s
         if not _has_commit(primary, head, timeout):
-            result = _fetch_commits(primary, origin_url, [head], timeout)
+            result = _fetch_commits(primary, origin_url, [head], min(timeout, deadline - time.monotonic()))
             if result != "fetched":
                 return result
         probes = self.root / "probes"
@@ -887,12 +888,10 @@ class Host:
             except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused):
                 return "commit_unreadable"
             try:
-                self._site_dependencies(site_deps.check_placed, primary, origin_url, checkout)
+                self._site_dependencies(site_deps.check_placed, primary, origin_url, checkout, deadline)
                 if mode == "read-only":  # a write run gets its environment in ``exec``, which has the time for it
-                    # Last, with all the time left but a margin for the check of the environment itself.
-                    self._repository_environment(primary, origin_url, checkout,
-                                                 deadline - self.settings.systemd_timeout_s / 12)
-                    agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch))
+                    self._repository_environment(primary, origin_url, checkout, deadline)
+                    agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch, deadline))
             except Refusal as exc:
                 return exc.code
             except agy_sandbox.Refused as exc:
@@ -906,7 +905,7 @@ class Host:
         """The share of ``can_run``'s unit time that one refresh of main may take."""
         return self.settings.systemd_timeout_s / 4
 
-    def _refresh_main(self, primary: Path, origin: str) -> str | None:
+    def _refresh_main(self, primary: Path, origin: str, deadline: float | None = None) -> str | None:
         """The origin's main commit, with ``refs/remotes/origin/main`` moved to it: nothing else updates this clone.
 
         When the origin does not answer in time, the main commit fetched last stays the trusted one. One refresh runs
@@ -914,7 +913,8 @@ class Host:
         from lu_machinery.dispatcher.git import lock_until
 
         ref, timeout = "refs/remotes/origin/main", self.settings.git_timeout_s
-        deadline = time.monotonic() + min(timeout, self._refresh_budget_s)
+        limit = time.monotonic() + min(timeout, self._refresh_budget_s)
+        deadline = limit if deadline is None else min(limit, deadline)
         tips: list[str] = []
         with suppress(NoAnswer, OSError), (primary / ".git/lu-main.lock").open("ab") as lock:
             for _ in range(2 if lock_until(lock, deadline) else 0):  # one retry: a brief failure must refuse nothing
@@ -932,20 +932,28 @@ class Host:
                                 deadline: float | None = None) -> None:
         """Give a Python checkout the inputs its environment comes from: a current main and, once, its ``.venv``.
 
+        Machinery needs only the first: each of its reviews builds its own environment from main's lock.
         Best effort: a review whose environment is still missing gets the write boundary's own typed refusal."""
         from lu_machinery.dispatcher import agy_sandbox
+        from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_fleet_repo_by_slug
 
-        if not (checkout / "uv.lock").is_file() or os.path.lexists(primary / ".venv"):
-            return
-        self._refresh_main(primary, origin)
         try:
-            agy_sandbox.provision_primary_venv(
-                primary, None if deadline is None else max(0, deadline - time.monotonic()))
+            row = resolve_fleet_repo_by_slug(urlsplit(origin).path.strip("/").removesuffix(".git"))
+            machinery = row.key == "machinery"
+        except FleetRepoError:
+            machinery = False
+        if not (checkout / "uv.lock").is_file() or (os.path.lexists(primary / ".venv") and not machinery):
+            return
+        self._refresh_main(primary, origin, deadline)
+        if machinery:
+            return
+        try:
+            agy_sandbox.provision_primary_venv(primary, deadline)
         except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused) as exc:
             print(f"hands_serve: primary_venv_not_created: {type(exc).__name__}", file=sys.stderr)
 
     def _site_dependencies(self, step: Callable[[Path, Path, Path | None], None], primary: Path, origin: str,
-                           checkout: Path) -> None:
+                           checkout: Path, deadline: float | None = None) -> None:
         """Run one ``site_deps`` step for a checkout that has a site; its refusals are ``placed_site_deps_invalid``.
 
         The clone's own install comes first. When that does not match the checkout, the step gets the manifests of
@@ -957,7 +965,7 @@ class Host:
             step(primary, checkout, None)
             return
         except invalid as exc:
-            head = self._refresh_main(primary, origin)
+            head = self._refresh_main(primary, origin, deadline)
             if head is None:
                 raise Refusal("placed_site_deps_invalid") from exc
         from lu_machinery.dispatcher import agy_sandbox

@@ -2201,7 +2201,12 @@ _LOCK_OWN_VERSION = re.compile(rb'(\n\[\[package\]\]\nname = "lu-machinery"\nver
                                rb'("\nsource = \{ editable = "\." \}\n)')
 
 
-def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
+def _uv_time_left(deadline: float | None) -> float:
+    """The limit of one uv command: its own, or what is left until the caller's ``deadline`` (monotonic)."""
+    return _UV_SYNC_TIMEOUT if deadline is None else max(0, deadline - time.monotonic())
+
+
+def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path, deadline: float | None = None) -> Path:
     """Stage CI's wheel-only test closure in private scratch, never installing from a PR.
 
     Only the fetched main commit supplies uv inputs. Compare the reviewed lock first:
@@ -2233,7 +2238,7 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
              "--python", str(Path(sys.executable).resolve(strict=True))],
             executable=uv, cwd=project,
             env={"HOME": str(Path.home()), "PATH": os.defpath, "UV_PROJECT_ENVIRONMENT": str(project / ".venv")},
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=_UV_SYNC_TIMEOUT, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=_uv_time_left(deadline), check=False,
         )
         if result.returncode == 0:
             break
@@ -2250,19 +2255,17 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
     return root
 
 
-def provision_primary_venv(repository: Path, timeout: float | None = None) -> None:
-    """Create the ``.venv`` a registered checkout lacks, from the uv.lock of its fetched main commit (#3193).
+def provision_primary_venv(repository: Path, deadline: float | None = None) -> None:
+    """Create the ``.venv`` a primary checkout lacks, from the uv.lock of its fetched main commit (#3193).
 
-    An existing ``.venv`` is never changed. Machinery has none by design: its reviews stage their own. Nothing is
-    built, so a checkout whose lock needs a build keeps no ``.venv``. The environment appears by one rename.
-    ``timeout`` bounds the wait for another attempt and the installation together.
+    The caller names a checkout its host registered. An existing ``.venv`` is never changed. Nothing is built, so a
+    checkout whose lock needs a build keeps no ``.venv``. The environment appears by one rename. ``deadline``
+    (monotonic) bounds the wait for another attempt and the installation together.
     """
     from lu_machinery.dispatcher.git import _verification_git, lock_until
-    from lu_machinery.orchestration.fleet_repos import fleet_repo_for_checkout
 
     local = repository / ".venv"
-    row = None if os.path.lexists(local) else fleet_repo_for_checkout(repository)
-    if row is None or row.key == "machinery":
+    if os.path.lexists(local):
         return
     try:
         head = _verification_git(repository, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
@@ -2270,7 +2273,7 @@ def provision_primary_venv(repository: Path, timeout: float | None = None) -> No
                   for name in ("pyproject.toml", "uv.lock")}
     except subprocess.CalledProcessError:
         return  # main has no locked Python project
-    deadline = time.monotonic() + (_UV_SYNC_TIMEOUT if timeout is None else timeout)
+    deadline = time.monotonic() + _uv_time_left(deadline)
     with (repository / ".git/lu-venv.lock").open("ab") as lock:
         if not lock_until(lock, deadline):
             raise Refused("review_test_environment_unavailable: another installation holds the lock")
@@ -2292,13 +2295,13 @@ def provision_primary_venv(repository: Path, timeout: float | None = None) -> No
                 # Fixed argv lists for a trusted uv; no shell.
                 if all(subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                         argv, executable=uv, cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                        timeout=max(0, deadline - time.monotonic()), check=False).returncode == 0 for argv in commands):
+                        timeout=_uv_time_left(deadline), check=False).returncode == 0 for argv in commands):
                     os.rename(target, local)
                     return
     raise Refused("review_test_environment_unavailable: locked uv sync failed")
 
 
-def _review_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
+def _review_venv(repository: Path, worktree: Path, scratch: Path, deadline: float | None = None) -> Path:
     """Select a trusted test runner independently of the launcher and its hooks."""
     from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV
     from lu_machinery.orchestration.fleet_repos import fleet_repo_for_checkout
@@ -2331,7 +2334,7 @@ def _review_venv(repository: Path, worktree: Path, scratch: Path) -> Path:
         key = row.key if row is not None else None
     if key == "machinery":
         try:
-            return _machinery_test_venv(repository, worktree, scratch)
+            return _machinery_test_venv(repository, worktree, scratch, deadline)
         except subprocess.SubprocessError:
             raise Refused("review_test_environment_unavailable: locked environment setup failed") from None
 
