@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, run_guards
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import (
     configured_interpreter,
@@ -75,20 +76,8 @@ CLAUDE_GUARD_MODES = (
     "claude-guard-primary-checkout-write",
     "claude-guard-public-github-text",
 )
-# Every guard for one Claude Bash PreToolUse event, in order, with its deadline in seconds.
-# One process runs them all (guard_runner), so the hook's timeout must cover their sum.
+# One process runs every guard for one Claude Bash PreToolUse event (guard_runner).
 CLAUDE_BASH_MODE = "claude-bash-guards"
-CLAUDE_BASH_GUARDS: tuple[tuple[str, int], ...] = (
-    ("enforce-venv.sh", 10),
-    ("heal-core-bare", 10),
-    ("guard-branch-switch-in-main", 10),
-    ("guard-admin-merge", 30),
-    ("guard-pr-merge", 30),
-    ("guard-secret-print", 10),
-    ("guard-primary-checkout-write", 10),
-    ("guard-public-github-text", 10),
-    ("audit-primary-checkout-dirt", 10),
-)
 # The sum of the deadlines plus the start of the process, so a guard's own deadline is always first.
 CLAUDE_BASH_TIMEOUT = sum(seconds for _, seconds in CLAUDE_BASH_GUARDS) + 10
 _CODEX_SHELL_HOOKS = {
@@ -228,11 +217,9 @@ def run_native_hook(mode: str) -> int:
     python = os.fspath(context.runtime.python)
     if mode == CLAUDE_BASH_MODE:
         try:
-            from lu_machinery.agent_runtime.guard_runner import run_guards
-
             os.environ.update(hook_environment(context))
             return run_guards(CLAUDE_BASH_GUARDS, sys.stdin.buffer.read())
-        except (ImportError, OSError):
+        except OSError:
             return _refuse_hook(mode, "hook_exec_failed", "installed guards could not be started")
     if mode in CLAUDE_GUARD_MODES:
         argv = [python, "-I", "-m", f"agents_extensions.shared.hooks.{mode.removeprefix('claude-')}"]

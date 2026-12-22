@@ -254,7 +254,14 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from lu_machinery.agent_runtime.agy_hook_config import CLAUDE_GUARD_MODES, AgyHookConfigError, hook_mode_for_source
+from lu_machinery.agent_runtime.agy_hook_config import (
+    CLAUDE_BASH_MODE,
+    CLAUDE_GUARD_MODES,
+    NATIVE_HOOK_DECLARATION,
+    AgyHookConfigError,
+    fold_claude_bash_hooks,
+    hook_mode_for_source,
+)
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path, product_root
 
@@ -727,7 +734,7 @@ PROJECT_PYTHON_GUARDS = frozenset({"guard-pr-merge.py", "guard-admin-merge.py", 
 # and must take one of the supported forms; a native guard command whose bytes
 # differ from this release's is refused, never dropped.
 _FLEET_GUARD_MARKERS = (".claude/hooks/", _PROJECT_PYTHON_HOOK_WRAPPER, *sorted(PROJECT_PYTHON_GUARDS),
-                        *CLAUDE_GUARD_MODES)
+                        *CLAUDE_GUARD_MODES, CLAUDE_BASH_MODE)
 # PreToolUse halves of observational pre/post pairs. Worker settings carry no
 # PostToolUse hooks, so the pre-call snapshot of the primary-checkout dirt
 # audit (#11253) would never be compared; workers write in their own worktree.
@@ -746,8 +753,8 @@ def _worker_guard_invocation(command: str, mode: str | None) -> str | None:
     become ``<this interpreter> -I <guard>``, for the guards in
     ``PROJECT_PYTHON_GUARDS`` only. A native Claude guard command (exactly
     ``lu-machinery-hook-v2 claude-<guard>`` or a published legacy command) becomes ``<this interpreter> -I
-    <guard>.py`` too. The tracked guard path is always the last
-    shell word, which the Grok hook bridge relies on. Any other command naming
+    <guard>.py`` too. The Grok hook bridge drops the interpreter and ``-I`` and takes
+    the rest, so nothing else may precede the guard path. Any other command naming
     the hooks directory, the wrapper or one of those guards raises, so a guard
     is never silently dropped. Commands naming none of them are not fleet guards and
     return ``None``.
@@ -782,6 +789,18 @@ def _worker_guard_invocation(command: str, mode: str | None) -> str | None:
     raise RuntimeError(f"Claude worker guard has an unsupported form: {command}")
 
 
+def _combined_worker_hooks(group: dict[str, Any]) -> list[dict[str, Any]]:
+    """Name native guards by their current declaration, then fold a complete Bash set into its one entry."""
+    declared = []
+    for hook in group["hooks"]:
+        try:
+            mode = hook_mode_for_source(hook.get("command", ""))
+        except AgyHookConfigError as exc:
+            raise RuntimeError(f"Claude worker native hook has an unsupported form: {exc.reason}") from None
+        declared.append(hook if mode is None else {**hook, "command": f"{NATIVE_HOOK_DECLARATION} {mode}"})
+    return fold_claude_bash_hooks(declared) if group["matcher"] == "Bash" else declared
+
+
 def _worker_guard_settings(*, publish_guard: bool = False) -> str:
     """Build worker hook settings: the product's hook list, run with this installation's guards.
 
@@ -792,7 +811,12 @@ def _worker_guard_settings(*, publish_guard: bool = False) -> str:
     worker never runs without a guard the product made mandatory. It is not
     carried through as written, because its executable would then come from the
     worker-writable product tree instead of the release.
+
+    A complete set of Bash guards, the publish guard included, runs in one process
+    (``guard_runner``). An incomplete set keeps one process for each guard.
     """
+    runner = machinery_path("agent_runtime/guard_runner.py")
+    combined = shlex.join([sys.executable, "-I", str(runner), "reviewer" if publish_guard else "worker"])
     try:
         source = json_depth.loads((product_root() / "agents_extensions/shared/settings.json").read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
     except FileNotFoundError:
@@ -800,12 +824,14 @@ def _worker_guard_settings(*, publish_guard: bool = False) -> str:
     groups = []
     for group in source["hooks"]["PreToolUse"]:
         hooks = []
-        for hook in group["hooks"]:
+        for hook in _combined_worker_hooks(group):
             command = hook.get("command", "")
-            try:
-                mode = hook_mode_for_source(command)
-            except AgyHookConfigError as exc:
-                raise RuntimeError(f"Claude worker native hook has an unsupported form: {exc.reason}") from None
+            mode = hook_mode_for_source(command)
+            if mode == CLAUDE_BASH_MODE:
+                hooks.append({**hook, "command": combined})
+                if group["matcher"] == "Bash":
+                    publish_guard = False  # The reviewer set holds it.
+                continue
             if command in _WORKER_UNPAIRED_HOOKS or mode == "claude-audit-hook":
                 continue
             invocation = _worker_guard_invocation(command, mode)
