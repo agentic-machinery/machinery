@@ -1027,7 +1027,11 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
     }
     if required_tests is not None:
         executed = execution_tests(sources, selectable) if sources else set()
-        record = partition_pr_tests(record, executed, durations, default, set(mandatory))
+        try:
+            record = partition_pr_tests(record, executed, durations, default, set(mandatory))
+        except _ShardLimitError as exc:
+            advice = _split_advice(sources | set(tests), set(mandatory), selectable, durations, default)
+            raise ValueError(f"{exc}. {advice}") from None
         # The one-job fill above never sees the six-shard budget. Put back direct importers
         # it deferred, while that budget still holds, without dropping what the partition kept.
         deferred_now = set(_path_list(record["deferred_files"]))
@@ -1042,6 +1046,35 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
                 _assign_held_shards(record, durations, default)
         return record
     return record
+
+
+class _ShardLimitError(ValueError):
+    """The required PR tests do not fit the shards, however they are partitioned."""
+
+
+def _split_advice(
+    changed: set[str], mandatory: set[str], selectable: dict[str, str], durations: dict[str, float], default: float,
+) -> str:
+    """Name the changed files to move to other PRs, costliest tests first, until the rest fits the shards."""
+    from lu_machinery.ci.split_tests import log_text
+
+    available = SAFE_SECONDS + EXTRA_DEPENDENCY_SECONDS - PR_SHARD_SETUP_SECONDS
+    # The partition drops an oversized test file from the PR, so it never forces a split.
+    required = {
+        path: {test for test in {path} & selectable.keys() | execution_tests({path}, selectable)
+               if durations.get(test, default) <= available}
+        for path in changed
+    }
+    seconds = {path: sum(durations.get(test, default) for test in tests) for path, tests in required.items()}
+    moved: list[str] = []
+    for path in sorted(changed, key=lambda path: (-seconds[path], path)):
+        rest = mandatory.union(*(required[kept] for kept in changed.difference(moved)))
+        if not required[path] or _shard_selection_fits(rest, durations, default):
+            break
+        moved.append(path)
+    return "Split this PR. Land these changed files in one or more other PRs, and the rest fits: " + "; ".join(
+        f"{log_text(path)} ({len(required[path])} required test files, {seconds[path]:.0f}s)" for path in moved
+    )
 
 
 def partition_pr_tests(
@@ -1079,7 +1112,7 @@ def partition_pr_tests(
                 break
         else:
             if not optional:
-                raise ValueError(f"{len(files)} required PR test paths exceed {PR_SHARD_LIMIT} shards at {budget}s each")
+                raise _ShardLimitError(f"{len(files)} required PR test paths exceed {PR_SHARD_LIMIT} shards at {budget}s each")
             selected.remove(optional.pop())
             continue
         break

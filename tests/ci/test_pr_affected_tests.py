@@ -8,6 +8,7 @@ relative import in a test package) are dropped from the PR selection.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -87,3 +88,47 @@ def test_plan_selects_importers_for_every_import_form_missed_submodule_from_impo
 
     record = plan(base, head, required_tests=())
     assert importer in record["run_files"], form
+
+
+def test_shard_refusal_names_the_change_that_must_move_to_another_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: the planner refuses a PR without saying which change to split off, or names one that
+    does not make the rest fit."""
+    root = tmp_path / "repo"
+    names = {f"tests/test_big_{number}.py": "tools/big.sh" for number in range(6)}
+    names["tests/test_small.py"] = "tools/small.sh"
+    files = {path: f"import subprocess\nTOOL = {target!r}\n" for path, target in names.items()} | {
+        "tools/big.sh": "true\n",
+        "tools/small.sh": "true\n",
+        "tests/test_guard.py": "def test_ok():\n    return None\n",
+        "lu_machinery/ci/pr-affected-guards.txt": "tests/test_guard.py\n",
+        "lu_machinery/ci/pytest-file-durations.json": json.dumps(dict.fromkeys(names, 400) | {"tests/test_guard.py": 1}),
+    }
+    for name, content in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(content, encoding="utf-8")
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+    _git(root, "init", "-b", "main")
+
+    def commit() -> str:
+        _git(root, "add", ".")
+        _git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null",
+             "commit", "-m", "change")
+        return _git(root, "rev-parse", "HEAD")
+
+    base = commit()
+    from lu_machinery.ci.pr_affected_tests import plan
+
+    (root / "tools/small.sh").write_text("false\n", encoding="utf-8")
+    small_only = commit()
+    (root / "tools/big.sh").write_text("false\n", encoding="utf-8")
+    both = commit()
+    with pytest.raises(ValueError, match="Split this PR") as refusal:
+        plan(base, both, required_tests=())
+    assert "tools/big.sh" in str(refusal.value)
+    assert "tools/small.sh" not in str(refusal.value)
+    _git(root, "checkout", "-q", small_only)
+    assert plan(base, small_only, required_tests=())["run_files"] == ["tests/test_guard.py", "tests/test_small.py"]
