@@ -1378,6 +1378,127 @@ def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_term
         {"orphaned_child_tasks": "not-a-list"}, clear_scan) == "children_unsettled: malformed_child_state"
 
 
+def test_a_verified_successor_starts_at_once_and_adopts_live_children(
+    task_store, monitor, cto_seat, dispatch_slice_probe, tmp_path, monkeypatch, capsys, request,
+):
+    """Defect class: a coordinator that handed off keeps its stream until its last worker ends, so its successor is
+    refused for hours and the workers report to a settled turn that nobody reads (turn-kd-opus3)."""
+    from lu_machinery.dispatcher import checks, cli, headroom, lineage, pool_selector
+    from lu_machinery.fleet_comms import authority
+
+    notes = {f"note-turn-{name}": _fresh_note(f"note-turn-{name}") for name in ("first", "second", "third")}
+    monkeypatch.setenv(store.DRIVER_STATE_CLI_ENV, str(_fake_driver_state_cli(tmp_path, notes)))
+    monkeypatch.setattr(worker, "_provider_alive", lambda record: record["status"] in store.ACTIVE)
+    dispatch_slice_probe["ready"] = True
+    # Keep the real dispatch command, claim, record and settlement. Git, the account meter and the turns' own
+    # supervisors do not run.
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    info = {"key": "public", "github": "example/public"}
+    monkeypatch.setattr(git, "resolve_repo", lambda _repo=None: (tmp_path, info))
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tree, "claude/turn", "5" * 40))
+    monkeypatch.setattr(git, "create_worktree", lambda *_a, **_k: None)
+    monkeypatch.setattr(headroom, "check_plan", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "check_credit", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "_meter_budget", lambda *_a, **_k: (None, None, None))
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {}})
+    monkeypatch.setattr(checks, "check_model_admission", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker.admission, "spawn_supervisor", lambda *_a, **_k: (
+        SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), {"launch_mode": "scope"}))
+
+    def dispatch(task_id, brief, *flags):
+        code = cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "orchestrator",
+                         "--stream", STREAM, "--initiator", "claude-cto", "--hard-timeout", "600",
+                         "--task-id", task_id, "--prompt", brief, *flags])
+        return code, capsys.readouterr().err
+
+    def start(task_id, brief):
+        code, error = dispatch(task_id, brief)
+        assert code == 0, error
+        store.replace(record := {**store.read(task_id), "status": "running"}, store.record_path(task_id))
+        return record
+
+    processes = {}
+    for name in ("worker-a", "worker-b"):  # two workers that really run
+        processes[name] = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        request.addfinalizer(processes[name].communicate)
+
+    def child(task_id, parent, status="running"):
+        pid = processes[task_id].pid
+        fields = {"pid": pid, "process_start": worker._identity(pid)}
+        if status in store.TERMINAL:
+            fields.update(launch_mode="scope", launch_unit=f"lu-worker-{task_id}", worktree_disposition="removed")
+        _write(dict(schema_version=2, task_id=task_id, agent="claude", mode="workspace-write", status=status,
+                    run_nonce=uuid.uuid5(uuid.NAMESPACE_OID, task_id).hex, parent_task_id=parent["task_id"],
+                    parent_run_nonce=parent["run_nonce"], parent_stream=STREAM, **fields))
+        return store.read(task_id)
+
+    def hand_off(turn):
+        """End ``turn`` as its supervisor does; the first line its successor's brief needs."""
+        note = f"note-{turn['task_id']}"
+        receipt_id = store.handoff_receipt_id(STREAM, turn["task_id"], turn["run_nonce"], note, "handoff")
+        turn.update(status="done", error=None, commits_ahead=0, worktree_dirty_on_exit=False, head_sha="5" * 40,
+                    worktree_start_sha="5" * 40, launch_mode="scope", launch_unit=f"lu-worker-{turn['task_id']}",
+                    provider_pgid=None)
+        turn[store.HANDOFF_RECEIPT_KEY] = dict(
+            schema=store.HANDOFF_RECEIPT_SCHEMA, receipt_id=receipt_id, stream=STREAM, task_id=turn["task_id"],
+            run_nonce=turn["run_nonce"], handoff_ref=note, outcome="handoff", recorded_at=store.now())
+        worker._enforce_delivery(turn)
+        turn["finished_at"] = store.now()
+        store.replace(turn)
+        worker._release_stream(turn, evidence_lost=False)
+        assert turn["no_deliverable_reason"].startswith("orchestrator_handoff:"), turn["no_deliverable_reason"]
+        return f"Successor-of: {turn['task_id']} {turn['run_nonce']} {receipt_id}\n"
+
+    def holder():
+        lease = monitor.client.stream(STREAM)["lease"]
+        return lease["holder"]["task_id"] if lease["state"] == "active" else None
+
+    first = start("turn-first", "Drive the stream.\n")
+    children = [child(name, first) for name in processes]
+    runs = [{"task_id": row["task_id"], "run_nonce": row["run_nonce"]} for row in children]
+    link = hand_off(first)
+    assert (holder(), store.read("turn-first")["turn_lease_disposition"]) == ("turn-first", "held")
+
+    # Neither a brief without the link nor one naming another receipt takes the stream over.
+    for brief in ("Carry on.\n", link.replace(link.split()[-1], "f" * 64)):
+        for flags in (["--dry-run"], []):
+            code, error = dispatch("turn-unlinked", brief, *flags)
+            assert code == 3 and "children_unsettled: live=worker-a, worker-b" in error
+    assert holder() == "turn-first"
+
+    # The drill: with both workers live, the linked successor starts well inside a minute and takes both over.
+    assert dispatch("turn-second", link, "--dry-run")[0] == 0
+    assert holder() == "turn-first"
+    began = time.monotonic()
+    second = start("turn-second", link + "Carry on.\n")
+    assert time.monotonic() - began < 60
+    assert (holder(), second[lineage.ADOPTED_CHILDREN_KEY]) == ("turn-second", runs)
+    assert store.read("turn-first")["turn_lease_disposition_reason"] == "adopted"
+    assert [store.read(row["task_id"])["status"] for row in runs] == ["running", "running"]
+    assert worker._scan_turn_children(second)["live"] == ["worker-a", "worker-b"]
+
+    # What a worker sends to the turn that started it reaches the successor.
+    (plane := tmp_path / "plane").mkdir()
+
+    def report(key):
+        with authority.AuthorityService(root=plane) as service:
+            return service.publish_message(sender="worker-a", body="done", recipients=("turn-first",),
+                                           idempotency_key=key).recipient
+
+    assert report("r1") == "turn-second"
+
+    # A second hand-off passes the same runs on. The last worker to end frees the claim of the turn that holds it then.
+    third = start("turn-third", hand_off(second) + "Carry on.\n")
+    assert (third[lineage.ADOPTED_CHILDREN_KEY], report("r2")) == (runs, "turn-third")
+    hand_off(third)
+    for name, held in (("worker-a", "turn-third"), ("worker-b", None)):
+        worker._release_parent_stream_if_settled(child(name, first, "done"))
+        assert holder() == held
+    with pytest.raises(authority.AuthorityRecipientRefused, match="recipient_settled"):
+        report("r3")
+
+
 # --- the turn's bounds --------------------------------------------------------------------------------------------
 
 
