@@ -464,6 +464,19 @@ def _recipient_standing(name: str, roster: _RecipientRoster) -> RecipientStandin
     return "not_registered"
 
 
+def _reporting_turn(name: str) -> str:
+    """``name``, or the live turn that adopted its children when ``name`` is a coordinator turn that handed off."""
+    if _task_standing(name) != "settled":
+        return name
+    from lu_machinery.dispatcher import lineage
+
+    try:
+        turn = lineage.adopter(name)
+    except (OSError, ValueError, KeyError, TypeError):
+        return name
+    return str(turn["task_id"]) if turn is not None and _task_standing(turn["task_id"]) == "live" else name
+
+
 def _require_readable_recipients(names: Iterable[str]) -> None:
     """Refuse, before any write, a recipient proven unreadable (#594).
 
@@ -2379,6 +2392,7 @@ class AuthorityService:
         if live_delivery and not subscriber_fanout:
             # Only an exact caller-request hit above skips admission; a new message
             # or a row in the earlier format still needs a readable recipient.
+            recipients_norm = _normalize_recipients(_reporting_turn(name) for name in recipients_norm)
             _require_readable_recipients(recipients_norm)
         revisions = self._normalize_context_revisions(context_revisions, channel_row)
         # The whole-payload digest that rows written before #1620 hold.

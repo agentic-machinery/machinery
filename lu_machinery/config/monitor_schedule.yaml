@@ -1,0 +1,12 @@
+# When the Monitor's collector reads a source, and how old a reading may get before it is stale.
+# Slice S14 (docs/refactor/slices.md) moves the other snapshots here.
+schema_version: monitor-schedule.v1
+milestones:
+  stale_after_s: 420
+# KubeDojo's own local service; the report lists every page and is about 3 MB for 1,655 pages.
+lesson_report:
+  port: 8768
+  refresh_s: 300
+  stale_after_s: 420
+  timeout_s: 10
+  max_bytes: 16777216

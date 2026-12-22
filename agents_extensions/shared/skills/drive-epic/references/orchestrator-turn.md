@@ -97,7 +97,10 @@ Per-profile coordinator handoff boundaries (`lu_machinery/config/context_profile
   their wait handles and status metadata recorded in `context-handoff-<nonce>.json`.
 - **Fail-closed telemetry:** Below-threshold and unverified (`unknown`, `stale_sample`,
   `ambiguous_sample`, `transcript_unavailable`) readings never refuse child dispatches, publish a
-  handoff request, or trigger termination. Ordinary workers and CTO seats are unaffected.
+  handoff request, or trigger termination. A reading that stays unknown for five minutes sends
+  `claude-cto` one urgent alert that names the reason; the delay is `context_unknown_alert_seconds` in
+  `lu_machinery/config/coordinator_reporting.yaml`. A turn placed on a peer raises no such alert: main cannot
+  read its session. Ordinary workers and CTO seats are unaffected.
 
 You may also check occupancy directly at any point (the nonce is `run_nonce` in your record):
 
@@ -111,7 +114,9 @@ You may also check occupancy directly at any point (the nonce is `run_nonce` in 
   the `active_children` wait handles and `settled_children` evidence from `request`, then record the receipt
   with `--outcome handoff` and end. Repeating the check returns the same request.
 - Enforcement starts no successor turn and changes no lease. The CTO dispatches the successor, which must
-  win the stream claim first; the claim stays held while a child you handed on still runs.
+  win the stream claim first. A child that still runs keeps your claim held, except from a successor whose
+  brief carries your verified `Successor-of` line: it starts at once and adopts your live children
+  ([Claim release and recovery](#claim-release-and-recovery)).
 
 ## What a turn may and may not do
 
@@ -161,7 +166,9 @@ A turn claim closes only three ways. (1) The dispatcher closes its own exact cla
 on proof: a dispatch releases it when it proves its launch never started, and any other doubt leaves
 it held; otherwise the supervisor releases it after settlement, when the launch was a scope whose
 processes are gone, no task service remains and no child is live, unknown or unreadable, else the
-stream stays held. (2) The CTO closes a stranded claim, once it has expired and quiescence is proven,
+stream stays held. A successor whose brief starts with this turn's verified `Successor-of` line adopts
+its live children, so those alone do not hold the claim: `docs/design/dispatch-v2.md` ("Adopting a
+predecessor's live children"). (2) The CTO closes a stranded claim, once it has expired and quiescence is proven,
 through the three-step proof and fenced exact-envelope close in `docs/runbooks/session-supervisor.md`
 ("Dispatch-turn lease recovery"); never improvise. (3) Force release is operator-only and attributed.
 Expiry, a missing process or an unknown response never authorizes takeover: a dispatch-turn claim is

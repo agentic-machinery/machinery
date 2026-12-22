@@ -21,6 +21,7 @@ from lu_machinery.api import (
     delegate_router,
     fleet_workers_router,
     git_hygiene_router,
+    lesson_acceptance,
     milestones_router,
     planning,
     snapshot_collector,
@@ -779,6 +780,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
     ctx = fixture_context(tmp_path)
     db = snapshot_db_path(ctx)
     calls = {"prs": 0, "milestones": 0, "history": 0}
+    milestones_status = "ok"
 
     def fake_compute_prs(_root: Path, *, tasks_dir: Path | None = None) -> dict[str, Any]:
         calls["prs"] += 1
@@ -788,7 +790,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
     def fake_collect_milestones(confirmed: Any = frozenset()) -> dict[str, Any]:
         calls["milestones"] += 1
         ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        return {"status": "ok", "observed_at": ts, "_confirmed_public_pairs": confirmed, "repositories": []}
+        return {"status": milestones_status, "observed_at": ts, "_confirmed_public_pairs": confirmed, "repositories": []}
 
     def fake_collect_history(confirmed: Any = frozenset()) -> dict[str, Any]:
         calls["history"] += 1
@@ -807,6 +809,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
     monkeypatch.setattr(milestones_router, "collect_history", fake_collect_history)
     monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
     monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
+    monkeypatch.setattr(lesson_acceptance, "collect", lambda: {"observed_at": None, "value": None, "reason": "fixture"})
 
     collector = SnapshotCollector(
         ctx,
@@ -819,6 +822,7 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
         concurrency=2,
         include_metrics=False,
     )
+    reader = SnapshotStoreReader(db)
     try:
         for _ in range(3):
             asyncio.run(collector.run_once())
@@ -834,7 +838,131 @@ def test_milestones_history_and_milestones_respect_configured_cadences(
             )
         asyncio.run(collector.run_once())
         assert calls == {"prs": 4, "milestones": 1, "history": 2}
+
+        # The Monitor record renders more often; its own ticks never start a GitHub collection, however old the caches are.
+        with state_helpers._ttl_cache_lock:
+            for name in ("milestones", "milestones_history"):
+                key = state_helpers.ctx_scoped_ttl_key(ctx, name)
+                state_helpers._ttl_cache[key] = (state_helpers._ttl_clock() - 1e6, state_helpers._ttl_cache[key][1])
+        scheduled: list[str] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(milestones_router, "schedule_cache_refresh", lambda key, *_a, **_k: scheduled.append(key))
+            asyncio.run(collector._run_prep_wave(3, {"milestones:monitor"}, blocking_history=True))
+            assert asyncio.run(collector.collect_one(SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]))
+        assert calls == {"prs": 4, "milestones": 1, "history": 2} and scheduled == []
+
+        # One repository's failed read must not hide what else the Monitor view learned; the default record keeps its last good one.
+        milestones_status = "partial"
+        asyncio.run(collector._run_prep_wave(3, {"milestones:default"}, blocking_history=True))
+        assert calls == {"prs": 4, "milestones": 2, "history": 3}
+        for key, status in (("milestones:monitor", "partial"), ("milestones:default", "ok")):
+            asyncio.run(collector.collect_one(SNAPSHOT_SPECS_BY_KEY[key]))
+            record = reader.read_snapshot(key)
+            assert record is not None and json.loads(record.body)["status"] == status, key
     finally:
+        reader.close()
+        collector.close()
+
+
+def test_a_hanging_lesson_report_does_not_hold_back_its_wave(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: one slow loopback report delays every other snapshot of the wave, at startup or later."""
+    started, release = threading.Event(), threading.Event()
+
+    def hang(_ctx: Any) -> None:
+        started.set()
+        release.wait(30)
+
+    monkeypatch.setattr(lesson_acceptance, "refresh_if_due", hang)
+    ctx = fixture_context(tmp_path)
+    collector = SnapshotCollector(ctx, db_path=snapshot_db_path(ctx), specs=(), concurrency=2, include_metrics=False)
+
+    async def prepare() -> None:
+        try:
+            for blocking in (True, False):
+                await asyncio.wait_for(collector._run_prep_wave(3, {"milestones:monitor"}, blocking_history=blocking), 10)
+            assert await asyncio.to_thread(started.wait, 10) and not release.is_set()
+        finally:
+            release.set()
+
+    try:
+        asyncio.run(prepare())
+    finally:
+        collector.close()
+
+
+def _monitor_record(status: str, rows: list[dict[str, Any]], **extra: Any) -> tuple[int, dict[str, str], bytes]:
+    observed = datetime.now(UTC) - timedelta(seconds=30)
+    body = {"status": status, "observed_at": observed.isoformat(), "age_seconds": 30.0, "stale": False, "repositories": rows, **extra}
+    headers = milestones_router.snapshot_headers(30.0, milestones_router.FRESHNESS_BOUND_SECONDS, unavailable=status != "ok")
+    return 200, {"content-type": "application/json", **headers}, json.dumps(body).encode()
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_a_partial_monitor_record_keeps_healthy_rows_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: one repository's failed read drops the newer record, or makes the page treat every healthy row as stale."""
+    from tests.api.test_milestones_router import _run_projects_node
+
+    ctx, spec = fixture_context(tmp_path), SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]
+    db = snapshot_db_path(ctx)
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
+    healthy = {"key": "a", "repository": "fixture/healthy", "private": False, "status": "ok", "age_seconds": 30.0,
+               "stale": False, "milestones": [{"number": 1, "issues_status": "ok", "issues": []}]}
+    failed = {**healthy, "key": "b", "repository": "fixture/failed", "status": "unknown", "reason": "github_unavailable"}
+    renders = [_monitor_record("ok", [healthy, {**failed, "status": "ok"}]), _monitor_record("partial", [healthy, failed])]
+    collector = SnapshotCollector(ctx, db_path=db, specs=(spec,), concurrency=1, include_metrics=False)
+    monkeypatch.setattr(collector, "_render_cache_only_milestones", lambda _spec: renders.pop(0))
+    reader = SnapshotStoreReader(db)
+    try:
+        collector.writer.open()
+        for _ in range(2):
+            assert asyncio.run(collector.collect_one(spec))
+        record = reader.read_snapshot(spec.key)
+        assert record is not None
+        request = Request({"type": "http", "method": "GET", "path": spec.path, "headers": []})
+        response = build_snapshot_response(request, spec, record)
+    finally:
+        reader.close()
+        collector.close()
+    assert response.status_code == 200 and response.headers["X-Snapshot-State"] == "fresh"
+    reading = {"state": response.headers["X-Snapshot-State"], "ageHeader": response.headers["X-Snapshot-Age-S"],
+               "boundHeader": response.headers["X-Snapshot-Stale-After-S"], "receivedAt": 5e6}
+    page = _run_projects_node(
+        f"const data = {bytes(response.body).decode()}, reading = {json.dumps(reading)};\n"
+        "const fresh = milestoneFreshness(data, reading, 5e6);\n"
+        "assert.equal(fresh.partial, true); assert.equal(fresh.stale, false);\n"
+        "assert.deepEqual([...completeMilestoneRepos(data, reading, 5e6)], ['fixture/healthy']);\n"
+        "console.log('ok');\n")
+    assert page.strip() == "ok"
+
+
+@pytest.mark.usefixtures("public_registry")
+def test_one_pass_collection_saves_the_lesson_report_it_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a report that arrives after the only render of a one-pass run is read and then lost."""
+    ctx, spec = fixture_context(tmp_path), SNAPSHOT_SPECS_BY_KEY["milestones:monitor"]
+    db, rendered, lessons = snapshot_db_path(ctx), threading.Event(), ["unread"]
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), _public_reading())
+
+    def slow_report(_ctx: Any) -> None:
+        assert rendered.wait(10)
+        lessons[0] = "read"
+
+    def render(_spec: Any) -> tuple[int, dict[str, str], bytes]:
+        response = _monitor_record("ok", [], lessons=lessons[0])
+        rendered.set()
+        return response
+
+    monkeypatch.setattr(lesson_acceptance, "refresh_if_due", slow_report)
+    monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
+    monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
+    collector = SnapshotCollector(ctx, db_path=db, specs=(spec,), concurrency=1, include_metrics=False)
+    monkeypatch.setattr(collector, "_render_cache_only_milestones", render)
+    reader = SnapshotStoreReader(db)
+    try:
+        assert asyncio.run(collector.run_once())[spec.key]
+        record = reader.read_snapshot(spec.key)
+        assert record is not None and json.loads(record.body)["lessons"] == "read"
+    finally:
+        reader.close()
         collector.close()
 
 

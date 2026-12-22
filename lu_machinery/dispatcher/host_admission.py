@@ -648,14 +648,15 @@ def _claimed_lease(response, stream: str, holder: dict, session_id: str, lease_i
 
 
 def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: int,
-               _released_predecessor: bool = False) -> dict:
+               prompt: bytes = b"", _released_predecessor: bool = False) -> dict:
     """Claim ``stream``'s Monitor lease for this turn: the envelope to keep, or a typed Refused (exit 3).
 
     ``orchestrator_stream_leased`` only for a verified conflict (Monitor's turn-conflict detail); every other
     answer, an outage, a malformed or replayed one included, is ``orchestrator_lease_unknown``. An unknown
     answer is not retried: it may hide a committed claim, which then holds the stream until an operator
     releases it. A verified conflict is retried once, and only after this call released the exact lease of
-    a settled turn whose children no longer block (the turn kept the claim while they were live).
+    a settled turn whose children no longer block (the turn kept the claim while they were live). Its live
+    children do not block when ``prompt`` proves this turn continues it: this turn adopts them.
     """
     from lu_machinery.session_streams.store import TURN_CONFLICT_PREFIX
     from lu_machinery.session_supervisor.remote import RemoteClaimConflictError, RemoteEpicClient
@@ -677,7 +678,7 @@ def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: 
     except RemoteClaimConflictError as exc:
         if exc.detail.startswith(f"{TURN_CONFLICT_PREFIX}:"):
             detail = exc.detail[len(TURN_CONFLICT_PREFIX) + 1:].strip()
-            if not _released_predecessor and _release_cleared_predecessor(stream, detail):
+            if not _released_predecessor and _release_cleared_predecessor(stream, detail, prompt):
                 return claim_turn(stream, task_id, run_nonce, agent=agent, ttl_s=ttl_s, _released_predecessor=True)
             match = _LEASE_DIGEST_RE.search(detail)
             note = _held_turn_lease_note(stream, lease_digest=match.group(1)) if match else None
@@ -968,11 +969,12 @@ def _held_turn_lease_note(stream: str, *, lease_digest: str | None = None, task_
         return None
 
 
-def _release_cleared_predecessor(stream: str, detail: str) -> bool:
+def _release_cleared_predecessor(stream: str, detail: str, prompt: bytes = b"") -> bool:
     """Release the settled turn that holds ``stream`` when a fresh proof says nothing of it still blocks.
 
     Matches only the lease digest in this conflict's detail, then runs the turn's own release proof
-    when that turn's settlement recorded a children_unsettled hold. A running turn, a child that
+    when that turn's settlement recorded a children_unsettled hold. Live children do not block when
+    ``prompt`` proves the claimant continues that turn (``lineage.continues``). A running turn, a child that
     still blocks, lost evidence, a stranded supervisor, or any unreadable state stays held. One attempt.
     Never raises.
     """
@@ -992,7 +994,10 @@ def _release_cleared_predecessor(stream: str, detail: str) -> bool:
             return False
         if not worker._children_hold_may_rerelease(matched):
             return False
-        return worker._release_stream(matched, evidence_lost=False) is True
+        from lu_machinery.dispatcher import lineage
+
+        adopted = lineage.continues(prompt, stream, matched)
+        return worker._release_stream(matched, evidence_lost=False, adopted=adopted) is True
     except Exception:
         return False
 
@@ -1235,7 +1240,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     meter, budget, budget_error = _meter_budget(spec, placed=placed)
     try:
         if orchestrator is not None:
-            turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s)
+            turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s,
+                                    prompt=spec.prompt_file.read_bytes() if spec is not None else b"")
         refusal = None
         locked = None
         locked_eval = None

@@ -91,6 +91,7 @@ The current goal is the one open milestone whose description's first line starts
 | `in_progress` | Open pull requests and live workers of the whole project | Fleet GraphQL read, dispatcher tasks |
 | `blocked` | The goal's open issues that planning reports as blocked | Planning dependencies |
 | `pace` | Issues closed in the goal on the last 14 completed UTC days, in two 7-day halves | Closed-issue history |
+| `lessons` | Accepted and total English lessons of the whole project, per track; parked languages are named, not counted | KubeDojo's own coverage report |
 
 Every reading has `value`, `state` (`ok`, `partial`, `stale`, `withheld` or `unknown`), `reason`,
 `observed_at`, `expires_at` and `source`. Only `ok` has a value. A reading expires with its own source

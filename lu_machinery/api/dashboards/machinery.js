@@ -676,6 +676,8 @@
   async function fetchJson(url) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+    const requestedAt = Date.now();
+    const requestedMono = snapshotClockStamp();
     try {
       const response = await fetch(url, {signal: controller.signal, headers: {Accept: "application/json"}});
       if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
@@ -697,6 +699,8 @@
         snapshot: true,
         receivedAt,
         ...(receivedMono === null ? {} : {receivedMono}),
+        requestedAt,
+        ...(requestedMono === null ? {} : {requestedMono}),
         url,
       };
     } finally {

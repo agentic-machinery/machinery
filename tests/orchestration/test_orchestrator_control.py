@@ -622,6 +622,64 @@ def test_a_finished_receipted_or_unbound_turn_requests_nothing(turn, capsys, fie
     assert (decision["action"], decision["reason"], _requests()) == (action, reason, [])
 
 
+@pytest.mark.parametrize(("agent", "model", "boundary"), [row[:3] for row in COORDINATORS])
+def test_a_turn_whose_model_is_not_attested_yet_keeps_its_boundary_and_percentage(turn, capsys, agent, model, boundary):
+    """Defect class: the pending attestation's text "unknown" is taken as a model id, so a running coordinator has no
+    profile, no percentage and no handoff boundary (turn-kd-opus3 reached 638K tokens)."""
+    pending = {"resolved_model": "unknown", "resolved_model_known": False, "resolved_model_source": "pending"}
+    record = turn(agent, model, boundary, **pending)
+    assert coordinator_handoff.turn_context_percent(record) == 40.0
+    assert _check(capsys)["action"] == "handoff"
+
+
+@pytest.mark.parametrize(("agent", "model"), [row[:2] for row in COORDINATORS if row[0] != "agy"])
+def test_a_coordinator_waiting_on_a_long_tool_call_still_reports_its_context(turn, agent, model):
+    """Defect class: a turn that waits over five minutes for its workers reads as unknown although nothing changed."""
+    record = turn(agent, model, 100_000)
+    later = datetime.now(UTC).timestamp() + 3600.0
+    assert coordinator_handoff.turn_context_percent(record, now=later) == (20.0 if agent == "codex" else 10.0)
+    assert coordinator_handoff.check(TURN, NONCE, now=later)["context"] == "below_boundary"
+
+
+def test_a_context_unknown_for_five_minutes_alerts_the_cto_once_per_spell(turn, tmp_path: Path, monkeypatch):
+    """Defect class: a coordinator whose context cannot be read runs past its boundary and nobody is told."""
+    from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityService
+
+    plane_root = tmp_path / "plane-unknown"
+    plane_root.mkdir()
+    monkeypatch.setattr(coordinator_handoff, "_unknown_since", {})
+    record = turn("claude", "claude-opus-5-6", 100_000)
+    stdout = Path(record["log_paths"]["stdout"])
+    readable, now = stdout.read_bytes(), datetime.now(UTC).timestamp()
+
+    def enforce(after: float, root: Path = plane_root) -> dict | None:
+        decision = coordinator_handoff.enforce_running_turn(TURN, NONCE, now=now + after, plane_root=root)
+        assert decision["action"] == "continue"
+        return decision.get("alert")
+
+    stdout.write_bytes(b"")
+    assert enforce(0.0) is None and enforce(299.0) is None
+    (checkout := tmp_path / "checkout" / ".git").mkdir(parents=True)
+    assert enforce(300.0, checkout.parent) is None  # refused as a plane root: an undelivered alert is tried again
+    alert = enforce(315.0)
+    assert alert is not None and (alert["reason"], alert["unknown_seconds"]) == ("no_sample", 315)
+    assert enforce(330.0) is None
+    # A reading ends the spell; the next one gets its own five minutes and its own alert.
+    stdout.write_bytes(readable)
+    assert enforce(345.0) is None
+    stdout.write_bytes(b"")
+    assert enforce(360.0) is None and enforce(659.0) is None and enforce(660.0) is not None
+
+    # A turn placed on a peer keeps its session there: main reads nothing, and that is no alert.
+    store.replace({**store.read(TURN), "placement": {"server": "peer-a"}})
+    monkeypatch.setattr(coordinator_handoff, "_unknown_since", {})
+    assert enforce(700.0) is None and enforce(7000.0) is None
+
+    with AuthorityService(root=plane_root) as service:
+        rows = service._conn.execute("SELECT recipient FROM authority_deliveries").fetchall()
+    assert [row["recipient"] for row in rows] == [DURABLE_CTO_RECIPIENT] * 2
+
+
 def test_an_ordinary_worker_and_a_damaged_request_are_refused(turn, capsys):
     """Defect class: a worker is held to the coordinator boundary, or a damaged request is silently replaced."""
     record = turn("claude", "claude-opus-5-5", 425_043)

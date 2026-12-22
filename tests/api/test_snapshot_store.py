@@ -1002,7 +1002,7 @@ def test_data_age_cannot_expire_visibility_or_renew_a_view(tmp_path: Path, case:
             writer.write_snapshot(
                 key=spec.key, status_code=200, content_type="application/json", body=b'{"marker":"visible"}',
                 collected_at=now - (211 if case == "expired_view" else 45),
-                observed_at=now - (294 if case == "old_data" else 10), stale_after_s=spec.stale_after_s,
+                observed_at=now - (421 if case == "old_data" else 10), stale_after_s=spec.stale_after_s,
                 visibility_digest=digest,
                 visibility_observed_at=now - (211 if case == "expired_proof" else 62),
             )
@@ -1012,7 +1012,7 @@ def test_data_age_cannot_expire_visibility_or_renew_a_view(tmp_path: Path, case:
             response = snapshot_store.build_snapshot_response(request, spec, record, now=now)
             if case == "old_data":
                 assert response.status_code == 200, spec.key
-                assert float(response.headers["X-Snapshot-Age-S"]) == 294
+                assert float(response.headers["X-Snapshot-Age-S"]) == 421
                 assert response.headers["X-Snapshot-State"] == "stale"
                 if spec.aging_kind == "milestones":
                     assert json.loads(response.body)["stale"] is True
