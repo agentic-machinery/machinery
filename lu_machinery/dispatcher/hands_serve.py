@@ -874,18 +874,21 @@ class Host:
         probes.mkdir(mode=0o700, exist_ok=True)
         for name in _names(probes):  # a probe systemd stopped at its time limit leaves its directory
             with suppress(OSError):
-                if time.time() - (probes / name).lstat().st_mtime > _PROBE_STALE_S:
+                if time.time() - (probes / name).lstat().st_mtime > max(
+                        _PROBE_STALE_S, 2 * self.settings.systemd_timeout_s):
                     shutil.rmtree(probes / name)
         with tempfile.TemporaryDirectory(dir=probes) as temp:
             checkout, scratch = Path(temp) / "checkout", Path(temp) / "scratch"
             checkout.mkdir()
             scratch.mkdir()
-            if not _export_manifests(primary, head, checkout, timeout):
+            try:
+                _export_manifests(primary, head, checkout)
+            except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused):
                 return "commit_unreadable"
             try:
                 _site_dependencies(site_deps.check_placed, primary, checkout)
                 if mode == "read-only":
-                    agy_sandbox._review_venv(primary, checkout, scratch)
+                    agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch))
             except Refusal as exc:
                 return exc.code
             except agy_sandbox.Refused as exc:
@@ -1145,18 +1148,35 @@ def _site_dependencies(step: Callable[[Path, Path], None], primary: Path, checko
         raise Refusal("placed_site_deps_invalid") from exc
 
 
-def _export_manifests(primary: Path, head: str, target: Path, timeout: float) -> bool:
+def _export_manifests(primary: Path, head: str, target: Path) -> None:
     """Write what the dependency checks read of commit ``head``: its top-level files and every npm manifest.
 
-    Git writes them through a private index, so links stay links and the primary checkout is untouched."""
-    index = {"GIT_INDEX_FILE": str(target.with_name("index"))}
-    listed = _git(primary, "ls-tree", "-r", "-z", "--name-only", head, timeout=timeout)
-    if listed.returncode or _git(primary, "read-tree", head, timeout=timeout, env=index).returncode:
-        return False
-    names = [name for name in os.fsdecode(listed.stdout).split("\0")
-             if name and ("/" not in name or name.rpartition("/")[2] in site_deps.INSTALL_INPUTS)]
-    return not names or _git(primary, "checkout-index", f"--prefix={target}/", "--", *names, timeout=timeout,
-                             env=index).returncode == 0
+    The commit is unreviewed: its blobs are copied raw, because a Git checkout would run the filters its
+    ``.gitattributes`` names. Links stay links and come last, so no file is written through one."""
+    from lu_machinery.dispatcher import write_boundary
+
+    refusal = "commit_unreadable"
+    listing = write_boundary._plain_git(primary, "ls-tree", "-r", "-z", "--full-tree", head,
+                                        env=write_boundary._NO_LAZY_FETCH, refusal=refusal)
+    entries: list[tuple[bool, str, str]] = []
+    for record in filter(None, os.fsdecode(listing).split("\0")):
+        meta, _, name = record.partition("\t")
+        mode, kind, oid = meta.split()
+        parts = name.split("/")
+        if kind != "blob" or (len(parts) > 1 and parts[-1] not in site_deps.INSTALL_INPUTS):
+            continue
+        if any(part.lower() in {"", ".", "..", ".git"} for part in parts):
+            raise ValueError("the tree names a path outside itself")
+        entries.append((mode == "120000", name, oid))
+    entries.sort()
+    for (link, name, _), data in zip(
+            entries, write_boundary._cat_blobs(primary, [oid for *_, oid in entries], refusal), strict=True):
+        path = target / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if link:
+            path.symlink_to(os.fsdecode(data))
+        else:
+            path.write_bytes(data)
 
 
 def slice_cgroup(name: str) -> str:
@@ -1305,11 +1325,10 @@ def _sync_partial(fd: int, part: Path) -> int:
     return os.fstat(fd).st_size
 
 
-def _git(repository: Path, *args: str, timeout: float,
-         env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
+def _git(repository: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
     """Git with no inherited ``GIT_*`` redirection; a fixed argv list, no shell. A call past ``timeout`` may have
     changed the checkout, so it is ``NoAnswer``: main reads a lost reply, never a refusal."""
-    env = {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")}, **(env or {})}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             ["git", "--no-lazy-fetch", "-C", str(repository), *args], capture_output=True, check=False, env=env,

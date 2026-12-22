@@ -315,10 +315,54 @@ def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_pa
     assert reason(head, "read-only") == missing and hands_ssh._REASON.fullmatch(missing)
     assert reason(head, "workspace-write") is None
     assert reason(peer.head, "read-only") is None
+    # An interpreter outside the trusted installations: exec refuses it after placement.
+    venv = peer.primary / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("")
+    interpreter = tmp_path / "other/python"
+    interpreter.parent.mkdir()
+    shutil.copy2("/bin/sh", interpreter)
+    (venv / "bin/python").symlink_to(interpreter)
+    assert reason(head, "read-only") == "review_test_environment_unavailable"
     monkeypatch.setattr(hs, "_fetch_commits", lambda *_: "commit_missing")
     assert peer.host.check_can_run(ORIGIN, "0" * 40, "read-only") == "commit_missing"
     assert peer.call("can_run", origin_url="https://example.invalid/other.git", head=head, mode="read-only")[0] == {
         "ok": False, "code": "origin_unknown"}
+
+
+def test_the_peer_check_runs_no_filter_an_unreviewed_commit_names(peer, tmp_path):
+    """Defect class: reading an unreviewed commit runs a host command its ``.gitattributes`` picks, or writes
+    outside the probe through a link (#3162)."""
+    ran, outside, target = tmp_path / "ran", tmp_path / "outside", tmp_path / "export"
+    outside.mkdir()
+    target.mkdir()
+
+    def git(*args, data=None):
+        return subprocess.run(["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               *args], input=data, check=True, capture_output=True, timeout=60).stdout.strip()
+
+    git("config", "filter.host.smudge", f"touch {ran}; cat")
+    blob = {text: git("hash-object", "-w", "--stdin", data=text).decode()
+            for text in (b"* filter=host\n", b"{}\r\n", os.fsencode(outside))}
+    attributes, manifest, link = blob.values()
+
+    def commit(*rows):
+        # mktree takes the malformed trees a hostile client can push.
+        tree = git("mktree", data="".join(f"{row}\n" for row in rows).encode()).decode()
+        return git("commit-tree", tree, "-m", "unreviewed").decode()
+
+    inner = git("mktree", data=f"100644 blob {manifest}\tpackage.json\n".encode()).decode()
+    head = commit(f"100644 blob {attributes}\t.gitattributes", f"100644 blob {manifest}\tpackage.json",
+                  f"120000 blob {link}\tpackage-lock.json", f"040000 tree {inner}\tsite")
+    hs._export_manifests(peer.primary, head, target)
+    assert (target / "package.json").read_bytes() == (target / "site/package.json").read_bytes() == b"{}\r\n"
+    assert os.readlink(target / "package-lock.json") == str(outside) and not ran.exists()
+
+    both = commit(f"120000 blob {link}\tsite", f"040000 tree {inner}\tsite")
+    up = commit(f"040000 tree {inner}\t..")
+    for hostile in (both, up):
+        assert peer.host.check_can_run(ORIGIN, hostile, "workspace-write") == "commit_unreadable"
+    assert not list(outside.iterdir()) and not list((peer.root / "state/probes").iterdir())
 
 
 def test_placed_exec_names_registered_clone_as_product_root(

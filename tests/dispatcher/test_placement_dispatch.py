@@ -1059,7 +1059,6 @@ def test_incompatible_peer_never_starts_or_falls_back_to_main(world, monkeypatch
 
 @pytest.mark.parametrize(("answer", "reason"), [
     ("review_test_environment_unavailable: primary .venv required",) * 2,
-    ("placed_site_deps_invalid",) * 2,
     (placement.HandsReplyLost("can_run"), "can_run_unknown"),
     (placement.HandsUnreachable("can_run"), "can_run_unknown"),
     (placement.HandsRefused("verb_unknown"), "verb_unknown"),

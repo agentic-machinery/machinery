@@ -98,8 +98,8 @@ back to the peer, fix the named cause there: refresh the checkout and its `node_
 create the repository's `.venv`.
 
 The machinery test environment needs the uv version that `pyproject.toml` requires. The
-launcher tries the user's and the system's uv, then any uv on the unit's `PATH` that root owns
-and only root can write. A user copy of another version therefore does not hide a pinned one.
+launcher tries the user's and the system's uv, then any uv on the unit's `PATH` whose file and
+parent directories only root can write. A user copy of another version therefore does not hide a pinned one.
 
 A private repository places like a public one. The peer needs a checkout of the repository
 under `repositories` in its Hands settings, and it reports the origins it has. A peer

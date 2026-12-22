@@ -2169,9 +2169,10 @@ def _host_uvs(repository: Path, worktree: Path) -> list[Path]:
     """The host's uv installs, in the order to try them, never one a reviewed checkout supplies.
 
     The user and system install directories come first. ``PATH`` can hold a reviewed entry, so it adds only a uv
-    that root owns and nobody else can write: a host can pin the project's required version there while the user's
-    copy is another version (#3162).
+    that nobody but root can replace or redirect: the entry, the binary and every directory above both are root's.
+    A host can pin the project's required version there while the user's copy is another version (#3162).
     """
+    reviewed = [path.resolve(strict=True) for path in (repository, worktree)]
     fixed = [str(Path.home() / ".local/bin"), "/usr/local/bin", *os.defpath.split(os.pathsep)]
     found: list[Path] = []
     for directory in dict.fromkeys((*fixed, *os.environ.get("PATH", "").split(os.pathsep))):
@@ -2179,10 +2180,12 @@ def _host_uvs(repository: Path, worktree: Path) -> list[Path]:
         if binary is None:
             continue
         uv = Path(binary).resolve(strict=True)
-        info = uv.stat()
-        if directory not in fixed and (info.st_uid != 0 or info.st_mode & 0o022):
-            continue
-        if any(uv.is_relative_to(path) for path in (repository, worktree)):
+        if directory not in fixed:
+            entry = Path(directory).resolve(strict=True)
+            owned = [path.stat() for path in {entry, *entry.parents, uv, *uv.parents}]
+            if any(info.st_uid != 0 or info.st_mode & 0o022 for info in owned):
+                continue
+        if any(uv.is_relative_to(path) for path in reviewed):
             raise Refused("review_test_environment_unavailable: trusted uv required")
         if uv not in found:
             found.append(uv)
