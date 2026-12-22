@@ -305,27 +305,75 @@ def test_settlement_closes_only_merged_delivery_after_worktree_disposition(
     assert (waited["status"], waited["error"]) == ("done", None)
 
 
-def test_success_without_terminal_report_refused_before_reap(sandbox):
-    result = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--mode", "read-only",
-                         "--prompt", "omit change report")
-    record = sandbox.settle(result.stdout.splitlines(), expected=1)
-    assert record["status"] == "failed"
-    assert record["error"] == change_report.MISSING
+@pytest.mark.parametrize("model,mode,line", [
+    ("echo", "read-only", None), ("pushed", "workspace-write", None),
+    ("echo", "read-only", "changes: none"), ("pushed", "workspace-write", 'changes: {"files":["/private"]}'),
+])
+def test_bad_change_report_never_fails_a_verified_deliverable(sandbox, model, mode, line):
+    """Defect class: a sealed reply or a pushed commit was recorded as failed only for its closing changes line."""
+    # The stub adds its valid report last, so a body that already holds a changes line makes the report invalid.
+    prompt = "omit change report" if line is None else "literal reply\n" + line
+    result = sandbox.cli("dispatch", "--agent", "sol", "--model", model, "--mode", mode, "--prompt", prompt)
+    record = sandbox.settle(result.stdout.splitlines())
+    assert (record["status"], record["error"]) == ("done", None)
+    assert record["changes_report_warning"] == change_report.MISSING
     assert record["change_audit"]["reported"] is None
+    assert Path(record["result_file"]).read_text().startswith(prompt)
+    if mode == "workspace-write":
+        assert record["push_state"] == "pushed"
 
 
-@pytest.mark.parametrize("line", [
+BAD_REPORTS = [
     "none", '"none"\nmore', '{"files":[]}', '{"files":[],"outside":[]}', '{"files":["../x"],"outside":[]}',
     '{"files":["a"],"outside":["/private"]}', '{"files":["a"],"outside":[],"outside":[]}',
     '"none"\nchanges: "none"',
-])
-def test_malformed_report_cannot_be_rescued_by_late_merge(line):
-    row = {"task_id": "audit", "status": "failed", "error": "initial", "merged_delivery_recheck_until": "future"}
+]
+
+
+@pytest.mark.parametrize("line", BAD_REPORTS)
+@pytest.mark.parametrize("status", ["failed", "no_deliverable"])
+def test_merged_pull_request_is_done_whatever_the_change_report(checkout, status, line):
+    """Defect class: a bad report closed the merged recheck, so work that merged after exit stayed failed."""
+    root, _, _ = checkout
+    row = dict(task(root), status=status, error="work_not_pushed_or_unknown", merged_delivery_recheck_until="future")
     change_report.extract(row, "result\nchanges: " + line)
-    row["change_audit"] = {"reported": row["changes_report"]}
-    worker._answer_merged_refusal(row, {"paths": []})
-    assert row["status"] == "failed"
-    assert row["error"] == change_report.MISSING
+    change_audit.settle(row, root, placed=False)
+    assert "changes_report_warning" not in row  # nothing delivered yet: the refusal is the record's story
+    merged = {"repo": "owner/repo", "number": 7, "merge_sha": "c" * 40, "paths": ["old"]}
+    worker._record_delivery(row, merged)
+    worker._answer_merged_refusal(row, merged)
+    assert (row["status"], row["error"], row["delivery_merge_sha"]) == ("done", None, "c" * 40)
+    assert row["changes_report_warning"] == change_report.MISSING
+
+
+def test_report_without_a_reply_is_not_a_read_only_deliverable():
+    """Defect class: once a bad report no longer fails a task, a reply holding only that line would count as done."""
+    row = {"mode": "read-only"}
+    assert change_report.extract(row, 'changes: "none"') == ""
+    row = {"mode": "workspace-write"}  # its commit is the deliverable, so its reply is kept
+    assert change_report.extract(row, 'changes: "none"') == 'changes: "none"'
+
+
+@pytest.mark.parametrize("changes", [
+    "", ',"changes":null', ',"changes":"no"', ',"changes":{"files":["a"]}', ',"changes":{"files":["a"],"outside":[NaN]}',
+    ',"changes":{"files":["a"],"outside":[],"outside":[]}',
+])
+def test_bad_structured_change_report_keeps_the_payload(changes):
+    """Defect class: a bad sibling report left the envelope in place, and the payload then failed its own schema."""
+    row = {}
+    assert json.loads(change_report.extract(row, '{"payload":{"answer":"yes"}' + changes + "}", structured=True)) == {"answer": "yes"}
+    assert row["changes_report"] is None
+
+
+@pytest.mark.parametrize("text", [
+    '{"payload":{"a":1,"a":2},"changes":"none"}', '{"payload":1,"payload":2,"changes":"none"}',
+    '{"payload":1,"kind":"x"}', '{"answer":"yes"}',
+])
+def test_ambiguous_structured_payload_is_never_unwrapped(text):
+    """Defect class: tolerance for a bad report silently picks one of two payloads or unwraps the caller's object."""
+    row = {}
+    assert change_report.extract(row, text, structured=True) == text
+    assert row["changes_report"] is None
 
 
 def test_transport_does_not_redirect_payload_references_or_change_caller_schema():
@@ -536,7 +584,8 @@ def test_verified_agy_canary_does_not_create_spurious_coverage_gap(checkout):
 def test_late_merge_never_creates_a_declaration_for_a_missing_audit():
     record = {"task_id": "audit", "status": "failed", "merged_delivery_recheck_until": "future"}
     worker._answer_merged_refusal(record, {"paths": []})
-    assert (record["status"], record["error"]) == ("failed", change_report.MISSING)
+    assert (record["status"], record["changes_report_warning"]) == ("done", change_report.MISSING)
+    assert "change_audit" not in record
 
 
 def test_absent_probe_cannot_hide_observed_changes_or_claim_complete_coverage(checkout, monkeypatch):

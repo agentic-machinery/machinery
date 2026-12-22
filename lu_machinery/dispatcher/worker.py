@@ -3585,9 +3585,6 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     if "orchestrator" in record and run.imported_output(n, placement.COMMITS_BLOB) is not None:
         run.fail("orchestrator_product_write")
         return
-    if record.get("changes_report") is None:
-        run.fail(change_report.MISSING)
-        return
     store.replace(record, store.record_path(spec.task_id), require_existing=True)
     if "orchestrator" not in record and spec.mode == "workspace-write":
         if run.imported_output(n, placement.COMMITS_BLOB) is None:
