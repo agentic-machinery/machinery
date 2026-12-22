@@ -548,18 +548,13 @@ def test_shared_commit_without_eligible_outsider_names_refusal(repo, tasks, goog
         assert reason == "mixed-family review cannot partition a commit authored by both families"
 
 
-def test_recorder_holds_a_below_critical_reviewer_to_the_recorded_risk(repo, tasks, monkeypatch, tmp_path):
+@pytest.mark.parametrize("risk", ["medium", "critical"])
+def test_recorder_refuses_a_retired_reviewer_at_every_recorded_risk(repo, tasks, monkeypatch, tmp_path, risk):
+    """#2643 defect class: a retired model's verdict is recorded at a risk its old seat covered."""
     repo.commit(SOL)
     repo.publish()
-    # Sonnet reviews this branch at medium but not at the recorded critical risk.
-    assert (
-        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-sonnet-5-5", review_risk="medium")[
-            "verdict"
-        ]
-        == "APPROVED"
-    )
-    with pytest.raises(recorder.RecordError, match="not qualified"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-sonnet-5-5", review_risk="critical")
+    with pytest.raises(recorder.RecordError, match=r"retired|not qualified"):
+        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-sonnet-5-5", review_risk=risk)
 
 
 # --- 3. incoming-family exclusion ----------------------------------------------------------------
@@ -1247,7 +1242,7 @@ def test_verified_dependabot_branch_is_attributed_reviewed_and_recorded_without_
         )
         assert again["comment"] == "existing" and len(posted) == 1
     # The risk floor and qualification still apply to a bot-authored head.
-    with pytest.raises(recorder.RecordError, match="not qualified"):
+    with pytest.raises(recorder.RecordError, match=r"retired|not qualified"):
         record_verdict(
             monkeypatch,
             tmp_path,

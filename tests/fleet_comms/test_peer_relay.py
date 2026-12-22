@@ -802,7 +802,7 @@ def _coordinator_requests():
             "turn-dispatch",
             {
                 "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
-                "idempotency_key": "k-auth", "agent": "claude", "model": "claude-sonnet-5-5",
+                "idempotency_key": "k-auth", "agent": "claude", "model": "claude-opus-5-5",
                 "mode": "read-only",
             },
             b"Do bounded recon",
@@ -1006,7 +1006,7 @@ def test_coordinator_turn_dispatch_idempotent_across_ssh_drops_and_lock_free(tas
     req1 = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
         "idempotency_key": "k-drop-after-commit", "agent": "claude",
-        "model": "claude-sonnet-5-5", "mode": "read-only",
+        "model": "claude-opus-5-5", "mode": "read-only",
     }
     # First call succeeds (peer misses reply due to SSH drop).
     code1, out1, _ = serve(json.dumps(req1), b"Research task 1")
@@ -1082,7 +1082,7 @@ def test_coordinator_turn_dispatch_forbids_unsafe_args(tasks, tmp_path, mutation
     req = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
         "idempotency_key": "k-unsafe", "agent": "claude",
-        "model": "claude-sonnet-5-5", "mode": "read-only",
+        "model": "claude-opus-5-5", "mode": "read-only",
         **mutation,
     }
     tasks_root = tmp_path / "tasks"
@@ -1131,7 +1131,7 @@ def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tas
         req = {
             "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
             "idempotency_key": f"k-child-{idx}", "agent": "claude",
-            "model": "claude-sonnet-5-5", "mode": "read-only",
+            "model": "claude-opus-5-5", "mode": "read-only",
         }
         code, out, _ = serve(json.dumps(req), f"brief {idx}".encode())
         assert code == EXIT_OK, out
@@ -1143,12 +1143,28 @@ def test_coordinator_turn_dispatch_enforces_configured_max_children_per_turn(tas
     req8 = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
         "idempotency_key": "k-child-8", "agent": "claude",
-        "model": "claude-sonnet-5-5", "mode": "read-only",
+        "model": "claude-opus-5-5", "mode": "read-only",
     }
     code8, out8, _ = serve(json.dumps(req8), b"brief 8")
     assert (code8, json.loads(out8)) == (EXIT_ERROR, {"error": "turn_child_cap", "content_included": False})
     assert launched == 3
     assert _dir_snapshot(tasks_root) == before
+
+
+@pytest.mark.usefixtures("plane")
+def test_direct_turn_dispatch_cannot_drop_the_shadow_label_or_override_the_pin(monkeypatch):
+    calls = []
+
+    def forward(verb, fields, body, **kwargs):
+        calls.append((verb, fields))
+        return EXIT_OK
+
+    monkeypatch.setattr(peer_relay, "coordinator_forward", forward)
+    assert main(["coordinator-relay", "turn-dispatch", "--idempotency-key", "job",
+                 "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only",
+                 "--prompt", "fixture", "--job-kind", "advice"]) == EXIT_OK
+    assert calls == [("turn-dispatch", {"agent": "codex", "model": "gpt-6.2-sol", "mode": "read-only",
+                                        "idempotency_key": "job", "job_kind": "advice"})]
 
 
 def test_coordinator_turn_wait_rejects_timeouts_above_15_seconds(tasks, ssh, tmp_path, monkeypatch, capsys):
@@ -1484,7 +1500,7 @@ def test_coordinator_turn_dispatch_does_not_promote_admission_hold_or_setup_refu
     req_hold = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
         "idempotency_key": "k-hold-race", "agent": "claude",
-        "model": "claude-sonnet-5-5", "mode": "read-only",
+        "model": "claude-opus-5-5", "mode": "read-only",
     }
     retry_results: list[tuple[int, dict]] = []
     phase = {"mode": "hold_then_discard"}
@@ -1672,7 +1688,7 @@ def test_coordinator_turn_dispatch_splits_review_cap_from_write_cap(tasks, tmp_p
             req = {
                 "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
                 "idempotency_key": f"k-{key_suffix}-{dry_run}", "agent": "claude",
-                "model": "claude-sonnet-5-5", "dry_run": dry_run, **fields,
+                "model": "claude-opus-5-5", "dry_run": dry_run, **fields,
             }
             code, out, _ = serve(json.dumps(req), b"brief")
             assert (code, json.loads(out)) == (EXIT_ERROR, {"error": "turn_child_cap", "content_included": False})
@@ -1681,7 +1697,7 @@ def test_coordinator_turn_dispatch_splits_review_cap_from_write_cap(tasks, tmp_p
     # Verified read-only review dry-run succeeds while all 4 write-worker slots are busy.
     review_base = {
         "verb": "turn-dispatch", "task": COORD_TASK, "nonce": COORD_NONCE,
-        "agent": "claude", "model": "claude-sonnet-5-5", "mode": "read-only",
+        "agent": "claude", "model": "claude-opus-5-5", "mode": "read-only",
         "pr": 42, "review_profile": "code", "require_review_verdict": True,
     }
     code_dry, out_dry, _ = serve(
@@ -1708,8 +1724,9 @@ def test_coordinator_turn_dispatch_splits_review_cap_from_write_cap(tasks, tmp_p
         )
     assert len(launched) == 3
 
-    # Replay of an already-dispatched review key still succeeds at the review cap.
-    code_rep, out_rep, _ = serve(json.dumps({**review_base, "idempotency_key": "k-rev-1"}), b"Review #1")
+    # A shadow label on replay cannot spend a second slot or invalidate the original request.
+    replay = {**review_base, "idempotency_key": "k-rev-1", "job_kind": "code_review"}
+    code_rep, out_rep, _ = serve(json.dumps(replay), b"Review #1")
     rep = json.loads(out_rep)
     assert code_rep == EXIT_OK and rep["replayed"] is True and rep["task_id"] == launched[0][0]
 
@@ -1741,6 +1758,7 @@ def test_placed_b_turn_cli_dispatch_and_wait_use_main_child_ledger(tasks, ssh, m
     def launch(args):
         assert ownership.PLACED_WORKTREE_ENV not in os.environ
         assert args.repo == "public" and args.prompt == "fixture"
+        assert args.job_kind == ("code_review" if review else "hard_code")
         assert args.mode == ("read-only" if review else "workspace-write")
         assert bool(args.require_review_verdict) == review
         tasks(args.task_id, server=None, run_nonce=CHILD_NONCE, parent_task_id=COORD_TASK, parent_run_nonce=COORD_NONCE)
@@ -1749,7 +1767,8 @@ def test_placed_b_turn_cli_dispatch_and_wait_use_main_child_ledger(tasks, ssh, m
 
     monkeypatch.setattr(cli, "_dispatch", launch)
     args = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--repo", "public",
-            "--prompt", "fixture", "--task-id", "child-b", "--worktree"]
+            "--prompt", "fixture", "--task-id", "child-b", "--worktree",
+            "--job-kind", "code_review" if review else "hard_code"]
     args += (["--mode", "read-only", "--require-review-verdict", "--pr", "17", "--branch", "feature",
               "--pinned-head", "c" * 40, "--review-profile", "infra", "--risk", "critical"]
              if review else ["--mode", "workspace-write", "--owned-path", "example.py"])

@@ -202,6 +202,11 @@ def build_parser() -> argparse.ArgumentParser:
             dispatch.add_argument(f"--{flag}", default=default, help=help_text, type=_no_non_finite)
         else:
             dispatch.add_argument(f"--{flag}", default=default, required=flag in {"agent", "model"}, help=help_text)
+    dispatch.add_argument(
+        "--job-kind", default=argparse.SUPPRESS, metavar="KIND",
+        help="Label the shadow comparison only, e.g. hard_code (default: infer from task metadata). "
+             "Still supply --agent and --model. See config/job_routing.yaml.",
+    )
     # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
     dispatch.add_argument(
         "--model-reason", default=argparse.SUPPRESS, metavar="TEXT",
@@ -855,7 +860,9 @@ def _dispatch(args) -> int:
     trace = emit.mint_trace()
     # Keep runtime telemetry out of args, which is hashed by the advisory binding.
     refusal_context: dict = {**trace, "requested_at": store.now()}
-    record_refusal = functools.partial(admission.record_refusal, trace=refusal_context)
+    # Never include this label in a TaskSpec, an advisory digest or the pacing decision.
+    observation = {"kind": vars(args).pop("job_kind", None), "mode": args.mode}
+    record_refusal = functools.partial(admission.record_refusal, trace=refusal_context, observation=observation)
     aliases_map = _agent_aliases()
     with record_refusal(args, aliases_map.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
@@ -1484,6 +1491,8 @@ def _dispatch(args) -> int:
                 )
     if args.pinned_head and not re.fullmatch(r"[0-9a-fA-F]{40}", args.pinned_head):
         raise ValueError("pinned head must be a full commit SHA")
+    with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+        helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
     takeover_base = None
     if placed:
         from lu_machinery.dispatcher import agy_sandbox
@@ -1643,9 +1652,9 @@ def _dispatch(args) -> int:
                   args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
                   args.subject_family))
     # A read-only review resolves its subjects from owned paths, and a bounded or advisory task has them sealed
-    # by its envelope; any other read-only task cannot write them, so owned paths there mean the mode was
+    # by its envelope or helper admission; any other read-only task cannot write them, so owned paths there mean the mode was
     # forgotten (#12141).
-    if args.mode == "read-only" and args.owned_path and not (review or binding or advisory_fields):
+    if args.mode == "read-only" and args.owned_path and not (review or binding or advisory_fields or helper_admitted):
         raise ValueError("--owned-path on a read-only task that is not a review: a task that writes needs "
                          "--mode workspace-write; owned paths on a read-only task only name a review's subjects")
     if args.subject_seat or args.subject_family or (args.mode == "read-only" and args.owned_path):
@@ -1790,7 +1799,7 @@ def _dispatch(args) -> int:
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn,
                 placement_decision=placement_decision, peer_limit=peer_limit,
-                review=read_only_review,
+                review=read_only_review, observation=observation,
             ))
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
@@ -1891,6 +1900,7 @@ def _dispatch(args) -> int:
             record["pool_shadow"] = (
                 prefetched_shadow if prefetched_shadow is not None else pool_selector.shadow_decision(record)
             )
+            store.observe_job(record, observation)
             if agent == "muse":
                 record["requested_contributor_mode"] = args.contributor_mode or "off"
                 record["contributor_mode"] = "off"
@@ -2111,6 +2121,9 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     allowed = {*option_fields, "command", "repo", "pr", "branch", "pinned_head", "agent", "model", "effort",
                "task_id", "review_profile", "risk", "review_author_model", "mode", "worktree",
                "require_review_verdict", "review_mode", "prompt", "prompt_file"}
+    if hasattr(args, "job_kind"):
+        fields["job_kind"] = args.job_kind
+        allowed.add("job_kind")
     defaults = vars(build_parser().parse_args(["dispatch", "--agent", args.agent, "--model", args.model]))
     if (args.mode != "read-only" or not args.require_review_verdict or args.worktree not in (None, "")
             or args.review_mode not in (None, "cross_family") or not all((args.pr, args.repo, args.branch, args.pinned_head))

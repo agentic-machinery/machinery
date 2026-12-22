@@ -1028,8 +1028,8 @@ def test_agy_usage_keeps_only_known_non_negative_integer_counters():
 
 @pytest.mark.parametrize(("model", "attested"), [
     ("gemini-3.8-flash-high", "unrecognized"),
-    ("claude-sonnet-5-5-high", "claude-sonnet-5-5-high"),
-    ("claude-sonnet-5-5", "claude-sonnet-5-5"),
+    ("claude-opus-5-5-high", "claude-opus-5-5-high"),
+    ("claude-sonnet-5-5-high", "unrecognized"),
     ("gpt-6.1-sol", "unrecognized"),
     ("gemini-9-forged", "unrecognized"),
 ])

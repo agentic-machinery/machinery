@@ -1,17 +1,14 @@
 # Claude through the AGY worker route
 
-The adapter accepts `claude-sonnet-5-5-high` and `claude-opus-5-5-high` for
+The adapter accepts `claude-opus-5-5-high` for
 normal implementation dispatches in verified dispatch worktrees. The display
-strings `Claude Sonnet 5.5 (High)` and `Claude Opus 5.5 (High)` resolve to
-those same slugs. Bare, low, medium and unknown Claude names are refused
+string `Claude Opus 5.5 (High)` resolves to that same slug. Sonnet 5.5 is retired:
+its slug and label are refused, and recorded runs keep their identity (#2643). Bare, low, medium and unknown Claude names are refused
 before provider execution. Retired Thinking labels keep their retirement
 refusal. A pinned Claude variant cannot use a substitute route or AGY's
 Gemini default.
 
-Existing model roles apply. Sonnet cannot implement security-sensitive work;
-the adapter checks declared owned paths with the existing security-path
-classifier and refuses an explicitly critical worker packet. Opus retains
-its existing allowed roles. Dispatch and runner worktree checks, startup
+Existing model roles apply; Opus retains its existing allowed roles. Dispatch and runner worktree checks, startup
 hooks and the shell-output guard remain required.
 
 Worker invocations use the established AGY worker permissions. Review

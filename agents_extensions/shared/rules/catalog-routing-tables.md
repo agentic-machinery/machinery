@@ -47,8 +47,6 @@ Rank follows the catalog; entries at the same rank are peers.
 | medium | 1 | gemini-4-neon-high | gemini-4-neon |
 | medium | 1 | gemini-4-neon-high-b | gemini-4-neon |
 | medium | 1 | grok-4.7-native | grok-4.7 |
-| medium | 2 | claude-sonnet-5-5 | claude-sonnet-5-5 |
-| medium | 2 | claude-sonnet-5-5-agy | claude-sonnet-5-5 |
 | low | 1 | openai_frontier_b | gpt-6.2-sol |
 | low | 1 | openai_frontier | gpt-6.2-sol |
 | low | 1 | claude-opus-5-5 | claude-opus-5-5 |
@@ -56,5 +54,3 @@ Rank follows the catalog; entries at the same rank are peers.
 | low | 1 | gemini-4-neon-high | gemini-4-neon |
 | low | 1 | gemini-4-neon-high-b | gemini-4-neon |
 | low | 1 | grok-4.7-native | grok-4.7 |
-| low | 2 | claude-sonnet-5-5 | claude-sonnet-5-5 |
-| low | 2 | claude-sonnet-5-5-agy | claude-sonnet-5-5 |

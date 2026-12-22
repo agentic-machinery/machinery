@@ -33,7 +33,6 @@ def raw_catalog():
         ("xai_reviewer", "grok-99"),
         ("bounded_worker", "gpt-99-luna"),
         ("google_bounded", "gemini-99-flash-high"),
-        ("anthropic_practical", "claude-sonnet-99"),
         ("local_reviewer", "glm-99"),
         ("cursor_coder", "composer-99"),
         ("volume_reviewer", "poolside/laguna-s-99"),

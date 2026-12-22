@@ -7,7 +7,9 @@ check, never a deletion.
 
 ```bash
 "$PY" -m lu_machinery.dispatch dispatch --agent claude --model claude-haiku-5-5 --effort high \
-  --mode read-only --repo <repo> --task-id <run>-cls-<nn> --prompt-file brief-<nn>.md \
+  --mode read-only --research-task-family mechanical_classification --research-role classification \
+  --owned-path <each test file in the batch> --verify-command '<schema check>' \
+  --repo <repo> --task-id <run>-cls-<nn> --prompt-file brief-<nn>.md \
   --output-schema schema.json --task-card '#<card>' --hard-timeout 2700
 ```
 

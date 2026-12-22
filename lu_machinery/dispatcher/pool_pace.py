@@ -89,6 +89,39 @@ def _routes(agent: str, budget: Mapping[str, Any]) -> dict[str, list[tuple[str, 
     return routes
 
 
+def is_current(budget: Mapping[str, Any] | None, now: datetime) -> bool:
+    """Whether the routing-budget snapshot is readable and recent enough to rank by."""
+    generated = _moment(budget.get("generated_at")) if budget is not None else None
+    return generated is not None and 0 <= (now - generated).total_seconds() <= MAX_BUDGET_AGE_S
+
+
+def subscription_rows(agent: str, budget: Mapping[str, Any] | None, now: datetime) -> dict[str, Mapping[str, Any]]:
+    """Keep negative and unknown verdicts for exclusion. Only trust rows from a current snapshot."""
+    if budget is None or not is_current(budget, now):
+        return {}
+    return {label: row for label, pools in (_routes(agent, budget) or {}).items()
+            for kind, _pool, row in pools if kind == "subscription"}
+
+
+def funded(row: Mapping[str, Any]) -> bool:
+    """Only a measured, spendable credit balance qualifies for the trial preference."""
+    return (row.get("spend_down") is True and row.get("status") == "cool" and row.get("stale") is not True
+            and row.get("spend_allowed") is not False and (_number(row.get("credit_balance")) or 0) > 0)
+
+
+def measured_deficit(row: Mapping[str, Any] | None) -> float | None:
+    """Required burn minus measured burn (%/h): positive is behind pace. ``None`` when either is unknown.
+
+    Unlike ``pace_deficit_pct_per_hour`` it also exists for a ``spend_down`` pool, whose published deficit is null.
+    """
+    if not row or row.get("status") != "cool" or row.get("stale") is True:
+        return None
+    required, burn = (_number(row.get(f"{name}_pct_per_hour")) for name in ("required_burn", "burn"))
+    if required is None or burn is None:
+        return _number(row.get("pace_deficit_pct_per_hour")) if "burn_pct_per_hour" not in row else None
+    return _number(required - burn)
+
+
 def _pool_inputs(row: Mapping[str, Any]) -> dict[str, Any]:
     return {field: row.get(field) for field in _POOL_FIELDS if field in row}
 

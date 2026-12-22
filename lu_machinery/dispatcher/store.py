@@ -559,11 +559,27 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
             if not isinstance(record.get("turn_lease_held_at"), str):
                 record["turn_lease_held_at"] = now()
             record.setdefault("turn_lease_released_at", None)
+        already_terminal = current is not None and current.get("status") in TERMINAL
         same_status = current is not None and current.get("status") == record.get("status")
-        _write_atomic(path, record, exclusive, emit_settlement=not (settlement_retry and same_status))
+        _write_atomic(path, record, exclusive, emit_settlement=not (settlement_retry and same_status),
+                      export_otlp=not already_terminal)
 
 
-def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement: bool = True) -> None:
+def _bounded_with_shadow(record: dict) -> str:
+    """Drop candidate details, then the comparison, before a launch or settlement could exceed the limit."""
+    while True:
+        try:
+            return bounded_record_json(record, trailing_newline=True)
+        except OversizedTaskRecord:
+            if "job_shadow" not in record:
+                raise
+            shadow = record.pop("job_shadow")
+            if isinstance(shadow, dict) and "candidates" in shadow:
+                record["job_shadow"] = {key: value for key, value in shadow.items() if key != "candidates"}
+
+
+def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement: bool = True,
+                  export_otlp: bool = True) -> None:
     # A PID transfers the slot to the supervisor. Every terminal path releases it. The hold's admit time outlives
     # it as the record's admitted_at, whichever writer releases it (a healed orphan hold settles itself).
     if record.get("pid") is not None or record.get("status") not in ACTIVE:
@@ -571,7 +587,7 @@ def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement:
             record["admitted_at"] = admitted
         record.pop(_ADMISSION_HOLD, None)
     try:
-        text = bounded_record_json(record, trailing_newline=True)
+        text = _bounded_with_shadow(record)
     except NonFiniteRecordValue as exc:
         raise TaskRecordNonFinite(exc) from exc
     except OversizedTaskRecord as exc:
@@ -597,10 +613,10 @@ def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement:
             pace_ledger.settle(path.parent, record)
         _record_summary_row(path, record, version)
         if emit_settlement:
-            _record_settlement_event(path, record)
+            _record_settlement_event(path, record, export_otlp=export_otlp)
 
 
-def _record_settlement_event(path: Path, record: dict) -> None:
+def _record_settlement_event(path: Path, record: dict, *, export_otlp: bool = True) -> None:
     """Append the settled record's ``telemetry-event.v2`` settlement event beside its task store; never raises.
 
     Ordinary terminal writes re-emit it so later supervisor evidence reaches readers. The hourly retry
@@ -611,7 +627,11 @@ def _record_settlement_event(path: Path, record: dict) -> None:
     try:
         from lu_machinery.telemetry import emit
 
-        emit.emit_settlement(record, path.parent.parent)
+        if export_otlp:
+            emit.emit_settlement(record, path.parent.parent)
+        else:
+            with emit.without_otlp_export():
+                emit.emit_settlement(record, path.parent.parent)
     except Exception as exc:
         logging.getLogger(__name__).warning("telemetry settlement event not written: %s", type(exc).__name__)
 
@@ -832,6 +852,36 @@ def _format_refusal_error(reason: StartRefusal, detail: str | None) -> str:
     return message
 
 
+def observe_job(record: dict, observation: dict, *, refused: dict | None = None) -> None:
+    """Isolate telemetry failures from both the launch and the original refusal."""
+    # Keep a usable receipt even if the optional observer or its data cannot be loaded.
+    fallback = {"schema": "job-shadow.v1", "shadow_only": True, "reason": "shadow_unavailable",
+                "actual_model": record.get("model") if refused is None else None,
+                "actual_pool": record.get("credit_pool") if refused is None else None,
+                "model": None, "pool": None, "match": None}
+    record["job_shadow"] = fallback
+    with suppress(Exception):
+        from lu_machinery.dispatcher import job_routing
+
+        # No mutable launch options or scope cross the observation boundary.
+        source = record if refused is None else {**refused, **record, "mode": observation["mode"]}
+        fields = ("agent", "model", "mode", "repo", "claude_account", "codex_account", "agy_account",
+                  "research_role", "research_task_family", "review_profile", "review_author_model", "pr",
+                  "review_risk", "review_mode", "require_review_verdict", "language_lane", "advisory_role")
+        task: dict[str, Any] = {key: source.get(key) for key in fields}
+        task["owned_paths"] = tuple(source.get("owned_paths") or source.get("owned_path") or ())
+        if source.get("orchestrator"):
+            task["orchestrator"] = True
+        if source.get("review_attempt"):
+            task["require_review_verdict"] = True
+        task["credit_pool"] = source.get("credit_pool") or (record.get("admission") or {}).get("pacing", {}).get("pool")
+        if refused is None:
+            fallback["actual_pool"] = task["credit_pool"]
+        receipt = job_routing.shadow(task, observation["kind"], observation.get("budget"), refused=refused is not None)
+        record_json(receipt)  # malformed or non-finite readings must never break publication
+        record["job_shadow"] = receipt
+
+
 def record_admission_refusal(
     requested_task_id: str | None,
     agent: str,
@@ -843,6 +893,7 @@ def record_admission_refusal(
     refusal_reason: RefusalReason | None = None,
     admission: dict | None = None,
     trace: dict | None = None,
+    observation: dict | None = None,
 ) -> None:
     """Record the refusal without consuming the requested id or losing an attributed worktree.
 
@@ -874,6 +925,8 @@ def record_admission_refusal(
         record["admission"] = admission
     elif hold is not None and isinstance(hold.get("admission"), dict):
         record["admission"] = hold["admission"]
+    if observation is not None:
+        observe_job(record, observation, refused=metadata)
     if hold is not None:
         task_id = hold["task_id"]
         path = record_path(task_id)
@@ -1106,7 +1159,7 @@ def publish_failed_record(record: dict, path: Path) -> None:
                 raise TaskRecordError("TASK_RECORD_REPLACED: run nonce mismatch")
             error = clear_non_finite_fields(record)
             try:
-                bounded_record_json(record, trailing_newline=True)
+                _bounded_with_shadow(record)
             except OversizedTaskRecord as exc:
                 if exc.field in {"task_id", "run_nonce", "schema_version", "status"}:
                     raise TaskRecordTooLarge(exc) from exc
@@ -1116,9 +1169,10 @@ def publish_failed_record(record: dict, path: Path) -> None:
                           error=error or "TASK_RECORD_DAMAGED", finished_at=now())
             if record.get("worktree_disposition") != "removed":
                 record.update(worktree_disposition="retained", worktree_disposition_reason="task_record_damaged")
+            already_terminal = isinstance(current, dict) and current.get("status") in TERMINAL
             while True:
                 try:
-                    _write_atomic(path, record, exclusive=False)
+                    _write_atomic(path, record, exclusive=False, export_otlp=not already_terminal)
                     break
                 except TaskRecordTooLarge as exc:
                     # The supervisor uses these fields to identify the run and decide whether reaping is safe.
