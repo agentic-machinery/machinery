@@ -28,11 +28,10 @@ from lu_machinery.dispatcher.placement import PlacementConfiguration
 from lu_machinery.fleet.pr_identity import ACTIVE_TASK_STATUSES
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
 from lu_machinery.fleet_comms.paths import default_plane_root
-from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.orchestration import merge_queue_keeper, pr_ownership
 from lu_machinery.orchestration.fleet_repos import load_fleet_repos, resolve_active_fleet_repo
-from lu_machinery.orchestration.stalled_work import MAX_AGE_DAYS, owner_lanes
+from lu_machinery.orchestration.stalled_work import MAX_AGE_DAYS, REVIEW_STATUS_FIELD, owner_lanes, review_status
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats, locate_task_record, read_task_record
 from lu_machinery.release_cut import BUMP_TITLE
 from lu_machinery.signals.types import DetectorOutput, ReadingStatus, SignalReading, SignalSpec
@@ -45,7 +44,7 @@ _OPEN_PRS = (
     "pullRequests(states: OPEN, first: 100) { totalCount nodes { number title isDraft headRefName headRefOid"
     " labels(first: 20) { totalCount nodes { name } } mergeQueueEntry { state }"
     " commits(last: 1) { nodes { commit { statusCheckRollup { state }"
-    f' status {{ context(name: "{DEFAULT_STATUS_CONTEXT}") {{ state }} }} }} }} }} }} }}'
+    f" {REVIEW_STATUS_FIELD} }} }} }} }} }}"
 )
 _LATEST_RELEASE = (
     "latestRelease { tagName releaseAssets(first: 20) { nodes { name digest } }"
@@ -140,8 +139,7 @@ def _branch_record(tasks_dir: Path, node: Mapping[str, Any]) -> Mapping[str, Any
 def _states(node: Mapping[str, Any]) -> tuple[str | None, str | None]:
     """The head commit's CI state and recorded review state."""
     commit = node["commits"]["nodes"][0]["commit"]
-    rollup, status = commit["statusCheckRollup"] or {}, commit["status"] or {}
-    return rollup.get("state"), (status.get("context") or {}).get("state")
+    return (commit["statusCheckRollup"] or {}).get("state"), review_status(commit)
 
 
 def _waiting(slug: str, node: Mapping[str, Any], record: Mapping[str, Any] | None, custody: Mapping[str, Any]) -> bool:
