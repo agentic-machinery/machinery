@@ -23,8 +23,8 @@ for arg in "$@"; do
     --) break ;;
     --force) launcher_error "CTO launchers reject --force; run --help."; exit 2 ;;
     -h|--help)
-      printf 'CTO defaults (these replace the generic driver defaults below): --epic epics --effort high;\n'
-      printf '  --model comes from the cto lane in config/driver_lanes.json unless --model is given.\n'
+      printf 'CTO defaults (these replace the generic driver defaults below): --epic epics;\n'
+      printf '  --model and --effort come from the cto lane in config/driver_lanes.json unless given.\n'
       printf '  --force is refused. Runs only from the CTO workspace named by LC_WORKSPACE_ROOT.\n'
       printf '  Verifies deployed workspace policy before launch. Use agent_deploy --workspace for setup, upgrades or recovery.\n'
       ;;
@@ -35,5 +35,4 @@ done
 # the launcher refuse any other caller lane before side effects (#12553).
 LC_WRAPPER_FIXED_EPIC=epics
 LC_WRAPPER_LAUNCHER_ARGS=(--epic "$LC_WRAPPER_FIXED_EPIC")
-LAUNCHER_EFFORT="${LAUNCHER_EFFORT:-high}" \
 launcher_main claude driver "$@"

@@ -115,6 +115,10 @@ def cmd_hydrate(args: argparse.Namespace) -> int:
 def cmd_score(args: argparse.Namespace) -> int:
     """Score shared canary, then route PASS and FAIL-HANDOFF through their paths."""
     args.db_handoff = True
+    if args.model is None:
+        from lu_machinery.review.model_catalog import configured_seat
+
+        args.model = configured_seat("gemini")[0]
     score_rc = _gl.cmd_score(args)
     if score_rc == 0:
         hydrate_rc = cmd_hydrate(args)
@@ -214,8 +218,8 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--answers", required=True, help="JSON object mapping anchor IDs to recalled answers.")
     score.add_argument("--context-tokens", type=int, default=0, help="Observed context tokens. Default: 0 (unknown).")
     score.add_argument(
-        "--model", default="gemini-4-hydrogen-medium",
-        help="Model recorded in the score log. Default: %(default)s.",
+        "--model",
+        help="Model recorded in the score log. Default: the certified Gemini driver model.",
     )
     score.add_argument(
         "--pass-ratio", type=float, default=_gl.DEFAULT_PASS_RATIO,

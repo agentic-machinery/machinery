@@ -112,18 +112,18 @@ launcher_usage() {
     gemini) provider_env='  AGY_*                    AGY-managed Gemini authentication and configuration.' ;;
   esac
   case "$LC_PROVIDER:$LC_MODE" in
-    gemini:interactive) example_three='./start-gemini.sh --model gemini-4-hydrogen-medium' ;;
+    gemini:interactive) example_three='./start-gemini.sh --harness agy' ;;
     *:driver) example_three="./${name} --epic devops"$'\n'"  ./${name} --epic infra --force" ;;
     *) example_three="./start-${LC_PROVIDER}-driver.sh --epic devops" ;;
   esac
   case "$name" in
     start-claude-cto.sh)
-      example_three='./start-claude-cto.sh --epic epics --effort high'
+      example_three='./start-claude-cto.sh --epic epics --model opus'
       driver_mode="  driver       Validates a certified model and the epics lane, claims its lease,
                runs a semantic canary where available (otherwise reports not run),
                then injects the CTO binding (lu-driver-state --lane cto, cto skill)."
       ;;
-    start-codex-cto.sh) example_three='./start-codex-cto.sh --epic epics --effort high' ;;
+    start-codex-cto.sh) example_three='./start-codex-cto.sh --epic epics' ;;
   esac
   cat <<EOF
 Usage: ./${name} [OPTIONS] [PROMPT ...] [-- PROVIDER_ARGS ...]
@@ -141,12 +141,16 @@ Options:
                              config/driver_lanes.json, else the lead lane's. Claude
                              interactive default: the lead lane's. "opus" is the newest
                              Opus in the model catalog.
-                             Gemini default: ${LC_GEMINI_DRIVER_MODEL} (only certified driver id).
+                             Codex default: the lane's model, else config/agent_defaults.yaml.
+                             Gemini default: orchestrator_seats.agy in config/model_catalog.yaml
+                             (the only certified driver id).
   --effort LEVEL             Session effort when supported (Claude Code/AGY --effort).
                              Gemini selects the matching model
-                             variant; its driver requires medium and forbids forwarded
-                             effort flags. Claude driver default: high. Otherwise omit
-                             to keep last session selection. Other providers ignore.
+                             variant; its driver requires the certified one and forbids
+                             forwarded effort flags. Claude and Codex driver default: the
+                             lane's effort in config/driver_lanes.json. Codex interactive
+                             default: config/agent_defaults.yaml. Otherwise omit
+                             to keep last session selection.
   --harness HARNESS          Provider harness (default: ${LC_HARNESS}).
   --epic SELECTOR            Driver lane only; for example: devops or atlas.
   --force                    Driver only. Attributed operator release of a live
@@ -164,7 +168,7 @@ Environment:
                              curriculum driver lane, else core). Exported to the session.
   LAUNCHER_MODEL             Default model when --model is omitted (Claude:
                              config/driver_lanes.json).
-  LAUNCHER_EFFORT            Default effort when --effort is omitted (Claude driver: high;
+  LAUNCHER_EFFORT            Default effort when --effort is omitted (drivers: the lane's;
                              empty for Claude interactive = last session).
   LAUNCHER_HARNESS           Default harness when --harness is omitted.
 $provider_env
@@ -545,37 +549,28 @@ launcher_export_git_identity() {
 launcher_defaults() {
   case "$LC_PROVIDER" in
     claude)
-      # launcher_normalize_model turns "default" into the configured model
+      # launcher_configure_seat turns "default" into the configured model
       # (#3160). Interactive pins it too, so a resumed session or saved setting
-      # cannot select a retired model (#2643), and leaves effort to the session
-      # selection; driver effort defaults to high below.
+      # cannot select a retired model (#2643), and leaves effort to the session.
       LC_MODEL="${LAUNCHER_MODEL:-default}"
       LC_HARNESS="${LAUNCHER_HARNESS:-claude-code}"
       ;;
     codex)
-      LC_MODEL="${LAUNCHER_MODEL:-gpt-6.2-sol}"
+      LC_MODEL="${LAUNCHER_MODEL:-}"
       LC_HARNESS="${LAUNCHER_HARNESS:-codex}"
       ;;
     gemini)
-      LC_MODEL="${LAUNCHER_MODEL:-$LC_GEMINI_DRIVER_MODEL}"
+      LC_MODEL="${LAUNCHER_MODEL:-}"
       LC_HARNESS="${LAUNCHER_HARNESS:-agy}"
       ;;
     muse)
-      LC_MODEL="${LAUNCHER_MODEL-muse-wonder-full-1.0}"
+      LC_MODEL="${LAUNCHER_MODEL:-}"
       LC_HARNESS="${LAUNCHER_HARNESS:-muse}"
       ;;
     *) launcher_error "unknown provider '$LC_PROVIDER'"; exit 2 ;;
   esac
   LC_EFFORT="${LAUNCHER_EFFORT:-}"
-  if [ "$LC_PROVIDER" = muse ] && [ -z "$LC_EFFORT" ]; then LC_EFFORT=high; fi
-  if [ "$LC_PROVIDER" = codex ] && [ -z "$LC_EFFORT" ]; then
-    # Operator 2026-09-22: Sol's seat is high, including the ordinary launcher.
-    LC_EFFORT=high
-  fi
-  if [ "$LC_PROVIDER" = claude ] && [ "$LC_MODE" = driver ] && [ -z "$LC_EFFORT" ]; then
-    # The API default can be lower; orchestrating seats run at high.
-    LC_EFFORT=high
-  fi
+  LC_SEAT_MODEL=""  # The configured model; launcher_configure_seat sets it.
   LC_DRY_RUN="${LAUNCHER_DRY_RUN:-0}"
   LC_EPIC=""
   LC_GOVERNOR="0"
@@ -721,52 +716,65 @@ launcher_parse() {
   done
 }
 
-# The model a Claude alias names in config: "opus" is the newest catalog Opus, as in dispatch;
-# "default" is the model of the LC_EPIC lane in driver_lanes.json, else the lead lane's.
-launcher_configured_model() {
-  local py epic="$LC_EPIC"
-  # A selector such as infra.devops takes the model of its lane.
-  [ -z "$epic" ] || epic="$(launcher_selector_lane "$epic" 2>/dev/null)" || epic="$LC_EPIC"
-  py="$(launcher_project_python)" || return 1
-  project_python_run "$py" -c '
-import sys
-from importlib import import_module
-package, alias, epic = sys.argv[1:]
-if alias == "opus":
-    model = import_module(package + ".dispatcher.providers.claude").model_id(alias)
-else:
-    lanes = import_module(package + ".ops.driver_lanes").load_registry().lanes
-    claude = [lane for lane in lanes if lane.kind == "claude"]
-    model = max(claude, key=lambda lane: (lane.epic == epic, lane.lead)).model
-print(model or sys.exit("no configured model for " + alias))
-' "$LC_MACHINERY_PACKAGE" "$1" "$epic"
-}
-
-launcher_normalize_model() {
-  # Short aliases normalize to roster identifiers. Claude Code ignores alias
-  # case, accepts a [1m] suffix, and runs opusplan's execution turns on Sonnet.
-  # Without a model Claude Code would resume a session on its saved one (#2643).
-  if [ "$LC_PROVIDER" = claude ] && [ -z "$LC_MODEL" ]; then
+# Fills what the caller left open from configuration (review/model_catalog.py configured_seat): the lane's
+# model and effort in driver_lanes.json, the agent default, or the certified Gemini variant. One interpreter
+# start serves both values, and none starts when the caller gave both. A missing value refuses the launch.
+launcher_configure_seat() {
+  local py values model effort epic="" alias="${LC_MODEL,,}"
+  if [ -z "$LC_MODEL" ] && { [ "$LC_MODEL_CLI" = 1 ] || [ "$LC_PROVIDER" = claude ]; }; then
     launcher_error "--model requires a nonempty value."
     exit 2
   fi
-  case "$LC_PROVIDER:${LC_MODEL,,}" in
-    claude:sonnet\[*|claude:opusplan*) LC_MODEL='claude-sonnet-5-5' ;;
-    claude:default|claude:opus)
-      LC_MODEL="$(launcher_configured_model "${LC_MODEL,,}")" || { launcher_error "cannot read the configured Claude model."; exit 2; }
-      ;;
-    claude:fable) LC_MODEL='claude-fable-5-1' ;;
-    claude:fable-5) LC_MODEL='claude-fable-5' ;;
-    claude:sonnet) LC_MODEL='claude-sonnet-5-5' ;;
-    claude:opus-5-*|claude:opus-5.*) LC_MODEL="claude-opus-5-${LC_MODEL:7}" ;;  # keeps a [1m] the caller gave
-    claude:opus-5) LC_MODEL='claude-opus-5' ;;
-  esac
-  if [ -n "$LC_MODEL" ]; then
-    local py
-    py="$(launcher_project_python)" || exit 2
-    project_python_run "$py" -m "$LC_MACHINERY_PACKAGE.review.model_catalog" \
-      --check-retired-model "$LC_MODEL" || exit 2
+  if [ "$LC_PROVIDER" = claude ]; then
+    # Claude Code ignores alias case, accepts a [1m] suffix, and runs opusplan's execution turns on Sonnet.
+    # Without a model it would resume a session on its saved one (#2643).
+    case "$alias" in
+      sonnet\[*|opusplan*) alias=sonnet ;;
+      default|opus|sonnet|fable) ;;
+      opus-5|opus-5[-.]*|fable-5) LC_MODEL="claude-${alias/5./5-}"; alias="" ;;  # keeps a [1m] the caller gave
+      *) alias="" ;;
+    esac
+  elif [ -n "$LC_MODEL" ]; then
+    alias=""
+  else
+    alias=default
   fi
+  if [ -z "$alias" ] && [ "$LC_PROVIDER" != gemini ] && [ "$LC_PROVIDER" != muse ] \
+    && { [ -n "$LC_EFFORT" ] || [ "$LC_PROVIDER:$LC_MODE" = claude:interactive ]; }; then
+    return 0
+  fi
+  if [ "$LC_MODE" = driver ] && [ "$LC_GOVERNOR" = 0 ] && [ -n "$LC_EPIC" ]; then
+    epic="$LC_EPIC"
+  fi
+  py="$(launcher_project_python)" || exit 2
+  if ! values="$(project_python_run "$py" -m "$LC_MACHINERY_PACKAGE.review.model_catalog" \
+    --configured-seat "$LC_PROVIDER" --epic "$epic" --alias "${alias:-default}")"; then
+    launcher_error "cannot read the configured $LC_PROVIDER model and effort."
+    exit 2
+  fi
+  model="${values%%$'\n'*}"
+  effort="${values##*$'\n'}"
+  LC_SEAT_MODEL="$model"
+  [ -z "$alias" ] || LC_MODEL="$model"
+  case "$LC_PROVIDER:$LC_MODE" in
+    claude:interactive|gemini:*) ;;  # The session keeps its last effort; a Gemini model id carries it.
+    *) LC_EFFORT="${LC_EFFORT:-$effort}" ;;
+  esac
+}
+
+# Refuses a retired model (exit 2), a driver model the catalog does not certify (exit 4) and a Codex session
+# model or effort it does not offer (exit 2), in one interpreter start. The native CTO route is verified
+# against the catalog and profile by launcher_codex_cto_route.
+launcher_check_model() {
+  local py check=()
+  [ -n "$LC_MODEL" ] || return 0
+  if [ "${LC_CODEX_CTO:-0}" != 1 ] && [ "$LC_PROVIDER" != gemini ]; then
+    if [ "${LC_MODE:-}" = driver ]; then check=(--driver "$LC_PROVIDER"); else check=(--session "$LC_PROVIDER"); fi
+    check+=(--effort "${LC_EFFORT:-}")
+  fi
+  py="$(launcher_project_python)" || exit 2
+  project_python_run "$py" -m "$LC_MACHINERY_PACKAGE.review.model_catalog" \
+    --check-retired-model "$LC_MODEL" ${check[@]+"${check[@]}"} || exit $?
 }
 
 launcher_normalize_effort() {
@@ -1005,11 +1013,6 @@ launcher_validate_mode() {
     if [ "$LC_EPIC" != "AUTO" ]; then
       launcher_require_registered_slot "$LC_PROVIDER" "$LC_EPIC" || exit 2
     fi
-    if [ "$LC_MODEL" = gpt-6-luna ]; then
-      launcher_error "gpt-6-luna is a scouting model, not a governor model. Use gpt-6.2-sol."
-      exit 4
-    fi
-    LC_MODEL="${LC_MODEL:-gpt-6.2-sol}"
     unset SESSION_EPIC
     LC_GOVERNOR_PROMPT="Follow .codex/prompts/dynamic-area-epic-fleet-governor.md from the workspace root for one bounded supervision cycle. TARGET=$LC_EPIC GOAL=AUTO"
     LC_FORWARD_ARGS=("$LC_GOVERNOR_PROMPT" "${LC_FORWARD_ARGS[@]}")
@@ -1033,12 +1036,10 @@ launcher_validate_mode() {
 }
 
 # Gemini drives epics only through start-gemini-driver.sh on the certified
-# AGY pin. Any other Gemini model id, and a Gemini model
+# AGY pin (orchestrator_seats.agy in the model catalog). Any other Gemini model id, and a Gemini model
 # id on another provider's driver, is refused before scope entry or startup.
 # A provider --model forwarded after `--` would put a second, uncertified model
 # on the agy exec line, so the Gemini driver refuses it as well.
-LC_GEMINI_DRIVER_MODEL='gemini-4-hydrogen-medium'
-
 launcher_refuse_uncertified_gemini_driver() {
   local arg
   [ "$LC_MODE" = driver ] || return 0
@@ -1047,50 +1048,26 @@ launcher_refuse_uncertified_gemini_driver() {
     for arg in "${LC_FORWARD_ARGS[@]+"${LC_FORWARD_ARGS[@]}"}"; do
       case "$arg" in
         --model|--model=*|-model|-model=*|--effort|--effort=*|-effort|-effort=*)
-          launcher_error "the gemini driver takes its model and effort from launcher options, not from forwarded '$arg' (certified: $LC_GEMINI_DRIVER_MODEL)."
+          launcher_error "the gemini driver takes its model and effort from launcher options, not from forwarded '$arg' (certified: $LC_SEAT_MODEL)."
           exit 4
           ;;
       esac
     done
   fi
   case "$LC_PROVIDER:$LC_MODEL" in
-    gemini:"$LC_GEMINI_DRIVER_MODEL")
-      if [ -n "${LC_EFFORT:-}" ] && [ "$LC_EFFORT" != medium ]; then
-        launcher_error "effort '$LC_EFFORT' is not certified for the gemini driver (requires medium)."
+    gemini:"$LC_SEAT_MODEL")
+      if [ -n "${LC_EFFORT:-}" ] && [ "$LC_EFFORT" != "${LC_SEAT_MODEL##*-}" ]; then
+        launcher_error "effort '$LC_EFFORT' is not certified for the gemini driver (requires ${LC_SEAT_MODEL##*-})."
         exit 4
       fi
       return 0
       ;;
     gemini:*)
-      launcher_error "model '$LC_MODEL' is not certified for the gemini driver (certified: $LC_GEMINI_DRIVER_MODEL)."
+      launcher_error "model '$LC_MODEL' is not certified for the gemini driver (certified: $LC_SEAT_MODEL)."
       exit 4
       ;;
     *:gemini-*|*:gemini:*)
-      launcher_error "model '$LC_MODEL' is a Gemini model; it drives only through start-gemini-driver.sh (certified: $LC_GEMINI_DRIVER_MODEL)."
-      exit 4
-      ;;
-  esac
-}
-
-launcher_validate_driver_certification() {
-  launcher_refuse_uncertified_gemini_driver
-  [ "$LC_MODE" = "driver" ] || return 0
-  [ "$LC_GOVERNOR" = "0" ] || return 0
-  [ "${LC_CODEX_CTO:-0}" != 1 ] || return 0  # Verified against the catalog and profile by the CTO launcher.
-  local py
-  if [ "$LC_PROVIDER" = claude ] && py="$(launcher_project_python)" && project_python_run "$py" -c '
-import sys
-from importlib import import_module
-sys.exit(not import_module(sys.argv[1] + ".session_canary.claude_lane").seat_model(sys.argv[2]))
-' "$LC_MACHINERY_PACKAGE" "$LC_MODEL"; then
-    return 0
-  fi
-  case "$LC_PROVIDER:$LC_MODEL" in
-    codex:gpt-6.2-sol|gemini:"$LC_GEMINI_DRIVER_MODEL"|muse:muse-wonder-full-1.0)
-      return 0
-      ;;
-    *)
-      launcher_error "model '$LC_MODEL' is not certified for the $LC_PROVIDER driver."
+      launcher_error "model '$LC_MODEL' is a Gemini model; it drives only through start-gemini-driver.sh."
       exit 4
       ;;
   esac
@@ -1831,18 +1808,21 @@ launcher_main() {
     ${LC_WRAPPER_PROVIDER_ARGS[@]+"${LC_WRAPPER_PROVIDER_ARGS[@]}"}
     ${LC_FORWARD_ARGS[@]+"${LC_FORWARD_ARGS[@]}"}
   )
-  if [ "$LC_PROVIDER" = muse ] && [ "$LC_MODEL" != muse-wonder-full-1.0 ]; then
+  launcher_drop_force_from_successor_args
+  # The interpreter that reads configuration is bound here; nothing is written yet.
+  launcher_resolve_roots
+  # shellcheck source=scripts/lib/handoff_identity.sh
+  source "$LC_MACHINERY_DIR/lib/handoff_identity.sh"
+  [ "$LC_CODEX_CTO" = 1 ] || launcher_configure_seat
+  if [ "$LC_PROVIDER" = muse ] && [ "$LC_MODEL" != "$LC_SEAT_MODEL" ]; then
     launcher_error 'MUSE_MODEL_UNCERTIFIED'
     exit 4
   fi
-  # Defaults and parsing set the model before this guard reads it. Reject an
-  # uncertified Gemini driver model before scope entry, root resolution, adapter
+  # Reject an uncertified Gemini driver model before scope entry, adapter
   # preflight, deployment, or any continuity/lease/canary/provider work. Help
   # remains a read-only request.
   launcher_refuse_uncertified_gemini_driver
-  launcher_drop_force_from_successor_args
   launcher_normalize_effort
-  launcher_resolve_roots
   if [ "$LC_CODEX_CTO" = 1 ]; then
     # Verify the Codex-specific workspace deployment before any account probe,
     # scope entry, or lease. A live Claude-only workspace cannot select Codex.
@@ -1852,9 +1832,7 @@ launcher_main() {
     launcher_codex_cto_route || exit 4
   fi
   launcher_publication_path
-  # shellcheck source=scripts/lib/handoff_identity.sh
-  source "$LC_MACHINERY_DIR/lib/handoff_identity.sh"
-  launcher_normalize_model
+  launcher_check_model
   # Muse admission runs before generic slot errors and any scope, deploy,
   # lease or CLI activity. Its real-session guard gate has no override.
   if [ "$LC_PROVIDER" = muse ]; then
@@ -1863,7 +1841,6 @@ launcher_main() {
     launcher_adapter_preflight
   fi
   launcher_validate_mode
-  launcher_validate_driver_certification
   # Usage errors and certification refusals come first; then the weekly cap.
   launcher_claude_cap_guard
   # Every admitted session, driver or interactive, enters before expensive

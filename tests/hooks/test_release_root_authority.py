@@ -676,6 +676,7 @@ def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, pro
         SESSION_STREAM_INSTANCE_ID="fixture-instance", SESSION_STREAM_TASK_ID="launcher-codex-cto",
         SESSION_STREAM_SESSION_ID="fixture-session", SESSION_STREAM_LEASE_ID="fixture-lease",
         SESSION_STREAM_GENERATION="1", SESSION_STREAM_FENCING_TOKEN="1", SESSION_STREAM_PROCESS_ID="1",
+        LEARN_UKRAINIAN_REQUESTED_MODEL_ID="gpt-6.3-astra",
     )
     lease = lease_from_environment(env)
     current = {

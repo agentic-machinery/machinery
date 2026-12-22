@@ -21,6 +21,7 @@ from lu_machinery.session_streams.store import NotFoundError, SessionStreamStore
 from tests.epics_monitor_stub import epics_monitor_stub as epics_monitor_stub
 from tests.epics_monitor_stub import isolated_monitor_state as isolated_monitor_state
 from tests.helpers import current_sol
+from tests.helpers.lane_overrides import INVENTED_MODEL, UNCERTIFIED_MODEL, override_directory, write_lanes
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import HostLayout, build_host_layout
 from tests.host_context.conftest import git as fixture_git
@@ -275,6 +276,56 @@ def test_lane_model_follows_the_lane_file_for_every_selector(tmp_path: Path, sel
     lanes.write_text(json.dumps(data))
     result = run_launcher("start-claude-driver.sh", "--epic", selector, root=root, env=env)
     assert "MODEL:claude-fable-5-1\n" in result.stdout, result.stdout + result.stderr
+
+
+_PRINT_SEAT = "\nlauncher_load_rules_core() { printf 'SEAT:%s|%s\\n' \"$LC_MODEL\" \"$LC_EFFORT\"; exit 0; }\n"
+
+
+def _seat_checkout(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    root, env = _runtime_checkout(tmp_path)
+    core = root / "lu_machinery/lib/launcher_core.sh"
+    core.write_text(core.read_text() + _PRINT_SEAT)
+    return root, env
+
+
+@pytest.mark.parametrize("name, args, lane, effort", (
+    ("start-claude-cto.sh", (), "cto", "high"),  # The product checkout's own wrapper sets the effort.
+    ("start-claude-driver.sh", ("--epic", "infra.devops"), "devops", "low"),
+    ("start-claude-driver.sh", ("--epic", "practice"), "practice", "low"),
+))
+def test_a_host_override_sets_the_seat_model_and_effort(tmp_path: Path, name: str, args, lane: str, effort: str) -> None:
+    """Defect class (#3170 D1): a launcher keeps a model or effort of its own, so a settings edit changes nothing."""
+    root, env = _seat_checkout(tmp_path)
+    directory = override_directory(tmp_path, {lane: {"model": INVENTED_MODEL, "effort": "low"}})
+    result = run_launcher(name, *args, root=root, dry_run=False, env={**env, "LU_CONFIG_DIR": str(directory)})
+    assert f"SEAT:{INVENTED_MODEL}|{effort}\n" in result.stdout, result.stdout + result.stderr
+
+
+def test_an_uncertified_seat_model_is_refused_before_scope_entry(tmp_path: Path) -> None:
+    """Defect class: a model without the orchestration role drives a lane from the command line or from an override."""
+    root, env = _seat_checkout(tmp_path)
+    directory = override_directory(tmp_path, {})
+    env["LU_CONFIG_DIR"] = str(directory)
+    refusal = f"model '{UNCERTIFIED_MODEL}' is not certified for the claude driver."
+    asked = run_launcher(WRAPPERS[0], "--model", UNCERTIFIED_MODEL, root=root, dry_run=False, env=env)
+    assert asked.returncode == 4 and refusal in asked.stderr, asked.stdout + asked.stderr
+    write_lanes(directory, {"cto": {"model": UNCERTIFIED_MODEL}})
+    configured = run_launcher(WRAPPERS[0], root=root, dry_run=False, env=env)
+    assert configured.returncode == 2 and refusal in configured.stderr, configured.stdout + configured.stderr
+    assert "SEAT:" not in asked.stdout + configured.stdout
+    assert not Path(env["FAKE_STARTS"]).exists()
+
+
+def test_a_lane_without_a_model_refuses_the_launch(tmp_path: Path) -> None:
+    """Defect class: a missing setting falls back to a model written in code."""
+    root, env = _seat_checkout(tmp_path)
+    lanes = root / "lu_machinery/config/driver_lanes.json"
+    data = json.loads(lanes.read_text())
+    del next(lane for lane in data["lanes"] if lane["name"] == "cto")["model"]
+    lanes.write_text(json.dumps(data))
+    result = run_launcher(WRAPPERS[0], root=root, dry_run=False, env=env)
+    assert result.returncode == 2 and "cannot read the configured claude model" in result.stderr, result.stderr
+    assert "SEAT:" not in result.stdout
 
 
 @pytest.mark.parametrize("name", WRAPPERS)

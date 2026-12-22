@@ -118,11 +118,21 @@ def cmd_hydrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cto_model() -> str:
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    return str(load_model_catalog()["orchestrator_seats"]["codex"]["cto"]["model_id"])
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     """Score shared canary, then route PASS and FAIL-HANDOFF through their paths."""
     args.db_handoff = True
     if getattr(args, "state_lane", None) == "cto":
         return _score_cto(args)
+    if args.model is None:
+        from lu_machinery.review.model_catalog import configured_seat
+
+        args.model = configured_seat("codex", args.epic)[0]
     score_rc = _gl.cmd_score(args)
     if score_rc == 0:
         hydrate_rc = cmd_hydrate(args)
@@ -277,7 +287,7 @@ def _score_cto(args: argparse.Namespace) -> int:
         return 0
 
     try:
-        if args.model != "gpt-6.3-astra" or args.pass_ratio != _gl.DEFAULT_PASS_RATIO or args.threshold != _gl.DEFAULT_SIM_THRESHOLD:
+        if args.model != _cto_model() or args.pass_ratio != _gl.DEFAULT_PASS_RATIO or args.threshold != _gl.DEFAULT_SIM_THRESHOLD:
             raise ValueError("CTO_CANARY_SCORING_POLICY_MISMATCH")
         args.stream = _stream_id(args)
         if _gl.cmd_score(args, check_pass=check_pass) != 0:
@@ -403,7 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--out-dir", help="Canary artifacts. Default: .claude/<lane>-epic/canary.")
     score.add_argument("--answers", required=True, help="JSON object mapping anchor IDs to recalled answers.")
     score.add_argument("--context-tokens", type=int, default=0, help="Observed context tokens. Default: 0 (unknown).")
-    score.add_argument("--model", default="gpt-6.2-sol", help="Model recorded in the score log. Default: %(default)s.")
+    score.add_argument("--model", help="Model recorded in the score log. Default: the configured model of the lane.")
     score.add_argument(
         "--pass-ratio", type=float, default=_gl.DEFAULT_PASS_RATIO,
         help="Required fraction of correct answers. Default: %(default)s.",

@@ -13,13 +13,12 @@ from pathlib import Path
 from lu_machinery.common.epic_selector import validate_epic
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.orchestration.launcher_aliases import load_launcher_aliases
+from lu_machinery.review.model_catalog import configured_seat
 from lu_machinery.session_canary import recall_core
 from lu_machinery.session_streams.inventory import stream_anchor_id
 
 # This package's import name, as ``python -m`` names its modules (derived once, in recall_core).
 _PACKAGE = recall_core._PACKAGE
-
-MODEL = "muse-wonder-full-1.0"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,7 +56,6 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--context-tokens", type=int, default=0, help="Observed context tokens; default 0 (unknown)")
     score.set_defaults(
         func=recall_core.cmd_score,
-        model=MODEL,
         pass_ratio=recall_core.DEFAULT_PASS_RATIO,
         threshold=recall_core.DEFAULT_SIM_THRESHOLD,
         no_hydrate=False,
@@ -84,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.stream not in {None, expected}:
             raise ValueError("MUSE_STREAM_NOT_ADMITTED")
         args.stream = expected
+        if args.command == "score":
+            args.model = configured_seat("muse")[0]
         result = int(args.func(args))
         if args.command == "score" and result != 0:
             print("ACTION: exit this Muse driver; the launcher closes its lease.", file=sys.stderr)
