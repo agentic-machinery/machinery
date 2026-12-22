@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -64,12 +65,41 @@ def https_world(world, tmp_path, monkeypatch):
     return world
 
 
+def certificate(tmp_path, address, suffix):
+    """Write a self-signed certificate for ``address`` and its key; return both paths."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "fixture")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(address))]), False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file = tmp_path / f"certificate-{suffix}"
+    key_file = tmp_path / f"material-{suffix}"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    return cert_file, key_file
+
+
 @contextmanager
 def tls_server(tmp_path, respond, *, family=socket.AF_INET):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
-        timeout = 30
+        # The fixture must never end a connection its client may still use. A shorter
+        # deadline turned a slow Git client into a fetch with no request (#2837): its TLS
+        # handshake timed out here and Git reported "The TLS connection was non-properly
+        # terminated". The fetch's own deadline bounds every Git client.
+        timeout = sg._HTTPS_FETCH_TIMEOUT_SECONDS + 60
 
         def handle(self):
             try:
@@ -98,31 +128,15 @@ def tls_server(tmp_path, respond, *, family=socket.AF_INET):
         def log_message(self, *_args):
             pass
 
+        def log_error(self, format, *args):
+            # A request that ends before do_GET (read timeout, malformed line) names itself
+            # when a test fails. Successful requests stay quiet.
+            print(f"fixture HTTP error: {format % args}", file=sys.stderr)
+
     address = socket.getaddrinfo(None, 0, family, socket.SOCK_STREAM)[0][4][0]
     server_type = type("FixtureServer", (ThreadingHTTPServer,), {"address_family": family})
     with server_type((address, 0), Handler) as server:
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "fixture")])
-        now = datetime.now(UTC)
-        cert = (
-            x509.CertificateBuilder()
-            .subject_name(name)
-            .issuer_name(name)
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(minutes=1))
-            .not_valid_after(now + timedelta(days=1))
-            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(address))]), False)
-            .sign(key, hashes.SHA256())
-        )
-        cert_file = tmp_path / f"certificate-{server.server_port}"
-        key_file = tmp_path / f"material-{server.server_port}"
-        cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-        key_file.write_bytes(
-            key.private_bytes(
-                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-            )
-        )
+        cert_file, key_file = certificate(tmp_path, address, server.server_port)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert_file, key_file)
@@ -384,12 +398,103 @@ def test_ambient_credentials_never_reach_git(https_world, tmp_path, monkeypatch)
     "stderr, reason",
     [
         ("GnuTLS, handshake failed: The TLS connection was non-properly terminated.", "TLS handshake failed"),
+        ("GnuTLS, handshake failed: An unexpected TLS packet was received.", "TLS handshake failed"),
         ("Recv failure: Connection reset by peer", "connection reset"),
+        ("Send failure: Connection reset by peer", "connection reset"),
+        ("GnuTLS recv error (-110): The TLS connection was non-properly terminated.", "connection closed before a complete response"),
+        ("Empty reply from server", "connection closed before a complete response"),
+        ("end of response with 45 bytes missing", "connection closed before a complete response"),
+        ("transfer closed with 45 bytes remaining to read", "connection closed before a complete response"),
+        ("SSL connection timeout", "connection timed out"),
+        ("Connection timeout after 300001 ms", "connection timed out"),
+        ("The requested URL returned error: 500", "HTTP error status"),
+        ("Some wording a later curl release introduces", "transport error"),
     ],
 )
 def test_dropped_connection_is_named(stderr, reason):
-    """Defect class: a peer that drops the connection before HTTP is reported as an unclassified error."""
+    """Defect class: a failed HTTPS fetch, before or at its first response, is reported as an unclassified error."""
     assert sg._https_failure_reason(f"fatal: unable to access 'https://host/': {stderr}") == reason
+
+
+def _read_request(connection):
+    data = b""
+    while b"\r\n\r\n" not in data and (chunk := connection.recv(65536)):
+        data += chunk
+
+
+def _reset(connection):
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    connection.close()
+
+
+def _truncated(connection, *, close_notify=False):
+    _read_request(connection)
+    connection.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 50\r\n\r\nshort")
+    (connection.unwrap() if close_notify else connection).close()
+
+
+# How a server can end a connection before Git has a complete HTTP response, with the
+# labels Git's wording may earn. Each was observed with the host's Git and libcurl.
+_PRE_RESPONSE_ENDINGS = {
+    # Closing with a ClientHello already received but unread makes the kernel send a reset,
+    # so whether Git sees a close or a reset depends on scheduling; both are named.
+    "close-before-handshake": (False, lambda raw, tls: raw.close(), {"TLS handshake failed", "connection reset"}),
+    "reset-before-hello": (False, lambda raw, tls: _reset(raw), {"connection reset", "TLS handshake failed"}),
+    "plain-http-peer": (
+        False,
+        lambda raw, tls: (raw.recv(65536), raw.sendall(b"HTTP/1.0 400 Bad\r\n\r\n"), raw.close()),
+        {"TLS handshake failed"},
+    ),
+    "close-after-request": (
+        True, lambda raw, tls: (_read_request(tls), tls.close()), {"connection closed before a complete response"},
+    ),
+    "close-notify-after-request": (
+        True, lambda raw, tls: (_read_request(tls), tls.unwrap().close()), {"connection closed before a complete response"},
+    ),
+    "reset-after-request": (True, lambda raw, tls: (_read_request(tls), _reset(tls)), {"connection reset"}),
+    "truncated-response": (True, lambda raw, tls: _truncated(tls), {"connection closed before a complete response"}),
+    "truncated-response-close-notify": (
+        True, lambda raw, tls: _truncated(tls, close_notify=True), {"connection closed before a complete response"},
+    ),
+}
+
+
+@pytest.mark.parametrize("ending", sorted(_PRE_RESPONSE_ENDINGS))
+def test_fetch_that_ends_before_a_response_names_why(https_world, tmp_path, ending):
+    """Defect class: Git's real wording for a connection that ends before a response is reported as unclassified."""
+    handshake, behave, expected = _PRE_RESPONSE_ENDINGS[ending]
+    cert_file, key_file = certificate(tmp_path, "127.0.0.1", "peer")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_file, key_file)
+    connections = []
+
+    def serve(listener):
+        while True:
+            try:
+                raw, _ = listener.accept()
+            except OSError:
+                return  # the listener was shut down
+            connections.append(ending)
+            # Like the fixture, the peer never gives up before the fetch's own deadline.
+            raw.settimeout(sg._HTTPS_FETCH_TIMEOUT_SECONDS + 60)
+            try:
+                behave(raw, context.wrap_socket(raw, server_side=True) if handshake else None)
+            except (OSError, ssl.SSLError):
+                raw.close()
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        thread = Thread(target=serve, args=(listener,), daemon=True)
+        thread.start()
+        try:
+            client = runner(tmp_path, f"https://127.0.0.1:{listener.getsockname()[1]}", cert_file)
+            with pytest.raises(sg.Refusal, match=r"HTTPS fetch failed \(exit 128, ") as error:
+                client.fetch(resolved(https_world, client))
+        finally:
+            listener.shutdown(socket.SHUT_RDWR)
+            thread.join(timeout=5)
+    assert connections, "Git never reached the peer"
+    reason = str(error.value).removeprefix("HTTPS fetch failed (exit 128, ").removesuffix("); maintenance stopped")
+    assert reason in expected
 
 
 @pytest.mark.parametrize(
