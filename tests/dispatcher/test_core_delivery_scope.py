@@ -616,6 +616,74 @@ def test_failed_checkout_probe_leaves_a_trace_safe_gap(checkout, monkeypatch):
     assert "checkout_primary" in record["change_audit"]["gaps"]
 
 
+# Each move starts on a clean main at "mid" of start < mid < tip, with origin/main at tip; the short one at "start".
+CHECKOUT_MOVES = {
+    "fast_forward": (["merge --ff-only tip"], False),
+    "fast_forward_short_of_origin_tip": (["merge --ff-only mid"], False),
+    "rewound": (["reset --hard start"], True),
+    "amended": (["commit --amend -m rewritten"], True),
+    "local_commit": (["commit --allow-empty -m local"], True),
+    "local_commit_after_fast_forward": (["merge --ff-only tip", "commit --allow-empty -m local"], True),
+    "branch_switch_same_commit": (["switch -c other"], True),
+    "branch_switch_to_origin_tip": (["switch -c other tip"], True),
+    "detached_at_origin_tip": (["switch --detach tip"], True),
+    "modified_file": (["edit"], True),
+    "modified_file_after_fast_forward": (["merge --ff-only tip", "edit"], True),
+}
+
+
+@pytest.mark.parametrize("placed", [False, True])
+@pytest.mark.parametrize("name", CHECKOUT_MOVES)
+def test_only_a_clean_fast_forward_to_origin_main_is_silent(checkout, monkeypatch, name, placed):
+    """Defect class: a scheduled fast-forward alarms as an unknown writer, or another checkout move stays silent."""
+    root, _, alerts = checkout
+    primary = root.parent / "primary"
+    run_git(root, "clone", ".", str(primary))
+    run_git(primary, "config", "user.email", "test@example.invalid")
+    run_git(primary, "config", "user.name", "Fixture")
+    for tag in ("start", "mid", "tip"):
+        (primary / "old").write_text(tag)
+        run_git(primary, "commit", "-am", tag)
+        run_git(primary, "tag", tag)
+    run_git(primary, "update-ref", "refs/remotes/origin/main", "tip")
+    moves, alarm = CHECKOUT_MOVES[name]
+    run_git(primary, "reset", "--hard", "start" if name == "fast_forward_short_of_origin_tip" else "mid")
+    monkeypatch.setattr(change_capture, "resources", lambda: {"checkout.primary": primary})
+    row = task(root)
+    for move in moves:
+        if move == "edit":
+            (primary / "old").write_text("edited")
+        else:
+            run_git(primary, *move.split())
+    if placed:  # The peer stores the baseline and returns the observation as JSON.
+        row["audit_peer"] = json.loads(json.dumps(change_capture.observe(root, json.loads(json.dumps(row["audit_before"])))))
+    change_audit.settle(row, root, placed=placed)
+    audit = row["change_audit"]
+    before, after = audit["fingerprints"]["checkout.primary"]
+    assert before != after  # The record keeps the move even when nobody is woken for it.
+    assert audit["actual"]["protected"] == (["checkout.primary"] if alarm else [])
+    assert row["change_audit_alert"] is alarm
+    assert len(alerts) == int(alarm)
+
+
+def test_fast_forward_over_an_edit_made_before_the_run_still_alerts(checkout, monkeypatch):
+    """Defect class: an edit already in the checkout disappears under a fast-forward without an alert."""
+    root, _, alerts = checkout
+    primary = root.parent / "primary"
+    run_git(root, "clone", ".", str(primary))
+    (primary / "old").write_text("edited")
+    (root / "new").write_text("new")
+    run_git(root, "add", "new")
+    run_git(root, "commit", "-m", "next")
+    monkeypatch.setattr(change_capture, "resources", lambda: {"checkout.primary": primary})
+    row = task(root)
+    run_git(primary, "restore", "old")
+    run_git(primary, "pull", "--ff-only", "origin", "main")
+    change_audit.settle(row, root, placed=False)
+    assert row["change_audit"]["actual"]["protected"] == ["checkout.primary"]
+    assert len(alerts) == 1
+
+
 def test_deep_tool_events_do_not_hide_a_later_completed_edit(tmp_path):
     path = tmp_path / "host-file"
     event = {"type": "item.completed", "item": {"type": "file_change", "status": "completed",
