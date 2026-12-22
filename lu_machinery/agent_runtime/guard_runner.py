@@ -52,7 +52,8 @@ def _venv_guard(raw: bytes, seconds: float) -> tuple[int, str, str]:
     from lu_machinery.common.repo_root import machinery_path
 
     try:
-        command = json_depth.loads(raw.decode("utf-8"), max_depth=512)["tool_input"]["command"]
+        payload = json_depth.loads(raw.decode("utf-8"), max_depth=512)  # not-a-parameter: every guard's JSON bound
+        command = payload["tool_input"]["command"]
         if isinstance(command, str) and not (_VENV_CANDIDATE.search(command) or _JQ_DOUBT.search(raw)):
             return 0, "", ""
     except (ValueError, KeyError, TypeError, RecursionError):
