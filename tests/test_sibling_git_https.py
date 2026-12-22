@@ -439,7 +439,10 @@ _PRE_RESPONSE_ENDINGS = {
     # Closing with a ClientHello already received but unread makes the kernel send a reset,
     # so whether Git sees a close or a reset depends on scheduling; both are named.
     "close-before-handshake": (False, lambda raw, tls: raw.close(), {"TLS handshake failed", "connection reset"}),
-    "reset-before-hello": (False, lambda raw, tls: _reset(raw), {"connection reset", "TLS handshake failed"}),
+    # A reset that arrives before curl has checked its connect makes the connect itself fail.
+    "reset-before-hello": (
+        False, lambda raw, tls: _reset(raw), {"connection reset", "TLS handshake failed", "connection failed"},
+    ),
     "plain-http-peer": (
         False,
         lambda raw, tls: (raw.recv(65536), raw.sendall(b"HTTP/1.0 400 Bad\r\n\r\n"), raw.close()),
