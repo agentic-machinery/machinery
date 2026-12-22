@@ -462,7 +462,7 @@ def _build_dispatch_command(pool: str, item: Mapping[str, Any], task_id: str, py
     cmd = [python_bin, "-I", "-m", "lu_machinery.dispatch", "dispatch",
            "--agent", str(item["agent"]), "--model", str(item["model"]), "--mode", "read-only",
            "--repo", str(item["repo"]), "--worktree", "--hard-timeout", str(item["max_duration_s"]),
-           "--task-id", task_id, "--prompt-file", str(item["brief_path"])]
+           "--task-id", task_id, "--prompt-file", str(item["brief_path"]), "--no-queue"]
     if flag_pair is not None:
         cmd.extend([flag_pair[0], flag_pair[1], "--account-reason", f"account-watch expiring {pool}"])
     return cmd

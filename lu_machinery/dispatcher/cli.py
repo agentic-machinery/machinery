@@ -300,6 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-admission", metavar="REASON",
         help="Override host admission with a recorded non-empty reason. Disk and subscription meter limits still apply.",
     )
+    # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
+    dispatch.add_argument(
+        "--no-queue", action="store_true", default=argparse.SUPPRESS,
+        help="Refuse at once when the host is full instead of waiting in the queue; for a caller that does not collect a "
+             "later start (default: wait, if admission.queue_starts is true)",
+    )
     dispatch.add_argument(
         "--task-card", metavar="CARD",
         help="Task card, e.g. '#583', owner/name#583 or a card file. Each '## Dependencies' line must "
@@ -2458,9 +2464,12 @@ def main(
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
+            own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)
+            if turn_nonce or own_review:
+                vars(args).pop("no_queue", None)  # the host never queues a relayed start, so no relay carries the flag
             if turn_nonce:
                 return peer_relay.turn_dispatch(args, agy_broker)
-            if (placed or agy_broker) and (args.pr is not None or args.require_review_verdict):
+            if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
             if initialize_process:
                 _initialize_process_roots()
