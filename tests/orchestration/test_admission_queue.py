@@ -39,7 +39,13 @@ def waiting(tmp_path, monkeypatch):
     tasks.mkdir()
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.delenv(queue.TICKET_ENV, raising=False)
-    monkeypatch.setattr(queue.time, "sleep", lambda _seconds: None)
+    pauses: list[float] = []
+
+    def sleep(seconds):
+        pauses.append(seconds)
+        assert len(pauses) < 20, "the waiting process never ends"
+
+    monkeypatch.setattr(queue.time, "sleep", sleep)
     monkeypatch.setattr(queue, "enabled", lambda: True)
     # The waiting process here is this one, so its liveness can be judged also inside a sandbox's own process view.
     monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
@@ -286,6 +292,15 @@ def test_a_ticket_outlives_a_hold_that_can_still_be_dropped(waiting, monkeypatch
         assert queue.find("job") is None and store.read("job")["status"] == "running"
         _submit("next", brief=b"next", refusal=_refusal())
         assert [open_ticket["task_id"] for open_ticket in queue.tickets()] == ["next"]
+
+
+def test_a_repeat_does_not_join_a_run_that_already_ended(waiting, monkeypatch):
+    """Defect class: the first run just failed, its process has not tidied up, and the repeat is told to wait for it."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    _retry(monkeypatch, ticket)
+    store._write(store.record_path("job"), {**store.read("job"), "status": "failed", "error": "checkout failed"})
+    repeat = _submit("repeat", refusal=_refusal())
+    assert not repeat.joined and [open_ticket["task_id"] for open_ticket in queue.tickets()] == ["repeat"]
 
 
 def test_a_try_that_dies_with_its_hold_ends_the_start(waiting, monkeypatch):
