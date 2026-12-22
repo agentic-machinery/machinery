@@ -88,6 +88,47 @@ def sources_available() -> bool:
     return status == 200 and elapsed < 2.0
 
 
+def runnable_models() -> list[str] | None:
+    """The model IDs a worker here admits: this server's own catalog, its overlay included, without retired models.
+    ``None`` when the catalog cannot be read."""
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    try:
+        models = load_model_catalog()["models"]
+    except (OSError, ValueError):
+        return None
+    return sorted(name for name, entry in models.items() if entry["lifecycle"] != "retired")
+
+
+def runnable_accounts() -> list[str]:
+    """``<agent>:<label>`` for every account a worker here can bind: labels only, never a path, identity or secret.
+
+    A default label needs no binding and is always listed; its login is not probed. Any other label is listed only
+    when this server's private binding file binds it to a private directory that exists.
+    """
+    from lu_machinery.agent_runtime import agy_accounts, attempt_boundary, codex_accounts
+
+    def claude_home(label: str) -> None:
+        with attempt_boundary._open_claude_directory(attempt_boundary.load_claude_account_binding(label).config_dir):
+            pass
+
+    found = [f"agy:{agy_accounts.DEFAULT_AGY_ACCOUNT}", f"claude:{attempt_boundary.DEFAULT_CLAUDE_ACCOUNT}",
+             f"codex:{codex_accounts.DEFAULT_CODEX_ACCOUNT}"]
+    bound: tuple[tuple[str, tuple[str, ...], Callable[[str], object]], ...] = (
+        ("agy", agy_accounts.AGY_BOUND_ACCOUNTS, agy_accounts.agy_account_home),
+        ("claude", tuple(label for label in attempt_boundary.CLAUDE_ACCOUNT_LABELS
+                         if label != attempt_boundary.DEFAULT_CLAUDE_ACCOUNT),
+         claude_home),
+        ("codex", codex_accounts.CODEX_BOUND_ACCOUNTS, codex_accounts.codex_account_home),
+    )
+    for agent, labels, binding in bound:
+        for label in labels:
+            with suppress(OSError, ValueError):  # each reader's typed refusal is a ValueError
+                binding(label)
+                found.append(f"{agent}:{label}")
+    return sorted(found)
+
+
 def memory_pressure(proc_root: Path = Path("/proc")) -> dict[str, float | int | None]:
     """Read peer ``/proc/pressure/memory`` for ``hello``; any failure reports unknown (``None``) fields (#2960)."""
     sample = dispatch_admission.read_memory_pressure(proc_root)
@@ -436,7 +477,10 @@ class Host:
     def hello(self) -> dict[str, Any]:
         """The C3 contract's ``hello`` (``hands_ssh.HELLO_FIELDS``) and this server's name.
 
-        ``available_cpu`` is the CPUs this process may run on less the one-minute load average, never below 0.
+        ``available_cpu`` is the CPUs this process may run on less the one-minute load average, never below 0. It is
+        informational: the protocol requires the field, and placement decides from memory (#2960).
+        ``models``, ``accounts`` and ``repositories`` (the origins with a checkout here) name what a worker here can
+        run, so main never places a task this server lacks the model, account binding or checkout for (#3162).
         ``runner_slice`` is read at its nested cgroup path (``slice_cgroup``). A slice with no cgroup is inactive
         and uses no memory: it reads 0 bytes, and main then deducts the whole runner reservation, never less.
         """
@@ -451,6 +495,8 @@ class Host:
             "ops_slice_memory_bytes": ops_slice,
             "runner_slice_memory_bytes": self._memory_current(slice_cgroup(self.settings.runner_slice)) or 0,
             "sources_available": sources_available(),
+            "models": runnable_models(), "accounts": runnable_accounts(),
+            "repositories": sorted(url for url, path in self.settings.repositories.items() if path.is_dir()),
             **memory_pressure(),
         }
 
@@ -1190,8 +1236,30 @@ def _has_commit(repository: Path, commit: str, timeout: float) -> bool:
     return done.returncode == 0 and done.stdout == b"commit\n"
 
 
+def _private_fetch_login(origin: str, path: str) -> tuple[list[str], dict[str, str]]:
+    """Git settings and environment that let one fetch read a registered private repository; empty for any other.
+
+    The settings name ``gh`` as the helper for this one URL. The token is never read, copied or recorded here."""
+    from lu_machinery.common.git_credentials import verification_credentials
+    from lu_machinery.dispatcher import agy_sandbox
+
+    if not agy_sandbox.private_repository(path.strip("/").removesuffix(".git")):
+        return [], {}
+    try:
+        settings = verification_credentials(origin)
+    except (OSError, ValueError):
+        settings = []
+    if not settings:
+        return [], {}
+    # The fetch has a temporary HOME, so gh is told where this server's login is.
+    config = os.environ.get("GH_CONFIG_DIR") or str(
+        Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "gh")
+    return settings, {"GH_CONFIG_DIR": config}
+
+
 def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: float) -> str:
-    """Fetch only the requested object IDs over anonymous HTTPS, with no ref updates."""
+    """Fetch only the requested object IDs over HTTPS, with no ref updates: anonymously, or with this server's own
+    GitHub login for a registered private repository (#3162)."""
     try:
         url = urlsplit(origin)
         if (url.scheme != "https" or not url.hostname or url.username is not None
@@ -1199,6 +1267,7 @@ def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: floa
             return "origin_fetch_unsupported"
     except ValueError:
         return "origin_fetch_unsupported"
+    credentials, login = _private_fetch_login(origin, url.path)
 
     objects = _git(primary, "rev-parse", "--path-format=absolute", "--git-path", "objects", timeout=timeout)
     if objects.returncode:
@@ -1213,14 +1282,14 @@ def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: floa
     try:
         with tempfile.TemporaryDirectory(prefix="hands-fetch-") as temp:
             env = {"PATH": os.defpath, "HOME": temp, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "https", "GIT_TERMINAL_PROMPT": "0"}
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "https", "GIT_TERMINAL_PROMPT": "0", **login}
             subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 ["git", "init", "--quiet", "--bare", "--template="], cwd=temp, env=env, check=True,
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
             env["GIT_OBJECT_DIRECTORY"] = os.fsdecode(objects.stdout.removesuffix(b"\n"))
             with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 ["git", "--no-lazy-fetch", "-c", "http.followRedirects=false", "-c", "credential.interactive=false",
-                 "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-prune",
+                 "-c", "fetch.fsckObjects=true", *(arg for setting in credentials for arg in ("-c", setting)), "fetch", "--no-tags", "--no-recurse-submodules", "--no-prune",
                  "--no-write-fetch-head", "--no-auto-maintenance", *negotiation, "--", origin, *commits],
                 cwd=temp, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 start_new_session=True,
