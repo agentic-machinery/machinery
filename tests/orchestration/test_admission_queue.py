@@ -553,3 +553,25 @@ def test_a_try_refused_before_the_queue_step_ends_under_its_own_id_and_reason(wa
     _wait_on(monkeypatch, waiting, 0, ticket)
     [record] = store.list_tasks()
     assert (record["task_id"], record["never_started_reason"]) == ("job", bucket) and "refusal_reason" not in record
+
+
+def test_programs_that_stop_waiting_do_not_leave_a_queued_start_behind(tmp_path):
+    """Defect class: a canary or evaluation case starts after its caller gave up, and its result is collected by nobody."""
+    from lu_machinery.bakeoff import review_eval
+    from lu_machinery.ops import tool_readiness
+    from lu_machinery.review.planted_defects import runner
+
+    brief, seat = tmp_path / "brief.md", SimpleNamespace(agent="codex", model="m", effort="high")
+    case = SimpleNamespace(task_family="code", risk="low")
+    config = tool_readiness.load_config()
+    plan = {"agent": "codex", "model": "m", "effort": "high", "review_role": True}
+    evalset = SimpleNamespace(protocol={"seats": {"s": plan}, "repositories": {"r": "machinery"},
+                                        "limits": {"review_hard_timeout_s": 600, "judge_hard_timeout_s": 600}})
+    item = SimpleNamespace(seat="s", entry={"head_sha": "a" * 40, "repository": "r"})
+    commands = [
+        tool_readiness._launch_args(config, config.seats[0], "main", "t", brief, (1, None)),
+        runner.dispatch_argv(seat, case, brief, "t", hard_timeout=600), runner.judge_argv(seat, brief, "t", hard_timeout=600),
+        review_eval.review_argv(evalset, item, brief, "t"), review_eval.judge_argv(evalset, plan, "t", brief),
+    ]
+    parser = cli.build_parser()
+    assert all(parser.parse_args(argv[argv.index("dispatch"):]).no_queue for argv in commands)

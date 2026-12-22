@@ -539,6 +539,7 @@ def review_argv(evalset: EvalSet, item: Item, brief: Path, task_id: str) -> list
         *(["--review-profile", "code", "--require-review-verdict"] if seat["review_role"]
           else ["--output-schema", str(Path(__file__).resolve().parents[1] / FINDINGS_SCHEMA.split("/", 1)[1])]),
         "--hard-timeout", str(evalset.protocol["limits"]["review_hard_timeout_s"]),
+        "--no-queue",  # nobody collects a case that starts after the bounded wait
     ]
 
 
@@ -547,6 +548,7 @@ def judge_argv(evalset: EvalSet, judge: dict[str, Any], task_id: str, brief: Pat
         "dispatch", "--agent", judge["agent"], "--model", judge["model"], "--effort", "high",
         "--mode", "read-only", "--worktree", "--task-id", task_id, "--prompt-file", str(brief),
         "--repo", "machinery", "--hard-timeout", str(evalset.protocol["limits"]["judge_hard_timeout_s"]),
+        "--no-queue",
     ]
 
 
