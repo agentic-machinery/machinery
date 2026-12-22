@@ -293,8 +293,8 @@ def test_sol9_r0_disabled_setting_reads_no_snapshot_and_refuses_placed_runs(tmp_
     calls: list[int] = []
     off = pl.PlacementSettings()
     assert off.enabled is False
-    decision = pl.place(off, task_class=pl.ClassReserve("review", 1, 1.0), snapshots=lambda: calls.append(1) or {},
-                        open_charges=lambda s: 0, quarantined=lambda s: False, now=0.0)
+    decision = pl.place(off, task_class=pl.ClassReserve("review", 1), snapshots=lambda: calls.append(1) or {},
+                        quarantined=lambda s: False, now=0.0)
     assert (decision.server, decision.reason, calls) == ("main", "placement: off", [])
     with pytest.raises(pl.PlacementError, match="placement_disabled"):
         pl.PlacementRun.create(tmp_path, task_record=TASK_RECORD, task_id=TASK, nonce=NONCE, server=SERVER,
@@ -306,9 +306,8 @@ def test_sol9_r0_canary_without_override_refused_before_any_snapshot(settings: p
     calls: list[int] = []
     for config in (pl.PlacementSettings(), settings):
         with pytest.raises(pl.PlacementError, match=r"placement_(disabled|canary_refused)"):
-            pl.place(config, task_class=pl.ClassReserve("review", 1, 1.0),
-                     snapshots=lambda: calls.append(1) or {}, open_charges=lambda s: 0,
-                     quarantined=lambda s: False, now=0.0, canary=True)
+            pl.place(config, task_class=pl.ClassReserve("review", 1),
+                     snapshots=lambda: calls.append(1) or {}, quarantined=lambda s: False, now=0.0, canary=True)
     assert calls == []
 
 
@@ -323,12 +322,12 @@ def test_settings_unknown_key_or_wrong_type_is_refused_not_ignored() -> None:
 # ---------------------------------------------------------------------------------------- balancer, charges
 
 
-def _snap(server: str, *, at: float = 100.0, mem: int = 8, cpu: float = 8.0, weight: str = "prefer",
-          limit: int = 2, hello: bool = True,
+def _snap(server: str, *, at: float = 100.0, mem: int = 8, weight: str = "prefer", hello: bool = True,
           psi_avg10: float | None = 0.0, psi_avg60: float | None = 0.0,
-          psi_age_s: float | None = 0.0) -> pl.Snapshot:
+          psi_age_s: float | None = 0.0,
+          models: frozenset[str] | None = None, accounts: frozenset[str] | None = None) -> pl.Snapshot:
     return pl.Snapshot(
-        server, at, hello, mem, cpu, weight, limit, frozenset({"review"}),
+        server, at, hello, mem, weight, frozenset({"review"}), models=models, accounts=accounts,
         memory_psi_some_avg10=psi_avg10, memory_psi_some_avg60=psi_avg60,
         memory_psi_some_avg300=0.0 if psi_avg10 is not None else None,
         memory_psi_some_total=0 if psi_avg10 is not None else None,
@@ -338,31 +337,30 @@ def _snap(server: str, *, at: float = 100.0, mem: int = 8, cpu: float = 8.0, wei
 
 def test_sol7_1_missing_or_stale_snapshot_is_ineligible_not_spare_capacity(settings: pl.PlacementSettings) -> None:
     """sol-7.1: unknown inventory or stale telemetry must refuse placement, never read as free capacity."""
-    cls = pl.ClassReserve("review", 1, 1.0)
-    snaps = {"main": _snap("main", mem=2, cpu=2.0, weight="normal"), "server2": _snap("server2", at=10.0),
+    cls = pl.ClassReserve("review", 1)
+    snaps = {"main": _snap("main", mem=2, weight="normal"), "server2": _snap("server2", at=10.0),
              "server3": None, "server4": _snap("server4", hello=False)}
-    decision = pl.place(settings, task_class=cls, snapshots=lambda: snaps, open_charges=lambda s: 0,
-                        quarantined=lambda s: False, now=100.0)
+    decision = pl.place(settings, task_class=cls, snapshots=lambda: snaps, quarantined=lambda s: False, now=100.0)
     assert decision.server == "main"
     assert decision.refused == {"server2": "snapshot_stale", "server3": "snapshot_missing",
                                 "server4": "hello_mismatch"}
     fresh = {**snaps, "server2": _snap("server2", at=95.0)}
-    assert pl.place(settings, task_class=cls, snapshots=lambda: fresh, open_charges=lambda s: 0,
-                    quarantined=lambda s: False, now=100.0).server == "server2"
+    assert pl.place(settings, task_class=cls, snapshots=lambda: fresh, quarantined=lambda s: False, now=100.0).server == "server2"
 
 
-def test_sol9_b1_open_charges_count_against_limit_even_for_terminal_records(
+def test_sol9_b1_open_charges_take_the_measured_room_even_for_terminal_records(
         world: World, settings: pl.PlacementSettings) -> None:
-    """sol-9 B1 / sol-10.3: a charge kept open by a terminal or unreachable record must still fill the server."""
-    world.index.open(pl.Charge(SERVER, "other-task", NONCE, pl.run_hash("other-task", NONCE), 1, "x"))
-    cls = pl.ClassReserve("review", 1, 1.0)
-    snaps = {"main": _snap("main", weight="normal"), SERVER: _snap(SERVER, limit=1)}
-    decision = pl.place(settings, task_class=cls, snapshots=lambda: snaps, open_charges=world.index.count,
-                        quarantined=world.index.quarantined, now=100.0)
-    assert decision.server == "main" and decision.refused[SERVER] == "worker_limit"
+    """sol-9 B1 / sol-10.3: a charge kept open by a terminal or unreachable record must still take its room."""
+    index = pl.ChargeIndex(pl.state_directory(world.state))
+    index.durable_root.mkdir()
+    index.open(pl.Charge(SERVER, "other-task", NONCE, pl.run_hash("other-task", NONCE), 1, "x"))
+    held: list[int] = []
+    with pytest.raises(pl.PlacementError, match=f"{SERVER}: does_not_fit"):
+        pl.reserve_slot(world.state, SERVER, 1, TASK, NONCE, lambda: held.append(1))
+    assert not held and index.count(SERVER) == 1
     world.index.quarantine(SERVER, "test")
-    roomy = {**snaps, SERVER: _snap(SERVER, limit=5)}
-    decision = pl.place(settings, task_class=cls, snapshots=lambda: roomy, open_charges=world.index.count,
+    decision = pl.place(settings, task_class=pl.ClassReserve("review", 1),
+                        snapshots=lambda: {"main": _snap("main", weight="normal"), SERVER: _snap(SERVER)},
                         quarantined=world.index.quarantined, now=100.0)
     assert decision.refused[SERVER] == "quarantined"
 
@@ -1332,8 +1330,8 @@ def test_r1_f9_reconnect_clears_only_the_reachability_quarantine(world: World,
     report = _reconcile(world, record={"status": "failed"})
     assert report.released and not world.index.quarantined(SERVER)
     snaps = {"main": _snap("main", weight="normal"), SERVER: _snap(SERVER)}
-    assert pl.place(settings, task_class=pl.ClassReserve("review", 1, 1.0), snapshots=lambda: snaps,
-                    open_charges=world.index.count, quarantined=world.index.quarantined, now=100.0).server == SERVER
+    assert pl.place(settings, task_class=pl.ClassReserve("review", 1), snapshots=lambda: snaps,
+                    quarantined=world.index.quarantined, now=100.0).server == SERVER
     world.index.quarantine(SERVER, "stray")
     world.index.quarantine(SERVER, "placement_unreachable")  # never downgrades an operator quarantine
     _reconcile(world, record=None)
@@ -1343,20 +1341,19 @@ def test_r1_f9_reconnect_clears_only_the_reachability_quarantine(world: World,
 def test_r1_f10_weights_rank_only_servers_that_fit_and_explicit_choices_hold(
         settings: pl.PlacementSettings) -> None:
     """r1 F10: a weight must never admit a server short of reserves, refuse one that fits, or override --server."""
-    cls = pl.ClassReserve("review", 10, 10.0)
+    cls = pl.ClassReserve("review", 10)
 
     def decide(snaps: dict, server: str | None = None) -> pl.Decision:
-        return pl.place(settings, task_class=cls, snapshots=lambda: snaps, open_charges=lambda s: 0,
-                        quarantined=lambda s: False, now=100.0, server=server)
+        return pl.place(settings, task_class=cls, snapshots=lambda: snaps, quarantined=lambda s: False, now=100.0, server=server)
 
-    main = _snap("main", mem=1, cpu=1.0, weight="normal")
-    assert decide({"main": main, SERVER: _snap(SERVER, mem=8, cpu=8.0, weight="prefer")}).refused[SERVER] == \
+    main = _snap("main", mem=1, weight="normal")
+    assert decide({"main": main, SERVER: _snap(SERVER, mem=8, weight="prefer")}).refused[SERVER] == \
         "does_not_fit"
-    assert decide({"main": main, SERVER: _snap(SERVER, mem=15, cpu=15.0, weight="less_often")}).server == SERVER
-    manual = {"main": main, SERVER: _snap(SERVER, mem=20, cpu=20.0, weight="manual_only")}
+    assert decide({"main": main, SERVER: _snap(SERVER, mem=15, weight="less_often")}).server == SERVER
+    manual = {"main": main, SERVER: _snap(SERVER, mem=20, weight="manual_only")}
     assert decide(manual).refused[SERVER] == "manual_only" and decide(manual).server == "main"
     assert decide(manual, server=SERVER).server == SERVER
-    roomy = {"main": main, SERVER: _snap(SERVER, mem=50, cpu=50.0, weight="prefer")}
+    roomy = {"main": main, SERVER: _snap(SERVER, mem=50, weight="prefer")}
     assert decide(roomy, server="main").server == "main"
 
 
@@ -1543,8 +1540,8 @@ def test_r2_f10_explicit_main_reads_no_remote_state(settings: pl.PlacementSettin
     def unavailable(*args: object) -> object:
         raise pl.HandsUnreachable("capacity")
 
-    decision = pl.place(settings, task_class=pl.ClassReserve("review", 1, 1.0), snapshots=unavailable,
-                        open_charges=unavailable, quarantined=unavailable, now=100.0, server="main")
+    decision = pl.place(settings, task_class=pl.ClassReserve("review", 1), snapshots=unavailable,
+                        quarantined=unavailable, now=100.0, server="main")
     assert decision.server == "main"
 
 
@@ -2532,56 +2529,50 @@ def test_peer_memory_psi_unknown_stale_and_threshold_boundaries_keep_main_usable
     settings: pl.PlacementSettings,
 ) -> None:
     """Defect class: peer omitting/unknown/stale/high memory PSI is selected or breaks main or lowers the 30s snapshot limit (#2960)."""
-    cls = pl.ClassReserve("review", 1, 1.0)
-    main = _snap("main", mem=2, cpu=2.0, weight="normal")
+    cls = pl.ClassReserve("review", 1)
+    main = _snap("main", mem=2, weight="normal")
 
     # Peer omitting pressure fields -> pressure_unknown, falls back to main.
     omitted = {"main": main, SERVER: _snap(SERVER, psi_avg10=None, psi_avg60=None, psi_age_s=None)}
-    d_omitted = pl.place(settings, task_class=cls, snapshots=lambda: omitted, open_charges=lambda _: 0,
-                         quarantined=lambda _: False, now=100.0)
+    d_omitted = pl.place(settings, task_class=cls, snapshots=lambda: omitted, quarantined=lambda _: False, now=100.0)
     assert d_omitted.server == "main" and d_omitted.refused == {SERVER: "pressure_unknown"}
 
     # Peer reporting stale pressure (>5s) -> pressure_unknown, while 25s-old snapshot within 30s limit with fresh pressure stays eligible!
     stale_psi = {"main": main, SERVER: _snap(SERVER, at=95.0, psi_avg10=1.0, psi_avg60=1.0, psi_age_s=5.01)}
-    d_stale_psi = pl.place(settings, task_class=cls, snapshots=lambda: stale_psi, open_charges=lambda _: 0,
-                           quarantined=lambda _: False, now=100.0)
+    d_stale_psi = pl.place(settings, task_class=cls, snapshots=lambda: stale_psi, quarantined=lambda _: False, now=100.0)
     assert d_stale_psi.server == "main" and d_stale_psi.refused == {SERVER: "pressure_unknown"}
 
     within_30s_snap = {"main": main, SERVER: _snap(SERVER, at=75.0, psi_avg10=20.0, psi_avg60=15.0, psi_age_s=5.0)}
-    d_boundary = pl.place(settings, task_class=cls, snapshots=lambda: within_30s_snap, open_charges=lambda _: 0,
-                          quarantined=lambda _: False, now=100.0)
+    d_boundary = pl.place(settings, task_class=cls, snapshots=lambda: within_30s_snap, quarantined=lambda _: False, now=100.0)
     assert d_boundary.server == SERVER
 
     over_30s_snap = {"main": main, SERVER: _snap(SERVER, at=69.0, psi_avg10=0.0, psi_avg60=0.0, psi_age_s=0.0)}
-    d_old_snap = pl.place(settings, task_class=cls, snapshots=lambda: over_30s_snap, open_charges=lambda _: 0,
-                          quarantined=lambda _: False, now=100.0)
+    d_old_snap = pl.place(settings, task_class=cls, snapshots=lambda: over_30s_snap, quarantined=lambda _: False, now=100.0)
     assert d_old_snap.server == "main" and d_old_snap.refused == {SERVER: "snapshot_stale"}
 
     # Peer above 20.00 avg10 or 15.00 avg60 -> memory_pressure_high, falls back to main (or refuses explicit --server).
     for avg10, avg60 in ((20.01, 15.0), (20.0, 15.01)):
         hot = {"main": main, SERVER: _snap(SERVER, psi_avg10=avg10, psi_avg60=avg60, psi_age_s=0.0)}
-        d_hot = pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, open_charges=lambda _: 0,
-                         quarantined=lambda _: False, now=100.0)
+        d_hot = pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, quarantined=lambda _: False, now=100.0)
         assert d_hot.server == "main" and d_hot.refused == {SERVER: "memory_pressure_high"}
         with pytest.raises(pl.PlacementError, match=f"{SERVER}: memory_pressure_high"):
-            pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, open_charges=lambda _: 0,
-                     quarantined=lambda _: False, now=100.0, server=SERVER)
+            pl.place(settings, task_class=cls, snapshots=lambda s=hot: s, quarantined=lambda _: False, now=100.0, server=SERVER)
 
 
 def test_fill_peer_first_prefers_eligible_peer_over_roomier_main_and_falls_back_cleanly(
     settings: pl.PlacementSettings,
 ) -> None:
     """Defect class: roomier main beats an eligible peer with headroom under default placement (#2960)."""
-    cls = pl.ClassReserve("review", 2, 2.0)
-    roomy_main = _snap("main", mem=32, cpu=16.0, weight="normal")
+    cls = pl.ClassReserve("review", 2)
+    roomy_main = _snap("main", mem=32, weight="normal")
 
-    # Even when main has much more free memory/CPU than host-peer (and even at less_often or fit==1.0),
+    # Even when main has much more free memory than host-peer (and even at less_often or fit==1.0),
     # default placement (server=None) must prefer host-peer while it has headroom.
-    for weight, mem, cpu in (("prefer", 4, 4.0), ("normal", 4, 4.0), ("less_often", 2, 2.0)):
-        snaps = {"main": roomy_main, "host-peer": _snap("host-peer", mem=mem, cpu=cpu, weight=weight)}
+    for weight, mem in (("prefer", 4), ("normal", 4), ("less_often", 2)):
+        snaps = {"main": roomy_main, "host-peer": _snap("host-peer", mem=mem, weight=weight)}
         decision = pl.place(
             settings, task_class=cls, snapshots=lambda s=snaps: s,
-            open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0,
+            quarantined=lambda _: False, now=100.0,
         )
         assert decision.server == "host-peer"
         assert decision.reason == "peer preferred"
@@ -2590,27 +2581,26 @@ def test_fill_peer_first_prefers_eligible_peer_over_roomier_main_and_falls_back_
     # Among multiple eligible peers, weight * fit still ranks peers (both beat main).
     two_peers = {
         "main": roomy_main,
-        "host-peer": _snap("host-peer", mem=4, cpu=4.0, weight="normal"),
-        "peer-b": _snap("peer-b", mem=8, cpu=8.0, weight="prefer"),
+        "host-peer": _snap("host-peer", mem=4, weight="normal"),
+        "peer-b": _snap("peer-b", mem=8, weight="prefer"),
     }
     multi = pl.place(
         settings, task_class=cls, snapshots=lambda: two_peers,
-        open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0,
+        quarantined=lambda _: False, now=100.0,
     )
     assert multi.server == "peer-b" and multi.reason == "peer preferred"
 
-    # Fallbacks: full, worker_limit, unreachable (None), high PSI, or missing Sources return main.
-    for label, peer_snap, charges, req_sources, expected_refusal in (
-        ("full", _snap("host-peer", mem=1, cpu=4.0, weight="prefer"), 0, False, "does_not_fit"),
-        ("limit", _snap("host-peer", mem=8, cpu=8.0, limit=2, weight="prefer"), 2, False, "worker_limit"),
-        ("unreachable", None, 0, False, "snapshot_missing"),
-        ("high_psi", _snap("host-peer", mem=8, cpu=8.0, psi_avg10=25.0, psi_avg60=5.0), 0, False, "memory_pressure_high"),
-        ("no_sources", _snap("host-peer", mem=8, cpu=8.0), 0, True, "sources_unavailable"),
+    # Fallbacks: full, unreachable (None), high PSI, or missing Sources return main.
+    for label, peer_snap, req_sources, expected_refusal in (
+        ("full", _snap("host-peer", mem=1, weight="prefer"), False, "does_not_fit"),
+        ("unreachable", None, False, "snapshot_missing"),
+        ("high_psi", _snap("host-peer", mem=8, psi_avg10=25.0, psi_avg60=5.0), False, "memory_pressure_high"),
+        ("no_sources", _snap("host-peer", mem=8), True, "sources_unavailable"),
     ):
         snaps = {"main": roomy_main, "host-peer": peer_snap}
         fallback = pl.place(
             settings, task_class=cls, snapshots=lambda s=snaps: s,
-            open_charges=lambda _, c=charges: c, quarantined=lambda _: False,
+            quarantined=lambda _: False,
             now=100.0, requires_sources=req_sources,
         )
         assert fallback.server == "main", label
@@ -2619,7 +2609,52 @@ def test_fill_peer_first_prefers_eligible_peer_over_roomier_main_and_falls_back_
     # Explicit --server main still wins without touching peer snapshots.
     explicit_main = pl.place(
         settings, task_class=cls, snapshots=lambda: (_ for _ in ()).throw(AssertionError("read snapshot")),
-        open_charges=lambda _: 0, quarantined=lambda _: False, now=100.0, server="main",
+        quarantined=lambda _: False, now=100.0, server="main",
     )
     assert explicit_main.server == "main" and explicit_main.reason == "--server"
 
+
+@pytest.mark.parametrize(("snap", "refusal"), [
+    (_snap("host-peer", mem=5), None),
+    (_snap("host-peer", mem=5, psi_avg10=20.01), "memory_pressure_high"),
+    (_snap("host-peer", mem=5, psi_age_s=None), "pressure_unknown"),
+    (_snap("host-peer", mem=5, at=69.0), "snapshot_stale"),
+    (_snap("host-peer", mem=2), "below_memory_floor"),
+    (_snap("host-peer", mem=4), "does_not_fit"),
+])
+def test_only_measured_memory_and_pressure_decide_capacity(
+    settings: pl.PlacementSettings, snap: pl.Snapshot, refusal: str | None,
+) -> None:
+    """Defect class: dropping the load and count rules also drops a memory, pressure or freshness refusal (#2960)."""
+    decision = pl.place(settings, task_class=pl.ClassReserve("review", 2), snapshots=lambda: {"host-peer": snap},
+                        quarantined=lambda _: False, now=100.0, min_mem_available_bytes=3)
+    assert decision.server == ("host-peer" if refusal is None else "main")
+    assert decision.refused == ({} if refusal is None else {"host-peer": refusal})
+
+
+@pytest.mark.parametrize(("models", "accounts", "refusal"), [
+    ({"m-1"}, {"codex:api"}, None),
+    ({"m-2"}, {"codex:api"}, "model_missing:m-1"),
+    ({"m-1"}, {"codex:sub", "claude:api"}, "account_binding_missing:codex:api"),
+    (set(), {"codex:api"}, "model_missing:m-1"),
+    (None, {"codex:api"}, "models_unreported"),
+    ({"m-1"}, None, "accounts_unreported"),
+])
+def test_a_server_without_the_tasks_model_or_account_is_never_chosen(
+    settings: pl.PlacementSettings, models: set[str] | None, accounts: set[str] | None, refusal: str | None,
+) -> None:
+    """Defect class: a task is placed on a server that lacks its model or account binding and dies there (#3162)."""
+    snap = _snap("host-peer", models=None if models is None else frozenset(models),
+                 accounts=None if accounts is None else frozenset(accounts))
+
+    def decide(server: str | None = None) -> pl.Decision:
+        return pl.place(settings, task_class=pl.ClassReserve("review", 1), snapshots=lambda: {"host-peer": snap},
+                        quarantined=lambda _: False, now=100.0, model="m-1", account="codex:api", server=server)
+
+    if refusal is None:
+        assert decide().server == decide("host-peer").server == "host-peer"
+        return
+    assert decide().server == "main" and decide().refused == {"host-peer": refusal}
+    with pytest.raises(pl.PlacementError) as refused:
+        decide("host-peer")
+    assert str(refused.value) == f"placement_server_ineligible: host-peer: {refusal}"

@@ -31,6 +31,7 @@ import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
+from lu_machinery.common import git_credentials
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
 from lu_machinery.dispatcher import environment, hands_ssh, ownership, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
@@ -38,6 +39,7 @@ from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
 from lu_machinery.dispatcher.providers import codex
 from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.review import model_catalog
 from tests.agent_runtime.test_claude_account_worker import _calls
 from tests.agent_runtime.test_claude_account_worker import accounts as accounts
 from tests.conftest import HOST_BINDING_ENV_VARS
@@ -532,6 +534,28 @@ def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytes
     assert requested == [[head, base], [missing]]
 
 
+@pytest.mark.parametrize("private", [True, False])
+def test_only_a_private_repository_is_fetched_with_the_peers_login(
+    peer: PeerHost, monkeypatch: pytest.MonkeyPatch, private: bool,
+) -> None:
+    """Defect class (#3162): the peer cannot fetch a private repository's commits, or a public fetch carries a login."""
+    origin = "https://github.com/sample-org/some-repo.git"
+    monkeypatch.setattr(worker.agy_sandbox, "private_repository", lambda slug: private and slug == "sample-org/some-repo")
+    monkeypatch.setattr(git_credentials, "verification_credentials", lambda remote: [f"credential.{remote}.helper=!gh"])
+    monkeypatch.setenv("GH_CONFIG_DIR", "/peer/gh")
+    real_popen, seen = subprocess.Popen, []
+
+    def refused(args: list[str], *positional: Any, **kwargs: Any) -> subprocess.Popen:
+        if kwargs.get("start_new_session") and args[0] == "git":
+            seen.append((f"credential.{origin}.helper=!gh" in args[:args.index("fetch")], kwargs["env"].get("GH_CONFIG_DIR")))
+            args = ["false"]
+        return real_popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", refused)
+    assert hs._fetch_commits(peer.primary, origin, ["1" * 40], 30) == "commit_fetch_failed"
+    assert seen == [(True, "/peer/gh") if private else (False, None)]
+
+
 def test_unit_names_are_deterministic_and_stop_and_check_use_them(tmp_path: Path,
                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: non-deterministic unit name (a unit main cannot address by name after a restart).
@@ -1020,6 +1044,25 @@ def test_ssh_hello_requires_a_real_boolean_but_accepts_legacy_omission(monkeypat
             hands.hello()
 
 
+@pytest.mark.parametrize("field", ["models", "accounts", "repositories"])
+@pytest.mark.parametrize("value", [["one", "two"], [], None, "one", ["one", 2], {"one": 1}, True])
+def test_ssh_hello_accepts_only_a_list_of_names_for_what_a_peer_can_run(monkeypatch, field, value):
+    """Defect class (#3162): the client drops or refuses the peer's capability report, or trusts a malformed one."""
+    hands = SshHands.__new__(SshHands)
+    hands.server = SERVER
+    reply = dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
+                 boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
+                 ops_slice_memory_bytes=0, runner_slice_memory_bytes=0)
+    monkeypatch.setattr(hands, "_call", lambda verb: (reply, b""))
+    assert hands.hello()[field] is None
+    reply[field] = value
+    if value in (["one", "two"], [], None):
+        assert hands.hello()[field] == value
+    else:
+        with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
+            hands.hello()
+
+
 def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#2313): a dashed slice name is read as one flat cgroup directory. systemd nests
     ``actions-runners.slice`` under ``actions.slice``, so the flat read finds nothing, ``hello`` reports 0 bytes of
@@ -1471,3 +1514,39 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
         monkeypatch.setattr(hands, "_call", lambda _verb, p=bad_patch: ({**valid_reply, **p}, b""))
         with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
             hands.hello()
+
+
+def test_hello_reports_this_servers_own_models_and_account_labels(
+    peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3162): hello names a model this server's catalog lacks or retired, or an account it does not
+    bind, or sends more than a label."""
+    home = tmp_path / "account-home"
+    bound = home / "codex-b"
+    bound.mkdir(parents=True, mode=0o700)
+    codex = home / "codex_accounts.json"
+    codex.write_text(json.dumps({"schema_version": 1, "accounts": {
+        "b-sub": {"codex_home": str(bound), "budget_usd": 200},
+        "api": {"codex_home": str(home / "gone"), "budget_usd": 200}}}))
+    codex.chmod(0o600)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(codex))
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", "")
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    monkeypatch.setattr(hs, "sources_available", lambda: False)
+    monkeypatch.setattr(model_catalog, "load_model_catalog", lambda: {"models": {
+        "m-new": {"lifecycle": "active"}, "m-old": {"lifecycle": "retired"}, "m-back": {"lifecycle": "fallback"}}})
+    peer.host = hs.Host(dataclasses.replace(peer.host.settings, repositories={
+        ORIGIN: peer.primary, "https://example.invalid/org/gone.git": tmp_path / "gone"}), peer.host.settings_path)
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    hello = peer.host.hello()
+    assert hello["repositories"] == [ORIGIN]
+    assert hello["models"] == ["m-back", "m-new"]
+    assert hello["accounts"] == ["agy:a", "claude:a", "codex:b-sub", "codex:sub"]
+
+    def unreadable() -> dict:
+        raise model_catalog.ModelCatalogError("overlay")
+
+    monkeypatch.setattr(model_catalog, "load_model_catalog", unreadable)
+    assert peer.host.hello()["models"] is None

@@ -332,16 +332,25 @@ class Snapshot:
     taken_at: float
     hello_ok: bool
     free_memory: int
-    free_cpu: float
     weight: str = "normal"
-    worker_limit: int = 0
     classes: frozenset[str] = frozenset()
     sources_available: bool = False
+    # What the server says it can run: catalog model IDs and ``<agent>:<account label>``. None: it did not say.
+    models: frozenset[str] | None = None
+    accounts: frozenset[str] | None = None
+    # The registered origin URLs it has a checkout of. None: it did not say.
+    repositories: frozenset[str] | None = None
     memory_psi_some_avg10: float | None = None
     memory_psi_some_avg60: float | None = None
     memory_psi_some_avg300: float | None = None
     memory_psi_some_total: int | None = None
     memory_psi_age_s: float | None = None
+
+
+def _hello_names(value: object) -> frozenset[str] | None:
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        return None
+    return frozenset(value)
 
 
 def _hello_pressure(hello: Mapping[str, object]) -> tuple[float | None, float | None, float | None, int | None, float | None]:
@@ -411,7 +420,6 @@ def _snapshot_pressure_refusal(
 class ClassReserve:
     name: str
     memory: int
-    cpu: float
 
 
 def _number(value: object, *, minimum: float = 0, integer: bool = False) -> bool:
@@ -434,6 +442,9 @@ def _fields(document: object, expected: str) -> dict:
 
 @dataclass(frozen=True)
 class ServerEntry:
+    """One peer in the settings file. ``worker_limit`` stays an accepted key and refuses nothing: measured memory and
+    memory pressure decide how much runs there (#2960)."""
+
     address: str
     host_key_alias: str
     identity_file: str
@@ -539,7 +550,8 @@ class PlacementConfiguration:
                     or not _number(reserve["memory_bytes"], minimum=1, integer=True)
                     or not _number(reserve["cpu"], minimum=0) or reserve["cpu"] <= 0):
                 raise PlacementError("placement_settings_invalid", "invalid worker class reserve")
-            classes[name] = ClassReserve(name, reserve["memory_bytes"], reserve["cpu"])
+            # ``cpu`` stays an accepted key; placement reads only the memory reserve (#2960).
+            classes[name] = ClassReserve(name, reserve["memory_bytes"])
         servers = {}
         for name, entry in row["servers"].items():
             if name == MAIN or not _ID.fullmatch(name):
@@ -571,30 +583,30 @@ class PlacementConfiguration:
             hello = {}
         available = hello.get("available_memory_bytes") if isinstance(hello, Mapping) else None
         runner_use = hello.get("runner_slice_memory_bytes") if isinstance(hello, Mapping) else None
-        cpu = hello.get("available_cpu") if isinstance(hello, Mapping) else None
         compatible = (
             isinstance(hello, Mapping) and type(hello.get("protocol_version")) is int
             and hello["protocol_version"] == self.protocol_version and hello.get("wheel_sha256") == self.wheel_sha256
             and isinstance(hello.get("boot_id"), str) and bool(hello["boot_id"])
-            and _number(available, integer=True) and _number(cpu)
+            and _number(available, integer=True)
             and _number(hello.get("ops_slice_memory_bytes"), integer=True)
             and _number(runner_use, integer=True)
             and type(hello.get("sources_available", False)) is bool
         )
-        if compatible and type(available) is int and type(runner_use) is int and isinstance(cpu, int | float):
+        if compatible and type(available) is int and type(runner_use) is int:
             memory = max(0, available - max(0, entry.runner_reserve_bytes - runner_use))
             psi_avg10, psi_avg60, psi_avg300, psi_total, psi_age = _hello_pressure(hello)
             return Snapshot(
-                hands.server, taken_at, True, memory, cpu, entry.weight, entry.worker_limit,
+                hands.server, taken_at, True, memory, entry.weight,
                 frozenset(entry.classes), sources_available=hello.get("sources_available") is True,
+                models=_hello_names(hello.get("models")), accounts=_hello_names(hello.get("accounts")),
+                repositories=_hello_names(hello.get("repositories")),
                 memory_psi_some_avg10=psi_avg10,
                 memory_psi_some_avg60=psi_avg60,
                 memory_psi_some_avg300=psi_avg300,
                 memory_psi_some_total=psi_total,
                 memory_psi_age_s=psi_age,
             )
-        return Snapshot(hands.server, taken_at, False, 0, 0, entry.weight, entry.worker_limit,
-                        frozenset(entry.classes))
+        return Snapshot(hands.server, taken_at, False, 0, entry.weight, frozenset(entry.classes))
 
 
 class HelloHands(Hands, Protocol):
@@ -762,17 +774,36 @@ def is_local_task(record: Mapping[str, object]) -> bool:
     return isinstance(decision, dict) and decision.get("server") == MAIN and record.get("server") == MAIN
 
 
+def memory_fit(snap: Snapshot, task_class: ClassReserve, floor_bytes: int) -> float:
+    """How many more workers of this class the server's measured memory holds above the floor."""
+    return max(0, snap.free_memory - floor_bytes) / task_class.memory
+
+
+def _missing_capability(snap: Snapshot, origin: str | None, model: str | None, account: str | None) -> str | None:
+    """The checkout, model or account binding this task needs and the server lacks, or never reported. A missing
+    repository is not named: the task's own record names it, and a refusal can be shown where a private name may not."""
+    if origin is not None and (snap.repositories is None or origin not in snap.repositories):
+        return "repositories_unreported" if snap.repositories is None else "repository_missing"
+    if model is not None and (snap.models is None or model not in snap.models):
+        return "models_unreported" if snap.models is None else f"model_missing:{model}"
+    if account is not None and (snap.accounts is None or account not in snap.accounts):
+        return "accounts_unreported" if snap.accounts is None else f"account_binding_missing:{account}"
+    return None
+
+
 def place(
     settings: PlacementSettings,
     *,
     task_class: ClassReserve,
     snapshots: Callable[[], Mapping[str, Snapshot | None]],
-    open_charges: Callable[[str], int],
     quarantined: Callable[[str], bool],
     now: float,
     canary: bool = False,
     canary_override: bool = False,
     requires_sources: bool = False,
+    origin: str | None = None,
+    model: str | None = None,
+    account: str | None = None,
     server: str | None = None,
     memory_psi_max_avg10: float | None = None,
     memory_psi_max_avg60: float | None = None,
@@ -782,8 +813,11 @@ def place(
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
     A missing, stale or unhealthy snapshot makes that server ineligible with its reason; unknown state is never
-    read as spare capacity. A server must fit the class's reserves before its weight ranks it: weights order
-    eligible servers and never change what a task needs. An explicit ``server`` (main included) is honoured or
+    read as spare capacity. Capacity is measured memory: the headroom above the floor must hold the class's memory
+    reserve, and memory pressure must be healthy. Load average and the number of workers refuse and rank nothing,
+    since agent workers mostly wait on model APIs (#2960). Weights order eligible servers and never change what a
+    task needs. A server that lacks a checkout of ``origin``, the task's ``model`` or its ``account``
+    (``<agent>:<label>``) is refused with what is missing. An explicit ``server`` (main included) is honoured or
     refused, never replaced. When no explicit ``server`` is requested, eligible peers with admission headroom
     are preferred over main (fill-peer-first), reserving main for main-only work or fallback when every peer
     is full, ineligible, or unreachable.
@@ -814,8 +848,7 @@ def place(
     refused: dict[str, str] = {}
 
     def fit(snap: Snapshot) -> float:
-        headroom_memory = max(0, snap.free_memory - floor_bytes)
-        return min(headroom_memory / task_class.memory, snap.free_cpu / task_class.cpu)
+        return memory_fit(snap, task_class, floor_bytes)
 
     def weight(snap: Snapshot) -> float:
         value = WEIGHTS.get(snap.weight)
@@ -842,8 +875,8 @@ def place(
             refused[name] = "class_not_placeable"
         elif requires_sources and snap.sources_available is not True:
             refused[name] = "sources_unavailable"
-        elif open_charges(name) >= snap.worker_limit:
-            refused[name] = "worker_limit"
+        elif (missing := _missing_capability(snap, origin, model, account)) is not None:
+            refused[name] = missing
         elif (
             pressure_refusal := _snapshot_pressure_refusal(
                 snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
@@ -917,18 +950,20 @@ class ChargeIndex:
             return None
         return self._charge(server, doc, path)
 
+    def names(self, server: str) -> frozenset[str]:
+        """The file name of every open charge, unread."""
+        try:
+            return frozenset(path.name for path in (self.root / server).iterdir()
+                             if path.suffix == ".json" and not path.name.startswith("."))
+        except FileNotFoundError:
+            return frozenset()
+
     def entries(self, server: str) -> list[Charge]:
         """Every open charge. An entry released between the listing and its read is skipped; an unreadable or
         corrupt one raises, so it can never be counted as free capacity."""
-        directory = self.root / server
-        try:
-            names = sorted(directory.iterdir())
-        except FileNotFoundError:
-            return []
         charges = []
-        for path in names:
-            if path.suffix != ".json" or path.name.startswith("."):
-                continue
+        for name in sorted(self.names(server)):
+            path = self.root / server / name
             try:
                 doc = _read_json(path)
             except FileNotFoundError:
@@ -1008,14 +1043,18 @@ def reserve_charge(index: ChargeIndex, charge: Charge, hold: Callable[[], None])
 
 
 def reserve_slot(tasks: Path, server: str, limit: int, task_id: str, nonce: str, hold: Callable[[], None]) -> None:
-    """Called under the main admission lock, with no network calls."""
+    """Called under the main admission lock, with no network calls.
+
+    ``limit`` is ``host_admission.plan_placement``'s: the charges its memory reading already covered plus the workers
+    that reading had room for. Dispatches that planned on the same reading cannot together exceed it.
+    """
     from lu_machinery.dispatcher.worker import _identity
 
     index = ChargeIndex(state_directory(tasks))
     if index.quarantined(server):
         raise PlacementError("placement_server_ineligible", f"{server}: quarantined")
     if index.count(server) >= limit:
-        raise PlacementError("placement_server_ineligible", f"{server}: worker_limit")
+        raise PlacementError("placement_server_ineligible", f"{server}: does_not_fit")
     pid = os.getpid()
     start = _identity(pid)
     if not start:

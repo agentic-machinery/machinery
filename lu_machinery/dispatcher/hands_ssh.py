@@ -64,10 +64,12 @@ _PRESSURE_HELLO_FIELDS = (
     "memory_psi_some_total",
     "memory_psi_age_s",
 )
+# What the peer can run (#3162): model IDs, account labels and the origins it has a checkout of. None: it did not say.
+_CAPABILITY_HELLO_FIELDS = ("models", "accounts", "repositories")
 HELLO_FIELDS = (
     "protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
     "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available",
-    *_PRESSURE_HELLO_FIELDS,
+    *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS,
 )
 
 
@@ -203,9 +205,9 @@ class SshHands:
         reply, _ = self._call("hello")
         if reply.get("server") != self.server:
             raise PlacementError("placement_hello_mismatch", "server")
-        # Older peers omit sources_available and memory PSI pressure fields.
-        # An explicit null for sources_available is malformed; null pressure fields mean unknown PSI on the peer.
-        reply = {"sources_available": False, **dict.fromkeys(_PRESSURE_HELLO_FIELDS), **reply}
+        # Older peers omit sources_available, memory PSI pressure and capability fields.
+        # An explicit null for sources_available is malformed; a null pressure or capability field means unknown.
+        reply = {"sources_available": False, **dict.fromkeys(_PRESSURE_HELLO_FIELDS + _CAPABILITY_HELLO_FIELDS), **reply}
         hello: dict[str, Any] = {name: reply.get(name) for name in HELLO_FIELDS}
         counts = [hello[name] for name in ("protocol_version", "available_memory_bytes", "ops_slice_memory_bytes",
                                            "runner_slice_memory_bytes")]
@@ -231,6 +233,10 @@ class SshHands:
             if type(age_val) not in (int, float) or not math.isfinite(age_val) or age_val < 0.0:
                 raise PlacementError("placement_hello_invalid")
             hello["memory_psi_age_s"] = float(age_val)
+        for name in _CAPABILITY_HELLO_FIELDS:
+            names = hello[name]
+            if names is not None and not (isinstance(names, list) and all(isinstance(item, str) for item in names)):
+                raise PlacementError("placement_hello_invalid")
         hello["available_cpu"] = float(cpu)
         return hello
 

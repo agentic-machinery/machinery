@@ -336,15 +336,20 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
 def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
-    requires_sources: bool = False,
+    requires_sources: bool = False, origin: Callable[[], str] | None = None, model: str | None = None,
+    account: str | None = None,
 ) -> tuple[placement.Decision | None, int]:
-    """Resolve placement before admission. An explicit peer request cannot become a main run."""
+    """Resolve placement before admission. An explicit peer request cannot become a main run.
+
+    The second value is the most charges the chosen peer may have open when ``placement.reserve_slot`` takes this one:
+    those open before its memory was read, plus the workers of this class that reading has room for.
+    """
     if config.missing_default is not None and server not in (None, placement.MAIN):
         raise placement.PlacementError("placement_disabled", f"no settings file at {config.missing_default}")
     if not config.settings.enabled or server == placement.MAIN:
         decision = placement.place(
-            config.settings, task_class=placement.ClassReserve(job_class, 1, 1), snapshots=dict,
-            open_charges=lambda _: 0, quarantined=lambda _: False, now=time.monotonic(), server=server,
+            config.settings, task_class=placement.ClassReserve(job_class, 1), snapshots=dict,
+            quarantined=lambda _: False, now=time.monotonic(), server=server,
         )
         return (decision if config.settings.enabled else None), 0
     task_class = config.classes.get(job_class)
@@ -359,19 +364,29 @@ def plan_placement(
         return placement.Decision(placement.MAIN, reason), 0
     if server is not None and server not in config.servers:
         raise placement.PlacementError("placement_server_ineligible", f"{server}: unknown")
+    repository = None
+    if origin is not None:
+        try:
+            repository = origin()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if server is not None:
+                raise
+            return placement.Decision(placement.MAIN, "origin unverified"), 0
 
     from lu_machinery.dispatcher import worker
 
     tasks = tasks_dir()
     index = placement.ChargeIndex(placement.state_directory(tasks))
     snapshots: dict[str, placement.Snapshot | None] = {}
+    covered: dict[str, frozenset[str]] = {}
     for name, entry in config.servers.items():
         if server is not None and name != server:
             continue
         if entry.weight == "manual_only" and server is None:
-            snapshots[name] = placement.Snapshot(name, 0, False, 0, 0, weight=entry.weight)
+            snapshots[name] = placement.Snapshot(name, 0, False, 0, weight=entry.weight)
             continue
         hands = config.hands(name)
+        covered[name] = index.names(name)
         try:
             snapshot = config.snapshot(hands)
         except (placement.HandsUnreachable, placement.HandsReplyLost):
@@ -390,15 +405,37 @@ def plan_placement(
             worker.reconcile_placement(tasks, hands, config.settings)
         snapshots[name] = snapshot
     limits = legacy.load_thresholds()
+    floor_bytes = int(limits.min_mem_available_gib * 1024**3)
+    model, account = _runs_on(job_class.partition(":")[0], model, account)
     decision = placement.place(
-        config.settings, task_class=task_class, snapshots=lambda: snapshots, open_charges=index.count,
+        config.settings, task_class=task_class, snapshots=lambda: snapshots,
         quarantined=index.quarantined, now=time.monotonic(), server=server, requires_sources=requires_sources,
+        origin=repository, model=model, account=account,
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
-        min_mem_available_bytes=int(limits.min_mem_available_gib * 1024**3),
+        min_mem_available_bytes=floor_bytes,
     )
-    return decision, config.servers[decision.server].worker_limit if decision.server != placement.MAIN else 0
+    chosen = snapshots.get(decision.server)
+    if chosen is None:
+        return decision, 0
+    still_open = {f"{charge.task_id}.{charge.nonce}.json" for charge in index.entries(decision.server)}
+    room = int(placement.memory_fit(chosen, task_class, floor_bytes))
+    return decision, len(still_open & covered[decision.server]) + room
+
+
+def _runs_on(agent: str, model: str | None, account: str | None) -> tuple[str, str | None]:
+    """The catalog model ID and ``<agent>:<label>`` a server must report for this task (``Host.hello``)."""
+    from lu_machinery.agent_runtime import agy_accounts, attempt_boundary, codex_accounts
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
+
+    catalog = load_model_catalog()
+    model = _resolved_model(agent, model) or "unspecified"
+    defaults = {"agy": agy_accounts.DEFAULT_AGY_ACCOUNT, "claude": attempt_boundary.DEFAULT_CLAUDE_ACCOUNT,
+                "codex": codex_accounts.DEFAULT_CODEX_ACCOUNT}
+    return (canonical_model_id(checks._normalize_native_claude_alias(agent, model, catalog), catalog) or model,
+            f"{agent}:{account or defaults[agent]}" if agent in defaults else None)
 
 
 # --- An orchestrator turn's stream lease (DRIVERS-1122) -------------------------------------------------------------
