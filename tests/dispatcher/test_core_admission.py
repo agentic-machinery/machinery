@@ -1871,7 +1871,8 @@ def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
     retired = deepcopy(model_catalog.load_model_catalog())
     del retired["models"]["claude-sonnet-5-6"]
     with monkeypatch.context() as patched:
-        patched.setattr(model_catalog, "load_model_catalog", lambda *_a, **_k: retired)
+        for module in (model_catalog, checks):
+            patched.setattr(module, "load_model_catalog", lambda *_a, **_k: retired)
         for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
             with pytest.raises(ValueError, match="retired in the model catalog"):
                 checks.check_model_admission("claude", alias, "read-only", {}, b"")
