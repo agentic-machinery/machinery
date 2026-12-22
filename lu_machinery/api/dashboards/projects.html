@@ -425,8 +425,8 @@ const EXPIRED_JOIN_PLAN = Object.freeze({...analyzePlanning(null), status: "mile
 
 // The server's clock at this moment: the snapshot's own observation time plus its age on this page.
 // HTTP Date has whole seconds and the server renews it on a timer, so it can lag the real time by this much.
-const SERVER_DATE_LAG_MS = 5000;
-const CLOCK_SLACK_MS = 2000;
+const SERVER_DATE_LAG_MS = 5000; // not-a-parameter: the lag the web server's own Date timer allows
+const CLOCK_SLACK_MS = 2000; // not-a-parameter: rounding between the browser's two clocks
 
 // The latest the server's clock can be now: the response's Date and its lag, plus the time since the request
 // started, so a slow response never keeps a number past its deadline. Null when either is unknown.

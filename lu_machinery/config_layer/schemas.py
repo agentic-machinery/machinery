@@ -1725,6 +1725,28 @@ def _validate_job_routing(data: Any, file_path: Path) -> None:
                 _fail(file_path, f"{key}.tiers[{index}]", "each model needs a route")
 
 
+def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
+    fields = {
+        "milestones": frozenset({"stale_after_s"}),
+        "lesson_report": frozenset({"port", "refresh_s", "stale_after_s", "timeout_s", "max_bytes"}),
+    }
+    root = _require_dict(data, file_path, "<root>")
+    names = frozenset({"schema_version", *fields})
+    _check_keys(root, file_path, "", required=names, allowed=names)
+    if root["schema_version"] != "monitor-schedule.v1":
+        _fail(file_path, "schema_version", "expected monitor-schedule.v1")
+    for name, keys in fields.items():
+        row = _require_dict(root[name], file_path, name)
+        _check_keys(row, file_path, name, required=keys, allowed=keys)
+        for key in sorted(keys):
+            _require_number(row[key], file_path, f"{name}.{key}", exclusive_min=0)
+    for key in ("port", "max_bytes"):
+        if type(root["lesson_report"][key]) is not int:
+            _fail(file_path, f"lesson_report.{key}", "expected an integer")
+    if root["lesson_report"]["port"] > 65535:  # not-a-parameter: the TCP port range
+        _fail(file_path, "lesson_report.port", "expected a TCP port")
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "agent_budgets.yaml": _validate_agent_budgets,
@@ -1748,6 +1770,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "job_routing.yaml": _validate_job_routing,
     "launcher_stream_aliases.tsv": _validate_launcher_stream_aliases,
     "model_catalog.yaml": _validate_model_catalog,
+    "monitor_schedule.yaml": _validate_monitor_schedule,
     "npm-audit-ignore.yaml": _validate_audit_ignore,
     "pip-audit-ignore.yaml": _validate_audit_ignore,
     "pool_pace.yaml": _validate_pool_pace,

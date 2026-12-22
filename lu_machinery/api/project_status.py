@@ -191,7 +191,7 @@ def _lessons(ctx: MonitorContext, at: _Readings) -> dict[str, Any]:
     source, stored = "kubedojo_lesson_report", lesson_acceptance.stored(ctx)
     if stored.get("value") is None:
         return at.missing(source, stored.get("reason") or "lesson_report_not_read", observed=stored.get("observed_at"))
-    return at.ok(source, stored["value"], [(stored.get("observed_at"), lesson_acceptance.FRESHNESS_BOUND_SECONDS)])
+    return at.ok(source, stored["value"], [(stored.get("observed_at"), lesson_acceptance.settings()["stale_after_s"])])
 
 
 def _withheld(at: _Readings) -> dict[str, Any]:

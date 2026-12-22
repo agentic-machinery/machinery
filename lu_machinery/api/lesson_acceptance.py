@@ -12,28 +12,32 @@ from datetime import UTC, datetime
 from typing import Any
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import load_config_data
 
 from .monitor_context import MonitorContext
 from .panel_values import mapping
 from .state_helpers import cache_get_or_compute, cache_get_stored, ctx_scoped_ttl_key
 
 PROJECT_KEY = "kube-dojo"
-REFRESH_SECONDS = 300.0
-FRESHNESS_BOUND_SECONDS = 420.0
 LOCALE = "en"
-_HOST, _PORT, _PATH = "127.0.0.1", 8768, "/api/content/coverage"
+_HOST = "127.0.0.1"  # not-a-parameter: the report is only ever read from this machine
+_PATH = "/api/content/coverage"
 _SCHEMA = "kubedojo.content_coverage.v1"
-_TIMEOUT_S = 10.0
-_MAX_BYTES = 16 << 20  # The report lists every page; it is 3 MB for 1,655 pages.
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}", re.ASCII)
 
 
+def settings() -> dict[str, Any]:
+    """The report's port, schedule and limits, from ``monitor_schedule.yaml``."""
+    return mapping(load_config_data("monitor_schedule.yaml")["lesson_report"])
+
+
 def _fetch() -> bytes | None:
-    connection = http.client.HTTPConnection(_HOST, _PORT, timeout=_TIMEOUT_S)
+    source = settings()
+    connection = http.client.HTTPConnection(_HOST, source["port"], timeout=source["timeout_s"])
     try:
         connection.request("GET", _PATH, headers={"Accept": "application/json"})
         response = connection.getresponse()
-        return response.read(_MAX_BYTES + 1) if response.status == 200 else None
+        return response.read(source["max_bytes"] + 1) if response.status == 200 else None
     except (OSError, http.client.HTTPException):
         return None
     finally:
@@ -62,7 +66,7 @@ def collect() -> dict[str, Any]:
     if body is None:
         return {**reading, "reason": "lesson_report_unreachable"}
     try:
-        report = mapping(json_depth.loads(body, max_depth=32)) if len(body) <= _MAX_BYTES else {}
+        report = mapping(json_depth.loads(body, max_depth=json_depth.MAX_DEPTH_CEILING)) if len(body) <= settings()["max_bytes"] else {}
     except (ValueError, RecursionError):
         report = {}
     if report.get("coverage_health") == "unknown":
@@ -90,6 +94,6 @@ def stored(ctx: MonitorContext) -> dict[str, Any]:
 
 def refresh_if_due(ctx: MonitorContext) -> None:
     """Read the report again once the stored one is due, or at once after a failed read."""
-    entry = cache_get_stored(_key(ctx))
-    if entry is None or entry[1] >= REFRESH_SECONDS or mapping(entry[0]).get("value") is None:
-        cache_get_or_compute(_key(ctx), REFRESH_SECONDS, collect, force=True)
+    entry, refresh_s = cache_get_stored(_key(ctx)), settings()["refresh_s"]
+    if entry is None or entry[1] >= refresh_s or mapping(entry[0]).get("value") is None:
+        cache_get_or_compute(_key(ctx), refresh_s, collect, force=True)

@@ -41,6 +41,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from lu_machinery.api import panel_values
 from lu_machinery.api.monitor_context import MonitorContext
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepoError,
     load_fleet_repos,
@@ -56,9 +57,9 @@ logger = logging.getLogger(__name__)
 
 ROUTING_BUDGET_MAX_AGE_S = 900.0
 VISIBILITY_FRESHNESS_BOUND_S = 210.0
-# The milestone source refreshes every 300 s and is healthy up to 420 s (milestones_router.FRESHNESS_BOUND_SECONDS).
+# The milestone source is healthy up to this age (also milestones_router.FRESHNESS_BOUND_SECONDS).
 # This is the age of the data only: the visibility gate keeps its own 210 s.
-_MILESTONES_STALE_AFTER_S = 420.0
+MILESTONES_STALE_AFTER_S = float(load_config_data("monitor_schedule.yaml")["milestones"]["stale_after_s"])
 _VISIBILITY_KEY = "visibility:current"
 _CONFIRMED_PAIRS = "confirmed-public-pairs"
 VISIBILITY_DIGEST_HEADER = "x-snapshot-visibility-digest"
@@ -1251,13 +1252,13 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
         ),
         SnapshotSpec(
             "milestones:default", "/api/milestones",
-            interval_s=120.0, stale_after_s=_MILESTONES_STALE_AFTER_S, timeout_s=30.0,
+            interval_s=120.0, stale_after_s=MILESTONES_STALE_AFTER_S, timeout_s=30.0,
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(
             # Renders stored collections only; the live worker count in it is good for 60 s.
             "milestones:monitor", "/api/milestones", query="view=monitor",
-            interval_s=30.0, stale_after_s=_MILESTONES_STALE_AFTER_S, timeout_s=30.0,
+            interval_s=30.0, stale_after_s=MILESTONES_STALE_AFTER_S, timeout_s=30.0,
             aging_kind="milestones", wave=3, visibility_gated=True,
         ),
         SnapshotSpec(

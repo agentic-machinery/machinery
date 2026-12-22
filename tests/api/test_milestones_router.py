@@ -1854,7 +1854,8 @@ def test_lesson_report_is_read_from_the_project_service(monkeypatch) -> None:
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        monkeypatch.setattr(lesson_acceptance, "_PORT", server.server_port)
+        source = {**lesson_acceptance.settings(), "port": server.server_port}
+        monkeypatch.setattr(lesson_acceptance, "settings", lambda: source)
         reading = lesson_acceptance.collect()
         server.shutdown()
     assert reading["reason"] is None

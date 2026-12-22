@@ -24,6 +24,7 @@ from .monitor_context import MonitorContext, get_ctx
 from .opsec_sanitize import sanitize_text
 from .panel_values import snapshot_headers, timestamp
 from .project_status import project_status
+from .snapshot_store import MILESTONES_STALE_AFTER_S
 from .state_helpers import cache_get_stored, ctx_scoped_ttl_key, schedule_cache_refresh
 
 router = APIRouter()
@@ -31,7 +32,7 @@ REFRESH_SECONDS = 300.0
 REPOSITORY_TIMEOUT_SECONDS = 20.0
 MAX_PAGES = 20
 FRESHNESS = "Refreshes every 5 minutes while this page is open; healthy data is at most 7 minutes old. Older data and failures are marked."
-FRESHNESS_BOUND_SECONDS = 420.0
+FRESHNESS_BOUND_SECONDS = MILESTONES_STALE_AFTER_S
 
 HISTORY_DAYS = 14
 HISTORY_REFRESH_SECONDS = 3600.0
