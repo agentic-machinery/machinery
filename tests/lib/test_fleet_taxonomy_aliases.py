@@ -465,3 +465,30 @@ def _configured_launcher_roots(configured_roots, monkeypatch):
     copy_interactive_launcher_checkout(root)
     monkeypatch.setattr(sys.modules[__name__], "_REPO_ROOT", root)
     return configured_roots
+
+
+def test_one_launch_looks_a_selector_up_once(tmp_path: Path) -> None:
+    """Defect class: a launch that starts two interpreters for every repeated lookup of its own selector."""
+    script = """
+export _LAUNCHER_RESOLVED_FOR=planted _LAUNCHER_RESOLVED=planted
+source "$1"
+_handoff_python() {
+  printf 'x\n' >> "$LOG"
+  case "$*" in
+    *load_launcher_bindings*) [ "${@: -1}" = unknown ] || printf 'stream\tlane\n' ;;
+    *) [ "${@: -1}" = stream ] && printf '%s' "$EPIC" ;;
+  esac
+}
+count() { wc -l < "$LOG" | tr -d ' '; }
+EPIC=42
+launcher_selector_resolve alias > /dev/null
+echo "$(launcher_selector_lane alias) $(launcher_selector_stream alias) $(count)"
+launcher_selector_resolve unknown > /dev/null || launcher_selector_resolve unknown || echo "refused $(count)"
+EPIC=43 LU_PYTHON=/other launcher_selector_resolve alias
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "bash", str(_HANDOFF_IDENTITY_SH)],
+        capture_output=True, text=True, check=False, timeout=30,
+        env={"PATH": os.defpath, "LU_PYTHON": "/bound", "LOG": str(tmp_path / "log")},
+    )
+    assert result.stdout.splitlines() == ["lane epic:42 2", "refused 6", "lane\tepic:43"], result.stderr

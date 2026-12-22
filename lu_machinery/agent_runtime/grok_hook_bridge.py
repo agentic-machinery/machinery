@@ -7,7 +7,7 @@ adds the shape the guards require; an unreadable event or missing guard denies.
 Reviewer sessions and write sessions both enter through this bridge.
 
 The guard argument is exactly one tracked guard path in the release's shared
-hooks directory. Python guards execute with this process's interpreter and -I;
+hooks directory, or the release's guard runner with one of its set names. Python guards execute with this process's interpreter and -I;
 shell guards execute directly. The configured product root plays no part.
 Other paths, interpreters and extra arguments deny.
 """
@@ -19,6 +19,8 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+
+from lu_machinery.agent_runtime.guard_runner import GUARD_SETS
 
 # Claude matchers auto-expand to some Grok ids (Bash → run_terminal_command,
 # Write|Edit|MultiEdit → search_replace). Write sessions also name the
@@ -57,6 +59,8 @@ def guard_argv(command: str) -> list[str]:
     def tracked(guard: Path) -> bool:
         return guard == hooks_dir / guard.name
 
+    if len(argv) == 2 and argv[0] == str(machinery_path("agent_runtime/guard_runner.py")) and argv[1] in GUARD_SETS:
+        return [sys.executable, "-I", *argv]
     if len(argv) != 1:
         raise GuardInvocationError("one tracked fleet guard path required")
     guard = Path(argv[0])
@@ -87,7 +91,13 @@ def main() -> int:
         translated["tool_name"] = tool_name
         translated["tool_input"] = dict(tool_input)
         translated["tool_input"].setdefault("cwd", payload.get("cwd"))
-        result = subprocess.run(argv, input=json.dumps(translated), text=True, check=False, timeout=10)
+        # The runner ends an overdue guard itself, so its own bound is the sum of their deadlines.
+        guards = GUARD_SETS.get(argv[-1], ())
+        timeout = sum(seconds for _, seconds in guards) + 5 if guards else 10
+        # guard_argv returns only an installed guard, or the installed runner with a known set name; no shell runs.
+        result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+            argv, input=json.dumps(translated), text=True, check=False, timeout=timeout,
+        )
         return 0 if result.returncode == 0 else 2
     except (ImportError, OSError, ValueError, TypeError, RecursionError, subprocess.TimeoutExpired) as exc:
         detail = f": {exc}" if isinstance(exc, GuardInvocationError) else ""
