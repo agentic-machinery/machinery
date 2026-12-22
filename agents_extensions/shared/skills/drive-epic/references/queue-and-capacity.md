@@ -4,7 +4,8 @@ Read when picking the next action, disposing of the epic's open issues, or decid
 
 ## §2. Pick the next unblocked action
 
-Apply the latest operator directive over older conflicting stop text. A pause needs an explicit operator release; a newer
+Before you choose work, reconcile the latest operator directive with the issue, the frozen packet and the handoff, and apply
+it over older conflicting stop text. A pause needs an explicit operator release; a newer
 unrelated directive is not one. Record superseded instructions and unresolved conflicts.
 
 Check the stream tail and handoff, the epic's open issues, the build and review queue, and Monitor's project, milestone
@@ -40,7 +41,7 @@ is no review of record and never merges, and same-family Grok must not review an
 
 Idle paid lanes are a direct loss. A *free lane* is a healthy, budget-eligible seat with no live work; a *ready item* is
 valuable, unblocked and has an integration path. **Precedence:** correctness and quality, safety and resource bounds,
-dependency and critical path, then utilization.
+dependency and critical path, then utilization, and a later one never overrides an earlier one.
 
 1. **Waits are dispatch windows.** After any dispatch or review request, fill every free lane with a compatible ready item
    before holding. While review or CI runs on unit N, author N+1 only up to the WIP and resource cap; N regains priority
@@ -51,7 +52,7 @@ dependency and critical path, then utilization.
 3. **Keep a forecast of ready work.** An empty queue is a driver defect unless the epic is done or a code applies. Report
    banked follow-ups to the CTO.
 4. **No busywork:** no placeholder agents, artificial splitting, premature PRs or work without an integration path.
-5. **Disk wins every conflict.** Before fan-out read `/api/telemetry/v1/servers`, `/api/ops/v1/disk` and
+5. **Disk wins every conflict.** Before fan-out read `/api/telemetry/v1/servers` and `/api/ops/v1/disk` for every server, and
    `df -h <primary checkout>/.worktrees` (the checkout itself before its first worktree), and first clear retained worktrees
    whose content is published.
 

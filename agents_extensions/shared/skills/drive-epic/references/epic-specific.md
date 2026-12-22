@@ -30,7 +30,7 @@ sweep triaged (build program §5 step 10). Engine-on-`main` and gates green in a
 1. **Nothing typed**: every Ukrainian string is a tool copy or the writer's resolved text. Fix a defect at its layer (plan, pack,
    word store, prompt, gate or code), never by hand-editing a lesson or a generated file (R-12, R-35).
 2. A module has as many lessons as its content needs (R-02); the arc's `est_lessons` is an estimate, never a target.
-3. The plan fixes each lesson's activities (count, type, placement); the writer cannot change them. Activity volume, correctness and
+3. The plan fixes each lesson's activities (count, type, placement); the writer cannot add or change them. Activity volume, correctness and
    workbook variety are acceptance criteria.
 4. The **driver does not decide Ukrainian**; the sources override any model (R-35). Language work and its reviews go only to
    sanctioned language lanes, cross-family to the author, with the Sources MCP. If an AGY run ends `agy_background_task_canceled`

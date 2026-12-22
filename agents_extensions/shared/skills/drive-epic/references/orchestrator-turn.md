@@ -24,7 +24,7 @@ dispatched task, so a turn never starts another turn.
   or not, holds the stream: stop. `orchestrator_lease_unknown` means nothing started and the stream may stay held until
   the recovery runbook proves otherwise. Neither is retried or forced.
 - Settle with `dispatch wait <task-id> --run-nonce <nonce> --timeout 300`, repeated only while it returns 124. Exit 0 is
-  `done`; exit 1 is any other terminal status; report any other exit. Read the record with
+  `done`; exit 1 is any other terminal status; report any other exit, never retry it. Read the record with
   `dispatch status <task-id> --run-nonce <nonce>`.
 
 **Limits.** At most 4 live turns fleet-wide (`DISPATCH_MAX_LIVE_ORCHESTRATORS` can only lower it). During the canary the
@@ -95,7 +95,7 @@ Never copy files between task folders:
 - `stage-result` checks the source's `done` status, nonce and `result_sha256`, and writes a read-only copy at
   `$LU_TASKS_DIR/<target-task-id>.inputs/<source-task-id>.<nonce>.result`. A coordinator may do this for its own children,
   into itself or another live child it started; the CTO seat for any finished task. Repeating a call is safe.
-- `--input-from-task` (repeatable) stages the same checked result into a new task before launch and lists its path in the
+- `--input-from-task <task-id>:<run-nonce>` (repeatable) stages the same checked result into a new task before launch and lists its path in the
   prompt, except for isolated review attempts, Muse and Savant.
 
 ## Handoff receipt and outcomes

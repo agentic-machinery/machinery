@@ -23,7 +23,7 @@ Read at cold start and whenever you lose track of fleet state. The inbox drain i
 4. Check `/api/issues/streams` against native GitHub issue parents and the stream handoff. Monitor's `/projects`,
    `/api/milestones` and `/api/git/pull-requests` show project and PR progress; the CTO
    [recipes](../../cto/references/recipes.md#which-monitor-read-answers-which-question) say which read answers which question.
-   Run `gh` by hand only for what no Monitor read covers, and verify issues, PR heads, review and CI on GitHub before you act.
+   Run `gh` by hand only for what no Monitor read covers, and verify issues, PR heads, review and CI on GitHub and in the Fleet records before you act.
 
 The steering snapshot, which a Claude driver also gets at SessionStart and after every compaction, points to evidence and is
 none itself: each section says `fresh`, `stale` or `unknown`. Missing, stale or partial evidence leaves that scope unknown.

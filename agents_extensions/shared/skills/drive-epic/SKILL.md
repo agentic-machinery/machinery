@@ -89,7 +89,8 @@ Ask Opus 5.5 or Sol 6.2 for critique and design input. Rules core P6 decides who
 - an architecture, layout or process change, and a fragile fix whose right layer is unclear;
 - a contested review verdict (author and reviewer disagree, or two reviewers split);
 - a route that would trip `risk_quality_floor` in `model_catalog.yaml`, which binds you too;
-- a repo-wide interruption of another lane (generated artifacts, linter or Python-version bumps);
+- a repo-wide interruption of another lane (generated artifacts, linter or Python-version bumps, a cross-track
+  architecture conflict);
 - **operator only:** the §7-rollout rows that say so.
 
 Passing gates is necessary, not sufficient: check that the real artifact renders or runs before you say "ready". This skill

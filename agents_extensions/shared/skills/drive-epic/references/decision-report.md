@@ -37,7 +37,7 @@ Never for routine low- or medium-risk PRs or dependency bumps.
   finding counts like any other.
 - **On a PR**, the council shares the [review budget](../../review-loop/references/policy.md#4-convergence): all members on
   one head are one round. After round 2 it reads that unchanged head, and the third head is kept for the fixes and the
-  reviewer of record. It never replaces the review of record or clears a recorded rejection. Put round, member,
+  reviewer of record. Otherwise bring the head up to date first. It never replaces the review of record or clears a recorded rejection. Put round, member,
   verdict, score and key finding in the PR body.
 - **Record** dissent, dispositions, owners, what the reviewer of record missed, cost and rework avoided.
 

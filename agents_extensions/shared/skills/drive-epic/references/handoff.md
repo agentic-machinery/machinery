@@ -10,7 +10,7 @@ Claude), not on a compact count. The driver-state database is the lane's handoff
 
 ### Record work throughout the cycle
 
-Record every new order, commitment, goal, in-flight task, blocker, decision and next action as an item with an owner and a
+Record every new order, commitment, goal, in-flight task, blocker, decision and next action as an item of the matching kind, with an owner and a
 done condition. Goals go under their program's `operator_order` with `--parent <id>`. An `inflight` item carries the task ID
 and the FULL run nonce, which `dispatch wait` compares exactly.
 
