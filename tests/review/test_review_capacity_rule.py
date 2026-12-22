@@ -13,8 +13,9 @@ from lu_machinery.review import closeout_cli
 from lu_machinery.review.capacity import review_capacity, review_capacity_action
 from lu_machinery.review.reviewer_resolver import ResolverInputs, resolve_reviewer
 from tests.claude_route_accounts import HOST_ACCOUNT
-from tests.helpers import current_sol
+from tests.helpers import current_opus, current_sol
 
+CURRENT_OPUS = current_opus()
 CURRENT_SOL = current_sol()
 
 
@@ -46,13 +47,13 @@ def inputs(data):
 
 def test_c6b_pace_only_selects_opus_without_attesting_missing_health():
     result = resolve_reviewer(inputs(snapshot()))
-    assert result.selected.concrete_model == "claude-opus-5-5"
+    assert result.selected.concrete_model == CURRENT_OPUS
     # Known allowance does not manufacture verified route health.
     assert result.selected.health != "healthy"
     assert result.selected.capacity.pressure == 9
 
 
-@pytest.mark.parametrize("key", ["claude", "claude-opus-5-5", "anthropic"])
+@pytest.mark.parametrize("key", ["claude", CURRENT_OPUS, "anthropic"])
 @pytest.mark.parametrize("status", ["hot", " HOT ", "near_cap"])
 @pytest.mark.parametrize("remaining", [54, 1])
 def test_capacity_uses_the_same_supported_aliases_as_health(key, status, remaining):
@@ -60,23 +61,23 @@ def test_capacity_uses_the_same_supported_aliases_as_health(key, status, remaini
     record = data["agents"].pop("claude")
     data["agents"][key] = record
     result = resolve_reviewer(inputs(data))
-    opus = next(item for item in result.trace if item.name == "claude-opus-5-5")
+    opus = next(item for item in result.trace if item.name == CURRENT_OPUS)
     assert opus.capacity.remaining_pct == remaining
     assert opus.capacity.near_cap is (remaining == 1)
     if remaining == 1:
         assert result.selected is None
     else:
-        assert result.selected.name == "claude-opus-5-5"
+        assert result.selected.name == CURRENT_OPUS
         assert result.selected.health is None
         assert result.selected.capacity.pressure == 9
 
 
 def test_model_health_alias_cannot_hide_canonical_seat_exhaustion():
     data = snapshot(remaining=1)
-    data["agents"]["claude-opus-5-5"] = {"status": "cool", "health": {"healthy": True}}
+    data["agents"][CURRENT_OPUS] = {"status": "cool", "health": {"healthy": True}}
     result = resolve_reviewer(inputs(data))
     assert result.selected is None
-    opus = next(item for item in result.trace if item.name == "claude-opus-5-5")
+    opus = next(item for item in result.trace if item.name == CURRENT_OPUS)
     assert opus.capacity.remaining_pct == 1 and opus.capacity.near_cap
 
 
@@ -84,7 +85,7 @@ def test_model_health_alias_cannot_hide_canonical_seat_exhaustion():
 def test_tightest_allowance_at_or_below_reserve_excludes(weekly, short):
     result = resolve_reviewer(inputs(snapshot(remaining=weekly, short=short)))
     assert result.selected is None
-    opus = next(item for item in result.trace if item.name == "claude-opus-5-5")
+    opus = next(item for item in result.trace if item.name == CURRENT_OPUS)
     assert opus.health == "near_cap"
     if min(weekly, short) == 0:
         assert opus.reason == opus.capacity.hard_reason == "Review allowance exhausted (0% remaining)"
@@ -101,7 +102,7 @@ def test_credit_policy_threshold_does_not_set_the_claude_near_cap(monkeypatch):
     policy = replace(credit_lane.load_policy(), near_cap_remaining_pct=55)
     monkeypatch.setattr(credit_lane, "load_policy", lambda: policy)
     selected = resolve_reviewer(inputs(snapshot())).selected
-    assert selected is not None and selected.concrete_model == "claude-opus-5-5"
+    assert selected is not None and selected.concrete_model == CURRENT_OPUS
     assert not selected.capacity.near_cap
 
 
@@ -130,7 +131,7 @@ def test_capacity_reads_one_fresh_policy_per_call(monkeypatch):
 @pytest.mark.parametrize("data", [snapshot(stale=True, remaining=0), {"agents": {"claude": {"status": "near_cap"}}}])
 def test_stale_or_missing_allowance_is_advisory_and_recorded(data):
     result = resolve_reviewer(inputs(data))
-    assert result.selected.concrete_model == "claude-opus-5-5"
+    assert result.selected.concrete_model == CURRENT_OPUS
     assert result.selected.health is None
     capacity = review_capacity(data["agents"]["claude"], data.get("diagnostics"), lane="claude")
     assert capacity.freshness in {credit_lane.STALE, credit_lane.UNKNOWN}
@@ -177,7 +178,7 @@ def test_pace_pressure_does_not_rank_reviewers():
     data["agents"]["claude"]["codexbar"]["weekly_pace_delta_pct"] = 90
     assert resolve_reviewer(request).selected.name == baseline.name
     assert resolve_reviewer(request).selected.selection_score == baseline.selection_score
-    assert resolve_reviewer(inputs(data)).selected.concrete_model == "claude-opus-5-5"
+    assert resolve_reviewer(inputs(data)).selected.concrete_model == CURRENT_OPUS
 
 
 def test_10016_usage_snapshot_does_not_rank_reviewers():
@@ -190,7 +191,7 @@ def test_10016_usage_snapshot_does_not_rank_reviewers():
     assert result.selected.concrete_model == CURRENT_SOL
     assert result.selected.capacity.remaining_pct is None
     assert result.selected.capacity.freshness == credit_lane.UNKNOWN
-    opus = next(item for item in result.trace if item.name == "claude-opus-5-5")
+    opus = next(item for item in result.trace if item.name == CURRENT_OPUS)
     assert opus.status == "eligible"
     assert opus.health == "healthy"
     assert result.selected.selection_score[:-2] == opus.selection_score[:-2]
@@ -208,7 +209,7 @@ def test_10016_usage_snapshot_does_not_rank_reviewers():
 def test_sole_reviewer_distinguishes_usage_forecasts_from_operational_failures(lane, reason):
     data = snapshot(**lane)
     assert (resolve_reviewer(inputs(data)).selected is None) is bool(reason)
-    blocked, cause = review_capacity_action("claude", data["agents"]["claude"], data["diagnostics"], "claude-opus-5-5")
+    blocked, cause = review_capacity_action("claude", data["agents"]["claude"], data["diagnostics"], CURRENT_OPUS)
     assert blocked is bool(reason)
     assert reason in cause
 
@@ -294,7 +295,7 @@ def test_unreadable_policy_dispatch_keeps_retained_reserve(monkeypatch, remainin
     monkeypatch.setattr(credit_lane, "load_policy", lambda: (_ for _ in ()).throw(ValueError("unreadable")))
     data = snapshot(remaining=remaining)
     blocked, reason = review_capacity_action(
-        "claude", data["agents"]["claude"], data["diagnostics"], "claude-opus-5-5"
+        "claude", data["agents"]["claude"], data["diagnostics"], CURRENT_OPUS
     )
     assert blocked is expected_blocked
     assert reason == ("near_cap (1% remaining)" if expected_blocked else "")
@@ -307,7 +308,7 @@ def test_legacy_normalization_keeps_writer_policy_but_review_ignores_hot():
     assert normalize_routing_snapshot(data) == {"claude": "near_cap", "codex": "healthy"}
     result = resolve_reviewer(ResolverInputs(author_model="grok-4.7", risk="critical", routing_snapshot=data, claude_account=HOST_ACCOUNT))
     assert result.selected.concrete_model == CURRENT_SOL
-    assert next(item for item in result.trace if item.concrete_model == "claude-opus-5-5").status == "eligible"
+    assert next(item for item in result.trace if item.concrete_model == CURRENT_OPUS).status == "eligible"
 
 
 def test_need_login_lane_is_excluded_without_failing_snapshot_resolution():
@@ -416,7 +417,7 @@ def test_need_login_lane_is_excluded_without_failing_snapshot_resolution():
     ],
 )
 def test_existing_admission_hard_blocks(record, reason):
-    blocked, cause = review_capacity_action("claude", record, None, "claude-opus-5-5")
+    blocked, cause = review_capacity_action("claude", record, None, CURRENT_OPUS)
     assert blocked and reason in cause
 
 
@@ -435,7 +436,7 @@ def test_sole_pace_only_reviewer_cannot_exceed_durable_reservation_limits(tmp_pa
         reads.append(data)
         result = resolve_reviewer(inputs(data))
         selected = result.selected
-        assert selected.concrete_model == "claude-opus-5-5"
+        assert selected.concrete_model == CURRENT_OPUS
         return RoutingSelection(
             candidate=selected.name,
             route=selected.route,
@@ -537,7 +538,7 @@ def _default_account(tmp_path, monkeypatch, label: str | None, *, bound: bool = 
         (
             "b",
             0,
-            "claude-opus-5-5",
+            CURRENT_OPUS,
             {
                 "label": "b",
                 "source": "default-file",
@@ -566,7 +567,7 @@ def test_resolve_reviewer_reads_the_default_claude_account(
     assert result["routing_snapshot"]["source"] == "file"
 
 
-@pytest.mark.parametrize(("label", "selected"), [("b", "claude-opus-5-5"), (None, None)])
+@pytest.mark.parametrize(("label", "selected"), [("b", CURRENT_OPUS), (None, None)])
 def test_resolve_reviewer_headroom_stop_reads_the_default_claude_account(
     tmp_path, capsys, monkeypatch, label, selected
 ):
@@ -591,7 +592,7 @@ def test_resolve_reviewer_headroom_stop_reads_the_default_claude_account(
 
     assert (result["selected"] or {}).get("name") == selected
     if selected is None:
-        opus = next(item for item in result["trace"] if item["name"] == "claude-opus-5-5")
+        opus = next(item for item in result["trace"] if item["name"] == CURRENT_OPUS)
         assert "MODEL_HEADROOM" in opus["reason"]
 
 
@@ -604,7 +605,7 @@ def _claude_author_cli(tmp_path, capsys, data, *, risk="critical", profile="code
             str(tmp_path / "state.json"),
             "resolve-reviewer",
             "--author-model",
-            "claude-opus-5-5",
+            CURRENT_OPUS,
             "--risk",
             risk,
             "--review-profile",
@@ -651,7 +652,7 @@ def test_stale_routing_withdrawal_reports_retry_instead_of_silent_exclusion(tmp_
     assert len(sol) == 2
     for seat in sol:
         assert seat["name"] in detail and "stale" in seat["reason"]
-    assert "claude-opus-5-5" not in detail
+    assert CURRENT_OPUS not in detail
     assert json.loads((tmp_path / "state.json").read_text())["resolved_reviewer"] == result
 
 
@@ -726,7 +727,7 @@ def test_claude_seat_capacity_uses_target_account(tmp_path, capsys, monkeypatch)
     snapshot_args = ("--routing-snapshot-file", str(path))
 
     rejected_code, rejected = run_cli(tmp_path, capsys, *snapshot_args)
-    opus = next(item for item in rejected["trace"] if item["name"] == "claude-opus-5-5")
+    opus = next(item for item in rejected["trace"] if item["name"] == CURRENT_OPUS)
     accepted_code, accepted = run_cli(tmp_path, capsys, *snapshot_args, "--claude-account", "b")
 
     assert rejected_code == 1 and rejected["selected"] is None
@@ -734,7 +735,7 @@ def test_claude_seat_capacity_uses_target_account(tmp_path, capsys, monkeypatch)
     assert opus["capacity"]["near_cap"] is True and opus["capacity"]["remaining_pct"] == 1
     assert "near cap" in opus["reason"]
     assert accepted_code == 0
-    assert accepted["selected"]["name"] == "claude-opus-5-5"
+    assert accepted["selected"]["name"] == CURRENT_OPUS
     assert accepted["selected"]["capacity"]["near_cap"] is False
     assert accepted["selected"]["capacity"]["remaining_pct"] == 51.0
     assert accepted["claude_account"] == {
@@ -757,7 +758,7 @@ def test_resolve_reviewer_fails_closed_on_an_unreadable_default_account(tmp_path
     # Only claude seats are eligible for a gpt-6.1-sol author, and they cannot be judged.
     assert result["fail_closed_reason"] == "claude account unresolved: claude_account_default_file_invalid"
     assert result["claude_account_unresolved"] == "claude_account_default_file_invalid"
-    opus = next(item for item in result["trace"] if item["name"] == "claude-opus-5-5")
+    opus = next(item for item in result["trace"] if item["name"] == CURRENT_OPUS)
     assert opus["status"] == "excluded" and "claude account unresolved" in opus["reason"]
 
 
@@ -803,10 +804,10 @@ def test_unusable_default_account_cannot_inherit_fresh_lane_headroom(tmp_path, c
     path.write_text(json.dumps(data))
     code, result = run_cli(tmp_path, capsys, "--claude-account", "a", "--routing-snapshot-file", str(path))
     if case == "absent":
-        assert code == 0 and result["selected"]["name"] == "claude-opus-5-5"
+        assert code == 0 and result["selected"]["name"] == CURRENT_OPUS
     else:
         assert code == 1 and result["selected"] is None
-        opus = next(item for item in result["trace"] if item["name"] == "claude-opus-5-5")
+        opus = next(item for item in result["trace"] if item["name"] == CURRENT_OPUS)
         assert "MODEL_HEADROOM_USAGE_UNKNOWN" in opus["reason"]
 
 
@@ -855,7 +856,7 @@ def test_bound_week_cannot_bypass_headroom_or_short_window_limits(tmp_path, caps
     path = tmp_path / "snapshot.json"
     path.write_text(json.dumps(data))
     code, result = run_cli(tmp_path, capsys, "--claude-account", "b", "--routing-snapshot-file", str(path))
-    opus = next(item for item in result["trace"] if item["name"] == "claude-opus-5-5")
+    opus = next(item for item in result["trace"] if item["name"] == CURRENT_OPUS)
     if eligible:
         assert code == 0 and result["selected"]["name"] == opus["name"]
         assert result["selected"]["capacity"]["remaining_pct"] == 66

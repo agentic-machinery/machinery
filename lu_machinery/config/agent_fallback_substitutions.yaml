@@ -136,7 +136,7 @@ worker_resource_policy: |
   See model-assignment.md Terra coder boundary and its official model-page and
   system-card sources. Native Claude workers remain eligible within task fit,
   subscription headroom and hard gates.
-  Native Claude workers use Opus 5.5, Claude-lane Ukrainian included; Haiku 5.5
+  Native Claude workers use Opus 5.6, Claude-lane Ukrainian included; Haiku 5.5
   takes only typed helper work, and Sonnet is retired (#2643). Cursor Grok or Gemini routes are language-free overflow only;
   resolve admitted models and transports from the live catalog, never infer
   route availability. Native Grok may do all work, including Ukrainian, under

@@ -105,7 +105,7 @@ memory pool (#2107), along with release and applicable meter holds.
   whose review receipts a Ukrainian head needs) are product data in
   ``scripts/curriculum/admission_policy.v1.json`` (schema v1) or
   ``scripts/curriculum/admission_policy.v2.json`` (schema v2, adding the
-  operator-ordered native ``claude-opus-5-5`` Sources-required Ukrainian
+  operator-ordered native ``claude-opus-5-6`` Sources-required Ukrainian
   review seat), read only through
   :mod:`lu_machinery.orchestration.product_policy`. Every :func:`evaluate`, of any
   mode, loads it first, and a write-mode :func:`precheck` loads it before it

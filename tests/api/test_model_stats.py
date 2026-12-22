@@ -4943,7 +4943,7 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
 
     null_adj = {
         "PD-01": {
-            "judge_model": "claude-opus-5-5", "judge_family": "anthropic",
+            "judge_model": "claude-opus-5-6", "judge_family": "anthropic",
             "case_sha256": case_sha, "findings_sha256": negated_sha, "matches": {"D1": None},
         }
     }

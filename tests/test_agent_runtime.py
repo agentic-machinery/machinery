@@ -1174,6 +1174,14 @@ def test_invoke_refuses_catalog_retired_model_on_every_adapter(tmp_path, agent_n
         mock_popen.assert_not_called()
 
 
+@pytest.mark.parametrize(("agent", "model"), [("grok", None), ("grok", "grok-4.7"), ("cursor", "grok-4.7-high")])
+def test_invoke_refuses_the_closed_grok_model(tmp_path, agent, model):
+    """Defect class: a closed model runs through the runtime, by name or as an adapter's default."""
+    with patch("lu_machinery.agent_runtime.runner.has_headroom") as headroom, pytest.raises(ValueError, match="is closed"):
+        invoke(agent, "hello", mode="read-only", cwd=tmp_path, model=model)
+    headroom.assert_not_called()
+
+
 def test_invoke_admits_active_explicit_model_past_retirement_gate(tmp_path):
     """An active explicitly selected model must pass the retirement gate to adapter loading."""
     with (
@@ -1181,7 +1189,7 @@ def test_invoke_admits_active_explicit_model_past_retirement_gate(tmp_path):
         patch("lu_machinery.agent_runtime.runner.write_record"),
         pytest.raises(RateLimitedError, match="probe"),
     ):
-        invoke("cursor", "hello", mode="read-only", cwd=tmp_path, model="grok-4.7")
+        invoke("codex", "hello", mode="read-only", cwd=tmp_path, model=CURRENT_SOL)
 
 
 @pytest.mark.parametrize("agent", ["glm", "claude"])

@@ -231,7 +231,7 @@ def test_reviewer_with_owned_path_preserves_security_floor(tmp_path, profile, ow
         state,
         "resolve-reviewer",
         "--author-model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--risk",
         "low",
         "--review-profile",
@@ -894,7 +894,7 @@ def test_resolve_reviewer_excludes_every_branch_author_and_agrees_with_the_recor
         head_sha=frozen["head_sha"],
         task_root=tasks,
     )
-    for agent, model, family in (("claude", "claude-opus-5-5", "anthropic"), ("codex", CURRENT_SOL, "openai")):
+    for agent, model, family in (("claude", "claude-opus-5-6", "anthropic"), ("codex", CURRENT_SOL, "openai")):
         recorder._require_qualified_reviewer(facts, task={"agent": agent, "review_risk": "medium"}, model=model, family=family)
     with pytest.raises(recorder.RecordError, match="mixed-family review requires"):
         recorder._require_qualified_reviewer(
@@ -1069,14 +1069,14 @@ def test_behavior_proof_reads_author_records_from_the_shared_task_store(tmp_path
     repo.git("worktree", "add", "--detach", "-q", str(worktree), head)
     shared = tmp_path / "dispatch" / "tasks"
     monkeypatch.setenv("LU_TASKS_DIR", str(shared))
-    task_record(shared, "proof-author-task", agent="claude", model="claude-opus-5-5")
+    task_record(shared, "proof-author-task", agent="claude", model="claude-opus-5-6")
     # The checkout git-common-dir resolves to, and the worktree directory itself.
     task_record(repo.root / "batch_state" / "tasks", "proof-author-task", agent="claude", model="claude-sonnet-5-5")
     task_record(worktree / "batch_state" / "tasks", "proof-author-task", agent="claude", model="claude-haiku-5-5")
 
     attributions = _proof_author_attributions(worktree, {"head_sha": head})
 
-    assert attributions == [{"harness": "claude", "model": "claude-opus-5-5"}]
+    assert attributions == [{"harness": "claude", "model": "claude-opus-5-6"}]
 
 
 def _point_origin_head(repo) -> None:
@@ -1146,7 +1146,7 @@ def test_resolve_reviewer_attributes_only_the_branch_after_main_is_merged(tmp_pa
     assert payload["branch_facts"]["commits"] == 2
     assert payload["selected"]["name"] == "gemini-4-neon-high"
     trace = {entry["name"]: entry["reason"] for entry in payload["trace"]}
-    assert "same family as author (anthropic)" in trace["claude-opus-5-5"]
+    assert "same family as author (anthropic)" in trace["claude-opus-5-6"]
     assert squash != head
 
 
@@ -1341,16 +1341,17 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
 # the selected seat is unchanged.
 # #2643 re-pins low and medium: each receipt only drops the two retired Sonnet 5.5 trace rows (native and AGY);
 # the selected seat and every other field are unchanged.
+# #3160 re-pins all three: the native Claude row names Opus 5.6 and the AGY Claude row is gone.
 @pytest.mark.parametrize(
     "author,risk,path,digest",
     [
-        (CURRENT_SOL, "medium", "ordinary.py", "956e3912327b53e6b0fb63be05dc4fc3e2205b01fd3eb6115691e48a5d8d6bd3"),
-        ("claude-opus-5-5", "low", "ordinary.py", "b409eed8eaf8a27281dda380b5d8b8283f5dbcec3b163995d43b27b322848cdd"),
+        (CURRENT_SOL, "medium", "ordinary.py", "b921fd897c259c2add89b0db4bc1f6eea4fdfb28dfe69b460a3707054d3288f8"),
+        ("claude-opus-5-5", "low", "ordinary.py", "b812b97f389c5611686fe93fdcdb28e5562ecb916d0eb43230da66d21d849a2c"),
         (
             CURRENT_SOL,
             "low",
             "lu_machinery/agent_runtime/target_admission.py",
-            "c6c66aa61457a2b06c11085b14257561fe1368a63c43199c292271d5212caf81",
+            "2cc46f6daff0f1920c34c89a45f403d24d619deb3c71122b7fbff8c9344fa140",
         ),
     ],
 )

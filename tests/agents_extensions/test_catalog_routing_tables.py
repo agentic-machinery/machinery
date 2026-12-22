@@ -11,7 +11,10 @@ from lu_machinery.common.repo_root import machinery_path, product_root
 from tests.review.test_model_catalog import AGY_AUTHORING_ROWS as AGY_AUTHORING_ROWS, AGY_REVIEW_ROWS as AGY_REVIEW_ROWS, APPROVED_BASELINE as APPROVED_BASELINE, APPROVED_INPUTS as APPROVED_INPUTS, FIXTURE as FIXTURE, HOOK_FAILURE_ROWS as HOOK_FAILURE_ROWS, INPUTS as INPUTS, ModelCatalogError as ModelCatalogError, PRE_RETIREMENT_BASELINE as PRE_RETIREMENT_BASELINE, PRE_RETIREMENT_INPUTS as PRE_RETIREMENT_INPUTS, PRE_REVIEW_USAGE_BASELINE as PRE_REVIEW_USAGE_BASELINE, ULIF_LOCAL_TOOLS as ULIF_LOCAL_TOOLS, WORD_CARD_TOOL_ROWS as WORD_CARD_TOOL_ROWS, _require_routable_model as _require_routable_model, approved_agy_mode_baseline as approved_agy_mode_baseline, approved_hook_failure_baseline as approved_hook_failure_baseline, approved_retirement_11327_baseline as approved_retirement_11327_baseline, approved_review_usage_11449_baseline as approved_review_usage_11449_baseline, approved_sources_tool_baseline as approved_sources_tool_baseline, deepcopy as deepcopy, guard_policy as guard_policy, gzip as gzip, json as json, load_model_catalog as load_model_catalog, require_execution_model as require_execution_model, settings_index as settings_index
 import base64
 import shutil
+from tests.helpers import current_opus
 from tests.helpers.product_tree import configured_roots as configured_roots
+
+CURRENT_OPUS = current_opus()
 
 
 
@@ -303,7 +306,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
                 assert not (family[name] == "anthropic" and candidates[name]["transport"] == "cursor"), (risk, name)
         on_ladder = {name for rung in ladders[risk] for name in rung}
         assert not [name for name in on_ladder if "sonnet" in name], risk
-        assert "claude-opus-5-5" in on_ladder, risk
+        assert CURRENT_OPUS in on_ladder, risk
         # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
         assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
         assert "grok-4.7-native" in on_ladder, risk
@@ -311,12 +314,12 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
         routes = catalog["roles"][f"code_review_{risk}"]["routes"]
         assert not [route for route in routes if route.endswith("/cursor_fallback")]
         assert "xai_reviewer/native" in routes
-    assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native", "agy"]
+    assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native"]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
-    opus = catalog["models"]["claude-opus-5-5"]
+    opus = catalog["models"][CURRENT_OPUS]
     assert (opus["routing_wire_ids"], opus["transports"]) == (
-        {"native_claude": "claude-opus-5-5", "agy": "claude-opus-5-5-high"},
-        ["native_claude", "agy"],
+        {"native_claude": CURRENT_OPUS},
+        ["native_claude"],
     )
     # No Cursor substitution row exists, so no Claude model substitutes onto Cursor (GROK-CANCEL-1110).
     assert "cursor" not in catalog["budget_substitution_models"]

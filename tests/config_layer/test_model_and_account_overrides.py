@@ -309,7 +309,7 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
     assert GrokBuildAdapter.default_model == "grok-4.7"
     assert opencode_provider.endpoint(None) == "deepseek"
     assert dispatch_cli._agent_aliases()["sol"] == "codex"
-    assert ukrainian_seats.anthropic_ukrainian_model() == "claude-opus-5-5"
+    assert ukrainian_seats.anthropic_ukrainian_model() == "claude-opus-5-6"
 
     override_path = _write_override(
         override_dir,

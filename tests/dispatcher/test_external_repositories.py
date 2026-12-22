@@ -356,7 +356,7 @@ def test_external_review_floor_never_weakens_explicit_or_security_risk(
                                      changed_paths=(path,), structural=True, claude_account=HOST_ACCOUNT)
     assert resolver.resolve_reviewer(inputs).resolved_risk == expected
     if expected == "critical":
-        routine_only = replace(resolver.REVIEW_CANDIDATES["claude-opus-5-5"], model_roles=frozenset({"routine_review"}))
+        routine_only = replace(resolver.REVIEW_CANDIDATES["claude-opus-5-6"], model_roles=frozenset({"routine_review"}))
         result = resolver.evaluate_candidate(routine_only, inputs)
         assert result.status == "excluded" and "review role" in result.reason
 

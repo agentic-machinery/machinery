@@ -3934,6 +3934,14 @@ def _invoke_impl(
     )
 
 
+def _closed(model: str) -> str | None:
+    """Why the catalog lets ``model`` run in no mode at all, or None."""
+    from lu_machinery.review.model_catalog import VALID_DISPATCH_MODES, mode_refusal
+
+    refusals = [mode_refusal(model, mode) for mode in sorted(VALID_DISPATCH_MODES)]
+    return refusals[0] if all(refusals) else None
+
+
 def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config: dict | None) -> None:
     """Refuse the model public ``invoke`` would run, before ``_invoke_impl``.
 
@@ -3957,7 +3965,7 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         from .retired_seat_admission import is_kimi_seat
 
         default_model = entry.get("default_model") if entry is not None else None
-        if not default_model or not is_kimi_seat(canonical_agent, model=default_model):
+        if not default_model or not (is_kimi_seat(canonical_agent, model=default_model) or _closed(default_model)):
             return
         effective_model = default_model
     from lu_machinery.review.model_catalog import retired_model_refusal
@@ -3972,7 +3980,7 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         if resolved is None:
             raise ValueError(f"Agent {agent_name!r}: cannot resolve native Claude model alias {effective_model!r}")
         check_model = resolved
-    refusal = retired_model_refusal(check_model)
+    refusal = retired_model_refusal(check_model) or _closed(check_model)
     if refusal:
         raise ValueError(f"Agent {agent_name!r}: {refusal}")
     if canonical_agent == "muse":

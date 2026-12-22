@@ -65,7 +65,7 @@ def test_one_holder_edit_moves_all_consumer_references(seat, new_id):
     result = validate_catalog(raw)
     baseline = validate_catalog(raw_catalog())
     if seat == "anthropic_authority":
-        baseline["review_candidates"]["claude-opus-5-5"]["review_profiles"].remove("ukrainian")
+        baseline["review_candidates"][old_id]["review_profiles"].remove("ukrainian")
         assert not {old_id, new_id} & set(result["budget_substitution_models"].get("cursor", {}))
 
     # No migration caller rebinds a role, ladder, endpoint or default.

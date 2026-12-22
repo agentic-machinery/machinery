@@ -592,7 +592,7 @@ def test_unresolvable_x_agent_is_refused_at_parse_time(monkeypatch, capsys):
         assert caught.value.code == 2
         error = capsys.readouterr().err
         assert "claude/claude-cto" in error
-        assert "claude/claude-opus-5-5" in error
+        assert "claude/claude-opus-5-6" in error
         assert "author family" in error
 
 
