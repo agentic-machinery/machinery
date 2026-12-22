@@ -314,6 +314,10 @@ function formatPaceLeadTime(seconds) {
 function formatPaceProjection(acct, now = Date.now()) {
   if (!acct || typeof acct !== "object") return "unknown";
   const status = acct.status;
+  const deadline = toDate(acct.deadline_at);
+  const early = deadline && deadline < toDate(acct.resets_at) ? formatPaceWeekdayUtc(acct.deadline_at) : "";
+  const end = early ? `the ${early} deadline` : "reset";
+  const by = early ? ` by ${early}` : "";
   if (status === "runs_dry") {
     if (acct.exhausted) {
       const waitTxt = formatPaceLeadTime(acct.resets_in_s);
@@ -326,9 +330,9 @@ function formatPaceProjection(acct, now = Date.now()) {
         return `projected dry ${when}; awaiting reading`;
       }
       const before = formatPaceLeadTime(acct.runs_out_before_reset_s);
-      return before ? `runs dry ${when}, ${before} before reset` : `runs dry ${when}`;
+      return before ? `runs dry ${when}, ${before} before ${end}` : `runs dry ${when}`;
     }
-    return "runs dry before reset";
+    return `runs dry before ${end}`;
   }
   if (status === "leaves_unused") {
     if (typeof acct.projected_at_reset_pct === "number" && Number.isFinite(acct.projected_at_reset_pct)) {
@@ -336,7 +340,7 @@ function formatPaceProjection(acct, now = Date.now()) {
       const unused = typeof acct.projected_unused_pct === "number" && Number.isFinite(acct.projected_unused_pct)
         ? Math.round(acct.projected_unused_pct)
         : Math.max(0, 100 - endPct);
-      return `ends near ${endPct}%, ${unused}% unused`;
+      return `ends near ${endPct}%, ${unused}% unused${by}`;
     }
     return "leaves budget unused";
   }
@@ -346,7 +350,7 @@ function formatPaceProjection(acct, now = Date.now()) {
       const unused = typeof acct.projected_unused_pct === "number" && Number.isFinite(acct.projected_unused_pct)
         ? Math.round(acct.projected_unused_pct)
         : Math.max(0, 100 - endPct);
-      return unused > 0 ? `on pace · ends near ${endPct}%, ${unused}% unused` : `on pace · ends near ${endPct}%`;
+      return unused > 0 ? `on pace · ends near ${endPct}%, ${unused}% unused${by}` : `on pace · ends near ${endPct}%${by}`;
     }
     return "on pace";
   }
@@ -488,6 +492,7 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
         runs_out_at: null,
         runs_out_before_reset_s: null,
         target_at: null,
+        deadline_at: null,
         credits_left: acct?.credits_left && acct.credits_left.status !== "none"
           ? {status: "unknown", balance: null, unit: acct.credits_left.unit || "credits", reason: "stale_reading"}
           : acct?.credits_left,

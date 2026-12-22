@@ -9,6 +9,49 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.143"></a>
+## [0.1.143] - 2026-12-22
+
+### Added
+
+- Automatic 04:00/17:00 UTC release windows, Neon adoption review, canary-first rollback (#3012) ([#3020](https://github.com/agentic-machinery/machinery/pull/3020))
+- Spend expiring allowance in the last 24 hours, earliest reset first ([#3055](https://github.com/agentic-machinery/machinery/pull/3055))
+- Audit reported changes against task evidence ([#3052](https://github.com/agentic-machinery/machinery/pull/3052))
+- Show KubeDojo's current goal, done, in progress, blocked and pace ([#3099](https://github.com/agentic-machinery/machinery/pull/3099))
+
+### Changed
+
+- Read fleet state from the Monitor instead of CLI sweeps ([#3048](https://github.com/agentic-machinery/machinery/pull/3048))
+- Support change declarations in the disposable provider ([#3061](https://github.com/agentic-machinery/machinery/pull/3061))
+- Design for handling, logging and alerting every signal ([#3070](https://github.com/agentic-machinery/machinery/pull/3070))
+- Reuse task paths in warm collector scans ([#3083](https://github.com/agentic-machinery/machinery/pull/3083))
+- Inventory of the Learn Ukrainian and KubeDojo API UIs ([#3104](https://github.com/agentic-machinery/machinery/pull/3104))
+
+### Fixed
+
+- Provision locked browser packages for read-only placed runs ([#3040](https://github.com/agentic-machinery/machinery/pull/3040))
+- Wait for green CI and keep incomplete reviews retryable ([#3041](https://github.com/agentic-machinery/machinery/pull/3041))
+- Recover KEV and Codex feeds and track KubeDojo announcements ([#3043](https://github.com/agentic-machinery/machinery/pull/3043))
+- Treat continue-on-error failures as advisory in infra evidence ([#3046](https://github.com/agentic-machinery/machinery/pull/3046))
+- Let placed writers review and take over bound PRs ([#3049](https://github.com/agentic-machinery/machinery/pull/3049))
+- Provide Sources to untagged placed curriculum workers ([#3050](https://github.com/agentic-machinery/machinery/pull/3050))
+- Enforce the review of record in machinery's merge-group CI Gate ([#3059](https://github.com/agentic-machinery/machinery/pull/3059))
+- Let placed PR reviewers read GitHub checks and logs ([#3065](https://github.com/agentic-machinery/machinery/pull/3065))
+- Require a diagnosis before a third PR for an issue ([#3060](https://github.com/agentic-machinery/machinery/pull/3060))
+- Let Claude inspect captures saved in its task artifacts ([#3067](https://github.com/agentic-machinery/machinery/pull/3067))
+- Name skipped pinned key-test nodes and document clearing a whole-wheel guard ([#3063](https://github.com/agentic-machinery/machinery/pull/3063))
+- Serve open journal incidents and stop false missing-checkout errors ([#3069](https://github.com/agentic-machinery/machinery/pull/3069))
+- Run repository tests in read-only review sandboxes ([#3075](https://github.com/agentic-machinery/machinery/pull/3075))
+- End SSH calls to a server that disappeared ([#3084](https://github.com/agentic-machinery/machinery/pull/3084))
+- Keep structured output references in root definitions ([#3079](https://github.com/agentic-machinery/machinery/pull/3079))
+- Distinguish superseded merge groups from missing reviews ([#3100](https://github.com/agentic-machinery/machinery/pull/3100))
+- Remove finished work that cleanup kept forever ([#3106](https://github.com/agentic-machinery/machinery/pull/3106))
+
+### Removed
+
+- Remove retired and unused Monitor routes ([#3047](https://github.com/agentic-machinery/machinery/pull/3047))
+- Remove the last three retired Monitor routes ([#3071](https://github.com/agentic-machinery/machinery/pull/3071))
+
 <a id="v0.1.142"></a>
 ## [0.1.142] - 2026-12-20 [YANKED]
 
@@ -3310,7 +3353,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.142...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.143...HEAD
+[0.1.143]: https://github.com/agentic-machinery/machinery/compare/v0.1.141...v0.1.143
 [0.1.142]: https://github.com/agentic-machinery/machinery/compare/v0.1.141...v0.1.142
 [0.1.141]: https://github.com/agentic-machinery/machinery/compare/v0.1.140...v0.1.141
 [0.1.140]: https://github.com/agentic-machinery/machinery/compare/v0.1.139...v0.1.140

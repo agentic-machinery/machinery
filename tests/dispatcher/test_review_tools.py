@@ -295,10 +295,10 @@ def test_review_environment_cannot_grant_arbitrary_host_reads(tmp_path, escape):
         agy_sandbox._review_reads(agy_sandbox._review_venv(primary, tmp_path / "worktree", tmp_path))
 
 
-def _trusted_test_project(tmp_path):
+def _trusted_test_project(tmp_path, lock="trusted\n"):
     worktree, _ = _linked_worktree(tmp_path)
     primary = tmp_path / "repo"
-    (primary / "uv.lock").write_text("trusted\n")
+    (primary / "uv.lock").write_text(lock)
     (primary / "pyproject.toml").write_text("[project]\n")
     agy_sandbox._git(primary, "add", "uv.lock", "pyproject.toml")
     agy_sandbox._git(primary, "-c", "user.email=s@example.invalid", "-c", "user.name=S", "commit", "-qm", "lock")
@@ -314,6 +314,61 @@ def test_stale_machinery_dependencies_refused_before_install(tmp_path, change):
         (worktree / "uv.lock").write_text("changed\n")
     elif change == "symlink":
         (worktree / "uv.lock").symlink_to(primary / "uv.lock")
+    with pytest.raises(agy_sandbox.Refused, match="review_test_environment_stale"):
+        agy_sandbox._machinery_test_venv(primary, worktree, tmp_path)
+    assert not (tmp_path / "review-test-project").exists()
+
+
+_LOCK = """version = 1
+
+[[package]]
+name = "lib"
+version = "0.1.143"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.example.invalid/lib.whl", hash = "sha256:aa" }]
+
+[[package]]
+name = "lu-machinery"
+version = "0.1.143"
+source = { editable = "." }
+dependencies = [{ name = "lib" }]
+"""
+_BUMPED = _LOCK.replace('lu-machinery"\nversion = "0.1.143"', 'lu-machinery"\nversion = "0.1.144"')
+
+
+def test_version_bump_lock_is_reviewed_with_mains_dependencies(tmp_path, monkeypatch):
+    """Defect class: the release's own version line counts as a stale lock, so no bump PR can be reviewed (#3170).
+
+    The environment still comes from main's lock, never from the reviewed one."""
+    primary, worktree = _trusted_test_project(tmp_path, _LOCK)
+    (worktree / "uv.lock").write_text(_BUMPED)
+    binary = tmp_path / "home/.local/bin/uv"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(agy_sandbox, "_venv", lambda: Path(sys.prefix).resolve())
+    with contextlib.suppress(OSError):  # the fake install has no site-packages to link into
+        agy_sandbox._machinery_test_venv(primary, worktree, tmp_path)
+    assert (tmp_path / "review-test-project/uv.lock").read_text() == _LOCK != _BUMPED
+
+
+@pytest.mark.parametrize("old, new", [
+    ('name = "lib"\nversion = "0.1.143"', 'name = "lib"\nversion = "0.1.144"'),
+    ("sha256:aa", "sha256:bb"),
+    ("files.example.invalid", "other.example.invalid"),
+    ('{ editable = "." }', '{ virtual = "." }'),
+    ('dependencies = [{ name = "lib" }]\n', ""),
+    ('"0.1.144"', '"0.1.144+local"'),
+    ('"0.1.144"\n', '"0.1.144"\r\n'),
+    ('"0.1.144"\n', '"0.1.144"\nextra = "1"\n'),
+    ("version = 1\n", 'version = 1\n\n[[package]]\nname = "lu-machinery"\nversion = "0.1.144"\nsource = { editable = "." }\n'),
+], ids=["other-version", "hash", "url", "source", "dependency", "version-form", "line-ending", "extra-key", "second-entry"])
+def test_version_bump_does_not_admit_another_lock_difference(tmp_path, old, new):
+    """Defect class: the version exemption lets a reviewed lock with other dependencies pass as main's (#3170)."""
+    primary, worktree = _trusted_test_project(tmp_path, _LOCK)
+    assert _BUMPED.count(old) == 1
+    (worktree / "uv.lock").write_bytes(_BUMPED.replace(old, new).encode())
     with pytest.raises(agy_sandbox.Refused, match="review_test_environment_stale"):
         agy_sandbox._machinery_test_venv(primary, worktree, tmp_path)
     assert not (tmp_path / "review-test-project").exists()
