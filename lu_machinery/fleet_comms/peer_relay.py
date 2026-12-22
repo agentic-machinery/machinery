@@ -17,8 +17,9 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
   author provenance (repository, agent, model), which the peer's pre-push owned-path check
   (``ownership._load_record``) and its review tooling's commit attribution read. No other task's record is
   served.
-- ``review-*``: a live placed writer's own exact-head PR review. Main binds the selectors to the writer
-  and GitHub, applies its normal review tooling and keeps a receipt in the writer's artifacts.
+- ``review-*``: an exact-head review of any open PR of a live placed writer: the one on its recorded branch, or
+  another that :func:`_owns_branch` proves is its own. Main binds the selectors to the writer and GitHub,
+  applies its normal review tooling and keeps a receipt in the writer's artifacts.
 - ``pr-accept``: the same writer and PR binding, for an ordinary takeover of the recorded publish branch.
   Only main checks competing owners and records the handoff.
 
@@ -663,7 +664,39 @@ def _refusal(code: str, **details: Any) -> int:
     return EXIT_REFUSED
 
 
-def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any], branch: str) -> dict[str, Any]:
+def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: str, branch: str) -> bool:
+    """Whether a PR outside the writer's recorded branch is its own: ``<agent>/<task ID>`` plus any suffix.
+
+    Whoever pushes writes both the branch name and the ``X-Agent`` lines, so neither proves ownership. Main's own
+    task records do, and no push can change them: the longest recorded writer ID that starts the name owns the
+    branch. The commit lines then keep another author's commits out of this writer's review.
+    """
+    from lu_machinery.dispatcher import store
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    task, author = record["task_id"], f"{record.get('agent')}/{record['task_id']}"
+    name = branch.partition("/")[2]
+    if not branch.startswith(author) or not _TASK.fullmatch(name):
+        return False
+    for end in range(len(task) + 1, len(name) + 1):
+        other = store.read(name[:end], missing_ok=True)
+        if other is not None and other.get("mode") != "read-only":
+            return False
+    try:
+        listing: Any = recorder.Request("read-commits", repo=repository, number=number)
+        commits = recorder._pages(listing)
+        # An unsigned merge is how GitHub updates a PR branch; the commits it brings in are listed and checked too.
+        return head in {commit["sha"] for commit in commits} and all(
+            set(lines) == {author} if (lines := re.findall(r"(?m)^X-Agent:[ \t]*(.*?)[ \t\r]*$", commit["commit"]["message"]))
+            else len(commit["parents"]) > 1
+            for commit in commits
+        )
+    except (OSError, ValueError, KeyError, TypeError, recorder.RecordError):
+        raise Refused("relay_review_pr_unavailable") from None
+
+
+def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any]:
+    """This run's own review. Only an admitted ``review-dispatch`` creates one, so its branch was proved then."""
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.fleet_repos import same_repository
 
@@ -678,7 +711,7 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any], branch:
             or child.get("parent_task_id") != parent["task_id"]
             or child.get("parent_run_nonce") != parent["run_nonce"]
             or not same_repository(child.get("repository"), parent.get("repository"))
-            or child.get("review_branch") != branch):
+            or not child.get("review_branch")):
         raise Refused("relay_review_child_not_owned")
     return child
 
@@ -734,32 +767,28 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     verb = request["verb"]
     repo = record.get("repo")
     repository = ascii_repo_slug(record.get("repository"), strip=False)
-    branch = record.get("publish_branch") or record.get("worktree_branch")
+    recorded = record.get("publish_branch") or record.get("worktree_branch")
     if (record.get("mode") != "workspace-write" or request["nonce"] != record.get("run_nonce")
             or request["task"] != record.get("task_id")):
         raise Refused("relay_review_parent_mismatch")
-    if not repository or not isinstance(repo, str) or not repo or not isinstance(branch, str) or not branch:
+    if not repository or not isinstance(repo, str) or not repo or not isinstance(recorded, str) or not recorded:
         raise Refused("relay_review_parent_unbound")
     child = None
     if verb in {"review-wait", "review-record", "review-finding"}:
-        child = _review_child(request, record, branch)
+        child = _review_child(request, record)
     number, head = (child.get("pr"), child.get("pinned_head")) if child else (request.get("pr"), request["head"])
     if number is None and child is None and verb == "review-resolve":
         try:
-            number = recorder._pr(repository, branch, None)["number"]
+            number = recorder._pr(repository, request.get("branch", recorded), None)["number"]
         except (OSError, ValueError, KeyError, recorder.RecordError):
             raise Refused("relay_review_pr_unavailable") from None
     if type(number) is not int or number <= 0 or request.get("pr", number) != number:
-        raise Refused("relay_review_pr_mismatch")
-    if record.get("pr") is not None and record["pr"] != number:
         raise Refused("relay_review_pr_mismatch")
     if not isinstance(head, str) or not _HEAD.fullmatch(head):
         raise Refused("relay_review_head_unavailable")
     _review_receipt(record, verb, number, head)
     if "repo" in request and request["repo"] != repo and not same_repository(request["repo"], repository):
         raise Refused("relay_review_cross_repository")
-    if request.get("branch", branch) != branch:
-        raise Refused("relay_review_branch_mismatch")
     try:
         active = resolve_active_fleet_repo(repo).active_github
     except (OSError, FleetRepoError):
@@ -783,12 +812,18 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_cross_repository")
     if pr.get("state") != "OPEN":
         raise Refused("relay_review_pr_not_open")
-    if pr.get("headRefName") != branch:
+    branch = pr.get("headRefName")
+    if not isinstance(branch, str) or branch != (child["review_branch"] if child else request.get("branch", branch)):
         raise Refused("relay_review_branch_mismatch")
     # A finding labels the child's published rejection on its reviewed head.
     # The recorder verifies that prior publication when the PR advances.
     if verb != "review-finding" and pr.get("headRefOid") != head:
         raise Refused("relay_review_head_moved")
+    if branch == recorded:
+        if record.get("pr") is not None and record["pr"] != number:
+            raise Refused("relay_review_pr_mismatch")
+    elif child is None and (verb == "pr-accept" or not _owns_branch(record, repository, number, head, branch)):
+        raise Refused("relay_review_branch_mismatch")
 
     if local_brief is None and verb != "review-wait":
         # SSH can read task state without a shell's product and sibling checkout settings.

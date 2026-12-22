@@ -108,6 +108,105 @@ def test_review_relay_refuses_unowned_or_moved_pr(authority, changes, code, caps
     assert json.loads(capsys.readouterr().out)["error"] == code
 
 
+def _commit(message, sha=HEAD, parents=1):
+    return {"sha": sha, "commit": {"message": message}, "parents": [{"sha": "d" * 40}] * parents}
+
+
+OWN = f"Change\n\nX-Agent: codex/{TASK}"
+
+
+@pytest.fixture
+def second_pr(authority, tmp_path, monkeypatch):
+    """The writer's second open PR, whose child review main admits under the exact branch and head."""
+    path = tmp_path / f"{TASK}.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "agent": "codex", "pr": 17}))
+    authority.update(number=18, headRefName=f"{BRANCH}-2")
+    commits = [_commit(OWN, "1" * 40), _commit("Merge branch 'main'", "2" * 40, parents=2), _commit(OWN)]
+    launched = []
+
+    def admit(args):
+        launched.append((args.branch, args.pinned_head, args.pr, args.review_author_model))
+        reply = b"VERDICT: APPROVE\n"
+        (tmp_path / "second-review.json").write_text(json.dumps({
+            "schema_version": 2, "mode": args.mode, "require_review_verdict": True, "status": "done",
+            "task_id": "second-review", "run_nonce": "e" * 32, "repository": REPO, "pr": args.pr,
+            "parent_task_id": os.environ[ownership.TASK_ID_ENV], "parent_run_nonce": NONCE,
+            "review_branch": args.branch, "pinned_head": args.pinned_head,
+            "result_sha256": hashlib.sha256(reply).hexdigest(),
+        }))
+        (tmp_path / "second-review.result").write_bytes(reply)
+        return 0
+
+    monkeypatch.setattr(record_cf_verdict, "_pages", lambda request: list(commits))
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    return SimpleNamespace(pr=authority, commits=commits, launched=launched, tasks=tmp_path)
+
+
+def _serve(capsys, verb, **fields):
+    request = {"verb": verb, "task": TASK, "nonce": NONCE, **fields}
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief"))
+    output = capsys.readouterr().out
+    return code, json.loads(output) if output else None
+
+
+def _dispatch_second(capsys, branch):
+    return _serve(capsys, "review-dispatch", pr=18, head=HEAD, repo="machinery", branch=branch, agent="agy",
+                  model="claude-opus-5-5", effort="high", profile="infra", risk="critical")
+
+
+def test_a_writers_second_pr_is_reviewed_and_recorded_at_its_exact_head(second_pr, monkeypatch, capsys):
+    """Defect class: a writer with several open PRs can have only the one on its recorded branch reviewed."""
+    monkeypatch.setattr(record_cf_verdict, "record", lambda task, *, pr_number, **_: {"status": "posted", "pr": pr_number})
+    assert _dispatch_second(capsys, f"{BRANCH}-2") == (0, None)
+    assert second_pr.launched == [(f"{BRANCH}-2", HEAD, 18, "gpt-6.2-sol")]
+    child = {"review_task": "second-review"}
+    code, reply = _serve(capsys, "review-wait", **child, review_nonce="e" * 32)
+    assert code == 0 and reply["result"] == "VERDICT: APPROVE\n"
+    assert _serve(capsys, "review-record", **child, pr=18) == (0, {"status": "posted", "pr": 18})
+    assert _serve(capsys, "pr-accept", repo=REPO, pr=18, head=HEAD)[1]["error"] == "relay_review_branch_mismatch"
+    second_pr.pr["headRefOid"] = "c" * 40
+    assert _serve(capsys, "review-record", **child, pr=18)[1]["error"] == "relay_review_head_moved"
+
+
+@pytest.mark.parametrize(("branch", "writer", "owned"), [
+    (f"{BRANCH}b", None, True),
+    (f"{BRANCH}-2-r1", ("placed-writer-2-r1", "read-only"), True),
+    (f"{BRANCH}-2", ("placed-writer-2", "workspace-write"), False),
+    (f"{BRANCH}-2-ci", ("placed-writer-2", "workspace-write"), False),
+    ("claude/placed-writer-2", None, False),
+    ("codex/other-placed-writer", None, False),
+])
+def test_mains_task_records_decide_whose_branch_it_is(second_pr, capsys, branch, writer, owned):
+    """Defect class: a worker claims another's PR by writing its own ID into the commits it pushes there."""
+    second_pr.pr["headRefName"] = branch
+    if writer:
+        (second_pr.tasks / f"{writer[0]}.json").write_text(json.dumps({"task_id": writer[0], "mode": writer[1]}))
+    code, reply = _dispatch_second(capsys, branch)
+    assert bool(second_pr.launched) is owned
+    assert (code, reply) == (0, None) if owned else reply["error"] == "relay_review_branch_mismatch"
+
+
+@pytest.mark.parametrize(("commit", "changes", "error"), [
+    (_commit("Change\n\nX-Agent: codex/another-writer", "3" * 40), {}, "relay_review_branch_mismatch"),
+    (_commit(f"{OWN}\nX-Agent: codex/another-writer", "3" * 40), {}, "relay_review_branch_mismatch"),
+    (_commit("Change without an author line", "3" * 40), {}, "relay_review_branch_mismatch"),
+    (None, {}, "relay_review_branch_mismatch"),
+    (_commit(OWN, "3" * 40), {"isCrossRepository": True}, "relay_review_cross_repository"),
+    (_commit(OWN, "3" * 40), {"headRefOid": "c" * 40}, "relay_review_head_moved"),
+])
+def test_second_pr_with_foreign_commits_fork_or_other_head_is_refused(second_pr, capsys, commit, changes, error):
+    """Defect class: the branch name alone admits another author's commits, a fork or an unlisted head."""
+    if commit is None:
+        second_pr.commits.pop()  # a truncated listing no longer holds the head
+    else:
+        second_pr.commits.insert(0, commit)
+    second_pr.pr.update(changes)
+    assert _dispatch_second(capsys, f"{BRANCH}-2")[1]["error"] == error
+    assert not second_pr.launched
+
+
 def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authority, tmp_path, monkeypatch, capsys):
     """Defect class: the peer dry-run uses its own task store and provider binding."""
     monkeypatch.setenv("LU_PLACED_WORKTREE", str(tmp_path))
