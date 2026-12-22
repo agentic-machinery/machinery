@@ -2713,3 +2713,208 @@ def test_lead_claude_inbox_wake_atomic_if_shell_blocks_post_check_sync_and_prese
 
     # 5. _tmux_quote safely quotes embedded single quotes and semicolons for tmux if-shell.
     assert cg.Tmux._tmux_quote("a; b 'c'") == "'a; b '\"'\"'c'\"'\"''"
+
+
+# ---- the seat wakes for work without mail (#3179) ------------------------------------
+def _seat_target(h: Harness, target: str) -> None:
+    environ = h.proc_root / h.pane("cto").agent_pid / "environ"
+    environ.parent.mkdir(parents=True, exist_ok=True)
+    environ.write_bytes(f"LU_DRIVER_MIN_WORKERS={target}\x00".encode())
+
+
+@pytest.mark.parametrize(
+    ("unread", "work", "target", "expected"),
+    [
+        (0, cg.SeatWork(settled=9, live=0), "", "9 settled tasks not yet reported by seat-wait"),
+        (None, cg.SeatWork(settled=1, live=4), "4", "1 settled task not yet reported by seat-wait"),
+        (0, cg.SeatWork(settled=0, live=2), "4", "2 live workers for a target of 4"),
+        (0, cg.SeatWork(settled=None, live=0), "1", "0 live workers for a target of 1"),
+        (0, cg.SeatWork(settled=0, live=4), "4", None),
+        (0, cg.SeatWork(settled=0, live=0), "", None),
+        (0, cg.SeatWork(settled=0, live=0), "many", None),
+        (0, cg.SeatWork(), "4", None),
+    ],
+    ids=["settled", "settled-unknown-mail", "below-target", "below-target-unknown-settled",
+         "nothing-pending", "no-target", "invalid-target", "unknown-store"],
+)
+def test_idle_seat_wakes_for_waiting_work_without_mail_and_never_for_nothing(
+    tmp_path: Path, unread: int | None, work: cg.SeatWork, target: str, expected: str | None
+) -> None:
+    """Defect class: the seat idles for hours over settled tasks or empty worker slots, or is woken for nothing."""
+    h = Harness(tmp_path, cto=claude_pane(25))
+    h.guard.registry = load_registry()
+    h.unread = unread
+    h.guard.seat_work = lambda: work
+    _seat_target(h, target)
+    woken_at = []
+    for minute in range(0, 61, 5):
+        before = len(h.fake.typed("cto"))
+        h.tick("cto")
+        woken_at += [minute] * (len(h.fake.typed("cto")) - before)
+        h.advance(5)
+    if expected is None:
+        assert woken_at == []
+        return
+    # Idle from minute 0; every wake starts a turn, so the idle time starts again at the next idle tick.
+    assert woken_at == [15, 35, 55]
+    assert expected in h.fake.typed("cto")[0]
+
+
+@pytest.mark.parametrize("fresh", [cg.SeatWork(settled=1, live=4), cg.SeatWork(settled=0, live=3)],
+                         ids=["settled", "below-target"])
+def test_fresh_work_after_a_long_idle_is_left_to_seat_wait_for_one_tick(tmp_path: Path, fresh: cg.SeatWork) -> None:
+    """Defect class: the first tick that sees work types over the turn seat-wait is starting and strands a draft."""
+    h = Harness(tmp_path, cto=claude_pane(25))
+    h.guard.registry = load_registry()
+    _seat_target(h, "4")
+    nothing = cg.SeatWork(settled=0, live=4)
+    typed = []
+    # A long idle, work that seat-wait takes within a tick (twice), then work that stays.
+    for work in (*[nothing] * 5, fresh, nothing, fresh, nothing, fresh, fresh):
+        h.guard.seat_work = lambda work=work: work
+        h.tick("cto")
+        typed.append(len(h.fake.typed("cto")))
+        h.advance(5)
+    assert typed == [0] * 10 + [1]
+
+
+def test_work_wake_waits_while_the_seat_works_or_is_paused(tmp_path: Path) -> None:
+    """Defect class: a wake interrupts a working seat, counts busy time as idle, or ignores the operator's pause."""
+    h = Harness(tmp_path, cto=claude_pane(25))
+    h.guard.registry = load_registry()
+    h.guard.seat_work = lambda: cg.SeatWork(settled=3, live=0)
+    for minute in range(0, 31, 5):
+        h.pane("cto").text = claude_text(25, busy=minute == 10)
+        h.tick("cto")
+        assert (len(h.fake.typed("cto")) == 1) is (minute == 30), minute  # idle again from minute 15
+        h.advance(5)
+    h.unread = 5
+    h.guard.wake_paused = lambda: True
+    for _ in range(12):
+        h.tick("cto")
+        h.advance(5)
+    assert len(h.fake.typed("cto")) == 1
+
+
+def test_cto_lane_pause_is_read_and_an_unreadable_pause_counts_as_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: the documented pause does not stop the wake, or a damaged pause file resumes it."""
+    from types import SimpleNamespace
+
+    from lu_machinery import host_context
+
+    pause = tmp_path / "pause.json"
+    monkeypatch.setattr(host_context, "HostContext", SimpleNamespace)
+    ctx = SimpleNamespace(cto=SimpleNamespace(lane_pause_file=pause))
+    monkeypatch.setattr(host_context, "load_host_context", lambda **_kw: ctx)
+    assert cg.cto_lane_paused() is False
+    for hours, paused in ((1, True), (-1, False)):
+        until = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=hours)).isoformat()
+        pause.write_text(json.dumps({"lanes": {"cto": {"until": until}}}), encoding="utf-8")
+        assert cg.cto_lane_paused() is paused
+    pause.write_text("{", encoding="utf-8")
+    assert cg.cto_lane_paused() is True
+
+
+def test_seat_work_counts_settled_tasks_until_seat_wait_reports_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: settled CTO tasks are missed, counted after seat-wait reported them, or mixed with other seats' work."""
+    from lu_machinery.fleet_comms import authority
+    from lu_machinery.fleet_comms.seat_wait import run_seat_wait
+
+    plane, tasks = tmp_path / "plane", tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    with authority.AuthorityService(root=plane):
+        pass
+
+    def task(name: str, status: str, **extra: object) -> None:
+        record = {"schema_version": 2, "task_id": name, "run_nonce": "a" * 32, "status": status,
+                  "initiator": "claude-cto", "mode": "workspace-write", "started_at": "2026-12-22T02:00:00+00:00"}
+        (tasks / f"{name}.json").write_text(json.dumps(record | extra), encoding="utf-8")
+
+    def wait() -> dict:
+        payload, ok = run_seat_wait(recipient="claude-cto", timeout=0.0, watch_cto_tasks=True, root=plane, tasks_dir=tasks)
+        assert ok, payload
+        return payload
+
+    logs: list[str] = []
+    read = cg.seat_work_reader(plane, logs.append)
+    task("one", "running")
+    assert read() == cg.SeatWork(settled=None, live=1)  # seat-wait never ran here
+    assert wait()["event"] == "timeout"
+    task("two", "running")
+    assert read() == cg.SeatWork(settled=0, live=2)
+    task("one", "failed")
+    task("two", "done")
+    task("other-seat", "failed", initiator="claude-infra")
+    task("child", "done", parent_task_id="two")
+    task("no-nonce", "failed", run_nonce=None)  # seat-wait can never report it, so it must not wake the seat forever
+    assert read() == cg.SeatWork(settled=2, live=0)
+    assert wait()["event"] == "workers"
+    assert read() == cg.SeatWork(settled=0, live=0)
+    (tasks / "damaged.json").write_text("{", encoding="utf-8")
+    assert read() == cg.SeatWork()
+    assert cg.seat_work_reader(None, logs.append)() == cg.SeatWork()
+
+
+FAKE_CLAUDE = r"""#!/bin/bash
+while :; do
+    printf '\033[2J\033[H> \n  ctx: 250K/1000K (25%%)\033[1;3H'
+    IFS= read -r line || exit 0
+    printf '%s\n' "$line" >> received
+done
+"""
+
+
+def test_wake_reaches_an_idle_program_through_a_real_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the wake passes against a fake tmux, but no submitted line reaches the seat's program."""
+    monkeypatch.delenv("TMUX", raising=False)
+    claude = tmp_path / "claude"
+    claude.write_text(FAKE_CLAUDE, encoding="utf-8")
+    claude.chmod(0o700)
+    received = tmp_path / "received"
+
+    def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "tmux":  # a relative private socket: long pytest paths exceed the Unix socket limit
+            argv = ["tmux", "-S", "socket", "-f", "/dev/null", *argv[1:]]
+        return subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True, timeout=10, check=False)
+
+    h = Harness(tmp_path)
+    h.guard.registry = load_registry()
+    h.guard.tmux = cg.Tmux(run=run, clock=h.guard.tmux.clock)
+    try:
+        # The CTO service's own command shape, so that the guard must find the service pane itself.
+        started = run(["tmux", "new-session", "-d", "-s", "cto", "-x", "250", "-y", "30", "env", "-i", "PATH=/usr/bin:/bin",
+                       "LU_CTO_INVOCATION=drill", "bash", "--noprofile", "--norc", "-c", "./claude; :",
+                       "cto", "package", "claude", "a"])
+        assert started.returncode == 0, started.stderr
+        run(["tmux", "split-window", "-t", "=cto:", "sleep", "60"])  # focus moves to a pane that is not the seat
+        for _ in range(100):
+            panes = run(["tmux", "list-panes", "-s", "-t", "=cto", "-F", "#{pane_id}"]).stdout.split()
+            if "ctx:" in run(["tmux", "capture-pane", "-p", "-t", panes[0]]).stdout:
+                break
+            cg.time.sleep(0.05)
+        for _ in range(13):  # one hour with nothing pending
+            h.tick("cto")
+            h.advance(5)
+        assert not received.exists(), received.read_text(encoding="utf-8")
+        assert h.state["cto"]["inbox_wake"]["unread_count"] == 0
+
+        h.unread = 1
+        minutes = 0
+        while not received.exists() and minutes < 20:
+            h.advance(5)
+            minutes += 5
+            h.tick("cto")
+        for _ in range(100):
+            if received.exists():
+                break
+            cg.time.sleep(0.05)
+        assert minutes <= 20, h.logs
+        lines = received.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1 and lines[0].startswith("INBOX WAKE (") and "1 unread" in lines[0], (lines, h.logs)
+    finally:
+        run(["tmux", "kill-server"])
