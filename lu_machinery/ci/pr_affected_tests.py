@@ -225,12 +225,18 @@ _REFERENCE_TOKEN = re.compile(r"[\w./-]+")
 _SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".cjs", ".ts"}
 
 
-def execution_tests(targets: set[str], entries: dict[str, str]) -> set[str]:
-    """Conservatively match changed paths named by tests that launch processes or run modules."""
+def execution_tests(
+    targets: set[str], entries: dict[str, str], *,
+    sources: dict[str, bytes] | None = None, tracked: set[str] | None = None,
+) -> set[str]:
+    """Conservatively match changed paths named by tests that launch processes or run modules.
+
+    A caller that asks about many paths passes one read of the tree as ``sources`` and ``tracked``.
+    """
     from lu_machinery.ci import components
 
-    sources = components.python_sources()
-    known = set(components.tracked_paths()) | targets
+    sources = components.python_sources() if sources is None else sources
+    known = (set(components.tracked_paths()) if tracked is None else tracked) | targets
     names = set()
     for path in targets:
         names.add(path)
@@ -1030,8 +1036,8 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
         try:
             record = partition_pr_tests(record, executed, durations, default, set(mandatory))
         except _ShardLimitError as exc:
-            advice = _split_advice(sources | set(tests), set(mandatory), selectable, durations, default)
-            raise ValueError(f"{exc}. {advice}") from None
+            advice = _split_advice(record, sources, executed, set(mandatory), selectable, durations, default)
+            raise ValueError(f"{exc}{advice}") from None
         # The one-job fill above never sees the six-shard budget. Put back direct importers
         # it deferred, while that budget still holds, without dropping what the partition kept.
         deferred_now = set(_path_list(record["deferred_files"]))
@@ -1053,28 +1059,34 @@ class _ShardLimitError(ValueError):
 
 
 def _split_advice(
-    changed: set[str], mandatory: set[str], selectable: dict[str, str], durations: dict[str, float], default: float,
+    record: dict, changed: set[str], executed: set[str], mandatory: set[str], selectable: dict[str, str],
+    durations: dict[str, float], default: float,
 ) -> str:
-    """Name the changed files to move to other PRs, costliest tests first, until the rest fits the shards."""
+    """Name the changed files to move to other PRs, costliest tests first, until the rest fits the shards.
+
+    Counts what the partition could not drop: the guards, the changed tests the fill kept, and the tests
+    that run a changed file. Empty when the guards alone do not fit, which no split changes.
+    """
+    from lu_machinery.ci import components
     from lu_machinery.ci.split_tests import log_text
 
+    kept = mandatory | set(_path_list(record["run_files"])) & set(_path_list(record["changed_test_files"]))
+    if not _shard_selection_fits(kept, durations, default):
+        return ""
     available = SAFE_SECONDS + EXTRA_DEPENDENCY_SECONDS - PR_SHARD_SETUP_SECONDS
-    # The partition drops an oversized test file from the PR, so it never forces a split.
-    required = {
-        path: {test for test in {path} & selectable.keys() | execution_tests({path}, selectable)
-               if durations.get(test, default) <= available}
-        for path in changed
-    }
+    # The partition defers an oversized test file, so it never forces a split.
+    entries = {test: selectable[test] for test in executed - kept if durations.get(test, default) <= available}
+    tree, tracked = components.python_sources(), set(components.tracked_paths()) | changed
+    required = {path: execution_tests({path}, entries, sources=tree, tracked=tracked) for path in changed}
     seconds = {path: sum(durations.get(test, default) for test in tests) for path, tests in required.items()}
-    moved: list[str] = []
+    rest, moved = set(changed), []
     for path in sorted(changed, key=lambda path: (-seconds[path], path)):
-        rest = mandatory.union(*(required[kept] for kept in changed.difference(moved)))
-        if not required[path] or _shard_selection_fits(rest, durations, default):
+        if _shard_selection_fits(kept.union(*(required[other] for other in rest)), durations, default):
             break
-        moved.append(path)
-    return "Split this PR. Land these changed files in one or more other PRs, and the rest fits: " + "; ".join(
-        f"{log_text(path)} ({len(required[path])} required test files, {seconds[path]:.0f}s)" for path in moved
-    )
+        rest.remove(path)
+        alone = "" if _shard_selection_fits(kept | required[path], durations, default) else ", too many even on its own"
+        moved.append(f"{log_text(path)} ({len(required[path])} required test files, {seconds[path]:.0f}s{alone})")
+    return ". Split this PR. By recorded test times the rest fits once these changed files land in other PRs: " + "; ".join(moved)
 
 
 def partition_pr_tests(
