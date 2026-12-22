@@ -865,6 +865,7 @@ class Host:
         """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``."""
         from lu_machinery.dispatcher import agy_sandbox
 
+        deadline = time.monotonic() + self.settings.systemd_timeout_s
         primary, timeout = self.settings.repositories[origin_url].resolve(strict=True), self.settings.git_timeout_s
         if not _has_commit(primary, head, timeout):
             result = _fetch_commits(primary, origin_url, [head], timeout)
@@ -887,7 +888,9 @@ class Host:
                 return "commit_unreadable"
             try:
                 if mode == "read-only":  # a write run gets its environment in ``exec``, which has the time for it
-                    self._repository_environment(primary, origin_url, checkout, self._refresh_budget_s)
+                    # The checks after it, one more refresh of main included, keep a third of the unit's time.
+                    self._repository_environment(primary, origin_url, checkout,
+                                                 deadline - self.settings.systemd_timeout_s / 3)
                 self._site_dependencies(site_deps.check_placed, primary, origin_url, checkout)
                 if mode == "read-only":
                     agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch))
@@ -901,7 +904,7 @@ class Host:
 
     @property
     def _refresh_budget_s(self) -> float:
-        """One step's share of ``can_run``'s unit time: main may be fetched twice and a ``.venv`` made once."""
+        """The share of ``can_run``'s unit time that one refresh of main may take."""
         return self.settings.systemd_timeout_s / 4
 
     def _refresh_main(self, primary: Path, origin: str) -> str | None:
@@ -914,18 +917,18 @@ class Host:
         ref, timeout = "refs/remotes/origin/main", self.settings.git_timeout_s
         deadline = time.monotonic() + min(timeout, self._refresh_budget_s)
         tips: list[str] = []
+        with suppress(NoAnswer, OSError), (primary / ".git/lu-main.lock").open("ab") as lock:
+            if (lock_until(lock, deadline) and (left := deadline - time.monotonic()) > 0 and _fetch_commits(
+                    primary, origin, ["+refs/heads/main:refs/heads/main"], left, tips=tips) == "fetched" and tips):
+                _git(primary, "update-ref", ref, tips[0], timeout=timeout)
         try:
-            with (primary / ".git/lu-main.lock").open("ab") as lock:
-                if (lock_until(lock, deadline) and _fetch_commits(
-                        primary, origin, ["+refs/heads/main:refs/heads/main"], max(0, deadline - time.monotonic()),
-                        tips=tips) == "fetched" and tips):
-                    _git(primary, "update-ref", ref, tips[0], timeout=timeout)
             done = _git(primary, "rev-parse", "--verify", f"{ref}^{{commit}}", timeout=timeout)
-        except (NoAnswer, OSError):
+        except NoAnswer:
             return None
         return done.stdout.decode("ascii").strip() if done.returncode == 0 else None
 
-    def _repository_environment(self, primary: Path, origin: str, checkout: Path, budget: float | None = None) -> None:
+    def _repository_environment(self, primary: Path, origin: str, checkout: Path,
+                                deadline: float | None = None) -> None:
         """Give a Python checkout the inputs its environment comes from: a current main and, once, its ``.venv``.
 
         Best effort: a review whose environment is still missing gets the write boundary's own typed refusal."""
@@ -935,7 +938,8 @@ class Host:
             return
         self._refresh_main(primary, origin)
         try:
-            agy_sandbox.provision_primary_venv(primary, budget)
+            agy_sandbox.provision_primary_venv(
+                primary, None if deadline is None else max(0, deadline - time.monotonic()))
         except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused) as exc:
             print(f"hands_serve: primary_venv_not_created: {type(exc).__name__}", file=sys.stderr)
 

@@ -91,8 +91,8 @@ def _load_record(task_id: str) -> dict:
 
 
 def placed_parent(task_id: str) -> dict | None:
-    """The live run of the placed worker this process belongs to, from main: this server's task store has no record
-    of it (#3193). ``None`` outside a placed worker; any failure is a ``ValueError``."""
+    """The live run of the placed worker this process belongs to, from main. This server's task store holds no
+    record of it, only perhaps another run with the same task ID (#3193). ``None`` outside a placed worker; any failure is a ``ValueError``."""
     if not os.environ.get(PLACED_WORKTREE_ENV):
         return None
     from lu_machinery.fleet_comms import peer_relay

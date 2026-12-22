@@ -673,7 +673,7 @@ def _parent_linkage(task_id: str) -> dict:
     except ValueError:
         return fields  # no task could have this id; recorded as given, as before
     try:
-        record = store.read(parent, missing_ok=True) or ownership.placed_parent(parent)
+        record = ownership.placed_parent(parent) or store.read(parent, missing_ok=True)
         stream = None if record is None else orchestrator_stream(record)
     except (OSError, ValueError, RecursionError):
         raise ValueError("parent_task_unreadable: the dispatching task's record cannot be read, so whether it "

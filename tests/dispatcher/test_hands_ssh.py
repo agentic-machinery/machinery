@@ -399,6 +399,9 @@ def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, mon
     peer.host._repository_environment(peer.primary, ORIGIN, origin)
     online[0] = False  # the last main it fetched stays the trusted one
     assert peer.host._refresh_main(peer.primary, ORIGIN) == moved
+    with monkeypatch.context() as waited:  # another refresh held the lock until this one's time was over
+        waited.setattr(type(peer.host), "_refresh_budget_s", 0)
+        assert peer.host._refresh_main(peer.primary, ORIGIN) == moved
     (peer.primary / ".venv").mkdir()
     peer.host._repository_environment(peer.primary, ORIGIN, origin)
     assert seen == [moved]
@@ -443,7 +446,8 @@ def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatc
     monkeypatch.setattr(worker.agy_sandbox, "_review_reads", lambda venv: ())
     assert peer.host.check_can_run(ORIGIN, head, "workspace-write") is None and budgets == []
     assert peer.host.check_can_run(ORIGIN, head, "read-only") is None
-    assert len(budgets) == 1 and budgets[0] <= peer.host.settings.systemd_timeout_s / 4
+    limit = peer.host.settings.systemd_timeout_s
+    assert len(budgets) == 1 and limit / 2 < budgets[0] <= limit * 2 / 3  # what is left, less the later checks
     peer.host._repository_environment(peer.primary, ORIGIN, peer.primary)
     assert budgets[1] is None  # ``exec`` allows the whole installation time
 

@@ -655,6 +655,9 @@ def test_a_placed_worker_waits_for_its_own_child_where_the_child_runs(
     monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
     monkeypatch.delenv("LU_INBOX_WORKER", raising=False)
     monkeypatch.setattr(peer_relay, "task_scope", lambda alias, task, **_: dict(scope))
+    (tmp_path / f"{TASK}.json").write_text(json.dumps({  # another run, dispatched on this server under the same ID
+        **scope, "schema_version": 2, "run_nonce": "c" * 32, "status": "done", "repository_id": REPO,
+    }), encoding="utf-8")
     linkage = cli._parent_linkage("child")
     assert linkage == {"parent_task_id": TASK, "parent_run_nonce": NONCE}
     if parent is not None:
