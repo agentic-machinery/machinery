@@ -225,18 +225,21 @@ def test_alert_copy_and_owner_role_reuse_token_data_stale_text() -> None:
     assert ops_router.alert_owner_role("UnrecognizedAlert") is None
 
 
-def test_route_reports_every_placement_server(client: TestClient, monkeypatch) -> None:
+@pytest.mark.parametrize(("unpublishable", "status"), [(None, "ok"), ("Peer_1", "incomplete")])
+def test_route_reports_every_placement_server(client: TestClient, monkeypatch, unpublishable, status) -> None:
     """Defect class (#3227): the second server's pool is full or bypassed and the Monitor shows only this host's."""
     counts = {"pool_size": 8, "slots_in_use": 5, "queue_depth": 1}
 
-    def hello(*, timeout: float) -> dict:
-        return {"test_slots": counts}
+    def answers(*, timeout: float) -> dict:
+        return counts
 
-    def unreachable(*, timeout: float) -> dict:
-        raise placement.HandsUnreachable("hello")
+    def older_release(*, timeout: float) -> dict:
+        raise placement.HandsRefused("verb_unknown")
 
-    hands = {"peer-1": SimpleNamespace(hello=hello), "peer-2": SimpleNamespace(hello=unreachable)}
+    hands = {"peer-1": SimpleNamespace(test_slots=answers), "peer-2": SimpleNamespace(test_slots=older_release)}
+    if unpublishable:
+        hands[unpublishable] = SimpleNamespace(test_slots=answers)
     monkeypatch.setattr(placement.PlacementConfiguration, "load",
                         lambda: SimpleNamespace(servers=hands, hands=hands.__getitem__))
     assert client.get(ROUTE).json()["placement_servers"] == {
-        "status": "ok", "servers": {"peer-1": counts, "peer-2": None}}
+        "status": status, "servers": {"peer-1": counts, "peer-2": None}}

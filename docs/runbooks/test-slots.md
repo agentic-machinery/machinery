@@ -7,7 +7,8 @@ waits in a first-come-first-served queue and prints its position. It never start
 
 Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machinery.common.test_slots status` or
 `GET /api/ops/v1/test-slots`. The route also reports `pool_size`, `slots_in_use` and `queue_depth` of each
-placement server under `placement_servers`; `null` means that server did not answer with them.
+placement server under `placement_servers`; `null` means that server did not answer with them,
+and `status: incomplete` that a configured server has a name the Monitor may not publish.
 
 ## How a run takes slots
 

@@ -70,7 +70,7 @@ _CAPABILITY_HELLO_FIELDS = ("models", "accounts", "repositories")
 HELLO_FIELDS = (
     "protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
     "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available",
-    *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS, "test_slots",
+    *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS,
 )
 
 
@@ -197,19 +197,18 @@ class SshHands:
 
     # -- Hands
 
-    def hello(self, *, timeout: float | None = None) -> Mapping[str, object]:
+    def hello(self) -> Mapping[str, object]:
         """The peer's protocol, wheel, boot and capacity (``HELLO_FIELDS``), every value of its contract type.
 
         The peer must name itself as this server. Main compares the protocol and wheel with its configuration and
         refuses a mismatch; a reply of any other shape is ``placement_hello_invalid``.
         """
-        reply, _ = self._call("hello", timeout=timeout)
+        reply, _ = self._call("hello")
         if reply.get("server") != self.server:
             raise PlacementError("placement_hello_mismatch", "server")
-        # Older peers omit sources_available, memory PSI pressure, capability fields and test_slots.
+        # Older peers omit sources_available, memory PSI pressure and capability fields.
         # An explicit null for sources_available is malformed; a null pressure or capability field means unknown.
-        reply = {"sources_available": False, "test_slots": None,
-                 **dict.fromkeys(_PRESSURE_HELLO_FIELDS + _CAPABILITY_HELLO_FIELDS), **reply}
+        reply = {"sources_available": False, **dict.fromkeys(_PRESSURE_HELLO_FIELDS + _CAPABILITY_HELLO_FIELDS), **reply}
         hello: dict[str, Any] = {name: reply.get(name) for name in HELLO_FIELDS}
         counts = [hello[name] for name in ("protocol_version", "available_memory_bytes", "ops_slice_memory_bytes",
                                            "runner_slice_memory_bytes")]
@@ -239,10 +238,6 @@ class SshHands:
             names = hello[name]
             if names is not None and not (isinstance(names, list) and all(isinstance(item, str) for item in names)):
                 raise PlacementError("placement_hello_invalid")
-        slots = hello["test_slots"]
-        if slots is not None and not (isinstance(slots, dict) and set(slots) == set(placement.SLOT_COUNTS)
-                                      and all(type(value) is int and value >= 0 for value in slots.values())):
-            raise PlacementError("placement_hello_invalid")
         hello["available_cpu"] = float(cpu)
         return hello
 
@@ -254,6 +249,14 @@ class SshHands:
                 reason is None or (isinstance(reason, str) and _REASON.fullmatch(reason))):
             raise HandsReplyLost("can_run")
         return reason
+
+    def test_slots(self, *, timeout: float) -> Mapping[str, int]:
+        """The peer's test-slot counts (``placement.SLOT_COUNTS``). An older peer refuses the request."""
+        reply, _ = self._call("test_slots", timeout=timeout)
+        counts = {name: reply.get(name) for name in placement.SLOT_COUNTS}
+        if set(reply) != {"ok", *counts} or not all(type(count) is int and count >= 0 for count in counts.values()):
+            raise HandsReplyLost("test_slots")
+        return cast(Mapping[str, int], counts)
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:
         reply, _ = self._call("prepare", {"h": h, "task_id": task_id, "nonce": nonce, "spec": dict(spec)})

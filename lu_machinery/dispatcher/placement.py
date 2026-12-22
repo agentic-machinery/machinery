@@ -349,7 +349,7 @@ class Snapshot:
     memory_psi_age_s: float | None = None
 
 
-# The test-slot counts a server's ``hello`` carries for the Monitor (#3227). Placement does not read them.
+# What a server reports about its test-slot pool to the Monitor (#3227). Placement does not read it.
 SLOT_COUNTS = ("pool_size", "slots_in_use", "queue_depth")
 
 
@@ -616,7 +616,9 @@ class PlacementConfiguration:
 
 
 class HelloHands(Hands, Protocol):
-    def hello(self, *, timeout: float | None = None) -> Mapping[str, object]: ...
+    def hello(self) -> Mapping[str, object]: ...
+
+    def test_slots(self, *, timeout: float) -> Mapping[str, int]: ...
 
     def can_run(self, origin_url: str, head: str, mode: str) -> str | None: ...
 

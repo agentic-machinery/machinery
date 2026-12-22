@@ -89,14 +89,6 @@ def sources_available() -> bool:
     return status == 200 and elapsed < 2.0
 
 
-def slot_counts() -> dict[str, int] | None:
-    """This server's test-slot pool as counts only (``test_slots.status``); ``None`` when it cannot be read."""
-    report = test_slots.status()
-    if report["error"] is not None:
-        return None
-    return {name: count for name in placement.SLOT_COUNTS if type(count := report[name]) is int}
-
-
 def runnable_models() -> list[str] | None:
     """The model IDs a worker here admits: this server's own catalog, its overlay included, without retired models.
     ``None`` when the catalog cannot be read."""
@@ -328,6 +320,7 @@ _FIELD: dict[str, Callable[[object], bool]] = {
 }
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
+    "test_slots": frozenset(),
     "can_run": frozenset({"origin_url", "head", "mode"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
@@ -513,9 +506,18 @@ class Host:
             "sources_available": sources_available(),
             "models": runnable_models(), "accounts": runnable_accounts(),
             "repositories": sorted(url for url, path in self.settings.repositories.items() if path.is_dir()),
-            "test_slots": slot_counts(),
             **memory_pressure(),
         }
+
+    def test_slots(self) -> dict[str, Any]:
+        """This server's test-slot pool for the Monitor (#3227): counts only, never a holder or a path.
+
+        A request of its own, because an older main refuses a ``hello`` with a field it does not know.
+        """
+        report = test_slots.status()
+        if report["error"] is not None:
+            raise Refusal("test_slots_unavailable")
+        return {name: report[name] for name in placement.SLOT_COUNTS}
 
     def _memory_current(self, cgroup: str) -> int | None:
         """``memory.current`` of a cgroup, or ``None`` when the cgroup does not exist."""
@@ -1548,6 +1550,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         verb = request["verb"]
         if verb == "hello":
             header = host.hello()
+        elif verb == "test_slots":
+            header = host.test_slots()
         elif verb == "can_run":
             header = host.can_run(request["origin_url"], request["head"], request["mode"])
         elif verb == "prepare":

@@ -1352,7 +1352,7 @@ def test_ssh_hello_requires_a_real_boolean_but_accepts_legacy_omission(monkeypat
     reply = dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
                  boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
                  ops_slice_memory_bytes=0, runner_slice_memory_bytes=0)
-    monkeypatch.setattr(hands, "_call", lambda _verb, **_: (reply, b""))
+    monkeypatch.setattr(hands, "_call", lambda verb: (reply, b""))
     assert hands.hello()["sources_available"] is False
     reply["sources_available"] = value
     if type(value) is bool:
@@ -1371,7 +1371,7 @@ def test_ssh_hello_accepts_only_a_list_of_names_for_what_a_peer_can_run(monkeypa
     reply = dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
                  boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
                  ops_slice_memory_bytes=0, runner_slice_memory_bytes=0)
-    monkeypatch.setattr(hands, "_call", lambda _verb, **_: (reply, b""))
+    monkeypatch.setattr(hands, "_call", lambda verb: (reply, b""))
     assert hands.hello()[field] is None
     reply[field] = value
     if value in (["one", "two"], [], None):
@@ -1607,6 +1607,28 @@ def quiet_peer(sshd: Sshd) -> Any:
             os.kill(pid, signal.SIGKILL)
 
 
+def test_a_peer_reports_its_test_slots_as_counts_only(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3227): a holder leaves the peer, an unreadable pool or a malformed reply reads as counts, or
+    ``hello`` gains a field, which a main server on an older release refuses."""
+    counts = {"pool_size": 8, "slots_in_use": 5, "queue_depth": 1}
+    report = {**counts, "error": None, "holders": [{"task_id": "other"}]}
+    monkeypatch.setattr(hs.test_slots, "status", lambda: report)
+    reply, _ = peer.call("test_slots")
+    assert reply == {"ok": True, **counts}
+    assert "test_slots" not in hands_ssh.HELLO_FIELDS
+
+    hands = SshHands.__new__(SshHands)
+    monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
+    assert hands.test_slots(timeout=1) == counts
+    for bad in ({"slots_in_use": True}, {"queue_depth": -1}, {"holders": []}):
+        monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout, bad=bad: ({**reply, **bad}, b""))
+        with pytest.raises(pl.HandsReplyLost):
+            hands.test_slots(timeout=1)
+
+    report["error"] = {"reason": "pool_unavailable"}
+    assert peer.call("test_slots")[0] == {"ok": False, "code": "test_slots_unavailable"}
+
+
 def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: an SSH call without a liveness bound (#2884), or one that ignores the placement settings."""
     started: list[list[str]] = []
@@ -1619,7 +1641,7 @@ def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytes
     calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
         ("hello", (), {}), ("can_run", (ORIGIN, "0" * 40, "read-only"), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
         ("put", (H, "spec", WHEEL, 1, 0, b"x"), {"timeout": 1}), ("get", (H, 1, "final", 0, 1), {"timeout": 1}),
-        ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}),
+        ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}), ("test_slots", (), {"timeout": 1}),
     ]
     for settings, interval, count in (({}, 15, 3), ({"ssh_alive_interval_s": 7, "ssh_alive_count_max": 2}, 7, 2)):
         started.clear()
@@ -1795,7 +1817,7 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
         ops_slice_memory_bytes=0, runner_slice_memory_bytes=0, sources_available=False,
     )
     # Legacy peer omitting all pressure fields defaults cleanly to None without raising.
-    monkeypatch.setattr(hands, "_call", lambda _verb, **_: (dict(base_reply), b""))
+    monkeypatch.setattr(hands, "_call", lambda _verb: (dict(base_reply), b""))
     legacy_hello = hands.hello()
     assert tuple(legacy_hello) == HELLO_FIELDS
     assert legacy_hello["memory_psi_some_avg10"] is None
@@ -1811,13 +1833,12 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
         "memory_psi_some_total": 98765,
         "memory_psi_age_s": 0.0,
     }
-    monkeypatch.setattr(hands, "_call", lambda _verb, **_: (valid_reply, b""))
+    monkeypatch.setattr(hands, "_call", lambda _verb: (valid_reply, b""))
     parsed = hands.hello()
     assert parsed["memory_psi_some_avg10"] == 4.25
     assert parsed["memory_psi_some_avg60"] == 2.5
     assert parsed["memory_psi_some_total"] == 98765
     assert parsed["memory_psi_age_s"] == 0.0
-    assert parsed["test_slots"] is None
 
     # Malformed non-None pressure values fail closed with placement_hello_invalid.
     for bad_patch in (
@@ -1829,10 +1850,8 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
         {"memory_psi_some_total": -1},
         {"memory_psi_some_total": 1.5},
         {"memory_psi_age_s": -0.5},
-        {"test_slots": {"pool_size": 8, "slots_in_use": True, "queue_depth": 0}},
-        {"test_slots": {"pool_size": 8}},
     ):
-        monkeypatch.setattr(hands, "_call", lambda _verb, p=bad_patch, **_: ({**valid_reply, **p}, b""))
+        monkeypatch.setattr(hands, "_call", lambda _verb, p=bad_patch: ({**valid_reply, **p}, b""))
         with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
             hands.hello()
 
@@ -1870,11 +1889,8 @@ def test_hello_reports_this_servers_own_models_and_account_labels(
     peer.host = hs.Host(dataclasses.replace(peer.host.settings, repositories={
         ORIGIN: peer.primary, "https://example.invalid/org/gone.git": tmp_path / "gone"}), peer.host.settings_path)
     monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
-    counts = {"pool_size": 3, "slots_in_use": 1, "queue_depth": 2}
-    monkeypatch.setattr(hs.test_slots, "status", lambda: {**counts, "error": None, "holders": [{"task_id": "other"}]})
     hello = peer.host.hello()
     assert hello["repositories"] == [ORIGIN]
-    assert hello["test_slots"] == counts  # counts only: the holders stay on this server
     assert hello["models"] == ["m-back", "m-new"]
     assert hello["accounts"] == ["agy:a", "claude:a", "claude:b", "codex:b-sub", "codex:sub"]
 

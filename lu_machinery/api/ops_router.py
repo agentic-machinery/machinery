@@ -82,18 +82,22 @@ SERVER_SLOTS_TIMEOUT_S = float(_SERVER_SLOTS["timeout_s"])
 
 
 def _server_slots() -> dict[str, object]:
-    """Test-slot counts of each placement server, or None for one that does not answer with them."""
+    """Test-slot counts of each placement server, or None for one that does not answer with them.
+
+    A server whose configured name may not be published is not named: the status is then ``incomplete``.
+    """
     counts: dict[str, object] = {}
     try:
         config = placement.PlacementConfiguration.load()
     except placement.PlacementError:
         return {"status": "unknown", "servers": counts}
-    for name in filter(opaque_host_id, sorted(config.servers)):
+    names = [name for name in sorted(config.servers) if opaque_host_id(name)]
+    for name in names:
         try:
-            counts[name] = config.hands(name).hello(timeout=SERVER_SLOTS_TIMEOUT_S).get("test_slots")
+            counts[name] = config.hands(name).test_slots(timeout=SERVER_SLOTS_TIMEOUT_S)
         except (placement.PlacementError, placement.HandsUnreachable, placement.HandsReplyLost, placement.HandsRefused):
             counts[name] = None
-    return {"status": "ok", "servers": counts}
+    return {"status": "ok" if len(names) == len(config.servers) else "incomplete", "servers": counts}
 
 
 @router.get("/v1/test-slots")
