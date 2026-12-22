@@ -25,6 +25,7 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -306,6 +307,234 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         assert "placed_site_deps_invalid" in capsys.readouterr().err
     else:
         assert status == 0
+
+
+FAKE_NPM = """
+import json, os, pathlib, sys
+assert sys.argv[1:3] == ["ci", "--ignore-scripts"], sys.argv
+lock = json.loads(pathlib.Path("package-lock.json").read_text())
+modules = pathlib.Path("node_modules")
+modules.mkdir()
+for name, entry in lock["packages"].items():
+    if entry.get("link"):
+        pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(os.path.relpath(entry["resolved"], pathlib.Path(name).parent), name)
+        continue
+    if entry.get("resolved", "").startswith("file:"):
+        assert pathlib.Path(entry["resolved"][5:]).read_text() == "archive"
+    pathlib.Path(name).mkdir(parents=True)
+    pathlib.Path(name, "package.json").write_text(json.dumps({"version": entry["version"]}))
+(modules / ".package-lock.json").write_text(json.dumps(lock))
+with open(os.environ["npm_config_cache"] + ".installs", "a") as log:
+    log.write(os.path.basename(os.getcwd()) + "\\n")
+"""
+
+
+def test_site_packages_follow_mains_lock_when_the_registered_clone_is_behind(peer, monkeypatch, capsys):
+    """Defect class (#3193): nothing updates the peer's clone, so each lock change on main refused every placed run.
+
+    Only the origin's main commit supplies an install. A checkout with another lock is refused, before placement too."""
+    for key in (*HOST_BINDING_ENV_VARS, "LEARN_UKRAINIAN_DEP_STORE", "NPM_CACHE", "AGENT_ORIGINAL_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    for key in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, hs.MONITOR_HOST_ID_ENV, PRODUCT_ROOT_ENV):
+        monkeypatch.setenv(key, "")
+    for tool, body in (("npm", FAKE_NPM), ("node", "")):
+        script = peer.root / "bin" / tool
+        script.write_text(f"#!{sys.executable} -I\n{body}")
+        script.chmod(0o700)
+    git = ["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+
+    def commit(version: str) -> str:
+        for subdir, packages in ((".", {"node_modules/ui": {"link": True, "resolved": "packages/ui"}}),
+                                 ("site", {"node_modules/kit": {"version": version, "resolved": "file:vendor/kit.tgz"}})):
+            project = peer.primary / subdir
+            project.mkdir(exist_ok=True)
+            (project / "package.json").write_text(json.dumps({"v": version}))
+            (project / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
+        for name, text in (("packages/ui/package.json", "{}"), ("site/vendor/kit.tgz", "archive")):
+            (peer.primary / name).parent.mkdir(parents=True, exist_ok=True)
+            (peer.primary / name).write_text(text)
+        subprocess.run([*git, "add", "package*.json", "packages", "site"], check=True, timeout=60)
+        subprocess.run([*git, "commit", "-qm", version], check=True, timeout=60)
+        return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+
+    commit("1.0.0")  # the clone's checkout, with no install at all
+    main, unreviewed = commit("2.0.0"), commit("3.0.0")
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", main], check=True, timeout=60)
+    subprocess.run([*git, "reset", "-q", "--hard", "HEAD~2"], check=True, timeout=60)
+
+    def can_run(head: str) -> object:
+        return peer.call("can_run", origin_url=ORIGIN, head=head, mode="workspace-write")[0]["reason"]
+
+    assert can_run(unreviewed) == "placed_site_deps_invalid"
+    assert can_run(main) is None
+    installs = hs.site_deps.store_root(peer.primary).absolute() / "npm-cache.installs"
+    assert not installs.exists()  # the check installs nothing
+
+    for name in ("first", "second"):
+        checkout = peer.root / name
+        subprocess.run([*git, "worktree", "add", "-q", "--detach", str(checkout), main], check=True, timeout=60)
+        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+        assert json.loads((checkout / "site/node_modules/kit/package.json").read_text()) == {"version": "2.0.0"}
+        assert (checkout / "node_modules/ui").resolve(strict=True) == checkout / "packages/ui"
+    assert installs.read_text().split() == ["main", "site"]  # one install per project and lock, then the store
+    escape = peer.root / "escape"  # the store holds this lock's tree, but the workspace leaves the checkout (#3215 F8)
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(escape), main], check=True, timeout=60)
+    shutil.rmtree(escape / "packages/ui")
+    (escape / "packages/ui").symlink_to(peer.root, target_is_directory=True)
+    with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
+        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, escape)
+    assert not (escape / "node_modules").exists()
+    subprocess.run([*git, "-C", str(checkout), "checkout", "-q", "--force", unreviewed], check=True, timeout=60)
+    with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
+        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+
+
+def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, monkeypatch):
+    """Defect class (#3193): the peer compared a review's lock with the main commit of its last manual fetch, so
+    each lock change on main read as ``review_test_environment_stale``."""
+    origin = peer.root / "origin"
+    subprocess.run(["git", "clone", "--quiet", "--no-local", str(peer.primary), str(origin)], check=True, timeout=60)
+    git = ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    (origin / "uv.lock").write_text("new")
+    subprocess.run([*git, "add", "uv.lock"], check=True, timeout=60)
+    subprocess.run([*git, "commit", "--quiet", "-m", "main moved"], check=True, timeout=60)
+    moved = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+    real_popen, online = subprocess.Popen, [True]
+
+    def local_transport(args: list[str], *positional: Any, **kwargs: Any) -> subprocess.Popen:
+        if kwargs.get("start_new_session") and args[0] == "git":
+            separator = args.index("--")
+            args = [*args[:separator + 1], origin.as_uri() if online[0] else "file:///nonexistent", *args[separator + 2:]]
+            kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
+        return real_popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", local_transport)
+    seen = []
+
+    def provision(primary: Path, deadline: float | None = None) -> None:
+        seen.append(subprocess.check_output(["git", "-C", str(primary), "rev-parse", "refs/remotes/origin/main"],
+                                            text=True, timeout=60).strip())
+        raise worker.agy_sandbox.Refused("review_test_environment_unavailable: locked uv sync failed")
+
+    monkeypatch.setattr(worker.agy_sandbox, "provision_primary_venv", provision)
+    peer.host._repository_environment(peer.primary, ORIGIN, peer.primary)
+    assert seen == []  # no Python project in the checkout
+    peer.host._repository_environment(peer.primary, ORIGIN, origin)
+    online[0] = False  # the last main it fetched stays the trusted one
+    assert peer.host._refresh_main(peer.primary, ORIGIN) == moved
+    with monkeypatch.context() as waited:  # another refresh held the lock until this one's time was over
+        waited.setattr(type(peer.host), "_refresh_budget_s", 0)
+        assert peer.host._refresh_main(peer.primary, ORIGIN) == moved
+    (peer.primary / ".venv").mkdir()
+    peer.host._repository_environment(peer.primary, ORIGIN, origin)
+    assert seen == [moved]
+    # Machinery's reviews build from main's lock whether or not its clone has a ``.venv`` (#3215 F12).
+    subprocess.run(["git", "-C", str(peer.primary), "update-ref", "refs/remotes/origin/main", peer.head], check=True, timeout=60)
+    online[0] = True
+    peer.host._repository_environment(peer.primary, "https://github.com/agentic-machinery/machinery.git", origin)
+    assert peer.host._refresh_main(peer.primary, ORIGIN, 0) == moved and seen == [moved]  # no time left: no fetch
+
+
+def test_overlapping_refreshes_never_move_main_back(peer, monkeypatch):
+    """Defect class (#3208 F3): a fetch that saw the older main finishes last and puts the peer's ref back."""
+    tree = subprocess.check_output(["git", "-C", str(peer.primary), "rev-parse", "HEAD^{tree}"], text=True, timeout=60)
+    new = subprocess.check_output(["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                   "commit-tree", "-p", peer.head, "-m", "new", tree.strip()], text=True, timeout=60).strip()
+    second = threading.Thread(target=lambda: peer.host._refresh_main(peer.primary, ORIGIN))
+    order = []
+
+    def fetch(primary: Path, origin: str, commits: list[str], timeout: float, *, tips: list[str]) -> str:
+        order.append(peer.head if not order else new)
+        tips.append(order[-1])
+        if len(order) == 1:
+            second.start()  # main moves now, and another request refreshes it
+            second.join(1)
+        return "fetched"
+
+    monkeypatch.setattr(hs, "_fetch_commits", fetch)
+    peer.host._refresh_main(peer.primary, ORIGIN)
+    second.join(60)
+    assert order == [peer.head, new]
+    assert subprocess.check_output(["git", "-C", str(peer.primary), "rev-parse", "refs/remotes/origin/main"],
+                                   text=True, timeout=60).strip() == new
+
+
+def test_one_failed_fetch_does_not_keep_main_behind(peer, monkeypatch):
+    """Defect class (#3208 F7): a brief network failure left the older main, so a checkout with main's current site
+    lock was refused before placement."""
+    outcomes = ["commit_fetch_failed", "fetched"]
+
+    def fetch(primary: Path, origin: str, commits: list[str], timeout: float, *, tips: list[str]) -> str:
+        tips.extend([peer.head] if outcomes[0] == "fetched" else [])
+        return outcomes.pop(0)
+
+    monkeypatch.setattr(hs, "_fetch_commits", fetch)
+    assert peer.host._refresh_main(peer.primary, ORIGIN) == peer.head
+    outcomes += ["commit_fetch_failed"] * 3
+    assert peer.host._refresh_main(peer.primary, ORIGIN) == peer.head  # the last main it fetched
+    assert len(outcomes) == 1  # two attempts, then the probe goes on
+
+
+def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatch):
+    """Defect class (#3208 F4): the probe's unit ends before a cold ``.venv`` is ready, so main lost the peer even for
+    a write run, whose own unit has the time to make one."""
+    (peer.primary / "uv.lock").write_text("lock")
+    git = ["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "add", "uv.lock"], check=True, timeout=60)
+    subprocess.run([*git, "commit", "-qm", "python"], check=True, timeout=60)
+    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+    budgets = []
+    now = [1000.0]
+    monkeypatch.setattr(hs, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))
+    monkeypatch.setattr(hs, "_has_commit", lambda *args: False)
+
+    def fetch(primary: Path, origin: str, commits: list[str], timeout: float, **kwargs: Any) -> str:
+        # The peer has neither the task's commit nor an environment, and both fetches are slow (#3215 F9).
+        now[0] += 50 if commits == [head] else min(timeout, 12)
+        kwargs.get("tips", []).append(peer.head)
+        return "fetched"
+
+    monkeypatch.setattr(hs, "_fetch_commits", fetch)
+    monkeypatch.setattr(worker.agy_sandbox, "provision_primary_venv", lambda primary, deadline: budgets.append(deadline))
+    monkeypatch.setattr(worker.agy_sandbox, "_review_venv", lambda *args: budgets.append(args[3]) or peer.primary)
+    monkeypatch.setattr(worker.agy_sandbox, "_review_reads", lambda venv: ())
+    assert peer.host.check_can_run(ORIGIN, head, "workspace-write") is None and budgets == []
+    started = now[0]
+    assert peer.host.check_can_run(ORIGIN, head, "read-only") is None
+    # One deadline for every step, inside the unit's 60 s. The second fetch got only what the first one left.
+    assert budgets == [now[0], now[0]]
+    assert now[0] - started == pytest.approx(50)
+    peer.host._repository_environment(peer.primary, ORIGIN, peer.primary)
+    assert budgets[2] is None  # ``exec`` allows the whole installation time
+
+
+def test_a_probe_that_reaches_its_time_limit_still_answers(peer, monkeypatch):
+    """Defect class (#3215 F9): any slow step of the probe, a local read of the manifests too, left main without an
+    answer. A probe that ends early without one is still unconfirmed."""
+    now, elapsed = [1000.0], [0.0]
+    monkeypatch.setattr(hs, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]}))
+    limits = []
+
+    def systemd(*argv: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+        limits.extend(int(arg.rpartition("=")[2]) for arg in argv if "RuntimeMaxSec" in arg)
+        now[0] += elapsed[0]
+        return subprocess.CompletedProcess(argv, 1, "", "")  # systemd stopped the unit, or it crashed
+
+    monkeypatch.setattr(peer.host, "_systemd", systemd)
+    with pytest.raises(hs.NoAnswer, match="can_run_unconfirmed"):
+        peer.host.can_run(ORIGIN, peer.head, "read-only")
+    elapsed[0] = limits[0]
+    assert peer.host.can_run(ORIGIN, peer.head, "read-only") == {"reason": "can_run_timeout"}
+    assert limits[0] < peer.host.settings.systemd_timeout_s  # the unit ends before the call that waits for it
+    monkeypatch.undo()
+
+    def never_ends(argv: list[str], **kwargs: Any) -> None:
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(shutil, "which", lambda tool: tool)
+    monkeypatch.setattr(subprocess, "run", never_ends)  # systemd is still stopping the unit when the wait is over
+    assert peer.host.can_run(ORIGIN, peer.head, "read-only") == {"reason": "can_run_timeout"}
 
 
 def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_path, monkeypatch):

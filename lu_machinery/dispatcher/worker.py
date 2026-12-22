@@ -2957,10 +2957,17 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     supervisor's own is this task's (TRACETEL-1128 Slice 3). A record with no trace identity gets none.
     On a bound host the root settings are validated and canonicalized (``environment.canonical_host_roots``,
     #2067): the supervisor imports product hooks, and a genuine conflict refuses this launch.
+    A placed worker's launch variables name its own run and private task view. A task it dispatches here is not that
+    run, and with the new task's ID the host binding refuses the view (#3193), so on a bound host they end at this
+    boundary. Without a binding the view is this process's task store too, so the supervisor keeps it.
     """
+    from lu_machinery.common.repo_root import configured_host_state_root
     from lu_machinery.telemetry import emit
 
     env = canonical_host_roots({name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV})
+    if env.get("LU_PLACED_LAUNCH") and configured_host_state_root(env) is not None:
+        for name in ("LU_PLACED_LAUNCH", ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):
+            env.pop(name, None)
     if emit.trace_of(record) is not None:
         env[emit.TRACEPARENT_ENV] = emit.traceparent(record)
     return env
@@ -4868,7 +4875,10 @@ def _direct_child_reply(record: dict, caller: str, parent_id: str, nonce: str | 
     this exact run as adopted. The reply is the exact result bytes, which must hash to the record's
     ``result_sha256``: a missing digest refuses.
     """
-    holder = _read_status_record(caller)
+    try:
+        holder = ownership.placed_parent(caller) or _read_status_record(caller)
+    except ValueError:
+        holder = None  # a placed caller's run is main's to confirm
     adopted = ordinary and holder is not None and {
         "task_id": record.get("task_id"), "run_nonce": record.get("run_nonce"),
     } in (holder.get(lineage.ADOPTED_CHILDREN_KEY) or [])

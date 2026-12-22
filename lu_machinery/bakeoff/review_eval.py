@@ -5,9 +5,8 @@ Reads the frozen set in ``docs/review-eval/`` (``known-answers.yaml``, ``control
 through the normal dispatcher, has a judge from a different family map each finding to the answer
 key, and writes per-seat recall, false-alarm rate on controls and minutes.
 
-Like ``run_b1_writer.py`` it is a bakeoff runner: one invocation, one output directory, raw
-provider output kept beside a ``summary.json``. Every dispatch goes through
-``lu_machinery.dispatch``; this module adds no provider route of its own.
+One invocation, one output directory, raw provider output kept beside a ``summary.json``. Every
+dispatch goes through ``lu_machinery.dispatch``; this module adds no provider route of its own.
 
 Usage:
     .venv/bin/python -m lu_machinery.bakeoff.review_eval --seat neon --dry-run
