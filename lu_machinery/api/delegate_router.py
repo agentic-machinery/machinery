@@ -29,6 +29,7 @@ from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
 from lu_machinery.agent_runtime.codex_accounts import CODEX_ACCOUNT_ALIASES, CODEX_ACCOUNT_LABELS, DEFAULT_CODEX_ACCOUNT
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import collector_task_batch, read_cached_task_record, read_monitor_task
+from lu_machinery.dispatcher import queue
 from lu_machinery.dispatcher.admission import REVIEW_TASK_FLAG_FIELDS
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
 from lu_machinery.dispatcher.ownership import effective_scope
@@ -1543,6 +1544,18 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
     return result
 
 
+def _panel_queue(tasks: Path, *, named: bool) -> list[dict[str, Any]]:
+    """Starts waiting for host capacity, first in line first; Home (``named`` false) gets no task identifiers."""
+    return [{
+        **({"task_id": panel_values.task_reference(row["task_id"])} if named else {}),
+        "agent": panel_values.choice(row["agent"], panel_values.AGENTS, "unknown"),
+        "model": panel_values.model(row["model"]),
+        "priority": row["priority"],
+        **panel_values.scalars(row, numbers=("position", "age_s", "tries"), flags=("waiter_alive",), times=("queued_at",)),
+        "limits": [name for limit in row["limits"] if (name := panel_values.task_reference(limit)) is not None],
+    } for row in queue.rows(tasks)]
+
+
 # Sync handlers run in the thread pool: a read that wakes a dormant snapshot
 # may wait for its fresh collection, which must never block the event loop.
 @router.get("/active")
@@ -1565,6 +1578,8 @@ def _active_response(ctx: MonitorContext, view: str | None):
         panel = {"total": panel["total"], "tasks": [
             {field: task[field] for field in fields if field in task} for task in panel["tasks"]
         ]}
+    if _confirmed_slugs() is None:  # no proof here that a queued start's repository is public
+        panel["queued"] = _panel_queue(_tasks_dir(ctx), named=view != "monitor")
     return JSONResponse(content=panel, headers=panel_values.snapshot_headers(age, 60.0))
 
 

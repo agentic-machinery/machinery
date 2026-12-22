@@ -440,7 +440,7 @@ def test_dispatch_refuses_a_write_worker_at_the_cap_with_one_line(admission_disp
     assert admission_dispatch.dispatch("--dry-run") == 3
     refusal = [line for line in capsys.readouterr().err.splitlines() if "admission" in line]
     assert refusal == [
-        "❌ dispatch admission refused for a workspace-write worker: live write workers 0/0 reached the cap "
+        "❌ dispatch admission refused for a workspace-write worker: limit hit: write_workers; live write workers 0/0 reached the cap "
         "(DISPATCH_MAX_LIVE_WRITE_WORKERS=0); 0 writers here, 0 placed elsewhere; meter codex:a: live write workers 0/2 "
         "(effective cap 2, telemetry=unavailable:unreachable), launch interval 30s. "
         "Wait for a worker to finish or for the host to recover, raise the "

@@ -408,7 +408,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "One background writer waits 5 seconds between collections. Snapshot headers expose age including collection time, a 60-second bound and fresh/stale state. Before the first successful collection: 503, unknown age, Retry-After 2. A read that wakes the writer waits up to 2 seconds for a fresh dispatch inventory, then can return the last observation with its true age.",
         ("index.html", "fleet.html", "agents"),
         "Active view of /api/delegate/tasks. The opt-in view=monitor shows worker activity without repository "
-        "or task identifiers.",
+        "or task identifiers. queued lists the starts that wait for host capacity, in order, with position, age and the "
+        "limit each one hit; only trusted local reads get it.",
         "Observation can lag by the refresh delay plus collection time; inspect the age header.",
         "keep",
     ),
@@ -585,11 +586,12 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/state/pace/v1",
         "exact",
         "http",
-        "Compact per-account weekly subscription pace, 5-hour session window, weekly burn vs weekly-reset affordable "
-        "rate in pp/h, optional earlier operational target_at, signed weekly headroom in pp/h (headroom_pp_per_h), "
+        "Compact per-account weekly subscription pace, 5-hour session window, weekly burn vs the affordable rate in "
+        "pp/h up to deadline_at (the weekly reset or an earlier drain-plan deadline), optional earlier operational "
+        "target_at, signed weekly headroom in pp/h (headroom_pp_per_h), "
         "live in_flight workers and recent-burn worker equivalent (headroom_workers, recent_burn_pp_per_h, "
         "recent_avg_workers), spend_down mode and remaining plan credits_left (or unknown when unreadable/stale), "
-        "projected end-of-week usage or early run-out time, status class, and sign-in state for "
+        "projected usage at deadline_at or early run-out time, status class, and sign-in state for "
         "every active subscription account.",
         "Stored Monitor subscription snapshots, host usage cache, plan facts, pool pace configuration, cached "
         "pool_burn_attribution 1h burn and worker overlap, cached delegate active-task counts, and cached account "

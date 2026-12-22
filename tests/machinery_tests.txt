@@ -541,6 +541,7 @@ tests/orchestration/task_family/test_graph_planner.py
 tests/orchestration/task_family/test_rollover.py
 tests/orchestration/task_family/test_rollover_registry.py
 tests/orchestration/test_admission_shadow.py
+tests/orchestration/test_admission_queue.py
 tests/orchestration/test_archived_thread_cleanup.py
 tests/orchestration/test_backup_failure_alert.py
 tests/orchestration/test_check_worktree_cleanup_integrity.py

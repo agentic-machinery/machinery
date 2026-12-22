@@ -187,66 +187,32 @@ registered reason (and `defer` / `retry_after_s` in whole seconds for deferrals 
 cadence or release holds) without unchecked text, host paths or account labels. Every other answer
 is the ordinary command's output and exit status.
 
-## Placement by measured load (proposal for #2960)
+## Starts that wait for capacity
 
-An eligible peer currently wins even when the local host has more room.
-A comparison needs a live sample from each candidate, including the local host.
-Use the existing placement planner, admission reservation and Monitor capacity
-view. Keep the existing worker memory accounting, limits and coordinator scope.
+A start that main or a pinned peer refuses for host capacity is not dropped. `dispatch` queues it, exits 0,
+prints the usual two lines (task id and run nonce) on stdout and its place on stderr:
 
-### Selection
+```text
+dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself when capacity frees; `dispatch cancel <task-id>` drops it
+```
 
-1. Preserve private input and repository restrictions, coordinator and class
-   eligibility, explicit pins, manual-only peers, quarantine, staged input,
-   protocol, Sources health and resource checks. Apply these before ranking.
-   A pin restricts the candidate set. Local-only work still observes the band
-   when placement is enabled. Disabling placement keeps local admission intact.
-2. Sample CPU count, one- and five-minute load, available memory, active worker
-   count and current CI CPU use. Derive CI cores from the change in the runner
-   slice's cgroup v2 `cpu.stat` usage over a measured interval. An absent slice
-   on a working hierarchy is idle. Reject unusable or stale samples. Host load
-   already includes running CI jobs. Use
-   `max(load1, load5, runner_cores) / cpu_count` so a new CI spike counts
-   immediately without adding it twice.
-3. Validate configurable lower and upper edges (defaults 0.6 and 0.9 per CPU).
-   Select the greatest positive difference between the upper edge and load.
-   This prefers any host below the lower edge over one inside the band.
-   Break ties by fewer active tasks, more available memory and stable identifier.
-   Keep CPU fit, memory floor, PSI and all other hard admission gates.
-   Record the measured inputs and any explicit force decision. Force can skip
-   the band wait but grants no new exemption from existing protections.
+- **What waits:** a refusal for load, host memory, memory pressure, the worker memory pool, the write-worker cap,
+  test slots or a release hold, and a pinned peer without room. Every refusal names its limits after `limit hit:` and in the
+  `limits_hit` field of its admission record.
+- **What does not:** disk pressure, a subscription limit, a release pause and every other refusal end the command as
+  before. So do dry runs, orchestrator turns and relayed or in-process calls, whose callers retry by their own rules.
+- **Same job twice:** the key is the brief's SHA-256 with the agent, model, mode, repository, PR, branch and pinned
+  head. A second submission joins the queued one and prints the same task id and nonce.
+- **Order:** reviews first, then oldest first. Writers and readers wait separately, and so do starts pinned to
+  different servers. A new start cannot pass one that waits for the same capacity (`limit hit: queue_order`). A job
+  that then meets a subscription limit or a release pause keeps its place without holding the others back.
+- **Where it runs:** placement runs again on every try, so a queued start goes to any server that has room by then.
+- **Following it:** `dispatch status`, `wait` and `cancel` accept the task id while it is queued. The Monitor's
+  Fleet page and the `queued` field of `/api/delegate/active` list position, age and limit, for local reads only.
+- **Forcing:** `--force-admission` never queues. To force a job that is already queued, cancel it first.
 
-### Waiting and recovery
-
-When load leaves no room on otherwise eligible hosts, wait before creating
-a worker or holding resources. Use a short locked section for ordered waiter
-tickets in placement state. Prioritize coordinator turns and formal reviews
-that unblock active work, then ordinary requests. Within each tier use FIFO
-among waiters that can use the available host. New arrivals respect the queue.
-Re-evaluate fresh measurements on a bounded cadence outside admission locks,
-then recheck under serialization before reserving. Stop on cancellation or
-a hard failure. Dry runs only report the decision.
-
-A relayed dispatch must not sleep through the transport deadline or hold
-a parent lock while waiting. Return a specific pre-launch waiting signal
-to the caller, which continues the same ticket after a bounded delay.
-Expire abandoned tickets. Never retry a lost response or a possible launch.
-Keep task bodies out of the queue. Expose measured load, band, sample age,
-queue depth and forced starts through the existing capacity view with
-caller visibility controls. Mark missing or stale observations explicitly.
-
-### Rationale and proof
-
-[Kubernetes scheduling](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/)
-separates filtering, scoring and reservation. [Nomad scheduling](https://developer.hashicorp.com/nomad/docs/job-scheduling)
-shows the tradeoff between packing work for density and spreading it.
-Here the objective is spare capacity across eligible hosts.
-[Kueue's BestEffortFIFO](https://kueue.sigs.k8s.io/docs/concepts/cluster_queue/#queueing-strategy)
-orders by priority and age while allowing work that fits past a blocked request.
-The [kernel cgroup interface](https://docs.kernel.org/admin-guide/cgroup-v2.html)
-defines the cumulative CPU counter.
-
-Test both directions of overload, recovery from saturation, simultaneous
-waiters, interrupted calls, runner spikes, private work and unhealthy Sources.
-Verify Monitor output and forced starts. Keep live calibration and post-install
-measurements separate from simulated placement results.
+One small process per queued start holds the command, brief and environment in memory; the ticket in
+`admission-queue/` under the task store holds neither the brief nor any environment value. The process tries again
+every `queue_poll_s` seconds (`admission_limits.json`). If a reboot or a kill ends it, the next submission
+of any job, or a `status` or `wait` for that task, records the start as failed with `queue_waiter_lost`; dispatch it again.
+A start queued by an orchestrator turn that ends first is recorded as failed with `orchestrator_parent_not_running`.
