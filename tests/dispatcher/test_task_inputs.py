@@ -574,7 +574,7 @@ def test_dispatch_input_from_task_stages_dedupes_rolls_back_and_preserves_adviso
         "--task-id", "peer-next", "--mode", "read-only", "--server", "peer-a",
         "--prompt", "Inspect staged input.", "--input-from-task", f"priv-child:{'b' * 32}", "--dry-run",
     ]) == 2
-    assert "placement_repo_private_unsupported" in capsys.readouterr().err
+    assert "placement_private_input_unsupported" in capsys.readouterr().err
 
     # Unsupported target providers and self-reference are refused before admission.
     assert cli.main([
@@ -830,7 +830,7 @@ def test_private_source_refused_for_opencode_and_propagates_across_hops(tmp_path
         "--task-id", "hop-2-peer", "--mode", "read-only", "--server", "peer-a",
         "--prompt", "Inspect derived input.", "--input-from-task", f"hop-1-dispatch:{hop1_nonce}", "--dry-run",
     ]) == 2
-    assert "placement_repo_private_unsupported" in capsys.readouterr().err
+    assert "placement_private_input_unsupported" in capsys.readouterr().err
 
     # First hop via stage-result into a live public codex task marks the target record private on disk.
     live_nonce = "c" * 32

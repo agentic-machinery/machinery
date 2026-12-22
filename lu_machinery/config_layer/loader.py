@@ -59,6 +59,7 @@ NON_LIVE_CONFIGS = {
     "agents.yaml": "legacy watcher registry has no production reader",
     "backup-allowlist.json": "backup facts are verified against the Git index",
     "code_owners.yaml": "review ownership is pinned to the merge base or trusted package",
+    "job_routing.yaml": "shadow comparisons use the approved table in the installed package",
     "npm-audit-ignore.yaml": "npm audit uses repository policy or an explicit ignore file",
     "pip-audit-ignore.yaml": "pip audit uses repository policy or an explicit ignore file",
     "red-ci-known-failures.yaml": "red CI lookup requires an explicit registry",

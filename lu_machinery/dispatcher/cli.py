@@ -202,6 +202,11 @@ def build_parser() -> argparse.ArgumentParser:
             dispatch.add_argument(f"--{flag}", default=default, help=help_text, type=_no_non_finite)
         else:
             dispatch.add_argument(f"--{flag}", default=default, required=flag in {"agent", "model"}, help=help_text)
+    dispatch.add_argument(
+        "--job-kind", default=argparse.SUPPRESS, metavar="KIND",
+        help="Label the shadow comparison only, e.g. hard_code (default: infer from task metadata). "
+             "Still supply --agent and --model. See config/job_routing.yaml.",
+    )
     # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
     dispatch.add_argument(
         "--model-reason", default=argparse.SUPPRESS, metavar="TEXT",
@@ -273,7 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dispatch.add_argument("--worktree", nargs="?", const="", help="Dispatch path (default: automatic)")
     dispatch.add_argument("--server", default=argparse.SUPPRESS, metavar="NAME",
-                          help="Select a configured peer for eligible public work, e.g. --server review-peer. "
+                          help="Select a configured peer for eligible work, e.g. --server review-peer. "
                                "Ukrainian work requires a healthy Sources tunnel on the peer. "
                                "Use main for workspace writes with --branch or --pr "
                                "(default: placement policy, manual-only peers require a name)")
@@ -855,7 +860,9 @@ def _dispatch(args) -> int:
     trace = emit.mint_trace()
     # Keep runtime telemetry out of args, which is hashed by the advisory binding.
     refusal_context: dict = {**trace, "requested_at": store.now()}
-    record_refusal = functools.partial(admission.record_refusal, trace=refusal_context)
+    # Never include this label in a TaskSpec, an advisory digest or the pacing decision.
+    observation = {"kind": vars(args).pop("job_kind", None), "mode": args.mode}
+    record_refusal = functools.partial(admission.record_refusal, trace=refusal_context, observation=observation)
     aliases_map = _agent_aliases()
     with record_refusal(args, aliases_map.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
@@ -1268,17 +1275,18 @@ def _dispatch(args) -> int:
         server = getattr(args, "server", None)
         public = (info.get("visibility") or str(info.get("role", "")).partition("-")[0]) == "public"
         public = public and not info.get("private")
-        if has_private_task_input:
-            public = False
-        if server not in (None, placement.MAIN) and not public:
-            raise placement.PlacementError("placement_repo_private_unsupported")
+        if server not in (None, placement.MAIN) and has_private_task_input:
+            raise placement.PlacementError("placement_private_input_unsupported")
         from lu_machinery.dispatcher.agy_sandbox import placed_sources_required
 
         requires_sources = placed_sources_required(agent, vars(args), prompt=prompt, repository=info)
         writable = args.mode == "workspace-write" and agent in placement.PLACED_WRITE_AGENTS
         from lu_machinery.dispatcher.providers.opencode import main_only_endpoint
 
-        placeable = (public and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
+        # A placed read-only run reads a pull request through the public-only gh shim, so a private one stays on main.
+        private_pr_read = not public and args.mode == "read-only" and args.pr is not None
+        placeable = (not has_private_task_input and not private_pr_read
+                     and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
                      and (orchestrator is None or (agent == "agy" and args.agy_account == "b"))
                      and not binding and not args.cwd
                      and not str(args.data_class or "").startswith("private-")
@@ -1288,10 +1296,12 @@ def _dispatch(args) -> int:
         takeover = args.mode == "workspace-write" and (args.branch is not None or args.pr is not None)
         # --pinned-head skips publish_start. A peer takeover needs the actual remote branch tip.
         peer_takeover = server is not None and args.branch is not None and not args.pinned_head
-        placement_decision, peer_limit = host_admission.plan_placement(
+        placement_decision, peer_room = host_admission.plan_placement(
             server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
             check_upload=check_upload, record_path=path, requires_sources=requires_sources,
             takeover=takeover and not peer_takeover,
+            origin=lambda: git.verification_origin(repo), model=args.model,
+            account=getattr(args, f"{agent}_account", None),
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
@@ -1493,11 +1503,11 @@ def _dispatch(args) -> int:
         from lu_machinery.dispatcher import agy_sandbox
 
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
-            if not agy_sandbox.public_repository(github):
-                raise placement.PlacementError("placement_repo_private_unsupported")
+            if not (agy_sandbox.public_repository(github) or agy_sandbox.private_repository(github)):
+                raise placement.PlacementError("placement_repo_unregistered")
             origin = git.verification_origin(repo)
             if origin not in git.canonical_origins(info):
-                raise placement.PlacementError("placement_repo_private_unsupported")
+                raise placement.PlacementError("placement_repo_unregistered")
             base_sha = git._git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}", isolate=True)
             if args.mode == "workspace-write" and args.branch:
                 # The PR tip is the start, not an ancestor of upstream. Settlement needs both
@@ -1793,8 +1803,8 @@ def _dispatch(args) -> int:
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn,
-                placement_decision=placement_decision, peer_limit=peer_limit,
-                review=read_only_review,
+                placement_decision=placement_decision, peer_room=peer_room,
+                review=read_only_review, observation=observation,
             ))
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
@@ -1895,6 +1905,7 @@ def _dispatch(args) -> int:
             record["pool_shadow"] = (
                 prefetched_shadow if prefetched_shadow is not None else pool_selector.shadow_decision(record)
             )
+            store.observe_job(record, observation)
             if agent == "muse":
                 record["requested_contributor_mode"] = args.contributor_mode or "off"
                 record["contributor_mode"] = "off"
@@ -2115,6 +2126,9 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     allowed = {*option_fields, "command", "repo", "pr", "branch", "pinned_head", "agent", "model", "effort",
                "task_id", "review_profile", "risk", "review_author_model", "mode", "worktree",
                "require_review_verdict", "review_mode", "prompt", "prompt_file"}
+    if hasattr(args, "job_kind"):
+        fields["job_kind"] = args.job_kind
+        allowed.add("job_kind")
     defaults = vars(build_parser().parse_args(["dispatch", "--agent", args.agent, "--model", args.model]))
     if (args.mode != "read-only" or not args.require_review_verdict or args.worktree not in (None, "")
             or args.review_mode not in (None, "cross_family") or not all((args.pr, args.repo, args.branch, args.pinned_head))

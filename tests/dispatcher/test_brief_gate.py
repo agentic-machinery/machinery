@@ -218,6 +218,9 @@ def test_standing_issue_and_continuation_words_do_not_select_a_branch_or_require
     assert "--codex-account honoured (sub)" in capsys.readouterr().err
     record, = admission_dispatch.spawned
     assert record["owned_paths"] == [SOURCE]
+    saved = store.read("adm-worker")["job_shadow"]
+    assert saved["job_kind"] == "everyday_code" and saved["source"] == "inferred"
+    assert (saved["actual_model"], saved["actual_pool"]) == (current_sol(), "codex:a")
     prompt = Path(record["prompt_file"]).read_bytes()
     assert b"- NO-TMUX:" in prompt and store.digest(prompt) == record["prompt_sha256"]
 
@@ -371,3 +374,97 @@ def test_invalid_risk_in_an_actual_directive_is_not_mistaken_for_prose(tmp_path,
 def test_format_character_cannot_hide_a_field_name_or_a_path_component(tmp_path):
     _, result = inspect(tmp_path, "X-Age\u200dnt: codex/other", "--owned-path", "notes\u200d.md")
     assert set(dict(result.refusals)) == {"brief_text_invalid", "brief_path_invalid"}
+
+
+@pytest.fixture
+def fixed_pool(tmp_path, monkeypatch):
+    """Use one measured memory sample for both dispatches, including their diagnostic bytes."""
+    from lu_machinery.orchestration import dispatch_admission
+
+    monkeypatch.setattr(dispatch_admission, "slice_usage_clause", lambda: "lu-dispatch.slice 1.0/20.0 GiB")
+    pool = tmp_path / "pool"
+    pool.mkdir()
+    for key, value in {"current": 2**30, "high": 20 * 2**30, "max": 22 * 2**30, "stat": "active_file 0\ninactive_file 0"}.items():
+        (pool / f"memory.{key}").write_text(f"{value}\n")
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+
+
+@pytest.mark.usefixtures("fixed_pool")
+def test_shadow_cannot_change_launch_bytes_admission_or_write_scope(admission_dispatch, tree, monkeypatch, capsys):
+    """Compare the same pinned dispatch with observation disabled and a conflicting shadow recommendation."""
+    from dataclasses import asdict
+    from datetime import UTC, datetime
+
+    from lu_machinery.dispatcher import ownership, pool_selector
+    from lu_machinery.telemetry import emit
+
+    # Freeze run identity, keep the same git start and capture the exact supervisor inputs twice.
+    trace = emit.mint_trace()
+    monkeypatch.setattr(emit, "mint_trace", trace.copy)
+    reading = {"generated_at": datetime.now(UTC).isoformat(), "pools": {
+        "agy:gemini:b": {"route": {"agent": "agy", "account": "b"}, "target_model": "rolling",
+                         "status": "cool", "required_burn_pct_per_hour": 1.0, "burn_pct_per_hour": 0.3,
+                         "pace_deficit_pct_per_hour": 0.7},
+    }}
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: reading)
+    origin = git.verification_origin(tree[0])
+    monkeypatch.setattr(git, "verification_origin", lambda _: origin)
+    monkeypatch.setattr(git, "create_worktree", lambda *args, **kwargs: None)
+    launches = []
+
+    def capture(spec, record, prompt, timeout):
+        scope = ownership.effective_scope(record)
+        decision = record["admission"]
+        fields = [asdict(spec), timeout, decision["admitted"], decision["pacing"], record["account_choice"],
+                  scope, ownership.outside_owned([SOURCE, "not-owned.py"], scope)]
+        launches.append((json.dumps(fields, sort_keys=True, default=str).encode(), prompt, record))
+
+    monkeypatch.setattr(worker, "start", capture)
+    flags = ["--prompt", BRIEF, "--owned-path", SOURCE, "--codex-account", "sub", "--account-reason", "pinned"]
+    with monkeypatch.context() as off:
+        off.setattr(store, "observe_job", lambda *args, **kwargs: None)
+        assert admission_dispatch.dispatch(*flags) == 0
+    before = capsys.readouterr()
+    assert admission_dispatch.dispatch(*flags, "--job-kind", "kubedojo_writing") == 0
+    after = capsys.readouterr()
+    baseline, observed = launches
+    assert baseline[:2] == observed[:2]
+    assert before.err == after.err
+    assert "job_shadow" not in baseline[2]
+    record = observed[2]
+    assert record["model"] == current_sol() and record["codex_account"] == "sub"
+    assert record["owned_paths"] == [SOURCE] and record["admission"]["admitted"]
+    assert "job_kind" not in record["options"]
+    receipt = record["job_shadow"]
+    assert (receipt["model"], receipt["pool"], receipt["reason"]) == ("gemini-4-neon", "agy:gemini:b", "furthest_behind_pace")
+    assert (receipt["actual_model"], receipt["actual_pool"], receipt["match"]) == (current_sol(), "codex:a", False)
+
+
+def test_shadow_label_cannot_admit_an_out_of_scope_write(admission_dispatch, capsys):
+    """Labelling a job cannot authorize undeclared tests or change the refusal."""
+    flags = ["--prompt", BRIEF + "Test path: tests/src/test_parser.py", "--owned-path", SOURCE]
+    assert admission_dispatch.dispatch(*flags) == 2
+    before = capsys.readouterr()
+    assert admission_dispatch.dispatch(*flags, "--job-kind", "machinery_security_code") == 2
+    assert "brief_scope_incomplete" in before.err and capsys.readouterr() == before
+    assert not admission_dispatch.spawned and not list(admission_dispatch.tasks.glob("*.json"))
+
+
+@pytest.mark.usefixtures("fixed_pool")
+def test_job_shadow_cannot_turn_a_capacity_refusal_into_a_launch(admission_dispatch, monkeypatch, capsys):
+    """A refused dispatch keeps its diagnostic and never claims the requested pin actually ran."""
+    flags = ["--prompt", BRIEF, "--owned-path", SOURCE]
+    monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "0")
+    with monkeypatch.context() as off:
+        off.setattr(store, "observe_job", lambda *args, **kwargs: None)
+        assert admission_dispatch.dispatch(*flags) == 3
+    before = capsys.readouterr()
+    assert admission_dispatch.dispatch(*flags, "--job-kind", "everyday_code") == 3
+    assert capsys.readouterr() == before and not admission_dispatch.spawned
+    records = [r for r in store.list_tasks() if r.get("requested_task_id") == "adm-worker"]
+    assert len(records) == 2
+    for record in records:
+        assert record["status"] == "failed" and record["never_started_reason"] == "admission_capacity"
+        assert record["admission"]["admitted"] is False
+    [receipt] = [r["job_shadow"] for r in records if "job_shadow" in r]
+    assert receipt["job_kind"] == "everyday_code" and receipt["actual_model"] is receipt["actual_pool"] is None
