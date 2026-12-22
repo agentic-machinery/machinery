@@ -12,6 +12,7 @@ The template sets the sections. Make sure they hold:
 
 - every author model, the round and `final_round`, and for a successor PR its predecessor and open finding IDs;
 - who can influence the input;
+- the `PR size` annotation, and the PR's `Size justification` if it has one;
 - evidence at this head: run IDs, results and checks still pending. A reviewer that cannot read CI logs, such as
   Codex, needs the output inline;
 - tests added or changed, and any temporary proof that was removed, with its output;
