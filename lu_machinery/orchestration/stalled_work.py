@@ -27,6 +27,7 @@ from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.fleet.ignored_task_output import succession_streams
 from lu_machinery.fleet.pr_identity import RecordRepositoryRefusal, record_repository
 from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
 from lu_machinery.orchestration import stale_task_records as stale
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepo,
@@ -132,6 +133,18 @@ def closed_pull_pager(slug: str):
         return rows
 
     return page
+
+
+# GraphQL commit field for the recorded review status. An alarm reads it to see that a reviewed change is waiting;
+# it approves, queues and refuses nothing.
+REVIEW_STATUS_FIELD = f'status {{ context(name: "{DEFAULT_STATUS_CONTEXT}") {{ state }} }}'
+
+
+def review_status(commit: Mapping[str, Any]) -> str | None:
+    """The state :data:`REVIEW_STATUS_FIELD` answered for ``commit``, or None when no review is recorded."""
+    context = (commit["status"] or {}).get("context") or {}
+    state: str | None = context.get("state")
+    return state
 
 
 def owner_lanes() -> dict[str, str]:
