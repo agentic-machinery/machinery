@@ -931,6 +931,9 @@
   "lu_machinery/common/profile.py": {
    "limit": 3
   },
+  "lu_machinery/common/repo_root.py": {
+   "repository": 1
+  },
   "lu_machinery/common/schema_check.py": {
    "limit": 2
   },

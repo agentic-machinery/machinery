@@ -163,6 +163,7 @@ MACHINERY_ENV_VARS = (
     PROFILE_PATH_ENV,
     *ENV_ALIASES,
 )
+DEFAULT_GITHUB_SLUG = "learn-ukrainian/learn-ukrainian.github.io"
 # The plane owner's consumer profile directory (``common/profile.py`` reads the profile inside it).
 CONSUMER_PROFILE_DIR = ".lu-machinery"
 RULES_DIR_REL = "agents_extensions/shared/rules"
@@ -437,25 +438,13 @@ def configured_github_slug(env: Mapping[str, str] | None = None) -> str | None:
 
 
 def github_slug(env: Mapping[str, str] | None = None) -> str:
-    """The configured ``owner/name`` GitHub slug, else the default row of ``fleet_repos.yaml``.
+    """The configured ``owner/name`` GitHub slug, else this repository's.
 
-    The registry is the path for a plane owner with no consumer profile and no configured slug
-    (learn-ukrainian before its profile lands); a consumer with a profile never reaches it.
+    ``DEFAULT_GITHUB_SLUG`` is the compatibility path for a plane owner with no consumer profile
+    and no configured slug (learn-ukrainian before its profile lands); a consumer with a profile
+    never reaches it.
     """
-    return configured_github_slug(env) or _registry_slug(env)
-
-
-def _registry_slug(env: Mapping[str, str] | None) -> str:
-    """The registry's default slug. A by-file copy outside a package has no registry and refuses."""
-    try:
-        if not __package__:
-            raise ImportError("loaded outside its package")
-        fleet_repos = importlib.import_module("..orchestration.fleet_repos", __package__)
-        repos = fleet_repos.load_fleet_repos(fleet_repos.default_config_path(env=env))
-        slug: str = fleet_repos.registered_repo(repos=repos).github
-    except (ImportError, ValueError) as exc:
-        raise MachineryConfigError(f"no GitHub slug is configured and fleet_repos.yaml names none: {exc}") from None
-    return slug
+    return configured_github_slug(env) or DEFAULT_GITHUB_SLUG
 
 
 def configured_host_state_root(env: Mapping[str, str] | None = None) -> Path | None:

@@ -15,7 +15,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-import yaml
 
 from lu_machinery.common import profile
 from lu_machinery.common import repo_root as rr
@@ -706,26 +705,25 @@ def test_an_absent_profile_keeps_the_compatibility_slug_and_refuses_consumer_con
     """Defect class: silent fallback to packaged consumer data, or a behaviour change without a profile.
 
     A plane owner with no profile (learn-ukrainian today, configured with the legacy names) keeps
-    the registry's default slug; every consumer config name refuses, naming the name and the profile path.
-    A by-file copy of the resolver, which has no registry or profile reader beside it, refuses to guess.
+    today's slug; every consumer config name refuses, naming the name and the profile path. A
+    by-file copy of the resolver, which has no profile reader beside it, keeps today's slug for an
+    owner without a profile directory and refuses for one that has a profile directory.
     """
     owner = _primary_checkout(tmp_path / "owner")
     (owner / profile.PROFILE_DIR).mkdir()  # a profile directory without the profile is no profile
     bare = _primary_checkout(tmp_path / "bare-owner")
     copy = _load_copy(monkeypatch, tmp_path / "copy-package")
     where = re.escape(str(owner / profile.PROFILE_REL))
-    registered = yaml.safe_load(rr.machinery_path("config/fleet_repos.yaml").read_text())["repos"]["public"]["github"]
     before = _tree(tmp_path)
     for name in (rr.STATE_ROOT_ENV, rr.LU_STATE_ROOT_ENV):
-        with pytest.raises(copy.MachineryConfigError, match="no GitHub slug is configured"):
-            copy.github_slug({name: str(bare)})
+        assert copy.github_slug({name: str(bare)}) == rr.DEFAULT_GITHUB_SLUG
         assert copy.github_slug({name: str(bare), rr.GITHUB_SLUG_ENV: "demo-org/x"}) == "demo-org/x"
         with pytest.raises(copy.MachineryConfigError, match="profile reader beside this resolver is unavailable"):
             copy.github_slug({name: str(owner)})
     for env in ({rr.STATE_ROOT_ENV: str(owner)}, {rr.LU_STATE_ROOT_ENV: str(owner)}, {}):
         assert profile.load_profile(env=env) is None
         assert rr.configured_github_slug(env) is None
-        assert rr.github_slug(env) == registered
+        assert rr.github_slug(env) == rr.DEFAULT_GITHUB_SLUG
         assert rr.github_slug({**env, rr.LU_GITHUB_SLUG_ENV: "demo-org/x"}) == "demo-org/x"
         for name in sorted(profile.CONSUMER_CONFIG_NAMES):
             expected = f"consumer config '{name}' needs a consumer profile, and " + (
