@@ -1798,6 +1798,32 @@ def validate_config(name: str, data: Any, file_path: Path) -> None:
         _fail(file_path, "<root>", f"expected structured mapping or list, got {type(data).__name__}")
 
 
+_LANES_PINNED = "launcher identities and commands are pinned to the installed registry"
+
+
+def _validate_lane_override(base: list[dict[str, Any]], merged: list[dict[str, Any]], path: Path) -> None:
+    """A host may give a lane another certified model, an effort it offers, or another known account; no more (#3170 D1)."""
+    from lu_machinery.config_layer.loader import load_config, resolve_override_dir
+    from lu_machinery.review.model_catalog import driver_model_refusal, validate_catalog
+
+    if [lane["name"] for lane in merged] != [lane["name"] for lane in base]:
+        _fail(path, "lanes", _LANES_PINNED)
+    # The catalog and accounts of the same directory: `check --override-dir` judges the set that will be installed.
+    directory = None if resolve_override_dir()[0] == path.parent else path.parent
+    catalog = validate_catalog(load_config("model_catalog.yaml", override_dir=directory).data)
+    accounts = load_config("agent_defaults.yaml", override_dir=directory).data["accounts"]
+    known = {"claude": accounts["claude"]["subscription_labels"], "codex": accounts["codex"]["subscription_accounts"]}
+    for original, lane in zip(base, merged, strict=True):
+        where = f"lanes.{lane['name']}"
+        for field in lane.keys() | original.keys():
+            if field not in {"model", "effort", "account"} and lane.get(field) != original.get(field):
+                _fail(path, f"{where}.{field}", _LANES_PINNED)
+        if refusal := driver_model_refusal(lane["kind"], lane["model"], lane["effort"], catalog):
+            _fail(path, f"{where}.model", refusal)
+        if lane.get("account") != original.get("account") and lane.get("account") not in known[lane["kind"]]:
+            _fail(path, f"{where}.account", f"unknown {lane['kind']} account {lane.get('account')!r}")
+
+
 def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -> None:
     """A settings edit cannot redefine credentials, command execution or eligibility."""
     if name == "fleet_repos.yaml":
@@ -1843,9 +1869,9 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
     elif name == "credit_lanes.yaml" and merged["lanes"] != base["lanes"]:
         _fail(path, "lanes", "model eligibility is pinned to the installed policy")
     elif name == "driver_lanes.json":
-        for key in ("lanes", "guard_sender"):
-            if merged.get(key) != base.get(key):
-                _fail(path, key, "launcher identities and commands are pinned to the installed registry")
+        if merged.get("guard_sender") != base.get("guard_sender"):
+            _fail(path, "guard_sender", _LANES_PINNED)
+        _validate_lane_override(base["lanes"], merged["lanes"], path)
     elif name == "stack_pins.yaml":
         original_pins = {row["name"]: row for row in base["pins"]}
         if len(merged["pins"]) != len(original_pins) or {row["name"] for row in merged["pins"]} != original_pins.keys():

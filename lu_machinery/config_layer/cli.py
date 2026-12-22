@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,47 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find(node: Any, key: str) -> Any:
+    """The value at dotted ``key``, or None. A list step picks the item with that ``name``; a mapping key may hold dots."""
+    if not key:
+        return node
+    steps = key.split(".")
+    for end in range(len(steps), 0, -1):
+        step = ".".join(steps[:end])
+        if isinstance(node, dict):
+            child = node.get(step)
+        elif isinstance(node, list):
+            child = next((item for item in node if isinstance(item, dict) and item.get("name") == step), None)
+        else:
+            return None
+        found = None if child is None else _find(child, ".".join(steps[end:]))
+        if found is not None:
+            return found
+    return None
+
+
+def config_values(name: str, keys: Sequence[str], *, override_dir: Path | str | None = None) -> list[str]:
+    """The effective scalar at each key of config ``name``, as text; a missing or unusable one raises, naming file and key."""
+    data = load_config(name, override_dir=override_dir).data
+    values = []
+    for key in keys:
+        value = _find(data, key)
+        if value is None:
+            raise ConfigLayerError("unknown_key", f"{name}: no value at {key!r}")
+        if not isinstance(value, (str, int, float)):
+            raise ConfigLayerError("not_a_scalar", f"{name}: {key!r} is not a single value")
+        text = str(value).lower() if isinstance(value, bool) else str(value)
+        if text.splitlines() != [text]:
+            raise ConfigLayerError("not_one_line", f"{name}: {key!r} is empty or holds a line break")
+        values.append(text)
+    return values
+
+
+def _cmd_get(args: argparse.Namespace) -> int:
+    print("\n".join(config_values(args.name, args.keys, override_dir=args.override_dir)))
+    return 0
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     names = [args.name] if args.name else list(list_packaged_configs())
     results: list[dict[str, Any]] = []
@@ -152,10 +194,11 @@ def build_parser() -> argparse.ArgumentParser:
             "  .venv/bin/python -m lu_machinery.config_layer list\n"
             "  .venv/bin/python -m lu_machinery.config_layer show pool_pace.yaml\n"
             "  .venv/bin/python -m lu_machinery.config_layer show --overrides-only --json\n"
+            "  .venv/bin/python -m lu_machinery.config_layer get driver_lanes.json lanes.cto.model lanes.cto.effort\n"
             "  .venv/bin/python -m lu_machinery.config_layer check\n"
-            "Outputs: effective values with provenance or validation receipts on stdout.\n"
+            "Outputs: effective values with provenance, validation receipts, or bare values (get) on stdout.\n"
             "No state or configuration file is modified (read-only).\n"
-            "Exit codes: 0 valid, 1 invalid override or trust error, 2 CLI syntax error.\n"
+            "Exit codes: 0 valid, 1 invalid override, trust error or unknown key, 2 CLI syntax error.\n"
             "Related: agentic-machinery/machinery#2358, docs/runbooks/runtime-config-layer.md."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -176,6 +219,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--overrides-only", action="store_true", help="Show only keys supplied by runtime overrides.")
     p_show.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
+    p_get = sub.add_parser("get", help="Print effective values for a script, one per line in the order asked.")
+    p_get.add_argument("name", help="Packaged config filename (e.g. driver_lanes.json).")
+    p_get.add_argument(
+        "keys", nargs="+", metavar="KEY",
+        help="Dotted key of one value. In a list, a step is the item's name (e.g. lanes.cto.model).",
+    )
+
     p_check = sub.add_parser("check", help="Validate packaged defaults merged with any active runtime overrides.")
     p_check.add_argument("name", nargs="?", default=None, help="Optional packaged config filename to check.")
     p_check.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
@@ -191,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_list(args)
         if args.command == "show":
             return _cmd_show(args)
+        if args.command == "get":
+            return _cmd_get(args)
         if args.command == "check":
             return _cmd_check(args)
     except (ConfigLayerError, FileNotFoundError) as exc:

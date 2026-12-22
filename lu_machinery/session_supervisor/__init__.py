@@ -187,12 +187,15 @@ def codex_cto_hook_identity(payload: Mapping[str, Any], event: str, *, bind: boo
     try:
         session_id = payload["session_id"]
         workspace = os.environ["LC_SESSION_ROOT"]
+        # Exported by the launcher from the catalog's CTO row (launcher_codex_cto_route).
+        launched_model = os.environ["LEARN_UKRAINIAN_REQUESTED_MODEL_ID"]
         if (
             not isinstance(session_id, str)
             or str(uuid.UUID(session_id)) != session_id
             or payload.get("hook_event_name") != event
             or payload.get("cwd") != workspace
-            or payload.get("model") != "gpt-6.3-astra"
+            or not launched_model
+            or payload.get("model") != launched_model
             or not Path(workspace).is_absolute()
             or Path(workspace).resolve(strict=True) != Path(workspace)
             or os.environ.get("SESSION_EPIC") != "epics"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import subprocess
@@ -31,6 +32,7 @@ from lu_machinery.review.model_catalog import (
     retired_model_refusal,
     risk_reviewer_refusal,
     runtime_model_matches_requested,
+    session_model_refusal,
     unknown_model_refusal,
     validate_catalog,
 )
@@ -347,18 +349,18 @@ def test_recon_models_consult_but_never_review():
     assert codex["model_id"] == CURRENT_SOL
     assert codex["escalate_model_id"] == CURRENT_SOL
     assert codex["cto"]["model_id"] == "gpt-6.3-astra"
-    launcher = machinery_path("launchers/codex.sh")
     driver = subprocess.run(
         [
             "bash", "-c",
-            'source "$1"; launcher_error() { echo "$*" >&2; }; '
-            'LC_MODE=driver LC_MODEL=gpt-6.3-astra launcher_adapter_validate',
-            "codex-driver-admission", str(launcher),
+            'source "$1"; LC_PROVIDER=codex LC_MODE=driver LC_MODEL=gpt-6.3-astra LC_EFFORT=high; launcher_check_model',
+            "codex-driver-admission", str(machinery_path("lib/launcher_core.sh")),
         ],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30, cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "LU_PYTHON": sys.executable},
     )
-    assert driver.returncode == 2
-    assert "Codex model gpt-6.3-astra rejected" in driver.stderr
+    assert driver.returncode == 4
+    assert driver.stderr == "model 'gpt-6.3-astra' is not certified for the codex driver.\n"
+    assert "Codex model gpt-6.3-astra rejected" in session_model_refusal("codex", "gpt-6.3-astra")
     astra63 = catalog["models"]["gpt-6.3-astra"]
     assert astra63["lifecycle"] == "active" and astra63["transports"] == ["native_codex"]
     assert astra63["efforts"] == ["low", "medium", "high", "xhigh", "max"]

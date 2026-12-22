@@ -351,7 +351,11 @@ launcher_normalize_effort() { :; }
 launcher_resolve_roots() { launcher_resolve_product_root; }
 launcher_project_python() { printf '%s\\n' "$TEST_PROJECT_PYTHON"; }
 launcher_publication_path() { :; }
-launcher_normalize_model() { [ "$LC_PROVIDER" != claude ] || LC_MODEL=claude-opus-5-6; }
+launcher_configure_seat() {
+  LC_SEAT_MODEL=gemini-4-hydrogen-medium
+  [ "$LC_MODEL" != default ] || LC_MODEL=claude-opus-5-6
+}
+launcher_check_model() { :; }
 launcher_validate_mode() { :; }
 launcher_load_rules_core() { [ -s "$FAKE_STARTS" ] || exit 98; }
 launcher_prepare_driver_identity() { :; }
@@ -424,7 +428,7 @@ def test_uncertified_gemini_driver_refused_without_entering_scope(tmp_path: Path
     result = _run(launcher, env, LAUNCHER_MODEL=model, FAKE_BUS_FAIL="1")
     assert result.returncode == 4, result.stderr
     assert f"model '{model}' " in result.stderr
-    assert "(certified: gemini-4-hydrogen-medium)." in result.stderr
+    assert ("(certified: gemini-4-hydrogen-medium)." if provider == "gemini" else "start-gemini-driver.sh.") in result.stderr
     assert result.stdout == ""
     assert not Path(env["FAKE_STARTS"]).exists()
     assert "DRIVER_SCOPE_" not in result.stderr

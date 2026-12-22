@@ -323,7 +323,7 @@ _LIB_SITES = {
         'case "${LC_CHILD_ENV_COMMAND[*]}" in *PYTHONPATH=*) exit 9 ;; esac'
     ),
     "launcher_git_identity": f"{_LAUNCHER}LC_PROVIDER=claude LC_MODEL=claude-opus-5-5 && launcher_export_git_identity",
-    "launcher_model_catalog": f"{_LAUNCHER}LC_PROVIDER=claude LC_MODEL=claude-opus-5-5 && launcher_normalize_model",
+    "launcher_model_catalog": f"{_LAUNCHER}LC_PROVIDER=claude LC_MODEL=claude-opus-5-5 && launcher_check_model",
     "launcher_driver_state": (
         f"{_LAUNCHER}LC_MODE=driver LC_DRY_RUN=0 LC_EPIC=infra LU_DRIVER_STATE_PYTHON={_PY} "
         'LU_DRIVER_STATE_FILE="$1/.claude/infra-epic/DRIVER-STATE.md" && launcher_seed_driver_state'

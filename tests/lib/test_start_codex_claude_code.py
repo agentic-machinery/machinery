@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
-from lu_machinery.common.repo_root import machinery_path
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots as configured_roots
-from tests.launcher_sandbox import launcher_environment, launcher_toolchain_path
+from tests.launcher_sandbox import launcher_toolchain_path
 from tests.lib.test_launcher_contract import run_launcher
 
 CURRENT_SOL = current_sol()
@@ -98,13 +96,9 @@ def test_codex_claude_code_rejects_old_model_before_provider(model):
     assert "would exec" not in result.stdout
 
 
-def test_direct_codex_proxy_configuration_rejects_old_pin_without_exports():
-    route = machinery_path('lib/codex_cc_route.sh')
-    result = subprocess.run(
-        ["bash", "-c", 'source "$1"; ANTHROPIC_MODEL=sentinel; codex_cc_configure_route gpt-5.6-sol; rc=$?; '
-         '[ "$ANTHROPIC_MODEL" = sentinel ] || exit 99; exit "$rc"', "test", str(route)],
-        text=True, capture_output=True, check=False, timeout=10,
-        env=launcher_environment(),
-    )
+def test_codex_claude_code_rejects_an_active_unapproved_model_before_provider():
+    """Defect class: a catalog model outside the Codex session list reaches the proxy harness."""
+    result = run_launcher("start-codex.sh", "--harness", "claude-code", "--model", "gpt-6.3-astra")
     assert result.returncode == 2
     assert f"approved models are gpt-6-luna, {CURRENT_SOL}" in result.stderr
+    assert "would exec" not in result.stdout

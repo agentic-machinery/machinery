@@ -299,8 +299,10 @@ AGENT_TYPE="${HOOK_FIELDS[4]:-}"
 unset HOOK_FIELDS _hook_field
 
 if [ "$_SS_CODEX_CTO" = 1 ]; then
+  # The launcher exported the catalog's CTO model; the session must run exactly that one.
   if [ "$SOURCE" != startup ] || ! [[ "$SESSION_ID" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] \
-    || [ "$OBSERVED_MODEL" != gpt-6.3-astra ] || [ "${SESSION_EPIC:-}" != epics ]; then
+    || [ -z "$OBSERVED_MODEL" ] || [ "$OBSERVED_MODEL" != "${LEARN_UKRAINIAN_REQUESTED_MODEL_ID:-}" ] \
+    || [ "${SESSION_EPIC:-}" != epics ]; then
     _codex_cto_stop native_startup_identity_invalid
   fi
 fi
