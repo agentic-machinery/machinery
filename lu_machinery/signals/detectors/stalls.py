@@ -346,9 +346,9 @@ def detect_no_movement(
         lanes = owner_lanes()
         tickets = {key: record for key, record in _merged_tickets(tasks, now).items() if not record.get("waiting_for")}
         if tickets:
+            issue = "{{ issueOrPullRequest(number: {}) {{ ... on Issue {{ state }} }} }}"
             data = (graphql or _graphql)("query { " + " ".join(
-                f't{index}: repository(owner: "{owner}", name: "{name}")'
-                f" {{ issueOrPullRequest(number: {number}) {{ ... on Issue {{ state }} }} }}"
+                f't{index}: repository(owner: "{owner}", name: "{name}") {issue.format(number)}'
                 for index, (owner, name, number) in enumerate(tickets)
             ) + " }")
             for index, ((owner, name, number), record) in enumerate(tickets.items()):

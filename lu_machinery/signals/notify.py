@@ -391,9 +391,12 @@ class BotGatewayNotifier:
             error = "bot_gateway_unconfigured"
         else:
             try:
-                done = subprocess.run(
-                    [sys.executable, "-I", script, "--config", config, "send", "--bot", bot,
-                     "--idempotency-key", idempotency_key],
+                # The host's own unit sets both paths; no message content reaches the argument list or a shell.
+                done = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                    [  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+                        sys.executable, "-I", script, "--config", config, "send", "--bot", bot,
+                        "--idempotency-key", idempotency_key,
+                    ],
                     input=body, text=True, capture_output=True, timeout=timeout_s, check=False,
                 )
                 # Its output can name private paths, so only the exit status is kept.

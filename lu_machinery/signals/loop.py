@@ -447,11 +447,14 @@ def _send_stall_steps(
         decision = items[0].decision
         batch = ",".join(f"{case.case_id}:{case.reopen_cycle_id}" for case in cases)
         key = f"signal-stall:{spec.id}:s{stage}:{hashlib.sha256(batch.encode()).hexdigest()[:32]}"
+        ack = (
+            ".venv/bin/python -I -m lu_machinery.signals ack --case-id <case> --actor <lane> "
+            "--deadline <ISO-UTC> --reason lane_triage"
+        )
         lines = [
             f"[signal-stall:{spec.id}] {len(cases)} stalled, step {decision.target}. Runbook: {spec.runbook}",
             "Move each one, or acknowledge it with the time you will have moved it:",
-            ".venv/bin/python -I -m lu_machinery.signals ack --case-id <case> --actor <lane> "
-            "--deadline <ISO-UTC> --reason lane_triage",
+            ack,
             *(f"- {case.subject} | since {case.first_observed_at:%Y-%m-%dT%H:%MZ} | case {case.case_id}" for case in cases),
         ]
 
@@ -474,8 +477,8 @@ def _send_stall_steps(
         conn.commit()
         try:
             receipt = _run_with_timeout(deliver, budget)
-        except Exception as exc:  # noqa: BLE001 - one failed delivery is recorded and must not end the tick
-            receipt = DeliveryReceipt(False, channel, recipient, None, error=f"stall_delivery_error:{type(exc).__name__}")
+        except FuturesTimeoutError:  # every sender turns its own errors into a failed receipt
+            receipt = DeliveryReceipt(False, channel, recipient, None, error="stall_delivery_timeout")
         for case in cases:
             append = partial(
                 append_action, conn, case_id=case.case_id, case_ref=case.case_ref, signal_id=spec.id,
