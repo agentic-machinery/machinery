@@ -528,10 +528,13 @@ class Host:
             raise Refusal("interpreter_path_unsafe")
         # The unit's limit holds for every step in it. It ends before this call gives up, so main always gets an answer.
         limit, started = int(self.settings.systemd_timeout_s * 11 / 12), time.monotonic()
-        done = self._systemd(
-            "systemd-run", "--collect", "--quiet", "--wait", "--pipe", f"--property=RuntimeMaxSec={limit}",
-            "--", python, "-I", "-m", _UNIT_SELF, "--settings", str(self.settings_path), "can_run",
-            stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode}))
+        try:
+            done = self._systemd(
+                "systemd-run", "--collect", "--quiet", "--wait", "--pipe", f"--property=RuntimeMaxSec={limit}",
+                "--", python, "-I", "-m", _UNIT_SELF, "--settings", str(self.settings_path), "can_run",
+                stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode}))
+        except NoAnswer:  # systemd took longer to stop the unit than this call may wait
+            return {"reason": "can_run_timeout"}
         try:
             reply = json_depth.loads(done.stdout, max_depth=2) if done.returncode == 0 else None
         except (ValueError, RecursionError):

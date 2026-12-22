@@ -511,6 +511,14 @@ def test_a_probe_that_reaches_its_time_limit_still_answers(peer, monkeypatch):
     elapsed[0] = limits[0]
     assert peer.host.can_run(ORIGIN, peer.head, "read-only") == {"reason": "can_run_timeout"}
     assert limits[0] < peer.host.settings.systemd_timeout_s  # the unit ends before the call that waits for it
+    monkeypatch.undo()
+
+    def never_ends(argv: list[str], **kwargs: Any) -> None:
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(shutil, "which", lambda tool: tool)
+    monkeypatch.setattr(subprocess, "run", never_ends)  # systemd is still stopping the unit when the wait is over
+    assert peer.host.can_run(ORIGIN, peer.head, "read-only") == {"reason": "can_run_timeout"}
 
 
 def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_path, monkeypatch):
