@@ -1408,11 +1408,12 @@ def test_live_claude_caller_defaults_are_active_catalog_models(monkeypatch):
     assert isinstance(live_ladder, tuple) and live_ladder
     for model in (CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL, ClaudeAdapter.default_model, *live_ladder):
         assert catalog["models"][model]["lifecycle"] == "active"
-    assert CLAUDE_ACP_MODEL == ClaudeAdapter.default_model == "claude-opus-5-5"
-    assert CLAUDE_ACP_OPUS_MODEL == "claude-opus-5-5"
+    # The ACP pin follows the review seat, which still names Opus 5.5.
+    assert CLAUDE_ACP_MODEL == CLAUDE_ACP_OPUS_MODEL == "claude-opus-5-5"
+    assert ClaudeAdapter.default_model == "claude-opus-5-6"
     assert captured["agent_name"] == "claude"
-    assert captured["preferred_model"] == "claude-opus-5-5"
-    assert live_ladder == ("claude-opus-5-5",)
+    assert captured["preferred_model"] == "claude-opus-5-6"
+    assert live_ladder == ("claude-opus-5-6",)
     assert "claude-sonnet-5-5" not in live_ladder
 
 
