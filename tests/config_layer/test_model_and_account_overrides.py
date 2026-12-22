@@ -21,6 +21,7 @@ from lu_machinery.agent_runtime import (
     target_admission,
 )
 from lu_machinery.agent_runtime.adapters.agy import AgyAdapter
+from lu_machinery.agent_runtime.adapters.claude import ClaudeAdapter
 from lu_machinery.agent_runtime.adapters.deepseek import DeepSeekAdapter
 from lu_machinery.agent_runtime.adapters.grok_build import GrokBuildAdapter
 from lu_machinery.common.repo_root import machinery_path
@@ -337,6 +338,7 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
     assert AgyAdapter.default_model == "gemini-4-neon-high"
     assert GrokBuildAdapter.default_effort == "medium"
     assert registry.get_agent_entry("claude")["default_model"] == "claude-opus-5-5"
+    assert ClaudeAdapter.default_model == "claude-opus-5-5"
     assert opencode_provider.endpoint(None) == "openrouter"
     assert dispatch_cli._agent_aliases()["neon"] == "agy"
 
