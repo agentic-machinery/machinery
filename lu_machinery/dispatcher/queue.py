@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import IO, Any, cast
 
 from lu_machinery import config
+from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, store
 from lu_machinery.dispatcher.types import StartRefusal
@@ -327,7 +328,8 @@ class Submission:
 
 
 def _attempt(payload: Mapping[str, Any], brief: bytes, name: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
+    # No shell: this interpreter runs dispatch with the submitter's own arguments, as they ran it themselves.
+    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         [sys.executable, "-I", "-m", "lu_machinery.dispatch", *payload["argv"]], input=brief, capture_output=True,
         cwd=payload["cwd"] if os.path.isdir(payload["cwd"]) else None, env={**os.environ, TICKET_ENV: name}, check=False,
     )
@@ -336,7 +338,7 @@ def _attempt(payload: Mapping[str, Any], brief: bytes, name: str) -> subprocess.
 def main(argv: Sequence[str]) -> int:
     """The process behind one ticket. A ticket that is gone was cancelled."""
     [name] = argv
-    payload = json.load(sys.stdin)
+    payload = json_depth.loads(sys.stdin.read(), max_depth=placement._JSON_MAX_DEPTH)
     brief = base64.b64decode(payload["brief"])
     while True:
         time.sleep(config.DISPATCH_QUEUE_POLL_S)
