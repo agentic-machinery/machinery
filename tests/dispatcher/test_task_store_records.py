@@ -5,10 +5,11 @@ import json
 import re
 import signal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.dispatcher import cli, ownership, store, worker
+from lu_machinery.dispatcher import cli, item_owner, lineage, ownership, store, worker
 from lu_machinery.dispatcher.types import ReviewAttempt, TaskSpec
 from lu_machinery.orchestration import task_record_store
 from lu_machinery.orchestration.task_record_store import read_task_record
@@ -68,6 +69,159 @@ def test_terminal_worktree_disposition_does_not_repeat_settlement_event(tmp_path
     monkeypatch.setattr(worker, "_reap_settled", lambda current, **_: current.update(status="done"))
     worker.settle_left_worktrees()
     assert statuses == ["failed", "done"]
+
+
+CTO, INFRA = "claude-cto", "claude-infra"
+
+
+@pytest.fixture
+def item_seats(tmp_path, monkeypatch):
+    """A task store and Fleet plane of the test's own; ``down`` makes publishing fail, ``sent`` lists the mail."""
+    from lu_machinery.fleet_comms import authority
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    seats = SimpleNamespace(down=False, sent=[])
+
+    class Plane(authority.AuthorityService):
+        def publish_message(self, **message):
+            if seats.down:
+                raise authority.AuthorityServiceError("plane_down")
+            receipt = super().publish_message(**message)
+            seats.sent.append((message["recipients"], message["body"], receipt.message_id))
+            return receipt
+
+    def write(task_id, status="failed", **fields):
+        store.replace({"schema_version": 2, "task_id": task_id, "run_nonce": task_id, "mode": "workspace-write",
+                       "status": status, "owner": task_id, "deputy": CTO, **fields})
+        return store.read(task_id)
+
+    monkeypatch.setattr(authority, "open_authority_service", lambda: Plane(root=tmp_path / "plane"))
+    seats.write = write
+    return seats
+
+
+def _seats_of(task_id):
+    record = store.read(task_id)
+    return record["owner"], record["deputy"]
+
+
+@pytest.mark.parametrize(("fields", "moves"), [
+    ({"status": "done", "delivery_merge_sha": HEAD}, True),
+    ({"status": "crashed"}, True),
+    ({"status": "failed", "mode": "read-only"}, True),
+    ({"status": "done", "mode": "read-only"}, False),
+    ({"status": "done", "orchestrator": {"stream": "epic:1"}}, False),
+    ({"status": "no_deliverable", "orchestrator": {"stream": "epic:1"},
+      "no_deliverable_reason": "orchestrator_handoff: turn handed off (handoff_ref=1)"}, False),
+    ({"status": "no_deliverable", "orchestrator": {"stream": "epic:1"},
+      "no_deliverable_reason": "orchestrator_blocked: turn ended blocked (handoff_ref=1)"}, True),
+    ({"status": "running"}, False),
+])
+def test_finished_owner_hands_an_unproven_item_to_its_deputy_once(item_seats, fields, moves):
+    """Defect class: an item whose worker ended (merged included) keeps a finished owner, or its deputy is not told."""
+    record = item_seats.write("work", ticket="o/r#7", **fields)
+    item_owner.hand_over([record])
+    item_owner.hand_over([store.read("work")])
+    if not moves:
+        assert _seats_of("work") == ("work", CTO) and item_seats.sent == []
+        return
+    assert _seats_of("work") == (CTO, None) == (record["owner"], record["deputy"])
+    [(recipients, body, message_id)] = item_seats.sent
+    assert recipients == [CTO] and "task work" in body and "o/r#7" in body
+    handover = store.read("work")["owner_handover"]
+    assert (handover["from"], handover["message_id"]) == ("work", message_id)
+
+
+def test_new_owner_is_recorded_while_fleet_is_down_and_told_by_the_cleanup(item_seats, monkeypatch):
+    """Defect class: a Fleet outage at settlement loses the handover or its message."""
+    monkeypatch.setattr(worker, "_settle_left", lambda *_: None)
+    item_seats.down = True
+    item_owner.hand_over([item_seats.write("work")])
+    assert _seats_of("work") == (CTO, None) and store.read("work")["owner_handover"]["message_id"] is None
+    item_seats.down = False
+    worker.settle_left_worktrees()
+    worker.settle_left_worktrees()
+    assert [recipients for recipients, *_ in item_seats.sent] == [[CTO]]
+    assert store.read("work")["owner_handover"] | {"at": None} == {
+        "from": "work", "at": None, "message_id": item_seats.sent[0][2]}
+
+
+def test_items_of_an_ended_coordinator_move_to_its_successor_in_one_message(item_seats):
+    """Defect class: a coordinator that ended keeps its items, or its successor gets one message per item."""
+    turn = {"orchestrator": {"stream": "epic:1"}, "owner": "turn-a"}
+    item_seats.write("turn-a", "running", **turn)
+    items = [item_seats.write(name, deputy="turn-a", parent_task_id="turn-a") for name in ("one", "two")]
+    item_owner.hand_over(items)
+    assert _seats_of("one") == _seats_of("two") == ("turn-a", CTO)
+    ended = item_seats.write("turn-a", "done", **turn)
+    item_seats.write("turn-b", "running", orchestrator={"stream": "epic:1"})
+    lineage.record_adoption(ended, {"task_id": "turn-b", "run_nonce": "turn-b"})
+    worker.settle_left_worktrees()
+    assert _seats_of("one") == _seats_of("two") == ("turn-b", CTO)
+    assert [recipients for recipients, *_ in item_seats.sent] == [["turn-a"], ["turn-b"]]
+    assert "task one" in item_seats.sent[1][1] and "task two" in item_seats.sent[1][1]
+
+
+@pytest.mark.parametrize("fields", [
+    {"owner": "turn-gone", "deputy": CTO}, {"owner": "turn-gone", "deputy": INFRA},
+    {"parent_task_id": "author"}])
+def test_todays_lane_coordinator_ranks_before_seats_recorded_earlier(item_seats, monkeypatch, fields):
+    """Defect class: a fallback seat recorded while the lane was empty takes the item from its live coordinator."""
+    monkeypatch.setattr(item_owner, "_lane_coordinator", {"epic:1": "turn-now"}.get)
+    item_seats.write("author", owner=CTO, deputy=None)
+    item_seats.write("turn-gone", "crashed", orchestrator={"stream": "epic:1"})
+    item_seats.write("turn-now", "running", orchestrator={"stream": "epic:1"})
+    item_owner.hand_over([item_seats.write("work", parent_stream="epic:1", **fields)])
+    assert _seats_of("work") == ("turn-now", INFRA if fields.get("deputy") == INFRA else CTO)
+    untold = {"from": "work", "at": store.now(), "message_id": None}
+    item_owner.hand_over([item_seats.write("untold", parent_stream="epic:1", owner=CTO, owner_handover=untold)])
+    assert _seats_of("untold") == (CTO, None)
+    assert "task untold (failed), ticket none, PR none, was work, deputy none" in item_seats.sent[-1][1]
+
+
+def test_cleanup_with_an_old_copy_does_not_tell_an_owner_twice(item_seats):
+    """Defect class: a cleanup that listed the task before its settlement ended sends the same item again."""
+    old = item_seats.write("work")
+    item_owner.hand_over([store.read("work")])
+    item_owner.hand_over([old, item_seats.write("other")])
+    assert [body.count("task work") for _, body, _ in item_seats.sent] == [1, 0]
+
+
+def test_item_that_changed_after_an_interrupted_handover_is_still_told(item_seats, monkeypatch):
+    """Defect class: a retry with other text under the first message's key is refused every hour, for ever."""
+    record = item_seats.write("work")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "replace", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk full")))
+        item_owner.hand_over([record])
+    assert _seats_of("work") == ("work", CTO) and len(item_seats.sent) == 1
+    item_owner.hand_over([item_seats.write("work", "done", delivery_pr=7)])
+    assert _seats_of("work") == (CTO, None)
+    assert store.read("work")["owner_handover"]["message_id"] == item_seats.sent[-1][2] is not None
+
+
+def test_dispatch_names_the_launching_seat_as_deputy(item_seats, monkeypatch):
+    """Defect class: a task starts with no deputy, or with one that is not live or has no drained inbox."""
+    item_seats.write("author", "running")
+    item_seats.write("ended", "failed", owner=INFRA)
+
+    def deputy(initiator=None, **linkage):
+        fields = item_owner.at_dispatch("new", linkage, initiator)
+        assert fields["owner"] == "new"
+        return fields["deputy"]
+
+    assert deputy() == deputy("a-person") == deputy("claude-cto-27b21508") == CTO
+    assert deputy(INFRA) == INFRA
+    assert deputy(CTO, parent_task_id="author") == "author"
+    assert deputy(CTO, parent_task_id="ended") == INFRA
+
+    def unreadable(*_args, **_kwargs):
+        raise store.TaskRecordError("TASK_RECORD_DAMAGED")
+
+    monkeypatch.setattr(store, "read", unreadable)
+    assert deputy(INFRA, parent_task_id="author") == INFRA  # doubt about a seat never stops a dispatch
+    assert deputy(parent_task_id="author") == CTO
 
 
 def test_sweep_borrower_checks_reuse_unchanged_unrelated_records(tmp_path, monkeypatch):

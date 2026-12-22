@@ -1020,13 +1020,19 @@ def test_a_run_settling_while_a_task_it_dispatched_still_runs_names_that_task(sa
     assert result.returncode == 0, result.stderr
     child = tuple(result.stdout.splitlines())
     await_file(sandbox.tasks / f"{child[0]}.started")
-    assert json.loads((sandbox.tasks / f"{child[0]}.json").read_text())["parent_task_id"] == parent[0]
+    child_record = json.loads((sandbox.tasks / f"{child[0]}.json").read_text())
+    assert child_record["parent_task_id"] == parent[0]
+    assert (child_record["owner"], child_record["deputy"]) == (child[0], parent[0])
     assert "parent_task_id" not in json.loads((sandbox.tasks / f"{parent[0]}.json").read_text())
+    running = json.loads(sandbox.cli("status", parent[0]).stdout)
+    assert (running["owner"], running["deputy"]) == (parent[0], "claude-cto")
 
     (sandbox.tasks / f"{parent[0]}.release").touch()
     record = sandbox.settle(parent, expected=0 if status == "done" else 1)
     assert record["status"] == status
     assert record["orphaned_child_tasks"] == [child[0]]
+    # The waiter reads the new owner at once: only a delivered reply stays with its finished task.
+    assert record["owner"] == (parent[0] if status == "done" else "claude-cto")
     if status == "done":
         assert record["error"] is None
     else:
