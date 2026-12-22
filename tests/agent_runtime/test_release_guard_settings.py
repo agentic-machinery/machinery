@@ -439,9 +439,37 @@ def test_empty_worktree_installs_bound_interpreter(tmp_path, host_layout):
     path = cwd / ".agents/hooks.json"
     command = json.loads(path.read_text())[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["command"]
     assert command.startswith(f"(exec {shlex.quote(str(host_layout.python))} -I -B -m "
-                              "lu_machinery.agent_runtime.agy_hook_config --run-hook agy-secret-print)")
+                              "lu_machinery.agent_runtime.agy_hook_config --run-hook agy-bash-guards)")
     assert "hook_exec_failed" in command
     assert config.check_hook_config((path,)).passed
+
+
+@pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize(("shell", "primary", "reason"), [
+    ("combined", "narrow", None),
+    ("separate", "wide", None),
+    ("combined", "wide", None),
+    ("separate", "narrow", "primary_guard_mismatch"),
+    ("combined", "absent", None),
+    ("short", "narrow", "invalid_timeout"),
+])
+def test_dispatch_requires_the_primary_guard_on_shell_commands(tmp_path, shell, primary, reason):
+    """Defect class: a worktree whose narrow primary entry stands beside a shell entry that skips that guard."""
+    cwd = dispatch_tree(tmp_path)
+    pair = config._agy_guard_pair(config.native_hook_command)
+    data = {config.GUARD_NAME: config.guard_registration() if shell == "separate" else pair[config.GUARD_NAME]}
+    if shell == "short":
+        data[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = config.AGY_BASH_TIMEOUT - 1
+    if primary != "absent":  # A missing entry is provisioned with the wide matcher.
+        data[config.PRIMARY_GUARD_NAME] = (
+            pair[config.PRIMARY_GUARD_NAME] if primary == "narrow" else config.primary_guard_registration())
+    (cwd / ".agents").mkdir()
+    (cwd / ".agents/hooks.json").write_text(json.dumps(data))
+    if reason is None:
+        config.require_dispatch_guards(cwd, tmp_path / "home")
+    else:
+        with pytest.raises(config.AgyHookConfigError, match=reason):
+            config.require_dispatch_guards(cwd, tmp_path / "home")
 
 
 @pytest.mark.usefixtures('configured_roots')

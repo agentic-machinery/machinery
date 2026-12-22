@@ -102,11 +102,35 @@ def run_guard(command: str, *, timeout: float = DEFAULT_TIMEOUT, harness: str = 
         return False, BLOCK_PREFIX + "shared guard could not run.\n"
     if getattr(result, "timed_out", False):
         return False, BLOCK_PREFIX + "shared guard deadline exceeded.\n"
-    if result.returncode == 0 and not result.stdout and not result.stderr:
+    return _verdict(result.returncode, result.stdout, result.stderr)
+
+
+def _verdict(code: int, stdout: str, stderr: str) -> tuple[bool, str]:
+    """Allow only a silent success; show only the guard's own refusal text."""
+    if code == 0 and not stdout and not stderr:
         return True, ""
-    if result.returncode == 2 and not result.stdout and result.stderr.startswith(BLOCK_PREFIX):
-        return False, result.stderr
+    if code == 2 and not stdout and stderr.startswith(BLOCK_PREFIX):
+        return False, stderr
     return False, BLOCK_PREFIX + "shared guard failed.\n"
+
+
+def decide_agy(raw: bytes) -> tuple[bool, str]:
+    """Judge one AGY event with the shared guard in this process; any problem denies."""
+    from lu_machinery.agent_runtime import guard_runner
+    from lu_machinery.common import json_depth
+
+    try:
+        if len(raw) > MAX_STDIN_BYTES:
+            raise ValueError("native event too large")
+        command = extract_command("agy", json_depth.loads(raw.decode("utf-8"), max_depth=512))  # not-a-parameter: every guard's JSON bound
+        if command is None:
+            return True, ""
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+        return _verdict(*guard_runner.run_guard("guard-secret-print", payload.encode(), DEFAULT_TIMEOUT))
+    except guard_runner.GuardFailure:
+        return False, BLOCK_PREFIX + "shared guard failed.\n"
+    except (ValueError, RecursionError):
+        return False, BLOCK_PREFIX + "native hook could not complete safely.\n"
 
 
 def emit_decision(harness: str, allowed: bool, message: str) -> int:

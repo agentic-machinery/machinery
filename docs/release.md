@@ -1093,6 +1093,12 @@ and the dirt audit run as modules of the installed release through that
 command's bootstrap (`"$LEARN_UKRAINIAN_PYTHON" -I -m
 agents_extensions.shared.hooks.<hook>`).
 
+AGY works the same way: `lu-machinery-hook-v2 agy-bash-guards` on `run_command`
+runs the secret-print and the primary-write guard in one process, and
+`agy-primary-write` covers `write_file|edit_file`. The deploy writes this pair in
+place of the documented `agy-secret-print` and `agy-primary-write` entries. It
+leaves an edited pair as written.
+
 The deploy copies no Python hook module into a consumer: a copy in the product
 tree could be imported in place of the pinned release. A consumer command that
 names `$CLAUDE_PROJECT_DIR/.claude/hooks/<hook>.py`, or the same path under

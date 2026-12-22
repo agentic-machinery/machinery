@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shlex
@@ -173,6 +174,63 @@ def test_an_overdue_guard_refuses_even_when_it_catches_everything(tmp_path):
     done = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True,
                           check=False, timeout=30, cwd=Path(guard_runner.__file__).parents[2])
     assert (done.returncode, done.stderr) == (2, "BLOCKED: guard hang exceeded 0.2s; refusing the call.\n")
+
+
+# (denying guard or None, event). When both deny, the secret guard speaks.
+AGY_CASES = [
+    (None, {"name": "run_command", "args": {"CommandLine": "git status"}}),
+    ("guard-secret-print", {"name": "run_command", "args": {"CommandLine": "printenv"}}),
+    ("guard-secret-print", {"name": "run_command", "args": {"CommandLine": "printenv; echo x > notes.txt"}}),
+    ("guard-primary-checkout-write", {"name": "run_command", "args": {"CommandLine": "echo x > notes.txt"}}),
+    ("guard-secret-print", {"name": "run_command", "args": {}}),
+    ("guard-secret-print", {"name": "run_command", "args": {"CommandLine": 7}}),
+    ("guard-secret-print", {"name": "", "args": {}}),
+    ("guard-primary-checkout-write", {"name": "write_file", "args": {"Path": "notes.txt"}}),
+    (None, {"name": "write_file", "args": {"Path": "/dev/null"}}),
+]
+
+
+@pytest.mark.parametrize(("denying", "call"), AGY_CASES)
+def test_agy_shell_entry_decides_like_its_two_guards(host_layout, tmp_path, denying, call):
+    """Defect class: an AGY call passing a guard that its own process denied, or two answers for one event."""
+    product = host_layout.data["repos"]["public"]
+    env = {**host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PYTHON": str(host_layout.python),
+           "LU_PRODUCT_ROOT": product, "LU_PRIMARY_REPO_ROOT": host_layout.data["repos"]["machinery"],
+           "LEARN_UK_SECRETS_OK": "1"}
+    python, raw = str(host_layout.python), json.dumps({"toolCall": call, "cwd": product}).encode()
+    modes = [config.AGY_BASH_MODE, config.GUARD_MODE, config.PRIMARY_GUARD_MODE]
+    commands = [
+        [python, "-I", "-m", "lu_machinery.agent_runtime.secret_print_hook", "--harness", "agy"],
+        [python, "-I", str(HOOKS / "guard-primary-checkout-write.py")],
+        *(["/bin/bash", "-c", config.native_hook_command(mode, python=host_layout.python)] for mode in modes),
+    ]
+    with ThreadPoolExecutor(len(commands)) as pool:
+        secret, primary, combined, secret_entry, primary_entry = pool.map(lambda argv: subprocess.run(
+            argv, input=raw, capture_output=True, check=False, cwd=product, env=env, timeout=120), commands)
+    assert secret_entry.stdout == secret.stdout and primary_entry.stdout == primary.stdout
+    denied = [done.stdout for done in (secret, primary) if b'"deny"' in done.stdout]
+    assert (combined.returncode, combined.stdout) == (0, denied[0] if denied else secret.stdout), combined.stderr
+    assert (json.loads(combined.stdout)["decision"] == "deny") == bool(denied) == bool(denying)
+    assert (denying or "") in json.loads(combined.stdout).get("reason", "") or call["name"] == ""
+
+
+@pytest.mark.parametrize("failing", ["guard-secret-print", "guard-primary-checkout-write"])
+def test_agy_guard_that_crashes_denies(host_layout, monkeypatch, capsys, failing):
+    """Defect class: a crashed AGY guard leaving no decision, which AGY reads as its normal permission flow."""
+    real = guard_runner.run_guard
+
+    def crash(name, raw, seconds):
+        if name == failing:
+            raise guard_runner.GuardFailure("boom")
+        return real(name, raw, seconds) if name == "guard-secret-print" else (0, "", "")
+
+    monkeypatch.setattr(guard_runner, "run_guard", crash)
+    monkeypatch.setattr(config, "run_guard", crash)
+    monkeypatch.setattr(config, "hook_environment", lambda context: {})
+    raw = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}).encode()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    assert config._run_agy_guards(config.AGY_BASH_MODE, None) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "deny"
 
 
 @pytest.mark.parametrize(("arguments", "command", "expected"), [
