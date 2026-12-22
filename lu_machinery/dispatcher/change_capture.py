@@ -114,8 +114,8 @@ def _raise(error: OSError) -> None:
 
 
 def _fast_forwarded(root: Path, old: list[str], new: list[str], deadline: float) -> bool:
-    """A clean checkout only caught up with origin/main: same branch, descendant commit, already on origin/main."""
-    if old[1:] != new[1:]:
+    """A clean checkout only caught up with origin/main: still on main, descendant commit, already on origin/main."""
+    if not old[1:] == new[1:] == ["refs/heads/main"]:
         return False
     try:
         for older, newer in ((old[0], new[0]), (new[0], "refs/remotes/origin/main")):

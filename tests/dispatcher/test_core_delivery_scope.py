@@ -616,7 +616,12 @@ def test_failed_checkout_probe_leaves_a_trace_safe_gap(checkout, monkeypatch):
     assert "checkout_primary" in record["change_audit"]["gaps"]
 
 
-# Each move starts on a clean main at "mid" of start < mid < tip, with origin/main at tip; the short one at "start".
+# The history is start < mid < tip with origin/main at tip. A move starts on a clean main at mid unless named here.
+CHECKOUT_STARTS = {
+    "fast_forward_short_of_origin_tip": "reset --hard start",
+    "detached_checkout_moves_forward": "switch --detach mid",
+    "other_branch_moves_forward": "switch -c other mid",
+}
 CHECKOUT_MOVES = {
     "fast_forward": (["merge --ff-only tip"], False),
     "fast_forward_short_of_origin_tip": (["merge --ff-only mid"], False),
@@ -627,6 +632,8 @@ CHECKOUT_MOVES = {
     "branch_switch_same_commit": (["switch -c other"], True),
     "branch_switch_to_origin_tip": (["switch -c other tip"], True),
     "detached_at_origin_tip": (["switch --detach tip"], True),
+    "detached_checkout_moves_forward": (["switch --detach tip"], True),
+    "other_branch_moves_forward": (["merge --ff-only tip"], True),
     "modified_file": (["edit"], True),
     "modified_file_after_fast_forward": (["merge --ff-only tip", "edit"], True),
 }
@@ -647,7 +654,7 @@ def test_only_a_clean_fast_forward_to_origin_main_is_silent(checkout, monkeypatc
         run_git(primary, "tag", tag)
     run_git(primary, "update-ref", "refs/remotes/origin/main", "tip")
     moves, alarm = CHECKOUT_MOVES[name]
-    run_git(primary, "reset", "--hard", "start" if name == "fast_forward_short_of_origin_tip" else "mid")
+    run_git(primary, *CHECKOUT_STARTS.get(name, "reset --hard mid").split())
     monkeypatch.setattr(change_capture, "resources", lambda: {"checkout.primary": primary})
     row = task(root)
     for move in moves:

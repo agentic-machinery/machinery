@@ -55,8 +55,8 @@ record without a decision. Inspect `change_audit` in the task detail.
 - `actual.outside` covers boundary observations and completed file edits visible in
   supported provider streams. A checkout grant gives no authority over host resources.
   `actual.protected` names resources whose metadata fingerprint changed, except a
-  checkout that was clean before and after and only fast-forwarded on its branch to a
-  commit on its `origin/main`. Inspect `fingerprints` for the before and after digests.
+  checkout that was clean before and after and only fast-forwarded its `main` branch to
+  a commit on its `origin/main`. Inspect `fingerprints` for the before and after digests.
 - `unreported` and `out_of_scope` name the discrepancies. The dispatcher sends one
   Fleet message per affected run to the CTO and deduplicates shared drift by resource
   and resulting fingerprint. Check `notification_error` if delivery failed.
