@@ -54,6 +54,7 @@ from lu_machinery.dispatcher import (
     change_report,
     git,
     headroom,
+    lineage,
     ownership,
     placement,
     pool_selector,
@@ -677,11 +678,14 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
         # A borrowed tree attaches here under the repository lock. For a new tree, the
         # reservation already persisted in the admission hold takes precedence at create().
         record["worktree_reserved_at"] = store.now()
+        predecessor = lineage.adopt(record, prompt) if "orchestrator" in record else None
         try:
             store.create(record, prompt)
         except FileExistsError as exc:
             if not _submitted_prompt_already_published(record, prompt, exc.filename):
                 raise
+        if predecessor is not None:
+            lineage.record_adoption(predecessor, {"task_id": spec.task_id, "run_nonce": record["run_nonce"]})
         if isinstance(cap_mode, str):
             try:
                 memory_limits = admission.worker_scope_memory_limits(cap_mode)
@@ -1015,6 +1019,8 @@ def _scan_turn_children(record: dict) -> dict:
 
     own_id = record.get("task_id")
     own_nonce = record.get("run_nonce")
+    # Runs taken over from the turn that handed off to this one; their records still name that turn as parent.
+    adopted = {(row["task_id"], row["run_nonce"]) for row in record.get(lineage.ADOPTED_CHILDREN_KEY) or ()}
     children: dict[tuple[str, str | None, str | None], dict] = {}
     live: list[str] = []
     unknown: list[str] = []
@@ -1028,11 +1034,11 @@ def _scan_turn_children(record: dict) -> dict:
         tid = other.get("task_id")
         if tid == own_id:
             return
-        if other.get("parent_task_id") != own_id:
-            return
         parent_nonce = other.get("parent_run_nonce")
         nonce_malformed = parent_nonce is not None and not _is_valid_run_identity(parent_nonce)
-        if not nonce_malformed and parent_nonce is not None and _is_valid_run_identity(own_nonce) and parent_nonce != own_nonce:
+        if (tid, other.get("run_nonce")) not in adopted and (other.get("parent_task_id") != own_id or (
+                not nonce_malformed and parent_nonce is not None and _is_valid_run_identity(own_nonce)
+                and parent_nonce != own_nonce)):
             return
         child_id = tid if isinstance(tid, str) and _is_valid_run_identity(tid) else fallback_name
         child_nonce = other.get("run_nonce")
@@ -1310,17 +1316,19 @@ def _record_turn_lease_disposition(
         logging.getLogger(__name__).warning("turn lease disposition not recorded: %s", type(exc).__name__)
 
 
-def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
+def _release_stream(record: dict, *, evidence_lost: bool, adopted: bool = False) -> bool:
     """Release a settled orchestrator turn's Monitor stream lease once nothing of its run can write (DRIVERS-1122).
 
     Only on proof: the published record is terminal and still this run's turn, its launch was a scope whose
     probe (``_provider_alive``) answers False, so every descendant has exited, it lists no task service, and
     no child task is live, unknown or unreadable. ``evidence_lost`` (the record was found damaged, replaced or
     missing and had to be rebuilt) keeps the lease, as do a fallback launch, a probe error and anything unknown;
-    so does a supervisor that dies first. Only the exact lease this run claimed is released, at the Monitor that
-    granted it; a Monitor outage or a lost answer keeps it held until its exact holder or an operator releases
-    it. Once the published record is verified as this run's terminal turn, ``turn_lease_disposition`` and
-    ``turn_lease_disposition_reason`` record whether the claim was released or why it stayed held.
+    so does a supervisor that dies first. ``adopted`` says a verified successor is taking the turn's live children
+    over (host_admission.claim_turn), so those alone no longer keep it. Only the exact lease this run claimed is
+    released, at the Monitor that granted it; a Monitor outage or a lost answer keeps it held until its exact
+    holder or an operator releases it. Once the published record is verified as this run's terminal turn,
+    ``turn_lease_disposition`` and ``turn_lease_disposition_reason`` record whether the claim was released or why it
+    stayed held.
     True when this call released the lease, or a concurrent release of the same lease already recorded that.
     """
     if evidence_lost:
@@ -1357,7 +1365,7 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
         else:
             # Always the fresh scan. The stored child lists are not current state.
             child_scan = _scan_turn_children(published)
-            withheld = _turn_lease_child_block_reason(published, child_scan)
+            withheld = _turn_lease_child_block_reason(published, {**child_scan, "live": []} if adopted else child_scan)
     except Exception as exc:  # any unreadable state is not proof, and never ends this settlement
         withheld = f"proof_check_failed: {type(exc).__name__}"
 
@@ -1377,7 +1385,7 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
         _record_turn_lease_disposition(record, "held", reason, child_scan=child_scan)
         print(f"dispatcher: {stream} stays leased: {reason}", file=sys.stderr)
         return False
-    _record_turn_lease_disposition(record, "released", "settled", child_scan=child_scan)
+    _record_turn_lease_disposition(record, "released", "adopted" if adopted else "settled", child_scan=child_scan)
     return True
 
 
@@ -1414,6 +1422,9 @@ def _release_parent_stream_if_settled(child: dict) -> None:
             return
         parent_nonce = child.get("parent_run_nonce")
         if isinstance(parent_nonce, str) and parent_nonce and parent.get("run_nonce") != parent_nonce:
+            return
+        parent = lineage.adopter(parent_id) or parent
+        if not _finished(parent):
             return
         from lu_machinery.dispatcher import host_admission
         from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
@@ -4843,19 +4854,26 @@ def _direct_child_reply(record: dict, caller: str, parent_id: str, nonce: str | 
 
     Admission refuses ``--branch`` and ``--pr`` on a bound attempt, so it has no branch or PR head to match; its
     identity is its admitted review and attempt ids, whose manifest pins every input to the dispatch commit
-    (``review_attempt.admit``). There is no successor path. The reply is the exact result bytes, which must hash
-    to the record's ``result_sha256``: a missing digest refuses.
+    (``review_attempt.admit``). Only an ordinary child has a successor path: the running turn whose record lists
+    this exact run as adopted. The reply is the exact result bytes, which must hash to the record's
+    ``result_sha256``: a missing digest refuses.
     """
-    if caller != parent_id:
+    holder = _read_status_record(caller)
+    adopted = ordinary and holder is not None and {
+        "task_id": record.get("task_id"), "run_nonce": record.get("run_nonce"),
+    } in (holder.get(lineage.ADOPTED_CHILDREN_KEY) or [])
+    if caller != parent_id and not adopted:
         return {"result_unavailable": "caller_not_parent"}
     if nonce is None:
         return {"result_unavailable": "run_nonce_required"}
-    holder = _read_status_record(caller)
     if holder is None:
         return {"result_unavailable": "parent_record_unavailable"}
     if holder["status"] not in store.ACTIVE:
         return {"result_unavailable": "parent_not_running"}
-    if ordinary:
+    if adopted:
+        if holder.get("settling_at") or record.get("run_nonce") != nonce:
+            return {"result_unavailable": "parent_run_mismatch"}
+    elif ordinary:
         # A task id can be reused. Only the exact run that dispatched this child may read it.
         parent_nonce = _text(record.get("parent_run_nonce"))
         if (not parent_nonce or holder.get("run_nonce") != parent_nonce or holder.get("task_id") != caller

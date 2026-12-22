@@ -1,4 +1,9 @@
-"""Prove a finished read-only child belongs to an adopting orchestrator turn."""
+"""Bind an orchestrator turn to the turn that handed off to it.
+
+``prove`` shows that a finished read-only child belongs to an adopting turn. ``handed_off_by``, ``live_children`` and
+``record_adoption`` let a verified successor take over its predecessor's running children, and ``adopter`` finds the
+turn they report to now.
+"""
 
 from __future__ import annotations
 
@@ -8,9 +13,10 @@ import json
 import os
 import re
 import sys
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from io import BufferedReader, FileIO
 from pathlib import Path
 from typing import Any, TypedDict
@@ -23,6 +29,9 @@ from lu_machinery.orchestration.fleet_repos import ascii_repo_slug
 from lu_machinery.orchestration.task_record_store import parse_task_record, task_archive_lock
 from lu_machinery.session_streams.model import STREAM_ID_RE
 
+# A turn record's children taken over from its predecessor: ``[{"task_id", "run_nonce"}]``.
+ADOPTED_CHILDREN_KEY = "adopted_children"
+_SUCCESSOR_LINE = b"Successor-of:"
 _SUCCESSOR_OF = re.compile(rb"Successor-of: ([A-Za-z0-9_.-]+) ([0-9a-f]{32}) ([0-9a-f]{64})")
 
 
@@ -103,8 +112,8 @@ def _read_prompt(root: Path, record: dict[str, Any]) -> bytes:
     return prompt
 
 
-def _predecessor(root: Path, turn: dict[str, Any]) -> tuple[TaskIdentity, str]:
-    line, newline, _ = _read_prompt(root, turn).partition(b"\n")
+def _predecessor(prompt: bytes) -> tuple[TaskIdentity, str]:
+    line, newline, _ = prompt.partition(b"\n")
     link = _SUCCESSOR_OF.fullmatch(line) if newline else None
     if link is None:
         raise LineageRefusal("successor_link_missing_or_invalid")
@@ -147,6 +156,97 @@ def _verify_handoff(
     recorded = store.parse_utc_timestamp(receipt["recorded_at"])
     if finished is None or recorded is None or not started <= recorded <= finished <= successor_started:
         raise LineageRefusal("turn_timing_invalid")
+
+
+def handed_off_by(prompt: bytes, stream: str | None) -> dict[str, Any] | None:
+    """The settled turn that a launch brief's ``Successor-of`` line names; None for a brief without that line.
+
+    Refuse with ``LineageRefusal`` unless that turn ran on ``stream`` and settled with exactly the named handoff receipt.
+    """
+    if not prompt.startswith(_SUCCESSOR_LINE):
+        return None
+    predecessor, receipt_id = _predecessor(prompt)
+    try:
+        root = store.tasks_dir()
+        with task_archive_lock(root):
+            _, turn = _record(root, **predecessor)
+    except (OSError, StateRootError):
+        raise LineageRefusal("task_store_or_result_unreadable") from None
+    if _stream(turn) != stream:
+        raise LineageRefusal("stream_binding_mismatch")
+    started = store.parse_utc_timestamp(turn.get("started_at"))
+    if started is None:
+        raise LineageRefusal("turn_timing_invalid")
+    _verify_handoff(turn, started, datetime.now(UTC), receipt_id)
+    return turn
+
+
+def continues(prompt: bytes, stream: str, turn: dict[str, Any]) -> bool:
+    """Whether ``prompt`` proves its turn is the successor ``turn`` handed off to; an invalid link says why it is not."""
+    try:
+        predecessor = handed_off_by(prompt, stream)
+    except LineageRefusal as exc:
+        print(f"dispatcher: the brief's Successor-of line adopts no children: {exc}", file=sys.stderr)
+        return False
+    return predecessor is not None and all(predecessor[key] == turn.get(key) for key in ("task_id", "run_nonce"))
+
+
+def adopt(successor: dict[str, Any], prompt: bytes) -> dict[str, Any] | None:
+    """List the predecessor's live children in ``successor``'s record; that predecessor, or None without a valid link."""
+    try:
+        predecessor = handed_off_by(prompt, _stream(successor))
+    except LineageRefusal:
+        return None  # an invalid link adopts nothing (``continues``)
+    if predecessor is not None and (children := live_children(predecessor)):
+        successor[ADOPTED_CHILDREN_KEY] = children
+    return predecessor
+
+
+def live_children(turn: dict[str, Any]) -> list[TaskIdentity]:
+    """The exact runs still starting or working for ``turn``, those it adopted itself included.
+
+    Each run is judged by its own record: a relaunched task id also has a run that ended.
+    """
+    from lu_machinery.orchestration import coordinator_handoff
+
+    active, _settled, unproven = coordinator_handoff._child_inventory(turn)
+    starting = [row for row in unproven if row["reason"] == "not_started" and row["run_nonce"]]
+    return [{"task_id": row["task_id"], "run_nonce": row["run_nonce"]} for row in (*active, *starting)]
+
+
+def _adoption_path(turn: dict[str, Any]) -> Path:
+    # Beside the turn's context-handoff request. Its own supervisor still rewrites the record, which would drop a field.
+    return store.record_path(turn["task_id"]).with_suffix(".artifacts") / f"adopted-by-{turn['run_nonce']}"
+
+
+def record_adoption(predecessor: dict[str, Any], successor: TaskIdentity) -> None:
+    """Send what ``predecessor``'s children report to ``successor`` from now on. A later successor replaces it."""
+    path = _adoption_path(predecessor)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    temporary = path.with_name(f".{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(f"{successor['task_id']} {successor['run_nonce']}\n", encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def adopter(task_id: str) -> dict[str, Any] | None:
+    """The record of the newest turn that took over ``task_id``'s children, or None when none did."""
+    found, seen = None, set()
+    current = store.read(task_id, missing_ok=True)
+    while current is not None and "orchestrator" in current and current["task_id"] not in seen:
+        seen.add(current["task_id"])
+        try:
+            successor, run_nonce = _adoption_path(current).read_text(encoding="utf-8").split()
+        except FileNotFoundError:
+            break
+        # A successor whose launch was undone has no record, or another run's: it took nothing over.
+        current = store.read(successor, missing_ok=True)
+        if current is None or current.get("run_nonce") != run_nonce:
+            break
+        found = current
+    return found
 
 
 def prove(
@@ -225,7 +325,7 @@ def prove(
                     if child_started < started or (successor_started is not None and child_finished > successor_started):
                         raise LineageRefusal("child_timing_invalid")
                     break
-                predecessor, receipt_id = _predecessor(root, turn)
+                predecessor, receipt_id = _predecessor(_read_prompt(root, turn))
                 handoffs.append({"predecessor": predecessor, "successor": current, "receipt_id": receipt_id})
                 current, successor_started = predecessor, started
 

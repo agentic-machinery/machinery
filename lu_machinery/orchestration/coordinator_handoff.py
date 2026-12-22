@@ -38,6 +38,7 @@ from lu_machinery.api.telemetry.transcript_tokens import (
     read_context_occupancy,
 )
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import store
 from lu_machinery.lib.context_profiles import resolve_coordinator_profile
 from lu_machinery.lib.session_record import validate_session_id
@@ -48,6 +49,9 @@ DEFAULT_HANDOFF_GRACE_SECONDS = 600
 WATCHDOG_CONTEXT_CHECK_INTERVAL_S = 15.0
 NOTIFICATION_SENDER = "coordinator-handoff"
 _LOG = logging.getLogger(__name__)
+# When each supervised run's context became unknown, and whether that spell was alerted. One supervisor process
+# watches one turn, so a restart only starts the five minutes again.
+_unknown_since: dict[tuple[str, str], tuple[float, bool]] = {}
 _MAX_CONTEXT_COUNT = 100_000_000
 _SAFE_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 # What a settled child's record proves, so the successor need not re-derive it.
@@ -136,7 +140,11 @@ def _agy_state_dir(agy_account: object) -> Path | None:
 
 
 def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> ContextOccupancy:
-    """The turn's current context size from its own native session, or a named unknown."""
+    """The turn's current context size from its own native session, or a named unknown.
+
+    Claude and Codex write every request's usage at once, so while the turn waits on a long tool call its last
+    measurement is still its context, whatever its age. AGY can stop flushing mid-turn, so its age bound stays.
+    """
     logs = record.get("log_paths")
     stdout = logs.get("stdout") if isinstance(logs, dict) else None
     if not isinstance(stdout, str):
@@ -157,7 +165,7 @@ def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> Co
                 return tx_reading
         return read_context_occupancy(stdout_path, "agy", now=now)
     if agent != "codex":
-        return read_context_occupancy(Path(stdout), agent, now=now)
+        return read_context_occupancy(Path(stdout), agent, now=now, max_age_s=math.inf)
     # ``codex exec --json`` reports usage only when the turn ends; the live reading is in the rollout.
     if (thread := _codex_thread(Path(stdout))) is None:
         return ContextOccupancy(None, "ambiguous_session")
@@ -167,12 +175,21 @@ def turn_occupancy(record: Mapping[str, Any], *, now: float | None = None) -> Co
         paths = []
     if len(paths) != 1:
         return ContextOccupancy(None, "ambiguous_session" if paths else "transcript_unavailable")
-    return read_context_occupancy(paths[0], "codex", session_id=thread, now=now)
+    return read_context_occupancy(paths[0], "codex", session_id=thread, now=now, max_age_s=math.inf)
+
+
+def _turn_model(record: Mapping[str, Any]) -> object:
+    """The model the turn runs: the attested one, else the requested one.
+
+    Until the provider's stream attests a model the record says ``resolved_model: "unknown"`` with
+    ``resolved_model_known: false``; for Claude that can last the whole run. That text is not a model id.
+    """
+    attested = record.get("resolved_model") if record.get("resolved_model_known") is not False else None
+    return attested or record.get("observed_model") or record.get("model")
 
 
 def _profile(record: Mapping[str, Any]) -> dict[str, Any] | None:
-    model = record.get("resolved_model") or record.get("observed_model") or record.get("model")
-    return resolve_coordinator_profile(record.get("agent"), model)
+    return resolve_coordinator_profile(record.get("agent"), _turn_model(record))
 
 
 def handoff_limits(profile: Mapping[str, Any] | None) -> tuple[int, int | None]:
@@ -249,9 +266,10 @@ def _child_inventory(
     and reason so child-dispatch refusal, handoff publication, and grace/ceiling enforcement
     always proceed without terminating or dropping any child.
     """
-    from lu_machinery.dispatcher import worker
+    from lu_machinery.dispatcher import lineage, worker
 
     scan = worker._scan_turn_children(record)
+    adopted = {(row["task_id"], row["run_nonce"]) for row in record.get(lineage.ADOPTED_CHILDREN_KEY) or ()}
     active: list[dict[str, Any]] = []
     settled: list[dict[str, Any]] = []
     unproven: list[dict[str, Any]] = []
@@ -295,7 +313,7 @@ def _child_inventory(
             unproven.append({**row, "reason": "not_started"})
             continue
         parent_nonce = proof.get("parent_run_nonce")
-        if parent_nonce is not None and parent_nonce != own_nonce:
+        if parent_nonce is not None and parent_nonce != own_nonce and (child_id, child_nonce) not in adopted:
             unproven.append({**row, "reason": "parent_run_nonce_unproven"})
             continue
         if isinstance(status, str) and status in store.ACTIVE:
@@ -335,7 +353,7 @@ def _handoff_slot(record: Mapping[str, Any]) -> str | None:
     agent = record.get("agent")
     if not stream or not isinstance(agent, str) or not agent:
         return None
-    model = record.get("resolved_model") or record.get("observed_model") or record.get("model")
+    model = _turn_model(record)
     model_str = model if isinstance(model, str) and model else None
     try:
         from lu_machinery.dispatcher.environment import orchestrator_identity
@@ -602,6 +620,49 @@ def notify_handoff(
         }
 
 
+def _alert_unknown_context(
+    decision: Mapping[str, Any], *, now: float, plane_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Tell the CTO once per spell that a running turn's context has been unknown for the configured time.
+
+    A blind turn passes its handoff boundary unseen. A failed publication is retried on the next check. Returns
+    the alert when this call published it, else None.
+    """
+    key = (str(decision["task_id"]), str(decision["run_nonce"]))
+    if decision.get("context") != "unknown":
+        _unknown_since.pop(key, None)
+        return None
+    since, alerted = _unknown_since.setdefault(key, (now, False))
+    if alerted:
+        return None
+    alert = {
+        "schema": "lu.coordinator-context-unknown.v1", "action": "context_unknown", "urgent": True,
+        "task_id": key[0], "run_nonce": key[1], "stream": decision["stream"], "reason": decision.get("reason"),
+        "unknown_seconds": round(now - since),
+        "instruction": "This coordinator's context size cannot be read, so its handoff boundary is not enforced. "
+                       "Ask it for a handoff, or fix the reading the reason names.",
+    }
+    try:
+        from lu_machinery.fleet_comms.artifacts import ArtifactStoreError
+        from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityService, AuthorityServiceError
+        from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root, validate_plane_root
+
+        if now - since < load_config_data("coordinator_reporting.yaml")["context_unknown_alert_seconds"]:
+            return None
+        with AuthorityService(root=validate_plane_root(plane_root or default_plane_root())) as service:
+            service.publish_message(
+                sender=NOTIFICATION_SENDER, body=json.dumps(alert, sort_keys=True), recipients=(DURABLE_CTO_RECIPIENT,),
+                kind="request", correlation_id=f"coordinator-handoff:{decision['stream']}",
+                idempotency_key=f"coordinator-context-unknown:{key[0]}:{key[1]}:{int(since)}",
+                provenance={"Source": NOTIFICATION_SENDER, "Via": "context-boundary-enforcement"},
+            )
+    except (PlaneRootAnchorError, AuthorityServiceError, ArtifactStoreError, OSError, sqlite3.Error, ValueError) as exc:
+        _LOG.warning("coordinator unknown-context alert not delivered for %s: %s", key[0], type(exc).__name__)
+        return None
+    _unknown_since[key] = (since, True)
+    return alert
+
+
 def enforce_running_turn(
     task_id: str,
     run_nonce: str,
@@ -616,9 +677,16 @@ def enforce_running_turn(
     Returns the ``check()`` decision, enriched with ``notification`` on first crossing, or with
     ``action == "terminate"`` when an unreceipted turn has exceeded its grace window or hard ceiling
     after a handoff request was published. Unknown, stale, or ambiguous readings never trigger a
-    handoff or termination.
+    handoff or termination; after the configured time they alert the CTO (``alert``).
     """
+    from lu_machinery.dispatcher import worker
+
     decision = check(task_id, run_nonce, now=now, occupancy=occupancy)
+    # A turn placed on a peer writes its session there, so main reads nothing here even when the peer reads it.
+    unreadable_here = occupancy is None and worker._placed_server(store.read(task_id, run_nonce) or {}) is not None
+    if notify and not unreadable_here and (alert := _alert_unknown_context(
+            decision, now=time.time() if now is None else now, plane_root=plane_root)):
+        decision["alert"] = alert
     if decision.get("action") != "handoff":
         return decision
     request = decision["request"]
