@@ -222,7 +222,7 @@ def main() -> int:
 Outputs: JSON and one annotation on stdout; appends to --summary/GITHUB_STEP_SUMMARY.
 Exit codes: 0 reported; 1 only with --enforce in block mode, for an unmeasured PR or one over
 block_code_lines without a Size justification line; 2 invalid CLI usage. No Git writes or network calls.
-Related: lu_machinery/config/review_size_budget.yaml; agents_extensions/shared/rules/workflow.md, Small batches.
+Related: lu_machinery/config/review_size_budget.yaml; agents_extensions/shared/rules/workflow.md, Small PRs.
 """,
     )
     parser.add_argument(

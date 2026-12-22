@@ -104,14 +104,13 @@ not justify fabricating pointers or claiming their delivery.
 Every `dispatch.py dispatch` `--prompt-file` (and equivalent inline prompt) must name
 **one shippable unit** and its **acceptance criteria** — not an open-ended objective.
 
-- **Shippable unit: one user-visible outcome, delivered whole, in one PR** (owned paths +
-  out-of-scope stated). The worker implements that outcome end-to-end; it does **not**
-  invent a serial micro-PR campaign from a vague goal, and once the outcome is ordered or
-  approved it does not pause mid-implementation to ask whether to slice it further — see
-  `operator-expectations.md` items 10 and 12. Files that outcome touches stay together in
-  the PR; a genuinely separate user-visible outcome is a different PR, not a slice of this
-  one. Briefs name one behaviour. Apply the small-batches trial in § Merge policy
-  before review, using its justification option when that behaviour needs to stay whole.
+- **Shippable unit: one user-visible outcome, delivered whole, as one small PR or a
+  sequence of them** (owned paths + out-of-scope stated). Each PR is one self-contained
+  change that works on its own (§ Merge policy, Small PRs). The worker implements the
+  outcome end-to-end and does not pause mid-implementation to ask whether to slice it: see
+  `operator-expectations.md` items 10 and 12. It does not invent PRs outside the outcome
+  or from a vague goal. A genuinely separate user-visible outcome gets its own brief.
+  Briefs name one behaviour.
 - **Acceptance criteria:** checklist or equivalent that can be verified before PR
   open (commands, evidence types, stop conditions). Weak criteria ("improve X",
   "clean up the area") are not a brief — the orchestrator must decompose first.
@@ -241,10 +240,14 @@ merge-group CI Gate, still applies, and a label applied before that head's appro
 unchanged-head CI recovery allowance and evidence requirements still bind; that allowance
 covers only infrastructure failures, never a failing test node.
 
-**Small batches (size signal).** One outcome per PR. About 1000 changed lines,
-excluding tests, test fixtures, generated files and whole-file deletions, is a
-review-size signal, not a rule: above it, split the PR, or record one line in the
-PR body (`Size justification: <reason>`) stating why the change is one outcome.
+**Small PRs.** One self-contained change per PR. PR CI counts changed code lines
+against `lu_machinery/config/review_size_budget.yaml`: above `warn_code_lines` it asks
+for a split, and above `block_code_lines` it fails once `mode` is `block`. Split the PR,
+or record `Size justification: <reason>` in its body; the reviewer judges the reason.
+Learner content, data, lockfiles, generated files and tests do not count: a lesson is
+one self-contained change of any length. Why:
+[Anthropic's code reviews](https://claude.com/blog/code-review) found issues in 84% of
+PRs over 1,000 changed lines (7.5 on average) and in 31% under 50 (0.5).
 Review tiers and rounds are in the
 [`review-loop` policy](../skills/review-loop/references/policy.md).
 
@@ -277,10 +280,10 @@ would reopen the hole; a data or schema migration or deployed data change; or a
 ready, smaller fix-forward that lands within the hour. All existing gates stay
 unchanged, including for exceptions.
 
-The size signal and the revert trial draw on DORA's [small batches](https://dora.dev/capabilities/working-in-small-batches/)
+The small-PR rule and the revert trial draw on DORA's [small batches](https://dora.dev/capabilities/working-in-small-batches/)
 and [version control](https://dora.dev/capabilities/version-control/) capabilities
 and Google's [Small CLs](https://google.github.io/eng-practices/review/developer/small-cls.html).
-The size signal and the mitigation targets are local policy.
+The size limits and the mitigation targets are local policy.
 
 **Red-team exception (operator 2026-10-11, #10437).** For code review
 only, when no independent outside-family reviewer can be obtained, a
@@ -401,10 +404,11 @@ automatic landing actor under the operator's 2026-09-23 decision. The accountabl
 in-stream PRs once the enqueue gate in item 3 is verified.
 
 **Merge-cadence soft check (#5737 — operator/orchestrator expectation, not a hard gate).**
-No lane should routinely land **>5 PRs/day against one feature area**. Prefer one shippable
-PR per dispatch brief over a spray of intermediate merges that each re-trigger full CI.
-When a feature naturally splits, the orchestrator sequences the units deliberately — workers
-do not self-decompose for merge cadence. Do not add a flaky automated enforcer for this;
+No lane should routinely land **>5 PRs/day against one feature area**. The small PRs of one
+ordered outcome are expected (§ Small PRs above) and are no reason to bundle them. The check
+is for the rest: PRs outside the outcome, and parts that do not work on their own, each
+re-triggering full CI. The brief names the split when the outcome is above the size limits;
+otherwise the worker splits at those limits. Do not add a flaky automated enforcer for this;
 spot-check via `X-Agent` trailers + stream issue links when CI queues back up.
 
 ## Two-tier handoffs (epic #1865 item #1, shipped 2026-05-11)

@@ -8,6 +8,7 @@ relative import in a test package) are dropped from the PR selection.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -87,3 +88,54 @@ def test_plan_selects_importers_for_every_import_form_missed_submodule_from_impo
 
     record = plan(base, head, required_tests=())
     assert importer in record["run_files"], form
+
+
+@pytest.mark.parametrize(("tools", "guards", "moved"), [
+    pytest.param({"big": (6, 400), "small": (1, 400)}, 1, {"tools/big.sh"}, id="costliest_first"),
+    pytest.param({name: (1, 360) for name in "abcdefg"}, 1, {"tools/a.sh"}, id="deferred_changed_test_is_not_blamed"),
+    pytest.param({"big": (7, 400)}, 1, {"tools/big.sh"}, id="one_file_exceeds_the_shards"),
+    pytest.param({"big": (1, 400)}, 7, set(), id="guards_alone_exceed_the_shards"),
+])
+def test_shard_refusal_names_the_changes_whose_move_makes_the_rest_fit(
+    tools: dict[str, tuple[int, int]], guards: int, moved: set[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a refused PR gets no split advice, or advice that names an innocent file, names nothing,
+    or leaves a rest that is refused again."""
+    root = tmp_path / "repo"
+    heavy = "tests/test_heavy.py"  # changed, but too slow for the fill beside a guard: always deferred
+    durations = {heavy: 405} | {f"tests/test_guard_{number}.py": 400 if guards > 1 else 1 for number in range(guards)}
+    files = {path: "def test_ok():\n    return None\n" for path in durations}
+    files["lu_machinery/ci/pr-affected-guards.txt"] = "".join(f"{path}\n" for path in durations if path != heavy)
+    for tool, (count, seconds) in tools.items():
+        files[f"tools/{tool}.sh"] = "true\n"
+        for number in range(count):
+            files[test := f"tests/test_{tool}_{number}.py"] = f"import subprocess\nTOOL = 'tools/{tool}.sh'\n"
+            durations[test] = seconds
+    files["lu_machinery/ci/pytest-file-durations.json"] = json.dumps(durations)
+
+    def commit(changes: dict[str, str]) -> str:
+        for name, content in changes.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(content, encoding="utf-8")
+        _git(root, "add", ".")
+        _git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null",
+             "commit", "-m", "change")
+        return _git(root, "rev-parse", "HEAD")
+
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+    root.mkdir()
+    _git(root, "init", "-b", "main")
+    base = commit(files)
+    head = commit({f"tools/{tool}.sh": "false\n" for tool in tools} | {heavy: "def test_changed():\n    return None\n"})
+    from lu_machinery.ci.pr_affected_tests import plan
+
+    with pytest.raises(ValueError, match="required PR test paths exceed") as refusal:
+        plan(base, head, required_tests=())
+    message = str(refusal.value)
+    assert {path for path in files if json.dumps(path) in message} == moved
+    assert ("Split this PR" in message) is bool(moved)
+    assert ("even on its own" in message) is any(count > 6 for count, _ in tools.values())
+    if moved:
+        assert plan(base, commit({path: files[path] for path in moved}), required_tests=())["run_files"]
