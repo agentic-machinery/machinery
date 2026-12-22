@@ -104,14 +104,13 @@ not justify fabricating pointers or claiming their delivery.
 Every `dispatch.py dispatch` `--prompt-file` (and equivalent inline prompt) must name
 **one shippable unit** and its **acceptance criteria** — not an open-ended objective.
 
-- **Shippable unit: one user-visible outcome, delivered whole, in one PR** (owned paths +
-  out-of-scope stated). The worker implements that outcome end-to-end; it does **not**
-  invent a serial micro-PR campaign from a vague goal, and once the outcome is ordered or
-  approved it does not pause mid-implementation to ask whether to slice it further — see
-  `operator-expectations.md` items 10 and 12. Files that outcome touches stay together in
-  the PR; a genuinely separate user-visible outcome is a different PR, not a slice of this
-  one. Briefs name one behaviour. Apply the small-PR rule in § Merge policy before
-  review: larger work is a sequence of small PRs, each complete on its own.
+- **Shippable unit: one user-visible outcome, delivered whole, as one small PR or a
+  sequence of them** (owned paths + out-of-scope stated). Each PR is one self-contained
+  change that works on its own (§ Merge policy, Small PRs). The worker implements the
+  outcome end-to-end and does not pause mid-implementation to ask whether to slice it: see
+  `operator-expectations.md` items 10 and 12. It does not invent PRs outside the outcome
+  or from a vague goal. A genuinely separate user-visible outcome gets its own brief.
+  Briefs name one behaviour.
 - **Acceptance criteria:** checklist or equivalent that can be verified before PR
   open (commands, evidence types, stop conditions). Weak criteria ("improve X",
   "clean up the area") are not a brief — the orchestrator must decompose first.
