@@ -1,21 +1,21 @@
 # Recipes and tool quirks
 
-Ways of working earlier CTO sessions settled on. Each procedure lives with its owner; this
-file only points there and adds what the CTO seat learned on top.
+Each procedure lives with its owner; this file points there and adds what the CTO seat learned on top.
+Replace `/absolute/bound/python` with the value of `LEARN_UKRAINIAN_PYTHON`, and write scratch paths out in
+full: the write guard refuses a path it cannot resolve.
 
 ## Keep tool results small
 
-Write the interpreter and scratch paths out in full in place of `/absolute/bound/python` (the value of
-`LEARN_UKRAINIAN_PYTHON`) and the scratch placeholders. Run the capture in its own tool call, check its
-exit status, and only after exit 0 run the separate `jq` projection. If either fails, report unknown
-with the failed step and exit status. Keep raw replies, probe details and account data private. If a
-hook refuses a command, read the reason, check the literal paths and report any remaining refusal with
-the hook enabled.
+Capture to private scratch in one tool call, check its exit status, then project the fields you need in a
+second call. If either step fails, the answer is unknown: report the step and its exit status. For logs, start
+with the stage and typed errors ([Cycle telemetry](#cycle-telemetry)), then read matching lines. A bounded
+preview cannot show that a record is absent. If a hook refuses a command, read the reason and check the literal
+paths; never disable the hook.
 
 ### Scoped dispatch status
 
-For a quick look, read `/api/delegate/tasks/<task ID>?run_nonce=<run nonce>` (409 means another run).
-Use the command below for the receipt you act on.
+For a quick look, read `/api/delegate/tasks/<task ID>?run_nonce=<run nonce>` (409 means another run). Use this
+for the receipt you act on:
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.dispatch status '<task ID>' \
@@ -27,21 +27,13 @@ jq -ecs 'select(length == 1) | .[0] | select(all(.task_id,.run_nonce,.status; ty
   {task_id,run_nonce,status,head_sha,delivery_merge_sha,worktree_disposition}' '<absolute private scratch path>/task-status.json'
 ```
 
-For a predecessor task without a known nonce, omit `--run-nonce` on discovery and
-record the full nonce for later reads. Do the same when the capture exits 2 with
-`run nonce mismatch`: the file is empty and the task has run again under another nonce.
-Verify the returned task ID and nonce before using its state. Select `error`, receipt
-fields or nested provenance from the saved JSON on demand.
-For long ID lists, count all matching rows and extract the fields for each candidate.
-For logs, start with the stage and typed errors (see [Cycle telemetry](#cycle-telemetry)),
-then read matching lines with `rg -n` or ranges with `sed -n`. A bounded preview cannot
-establish that a record is absent. Use the complete body and fence for authority deliveries.
+Omit `--run-nonce` for a task whose nonce you lack, and after `run nonce mismatch` (exit 2: the task has run
+again). Then record the full nonce, and check the returned task ID and nonce before using the state.
 
 ## Which Monitor read answers which question
 
-Read fleet state from the Monitor; run `gh` by hand only for what no row below covers (one PR's
-diff or checks, an issue's comments). Every route is on the loopback Monitor
-(`http://127.0.0.1:8765`); an `unknown` or `stale` answer is unknown, never zero.
+Read fleet state from the Monitor (`http://127.0.0.1:8765`), and run `gh` by hand only for what no row covers,
+such as one PR's diff or an issue's comments. An `unknown` or `stale` answer, or an `availability` other than `available`, is unknown, never zero.
 
 | Question | Read |
 | --- | --- |
@@ -74,11 +66,9 @@ diff or checks, an issue's comments). Every route is on the loopback Monitor
 
 ## Journal and owner promises
 
-Save every page from `/api/journal?since=24h&limit=100`, then repeat for
-`type=decision&since=7d&limit=100` and `type=note&since=7d&limit=100`. Follow
-`next_offset` with `offset=<next_offset>` until it is null. The journal accepts `24h`,
-`7d`, `30d`, `all` or an RFC3339 instant ending in `Z`, a limit of 1–100, and a
-`project=<key>` from `projects`. Use a fresh literal scratch filename for each page.
+Save every page of `/api/journal?since=24h&limit=100`, then of `type=decision&since=7d` and
+`type=note&since=7d`, each to its own file. Follow `next_offset` with `offset=` until it is null; `project=<key>`
+narrows the result.
 
 ```bash
 curl -fsS 'http://127.0.0.1:8765/api/journal?since=24h&limit=100' > '<absolute private scratch path>/journal-page.json'
@@ -95,25 +85,19 @@ jq -ecs 'select(length == 1) | .[0] |
   {availability,total,next_offset,entries:[.entries[] | {id,type,project}]}' '<absolute private scratch path>/journal-page.json'
 ```
 
-Treat failed reads and `availability` other than `available` as unknown. When present,
-`status` must be `ok` and `heartbeat` must be `true`. Read the bodies of incidents, daily digests and candidates
-for owner promises. Search all saved decision and note bodies for commitments to the owner
-(for example “next”, “for owner review”, or “decisions I need from you”) and open those entries.
+Read the bodies of incidents, daily digests, decisions and notes, and look for commitments to the owner ("next",
+"for owner review", "decisions I need from you"). Give each promise its delivery, or an owner and a date. Every
+firing alert at `/api/ops/v1/alerts` needs an owner, an `UnrecognizedAlert` too.
 
-Read firing alerts at `/api/ops/v1/alerts`; even an `UnrecognizedAlert` needs an owner.
-Save `lu-driver-state owner-wait list --json` and project `.items[] | {id,lane,what}`.
-Check every candidate live (command, file or API read) and close satisfied waits. Before
-claiming an item is missing, list all candidates in its source. Find each promise's delivery or give
-it an owner and date. Before asking the owner, inspect the subject's tracker histories,
-related journal entries and owner replies (Jean and Fleet Comms). Record an existing answer
-with `lu-driver-state owner-wait answer <ID> --answer '<paraphrase>'`. Take any authorized
-action that resolves the wait. If a decision remains, put options needing no owner action
-first. Reuse the stable subject key with `owner-wait add --subject`
-(for example `machinery#12/merge-grant`) and use any existing open ask the command names.
+Save `lu-driver-state owner-wait list --json`, check each item live and close the satisfied ones. Before you ask
+the owner anything, look for the answer in the subject's tracker history, the journal and the owner's replies (Jean
+and Fleet Comms); record one you find with `lu-driver-state owner-wait answer <ID> --answer '<paraphrase>'`.
+Take any authorized action that resolves the wait. If a decision remains, put options that need no owner action first. Reuse the subject key with
+`owner-wait add --subject` (for example `machinery#12/merge-grant`) and use any open ask the command names.
 
 ## Read-only PR metadata
 
-Read the exact PR branch and head before preparing the brief in a separate tool call.
+Read the PR's branch and head in a separate call before you write its brief.
 
 ```bash
 gh pr view '<PR number>' --repo '<owner/repo>' --json headRefName,headRefOid > '<absolute private scratch path>/pr-head.json'
@@ -130,168 +114,125 @@ jq -ecs 'select(length == 1) | .[0] |
 
 ### Drain ordinary deliveries
 
-Use your [session worker ID](startup.md#4-identity-and-inbox) for the entire drain.
-For each inbox you own, substitute its exact recipient below. Use a fresh private
-scratch file for each receipt. Check the command's exit before reading the file.
+Use your [session worker ID](startup.md#4-identity-and-inbox) for the whole drain and a fresh scratch file for
+each receipt.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms deliveries receive \
   --recipient claude-cto --worker-id "$LU_INBOX_WORKER" > '<absolute private scratch path>/received.json'
 ```
 
-On exit 0, `delivery: null` means nothing is claimable now. Otherwise require
-`content_included: true` and read **all** of `delivery.body` with its sender, kind,
-message ID, delivery ID and fence. For long bodies, extract the exact text without
-an extra newline and read consecutive sections through the end. Never act on a preview.
+On exit 0, `delivery: null` means nothing is claimable now. Otherwise read **all** of `delivery.body`, never a
+preview, and check it against `delivery.content_sha256`:
 
 ```bash
 jq -ej '.delivery.body | select(type == "string")' '<absolute private scratch path>/received.json' > '<absolute private scratch path>/body.txt'
 ```
 
-Compare `sha256sum` of that file with `delivery.content_sha256`. Reconcile any earlier
-effect by message ID before acting. A `delivery.effect_sha256` means an earlier session
-already recorded an outcome for this delivery, so verify that outcome instead of repeating
-the work. Otherwise apply the authorized instruction and record its outcome, including any
-required [relay confirmation](#publish-orders). An instruction you must hold counts as
-applied once its issue records it with an owner and a next action and an open tracker item
-links that issue. The successor finds held work through `render`, not by searching issues,
-and `render --lane cto` lists only some kinds. Give the item one of these: `operator_order`,
-`standing_order`, `goal`, `inflight`, `blocker` or `owner_wait`.
-
-For a `claude-cto` delivery without an `effect_sha256`, save the recorded outcome's text in
-private scratch and bind its `sha256sum` to the delivery. If you stop before the
-acknowledgment, your successor sees it. Skip this command for every other inbox, which
-refuses it, and for a delivery that already carries a digest.
+1. Reconcile earlier effects by message ID. If `delivery.effect_sha256` is set, an earlier session recorded an
+   outcome: verify that outcome instead of repeating the work.
+2. Apply the instruction and record its outcome, with any [relay confirmation](#publish-orders). An instruction
+   you must hold counts as applied once its issue records it with an owner and a next action and an open
+   tracker item links that issue. Your successor finds held work through `render`, which lists only some kinds.
+   Give the item one of these: `operator_order`, `standing_order`, `goal`, `inflight`, `blocker` or `owner_wait`.
+3. For a `claude-cto` delivery without `delivery.effect_sha256`, bind the `sha256sum` of the recorded outcome with
+   `deliveries effect` before you acknowledge, so a successor sees it if you stop here. Other inboxes refuse this command.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms deliveries effect '<delivery-id>' \
   --worker-id "$LU_INBOX_WORKER" --fence-token '<fence-token>' --sha256 '<outcome digest>'
 ```
 
-Acknowledge only that applied delivery, at least 15 seconds after claim, with the same
-worker ID and its current `delivery.fence_token`.
+4. Acknowledge that one delivery, never a batch or with a stale fence, at least 15 seconds after the claim:
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms deliveries ack '<delivery-id>' \
   --worker-id "$LU_INBOX_WORKER" --fence-token '<fence-token>'
 ```
 
-Require exit 0, the matching delivery ID and `state: acknowledged`. Repeat receive
-until null. On lost output, receive again and reconcile before repeating an effect.
-Leave unread, refused or uncertain work unacknowledged. Record the ID, owner and
-next action and resolve it before retrying that inbox. A current
-lease can replay the same item. Never acknowledge a batch or reuse a stale fence.
+Require `state: acknowledged` and the same delivery ID, then receive again until null. After lost output,
+receive again and reconcile before repeating an effect. Leave unread, refused or uncertain work unacknowledged:
+record its ID, owner and next action, and resolve it before retrying that inbox.
 
 ### Inbox ownership
 
-The durable recipient is `claude-cto`; the authority refuses publication to per-session names.
+The durable recipient is `claude-cto`; the authority refuses per-session names. On every start, inspect
+`claude-epics` and `codex-epics` too (`area_assignments.yaml`, `epics.slots`). Drain one of them only while no
+other epics driver holds the lease (`/api/session-streams/v1/status/{stream_id}`), and hand it back when that
+driver resumes.
 
-Inspect both `claude-epics` and `codex-epics` (see `area_assignments.yaml`,
-`epics.slots`) on every start.
-Check the epics lease at `/api/session-streams/v1/status/{stream_id}`
-(`docs/runbooks/session-streams-monitor-api.md`). Drain that slot as an ordinary consumer
-only while no other epics driver holds the lease. Return the drain to that driver when
-it resumes. The authority filters legacy supervisory mail out of ordinary claim and replay
-and refuses new supervisory mail for ordinary recipients.
-
-Before deciding a worker's request, use `fleet_comms fleet exchange --recipient <task-id>
---since <dispatch time>` with the bare task ID and time from its task record. It lists
-sender, time, state and digest across sessions. An empty list or a failed read gives no
-proof that no order was sent. If the seat lacks the text of a listed `claude-cto` order,
-ask the worker (the reader of that text) to quote it by `created_at` and wait for the quote.
-Check `/api/fleet/deliveries?state=dead_lettered`, then `state=failed` (Monitor `/comms`).
+Before deciding a worker's request, run `fleet_comms fleet exchange --recipient <task-id> --since <dispatch time>`:
+it lists the orders sent to that worker by every session. An empty list or a failed read does not prove that none
+was sent. If you lack the text of a listed `claude-cto` order, ask the worker to quote it by `created_at` and wait.
+Check `/api/fleet/deliveries?state=dead_lettered`, then `state=failed`.
 
 ## Cycle telemetry
 
 Read `/api/telemetry/v1/errors?hours=6`, `/api/telemetry/v1/capacity?hours=6` and
-`/api/telemetry/v1/trace/<task-id>` for stage timelines. `host_id=<opaque-id>` focuses the
-first two on an emitter and `host_id=unknown` shows events without server attribution. Only
-when the Monitor is down, run the same queries with `"$LEARN_UKRAINIAN_PYTHON" -I -m
-lu_machinery.telemetry.query --scope all`. See `docs/runbooks/agent-telemetry.md`.
-When telemetry misses the task, stage, attempt or head, check task records, failed logs or
-JUnit. This includes failed commands, missing/unknown stages, incomplete logs, missing
-coverage or JUnit, unbound attempts, unknown or null fields and empty lists.
+`/api/telemetry/v1/trace/<task-id>`. `host_id=<opaque-id>` narrows the first two to one server; `host_id=unknown`
+shows events without a server. If the Monitor is down, run the same queries with
+`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all`. Where telemetry misses the task,
+stage, attempt or head, or a field is null, read the task record, the failed log or the JUnit file
+(`docs/runbooks/agent-telemetry.md`).
 
 ## Lane keeper
 
-The private operations doc names the host units and logs. Verify a clean tick, its wake
-and every running lane pane. Fix a failed or empty tick before nudging lanes. For a keeper
-alert, inspect the pane's process tree and confirm it can restart via the launcher child.
-After a keeper config edit, verify one tick before nudging. The keeper publishes the
-CTO's context request as ordinary mail to `claude-cto`. Only the user service starts the CTO.
-Treat counts as diagnostics and prepare before the native limit. The context guard and
-boot relaunch never restart the CTO.
+The private operations doc names the host units and logs. Check for a clean tick, its wake and every running lane
+pane; repair a failed or empty tick before you nudge lanes. For a keeper alert, inspect the pane's process tree
+and confirm that the launcher can restart it. After a keeper config edit, verify one tick. The keeper sends the
+CTO's context request as ordinary mail; only the user service starts the CTO.
 
 ## Queue and ownership
 
-Compare candidate ancestry via
-`gh api repos/<owner>/<repo>/compare/<fix-sha>...<candidate-sha>` (`ahead` or `identical`).
-Check keeper reasons for approved green PRs outside the queue. Name each hold, its tracker
-owner and release condition, and clear it when satisfied.
+Compare candidate ancestry with `gh api repos/<owner>/<repo>/compare/<fix-sha>...<candidate-sha>` (`ahead` or
+`identical`). For each approved green PR outside the queue, read the keeper's reason, name the hold's owner and
+release condition, and clear it when met.
 
-Run `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.pr_ownership check`.
-It prints one JSON row per PR it cannot treat as owned. Exit 1 means at least one is
-ownerless, even if other rows are unknown. Exit 2 means all rows are unknown or the
-observation failed (`UNKNOWN` on stderr). An unobservable supervisor is unknown. A live
-task on the branch or named by the head's `X-Agent`, an accepted handoff or recorded
-custody can establish ownership. The keeper checks every five minutes and alerts after
-15 minutes ownerless, then hourly. Assign a successor to each ownerless PR or keeper
-alert this cycle, using the integration owner for queue work in CTO-only mode.
-Begin the brief with `lu_machinery.orchestration.pr_ownership accept --pr <N> --repo <owner/name>`.
+`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.pr_ownership check` prints a row for each PR it cannot
+treat as owned. Exit 1: at least one is ownerless. Exit 2: the observation failed, or every row is unknown. The
+keeper checks every five minutes and alerts after 15 minutes without an owner. Recheck a row with `unknown: true`
+before you act on it. Assign a successor this cycle to each PR confirmed ownerless and each keeper alert (in CTO-only
+mode the integration owner takes queue work), and begin its brief with
+`lu_machinery.orchestration.pr_ownership accept --pr <N> --repo <owner/name>`.
 
-Read `pr_ownership status` before using custody. Unknown `custody.evidence` means the
-last tick failed to observe or is missing. A delivery failure can leave known evidence
-with `last_tick.ok` false. `waiting_for_grace` means no action yet. `recorded_custody`
-names an assigned owner (by keeper or coordinator). `unknown_evidence` is unclassified.
-`alert_outstanding` means an alert without recorded custody.
+Read `pr_ownership status` before using custody:
 
-- If the prior worker is live and waiting in the merge queue, its successor runs
-  `accept --pr <N> --repo <owner/name> --custody --from <predecessor-task>` and owns
-  ejection, stale approval, merge confirmation and closeout
-  ([queue custody](../../full-send/references/pr-watch.md#queue-custody)).
-- For an open ownerless PR or an explicit hold for a decision, the CTO records
+- The prior worker is live and waits in the merge queue: the successor runs
+  `accept --pr <N> --repo <owner/name> --custody --from <predecessor-task>` and owns ejection, stale approval,
+  merge confirmation and closeout ([queue custody](../../full-send/references/pr-watch.md#queue-custody)).
+- The PR waits for a decision: you run
   `accept --pr <N> --repo <owner/name> --reason "<why>" --decision-owner "<who>"`.
-  The keeper can also record custody after grace when it can verify the head and ownerlessness.
-  Acceptance, custody or closure clears the alert. Release via `--release` restarts grace.
 
-The forms are mutually exclusive and leave review, CI, enqueue and merge gates in force.
-A successor inherits the review budget and any remaining single infrastructure rerun.
+`--release` restarts the grace period. Custody waives no review, CI or merge gate, and a successor inherits the
+review budget and any remaining infrastructure rerun.
 
 ## Retro ledger
 
-You are the sole writer of the infra checkout's `docs/cto/retros/<date>/decisions.yaml`.
-Read `/api/cto/retros` (one retro `/api/cto/retros/<YYYY-MM-DD>`, UI `/retros`).
-Each Sunday land one infra PR adding the documents and ledger, one cited row per change.
-Give every due row a disposition (`status`, `status_reason`, `evidence`, `updated`)
-or a supported new `review_by`. CI refuses open rows due by the newest retro folder.
-At the first Monday UTC cycle, verify the infra checkout's head against remote main and run
-`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of <today>`.
-Record the SHA and exit. On `retro_missed`/1 or exit 2, add one CTO blocker naming the
-typed reason. Carry it until a clean run with evidence.
+You are the sole writer of the infra checkout's `docs/cto/retros/<date>/decisions.yaml` (read it at
+`/api/cto/retros`). Each Sunday land one infra PR with the documents and one cited row per change. Give every due
+row a disposition (`status`, `status_reason`, `evidence`, `updated`) or a supported new `review_by`; CI refuses
+overdue open rows. At the first Monday UTC cycle, check that the infra checkout is at remote main and run
+`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of <today>`. On
+`retro_missed` (exit 1) or exit 2, add one CTO blocker with the typed reason and carry it until a clean run.
 
 ## Writes and merging
 
-- Delivery follows the `full-send` and `full-stop` skills; publishing follows
-  `workflow.md` § Public GitHub publishing; CI recovery follows `docs/runbooks/ci-gate.md`.
-- Report an action's result only after checking its output; never build the report from an unchecked result in the same step.
-- The merge-queue keeper usually enqueues on its own; check its log before enqueueing by
-  hand.
-- When the CTO rules that a PR must not land yet (for example until a review covers every item), it applies a hold the merge-queue keeper reads,
-  the `hold` label (`HOLD_LABELS`) or the `[hold]` title marker (`HOLD_TITLE`) in `lu_machinery/orchestration/merge_queue_keeper.py`, in the same action
-  as the ruling, and names the condition for removing it. An instruction to a lane alone does not stop the keeper.
-- Before closing a PR as superseded, confirm from each PR's own changes against current main
-  that the successor carries every change that is not a version pin; a newer release number
-  alone does not make a PR a successor.
+- Delivery follows `full-send` and `full-stop`; publishing follows `workflow.md` § Public GitHub publishing; CI
+  recovery follows `docs/runbooks/ci-gate.md`.
+- Report a result only after you read its output, never from the step that produced it.
+- The merge-queue keeper usually enqueues on its own: read its log before you enqueue by hand.
+- When you rule that a PR must not land yet, apply the `hold` label or the `[hold]` title marker in the same
+  action and name the condition for removing it. Telling the lane does not stop the keeper.
+- Before closing a PR as superseded, confirm from both diffs that the successor carries every change that is not a
+  version pin.
+- Clear system temp only through `lu_machinery.hygiene.tmp_sweep`: an ad-hoc deleter once removed the tmux socket
+  directory that the context guard needs.
 
 ## Render a CTO draft
 
-Use the bound machinery interpreter to render the template immediately before
-an owner message or handoff. Write the free prose in your own words and put
-changing facts in slots. Use `--help` for the slot names and selectors. A selector
-locates the reading, and the live reader supplies the displayed value. For a
-Codex context slot, pass `--codex-rollout` with the exact path from this session's
-verified native binding. For a Claude context slot, use this session's verified
-SessionStart ID and its fresh status-line measurement.
+Render the template immediately before an owner message or a handoff, and again if sending was delayed. Write the
+prose yourself and put changing facts in slots; `--help` lists them. A Codex context slot needs `--codex-rollout`
+with this session's verified rollout path.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.control_plane.cto_report \
@@ -300,28 +241,19 @@ I checked at {{utc}}. Please review the closeout receipt when it is available.
 EOF
 ```
 
-Check the renderer's exit status. On exit 3, read the typed reason from
-`cto-render.json`, resolve the reading at its source and render again before
-calling the sender or writer. After exit 0, extract the plain body in a separate
-tool call. Check that this extraction also exits 0.
+On exit 3, read the typed reason, resolve the reading at its source and render again. On exit 0:
 
 ```bash
 jq -ej 'select(.status == "rendered") | .body | strings' \
   '<absolute private scratch path>/cto-render.json' > '<absolute private scratch path>/cto-body.txt'
 ```
 
-Read back the body before sending. Keep the JSON `evidence` block in private
-session scratch. It records the value and exact command for each slot. Give the
-existing owner sender only `cto-body.txt` or its exact text. If sending was
-delayed, render again before reviewing and sending.
+Read the body back, send only `cto-body.txt`, and keep the `evidence` block in private scratch.
 
 ## Publish orders
 
-For an order with live claims, use the [rendered body](#render-a-cto-draft).
-Write a prose-only order as literal text in private scratch. Review public text
-for private details before publishing. Pass only the body on standard input
-for Fleet or with `--body-file` for an authorized issue write. Use the existing
-helper directly with the literal bound interpreter path.
+Use the [rendered body](#render-a-cto-draft) for an order with live claims and a literal text file for prose.
+Check public text for private details first.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms channel publish cto - \
@@ -334,87 +266,62 @@ helper directly with the literal bound interpreter path.
   --parent '<epic-number>' --title '<public title>' --body-file '<absolute private scratch path>/issue.md'
 ```
 
-`$LU_INBOX_WORKER` is the sender (your consumer identity), never a recipient; the CTO's own
-recipient is `claude-cto`.
-
-For each relay, use only `channel publish` above. Verify the destination is a registered
-slot or a live worker's bare task ID with a drain. Preserve the full original body,
-kind, deadline and message references per `docs/runbooks/driver-seat-cli-move.md` § 5.
-Require exit 0 and a JSON receipt with a nonempty `message_id` and `delivery_ids`.
-Record the returned message ID alongside the original. A grep match or successful
-publish alone cannot prove application by the recipient. If the receipt is lost,
-retry the identical publication with the same key and confirm the same message ID
-before acknowledging the source delivery.
-
-Clear system temp only through `lu_machinery.hygiene.tmp_sweep` (or a reviewed change to it), never
-with an ad-hoc deleter: one removed the tmux socket directory the context guard needs.
+`$LU_INBOX_WORKER` is the sender, never a recipient. Address a registered slot or a live worker's bare task ID. For
+a relay, keep the full original body, kind, deadline and message references
+(`docs/runbooks/driver-seat-cli-move.md` § 5). Require a receipt with `message_id` and `delivery_ids`, and record the
+new message ID beside the original. A publish does not prove that the recipient applied it. If the receipt is lost,
+repeat the identical call with the same key and confirm the same message ID before you acknowledge the source.
 
 ## Host changes
 
-- The private infrastructure-as-code roles (for example `loopback_services`) render every host setting from their defaults, templates and inventory. Before explaining or changing host behaviour, read the role's value; ship any live edit with the matching role change, and re-read the live value after each role apply.
-- Stop or skip the machinery release-cut timer before applying `loopback_services`, because the role starts the timer and it fires immediately.
-- After swapping a venv's Python, restart every running unit that uses that venv and confirm no process still runs the old interpreter.
+- The private infrastructure roles render every host setting. Read the role's value before you explain or change
+  host behaviour, ship a live edit with its role change, and read the live value again after each apply.
+- Stop or skip the release-cut timer before applying `loopback_services`: the role starts it and it fires at once.
+- After swapping a venv's Python, restart every running unit that uses it and confirm that no process still runs
+  the old one.
 
 ## Reviews
 
-Seat, run and record every code or infra review with the `review-loop` skill; the reviewer
-follows `local-code-review`. A review dispatch alone publishes nothing, and the merge-queue
-keeper waits for the published verdict.
-Name the commands the review route can run. See the [review brief's route table](../../review-loop/references/brief.md#commands-a-read-only-reviewer-can-run).
-Read attestation from the task JSON's top-level `resolved_model_known`, `resolved_model`
-and `resolved_model_source`; never grep nested status output for these fields.
-Stage each input for a re-check or review from the artifacts the author's current receipt
-binds, and compare each file's sha256 with the hash that receipt records before dispatch;
-never copy from a previous check's staging directory, which can hold an older version.
+`review-loop` seats, runs and records every code or infra review; the merge-queue keeper waits for the published
+verdict. What the CTO adds:
 
-The reviewer resolver and the recorder's `budget-check` subcommand take
-`--repository <owner>/<name>`. Recording a verdict reads the GitHub name from the
-review task (`--task-id`); `--repo` is a fleet repository key (the dispatcher, `closeout_cli
-target`), never an argument of the resolver.
-Every brief has the review take its `--risk` from `lu_machinery.review.tiers` at the pushed
-head, as `review-loop` does before round 1, never from the paths the brief expects to change;
-the resolver may still raise it. The review policy requires high or critical risk for a High-tier
-change, and no landing check compares the risk a review ran at with the tier.
-
-A CTO approval that widens a review-gate grammar (what a gate parser or matcher accepts) names,
-in the same message, the held-out adversarial input set the change must refuse.
-
-When a PR hits the review cap, read its full head SHA, rounds used, and open findings.
-If another round can resolve the blockers, run
-[`extend-budget`](../../review-loop/references/policy.md#4-convergence) on that PR.
-Give the reason for the extra round and send the receipt to the worker. If the PR has
-already used its extension or you decline the grant, record what the work is waiting
-for or why it ends on the parent issue or ordered brief.
+- Name only commands the route can run
+  ([route table](../../review-loop/references/brief.md#commands-a-read-only-reviewer-can-run)).
+- Read attestation from the task JSON's top-level `resolved_model_known`, `resolved_model` and
+  `resolved_model_source`.
+- Stage each input for a re-check from the artifacts that the author's current receipt binds, and compare its
+  sha256 with the receipt. An earlier staging directory can hold an older version.
+- `--repository` takes `<owner>/<name>` (resolver, `budget-check`); `--repo` takes a fleet repository key
+  (dispatcher, `closeout_cli target`).
+- `--risk` comes from `lu_machinery.review.tiers` at the pushed head, never from the paths a brief expects to
+  change. No landing check compares the risk a review ran at with the tier.
+- An approval that widens what a gate parser or matcher accepts names, in the same message, the held-out
+  adversarial inputs the change must refuse.
+- At the review cap, read the head, the rounds used and the open findings. If one more round can resolve the
+  blockers, run [`extend-budget`](../../review-loop/references/policy.md#4-convergence) with the reason and send the
+  worker the receipt. Otherwise record on the parent issue or brief what the work waits for or why it ends.
 
 ## Path grants
 
-When you approve a worker's plan step that writes a path outside its owned paths, grant that
-path in the same action with `lu_machinery.dispatch grant-paths`, before you send the approval
-message.
+When you approve a plan step that writes outside the worker's owned paths, run `lu_machinery.dispatch grant-paths`
+before you send the approval.
 
 ## Disposition of a residual for a worker
 
-Before recording a "not reachable" disposition for a worker, cite evidence of what that worker
-can reach: its own worktree, branch and remote, from its task record or a command run as it
-would run. An item's absence from a repository's default branch is not that evidence.
+Before you record "not reachable" for a worker, show what that worker can reach: its worktree, branch and remote,
+from its task record or a command run as it would run. Absence from the default branch is not that evidence.
 
 ## Worktree disposition before re-dispatch
 
 A branch missing on the remote is not unpushed work until
-`gh pr list --repo <owner/name> --state all --head <branch>` shows no merged PR for it: a merged
-PR's branch is deleted after landing.
+`gh pr list --repo <owner/name> --state all --head <branch>` shows no merged PR for it.
 
-A finished task's worktree and branch lease end when the dispatcher settles it and removes the
-worktree. Before dispatching the same branch again, read its `worktree_disposition`; if the
-worktree was retained, remove it only after confirming its content is published
-(`workflow.md` § Post-merge cleanup, `docs/runbooks/worktree-cleanup.md`).
-A retained worktree with modified tracked files is left for the dispatcher or reported to the
-operator. Never discard its changes (or run any other command under "Dangerous Commands" in
-`docs/best-practices/gitflow.md`) without the operator's explicit yes, even to satisfy the
-guarded remover.
+Before dispatching the same branch again, read the finished task's `worktree_disposition`. Remove a retained worktree
+only after its content is published (`workflow.md` § Post-merge cleanup, `docs/runbooks/worktree-cleanup.md`). Leave
+one with modified tracked files to the dispatcher or report it. Discarding its changes, or any other command under
+"Dangerous Commands" in `docs/best-practices/gitflow.md`, needs the operator's explicit yes.
 
 ## Dispatch helpers
 
-The owner's rules for briefs and dispatches are in
-[drive-epic](../../drive-epic/references/routing-and-dispatch.md#cto-brief-and-dispatch-rules). Read
-them before every brief and dispatch.
+Read the owner's [brief and dispatch rules](../../drive-epic/references/routing-and-dispatch.md#cto-brief-and-dispatch-rules)
+before every brief and dispatch.
