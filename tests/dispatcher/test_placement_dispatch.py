@@ -1453,9 +1453,20 @@ def test_dispatches_that_read_the_same_free_memory_cannot_all_take_it(world, mon
     ("accounts", (), "account_binding_missing:codex:sub"),
     ("accounts", ("--codex-account", "b"), "account_binding_missing:codex:b-sub"),
 ])
-def test_dispatch_never_places_a_task_on_a_peer_without_its_model_or_account(world, monkeypatch, lacks, args, missing):
+def test_dispatch_never_places_a_task_on_a_peer_without_its_model_or_account(
+    world, tmp_path, monkeypatch, lacks, args, missing,
+):
     """Defect class: dispatch plans without the task's resolved model or account label, so the peer run dies (#3162)."""
     world.enable(weight="prefer")
+    # Main's own binding of the named account; the test never reads this host's.
+    login = tmp_path / "codex-b"
+    login.mkdir(mode=0o700)
+    accounts = tmp_path / "codex_accounts.json"
+    accounts.write_text(json.dumps({"schema_version": 1, "accounts": {
+        "b-sub": {"codex_home": str(login), "budget_usd": 200}}}))
+    accounts.chmod(0o600)
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setattr(codex_accounts, "_require_login", lambda *_: None)
     monkeypatch.setattr(cli.admission, "codex_account", lambda agent, label: {
         "codex_account": codex_accounts.resolve_codex_account_label(label)})
     code, output = world.dispatch(*args, "--dry-run")
