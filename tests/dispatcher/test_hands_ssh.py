@@ -1123,7 +1123,7 @@ def test_ssh_hello_requires_a_real_boolean_but_accepts_legacy_omission(monkeypat
     reply = dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
                  boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
                  ops_slice_memory_bytes=0, runner_slice_memory_bytes=0)
-    monkeypatch.setattr(hands, "_call", lambda verb: (reply, b""))
+    monkeypatch.setattr(hands, "_call", lambda _verb, **_: (reply, b""))
     assert hands.hello()["sources_available"] is False
     reply["sources_available"] = value
     if type(value) is bool:
@@ -1142,7 +1142,7 @@ def test_ssh_hello_accepts_only_a_list_of_names_for_what_a_peer_can_run(monkeypa
     reply = dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
                  boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
                  ops_slice_memory_bytes=0, runner_slice_memory_bytes=0)
-    monkeypatch.setattr(hands, "_call", lambda verb: (reply, b""))
+    monkeypatch.setattr(hands, "_call", lambda _verb, **_: (reply, b""))
     assert hands.hello()[field] is None
     reply[field] = value
     if value in (["one", "two"], [], None):
@@ -1641,11 +1641,11 @@ def test_hello_reports_this_servers_own_models_and_account_labels(
     peer.host = hs.Host(dataclasses.replace(peer.host.settings, repositories={
         ORIGIN: peer.primary, "https://example.invalid/org/gone.git": tmp_path / "gone"}), peer.host.settings_path)
     monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
-    monkeypatch.setenv("LU_TEST_SLOTS_DIR", str(tmp_path / "pool"))
-    monkeypatch.setenv("LU_TEST_SLOTS_COUNT", "3")
+    counts = {"pool_size": 3, "slots_in_use": 1, "queue_depth": 2}
+    monkeypatch.setattr(hs.test_slots, "status", lambda: {**counts, "error": None, "holders": [{"task_id": "other"}]})
     hello = peer.host.hello()
     assert hello["repositories"] == [ORIGIN]
-    assert hello["test_slots"] == {"pool_size": 3, "slots_in_use": 0, "queue_depth": 0}
+    assert hello["test_slots"] == counts  # counts only: the holders stay on this server
     assert hello["models"] == ["m-back", "m-new"]
     assert hello["accounts"] == ["agy:a", "claude:a", "claude:b", "codex:b-sub", "codex:sub"]
 

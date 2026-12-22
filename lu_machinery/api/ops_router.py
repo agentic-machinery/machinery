@@ -10,13 +10,16 @@ import math
 import re
 import time
 import urllib.parse
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
 from lu_machinery.common import json_depth, test_slots
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher import placement
 from lu_machinery.hygiene import disk_census
 from lu_machinery.ops import tool_readiness
@@ -73,8 +76,9 @@ def retention_latest(ctx: MonitorContext = Depends(get_ctx)) -> dict:
     }
 
 
-SERVER_SLOTS_TTL_S = 30.0
-SERVER_SLOTS_TIMEOUT_S = 10.0
+_SERVER_SLOTS: Mapping[str, Any] = load_config_data("monitor_schedule.yaml")["server_test_slots"]
+SERVER_SLOTS_INTERVAL_S = float(_SERVER_SLOTS["interval_s"])
+SERVER_SLOTS_TIMEOUT_S = float(_SERVER_SLOTS["timeout_s"])
 
 
 def _server_slots() -> dict[str, object]:
@@ -100,7 +104,7 @@ def test_slots_status(ctx: MonitorContext = Depends(get_ctx)) -> dict:
     ``observed_at`` and ``age_s`` describe the source observation. A failed read
     leaves both unknown instead of presenting the request time as freshness;
     ``requested_at`` records the request separately. ``placement_servers`` has the slot counts of
-    each other server, at most ``SERVER_SLOTS_TTL_S`` old; the rest of the payload is this host's.
+    each other server, at most ``SERVER_SLOTS_INTERVAL_S`` old; the rest of the payload is this host's.
     """
     requested_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     payload = test_slots.status()
@@ -112,7 +116,7 @@ def test_slots_status(ctx: MonitorContext = Depends(get_ctx)) -> dict:
         payload["observed_at"] = None
         payload["age_s"] = None
     payload["placement_servers"] = cache_get_or_compute(
-        ctx_scoped_ttl_key(ctx, "ops", "server-test-slots"), SERVER_SLOTS_TTL_S, _server_slots)
+        ctx_scoped_ttl_key(ctx, "ops", "server-test-slots"), SERVER_SLOTS_INTERVAL_S, _server_slots)
     return payload
 
 

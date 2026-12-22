@@ -1755,6 +1755,7 @@ def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
         "workers": ((), ("stale_after_s",)),
         "metrics": ((), ("interval_s", "stale_after_s", "timeout_s")),
         "host_load": ((), ("interval_s", "timeout_s")),
+        "server_test_slots": ((), ("interval_s", "timeout_s")),
         "repo_leftovers": ((), ("timeout_s",)),
         "store": (("read_busy_timeout_ms", "write_busy_timeout_ms", "empty_retry_after_s"), ()),
         "collector": (
