@@ -5,6 +5,7 @@ a test-owned store on a loopback port) and the dispatcher sandbox's stub provide
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1465,6 +1466,10 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
         for flags in (["--dry-run"], []):
             code, error = dispatch("turn-unlinked", brief, *flags)
             assert code == 3 and "children_unsettled: live=worker-a, worker-b" in error
+    # Nor does the linked successor while a child cannot be read: only live children can be adopted.
+    (unreadable := task_store / "worker-c.json").write_text("{", encoding="utf-8")
+    assert dispatch("turn-second", link)[0] == 3 and lineage.held_predecessor(link.encode(), STREAM) is None
+    unreadable.unlink()
     assert holder() == "turn-first"
 
     # The drill: with both workers live, the linked successor starts well inside a minute and takes both over.
@@ -1477,6 +1482,13 @@ def test_a_verified_successor_starts_at_once_and_adopts_live_children(
     assert store.read("turn-first")["turn_lease_disposition_reason"] == "adopted"
     assert [store.read(row["task_id"])["status"] for row in runs] == ["running", "running"]
     assert worker._scan_turn_children(second)["live"] == ["worker-a", "worker-b"]
+
+    # The successor, and no other turn, reads the reply of a read-only child it adopted.
+    (task_store / "worker-a.result").write_bytes(b"found it")
+    ended = {**children[0], "mode": "read-only", "status": "done", "result_sha256": hashlib.sha256(b"found it").hexdigest(),
+             **{key: second[key] for key in ("repository", "repository_id") if key in second}}
+    for caller, reply in (("turn-second", {"result": "found it"}), ("turn-other", {"result_unavailable": "caller_not_parent"})):
+        assert worker._direct_child_reply(ended, caller, "turn-first", ended["run_nonce"], ordinary=True) == reply
 
     # What a worker sends to the turn that started it reaches the successor.
     (plane := tmp_path / "plane").mkdir()
