@@ -1,5 +1,8 @@
 # Grok code and infra review routing
 
+**Grok is closed for the fleet: never dispatch it, in any role ([model assignment](../../agents_extensions/shared/rules/model-assignment.md)).** The rest of this
+page applies only if the operator reopens it.
+
 Grok 4.7 runs through xAI's Grok CLI (operator decision 2026-12-05, #2133).
 For coding, run `dispatch --agent grok --model grok-4.7 --effort high`. Formal Grok
 review is controlled by `review_scheduler.endpoints.grok.formal_review_eligible` (C-10094). Use the

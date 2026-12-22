@@ -68,13 +68,11 @@ lint: #5642 / `lu_machinery/lint/lint_fleet_roster.py`.
 
 | Seat | Default (loop) | Escalate (deep) | Cross-family CF as *reviewer* |
 | --- | --- | --- | --- |
-| **claude** | `claude-opus-5-5` @ high (operator 2026-09-22) | **`gpt-6.2-sol` @ high** (cross-family) | yes (`ask-claude --type review`; Opus 5.5) |
+| **claude** | `claude-opus-5-6` @ high (#3160) | **`gpt-6.2-sol` @ high** (cross-family) | yes (`ask-claude --type review`; Opus 5.6) |
 | **codex** | `gpt-6.2-sol` @ high | **`gpt-6.2-sol` @ high** | yes (`ask-codex --type review`) |
 | **agy** | `gemini-3.8-flash-high` @ high | **`gemini-3.8-flash-high` @ high** | no until #5555 — still *requests* CF |
 
-For Grok 4.7 coding, run `dispatch --agent grok --model grok-4.7 --effort high`. See
-[Grok review routing](grok-formal-cf-isolation.md) for the formal-review gate. Use `cursor-agent` only on
-the designated primary host.
+Grok is closed for the fleet. Use `cursor-agent` only on the designated primary host.
 
 <!-- fleet-roster-projection:begin orchestrator_seats -->
 | seat | model_id | effort | escalate_model_id | escalate_effort |
@@ -90,7 +88,7 @@ Escalate when: architecture, hard multi-file judgment, high-stakes synthesis —
 # AGY default / escalate
 .venv/bin/python lu_machinery/dispatch.py dispatch --agent agy --model gemini-3.8-flash-high ...
 # Claude escalate
-.venv/bin/python lu_machinery/dispatch.py dispatch --agent claude --model claude-opus-5-5 ...
+.venv/bin/python lu_machinery/dispatch.py dispatch --agent claude --model claude-opus-5-6 ...
 # Codex named advisor escalate
 .venv/bin/python lu_machinery/dispatch.py dispatch --agent codex --model gpt-6.2-sol ...
 ```
@@ -145,7 +143,7 @@ Practical seats @ **high** — not Sol on routine PRs:
 # Exceptional pin: still passes every hard gate and uses the same reservation ledger.
 .venv/bin/python lu_machinery/dispatch.py dispatch \
   --agent claude --mode read-only --worktree --branch <branch> \
-  --task-id review-<N> --model claude-opus-5-5 --effort high \
+  --task-id review-<N> --model claude-opus-5-6 --effort high \
   --prompt-file prompt.md
 
 .venv/bin/python -m lu_machinery.ai_agent_bridge ask-pool ...  # default Laguna S 2.1
