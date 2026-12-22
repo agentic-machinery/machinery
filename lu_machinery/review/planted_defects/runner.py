@@ -1027,6 +1027,7 @@ def dispatch_argv(
         "--risk", case.risk,
         "--require-review-verdict",
         "--hard-timeout", str(hard_timeout),
+        "--no-queue",  # nobody collects a case that starts after the bounded wait
     ]
 
 
@@ -1042,6 +1043,7 @@ def judge_argv(judge: SeatConfig, brief_path: Path, task_id: str, *, hard_timeou
         "--task-id", task_id,
         "--prompt-file", str(brief_path),
         "--hard-timeout", str(hard_timeout),
+        "--no-queue",  # nobody collects a case that starts after the bounded wait
     ]
 
 
