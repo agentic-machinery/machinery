@@ -97,9 +97,9 @@ Freeze sections 2 to 4 in round 1. Later rounds follow
    reply, and the specific checks and exact-head CI evidence to use.
 6. **Breakers**: the scope and budget limits.
 7. **Reply format**: the [reply contract](../../review-loop/references/brief.md#reply-format) and its schema. For
-   `ukrainian`, literal source excerpts go in `sources`, and `summary` and `finding` avoid the
-   [source terms](../../review-loop/references/ukrainian.md#ukrainian-review-with-a-frozen-item-packet) that the
-   recorder checks.
+   `ukrainian`, literal source excerpts go in `sources`, and `summary` and `finding` name a source only as its
+   [reply rules](../../review-loop/references/ukrainian.md#ukrainian-review-with-a-frozen-item-packet) allow, because the
+   recorder checks unquoted source terms.
 
 Retrieve any artifact you need before the reviewer settles; dispatch v2 does not keep worktree artifacts.
 

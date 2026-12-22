@@ -121,8 +121,9 @@ The owner's rules for the CTO seat. Lanes follow them where they apply.
 - Before you put an author on an existing branch, work out the full review plan the branch will need at its risk
   once that family has committed, both seats of a mixed pair included. Pick the author only if every seat stays
   eligible. A resolver preview that only adds the family can return a different plan.
-- Before you brief a fix for a refusal, confirm that policy allows the state after the fix (attested model and
-  variant, operator keep-list, honest provenance). If a census names such a blocker, record the item as blocked.
+- Before you brief a fix for a refusal or a fail-closed check, confirm that policy allows the state after the fix
+  (attested model and variant, operator keep-list, honest provenance). A census or residual that names such a blocker
+  stops the dispatch: record the item as blocked.
 - Read the provider's full docs (`llms-full.txt` or equivalent) before the first paid call, and put its request and
   response rules in the brief.
 - For a GitHub rate census, run `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.common.github_usage` with `pools`,
