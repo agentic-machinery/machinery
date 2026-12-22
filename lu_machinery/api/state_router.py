@@ -4258,7 +4258,12 @@ def compute_account_pace(
     recent_avg_workers: float | None = None,
     has_credit_pool: bool = False,
 ) -> dict[str, Any]:
-    """Project one active subscription account's weekly pace using routing-budget arithmetic."""
+    """Project one active subscription account's weekly pace using routing-budget arithmetic.
+
+    ``deadline_at`` is the end every rate and projection counts to: the weekly reset, or the drain
+    plan's earlier deadline (a limit reset that expires first) when the routing budget paces to it.
+    ``deplete_within_hours`` only steers account choice, so it moves ``target_at``, never the deadline.
+    """
     reading_raw = panel_values.mapping(row.get("reading"))
     read_dt = subscriptions._moment(reading_raw.get("read_at"))
     raw_status = reading_raw.get("status")
@@ -4332,6 +4337,7 @@ def compute_account_pace(
     resets_at: str | None = None
     resets_in_s: int | None = None
     target_at: str | None = None
+    deadline_at: str | None = None
     exhausted = False
     status = "unknown"
     status_reason: str | None = reading_reason
@@ -4359,13 +4365,17 @@ def compute_account_pace(
                 reset_dt is not None and not reset_passed and target_dt is not None and target_dt < reset_dt
             )
             target_at = subscriptions._iso(target_dt) if target_earlier and target_dt is not None else None
+            plan_deadline = target_earlier and verdict.get("target_source") == "plan"
+            deadline_dt = target_dt if plan_deadline else reset_dt
+            deadline_at = subscriptions._iso(deadline_dt) if deadline_dt is not None else None
+            deadline_in_s = int((deadline_dt - now).total_seconds()) if deadline_dt is not None else None
             burn_pp_per_h = panel_values.number(verdict.get("burn_pct_per_hour"))
             verdict_required = panel_values.number(verdict.get("required_burn_pct_per_hour"))
-            if target_earlier and verdict_required is not None and reset_dt is not None and reset_dt > now:
-                affordable_pp_per_h = max(0.0, 100.0 - used_exact) * 3600.0 / (reset_dt - now).total_seconds()
+            if target_earlier and verdict_required is not None and deadline_dt is not None and deadline_dt > now:
+                affordable_pp_per_h = max(0.0, 100.0 - used_exact) * 3600.0 / (deadline_dt - now).total_seconds()
             else:
                 affordable_pp_per_h = verdict_required
-            if target_earlier and verdict.get("window_start_source") != "early_reset":
+            if target_earlier and not plan_deadline and verdict.get("window_start_source") != "early_reset":
                 weekly_expected = panel_values.number(pace.get("expected_used_pct"))
                 target_used_pct = (
                     weekly_expected
@@ -4389,7 +4399,7 @@ def compute_account_pace(
                 ):
                     reported_recent_avg_workers = recent_avg_workers
 
-            if reset_dt is None or reset_passed:
+            if reset_dt is None or deadline_dt is None or reset_passed:
                 status = "unknown"
                 status_reason = "reset_passed" if reset_passed else "reset_unknown"
             elif (
@@ -4401,7 +4411,7 @@ def compute_account_pace(
                 projected_at_reset_pct = 100.0
                 projected_unused_pct = 0.0
                 runs_out_at = panel_values.timestamp(verdict.get("runs_out_at")) or read_at_iso
-                runs_out_before_reset_s = max(0, resets_in_s or 0)
+                runs_out_before_reset_s = max(0, deadline_in_s or 0)
                 status = "runs_dry"
                 status_reason = "weekly_used_up"
                 headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
@@ -4414,26 +4424,26 @@ def compute_account_pace(
                     runs_dry=True,
                     fresh=True,
                 )
-            elif burn_pp_per_h is None or burn_pp_per_h < 0 or read_dt is None or reset_dt <= read_dt:
+            elif burn_pp_per_h is None or burn_pp_per_h < 0 or read_dt is None or deadline_dt <= read_dt:
                 status = "unknown"
                 status_reason = str(verdict.get("pace_reason") or pace.get("reason") or "burn_unknown")
             else:
                 left = max(0.0, 100.0 - used_exact)
-                hours_to_reset = (reset_dt - read_dt).total_seconds() / 3600.0
-                raw_projected = used_exact + burn_pp_per_h * hours_to_reset
+                hours_to_deadline = (deadline_dt - read_dt).total_seconds() / 3600.0
+                raw_projected = used_exact + burn_pp_per_h * hours_to_deadline
                 projected_at_reset_pct = round(min(100.0, max(used_exact, raw_projected)), 1)
                 projected_unused_pct = round(max(0.0, 100.0 - projected_at_reset_pct), 1)
 
                 runout_dt: datetime | None = None
                 if burn_pp_per_h > 0 and raw_projected > 100.0:
                     candidate = subscriptions._moment(verdict.get("runs_out_at") or pace.get("runs_out_at"))
-                    if candidate is not None and candidate < reset_dt:
+                    if candidate is not None and candidate < deadline_dt:
                         runout_dt = candidate
                     else:
                         runout_dt = subscriptions._after(read_dt, left * 3600.0 / burn_pp_per_h)
                 before_reset_s = (
-                    round((reset_dt - runout_dt).total_seconds())
-                    if runout_dt is not None and runout_dt < reset_dt
+                    round((deadline_dt - runout_dt).total_seconds())
+                    if runout_dt is not None and runout_dt < deadline_dt
                     else None
                 )
                 is_runs_dry = verdict.get("pace_reason") in {"runs_out_before_reset", "runs_out_before_target"} or (
@@ -4457,8 +4467,8 @@ def compute_account_pace(
                     is_leaves_unused = projected_unused_pct >= material_pct or (
                         final_h is not None
                         and final_pct is not None
-                        and resets_in_s is not None
-                        and resets_in_s <= final_h * 3600
+                        and deadline_in_s is not None
+                        and deadline_in_s <= final_h * 3600
                         and projected_unused_pct >= final_pct
                     )
                     if is_leaves_unused:
@@ -4505,6 +4515,7 @@ def compute_account_pace(
         "resets_at": resets_at,
         "resets_in_s": resets_in_s,
         "target_at": target_at,
+        "deadline_at": deadline_at,
         "five_hour": five_hour,
         "credits_left": credits_left,
         "sign_in": sign_in,
