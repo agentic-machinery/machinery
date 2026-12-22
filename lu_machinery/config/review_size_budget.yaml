@@ -13,6 +13,10 @@ mode: warn
 warn_code_lines: 200
 block_code_lines: 1000
 
+# Dispatch warns when a write brief owns directories holding more tracked files than this: 99% of
+# the 431 changes merged in the 14 days to 2026-12-22 touched at most 37 files.
+warn_owned_files: 40
+
 # fnmatch patterns over repository-relative paths; '*' also matches '/'.
 exclude:
   # Learner content and data.
