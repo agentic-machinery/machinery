@@ -77,7 +77,7 @@ results. Ask in plain text, record the owner wait, and continue with whatever do
 Let native compaction run (about 367K tokens on 1M models). Warnings at 25%, 30% and 35% of the window are save-state points: update
 the tracker and keep working in small steps.
 
-After each compaction, reread this file, run `lu-driver-state render --lane cto` and `check --lane cto`, read the newest handoff note,
+After each compaction, reread this file, run `lu-driver-state render --lane cto` and `lu-driver-state check --lane cto`, read the newest handoff note,
 and verify the lease and live workers before acting. [Hand over](#hand-over) after a compaction only when the context then starts above
 about 200K tokens, or on visible quality symptoms (wrong facts, forgotten orders).
 

@@ -26,7 +26,7 @@ says what to do with the answer. Wait, and answer the owner, the way your harnes
    (`/api/git/cleanup?repo=<fleet repository key>`). Admission measures free space with
    `df -h <primary checkout>/.worktrees`. For high load, read `/api/ops/v1/load-samples?limit=5`. Relieve disk pressure
    by retention and by cleaning published worktrees before you admit write workers. Check the
-   [lane keeper](recipes.md#lane-keeper).
+   [lane keeper](recipes.md#lane-keeper) and its wake.
 4. **Open PRs.** `/api/git/pull-requests` is a cached view without private PR numbers; use `gh` for those, the head,
    the reviewer model and the CI Gate run at that head. Give each PR one line with age (flag over an hour), next action
    and owner. Conflicts, missing same-head runs and red checks need action: arm a bounded watcher.
@@ -34,20 +34,23 @@ says what to do with the answer. Wait, and answer the owner, the way your harnes
    CI, queue CI, merge and closeout in public and private repos, and act on the slowest stage with an owner and next
    check. Sweep merged PR ledgers and `Residuals:` comments, and file an owned `known-issue` with PR and finding ID for
    each carried ID without one, in this cycle and before the next release.
-5. **Workers.** Read active dispatches, workers per server and lane coordinators, then the
-   [scoped status](recipes.md#scoped-dispatch-status) of every task named there or in the handoff. Every running worker
-   has an armed wait, and any terminal status except `done` needs action. Before you call a dispatch dead, check its
-   PR and worktree, then its [disposition](recipes.md#worktree-disposition-before-re-dispatch). Dispatch an unblocked
-   owner request this turn. Give each hold a reason and an expiry, and lift it when due. Start an idle-system drain only
-   once its gate PR can land. Fill slots with ready work from the top order's critical path; if that path is serial, free
-   it first. Before you go quiet, queue long work on every pool. Report a cap that idles a pool as a defect.
+5. **Workers.** Read active dispatches, workers per server and lane coordinators, then the [scoped
+   status](recipes.md#scoped-dispatch-status) of every task named there or in the handoff. Every running worker has an
+   armed wait, and any terminal status except `done` needs action. Before you call a dispatch dead, check its PR and
+   worktree, then its [disposition](recipes.md#worktree-disposition-before-re-dispatch). Dispatch an unblocked owner
+   request this turn. List aging results and lane requests that wait for a CTO grant or approval. Give each hold a
+   reason and an expiry, recheck it every cycle, and lift it when due. Start an idle-system drain only once its gate
+   PR can land. Fill the most urgent eligible pool, in the snapshot's order, with ready work from the top order's
+   critical path; if that path is serial, free it first. Before you go quiet, queue long work on every pool. Report a
+   cap that idles a pool as a defect, and verify each start from live evidence.
 6. **Residuals.** Quote open-issue and residual counts from `gh`. `/api/issues/upkeep` lists duplicates, issues already
    fixed and issues without a stream epic; an old `generated_at` gives leads to verify, never counts. Dispatch any
    residual above zero this session.
 7. **Tracker.** `lu-driver-state add --lane cto` takes a kind, an owner and a done condition; goals go under their
-   `operator_order` with `--parent <id>`. Record blockers, links and progress, and add proof before you mark done. Work
-   you hold or park goes on an issue with its owner and next action now. `SQLSTATE P0001` with exit 2 is a refused
-   transition; after any other error read `show <ID>` first, because the write may have committed.
+   `operator_order` with `--parent <id>`. Record blockers, links and progress, and add proof before you mark done.
+   Work you hold or park goes on an issue with its owner and next action now. `SQLSTATE P0001` with exit 2 is a
+   refused transition; after any other error read `show <ID>` first, because the write may have committed. Check each
+   exit code.
 8. **Decide.** Read milestones, model planning and journal activity, rank by leverage and act on the
    [binding constraint](decisions.md#tactical-layer-per-cycle). Record mistakes in the [ledger](learning.md). Weekly, and
    before you choose an author model for a task family, read `/api/fleet/model-stats?window=30d&view=page` and the
@@ -57,7 +60,8 @@ says what to do with the answer. Wait, and answer the owner, the way your harnes
 9. **Delivery.** Lanes own delivery. Get one blocker line per priority deliverable per cycle and an hourly check-in per
    lane ([lane-report](../../drive-epic/references/lane-report.md)); read
    `/api/session-streams/v1/coordinators/<id>` before you nudge one. A missed report or ETA, the same blocker twice,
-   unexplained idle time or an unrelated diversion needs action. Honour authorized holds and operator stops. Escalate
+   unexplained idle time or an unrelated diversion needs action. Honour authorized holds and operator stops.
+   Other ready work can use slots the priority cannot use. Escalate
    once per cycle until landing, and record it on the item:
    1. Send an urgent Fleet order with a 10-minute report deadline and nudge an idle pane.
    2. Name the miss and focus the lane on the deliverable and its blockers. It fixes any blocker it can.
@@ -72,7 +76,7 @@ and partial coverage.
 
 For each [IMP- item](learning.md#improvement-items), verify landing with `gh`; an unlanded one gets its step 9 blocker. At
 target, record the reading and mark it done. While it moves or stays unclear, record the next check date. After two daily
-reads without effect, revert, drop or replace it. Within the runbook's three-item cap, pick the worst constraint or
-blocking data gap, open or update one item, file its issue and dispatch today. Targets stay in the item.
+reads without effect, revert, drop or replace it. Within the runbook's three-item cap and slot budget, pick the worst constraint or
+blocking data gap, open or update one item, file its issue in the stream and dispatch today. Targets stay in the item.
 
 On Sunday, send one summary of closures, changed metrics, reversions, drops and open work.

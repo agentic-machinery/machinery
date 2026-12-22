@@ -58,7 +58,7 @@ the next authorized action: what it unblocks, who owns it and what evidence will
 ### Spending the allowance
 
 Apply OO-99 through the binding [pace and reserve rule](../../../rules/model-assignment.md). The [cycle](cycle.md) step 2
-sets the order: red, then amber, then Claude account a before b.
+sets the order: red, then amber, in the snapshot's order. At equal warning priority use Claude account a before b.
 
 - The verdict projects the allowance left at the weekly reset; the dispatcher's pace compares current burn with the burn
   the configured target needs.

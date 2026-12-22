@@ -41,13 +41,15 @@ when something is due sooner:
 
 On `event: "mail"`, drain at once with `deliveries receive`. On `event: "workers"`, reconcile each ended worker (`task_id`, `run_nonce`,
 `status`). On `event: "timeout"`, handle due work. A nonzero exit (`event: "unknown"`) leaves the state unknown: report the reason and
-restore the wait. Read submitted owner input whenever control returns, then wait again. Avoid an unbounded foreground command: it keeps
+restore the wait. Whenever control returns, read submitted owner input and reconcile
+completed workers against the task IDs and run nonces you hold, event or not, because an interrupted wait does not report them
+again. Then wait again. Avoid an unbounded foreground command: it keeps
 you from responding to steering.
 
 ## Use Code Mode deliberately
 
 Combine independent reads in one `functions.exec` call, inspect their exit statuses and return only the fields needed for the decision.
-Two kinds of continuation:
+Keep complete receipts in private scratch. Two kinds of continuation:
 
 | What the tool returned | How to continue |
 | --- | --- |
