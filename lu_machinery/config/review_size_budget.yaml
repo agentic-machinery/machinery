@@ -1,0 +1,35 @@
+# Size budget of one pull request (operator decision 2026-12-22, machinery #3196): one self-contained
+# change per PR, with a line budget for code only. A lesson is one self-contained change of any length.
+# lu_machinery/ci/pr_size_warning.py counts additions plus removals against the merge base.
+# Test files are reported but not budgeted; fixtures, whole-file deletions and files marked
+# linguist-generated never count.
+schema_version: review-size-budget.v1
+
+# Above warn_code_lines the check says "split this PR". With `mode: block` it also fails a PR above
+# block_code_lines. Anthropic's internal results: over 1,000 changed lines, 84% of PRs get findings,
+# averaging 7.5 issues; under 50 lines, 31% and 0.5. It states no limit; both numbers are ours to tune.
+# https://claude.com/blog/code-review
+mode: warn
+warn_code_lines: 200
+block_code_lines: 1000
+
+# fnmatch patterns over repository-relative paths; '*' also matches '/'.
+exclude:
+  # Learner content and data.
+  - curriculum/*
+  - plans/*
+  - wiki/*
+  - site/src/content/*
+  - site/src/data/*
+  - src/content/*  # KubeDojo modules
+  - data/*
+  - registry/lexicon/*
+  # Lockfiles and files a tool writes.
+  - '*.lock'
+  - '*package-lock.json'
+  - '*pnpm-lock.yaml'
+  - '*requirements-lock.txt'
+  - '*[_-]baseline.json'
+  - '*pytest-file-durations.json'
+  - '*pytest_shard_weights.json'
+  - docs/refactor/hardcoded-parameters.tsv

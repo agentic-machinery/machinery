@@ -1153,6 +1153,9 @@ def _dispatch(args) -> int:
         if args.mode == "read-only" and args.pr is not None and author_span is not None:
             refusal_context["review_author_span"] = author_span
         linkage.update(refusal_context)  # the hold publishes its linkage, the record copies it
+        from lu_machinery.dispatcher import item_owner
+
+        linkage.update(item_owner.at_dispatch(task_id, linkage, args.initiator))
         # A turn's child never borrows a tree, its turn's or any other: settlement judges the turn on its own. An
         # inherited turn id counts even when the turn's record is gone or lost its orchestrator key.
         parent = os.environ.get(ownership.TASK_ID_ENV) or ""

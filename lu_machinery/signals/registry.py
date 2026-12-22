@@ -33,6 +33,7 @@ from lu_machinery.signals.types import (
     SignalLimits,
     SignalRegistry,
     SignalSpec,
+    StallLadder,
     SurfaceRef,
     VerifyConfig,
 )
@@ -55,7 +56,7 @@ _ROOT_REQUIRED = frozenset({
     "signals",
     "exempt_surfaces",
 })
-_ROOT_ALLOWED = _ROOT_REQUIRED | frozenset({"thresholds"})
+_ROOT_ALLOWED = _ROOT_REQUIRED | frozenset({"thresholds", "stall_ladder"})
 
 _SIGNAL_REQUIRED = frozenset({
     "id",
@@ -220,6 +221,7 @@ def _registered_callables() -> dict[str, Any]:
     """Static allowlist of slice-1 detector and handler callables (zero dynamic imports)."""
     from lu_machinery.signals.detectors import alerts as alerts_detectors
     from lu_machinery.signals.detectors import retro as retro_detectors
+    from lu_machinery.signals.detectors import stalls as stall_detectors
     from lu_machinery.signals.detectors import telemetry as telemetry_detectors
     from lu_machinery.signals.handlers import propose as propose_handlers
 
@@ -229,6 +231,13 @@ def _registered_callables() -> dict[str, Any]:
             alerts_detectors.detect_operator_cli_signed_out
         ),
         "lu_machinery.signals.detectors.retro:detect_overdue_decisions": retro_detectors.detect_overdue_decisions,
+        "lu_machinery.signals.detectors.stalls:detect_unanswered_questions": stall_detectors.detect_unanswered_questions,
+        "lu_machinery.signals.detectors.stalls:detect_approved_not_queued": stall_detectors.detect_approved_not_queued,
+        "lu_machinery.signals.detectors.stalls:detect_merged_not_released": stall_detectors.detect_merged_not_released,
+        "lu_machinery.signals.detectors.stalls:detect_released_not_installed": (
+            stall_detectors.detect_released_not_installed
+        ),
+        "lu_machinery.signals.detectors.stalls:detect_no_movement": stall_detectors.detect_no_movement,
         "lu_machinery.signals.detectors.telemetry:detect_telemetry_completeness": (
             telemetry_detectors.detect_telemetry_completeness
         ),
@@ -505,6 +514,22 @@ def _validate_signal_entry(
     )
 
 
+def _parse_stall_ladder(raw: Any, owners: frozenset[str]) -> StallLadder | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or set(raw) != {"step_s", "deputy", "cto_deputy", "helper"}:
+        raise RegistryValidationError("stall_ladder: must specify step_s, deputy, cto_deputy, and helper")
+    for key in ("deputy", "cto_deputy"):
+        if not isinstance(raw[key], str) or raw[key] not in owners:
+            raise RegistryValidationError(f"stall_ladder.{key}: {raw[key]!r} is not a registered lane")
+    if raw["deputy"] == raw["cto_deputy"]:
+        raise RegistryValidationError("stall_ladder.cto_deputy: must differ from deputy")
+    if not isinstance(raw["helper"], str) or not _SIGNAL_ID_RE.fullmatch(raw["helper"]):
+        raise RegistryValidationError("stall_ladder.helper: must be a bot name")
+    step_s = _req_int(raw, "step_s", "stall_ladder", min_val=60, max_val=86400)  # not-a-parameter: validation range
+    return StallLadder(step_s=step_s, deputy=raw["deputy"], cto_deputy=raw["cto_deputy"], helper=raw["helper"])
+
+
 def validate_registry_data(
     data: Any,
     *,
@@ -586,6 +611,10 @@ def validate_registry_data(
         seen_ids.add(spec.id)
         specs.append(spec)
 
+    stall_ladder = _parse_stall_ladder(data.get("stall_ladder"), owners)
+    if stall_ladder is None and any(spec.level == "stalled" for spec in specs):
+        raise RegistryValidationError("stall_ladder: required when a signal has level 'stalled'")
+
     # Validate parent references (must exist and never form a cycle).
     parent_map = {spec.id: spec.parent for spec in specs}
     for spec in specs:
@@ -631,6 +660,7 @@ def validate_registry_data(
         signals=tuple(specs),
         exempt_surfaces=tuple(exempt),
         thresholds=thresholds,
+        stall_ladder=stall_ladder,
     )
 
 

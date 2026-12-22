@@ -1202,6 +1202,21 @@ def test_a_release_is_exact_one_shot_and_fenced_from_a_successor(task_store, mon
                                        task_id="turn-3", run_nonce=store.read("turn-3")["run_nonce"]) is None
 
 
+def test_item_goes_to_the_turn_now_holding_its_lane(task_store, monitor, monkeypatch):
+    """Defect class: a lane's item goes to the CTO, or to a turn that ended, while the lane has a live coordinator."""
+    from lu_machinery.dispatcher import item_owner
+    from lu_machinery.session_streams import db
+
+    monkeypatch.setattr(db, "default_database_path", lambda *_: monitor.store.database.path)
+    child = {"parent_task_id": "turn-gone", "parent_stream": STREAM}
+    assert item_owner.at_dispatch("child", child, "claude-cto")["deputy"] == "claude-cto"
+    turn = _reserve("turn-now", launch={"started": True})
+    assert item_owner.at_dispatch("child", child, "claude-cto")["deputy"] == "turn-now"
+    assert item_owner.at_dispatch("child", {**child, "parent_stream": OTHER_STREAM}, None)["deputy"] == "claude-cto"
+    store.replace({**store.read("turn-now"), "status": "failed", "run_nonce": turn["run_nonce"]})
+    assert item_owner.at_dispatch("child", child, "claude-cto")["deputy"] == "claude-cto"
+
+
 def test_successor_rechecks_delayed_peer_release(task_store, monitor, monkeypatch):
     """A lost peer reply must neither free a charged turn nor strand it after reconciliation."""
     from lu_machinery.dispatcher import placement

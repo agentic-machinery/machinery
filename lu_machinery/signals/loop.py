@@ -15,6 +15,7 @@ Safety controls enforced on every tick:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import tempfile
@@ -22,7 +23,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -32,6 +33,7 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
 from lu_machinery.common import json_depth
+from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT
 from lu_machinery.signals.ledger import (
     TICK_ADVISORY_LOCK_ID,
     active_case_for_subject,
@@ -48,12 +50,16 @@ from lu_machinery.signals.ledger import (
 )
 from lu_machinery.signals.notify import (
     HEARTBEAT_TIMEOUT_S,
+    BotGatewayNotifier,
     DeliveryReceipt,
+    EscalationDecision,
     FleetCommsNotifier,
     FleetNotifier,
+    HelperNotifier,
     OwnerNotifier,
     StandaloneEmailNotifier,
     evaluate_escalation,
+    evaluate_stall,
     ping_external_heartbeat,
     render_opaque_external_alert,
     resolve_lane_recipient,
@@ -71,6 +77,7 @@ from lu_machinery.signals.types import (
     SignalReading,
     SignalRegistry,
     SignalSpec,
+    StallLadder,
 )
 from lu_machinery.state_paths import state_root
 
@@ -380,6 +387,133 @@ def _send_escalation(
     return bool(receipt.ok)
 
 
+@dataclass(frozen=True)
+class _DueStall:
+    """One stalled case whose next ladder step is due, and the seat that step goes to."""
+
+    case: CaseState
+    decision: EscalationDecision
+    channel: str
+    recipient: str
+
+
+def _due_stall(
+    spec: SignalSpec, case: CaseState, detail: Mapping[str, Any], ladder: StallLadder, now: datetime,
+) -> _DueStall | None:
+    decision = evaluate_stall(spec=spec, case=case, ladder=ladder, now=now)
+    if not decision.should_notify:
+        return None
+    if decision.target in {"helper", "owner_channel"}:
+        return _DueStall(case, decision, decision.target, decision.target)
+    owner = detail.get("owner") or resolve_lane_recipient(spec.owner)[1]
+    recipient = owner
+    if decision.target == "deputy":
+        # The deputy is never the seat the owner step already told.
+        lanes = (resolve_lane_recipient(ladder.deputy)[1], resolve_lane_recipient(ladder.cto_deputy)[1])
+        recipient = next((seat for seat in (detail.get("deputy"), *lanes) if seat and seat != owner), owner)
+    channel = "cto" if recipient == DURABLE_CTO_RECIPIENT else "fleet-comms"  # not-a-parameter: Fleet channel names
+    return _DueStall(case, decision, channel, recipient)
+
+
+def _send_stall_steps(
+    *,
+    conn: psycopg.Connection[DictRow],
+    spec: SignalSpec,
+    due: list[_DueStall],
+    ladder: StallLadder,
+    registry: SignalRegistry,
+    now: datetime,
+    fleet_notifier: FleetNotifier,
+    helper_notifier: HelperNotifier,
+    owner_notifier: OwnerNotifier,
+    remaining_s: Callable[[], float],
+) -> tuple[int, bool]:
+    """Send one message per step and recipient, whatever the number of stalls, and record it on every case.
+
+    Returns the accepted deliveries and whether the tick deadline left some unsent.
+    """
+    groups: dict[tuple[int, str, str], list[_DueStall]] = {}
+    for item in due:
+        groups.setdefault((item.decision.stage, item.channel, item.recipient), []).append(item)
+    sent = 0
+    for (stage, channel, recipient), items in sorted(groups.items()):
+        budget = min(registry.detector_deadline_s, remaining_s())
+        if budget <= 0:
+            return sent, True
+        cases = [item.case for item in items]
+        decision = items[0].decision
+        batch = ",".join(f"{case.case_id}:{case.reopen_cycle_id}" for case in cases)
+        key = f"signal-stall:{spec.id}:s{stage}:{hashlib.sha256(batch.encode()).hexdigest()[:32]}"
+        ack = (
+            ".venv/bin/python -I -m lu_machinery.signals ack --case-id <case> --actor <lane> "
+            "--deadline <ISO-UTC> --reason lane_triage"
+        )
+        lines = [
+            f"[signal-stall:{spec.id}] {len(cases)} stalled, step {decision.target}. Runbook: {spec.runbook}",
+            "Move each one, or acknowledge it with the time you will have moved it:",
+            ack,
+            *(f"- {case.subject} | since {case.first_observed_at:%Y-%m-%dT%H:%MZ} | case {case.case_id}" for case in cases),
+        ]
+
+        def deliver(
+            target: str = decision.target, channel: str = channel, recipient: str = recipient,
+            first: CaseState = cases[0], body: str = "\n".join(lines), key: str = key, budget: float = budget,
+        ) -> DeliveryReceipt:
+            if target == "helper":
+                return helper_notifier.send(bot=ladder.helper, body=body, idempotency_key=key, timeout_s=budget)
+            if target == "owner_channel":
+                alert = render_opaque_external_alert(
+                    level=spec.level, opaque_category=spec.opaque_category, case_ref=first.case_ref, occurred_at=now,
+                )
+                return owner_notifier.send(alert=alert, case_ref=first.case_ref, idempotency_key=key)
+            return fleet_notifier.send(
+                recipient=recipient, channel=channel, body=body, idempotency_key=key, correlation_id=f"signal:{spec.id}",
+            )
+
+        # End any open read transaction before blocking network delivery.
+        conn.commit()
+        try:
+            receipt = _run_with_timeout(deliver, budget)
+        except FuturesTimeoutError:  # every sender turns its own errors into a failed receipt
+            receipt = DeliveryReceipt(False, channel, recipient, None, error="stall_delivery_timeout")
+        for case in cases:
+            append = partial(
+                append_action, conn, case_id=case.case_id, case_ref=case.case_ref, signal_id=spec.id,
+                subject=case.subject, occurrence_id=case.occurrence_id, actor="signal-loop",
+                registry_version=registry.version_sha256, evidence_ref=receipt.receipt_id or receipt.error,
+                occurred_at=now,
+            )
+            append(event="escalated", reason_code=decision.reason_code, metadata={
+                "stage": stage, "target": decision.target, "recipient": receipt.recipient, "delivery_ok": receipt.ok,
+                "idempotency_key": key,
+            })
+            if receipt.ok:
+                append(event="notified", reason_code="provider_accepted", metadata={
+                    "channel": receipt.channel, "recipient": receipt.recipient, "stage": stage,
+                })
+        conn.commit()
+        sent += bool(receipt.ok)
+    return sent, False
+
+
+def _with_unreadable_source(output: DetectorOutput, open_cases: list[CaseState]) -> DetectorOutput:
+    """An alarm that cannot see is itself a stall: open a case for the source and leave the others as they are."""
+    return replace(
+        output,
+        source_unknown=False,
+        readings=(
+            *(
+                SignalReading(case.subject, ReadingStatus.UNKNOWN, "source_unreadable")
+                for case in open_cases if case.subject != "_source"
+            ),
+            SignalReading(
+                "_source", ReadingStatus.BREACHED, "source_unreadable",
+                evidence_ref=output.readings[0].evidence_ref or output.unknown_reason,
+            ),
+        ),
+    )
+
+
 def run_tick(
     registry: SignalRegistry,
     *,
@@ -388,6 +522,7 @@ def run_tick(
     observe_only: bool = False,
     fleet_notifier: FleetNotifier | None = None,
     owner_notifier: OwnerNotifier | None = None,
+    helper_notifier: HelperNotifier | None = None,
     heartbeat_fn: Callable[[], tuple[bool, str]] | None = None,
     detector_overrides: Mapping[str, Callable[..., DetectorOutput]] | None = None,
     handler_overrides: Mapping[str, Callable[..., HandlerOutcome]] | None = None,
@@ -404,6 +539,7 @@ def run_tick(
 
     fleet = fleet_notifier if fleet_notifier is not None else FleetCommsNotifier()
     owner_channel = owner_notifier if owner_notifier is not None else StandaloneEmailNotifier()
+    helper = helper_notifier if helper_notifier is not None else BotGatewayNotifier()
 
     file_lock = FileLock(str(lock_path), timeout=0)
     try:
@@ -530,6 +666,11 @@ def run_tick(
                 open_cases = list_open_cases(conn, signal_id=spec.id)
                 open_subjects = {c.subject for c in open_cases}
                 prefix = f"{spec.id}::"
+                ladder = registry.stall_ladder if spec.level == "stalled" else None
+                due_stalls: list[_DueStall] = []
+                if ladder is not None and output.source_unknown:
+                    unknown_sources += 1
+                    output = _with_unreadable_source(output, open_cases)
 
                 # UNKNOWN is NEVER CLEAR: keep all open cases open, take no action,
                 # and (F11) reset pre-opening hysteresis streaks so non-consecutive breaches cannot open a case.
@@ -648,7 +789,7 @@ def run_tick(
                         occ_id = new_occurrence_id()
                         case_id = new_case_id(spec.id, occ_id)
                         case_ref = new_case_ref()
-                        obs_meta: dict[str, Any] = {"owner": spec.owner, "streak": streak}
+                        obs_meta: dict[str, Any] = {"owner": reading.detail.get("owner") or spec.owner, "streak": streak}
                         if reading.metric_name:
                             obs_meta["metric_name"] = reading.metric_name
                         append_action(
@@ -917,7 +1058,10 @@ def run_tick(
                     # Re-read case and evaluate escalation schedule (bounded by remaining tick budget).
                     case = active_case_for_subject(conn, signal_id=spec.id, subject=subject)
                     conn.commit()
-                    if case is not None and not global_observe and spec.egress_owner == "signal-loop":
+                    if case is not None and not global_observe and ladder is not None:
+                        if (stall := _due_stall(spec, case, reading.detail, ladder, now)) is not None:
+                            due_stalls.append(stall)
+                    elif case is not None and not global_observe and spec.egress_owner == "signal-loop":
                         esc = evaluate_escalation(spec=spec, case=case, now=now)
                         if esc.should_notify:
                             rem_esc = _remaining_s()
@@ -940,6 +1084,16 @@ def run_tick(
                                 timeout_s=min(registry.detector_deadline_s, rem_esc),
                             ):
                                 escalations_sent += 1
+
+                if due_stalls and ladder is not None and not deadline_hit:
+                    stalls_sent, deadline_hit = _send_stall_steps(
+                        conn=conn, spec=spec, due=due_stalls, ladder=ladder, registry=registry, now=now,
+                        fleet_notifier=fleet, helper_notifier=helper, owner_notifier=owner_channel,
+                        remaining_s=_remaining_s,
+                    )
+                    escalations_sent += stalls_sent
+                    if deadline_hit:
+                        notes.append(f"tick_deadline_exceeded_before_escalation:{spec.id}")
 
                 if deadline_hit:
                     break

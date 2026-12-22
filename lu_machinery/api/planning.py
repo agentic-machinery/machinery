@@ -21,6 +21,7 @@ from fastapi import HTTPException
 
 from lu_machinery import github_rest_cache as github
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher.checks import _ISSUE_REF, card_dependencies
 from lu_machinery.guardrails.delegate_ownership import ClaimKind, PathClaim, claims_conflict, expand_claim
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos, resolve_active_fleet_repo
@@ -35,22 +36,22 @@ from .panel_values import mapping, number, timestamp
 from .state_helpers import cache_get_stored, ctx_scoped_ttl_key, schedule_cache_refresh
 
 SCHEMA_VERSION = "model-planning.v1"
-ISSUE_REFRESH_S = 300.0
-ISSUE_STALE_S = 420.0
-WORKER_STALE_S = 10.0  # The active snapshot refreshes every five seconds.
-METER_REFRESH_S = 30.0
-METER_STALE_S = 1800.0  # Two cycles of the scorecard publisher.
-ISSUE_LIMIT = 2000  # The shared REST client's page ceiling.
-FORGE_TIMEOUT_S = 20.0
-# GitHub request ceilings for the issue collector, across scheduled and page-driven runs alike.
-# Core: issue inventories and issue-state reads (ETag 304s still count as sends here).
-CORE_SENDS_PER_HOUR = 480
-# Search: exact-title dependency lookups. A run searches at most this many uncached titles.
-MAX_TITLE_SEARCHES_PER_RUN = 10
-SEARCH_SENDS_PER_HOUR = 120
-# A definitive title answer (found, absent or ambiguous) is reused this long; failures are not kept.
-TITLE_MEMO_S = 1800.0
-TITLE_MEMO_MAX = 512
+# monitor_schedule.yaml explains each value.
+_SCHEDULE: Mapping[str, Any] = load_config_data("monitor_schedule.yaml")
+_ISSUES: Mapping[str, Any] = _SCHEDULE["issues"]
+_METERS: Mapping[str, Any] = _SCHEDULE["meters"]
+ISSUE_REFRESH_S = float(_ISSUES["refresh_s"])
+ISSUE_STALE_S = float(_ISSUES["stale_after_s"])
+WORKER_STALE_S = float(_SCHEDULE["workers"]["stale_after_s"])
+METER_REFRESH_S = float(_METERS["refresh_s"])
+METER_STALE_S = float(_METERS["stale_after_s"])
+ISSUE_LIMIT: int = _ISSUES["max_open"]
+FORGE_TIMEOUT_S = float(_ISSUES["timeout_s"])
+CORE_SENDS_PER_HOUR: int = _ISSUES["core_sends_per_hour"]
+MAX_TITLE_SEARCHES_PER_RUN: int = _ISSUES["title_searches_per_run"]
+SEARCH_SENDS_PER_HOUR: int = _ISSUES["search_sends_per_hour"]
+TITLE_MEMO_S = float(_ISSUES["title_memo_s"])
+TITLE_MEMO_MAX: int = _ISSUES["title_memo_max"]
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 # A card's dependency line may open with its references, each with an optional parenthetical
 # gloss, joined by a comma, a semicolon or "and"; free text after them describes them.
@@ -83,8 +84,9 @@ _BURN = "lu_cto_pool_burn_percent_per_hour"
 _SUSTAIN = "lu_cto_pool_required_burn_percent_per_hour"
 _HEALTH = "lu_cto_source_ok"
 _MTIME = "node_textfile_mtime_seconds"
-_HISTORY_HOURS = 2
-_RESET_ROUNDING_S = 0.1 * 86400  # Scorecard reset days have one decimal place.
+_HISTORY_HOURS: int = _METERS["history_hours"]
+_RESET_ROUNDING_S = 0.1 * 86400  # not-a-parameter: scorecard reset days have one decimal place
+_WEEKLY_RESET_DAYS = 7  # not-a-parameter: a weekly meter resets within a week
 
 
 def _meter_query() -> str:
@@ -246,7 +248,8 @@ def _title_ref(title: str, repos: Sequence[str], aliases: Mapping[str, str], tim
         return None
     terms = f'{json.dumps(title, ensure_ascii=False)} in:title is:issue'
     endpoint = "search/issues?" + urlencode({
-        "q": " ".join([terms, *(f"repo:{repo}" for repo in repos)]), "per_page": 100,
+        "q": " ".join([terms, *(f"repo:{repo}" for repo in repos)]),
+        "per_page": 100,  # not-a-parameter: GitHub's largest page
     })
     try:
         result = (cache or github.shared_cache()).get_json(endpoint, timeout=timeout)
@@ -420,7 +423,7 @@ def collect_issues() -> IssueSnapshot | None:
             key_by_slug[active] = key
     counts: Counter[str] = Counter()
     core = _Budgeted(_CORE_BUDGET, counts, "core")
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=_ISSUES["parallel_reads"]) as pool:
         inventories = list(pool.map(lambda slug: _inventory(slug, core), valid))
     issues = {ref: issue for rows, _ in inventories for ref, issue in rows.items()}
     entries = {ref: _dependency_entries(lines) for ref, issue in issues.items()
@@ -689,11 +692,11 @@ def _prometheus() -> list[Any]:
         port = int(os.environ.get("LU_PROMETHEUS_PORT", "9090"))
         if not 0 < port <= 65535:
             return []
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=float(_METERS["timeout_s"]))
         try:
             connection.request("GET", "/api/v1/query?" + urlencode({"query": _meter_query()}))
             response = connection.getresponse()
-            body_limit = 1 << 18
+            body_limit: int = _METERS["max_bytes"]
             data = response.read(body_limit + 1) if response.status == 200 else b""
         finally:
             connection.close()
@@ -743,7 +746,7 @@ def _meter_samples(rows: list[Any], *, previous: bool, now: datetime) -> dict[st
             continue
         remaining, reset_days = values.get((_LEFT, label)), values.get((_RESET, label))
         burn, sustainable = values.get((_BURN, label)), values.get((_SUSTAIN, label))
-        if remaining is None or not 0 <= remaining <= 100 or reset_days is None or not 0 < reset_days <= 7:
+        if remaining is None or not 0 <= remaining <= 100 or reset_days is None or not 0 < reset_days <= _WEEKLY_RESET_DAYS:
             continue
         # Only left and reset are compared across observations. The reported rates are optional:
         # a missing or invalid one is unknown and does not hide the measured burn.

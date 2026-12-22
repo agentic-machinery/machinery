@@ -344,6 +344,19 @@ def _validate_review_budget_policy(data: Any, file_path: Path) -> None:
         _require_str(row["basis"], file_path, f"{prefix}.basis")
 
 
+def _validate_review_size_budget(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "mode", "warn_code_lines", "block_code_lines", "exclude"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "review-size-budget.v1":
+        _fail(file_path, "schema_version", "must be 'review-size-budget.v1'")
+    if root["mode"] not in ("warn", "block"):
+        _fail(file_path, "mode", "must be 'warn' or 'block'")
+    warn = _require_int(root["warn_code_lines"], file_path, "warn_code_lines", min_val=1)
+    _require_int(root["block_code_lines"], file_path, "block_code_lines", min_val=warn)
+    _require_str_list(root["exclude"], file_path, "exclude", allow_empty_list=True)
+
+
 _REVIEW_TIER_LIST_KEYS = frozenset({"high", "ukrainian-content", "trivial", "low"})
 _REVIEW_TIER_DEFAULT_VALUES = frozenset({"medium", "high"})
 _REVIEW_TIER_RELEASE_KINDS = frozenset({"machinery-lock"})
@@ -1727,23 +1740,68 @@ def _validate_job_routing(data: Any, file_path: Path) -> None:
 
 
 def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
+    # Per section: its whole-number keys, then its other keys.
     fields = {
-        "milestones": frozenset({"stale_after_s"}),
-        "lesson_report": frozenset({"port", "refresh_s", "stale_after_s", "timeout_s", "max_bytes"}),
+        "visibility": ((), ("stale_after_s", "future_skew_s")),
+        "routing_budget": ((), ("stale_after_s",)),
+        "milestones": (("pending_retry_after_s",), ("stale_after_s",)),
+        "lesson_report": (("port", "max_bytes"), ("refresh_s", "stale_after_s", "timeout_s")),
+        "issues": (
+            ("max_open", "parallel_reads", "core_sends_per_hour", "search_sends_per_hour", "title_searches_per_run",
+             "title_memo_max"),
+            ("refresh_s", "stale_after_s", "timeout_s", "title_memo_s"),
+        ),
+        "meters": (("max_bytes", "history_hours"), ("refresh_s", "stale_after_s", "timeout_s")),
+        "workers": ((), ("stale_after_s",)),
+        "metrics": ((), ("interval_s", "stale_after_s", "timeout_s")),
+        "host_load": ((), ("interval_s", "timeout_s")),
+        "repo_leftovers": ((), ("timeout_s",)),
+        "store": (("read_busy_timeout_ms", "write_busy_timeout_ms", "empty_retry_after_s"), ()),
+        "collector": (
+            ("concurrency", "malloc_arena_max", "core_sends_per_hour"),
+            ("heartbeat_interval_s", "heartbeat_stale_after_s", "child_poll_s", "event_batch_timeout_s",
+             "model_batch_timeout_s"),
+        ),
     }
     root = _require_dict(data, file_path, "<root>")
-    names = frozenset({"schema_version", *fields})
+    names = frozenset({"schema_version", "snapshots", *fields})
     _check_keys(root, file_path, "", required=names, allowed=names)
     if root["schema_version"] != "monitor-schedule.v1":
         _fail(file_path, "schema_version", "expected monitor-schedule.v1")
-    for name, keys in fields.items():
+    for name, (integers, numbers) in fields.items():
         row = _require_dict(root[name], file_path, name)
+        keys = frozenset({*integers, *numbers, *(("restart_backoff_s",) if name == "collector" else ())})
         _check_keys(row, file_path, name, required=keys, allowed=keys)
-        for key in sorted(keys):
+        for key in integers:
+            _require_int(row[key], file_path, f"{name}.{key}", min_val=1)
+        for key in numbers:
             _require_number(row[key], file_path, f"{name}.{key}", exclusive_min=0)
-    for key in ("port", "max_bytes"):
-        if type(root["lesson_report"][key]) is not int:
-            _fail(file_path, f"lesson_report.{key}", "expected an integer")
+        interval = row.get("refresh_s", row.get("interval_s"))
+        if interval is not None and "stale_after_s" in row and row["stale_after_s"] <= interval:
+            _fail(file_path, f"{name}.stale_after_s", f"must be greater than the interval, {interval}")
+    collector = root["collector"]
+    if collector["heartbeat_stale_after_s"] <= collector["heartbeat_interval_s"]:
+        _fail(file_path, "collector.heartbeat_stale_after_s", "must be greater than heartbeat_interval_s")
+    backoff = _require_list(collector["restart_backoff_s"], file_path, "collector.restart_backoff_s")
+    if not backoff:
+        _fail(file_path, "collector.restart_backoff_s", "expected at least one delay")
+    for index, value in enumerate(backoff):
+        _require_number(value, file_path, f"collector.restart_backoff_s[{index}]", exclusive_min=0)
+    shared = ("visibility", "routing_budget", "milestones")
+    keys = frozenset({"interval_s", "stale_after_s", "timeout_s"})
+    for name, value in _require_dict(root["snapshots"], file_path, "snapshots").items():
+        prefix = f"snapshots.{name}"
+        row = _require_dict(value, file_path, prefix)
+        _check_keys(row, file_path, prefix, required=keys, allowed=keys)
+        interval = _require_number(row["interval_s"], file_path, f"{prefix}.interval_s", exclusive_min=0)
+        _require_number(row["timeout_s"], file_path, f"{prefix}.timeout_s", exclusive_min=0)
+        stale = row["stale_after_s"]
+        if isinstance(stale, str):
+            if stale not in shared:
+                _fail(file_path, f"{prefix}.stale_after_s", f"expected a number or one of {', '.join(shared)}")
+            stale = root[stale]["stale_after_s"]
+        if _require_number(stale, file_path, f"{prefix}.stale_after_s") <= interval:
+            _fail(file_path, f"{prefix}.stale_after_s", f"must be greater than interval_s, {interval}")
     if root["lesson_report"]["port"] > 65535:  # not-a-parameter: the TCP port range
         _fail(file_path, "lesson_report.port", "expected a TCP port")
 
@@ -1779,6 +1837,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "reliability_checklist.yaml": _validate_reliability_checklist,
     "review_budget_policy.yaml": _validate_review_budget_policy,
     "review_parameters.yaml": _validate_review_parameters,
+    "review_size_budget.yaml": _validate_review_size_budget,
     "review_tiers.yaml": _validate_review_tiers,
     "routing_defaults.yaml": _validate_routing_defaults,
     "signals.yaml": _validate_signals,
@@ -1796,6 +1855,33 @@ def validate_config(name: str, data: Any, file_path: Path) -> None:
         validator(data, file_path)
     elif file_path.suffix.lower() in {".yaml", ".yml", ".json"} and not isinstance(data, (dict, list)):
         _fail(file_path, "<root>", f"expected structured mapping or list, got {type(data).__name__}")
+
+
+_LANES_PINNED = "launcher identities and commands are pinned to the installed registry"
+
+
+def _validate_lane_override(base: list[dict[str, Any]], merged: list[dict[str, Any]], path: Path) -> None:
+    """A host may give a lane another certified model, an effort it offers, or another known account; no more (#3170 D1)."""
+    from lu_machinery.config_layer.loader import load_config, resolve_override_dir
+    from lu_machinery.review.model_catalog import driver_model_refusal, validate_catalog
+
+    if [lane["name"] for lane in merged] != [lane["name"] for lane in base]:
+        _fail(path, "lanes", _LANES_PINNED)
+    # The catalog and accounts of the same directory: `check --override-dir` judges the set that will be installed.
+    directory = None if resolve_override_dir()[0] == path.parent else path.parent
+    catalog = validate_catalog(load_config("model_catalog.yaml", override_dir=directory).data)
+    accounts = load_config("agent_defaults.yaml", override_dir=directory).data["accounts"]
+    known = {"claude": accounts["claude"]["subscription_labels"], "codex": accounts["codex"]["subscription_accounts"]}
+    absent = object()  # An added field is a change even when its value is null.
+    for original, lane in zip(base, merged, strict=True):
+        where = f"lanes.{lane['name']}"
+        for field in lane.keys() | original.keys():
+            if field not in {"model", "effort", "account"} and lane.get(field, absent) != original.get(field, absent):
+                _fail(path, f"{where}.{field}", _LANES_PINNED)
+        if refusal := driver_model_refusal(lane["kind"], lane["model"], lane["effort"], catalog):
+            _fail(path, f"{where}.model", refusal)
+        if lane.get("account", absent) != original.get("account", absent) and lane.get("account") not in known[lane["kind"]]:
+            _fail(path, f"{where}.account", f"unknown {lane['kind']} account {lane.get('account')!r}")
 
 
 def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -> None:
@@ -1843,9 +1929,15 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
     elif name == "credit_lanes.yaml" and merged["lanes"] != base["lanes"]:
         _fail(path, "lanes", "model eligibility is pinned to the installed policy")
     elif name == "driver_lanes.json":
-        for key in ("lanes", "guard_sender"):
-            if merged.get(key) != base.get(key):
-                _fail(path, key, "launcher identities and commands are pinned to the installed registry")
+        if merged.get("guard_sender") != base.get("guard_sender"):
+            _fail(path, "guard_sender", _LANES_PINNED)
+        _validate_lane_override(base["lanes"], merged["lanes"], path)
+    elif name == "monitor_schedule.yaml":
+        if merged["snapshots"].keys() != base["snapshots"].keys():
+            _fail(path, "snapshots", "the snapshots are pinned to the installed package")
+        for key, limit in base["visibility"].items():
+            if merged["visibility"][key] > limit:
+                _fail(path, f"visibility.{key}", f"a host may lower the public proof bound of {limit}, never raise it")
     elif name == "stack_pins.yaml":
         original_pins = {row["name"]: row for row in base["pins"]}
         if len(merged["pins"]) != len(original_pins) or {row["name"] for row in merged["pins"]} != original_pins.keys():

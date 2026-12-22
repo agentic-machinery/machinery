@@ -54,6 +54,7 @@ from lu_machinery.dispatcher import (
     change_report,
     git,
     headroom,
+    item_owner,
     lineage,
     ownership,
     placement,
@@ -296,6 +297,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                                returncode_reason="spawn_process_missing", error="spawn never produced a supervisor")
                 store.replace(current, path)
             record = current
+        item_owner.hand_over([record])
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
     if (record.get("schema_version") == 2 and record.get("status") in store.ACTIVE
@@ -305,6 +307,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         heal_dead(store.record_path(record["task_id"]), record)
         healed = _reread_run(record["task_id"], record["run_nonce"], record)
         if isinstance(healed, dict):
+            item_owner.hand_over([healed])
             if "orchestrator" not in healed and _finished(healed):
                 _release_parent_stream_if_settled(healed)
             return healed
@@ -372,6 +375,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         if placed_run is not None and placement_reconcile:
             reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                 settled_run=(record["task_id"], record["run_nonce"]))
+        item_owner.hand_over([record])
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
     return record
@@ -632,6 +636,7 @@ def _record_failed_launch(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
         store.replace(current, path)
         settled = current
     if settled is not None:
+        item_owner.hand_over([settled])
         _release_parent_stream_if_settled(settled)
 
 
@@ -2478,12 +2483,15 @@ def settle_left_worktrees(salvage: bool = False) -> None:
     undisposed: list[dict] = []
     retained: list[dict] = []
     housekeeping: list[dict] = []
+    owned: list[dict] = []
     for record in store.list_tasks():
         if record.get("schema_version") != 2:
             continue
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
             if _text(record.get("status")) in store.ACTIVE:
                 record = _observe(record)
+            if "owner" in record and _finished(record):
+                owned.append(record)
             if _tree_needs_retry(record):
                 queue = undisposed if record.get("worktree_disposition") is None else retained
                 queue.append(record)
@@ -2497,6 +2505,7 @@ def settle_left_worktrees(salvage: bool = False) -> None:
         # A damaged record is skipped, never allowed to end the sweep for the records after it.
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
             _settle_left(record, salvage, borrower_paths)
+    item_owner.hand_over(owned)
 
 
 def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | None = None) -> None:
@@ -4595,6 +4604,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 except store.TaskRecordError:
                     store.publish_failed_record(record, path)
                     record_lost = True
+                item_owner.hand_over([record])  # still under the lock, so wait() reads the new owner
             if placed_run is not None:
                 reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                     settled_run=(record["task_id"], record["run_nonce"]))
