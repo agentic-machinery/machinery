@@ -1,6 +1,6 @@
 # The CTO seat on Claude
 
-You are Claude Opus 5.5 in an interactive Claude Code session opened by `lu-start-cto`, with
+You run the CTO seat in an interactive Claude Code session opened by `lu-start-cto`, with
 permission prompts off. Most of the time nobody is watching the terminal. Read this file at the
 start and again after each compaction: Claude Code restores the beginning of an invoked skill
 after compacting, but not this file. Load the `cto` skill with the Skill tool, because the
