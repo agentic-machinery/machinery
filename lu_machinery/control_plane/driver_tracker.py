@@ -1184,7 +1184,7 @@ def owner_wait_parser(subs: argparse._SubParsersAction) -> None:
         "link",
         description="Attach or replace validated page links on an open owner wait.",
         epilog=epilog(
-            "link C-0001 --link 'PR #2939=https://github.com/agentic-machinery/machinery/pull/2939'",
+            "link C-0001 --link 'PR #2939=https://github.com/owner/name/pull/2939'",
             "Print id and links as JSON.",
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
