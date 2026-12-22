@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Iterable, Sequence
@@ -30,8 +29,6 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import product_root
 
 DENOMINATOR_REL = "scripts/ci/frontend_change_denominator.json"
-PACKAGE_JSON_REL = "site/package.json"
-HYDRATE_ROOT_SCRIPT = "hydrate"
 
 # pull_request / merge_group: only the branch side of the fork counts (#6930).
 # push: linear before..after two-dot (three-dot would be wrong on non-ancestry).
@@ -39,11 +36,6 @@ _MERGE_BASE_EVENTS = frozenset({"pull_request", "merge_group"})
 
 GIT_DIFF_TIMEOUT_SECONDS = 30
 GIT_MERGE_BASE_TIMEOUT_SECONDS = 30
-
-_NPM_RUN_RE = re.compile(r"\bnpm\s+run\s+([A-Za-z0-9:_-]+)")
-_NODE_SCRIPT_RE = re.compile(r"\bnode(?:\s+--experimental-strip-types)?\s+(\./scripts/[^\s]+|scripts/[^\s]+)")
-_PYTHON_MODULE_RE = re.compile(r"(?:^|[\s\"'])-m\s+(scripts(?:\.[A-Za-z0-9_]+)+)")
-_PYTHON_FILE_RE = re.compile(r"(?:^|[\s\"'])(scripts/[A-Za-z0-9_./-]+\.py)\b")
 
 
 class MergeBaseError(RuntimeError):
@@ -169,55 +161,6 @@ def changed_files(git_range: str, *, cwd: Path | None = None) -> list[str]:
         timeout=GIT_DIFF_TIMEOUT_SECONDS,
     )
     return _parse_nul_delimited_paths(result.stdout)
-
-
-def _module_to_path(module: str) -> str:
-    return "/".join(module.split(".")) + ".py"
-
-
-def _normalize_site_script(raw: str) -> str:
-    cleaned = raw[2:] if raw.startswith("./") else raw
-    if cleaned.startswith("scripts/"):
-        return f"site/{cleaned}"
-    return cleaned
-
-
-def resolve_script_command(command: str, scripts: dict[str, str], *, _stack: frozenset[str] | None = None) -> set[str]:
-    """Resolve one npm script command string into repo-relative file paths."""
-    found: set[str] = set()
-    stack = _stack or frozenset()
-
-    for name in _NPM_RUN_RE.findall(command):
-        if name in stack:
-            continue
-        nested = scripts.get(name)
-        if nested is None:
-            continue
-        found.update(resolve_script_command(nested, scripts, _stack=stack | {name}))
-
-    for node_path in _NODE_SCRIPT_RE.findall(command):
-        found.add(_normalize_site_script(node_path))
-
-    for module in _PYTHON_MODULE_RE.findall(command):
-        found.add(_module_to_path(module))
-
-    for py_path in _PYTHON_FILE_RE.findall(command):
-        found.add(py_path)
-
-    return found
-
-
-def resolve_hydrate_entrypoints(package_json: Path | None = None) -> list[str]:
-    """Resolve hydrate entrypoints that ``site/package.json`` actually invokes."""
-    path = package_json or (repo_root() / PACKAGE_JSON_REL)
-    data = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=512)
-    scripts = data.get("scripts")
-    if not isinstance(scripts, dict):
-        raise ValueError(f"{path}: missing scripts object")
-    hydrate = scripts.get(HYDRATE_ROOT_SCRIPT)
-    if not isinstance(hydrate, str) or not hydrate.strip():
-        raise ValueError(f"{path}: missing scripts.{HYDRATE_ROOT_SCRIPT}")
-    return sorted(resolve_script_command(hydrate, {k: str(v) for k, v in scripts.items()}))
 
 
 def decision_line(*, decision: str, version: object, changed_count: int, matched_count: int) -> str:
