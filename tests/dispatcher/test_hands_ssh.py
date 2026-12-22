@@ -358,10 +358,14 @@ def test_the_peer_check_runs_no_filter_an_unreviewed_commit_names(peer, tmp_path
     assert (target / "package.json").read_bytes() == (target / "site/package.json").read_bytes() == b"{}\r\n"
     assert os.readlink(target / "package-lock.json") == str(outside) and not ran.exists()
 
-    both = commit(f"120000 blob {link}\tsite", f"040000 tree {inner}\tsite")
-    up = commit(f"040000 tree {inner}\t..")
-    for hostile in (both, up):
-        assert peer.host.check_can_run(ORIGIN, hostile, "workspace-write") == "commit_unreadable"
+    linked = git("mktree", data=f"120000 blob {link}\tpackage.json\n".encode()).decode()
+    deep = git("mktree", data=f"040000 tree {linked}\tsub\n".encode()).decode()
+    site, plain = f"120000 blob {link}\tsite", f"100644 blob {manifest}\tpackage.json"
+    for rows in ((site, f"040000 tree {inner}\tsite"), (site, f"040000 tree {linked}\tsite"),
+                 (site, f"040000 tree {deep}\tsite"), (f"100644 blob {manifest}\tsite", f"040000 tree {inner}\tsite"),
+                 (plain, plain), (f"120000 blob {link}\tpackage.json", plain), (site, site),
+                 (f"040000 tree {inner}\t..",), (f"040000 tree {inner}\t.GIT",)):
+        assert peer.host.check_can_run(ORIGIN, commit(*rows), "workspace-write") == "commit_unreadable", rows
     assert not list(outside.iterdir()) and not list((peer.root / "state/probes").iterdir())
 
 

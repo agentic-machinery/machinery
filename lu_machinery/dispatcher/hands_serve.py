@@ -1152,7 +1152,8 @@ def _export_manifests(primary: Path, head: str, target: Path) -> None:
     """Write what the dependency checks read of commit ``head``: its top-level files and every npm manifest.
 
     The commit is unreviewed: its blobs are copied raw, because a Git checkout would run the filters its
-    ``.gitattributes`` names. Links stay links and come last, so no file is written through one."""
+    ``.gitattributes`` names. Links stay links. No exported name may repeat or lie below another, so every parent
+    directory is one this made and nothing is written through a link."""
     from lu_machinery.dispatcher import write_boundary
 
     refusal = "commit_unreadable"
@@ -1168,7 +1169,9 @@ def _export_manifests(primary: Path, head: str, target: Path) -> None:
         if any(part.lower() in {"", ".", "..", ".git"} for part in parts):
             raise ValueError("the tree names a path outside itself")
         entries.append((mode == "120000", name, oid))
-    entries.sort()
+    names = {name for _, name, _ in entries}
+    if len(names) != len(entries) or any(str(parent) in names for name in names for parent in Path(name).parents):
+        raise ValueError("the tree names one path twice")
     for (link, name, _), data in zip(
             entries, write_boundary._cat_blobs(primary, [oid for *_, oid in entries], refusal), strict=True):
         path = target / name
