@@ -337,14 +337,14 @@ def fold_claude_bash_hooks(hooks: list) -> list:
     incomplete or edited set is returned unchanged, so the caller's mandatory-hook check refuses it.
     """
     combined, separate = claude_bash_hook(), _separate_claude_bash_hooks()
-    bare = [{key: value for key, value in hook.items() if key != "statusMessage"} if isinstance(hook, dict) else hook
-            for hook in hooks]
+    bare = [{key: value for key, value in hook.items() if key != "statusMessage" or not isinstance(value, str)}
+            if isinstance(hook, dict) else hook for hook in hooks]
     if combined not in bare and not all(hook in bare for hook in separate):
         return hooks
-    first = min(index for index, hook in enumerate(bare) if hook == combined or hook in separate)
-    kept = [None if hook == combined or hook in separate else hooks[index] for index, hook in enumerate(bare)]
-    kept[first] = combined
-    return [hook for hook in kept if hook is not None]
+    replaced = [hook == combined or hook in separate for hook in bare]
+    first = replaced.index(True)
+    entry = hooks[bare.index(combined)] if combined in bare else combined
+    return [entry if index == first else hook for index, hook in enumerate(hooks) if index == first or not replaced[index]]
 
 
 @dataclass(frozen=True)

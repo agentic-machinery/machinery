@@ -120,6 +120,21 @@ def test_a_complete_bash_set_runs_in_one_worker_process(tmp_path, monkeypatch, s
     assert names[:8] == [name for name, _ in guard_runner.CLAUDE_BASH_GUARDS[:-1]]
 
 
+@pytest.mark.parametrize("publish_guard", [False, True])
+def test_a_product_that_copies_the_required_hooks_can_launch_workers(tmp_path, monkeypatch, publish_guard):
+    """Defect class: the release requiring a settings entry that its own worker builder refuses."""
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))
+    inventory = json.loads((Path(claude.__file__).parents[2] / "agent_deploy/release.v1.json").read_text())
+    groups = [{**hook["group"], "hooks": hook["hooks"]}
+              for hook in inventory["required_hooks"]["claude"][".claude/settings.json"] if hook["path"][-1] == "PreToolUse"]
+    settings = tmp_path / "agents_extensions/shared/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": groups}}))
+    built = json.loads(claude._worker_guard_settings(publish_guard=publish_guard))["hooks"]["PreToolUse"]
+    assert [group["matcher"] for group in built] == [group["matcher"] for group in groups]
+    assert all(shlex.split(hook["command"])[:2] == [sys.executable, "-I"] for group in built for hook in group["hooks"])
+
+
 def test_combined_guards_on_another_tool_keep_the_publish_guard(tmp_path, monkeypatch):
     """Defect class: the combined entry on a Write matcher standing in for the reviewer's Bash publish guard."""
     monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))

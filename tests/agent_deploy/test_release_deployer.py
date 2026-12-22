@@ -1044,6 +1044,16 @@ def test_an_incomplete_set_of_separate_guards_is_not_folded(index, defect):
     assert fold_claude_bash_hooks(hooks) == hooks
 
 
+def test_the_fold_leaves_invalid_entries_and_a_status_message_in_place():
+    """Defect class: the fold removing what the settings validation refuses, or a product's own status text."""
+    from lu_machinery.agent_runtime.agy_hook_config import claude_bash_hook, fold_claude_bash_hooks
+
+    named = {**claude_bash_hook(), "statusMessage": "Checking"}
+    assert fold_claude_bash_hooks([None, SEPARATE_BASH_HOOKS[0], named]) == [None, named]
+    invalid = [{**claude_bash_hook(), "statusMessage": 7}]
+    assert fold_claude_bash_hooks(invalid) == invalid
+
+
 def gate_verdict(gate, root):
     try:
         return gate.reject_untracked_inputs(root), None
