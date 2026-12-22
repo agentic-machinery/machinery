@@ -30,7 +30,7 @@ from lu_machinery.review.reviewer_resolver import (
 )
 from lu_machinery.review.role_resolution import expanded_legacy_view
 from tests.claude_route_accounts import HOST_ACCOUNT
-from tests.helpers import current_sol
+from tests.helpers import current_opus, current_sol
 from tests.review.conftest import _replace_review_candidate
 from tests.review.test_model_catalog import (
     CURRENT_BASELINE as APPROVED_BASELINE,
@@ -52,6 +52,7 @@ from tests.review.test_model_catalog import (
     CURRENT_INPUTS as APPROVED_INPUTS,
 )
 
+CURRENT_OPUS = current_opus()
 CURRENT_SOL = current_sol()
 
 
@@ -83,7 +84,7 @@ def test_expansion_is_independent_and_does_not_mutate_catalog(catalog):
 def test_roles_and_identity_aliases_remain_distinct():
     assert canonical_model_id("bounded_advisor") is None
     assert canonical_model_id("anthropic_authority") is None
-    assert canonical_model_id("claude-opus-5-5[1m]") == "claude-opus-5-5"
+    assert canonical_model_id(f"{CURRENT_OPUS}[1m]") == CURRENT_OPUS
     with pytest.raises(ModelCatalogError, match="unknown routing role"):
         resolve_role(CURRENT_SOL, purpose="inspect")
     with pytest.raises(ModelCatalogError, match="stable routing role"):
@@ -93,13 +94,12 @@ def test_roles_and_identity_aliases_remain_distinct():
 def test_authorities_have_one_native_holder_per_family():
     # D-129 (#10464): no Claude model reviews or holds authority through Cursor.
     # #2391 / #2542 (ASTRA63-COUNCIL-1211): three-member council — OpenAI (gpt-6.3-astra),
-    # Anthropic (claude-opus-5-5), and Google (gemini-4-neon).
+    # Anthropic (the current Opus), and Google (gemini-4-neon).
     result = resolve_role("designated_authorities", purpose="inspect")
     assert [(row.model_id, row.family, row.transport) for row in result.candidates] == [
         ("gpt-6.3-astra", "openai", "native_codex"),
         ("gpt-6.3-astra", "openai", "native_codex"),
-        ("claude-opus-5-5", "anthropic", "native_claude"),
-        ("claude-opus-5-5", "anthropic", "agy"),
+        (CURRENT_OPUS, "anthropic", "native_claude"),
         ("gemini-4-neon", "google", "agy"),
         ("gemini-4-neon", "google", "agy"),
     ]
@@ -164,8 +164,7 @@ def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra
         assert "gpt-6.2-astra" not in {row.model_id for row in not_entitled.candidates}
         if role == "designated_authorities":
             assert [row.model_id for row in not_entitled.candidates if row.family == "anthropic"] == [
-                "claude-opus-5-5",
-                "claude-opus-5-5",
+                CURRENT_OPUS,
             ]
 
         # 2. Unhealthy or out of capacity (near_cap / hot)
@@ -391,13 +390,11 @@ def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_p
     }
     opus_routes = resolve_role("anthropic_authority_reviewer", purpose="launch", transport="cursor").candidates
     assert [(row.wire_id, row.transport, row.exclusion_reasons) for row in opus_routes] == [
-        ("claude-opus-5-5", "native_claude", ("transport_mismatch",)),
-        ("claude-opus-5-5-high", "agy", ("transport_mismatch",)),
+        (CURRENT_OPUS, "native_claude", ("transport_mismatch",)),
     ]
-    assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native", "agy"]
-    assert catalog["models"]["claude-opus-5-5"]["routing_wire_ids"] == {
-        "native_claude": "claude-opus-5-5",
-        "agy": "claude-opus-5-5-high",
+    assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native"]
+    assert catalog["models"][CURRENT_OPUS]["routing_wire_ids"] == {
+        "native_claude": CURRENT_OPUS,
     }
     # #2356 AC-03 restores the default route without disturbing language review.
     # (The expanded review_candidates rows are compared in full by assert_frozen_surfaces.)
@@ -414,7 +411,7 @@ def test_launch_explicitly_pins_current_review_models():
     launched = resolve_role("legacy_reviewers", purpose="launch")
     assert {row.model_id for row in launched.candidates} == {
         CURRENT_SOL,
-        "claude-opus-5-5",
+        CURRENT_OPUS,
         "gemini-4-neon",
         "grok-4.7",
     }
@@ -524,7 +521,7 @@ _NEON_FRESH = {"freshness": "fresh", "age_s": 60.0}
 @pytest.mark.usefixtures("account_b_usable")
 @pytest.mark.parametrize("profile", ["code", "infra"])
 @pytest.mark.parametrize("risk", ["medium", "critical"])
-@pytest.mark.parametrize("author", [CURRENT_SOL, "claude-opus-5-5"])
+@pytest.mark.parametrize("author", [CURRENT_SOL, CURRENT_OPUS])
 def test_profile_exclusion_on_one_route_cannot_borrow_the_other_routes_eligibility(
     profile, risk, author, monkeypatch,
 ):
@@ -668,21 +665,18 @@ def test_family_capability_isolation_subject_and_explicit_pin_exclusions():
         "excluded_seats": ["anthropic_authority"], "excluded_families": ["anthropic"],
         "pinned_model": CURRENT_SOL,
     })
-    assert [row.route_name for row in result.candidates] == ["native", "agy"]
-    for opus in result.candidates:
-        assert {"family_mismatch", "subject_seat_excluded", "subject_family_excluded",
-                "required_capability_missing", "explicit_pin_mismatch"} <= set(opus.exclusion_reasons)
-        assert ("isolation_required" in opus.exclusion_reasons) == (opus.route_name == "agy")
+    (opus,) = result.candidates
+    assert opus.route_name == "native"
+    assert {"family_mismatch", "subject_seat_excluded", "subject_family_excluded",
+            "required_capability_missing", "explicit_pin_mismatch"} <= set(opus.exclusion_reasons)
+    assert "isolation_required" not in opus.exclusion_reasons
     result = resolve_role("legacy_reviewers", purpose="inspect", family="openai", context={
         "required_capabilities": ["unsupported"], "isolation_required": True,
         "excluded_seats": ["anthropic_authority"], "excluded_families": ["anthropic"],
         "pinned_model": CURRENT_SOL,
     })
-    (opus_agy,) = (row for row in result.candidates
-                   if row.seat == "anthropic_authority" and row.route_name == "agy")
-    assert {"family_mismatch", "subject_seat_excluded", "subject_family_excluded",
-            "required_capability_missing", "explicit_pin_mismatch"} <= set(opus_agy.exclusion_reasons)
-    assert "isolation_required" in opus_agy.exclusion_reasons
+    neon = [row for row in result.candidates if row.transport == "agy"]
+    assert neon and all("isolation_required" in row.exclusion_reasons for row in neon)
 
 
 def test_risk_roles_use_existing_hard_gate_evidence():
@@ -864,7 +858,7 @@ def test_shell_api_returns_structured_evidence_and_typed_refusal(tmp_path):
 
 
 @pytest.mark.parametrize("args,expected_status,expected_output", [
-    (["--check-retired-model", "claude-opus-5-5"], 0, ""),
+    (["--check-retired-model", CURRENT_OPUS], 0, ""),
     (["--check-retired-model", "claude-fable-5"], 2, ""),
     (["--resolve-kimi-model", "k3"], 2, ""),
     (["--resolve-kimi-model", "k3", "--format", "kimicc"], 2, ""),
@@ -956,12 +950,12 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     }
     expected_cycle = {
         "anthropic": ["openai_frontier_b", "gemini-4-neon-high", "grok-4.7-native"],
-        "openai": ["claude-opus-5-5", "gemini-4-neon-high", "grok-4.7-native"],
-        "google": ["claude-opus-5-5", "grok-4.7-native"],  # Sol never reviews Google-authored code (C-10093)
-        "xai": ["openai_frontier_b", "claude-opus-5-5", "gemini-4-neon-high"],
+        "openai": [CURRENT_OPUS, "gemini-4-neon-high", "grok-4.7-native"],
+        "google": [CURRENT_OPUS, "grok-4.7-native"],  # Sol never reviews Google-authored code (C-10093)
+        "xai": ["openai_frontier_b", CURRENT_OPUS, "gemini-4-neon-high"],
     }
     authors = {
-        "anthropic": "claude-opus-5-5",
+        "anthropic": CURRENT_OPUS,
         "openai": CURRENT_SOL,
         "google": "gemini-4-neon",
         "xai": "grok-4.7",
@@ -999,7 +993,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     unequal_load["agents"]["claude"]["scheduler"] = {"completed_input_bytes": 100, "inflight": 3, "failures": 1}
     unequal_load["agents"]["agy"]["scheduler"] = {"completed_input_bytes": 10, "inflight": 1, "failures": 0}
     unequal_load["agents"]["grok"]["scheduler"] = {"completed_input_bytes": 5, "inflight": 0, "failures": 0}
-    tied_counts = {"claude-opus-5-5": 2, "gemini-4-neon": 2, "grok-4.7": 2}
+    tied_counts = {CURRENT_OPUS: 2, "gemini-4-neon": 2, "grok-4.7": 2}
     for risk in ("critical", "high", "medium", "low"):
         for profile in ("code", "infra"):
             tied = resolve_reviewer(
@@ -1013,7 +1007,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
                 ),
                 recent_review_counts=tied_counts,
             )
-            assert tied.selected is not None and tied.selected.name == "claude-opus-5-5", (risk, profile)
+            assert tied.selected is not None and tied.selected.name == CURRENT_OPUS, (risk, profile)
 
     # Capped Claude pool (with AGY down so Opus-AGY cannot stand in) and excluded Codex account a are never selected.
     capped = deepcopy(snapshot)
@@ -1029,7 +1023,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     )
     assert res_capped.selected is not None and res_capped.selected.name == "grok-4.7-native"
     trace_by_name = {entry.name: entry for entry in res_capped.trace}
-    assert trace_by_name["claude-opus-5-5"].status == "excluded"
+    assert trace_by_name[CURRENT_OPUS].status == "excluded"
     assert trace_by_name["openai_frontier"].status == "excluded"
     assert trace_by_name["openai_frontier_b"].status == "excluded"
     # The same capped bench at critical retains the attested Cursor seat.
@@ -1060,8 +1054,8 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
         "codex_accounts": {"codex:b": {**healthy, "codexbar": {**fresh, "weekly_remaining_pct": 63}}},
     }
     # Grok has the fewest recent reviews among the rotation peers.
-    counts = {CURRENT_SOL: 9, "claude-opus-5-5": 9, "gemini-4-neon": 9, "grok-4.7": 0}
-    for author in ("claude-opus-5-5", CURRENT_SOL, "gemini-4-neon"):
+    counts = {CURRENT_SOL: 9, CURRENT_OPUS: 9, "gemini-4-neon": 9, "grok-4.7": 0}
+    for author in (CURRENT_OPUS, CURRENT_SOL, "gemini-4-neon"):
         res = resolve_reviewer(
             ResolverInputs(
                 author_model=author,
@@ -1158,16 +1152,16 @@ def test_recent_review_counts_reads_published_code_infra_records_and_fails_close
         {"schema": "model-stats-row.v1", "task_id": "t-sol", "role": "review", "model": "grok-4.7", "class": "infra/critical", "repo": "machinery", "pr": 1, "pinned_head": sha_sol},
         # Branch-only review row (pr: None) still matches matching repo + head.
         make_row(task_id="t-grok", role="review", model="grok-4.7", **{"class": "code/high"}, pr=None, pinned_head=sha_grok),
-        make_row(task_id="t-old", role="review", model="claude-opus-5-5", **{"class": "code/medium"}, pr=3, pinned_head=sha_old),
+        make_row(task_id="t-old", role="review", model=CURRENT_OPUS, **{"class": "code/medium"}, pr=3, pinned_head=sha_old),
         make_row(task_id="t-uk", role="review", model="gemini-4-neon", **{"class": "ukrainian/high"}, pr=4, pinned_head=sha_uk),
         make_row(task_id="t-unpub", role="review", model="gemini-4-neon", **{"class": "code/high"}, pr=10, pinned_head=sha_sol),
-        make_row(task_id="t-bad-selector", role="review", model="claude-opus-5-5", **{"class": "code/high"}, pr=11, pinned_head=sha_bad_selector),
-        make_row(task_id="t-future", role="review", model="claude-opus-5-5", **{"class": "code/high"}, pr=6, pinned_head=sha_future),
-        make_row(task_id="t-mismatch", role="review", model="claude-opus-5-5", **{"class": "code/high"}, pr=7, pinned_head=sha_mismatch),
-        make_row(task_id="t-superseded", role="review", model="claude-opus-5-5", **{"class": "code/high"}, pr=8, pinned_head=sha_superseded),
-        make_row(task_id="t-superseded", role="review", model="claude-opus-5-5", **{"class": "code/high"}, pr=8, pinned_head=sha_mismatch),
-        make_row(task_id="t-unclassified", role="review", model="claude-opus-5-5", **{"class": "unclassified"}, pr=9, pinned_head=sha_unclassified),
-        make_row(task_id="t-other-repo", role="review", model="claude-opus-5-5", **{"class": "code/high"}, pr=12, pinned_head=sha_other_repo),
+        make_row(task_id="t-bad-selector", role="review", model=CURRENT_OPUS, **{"class": "code/high"}, pr=11, pinned_head=sha_bad_selector),
+        make_row(task_id="t-future", role="review", model=CURRENT_OPUS, **{"class": "code/high"}, pr=6, pinned_head=sha_future),
+        make_row(task_id="t-mismatch", role="review", model=CURRENT_OPUS, **{"class": "code/high"}, pr=7, pinned_head=sha_mismatch),
+        make_row(task_id="t-superseded", role="review", model=CURRENT_OPUS, **{"class": "code/high"}, pr=8, pinned_head=sha_superseded),
+        make_row(task_id="t-superseded", role="review", model=CURRENT_OPUS, **{"class": "code/high"}, pr=8, pinned_head=sha_mismatch),
+        make_row(task_id="t-unclassified", role="review", model=CURRENT_OPUS, **{"class": "unclassified"}, pr=9, pinned_head=sha_unclassified),
+        make_row(task_id="t-other-repo", role="review", model=CURRENT_OPUS, **{"class": "code/high"}, pr=12, pinned_head=sha_other_repo),
     ]
     (stats / "publications.jsonl").write_text("\n".join(json.dumps(p) for p in pubs) + "\n", encoding="utf-8")
     (stats / "rows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
@@ -1221,12 +1215,12 @@ def test_recent_review_counts_reads_published_code_infra_records_and_fails_close
         reviewer_resolver.read_recent_review_counts(tmp_path, window_days=0, now=now)
     with pytest.raises(ValueError, match="non-negative integer"):
         resolve_reviewer(
-            ResolverInputs(author_model="claude-opus-5-5", risk="high", claude_account=HOST_ACCOUNT),
+            ResolverInputs(author_model=CURRENT_OPUS, risk="high", claude_account=HOST_ACCOUNT),
             recent_review_counts={CURRENT_SOL: -1},
         )
     with pytest.raises(ValueError, match="non-negative integer"):
         resolve_reviewer(
-            ResolverInputs(author_model="claude-opus-5-5", risk="high", claude_account=HOST_ACCOUNT),
+            ResolverInputs(author_model=CURRENT_OPUS, risk="high", claude_account=HOST_ACCOUNT),
             recent_review_counts={CURRENT_SOL: True},
         )
 
@@ -1291,7 +1285,7 @@ def test_approval_audit_samples_first_endpoint_approvals_once_per_head(tmp_path,
         publication("t-third", 6, "APPROVED", "08T04:00:00"),
     ]
     rows = [row("t-early", 1, "grok-4.7"), row("t-first", 2, "grok-4.7"), row("t-blocked", 3, "grok-4.7"),
-            row("t-opus", 4, "claude-opus-5-5"), row("t-second", 5, "grok-4.7"), row("t-third", 6, "grok-4.7")]
+            row("t-opus", 4, CURRENT_OPUS), row("t-second", 5, "grok-4.7"), row("t-third", 6, "grok-4.7")]
     (stats / "publications.jsonl").write_text("".join(json.dumps(p) + "\n" for p in pubs), encoding="utf-8")
     (stats / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
@@ -1523,7 +1517,7 @@ def test_gemini_helium_never_selected_by_any_resolver_ladder_driver_or_mechanica
     for profile in ("code", "infra", "ukrainian"):
         risks = ("low", "medium", "high") if profile == "ukrainian" else ("low", "medium", "high", "critical")
         for risk in risks:
-            for author in (CURRENT_SOL, "claude-opus-5-5", "grok-4.7", "gemini-4-neon", "gemini-helium"):
+            for author in (CURRENT_SOL, CURRENT_OPUS, "grok-4.7", "gemini-4-neon", "gemini-helium"):
                 for snapshot in ({}, down_snapshot):
                     changed = (".github/workflows/ci-gate.yml",) if profile != "ukrainian" else ()
                     res = resolve_reviewer(

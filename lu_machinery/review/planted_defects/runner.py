@@ -52,7 +52,7 @@ STREAM_ATTESTED_AGENTS = frozenset({"grok", "agy"})
 REVIEW_ROLES = frozenset({"standard_review", "critical_review", "strong_review"})
 SEAT_ALIASES: dict[str, str] = {
     "sol": "gpt-6.2-sol",
-    "opus": "claude-opus-5-5",
+    "opus": "claude-opus-5-6",
     "neon": "gemini-4-neon",
     "grok": "grok-4.7",
 }

@@ -147,12 +147,12 @@ def test_check_plan_judges_an_api_key_account_by_its_spend_cap(tmp_path, monkeyp
     """Defect (#12356): an API-key account has no plan meter, so the plan cap refused it as unknown usage."""
     headroom = _plan_headroom_policy(tmp_path, monkeypatch, None)
     record = {"claude_account": "kk", "mode": "read-only"}
-    headroom.check_plan("claude", "claude-opus-5-5", record)
+    headroom.check_plan("claude", "claude-opus-5-6", record)
     with pytest.raises(ValueError, match=r"^CLAUDE_ACCOUNT_REFUSED: claude_account_budget_cap_invalid$"):
-        headroom.check_plan("claude", "claude-opus-5-5", {**record, "max_budget_usd": "1000"})
+        headroom.check_plan("claude", "claude-opus-5-6", {**record, "max_budget_usd": "1000"})
     _plan_headroom_policy(tmp_path, monkeypatch, None, pauses=[{"pattern": "claude-*", "until": "2999-01-01T00:00:00Z"}])
     with pytest.raises(headroom.model_pause.ModelPausedRefused, match="MODEL_PAUSED"):
-        headroom.check_plan("claude", "claude-opus-5-5", record)
+        headroom.check_plan("claude", "claude-opus-5-6", record)
 
 
 @pytest.mark.parametrize(("used", "reason"), [(95.0, "MODEL_HEADROOM:"), (None, "MODEL_HEADROOM_USAGE_UNKNOWN:")])
@@ -161,16 +161,16 @@ def test_check_plan_keeps_subscription_plan_headroom(tmp_path, monkeypatch, used
     headroom = _plan_headroom_policy(tmp_path, monkeypatch, used)
     for label in ("a", "b"):
         with pytest.raises(headroom.model_pause.ModelPausedRefused, match=f"^{reason}"):
-            headroom.check_plan("claude", "claude-opus-5-5", {"claude_account": label, "mode": "read-only"})
+            headroom.check_plan("claude", "claude-opus-5-6", {"claude_account": label, "mode": "read-only"})
     _plan_headroom_policy(tmp_path, monkeypatch, 50.0)
-    headroom.check_plan("claude", "claude-opus-5-5", {"claude_account": "a", "mode": "read-only"})
+    headroom.check_plan("claude", "claude-opus-5-6", {"claude_account": "a", "mode": "read-only"})
 
 
 @pytest.mark.parametrize(
     ("model", "mode", "options", "advised"),
     [
-        ("claude-opus-5-5", "workspace-write", {}, False),
-        ("claude-opus-5-5", "read-only", {}, False),
+        ("claude-opus-5-6", "workspace-write", {}, False),
+        ("claude-opus-5-6", "read-only", {}, False),
         ("claude-haiku-5-5", "workspace-write", {}, False),
         ("claude-haiku-5-5", "workspace-write", {"advisor": "opus"}, True),
         ("opus[1m]", "workspace-write", {}, False),
@@ -194,7 +194,7 @@ def test_claude_advisor_is_attached_only_to_the_approved_runs(tmp_path, model, m
             assert invocation.env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] == "1"
 
 
-_OPUS = "claude-opus-5-5"
+_OPUS = "claude-opus-5-6"
 _HAIKU = "claude-haiku-5-5"
 _NEWEST_OPUS = "claude-opus-5-6"  # what the bare alias runs
 
@@ -1162,7 +1162,7 @@ def test_creation_hold_requires_proven_absence_to_release(admission_dispatch, mo
         assert record["run_nonce"] == hold["run_nonce"]
 
 
-@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-5-codex", "claude-opus-5-5"])
+@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-5-codex", "claude-opus-5-6"])
 def test_admission_refuses_off_allowlist_model_on_credit_balance_lane(admission_dispatch, monkeypatch, capsys, model):
     """Ported from tests/test_credit_lane.py::test_admission_refuses_off_allowlist_model_on_credit_balance_lane."""
     from lu_machinery.fleet import credit_lane
@@ -1613,7 +1613,7 @@ def test_runtime_headroom_gates_each_codex_account_on_its_own_events(tmp_path, m
     def settle(task_id, agent, codex_account):
         prompt = tmp_path / f"{task_id}.prompt"
         prompt.write_bytes(b"prompt")
-        spec = TaskSpec(task_id, agent, model if agent == "codex" else "claude-opus-5-5", None, "read-only",
+        spec = TaskSpec(task_id, agent, model if agent == "codex" else "claude-opus-5-6", None, "read-only",
                         tmp_path, prompt, tasks / f"{task_id}.result", codex_account=codex_account)
         record = store.new_record(spec, {"key": "public", "github": "example/repo"}, "main", "a" * 40,
                                   {"research_owned_path": []})
@@ -1640,14 +1640,14 @@ def test_runtime_headroom_gates_each_codex_account_on_its_own_events(tmp_path, m
     assert blocked_b["status"] == "rate_limited"
     assert "headroom-admitted" not in blocked_b["error"]
 
-    _write_rate_limits(usage_dir, "claude", "claude-opus-5-5", None)
+    _write_rate_limits(usage_dir, "claude", "claude-opus-5-6", None)
     claude_blocked = settle("claude-own", "claude", None)
     assert seen == {"codex_account": None, "admitted": False}
-    assert claude_blocked["error"].startswith("claude/claude-opus-5-5 rate limited:")
+    assert claude_blocked["error"].startswith("claude/claude-opus-5-6 rate limited:")
     _write_rate_limits(usage_dir, "codex", model, "sub")
     claude_clear = settle("claude-clear", "claude", None)
     assert seen == {"codex_account": None, "admitted": True}
-    assert claude_clear["error"] == "claude/claude-opus-5-5 rate limited: headroom-admitted"
+    assert claude_clear["error"] == "claude/claude-opus-5-6 rate limited: headroom-admitted"
     usage._reset_rate_limit_cache_for_tests()
 
 
@@ -1897,7 +1897,7 @@ def test_dispatcher_agy_admission_refuses_sonnet_while_admitting_opus_and_hydrog
             checks.check_model_admission("agy", retired_model, "workspace-write", {}, b"")
 
     # Controls: active AGY Opus and retained Hydrogen pins remain admitted.
-    for active_model in ("claude-opus-5-5", "claude-opus-5-5-high", "gemini-4-hydrogen-medium"):
+    for active_model in ("claude-opus-5-6", "claude-opus-5-6-high", "gemini-4-hydrogen-medium"):
         checks.check_model_admission("agy", active_model, "workspace-write", {}, b"")
 
 

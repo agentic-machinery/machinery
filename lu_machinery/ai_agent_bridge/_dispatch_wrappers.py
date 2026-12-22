@@ -203,7 +203,7 @@ def build_review_deep_command(target: str, prompt_file: Path, effort: str, *, pr
         "--mode",
         "read-only",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         effort,
         "--task-id",

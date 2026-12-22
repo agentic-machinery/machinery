@@ -677,7 +677,7 @@ Machine-readable pins: `lu_machinery/config/model_catalog.yaml` → `orchestrato
   | seat | model_id | effort | escalate_model_id | escalate_effort |
   | --- | --- | --- | --- | --- |
   | agy | gemini-4-hydrogen | medium | gemini-4-hydrogen | medium |
-  | claude | claude-opus-5-5 | high | gpt-6.2-sol | high |
+  | claude | claude-opus-5-6 | high | gpt-6.2-sol | high |
   | codex | gpt-6.2-sol | high | gpt-6.2-sol | high |
   <!-- fleet-roster-projection:end orchestrator_seats -->
   *The projection lists only `orchestrator_seats`.*

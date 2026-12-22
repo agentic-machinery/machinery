@@ -178,15 +178,15 @@ _AGY_REQUIRED_FLAGS: tuple[str, ...] = (
 )
 _OPENCODE_REQUIRED_ACP_FLAGS: tuple[str, ...] = ("--pure",)
 AGY_ACP_MODEL = "gemini-4-neon-high"
-CLAUDE_ACP_MODEL = "claude-opus-5-5"
-# Opus 5.5 is the Claude authority pin for advice and review; Fable holds no
+CLAUDE_ACP_MODEL = "claude-opus-5-6"
+# Opus 5.6 is the Claude authority pin for advice and review; Fable holds no
 # advisory or review role (operator decision 2026-10-03, #9583).
-CLAUDE_ACP_OPUS_MODEL = "claude-opus-5-5"
+CLAUDE_ACP_OPUS_MODEL = "claude-opus-5-6"
 CLAUDE_ACP_MODELS = frozenset({CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL})
 # The ACP Claude seat launches the host Claude Code executable (#10500). This is
 # the single per-model floor table: a pinned executable below its model's floor
 # is refused before prompt delivery. Models without an entry use the global
-# CLAUDE_MIN_SUPPORTED_CLI_VERSION; Opus 5.5 needs Claude Code 2.1.280+.
+# CLAUDE_MIN_SUPPORTED_CLI_VERSION; Opus 5.6 needs Claude Code 2.1.280+.
 CLAUDE_ACP_MIN_CLAUDE_CODE_VERSIONS: dict[str, tuple[int, int, int]] = {CLAUDE_ACP_OPUS_MODEL: (2, 1, 280)}
 # Cursor ACP asks never run Auto (operator decision 2026-09-30, #9274).
 # An omitted model uses this exact Cursor CLI pin. The bare catalog id is

@@ -1219,7 +1219,7 @@ def canonical_model_id(model: Any, catalog: dict[str, Any] | None = None) -> str
 
     Matches case-insensitively through catalog aliases and harness prefixes
     (``codex:gpt-6-luna``, ``openai/gpt-6-luna``), drops a bracketed context
-    suffix (``claude-opus-5-5[1m]``), and resolves a provider variant such as
+    suffix (``claude-opus-5-6[1m]``), and resolves a provider variant such as
     ``gpt-6-luna-high`` to the longest catalog id it extends. A variant names
     that model only when everything after the id is one effort or thinking
     suffix (``VARIANT_SUFFIX``); ``claude-opus-5-6`` is an unknown model, not

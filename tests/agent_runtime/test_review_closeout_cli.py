@@ -231,7 +231,7 @@ def test_reviewer_with_owned_path_preserves_security_floor(tmp_path, profile, ow
         state,
         "resolve-reviewer",
         "--author-model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--risk",
         "low",
         "--review-profile",
@@ -894,7 +894,7 @@ def test_resolve_reviewer_excludes_every_branch_author_and_agrees_with_the_recor
         head_sha=frozen["head_sha"],
         task_root=tasks,
     )
-    for agent, model, family in (("claude", "claude-opus-5-5", "anthropic"), ("codex", CURRENT_SOL, "openai")):
+    for agent, model, family in (("claude", "claude-opus-5-6", "anthropic"), ("codex", CURRENT_SOL, "openai")):
         recorder._require_qualified_reviewer(facts, task={"agent": agent, "review_risk": "medium"}, model=model, family=family)
     with pytest.raises(recorder.RecordError, match="mixed-family review requires"):
         recorder._require_qualified_reviewer(
@@ -1069,14 +1069,14 @@ def test_behavior_proof_reads_author_records_from_the_shared_task_store(tmp_path
     repo.git("worktree", "add", "--detach", "-q", str(worktree), head)
     shared = tmp_path / "dispatch" / "tasks"
     monkeypatch.setenv("LU_TASKS_DIR", str(shared))
-    task_record(shared, "proof-author-task", agent="claude", model="claude-opus-5-5")
+    task_record(shared, "proof-author-task", agent="claude", model="claude-opus-5-6")
     # The checkout git-common-dir resolves to, and the worktree directory itself.
     task_record(repo.root / "batch_state" / "tasks", "proof-author-task", agent="claude", model="claude-sonnet-5-5")
     task_record(worktree / "batch_state" / "tasks", "proof-author-task", agent="claude", model="claude-haiku-5-5")
 
     attributions = _proof_author_attributions(worktree, {"head_sha": head})
 
-    assert attributions == [{"harness": "claude", "model": "claude-opus-5-5"}]
+    assert attributions == [{"harness": "claude", "model": "claude-opus-5-6"}]
 
 
 def _point_origin_head(repo) -> None:
@@ -1146,7 +1146,7 @@ def test_resolve_reviewer_attributes_only_the_branch_after_main_is_merged(tmp_pa
     assert payload["branch_facts"]["commits"] == 2
     assert payload["selected"]["name"] == "gemini-4-neon-high"
     trace = {entry["name"]: entry["reason"] for entry in payload["trace"]}
-    assert "same family as author (anthropic)" in trace["claude-opus-5-5"]
+    assert "same family as author (anthropic)" in trace["claude-opus-5-6"]
     assert squash != head
 
 
