@@ -34,7 +34,7 @@ from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
 from lu_machinery.common import git_credentials
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
-from lu_machinery.dispatcher import environment, hands_ssh, ownership, worker, write_boundary
+from lu_machinery.dispatcher import environment, hands_ssh, ownership, site_deps, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
@@ -368,13 +368,13 @@ def test_site_packages_follow_mains_lock_when_the_registered_clone_is_behind(pee
 
     assert can_run(unreviewed) == "placed_site_deps_invalid"
     assert can_run(main) is None
-    installs = hs.site_deps.store_root(peer.primary).absolute() / "npm-cache.installs"
+    installs = site_deps.store_root(peer.primary).absolute() / "npm-cache.installs"
     assert not installs.exists()  # the check installs nothing
 
     for name in ("first", "second"):
         checkout = peer.root / name
         subprocess.run([*git, "worktree", "add", "-q", "--detach", str(checkout), main], check=True, timeout=60)
-        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+        peer.host._site_dependencies(site_deps.provision_placed, peer.primary, ORIGIN, checkout)
         assert json.loads((checkout / "site/node_modules/kit/package.json").read_text()) == {"version": "2.0.0"}
         assert (checkout / "node_modules/ui").resolve(strict=True) == checkout / "packages/ui"
     assert installs.read_text().split() == ["main", "site"]  # one install per project and lock, then the store
@@ -383,11 +383,11 @@ def test_site_packages_follow_mains_lock_when_the_registered_clone_is_behind(pee
     shutil.rmtree(escape / "packages/ui")
     (escape / "packages/ui").symlink_to(peer.root, target_is_directory=True)
     with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
-        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, escape)
+        peer.host._site_dependencies(site_deps.provision_placed, peer.primary, ORIGIN, escape)
     assert not (escape / "node_modules").exists()
     subprocess.run([*git, "-C", str(checkout), "checkout", "-q", "--force", unreviewed], check=True, timeout=60)
     with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
-        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+        peer.host._site_dependencies(site_deps.provision_placed, peer.primary, ORIGIN, checkout)
 
 
 def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, monkeypatch):
