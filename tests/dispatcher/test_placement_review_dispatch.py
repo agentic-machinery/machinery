@@ -638,3 +638,24 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     assert json.loads(raw_out) == expected
     for forbidden in ("codex:b", "/home/", ".secret"):
         assert forbidden not in raw_out
+
+
+@pytest.mark.parametrize("parent, answered_by", [(TASK, "here"), ("unrelated-writer", "main"), (None, "main")])
+def test_a_placed_worker_waits_for_its_own_child_where_the_child_runs(tmp_path, monkeypatch, parent, answered_by):
+    """Defect class (#3193): main was asked for a task that a placed worker dispatched on its own server, and refused
+    it as unknown. Main still answers for every other task, such as the worker's relayed reviews."""
+    nonce = "e" * 32
+    if parent is not None:
+        (tmp_path / "child.json").write_text(json.dumps({
+            "task_id": "child", "run_nonce": nonce, "status": "running", "mode": "read-only", "parent_task_id": parent,
+        }), encoding="utf-8")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.delenv("LU_INBOX_WORKER", raising=False)
+    asked = []
+    monkeypatch.setattr(worker, "wait", lambda *a, **kw: asked.append(("here", a[:2])) or ({"status": "done"}, 0))
+    monkeypatch.setattr(peer_relay, "print_review_call", lambda verb, request, **kw: asked.append(
+        ("main", (request["review_task"], request["review_nonce"]))) or 0)
+    assert cli.main(["wait", "child", "--run-nonce", nonce]) == 0
+    assert asked == [(answered_by, ("child", nonce))]

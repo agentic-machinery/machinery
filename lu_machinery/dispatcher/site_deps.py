@@ -1010,6 +1010,23 @@ def _write_manifest(store: Path, key: str, facts: dict, tree: dict) -> None:
     os.replace(temporary, target)
 
 
+@contextmanager
+def _npm_env(store: Path, toolchain_dir: Path | None) -> Iterator[dict[str, str]]:
+    """The controlled environment of one install, with a scratch home that is removed afterwards."""
+    cache = Path(os.environ.get("NPM_CACHE", store.absolute() / "npm-cache"))
+    if not cache.is_absolute():
+        raise NotCacheable("NPM_CACHE must be an absolute release cache path")
+    with tempfile.TemporaryDirectory(prefix="site-deps-home-") as home:
+        # Keep npm's diagnostic logs in the scratch home even when sharing cached tarballs.
+        yield {
+            **_install_env(toolchain_dir=toolchain_dir),
+            "HOME": home,
+            "npm_config_globalconfig": str(Path(home) / "etc/npmrc"),
+            "npm_config_cache": str(cache),
+            "npm_config_logs_dir": str(Path(home) / ".npm/_logs"),
+        }
+
+
 def populate(repo: Path, site: Path, key: str, facts: dict, env: dict[str, str]) -> None:
     """Install once in a staging directory (never in a worktree) and move the result into the store."""
     store = store_root(repo)
@@ -1163,19 +1180,8 @@ def ensure(repo: Path, worktree: Path) -> dict:
         return {"state": "present"}
     toolchain_dir = resolve_toolchain_dir(worktree, site)
     store = store_root(repo)
-    cache = Path(os.environ.get("NPM_CACHE", store.absolute() / "npm-cache"))
-    if not cache.is_absolute():
-        raise NotCacheable("NPM_CACHE must be an absolute release cache path")
     populated = False
-    with tempfile.TemporaryDirectory(prefix="site-deps-home-") as home, _locked(store / "prune.lock", fcntl.LOCK_SH):
-        # Keep npm's diagnostic logs in the scratch home even when sharing cached tarballs.
-        env = {
-            **_install_env(toolchain_dir=toolchain_dir),
-            "HOME": home,
-            "npm_config_globalconfig": str(Path(home) / "etc/npmrc"),
-            "npm_config_cache": str(cache),
-            "npm_config_logs_dir": str(Path(home) / ".npm/_logs"),
-        }
+    with _npm_env(store, toolchain_dir) as env, _locked(store / "prune.lock", fcntl.LOCK_SH):
         key, facts = install_key(site, env)
         manifest = store / "trees" / f"{key}.json"
         manifest_data = _json_loads(manifest.read_text(encoding="utf-8"), max_depth=512) if manifest.is_file() else None
@@ -1327,49 +1333,87 @@ def _check_existing_links(modules: Path, links: Mapping[str, str]) -> None:
                 _checked_link(root, path.relative_to(root).as_posix(), links)
 
 
-def _placed_projects(repo: Path, worktree: Path) -> Iterator[tuple[Path, Path]]:
-    """Each placed project and its primary, once their install inputs are proven equal."""
-    for project, primary in ((worktree, repo), (worktree / SITE, repo / SITE)):
+def _same_inputs(project: Path, source: Path) -> None:
+    for name in INSTALL_INPUTS[:2]:
+        if ((project / name).is_symlink() or (source / name).is_symlink()
+                or _sha256(project / name) != _sha256(source / name)):
+            raise NotCacheable("install inputs differ")
+
+
+def _placed_projects(repo: Path, worktree: Path, trusted: Path | None) -> Iterator[tuple[Path, Path | None]]:
+    """Each placed project and the primary whose install is proven to match it, or ``None`` when only the
+    ``trusted`` manifests match, so the packages must be installed from those."""
+    for relative in (Path(), Path(SITE)):
+        project, primary = worktree / relative, repo / relative
         if project.is_symlink() or primary.is_symlink():
             raise NotCacheable("linked project")
-        for name in INSTALL_INPUTS[:2]:
-            if ((project / name).is_symlink() or (primary / name).is_symlink()
-                    or _sha256(project / name) != _sha256(primary / name)):
-                raise NotCacheable("primary install inputs differ")
-        yield project, primary
+        try:
+            _same_inputs(project, primary)
+            _placed_packages(project, primary / "node_modules")
+        except (NotCacheable, OSError, ValueError, RecursionError):
+            if trusted is None:
+                raise
+            _same_inputs(project, trusted / relative)
+            yield project, None
+        else:
+            yield project, primary
 
 
-def check_placed(repo: Path, worktree: Path) -> None:
+def check_placed(repo: Path, worktree: Path, trusted: Path | None = None) -> None:
     """Refuse what ``provision_placed`` would refuse for a fresh checkout, without installing anything.
     ``worktree`` needs only the checkout's npm manifests and locks."""
-    for project, primary in _placed_projects(repo, worktree):
-        _placed_packages(project, primary / "node_modules")
+    for _ in _placed_projects(repo, worktree, trusted):
+        pass
 
 
-def provision_placed(repo: Path, worktree: Path) -> None:
-    """Seed both isolated installs from the registered clone. Never run checkout npm scripts on the host."""
+def _install_trusted(store: Path, trusted: Path, relative: Path, target: Path) -> Path:
+    """Install one project of the reviewed manifests in ``target`` and return its ``node_modules``."""
+    shutil.copytree(trusted, target, symlinks=True)
+    site = target / relative
+    try:
+        with _npm_env(store, resolve_toolchain_dir(target, site)) as env:
+            _run(["npm", "ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund",
+                  f"--cache={env['npm_config_cache']}"], site, env=env, timeout=INSTALL_TIMEOUT)
+    except subprocess.SubprocessError as exc:
+        raise NotCacheable(f"trusted install failed: {type(exc).__name__}") from exc
+    return site / "node_modules"
+
+
+def provision_placed(repo: Path, worktree: Path, trusted: Path | None = None) -> None:
+    """Seed both isolated installs from the registered clone. Never run checkout npm scripts on the host.
+
+    Nothing updates the clone when main's lock changes. ``trusted`` holds the manifests of the origin's reviewed
+    main commit: a checkout with the same inputs is then installed from those, once per lock (#3193)."""
     store = store_root(repo)
-    for project, primary in _placed_projects(repo, worktree):
+    for project, primary in _placed_projects(repo, worktree, trusted):
         destination = project / "node_modules"
         if destination.exists() or destination.is_symlink():
             _check_existing_links(destination, _placed_packages(project, destination))
             continue
-        modules = primary / "node_modules"
-        links = _placed_packages(project, modules)
-        facts = {"placed": LAYOUT, "lock": _sha256(project / "package-lock.json"),
-                 "inventory": _sha256(modules / ".package-lock.json")}
+        facts = {"placed": LAYOUT, "lock": _sha256(project / "package-lock.json")}
+        if primary is not None:
+            modules = primary / "node_modules"
+            facts["inventory"] = _sha256(modules / ".package-lock.json")
+        else:
+            assert trusted is not None  # _placed_projects names no primary only with these
+            relative = project.relative_to(worktree)
+            facts["trusted"] = {name: _sha256(trusted / relative / name) for name in INSTALL_INPUTS
+                                if (trusted / relative / name).is_file()}
         key = _digest(facts)
         manifest = store / "trees" / f"{key}.json"
         with _locked(store / "prune.lock", fcntl.LOCK_SH), _locked(store / "locks" / f"{key}.lock", fcntl.LOCK_EX):
             if _altered(store, manifest) is not None:
                 # _ingest changes file modes and links inodes. Only give it a private snapshot on a cache miss.
                 with tempfile.TemporaryDirectory(dir=store) as tmp:
-                    snapshot = Path(tmp) / "node_modules"
-                    shutil.copytree(
-                        modules, snapshot, symlinks=True,
-                        ignore=lambda path, names, root=modules: set(names) & RUNTIME_CACHES if Path(path) == root else set(),
-                    )
-                    _placed_packages(project, snapshot)
+                    if primary is None and trusted is not None:
+                        snapshot = _install_trusted(store, trusted, relative, Path(tmp) / "main")
+                    else:
+                        snapshot = Path(tmp) / "node_modules"
+                        shutil.copytree(
+                            modules, snapshot, symlinks=True,
+                            ignore=lambda path, names, root=modules: set(names) & RUNTIME_CACHES if Path(path) == root else set(),
+                        )
+                    links = _placed_packages(project, snapshot)
                     tree = _ingest(store, snapshot, workspace_links=links)
                     _write_manifest(store, key, facts, tree)
             materialize(repo, project, key)

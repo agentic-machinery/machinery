@@ -292,6 +292,118 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         assert status == 0
 
 
+FAKE_NPM = """
+import json, os, pathlib, sys
+assert sys.argv[1:3] == ["ci", "--ignore-scripts"], sys.argv
+lock = json.loads(pathlib.Path("package-lock.json").read_text())
+modules = pathlib.Path("node_modules")
+modules.mkdir()
+for name, entry in lock["packages"].items():
+    if entry.get("link"):
+        pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(os.path.relpath(entry["resolved"], pathlib.Path(name).parent), name)
+        continue
+    if entry.get("resolved", "").startswith("file:"):
+        assert pathlib.Path(entry["resolved"][5:]).read_text() == "archive"
+    pathlib.Path(name).mkdir(parents=True)
+    pathlib.Path(name, "package.json").write_text(json.dumps({"version": entry["version"]}))
+(modules / ".package-lock.json").write_text(json.dumps(lock))
+with open(os.environ["npm_config_cache"] + ".installs", "a") as log:
+    log.write(os.path.basename(os.getcwd()) + "\\n")
+"""
+
+
+def test_site_packages_follow_mains_lock_when_the_registered_clone_is_behind(peer, monkeypatch, capsys):
+    """Defect class (#3193): nothing updates the peer's clone, so each lock change on main refused every placed run.
+
+    Only the origin's main commit supplies an install. A checkout with another lock is refused, before placement too."""
+    for key in (*HOST_BINDING_ENV_VARS, "LEARN_UKRAINIAN_DEP_STORE", "NPM_CACHE", "AGENT_ORIGINAL_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    for key in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, hs.MONITOR_HOST_ID_ENV, PRODUCT_ROOT_ENV):
+        monkeypatch.setenv(key, "")
+    for tool, body in (("npm", FAKE_NPM), ("node", "")):
+        script = peer.root / "bin" / tool
+        script.write_text(f"#!{sys.executable} -I\n{body}")
+        script.chmod(0o700)
+    git = ["git", "-C", str(peer.primary), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+
+    def commit(version: str) -> str:
+        for subdir, packages in ((".", {"node_modules/ui": {"link": True, "resolved": "packages/ui"}}),
+                                 ("site", {"node_modules/kit": {"version": version, "resolved": "file:vendor/kit.tgz"}})):
+            project = peer.primary / subdir
+            project.mkdir(exist_ok=True)
+            (project / "package.json").write_text(json.dumps({"v": version}))
+            (project / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
+        for name, text in (("packages/ui/package.json", "{}"), ("site/vendor/kit.tgz", "archive")):
+            (peer.primary / name).parent.mkdir(parents=True, exist_ok=True)
+            (peer.primary / name).write_text(text)
+        subprocess.run([*git, "add", "package*.json", "packages", "site"], check=True, timeout=60)
+        subprocess.run([*git, "commit", "-qm", version], check=True, timeout=60)
+        return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+
+    commit("1.0.0")  # the clone's checkout, with no install at all
+    main, unreviewed = commit("2.0.0"), commit("3.0.0")
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", main], check=True, timeout=60)
+    subprocess.run([*git, "reset", "-q", "--hard", "HEAD~2"], check=True, timeout=60)
+
+    def can_run(head: str) -> object:
+        return peer.call("can_run", origin_url=ORIGIN, head=head, mode="workspace-write")[0]["reason"]
+
+    assert can_run(unreviewed) == "placed_site_deps_invalid"
+    assert can_run(main) is None
+    installs = hs.site_deps.store_root(peer.primary).absolute() / "npm-cache.installs"
+    assert not installs.exists()  # the check installs nothing
+
+    for name in ("first", "second"):
+        checkout = peer.root / name
+        subprocess.run([*git, "worktree", "add", "-q", "--detach", str(checkout), main], check=True, timeout=60)
+        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+        assert json.loads((checkout / "site/node_modules/kit/package.json").read_text()) == {"version": "2.0.0"}
+        assert (checkout / "node_modules/ui").resolve(strict=True) == checkout / "packages/ui"
+    assert installs.read_text().split() == ["main", "site"]  # one install per project and lock, then the store
+    subprocess.run([*git, "-C", str(checkout), "checkout", "-q", "--force", unreviewed], check=True, timeout=60)
+    with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
+        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+
+
+def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, monkeypatch):
+    """Defect class (#3193): the peer compared a review's lock with the main commit of its last manual fetch, so
+    each lock change on main read as ``review_test_environment_stale``."""
+    origin = peer.root / "origin"
+    subprocess.run(["git", "clone", "--quiet", "--no-local", str(peer.primary), str(origin)], check=True, timeout=60)
+    git = ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    (origin / "uv.lock").write_text("new")
+    subprocess.run([*git, "add", "uv.lock"], check=True, timeout=60)
+    subprocess.run([*git, "commit", "--quiet", "-m", "main moved"], check=True, timeout=60)
+    moved = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip()
+    real_popen, online = subprocess.Popen, [True]
+
+    def local_transport(args: list[str], *positional: Any, **kwargs: Any) -> subprocess.Popen:
+        if kwargs.get("start_new_session") and args[0] == "git":
+            separator = args.index("--")
+            args = [*args[:separator + 1], origin.as_uri() if online[0] else "file:///nonexistent", *args[separator + 2:]]
+            kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
+        return real_popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", local_transport)
+    seen = []
+
+    def provision(primary: Path) -> None:
+        seen.append(subprocess.check_output(["git", "-C", str(primary), "rev-parse", "refs/remotes/origin/main"],
+                                            text=True, timeout=60).strip())
+        raise worker.agy_sandbox.Refused("review_test_environment_unavailable: locked uv sync failed")
+
+    monkeypatch.setattr(worker.agy_sandbox, "provision_primary_venv", provision)
+    peer.host._repository_environment(peer.primary, ORIGIN, peer.primary)
+    assert seen == []  # no Python project in the checkout
+    peer.host._repository_environment(peer.primary, ORIGIN, origin)
+    online[0] = False  # the last main it fetched stays the trusted one
+    assert peer.host._refresh_main(peer.primary, ORIGIN) == moved
+    (peer.primary / ".venv").mkdir()
+    peer.host._repository_environment(peer.primary, ORIGIN, origin)
+    assert seen == [moved]
+
+
 def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_path, monkeypatch):
     """Defect class: main places a read-only run on a peer whose write boundary refuses the repository (#3162)."""
     layout = build_host_layout(tmp_path / "host")

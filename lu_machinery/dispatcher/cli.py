@@ -643,6 +643,17 @@ def _orchestrator_entry(args, agent: str, *, requested: bool) -> dict:
     return {"stream": stream}
 
 
+def _dispatched_here(task_id: str, parent: str) -> bool:
+    """Whether a placed worker started this task on its own server, so its record is here and not on main (#3193)."""
+    from lu_machinery.dispatcher import store
+
+    try:
+        record = store.read(task_id, missing_ok=True)
+    except (OSError, ValueError, RecursionError):
+        return False  # main's typed answer stands, as for any task this server does not hold
+    return record is not None and bool(parent) and record.get("parent_task_id") == parent
+
+
 def _parent_linkage(task_id: str) -> dict:
     """The parent fields of a task dispatched from inside another task's run.
 
@@ -2482,7 +2493,8 @@ def main(
                 raise ValueError("timeout and keepalive interval must be finite nonnegative and poll interval finite positive")
             if placed and turn_nonce:
                 return peer_relay.turn_wait(args)
-            if (placed or (agy_broker and args.reply)) and not turn_nonce:
+            if (placed or (agy_broker and args.reply)) and not turn_nonce and not (
+                    placed and _dispatched_here(args.task_id, task)):
                 if not args.run_nonce:
                     raise ValueError("relay_review_run_nonce_required")
                 return peer_relay.print_review_call(

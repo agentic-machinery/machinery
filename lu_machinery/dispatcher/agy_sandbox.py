@@ -48,6 +48,7 @@ import argparse
 import asyncio
 import contextlib
 import errno
+import fcntl
 import hashlib
 import http.client
 import json
@@ -61,6 +62,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -2246,6 +2248,51 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path) -> Pat
         if source.is_dir():
             (target / source.name).symlink_to(source, target_is_directory=True)
     return root
+
+
+def provision_primary_venv(repository: Path) -> None:
+    """Create the ``.venv`` a registered checkout lacks, from the uv.lock of its fetched main commit (#3193).
+
+    An existing ``.venv`` is never changed. Machinery has none by design: its reviews stage their own. Nothing is
+    built, so a checkout whose lock needs a build keeps no ``.venv``. The environment appears by one rename.
+    """
+    from lu_machinery.dispatcher.git import _verification_git
+    from lu_machinery.orchestration.fleet_repos import fleet_repo_for_checkout
+
+    local = repository / ".venv"
+    row = None if os.path.lexists(local) else fleet_repo_for_checkout(repository)
+    if row is None or row.key == "machinery":
+        return
+    try:
+        head = _verification_git(repository, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+        inputs = {name: _verification_git(repository, "cat-file", "blob", f"{head}:{name}", strip=False)
+                  for name in ("pyproject.toml", "uv.lock")}
+    except subprocess.CalledProcessError:
+        return  # main has no locked Python project
+    with (repository / ".git/lu-venv.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.lexists(local):
+            return
+        for leftover in (repository / ".git").glob("lu-venv-*"):
+            shutil.rmtree(leftover)  # an attempt killed before it finished; every attempt holds this lock
+        with tempfile.TemporaryDirectory(prefix="lu-venv-", dir=repository / ".git") as temp:
+            project, target = Path(temp) / "project", Path(temp) / "venv"
+            project.mkdir()
+            for name, text in inputs.items():
+                (project / name).write_text(text, encoding="utf-8")
+            python = str(Path(sys.executable).resolve(strict=True))
+            env = {"HOME": str(Path.home()), "PATH": os.defpath, "UV_PROJECT_ENVIRONMENT": str(target)}
+            commands = (["uv", "venv", "--relocatable", "--clear", "--no-python-downloads", "--python", python, str(target)],
+                        ["uv", "sync", "--frozen", "--no-build", "--no-install-project", "--all-extras",
+                         "--no-python-downloads", "--python", python])
+            for uv in _host_uvs(repository, repository):
+                # Fixed argv lists for a trusted uv; no shell.
+                if all(subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                        argv, executable=uv, cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                        timeout=180, check=False).returncode == 0 for argv in commands):
+                    os.rename(target, local)
+                    return
+    raise Refused("review_test_environment_unavailable: locked uv sync failed")
 
 
 def _review_venv(repository: Path, worktree: Path, scratch: Path) -> Path:

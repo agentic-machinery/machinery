@@ -77,6 +77,8 @@ _UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
 _ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
 _LOCK_POLL_S = 0.05
 _PROBE_STALE_S = 3600.0
+# The refresh of main must leave ``can_run``'s unit time for its checks.
+_MAIN_FETCH_TIMEOUT_S = 20.0
 # Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
 _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
 
@@ -886,7 +888,8 @@ class Host:
             except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused):
                 return "commit_unreadable"
             try:
-                _site_dependencies(site_deps.check_placed, primary, checkout)
+                self._repository_environment(primary, origin_url, checkout)
+                self._site_dependencies(site_deps.check_placed, primary, origin_url, checkout)
                 if mode == "read-only":
                     agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch))
             except Refusal as exc:
@@ -896,6 +899,60 @@ class Host:
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 return "review_test_environment_unavailable"  # the boundary hides these details too
         return None
+
+    def _refresh_main(self, primary: Path, origin: str) -> str | None:
+        """The origin's main commit, with ``refs/remotes/origin/main`` moved to it: nothing else updates this clone.
+
+        When the origin does not answer in time, the main commit fetched last stays the trusted one."""
+        ref, timeout = "refs/remotes/origin/main", self.settings.git_timeout_s
+        tips: list[str] = []
+        try:
+            if _fetch_commits(primary, origin, ["+refs/heads/main:refs/heads/main"],
+                              min(timeout, _MAIN_FETCH_TIMEOUT_S), tips=tips) == "fetched" and tips:
+                _git(primary, "update-ref", ref, tips[0], timeout=timeout)
+            done = _git(primary, "rev-parse", "--verify", f"{ref}^{{commit}}", timeout=timeout)
+        except NoAnswer:
+            return None
+        return done.stdout.decode("ascii").strip() if done.returncode == 0 else None
+
+    def _repository_environment(self, primary: Path, origin: str, checkout: Path) -> None:
+        """Give a Python checkout the inputs its environment comes from: a current main and, once, its ``.venv``.
+
+        Best effort: a review whose environment is still missing gets the write boundary's own typed refusal."""
+        from lu_machinery.dispatcher import agy_sandbox
+
+        if not (checkout / "uv.lock").is_file() or os.path.lexists(primary / ".venv"):
+            return
+        self._refresh_main(primary, origin)
+        try:
+            agy_sandbox.provision_primary_venv(primary)
+        except (OSError, ValueError, subprocess.SubprocessError, agy_sandbox.Refused) as exc:
+            print(f"hands_serve: primary_venv_not_created: {type(exc).__name__}", file=sys.stderr)
+
+    def _site_dependencies(self, step: Callable[[Path, Path, Path | None], None], primary: Path, origin: str,
+                           checkout: Path) -> None:
+        """Run one ``site_deps`` step for a checkout that has a site; its refusals are ``placed_site_deps_invalid``.
+
+        The clone's own install comes first. When that does not match the checkout, the step gets the manifests of
+        the origin's current main commit instead (#3193)."""
+        if not (checkout / site_deps.SITE / "package-lock.json").is_file():
+            return
+        invalid = (site_deps.NotCacheable, OSError, ValueError, RecursionError)
+        try:
+            step(primary, checkout, None)
+            return
+        except invalid as exc:
+            head = self._refresh_main(primary, origin)
+            if head is None:
+                raise Refusal("placed_site_deps_invalid") from exc
+        from lu_machinery.dispatcher import agy_sandbox
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="hands-main-") as temp:
+                _export_manifests(primary, head, Path(temp), vendored=True)
+                step(primary, checkout, Path(temp))
+        except (*invalid, subprocess.SubprocessError, agy_sandbox.Refused) as exc:
+            raise Refusal("placed_site_deps_invalid") from exc
 
     def gate(self, h: str, n: int) -> int:
         """``ExecStartPre``: record this invocation and its cgroup, then pass only an unfenced launch whose digest
@@ -1045,7 +1102,7 @@ class Host:
                     raise Refusal("worker_memory_cap_unverified")
             origin = identity.get("origin_url")
             primary = self.settings.repositories.get(origin) if isinstance(origin, str) else None
-            if primary is None:
+            if not isinstance(origin, str) or primary is None:
                 raise Refusal("origin_unknown")
             self._open_run(h)
             from lu_machinery.dispatcher import change_capture
@@ -1066,7 +1123,8 @@ class Host:
             checkout = run / "checkout"
             if (checkout / site_deps.SITE / "package-lock.json").is_file():
                 placement.validate_request(blobs, task_id, nonce, put_quota_bytes=self.settings.put_quota_bytes)
-            _site_dependencies(site_deps.provision_placed, primary, checkout)
+            self._repository_environment(primary, origin, checkout)
+            self._site_dependencies(site_deps.provision_placed, primary, origin, checkout)
             before = change_capture.snapshot(checkout, protected)
             # A missing input belongs to validate_request's typed refusal, not a KeyError here.
             if "spec" in blobs:
@@ -1138,18 +1196,9 @@ class Host:
         return next((name for name, root in roots if root.is_absolute() and path.is_relative_to(root)), "other")
 
 
-def _site_dependencies(step: Callable[[Path, Path], None], primary: Path, checkout: Path) -> None:
-    """Run one ``site_deps`` step for a checkout that has a site; its refusals are ``placed_site_deps_invalid``."""
-    if not (checkout / site_deps.SITE / "package-lock.json").is_file():
-        return
-    try:
-        step(primary, checkout)
-    except (site_deps.NotCacheable, OSError, ValueError, RecursionError) as exc:
-        raise Refusal("placed_site_deps_invalid") from exc
-
-
-def _export_manifests(primary: Path, head: str, target: Path) -> None:
-    """Write what the dependency checks read of commit ``head``: its top-level files and every npm manifest.
+def _export_manifests(primary: Path, head: str, target: Path, *, vendored: bool = False) -> None:
+    """Write what the dependency checks read of commit ``head``: its top-level files and every npm manifest, and
+    with ``vendored`` the package archives in the tree that its npm locks install (``file:``).
 
     The commit is unreviewed: its blobs are copied raw, because a Git checkout would run the filters its
     ``.gitattributes`` names. Links stay links. No exported name may repeat or lie below another, so every parent
@@ -1159,12 +1208,21 @@ def _export_manifests(primary: Path, head: str, target: Path) -> None:
     refusal = "commit_unreadable"
     listing = write_boundary._plain_git(primary, "ls-tree", "-r", "-z", "--full-tree", head,
                                         env=write_boundary._NO_LAZY_FETCH, refusal=refusal)
-    entries: list[tuple[bool, str, str]] = []
+    records = []
     for record in filter(None, os.fsdecode(listing).split("\0")):
         meta, _, name = record.partition("\t")
-        mode, kind, oid = meta.split()
+        records.append((*meta.split(), name))
+    archives = set()
+    if vendored:
+        locks = [(oid, name) for _, kind, oid, name in records if kind == "blob" and name.split("/")[-1] == "package-lock.json"]
+        for (_, name), data in zip(locks, write_boundary._cat_blobs(primary, [oid for oid, _ in locks], refusal), strict=True):
+            packages = json_depth.loads(data, max_depth=512)["packages"]
+            archives |= {os.path.normpath(Path(name).parent / entry["resolved"].removeprefix("file:"))
+                         for entry in packages.values() if str(entry.get("resolved", "")).startswith("file:")}
+    entries: list[tuple[bool, str, str]] = []
+    for mode, kind, oid, name in records:
         parts = name.split("/")
-        if kind != "blob" or (len(parts) > 1 and parts[-1] not in site_deps.INSTALL_INPUTS):
+        if kind != "blob" or (len(parts) > 1 and parts[-1] not in site_deps.INSTALL_INPUTS and name not in archives):
             continue
         if any(part.lower() in {"", ".", "..", ".git"} for part in parts):
             raise ValueError("the tree names a path outside itself")
@@ -1366,9 +1424,10 @@ def _private_fetch_login(origin: str, path: str) -> tuple[list[str], dict[str, s
     return settings, {"GH_CONFIG_DIR": config}
 
 
-def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: float) -> str:
+def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: float, *,
+                   tips: list[str] | None = None) -> str:
     """Fetch only the requested object IDs over HTTPS, with no ref updates: anonymously, or with this server's own
-    GitHub login for a registered private repository (#3162)."""
+    GitHub login for a registered private repository (#3162). ``tips`` receives the commits of requested branches."""
     try:
         url = urlsplit(origin)
         if (url.scheme != "https" or not url.hostname or url.username is not None
@@ -1410,6 +1469,10 @@ def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: floa
                         os.killpg(child.pid, signal.SIGKILL)
                     raise
                 if child.returncode == 0:
+                    if tips is not None:
+                        tips += subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                            ["git", "for-each-ref", "--format=%(objectname)"], cwd=temp, env=env, check=True, text=True,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout).stdout.split()
                     return "fetched"
     except subprocess.TimeoutExpired:
         return "git_timeout"

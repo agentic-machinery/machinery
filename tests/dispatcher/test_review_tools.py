@@ -459,6 +459,53 @@ def test_full_review_refuses_installer_timeout_without_leaking_the_command(tmp_p
     assert not os.path.lexists(workspace / ".venv")
 
 
+def test_a_registered_clone_gets_the_environment_main_locks(tmp_path, monkeypatch):
+    """Defect class (#3193): a clone without ``.venv`` refuses every review, and nothing on that server makes one.
+
+    A failed install leaves no ``.venv`` that a review would trust, and an existing one is never replaced."""
+    primary, _ = _trusted_test_project(tmp_path)
+    ran = tmp_path / "ran"
+    uv = tmp_path / "home/.local/bin/uv"
+    uv.parent.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(agy_sandbox.os, "defpath", "/bin")
+    monkeypatch.setenv("PATH", "/bin")
+
+    def install(status):
+        uv.write_text(f"""#!/bin/sh
+echo "$1" >> {ran}
+if [ "$1" = venv ]; then mkdir "$UV_PROJECT_ENVIRONMENT"; exit 0; fi
+cp uv.lock "$UV_PROJECT_ENVIRONMENT/installed"
+exit {status}
+""")
+        uv.chmod(0o755)
+
+    def origin(url):
+        agy_sandbox._git(primary, "config", "remote.origin.url", url)
+
+    install(0)
+    origin("https://github.com/agentic-machinery/machinery.git")
+    agy_sandbox.provision_primary_venv(primary)  # its reviews stage their own
+    origin("https://github.com/unregistered/repo.git")
+    agy_sandbox.provision_primary_venv(primary)
+    assert not ran.exists()
+
+    origin("https://github.com/kube-dojo/kube-dojo.github.io.git")
+    (primary / "uv.lock").write_text("not main's\n")
+    install(1)
+    (primary / ".git/lu-venv-killed").mkdir()
+    with pytest.raises(agy_sandbox.Refused, match="locked uv sync failed"):
+        agy_sandbox.provision_primary_venv(primary)
+    assert not (primary / ".venv").exists() and not list((primary / ".git").glob("lu-venv-*"))
+    install(0)
+    agy_sandbox.provision_primary_venv(primary)
+    assert (primary / ".venv/installed").read_text() == "trusted\n"
+    (primary / ".venv/installed").write_text("kept")
+    ran.unlink()
+    agy_sandbox.provision_primary_venv(primary)
+    assert (primary / ".venv/installed").read_text() == "kept" and not ran.exists()
+
+
 def test_registered_node_review_without_python_environment_still_launches(tmp_path, monkeypatch):
     """Reviewing a Node repository must not require a nonexistent primary Python environment."""
     from tests.host_context.conftest import installed_hook_env

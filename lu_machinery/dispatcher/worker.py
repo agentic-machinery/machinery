@@ -2948,10 +2948,15 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     supervisor's own is this task's (TRACETEL-1128 Slice 3). A record with no trace identity gets none.
     On a bound host the root settings are validated and canonicalized (``environment.canonical_host_roots``,
     #2067): the supervisor imports product hooks, and a genuine conflict refuses this launch.
+    A placed worker's launch variables name its own run and private task view. A task it dispatches here is not that
+    run, and with the new task's ID the host binding refuses the view (#3193), so they end at this boundary.
     """
     from lu_machinery.telemetry import emit
 
     env = canonical_host_roots({name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV})
+    if env.pop("LU_PLACED_LAUNCH", None):
+        for name in (ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):
+            env.pop(name, None)
     if emit.trace_of(record) is not None:
         env[emit.TRACEPARENT_ENV] = emit.traceparent(record)
     return env

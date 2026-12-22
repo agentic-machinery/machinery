@@ -790,10 +790,12 @@ def registry_update(registry: Path, key: str, change, *, timeout: float | None =
     Serialized by an exclusive lock beside the registry and published by atomic replace, so a concurrent
     dispatch or hand edit through the same lock never loses an update. ``change`` receives the current
     entry (or None) and returns the new one, or None to leave the registry untouched; entries are never
-    removed. An unreadable or malformed
+    removed. A registry that does not exist yet starts empty: it is ignored runtime state, so a new clone has
+    none (#3193). An unreadable or malformed
     registry is refused, never recreated: the audit treats it as an unknown to resolve. ``timeout`` bounds the
     wait for the lock (TimeoutError); without it the wait is unbounded, as registration's always was.
     """
+    registry.parent.mkdir(parents=True, exist_ok=True)
     with open(registry.with_name(registry.name + ".lock"), "ab") as lock:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
@@ -804,7 +806,10 @@ def registry_update(registry: Path, key: str, change, *, timeout: float | None =
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"worktree registry lock is held: {registry}") from None
                 time.sleep(0.05)
-        data = json_depth.loads(registry.read_text(encoding="utf-8"), max_depth=512)
+        if os.path.lexists(registry):
+            data = json_depth.loads(registry.read_text(encoding="utf-8"), max_depth=512)
+        else:
+            data = {"worktrees": {}, "artifacts": {}}
         if not isinstance(data, dict) or not isinstance(data.get("worktrees"), dict):
             raise ValueError(f"worktree registry has an invalid shape: {registry}")
         entry = change(data["worktrees"].get(key))
