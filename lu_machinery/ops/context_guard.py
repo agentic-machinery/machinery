@@ -68,6 +68,13 @@ input flags again before pressing Enter, at most once per 15 minutes. Unreadable
 mail or tmux telemetry fails closed without typing, and no handoff, exit,
 respawn or owner alert is triggered by this path.
 
+The same path wakes the seat for work that arrives without mail (#3179): settled
+CTO tasks that ``seat-wait`` has not reported yet, or fewer live CTO tasks than
+the seat's own ``LU_DRIVER_MIN_WORKERS``. These need about 15 minutes of idle
+time. Every wake shares the one 15-minute limit. An active ``cto`` lane pause
+stops them all. ``lu-cto-wake.timer`` runs ``tick --lane cto`` every 5 minutes,
+and ``cto_service`` starts that timer on every seat start.
+
 ``HANDOFF-DONE`` counts only as a standalone response line, never as the echo
 of the guard's own prompt. ``ctx_pct`` is logged on every tick in both phases.
 No input is typed while a human typed into that tmux session within
@@ -110,6 +117,7 @@ from typing import Any
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, state_root
+from lu_machinery.driver_state import MIN_WORKERS_ENV
 from lu_machinery.lib.context_profiles import CONFIG_PATH as CONTEXT_PROFILES_PATH
 from lu_machinery.lib.context_profiles import ContextProfileError, get_profile
 from lu_machinery.lib.readonly_sqlite import open_readonly
@@ -195,6 +203,9 @@ INBOX_WAKE_TICKS = 2
 INBOX_WAKE_COOLDOWN_SECONDS = 900
 INBOX_WAKE_STALE_TICK_SECONDS = 900
 INBOX_WAKE_PREFIX = "INBOX WAKE"
+# Work without mail wakes the seat after 15 minutes idle, less a minute for timer and start-up jitter:
+# with 5-minute ticks a strict 15 would slip a late tick to 25 minutes (#3179).
+WORK_WAKE_IDLE_SECONDS = 840
 # tmux names its socket when it cannot reach a server: a stale socket file, or none at all.
 # The whole line is the path (it may hold spaces); tmux appends strerror in parentheses to the second form.
 TMUX_SOCKET_ERROR_RE = re.compile(r"^(?:no server running on (.+)|error connecting to (.+) \([^()]*\))$", re.MULTILINE)
@@ -206,6 +217,14 @@ LSTART_FORMAT = "%a %b %d %H:%M:%S %Y"
 
 class TelemetryUnavailable(RuntimeError):
     """Pane or process telemetry failed, timed out, did not parse or was inconsistent: the state is unknown."""
+
+
+@dataclass(frozen=True)
+class SeatWork:
+    """CTO tasks in the hot store: settled but not yet reported to the seat, and live. None is unknown."""
+
+    settled: int | None = None
+    live: int | None = None
 
 
 @dataclass(frozen=True)
@@ -575,6 +594,7 @@ class Tmux:
             "LEARN_UKRAINIAN_SESSION_ID",
             "SESSION_SUPERVISOR_CAPSULE_PATH",
             "LEARN_UKRAINIAN_TRANSCRIPT_PATH",
+            MIN_WORKERS_ENV,
         }
         result: dict[str, str] = {}
         try:
@@ -589,6 +609,11 @@ class Tmux:
             if key in wanted:
                 result[key] = val_bytes.decode("utf-8", errors="ignore")
         return result
+
+    def worker_target(self, agent: str) -> int | None:
+        """The seat's own private worker target, read from its agent process; absent or invalid is unknown."""
+        raw = self._agent_environ(agent.split("@", 1)[0]).get(MIN_WORKERS_ENV, "").strip()
+        return int(raw) if re.fullmatch(r"0*[1-9][0-9]{0,5}", raw, re.ASCII) else None
 
     def _open_claude_transcript(self, pid: str) -> Path | None:
         """Return a unique open non-Codex ``.jsonl`` transcript held by ``pid``, if any."""
@@ -781,6 +806,10 @@ def _unknown_unread(_recipient: str) -> int | None:
     return None
 
 
+def _never_paused() -> bool:
+    return False
+
+
 @dataclass
 class Guard:
     registry: Registry
@@ -790,6 +819,8 @@ class Guard:
     send: Callable[[str, str, str, str], None]  # (recipient, body, key, kind)
     handoff_posted: Callable[[str, str], bool]
     unread_count: Callable[[str], int | None] = _unknown_unread
+    seat_work: Callable[[], SeatWork] = SeatWork
+    wake_paused: Callable[[], bool] = _never_paused
     local: dict[str, dict[str, Any]] = field(default_factory=dict)
     now: Callable[[], dt.datetime] = utcnow
     # Saves the whole state; the forced relaunch calls it before the stop, so the scope it is about to end
@@ -1249,11 +1280,17 @@ class Guard:
         return None
 
     @staticmethod
-    def _inbox_wake_line(unread: int, stamp: str) -> str:
-        noun = "message" if unread == 1 else "messages"
+    def _inbox_wake_line(unread: int, stamp: str, *, settled: int = 0, short: tuple[int, int] | None = None) -> str:
+        pending = []
+        if unread:
+            pending.append(f"{unread} unread Fleet Comms {'message' if unread == 1 else 'messages'}")
+        if settled:
+            pending.append(f"{settled} settled {'task' if settled == 1 else 'tasks'} not yet reported by seat-wait")
+        if short:
+            pending.append(f"{short[0]} live workers for a target of {short[1]}")
         return (
-            f"{INBOX_WAKE_PREFIX} ({stamp}): {CTO_INBOX_RECIPIENT} has {unread} unread Fleet Comms {noun}; "
-            f"drain your {CTO_INBOX_RECIPIENT} inbox and re-arm seat-wait."
+            f"{INBOX_WAKE_PREFIX} ({stamp}): {CTO_INBOX_RECIPIENT} has {', '.join(pending)}; "
+            f"drain your {CTO_INBOX_RECIPIENT} inbox, act on this work and re-arm seat-wait."
         )
 
     @staticmethod
@@ -1275,6 +1312,7 @@ class Guard:
             idle=idle,
             idle_with_unread_since=None,
             idle_with_unread_ticks=0,
+            idle_since=None,
             pane_id=pane_id,
             agent_id=agent_id,
             wake_count=wake_count,
@@ -1289,7 +1327,7 @@ class Guard:
         text: str | None = None,
         snap: PaneSnapshot | None = None,
     ) -> None:
-        """Type one wake line into an idle lead Claude pane after two ticks with unread CTO mail (#3091 AC-02)."""
+        """Type one wake line into an idle lead Claude pane while CTO work waits (#3091 AC-02, #3179)."""
         stamp = iso(self.now())
         slot = st.get(lane.session)
         if not isinstance(slot, dict):
@@ -1301,18 +1339,22 @@ class Guard:
             slot["inbox_wake"] = wake
         prev_checked_at = wake.get("checked_at")
 
+        if self.wake_paused():
+            self.log(f"{lane.name} inbox-wake: the cto lane is paused or its pause is unreadable; no input")
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=None, idle=None)
+            return
         try:
             unread = self.unread_count(CTO_INBOX_RECIPIENT)
         except Exception as exc:  # fail closed: unknown inbox never wakes
-            self.log(f"{lane.name} inbox-wake: unread count error ({type(exc).__name__}); no input")
-            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=None, idle=None)
-            return
+            self.log(f"{lane.name} inbox-wake: unread count error ({type(exc).__name__})")
+            unread = None
         if type(unread) is not int or unread < 0:
-            self.log(f"{lane.name} inbox-wake: unread count unknown; no input")
-            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=None, idle=None)
-            return
-        if unread == 0:
-            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=0, idle=None)
+            self.log(f"{lane.name} inbox-wake: unread count unknown")
+            unread = None
+        work = self.seat_work()
+        wake.update(settled_count=work.settled, live_workers=work.live, worker_target=None)
+        if not unread and not work.settled and work.live is None:
+            self._reset_inbox_wake_streak(wake, stamp=stamp, unread=unread, idle=None)
             return
 
         target = lane.target
@@ -1359,6 +1401,14 @@ class Guard:
             )
             return
 
+        worker_target = self.tmux.worker_target(snap.agent)
+        wake["worker_target"] = worker_target
+        short = (
+            (work.live, worker_target)
+            if work.live is not None and worker_target is not None and work.live < worker_target
+            else None
+        )
+
         if not self._claude_wake_idle(text):
             self.log(f"{lane.name} inbox-wake: pane busy (unread={unread}); streak reset")
             self._reset_inbox_wake_streak(
@@ -1371,18 +1421,23 @@ class Guard:
         prev_since_age = self._safe_seconds_since(prev_since)
         raw_ticks = wake.get("idle_with_unread_ticks")
         prev_ticks = raw_ticks if type(raw_ticks) is int and raw_ticks >= 1 else 0
-        same_session = (wake.get("pane_id"), wake.get("agent_id")) == (snap.pane, snap.agent)
+        watched = (
+            (wake.get("pane_id"), wake.get("agent_id")) == (snap.pane, snap.agent)
+            and prev_checked_age is not None
+            and 0 <= prev_checked_age <= INBOX_WAKE_STALE_TICK_SECONDS
+        )
         consecutive = (
-            same_session
+            watched
             and prev_ticks >= 1
             and isinstance(prev_since, str)
             and prev_since_age is not None
             and prev_since_age >= 0
-            and prev_checked_age is not None
-            and 0 <= prev_checked_age <= INBOX_WAKE_STALE_TICK_SECONDS
         )
-        since = prev_since if consecutive else stamp
-        ticks = prev_ticks + 1 if consecutive else 1
+        since = (prev_since if consecutive else stamp) if unread else None
+        ticks = (prev_ticks + 1 if consecutive else 1) if unread else 0
+        idle_age = self._safe_seconds_since(wake.get("idle_since")) if watched else None
+        if idle_age is None or idle_age < 0:
+            wake["idle_since"], idle_age = stamp, 0.0
         raw_count = wake.get("wake_count")
         wake_count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
         wake.update(
@@ -1398,10 +1453,14 @@ class Guard:
         )
         wake.setdefault("last_wake_at", None)
 
-        if ticks < INBOX_WAKE_TICKS:
+        if not unread and not work.settled and short is None:
+            return
+        if ticks < INBOX_WAKE_TICKS and not (
+            (work.settled or short is not None) and idle_age >= WORK_WAKE_IDLE_SECONDS
+        ):
             self.log(
-                f"{lane.name} inbox-wake: idle with {unread} unread (tick {ticks}/{INBOX_WAKE_TICKS}); "
-                "waiting for confirmation tick"
+                f"{lane.name} inbox-wake: idle {int(idle_age)}s with {unread} unread (tick {ticks}/{INBOX_WAKE_TICKS}), "
+                f"settled={work.settled}, live={work.live}, target={worker_target}; waiting"
             )
             return
 
@@ -1457,7 +1516,7 @@ class Guard:
             self.log(f"{lane.name} inbox-wake: pane synchronization enabled before wake; deferring")
             return
 
-        line = self._inbox_wake_line(unread, stamp)
+        line = self._inbox_wake_line(unread or 0, stamp, settled=work.settled or 0, short=short)
         withhold_info: list[tuple[str, bool]] = []
 
         def _confirm_before_enter() -> str | None:
@@ -1521,9 +1580,11 @@ class Guard:
         wake["last_wake_at"] = submitted_at
         wake["wake_count"] = wake_count + 1
         wake["last_wake_unread"] = unread
+        wake["idle_since"] = None  # the wake starts a turn, so idle time starts again after it
         self.checkpoint(st)
         self.log(
-            f"{lane.name} inbox-wake: typed wake line (unread={unread}, ticks={ticks}, since={since}, "
+            f"{lane.name} inbox-wake: typed wake line (unread={unread}, settled={work.settled}, live={work.live}, "
+            f"target={worker_target}, ticks={ticks}, since={since}, "
             f"wakes={wake['wake_count']})"
         )
 
@@ -2247,6 +2308,54 @@ def unread_reader(plane_root: Path | None, log: Callable[[str], None]) -> Callab
     return unread_count
 
 
+def seat_work_reader(plane_root: Path | None, log: Callable[[str], None]) -> Callable[[], SeatWork]:
+    """Count direct CTO tasks in the hot store, read-only.
+
+    ``seat-wait`` records each settled task it has returned to the seat; a settled
+    task missing from that record is still waiting for the seat. Without the
+    record (``seat-wait`` never ran here) the settled count is unknown.
+    """
+
+    def seat_work() -> SeatWork:
+        if plane_root is None:
+            return SeatWork()
+        try:
+            from lu_machinery.dispatcher import store
+            from lu_machinery.fleet_comms.seat_wait import _is_seat_worker, _worker_state_path, _WorkerWatcher
+
+            tasks = [task for task in store.strict_task_inventory(include_archive=False) if _is_seat_worker(task)]
+            live = sum(task.get("status") in store.ACTIVE for task in tasks)
+            # Read the record after the tasks: a report made in between is then never counted as waiting.
+            state_path = _worker_state_path(plane_root, CTO_INBOX_RECIPIENT, store.tasks_dir())
+            try:
+                raw = state_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                log("seat work: no seat-wait record; settled count unknown")
+                return SeatWork(live=live)
+            reported = {(task_id, nonce) for task_id, nonce in json_depth.loads(raw, max_depth=8)["reported"]}
+            # seat-wait never reports a task without a run nonce, so counting one would wake the seat forever.
+            settled = {_WorkerWatcher._task_key(task) for task in tasks if task.get("status") in store.TERMINAL}
+            return SeatWork(settled=len(settled - reported - {None}), live=live)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            # Unknown is never a reason to wake, and never stops the mail wake.
+            log(f"seat work unknown ({type(exc).__name__})")
+            return SeatWork()
+
+    return seat_work
+
+
+def cto_lane_paused() -> bool:
+    """Whether the operator's ``cto`` lane pause is active. An unreadable pause counts as active."""
+    from lu_machinery.host_context import HostContext, HostContextError, load_host_context
+    from lu_machinery.orchestration.cto_start_probe import pause_remaining
+
+    try:
+        ctx = load_host_context(role="state")
+        return isinstance(ctx, HostContext) and pause_remaining(ctx) > 0
+    except (HostContextError, OSError, ValueError):
+        return True
+
+
 def fleet_sender(identity: str, log: Callable[[str], None]) -> Callable[[str, str, str, str], None]:
     """Publish one guard message as ``identity``; ``kind`` is ``HANDOFF_REQUEST`` or ``ALERT``."""
 
@@ -2370,6 +2479,8 @@ def main(argv: list[str] | None = None) -> int:
             send=fleet_sender(registry.guard_sender, log),
             handoff_posted=comms_reader(db, log),
             unread_count=unread_reader(db.parent if db is not None else None, log),
+            seat_work=seat_work_reader(db.parent if db is not None else None, log),
+            wake_paused=cto_lane_paused,
             local=local,
             checkpoint=lambda current: save_state(state_path, current),
         )
