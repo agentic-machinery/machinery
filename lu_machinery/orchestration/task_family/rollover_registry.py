@@ -2038,14 +2038,3 @@ def apply_maintenance_plan(state_root: Path, *, plan_path: Path) -> dict[str, An
         }
         atomic_write_json(receipt_path, receipt)
     return receipt
-
-
-def monitor_snapshot(state_root: Path) -> dict[str, Any]:
-    audit = audit_fleet(state_root)
-    return {
-        "schema_version": audit["schema_version"],
-        "generated_at": audit["generated_at"],
-        "counts": audit["counts"],
-        "entries": audit["entries"],
-        "errors": audit["errors"],
-    }

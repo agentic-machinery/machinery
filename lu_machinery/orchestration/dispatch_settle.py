@@ -116,12 +116,6 @@ def _load_task(task_dir: Path, task_id: str) -> dict[str, Any]:
     return data
 
 
-def _save_task(task_dir: Path, task_id: str, data: dict[str, Any]) -> Path:
-    path = task_dir / f"{task_id}.json"
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path
-
-
 @dataclass
 class SettleReport:
     task_id: str

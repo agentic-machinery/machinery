@@ -255,10 +255,6 @@ def _shared_selection(repo_root: Path, relative: str | Path, label: str) -> _Sel
     return _Selected(path, declared)
 
 
-def _shared_file(repo_root: Path, relative: str | Path, label: str) -> Path:
-    return _shared_selection(repo_root, relative, label).path
-
-
 def _read_bytes(path: Path) -> bytes:
     try:
         return path.read_bytes()
@@ -782,36 +778,6 @@ def validate_output(resolved: ResolvedPrompt, payload: Mapping[str, Any], *, rep
     manifest, _, _ = _load_manifest(resolved.prompt_id, resolved.version, repo_root=repo_root)
     output_schema = _load_json(_repo_file(repo_root, manifest["output_schema"]))
     _validate(dict(payload), output_schema, "prompt output")
-
-
-def verify_record(record: Mapping[str, Any], *, repo_root: Path | None = None) -> ResolvedPrompt:
-    repo_root = repo_root or product_root()
-    required = set(ResolvedPrompt.__dataclass_fields__)
-    if set(record) != required:
-        raise PromptContractError("resolved prompt record has missing or extra fields")
-    context = record.get("context")
-    if not isinstance(context, Mapping):
-        raise PromptContractError("resolved prompt record context must be an object")
-    profile_id = record.get("profile_id")
-    if profile_id is None:
-        resolved = resolve_prompt(
-            str(record["prompt_id"]),
-            version=str(record["version"]),
-            variant=str(record["variant"]),
-            context=context,
-            route=str(record["route"]),
-            repo_root=repo_root,
-        )
-    else:
-        resolved = resolve_profile(
-            str(profile_id),
-            context=context,
-            route=str(record["route"]),
-            repo_root=repo_root,
-        )
-    if resolved.to_record() != dict(record):
-        raise PromptContractError("resolved prompt record does not match current exact contract bytes and identities")
-    return resolved
 
 
 def audit_contracts(*, repo_root: Path | None = None) -> dict[str, Any]:
