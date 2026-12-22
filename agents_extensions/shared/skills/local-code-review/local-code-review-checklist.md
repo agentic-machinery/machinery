@@ -54,9 +54,9 @@ follows [delta rounds](../review-loop/references/brief.md#delta-rounds-round-2-a
 - Run checks in report mode only: no `--fix`, formatter, generator, migration or package install. A fix is a
   finding, applied in Step 6 by the accountable agent.
 - Python: `.venv/bin/ruff check {files}`.
-- TypeScript and JavaScript: `node_modules/.bin/tsc --noEmit` and `node_modules/.bin/eslint {files}` from the
-  directory that owns `package-lock.json`. If a binary is missing, report the check as not run. Never guess a
-  package name, pass `-y`, `--yes` or `--package`, or fetch a tool.
+- TypeScript and JavaScript: `node_modules/.bin/tsc --noEmit` and `node_modules/.bin/eslint {files}` beside
+  `package-lock.json`. A missing binary means the check was not run: never guess a package name, pass `-y`, `--yes`
+  or `--package`, or fetch a tool.
 - Credential, identity, transport or hook changes: confirm that the author ran
   `scripts/audit/secret_scan_local.py tree` (product checkout, offline) or run it. Quote only totals and
   per-detector counts. Read the report only through `show-keys` and `count`, never `jq`, `cat` or `grep`, and
@@ -74,9 +74,8 @@ follows [delta rounds](../review-loop/references/brief.md#delta-rounds-round-2-a
 Use the command in [review-loop step 2](../review-loop/SKILL.md#steps), with the profile and risk of Step 2. It
 walks the candidates and records why each was selected, excluded or advisory.
 
-- **Health is fail-open, egress is fail-closed.** To judge live health, save `lane_health` from
-  `/api/state/routing-budget` to a file and pass `--routing-snapshot-file`. Leave `--data-egress-policy` unset
-  unless the run is truly local-interactive.
+- **Health is fail-open, egress is fail-closed.** The resolver reads live health itself. Leave
+  `--data-egress-policy` unset unless the run is truly local-interactive.
 - **A change that governs a seat** (its adapter in `lu_machinery/agent_runtime/adapters/`, or its reviewer
   hooks) passes each path as `--owned-path`, so that seat is excluded. For a shared file (`acpx.py`, `base.py`,
   `guard-reviewer-publish.py`) name the seat with `--subject-seat` or `--subject-family`; never guess.
@@ -85,10 +84,6 @@ walks the candidates and records why each was selected, excluded or advisory.
 - **`selected: null` never means that no review is needed.** Read `fail_closed_reason` and supply better input.
 - An `advisory` candidate only advises. Quote `trace` in the report so no substitution is silent.
 - A refusal of the profile or domain is a routing boundary, not leave to seat a semantic reviewer by hand.
-
-`verify_review.py` binds its digest to the whole reply. It checks an unchanged-file `follow_up` that has a
-runner rationale against a regular file at the exact head, and refuses blocking findings outside the diff,
-missing files and symlinks (`docs/review-protocol.md` in the product repository).
 
 ## Step 5: Record and adjudicate every finding
 
@@ -172,13 +167,6 @@ carrier from the live PR comments.
 
 ## Step 8: Report
 
-```text
-## Closeout Review Report
-### Scope baseline        {frozen block, verbatim}
-### Static checks         {results; failures are never fixed here}
-### Reviewer              {selected model or "none"; advisory; full trace}
-### Findings              {`finding report`, verbatim, unadjudicated ones included}
-### Scope breakers        {expansion and cycle results; any stop_and_escalate and why}
-### Behavior proof        {what was driven end to end, or "no runtime surface changed"}
-### Summary               {closed out | stop_and_escalate: reason | blocked on X}
-```
+Print one report: the frozen scope and static results verbatim; the reviewer (selected model or "none") with the full
+trace; `finding report` verbatim, `UNADJUDICATED` findings included; the breaker results; what was driven end to end, or
+"no runtime surface changed"; and the summary: closed out, `stop_and_escalate` with its reason, or blocked on what.
