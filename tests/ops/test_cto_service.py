@@ -84,15 +84,19 @@ def test_empty_server_gets_own_scope_and_no_trailing_shell(seat, monkeypatch, tm
 [[ "$LU_FLEET_REPO_SELECTOR_FILE" = verified && -n "$LU_CTO_INVOCATION" ]]
 [[ "$TERM" = tmux-256color && "$COLORTERM" = truecolor ]]
 printf '%s\\n' "$@" > "$CFG/args"
+printf '%s' "${CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION:-unset}" > "$CFG/suggestion"
 exit 7
 ''')
-    calls = []
+    calls, armed = [], []
 
     def manager(*args):
         calls.append(args[0])
         if args[0] == "tmux":
             assert args[1] == "list-panes"
             return subprocess.CompletedProcess(args, 1, "", "no server running")
+        if args[0] == "systemctl":
+            armed.append(args)
+            return subprocess.CompletedProcess(args, 5, "", "Unit lu-cto-idle-wake.timer not found.")
         assert args[:3] == ("systemd-run", "--user", "--scope")
         assert args[args.index("--") + 1:][:2] == ("tmux", "new-session")
         pane = subprocess.run(args[args.index("env"):args.index(";")], capture_output=True, timeout=10)
@@ -103,6 +107,10 @@ exit 7
     assert svc.main(["clear"]) == 0
     assert svc.main(["run"]) == 3
     assert calls[-2:] == ["systemd-run", "tmux"]
+    # Every start arms the wake; a host without the timer still gets its seat (#3179).
+    assert armed == [("systemctl", "--user", "start", "lu-cto-idle-wake.timer")]
+    # A suggested prompt would read as a human draft and block every wake.
+    assert (cfg / "suggestion").read_text() == ("false" if provider == "claude" else "unset")
     assert not (cfg / "scanned").exists()
     assert "exit=7" in (cfg / "journal").read_text()
     assert (cfg / "args").read_text().splitlines()[-1] == (
@@ -254,6 +262,8 @@ def test_pause_waits_without_starting_or_restarting_then_missing_account_refuses
 
 
 def test_no_usage_for_ten_minutes_forces_only_one_restart_then_recovers(seat, monkeypatch):
+    armed = []
+    monkeypatch.setattr(svc, "_call", lambda *args: armed.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
     monkeypatch.setattr(svc, "launch", lambda *_: "%1")
     monkeypatch.setattr(svc, "_scopes", lambda: [])
     live = (True, svc._Pane("@0", "%1", 1, True, None))
@@ -271,6 +281,7 @@ def test_no_usage_for_ten_minutes_forces_only_one_restart_then_recovers(seat, mo
     assert svc.main(["clear"]) == 0
     assert svc.main(["run"]) == 3
     assert observed == [("starting", 1), ("starting", svc.PROBE_SECONDS), ("back", svc.PROBE_SECONDS)]
+    assert armed == [("systemctl", "--user", "start", svc.WAKE_TIMER)] * 2  # the first start and the restart
     assert svc._status(seat)["reason"] == "CTO_TERMINAL_EXITED"
 
 
@@ -503,7 +514,8 @@ def test_reordered_panes_do_not_kill_the_live_launcher(seat, monkeypatch):
     other = "@1 %3 11 0 0 -"
     parked = "@0 %1 12 0 0 env -i LU_CTO_PREVIOUS=10 printf restarting"
     layouts = iter([f"@0 %2 13 1 0 -\n{live}", f"{other}\n{live}", f"{other}\n{parked}"])
-    monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(args, 0, next(layouts)))
+    monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(
+        args, 0, next(layouts) if args[0] == "tmux" else ""))
     monkeypatch.setattr(svc, "launch", lambda *_: "%1")
     monkeypatch.setattr(svc, "back", lambda *_: "live-1234")
     observed = []

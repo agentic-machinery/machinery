@@ -30,6 +30,7 @@ from lu_machinery.session_supervisor import cto_start_policy
 from lu_machinery.session_supervisor.remote import RemoteEpicClient, RemoteSupervisorError, lease_digest
 
 UNIT = "lu-cto.service"
+WAKE_TIMER = "lu-cto-idle-wake.timer"
 PACKAGE = Path(__file__).resolve().parents[1]
 START_SECONDS = 600
 PROBE_SECONDS = 5
@@ -278,6 +279,8 @@ if [ "$1" = codex ]; then
 else
     cto_start_claude_auth "$2" "$CLAUDE_CONFIG_DIR" || refuse CTO_ACCOUNT_UNAVAILABLE
     export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
+    # A suggested prompt in the empty input box reads as a human draft, which the idle wake never touches.
+    export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false
     role_text=$(cat "$role") || refuse CTO_ROLE_UNREADABLE
     [[ -n "$role_text" ]] || refuse CTO_ROLE_UNREADABLE
     "$LAUNCHER" --epic epics --model "$MODEL" --effort "$EFFORT" "$KICK" \
@@ -413,6 +416,12 @@ def _report(ctx: HostContext, state: str, *, provider: str | None = None, sessio
         print(reason, file=sys.stderr, flush=True)
 
 
+def arm_wake() -> None:
+    """Start the timer that wakes an idle seat (#3179). A host without it still gets its seat."""
+    if _call("systemctl", "--user", "start", WAKE_TIMER).returncode:
+        print("CTO_WAKE_TIMER_UNAVAILABLE", file=sys.stderr, flush=True)
+
+
 def run(ctx: HostContext) -> None:
     paused = False
     try:
@@ -427,6 +436,7 @@ def run(ctx: HostContext) -> None:
     start = datetime.now(UTC)
     forced = _status(ctx).get("reason") == "CTO_START_TIMEOUT"
     _report(ctx, "starting", provider=provider)
+    arm_wake()
     pane = launch(ctx, provider, account)
     deadline = time.monotonic() + START_SECONDS
     session = None
