@@ -12,8 +12,8 @@ not measured, never a guess.
 | Measure | Before | After | Source |
 | --- | --- | --- | --- |
 | Collected tests | <n> | <n> | evidence run <id> meta.json; PR collection |
-| Merge-group pytest wall time | <median of 3> (runs <ids>) | <s> (run <id>) | CI Gate merge-group runs |
-| Flaky reruns (window) | <k> (history over <runs>) | next weekly run | prune_evidence.py history |
+| Merge-group pytest wall time | <median of the last 3 merge-group runs on the base> (runs <ids>) | <s> (run <id>) | CI Gate merge-group runs |
+| Flaky reruns (window) | <k> (history over the same runs) | next weekly run | prune_evidence.py history |
 | Fixed-sample mutation score | <killed>/<run> | <killed>/<run> | evidence run <id> compare.json |
 | Focus mutants killed | <killed>/<run> | <killed>/<run> | compare.json; lost kills: <0> |
 

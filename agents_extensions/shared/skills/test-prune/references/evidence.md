@@ -18,6 +18,7 @@ measurements (`git_only_child`). A stand-in script named `git`, or git reached t
 | `git_only_child` | every child is the system git binary and none was measured under it |
 | `removable_by_coverage` | dominated, and its dominator is not itself chosen for removal (slowest first) |
 | `coverage_evidence` | `measured`, or why it is unknown: `unknown_spawned_child`, `unknown_no_measured_arc`, `unknown_not_passed` |
+| `outcome`, `seconds` | from the same run's JUnit |
 
 Coverage nominates and mutation confirms: a coverage-based cut alone loses fault detection.
 
@@ -31,8 +32,8 @@ A test that also fails on the restored module is listed in `baseline_failing` an
 - **Focus mutants:** one on each of the three lines of the deleted test that the fewest other tests cover. One killed only by deleted tests is a **unique
   kill**: that test, or a merged replacement, stays.
 
-A labelled PR runs both sets on the base and on the merge commit, and writes `compare.json` (`sample_dropped`, `lost_kills`, `unique_kills` per deleted test). If
-anything outside `tests/` and this skill differs, `meta.json` says `comparable: false` and no after-score is claimed.
+A labelled PR runs both sets on the base and on the merge commit, and writes `compare.json` (`sample_dropped`, `lost_kills`, `unique_kills` per deleted test). When
+the code under test differs (`ci_test_env.sh` lists the files that may) or tests fail to collect, `meta.json` says `comparable: false` and no after-score is claimed.
 
 ## Failure history
 
@@ -41,7 +42,7 @@ run as flaky, and gives median seconds per test. An attempt without staged JUnit
 
 ## Decision rules
 
-A test enters a PR only when every item of its category's row holds, it is not protected or excluded, and the PR's evidence run shows no unique kill.
+A test enters a PR only when its baseline `outcome` is `passed` (a failed, skipped or unknown one stays, in every category), every item of its category's row holds, it is not protected or excluded, and the PR's evidence run shows no unique kill.
 
 **"Zero unique kills"** means that its row in `compare.json` `focus_tests` has `evidence: measured` and an empty `unique_kills`. Any other value is unknown, never
 zero: `unknown_baseline_failing`, `unknown_not_run` (cut by the budget), `unknown_unattributed_kill` (a mutant timed out or left no full report) and

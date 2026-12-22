@@ -24,6 +24,6 @@ Say the same with fewer words. All technical substance stays; only filler goes. 
 
 ## Write normally for
 
-- commits, code, PR and issue text, reviews of record, curriculum, runbooks, memory files and messages to third parties;
+- commits, code, PR and issue text, reviews of record, docs, curriculum, runbooks, memory files, Fleet Comms records and messages to third parties;
 - security warnings, confirmations of irreversible actions, and steps whose order could be misread;
 - a user who asks you to clarify or repeats a question. Go back to the style afterwards.

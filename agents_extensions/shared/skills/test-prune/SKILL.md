@@ -12,8 +12,8 @@ machinery; you do not need it for a run.
 
 ## Inputs and limits
 
-- **Argument:** one fleet repository key. The denominator is every tracked test file on its default branch at the start. Report the exclusions
-  below; never drop them silently.
+- **Argument:** one fleet repository key. The denominator is every tracked test file on its default branch at the start, minus the exclusions
+  below. Report the total and the exclusions; never drop them silently.
 - **Measurements run on CI runners only**, through the repository's `.github/workflows/test-prune-evidence.yml`. Never run the full suite, its
   coverage or mutation testing on a shared host. A repository without that workflow first gets one, adapted from machinery's, in the run's first PR.
 - **Excluded:** everything on the operator keep-list (OpenRouter, OpenCode, Gemma, DeepSeek, open-model-data). Never delete those tests here.
@@ -32,8 +32,8 @@ machinery; you do not need it for a run.
    (`<batch_state>/telemetry/junit/<repo>/`).
 3. **Classify** ([categories](references/categories.md)) with the [classifier brief](references/classifier-brief.md). Add the measured candidates of
    step 2 (`removable_by_coverage`, flaky, slowest) to the frontier check. The swarm is one input, not the gate.
-4. **Check every proposal against the evidence** (you, or a dispatched Sol or Opus). A test enters a PR only when it has a category, is neither
-   protected nor excluded, and meets its [decision rule](references/evidence.md#decision-rules). Unknown evidence is never "redundant".
+4. **Check every proposal against the evidence** (you, or a dispatched Sol or Opus). A test enters a PR only when it has a category, passed the
+   baseline run, is neither protected nor excluded, and meets its [decision rule](references/evidence.md#decision-rules). Unknown evidence is never "redundant".
 5. **Open one PR per category**, largest measured category first: delete or merge the tests, update the test manifest, fill the
    [PR evidence table](references/pr-template.md) and add the label `test-prune-evidence`. The workflow measures the base and the merge commit, reruns the
    same mutants without the deleted tests and reports unique kills per deleted test.

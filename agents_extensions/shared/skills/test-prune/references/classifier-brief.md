@@ -30,7 +30,7 @@ deletion or merging ONLY when it clearly belongs to one of these categories. Whe
 everything you do not list is kept. A stronger reviewer and CI measurements (coverage, mutation testing,
 failure history) check every proposal; your proposal never deletes anything by itself.
 
-{CATEGORIES: paste the Categories and Protected sections of categories.md, and use its slugs exactly}
+{CATEGORIES: paste the Categories and Protected sections of categories.md without the `subsumed-by-coverage` row, which only CI coverage can show; use the other slugs exactly}
 
 Never propose a protected test, or anything that touches OpenRouter, OpenCode, Gemma, DeepSeek or open-model-data.
 

@@ -58,28 +58,31 @@ and harness. No qualified independent route is an evidence gap to report.
   evidence with the same task and scoring.
 - **Protect** prerequisites, supported versions, command behaviour, lab access and cleanup, accessibility, accepted routes, the source allowlist and author-verifier
   separation. Run the examples on the pinned versions.
-- **Compare blind:** neutral labels, the same rubric and learner prompt, no hint which version is new or who wrote it. Swap the order in an isolated
-  judgment ([position bias, §3.3](https://arxiv.org/abs/2306.05685)); an order-dependent result is indeterminate.
+- **Compare blind:** neutral labels, the same rubric and learner prompt, and authorship, revision identity and which version is new kept from the judge. Each
+  preference or tie cites evidence from both texts. Swap the order in an isolated judgment ([position bias, §3.3](https://arxiv.org/abs/2306.05685)); an
+  order-dependent result is indeterminate. Report wins, losses, ties and indeterminate pairs separately.
 - **KubeDojo source acceptance** follows its own documents at the target revision:
   [page completion](https://github.com/kube-dojo/kube-dojo.github.io/blob/main/docs/content-upgrade/execution-plan.md#bounded-execution-and-acceptance-loop),
   [acceptance contract](https://github.com/kube-dojo/kube-dojo.github.io/blob/main/docs/content-upgrade/evidence-and-acceptance.md) and
   [source receipts](https://github.com/kube-dojo/kube-dojo.github.io/blob/main/docs/content-upgrade/source-receipt-procedure.md). The independent verifier looks for
-  omitted claims. Missing or stale evidence blocks, a preference win never replaces it, and acceptance stays with the KubeDojo lead.
+  omitted claims and binds the receipt to the exact page and sources. Its editorial review, structure checks, lab and deployment evidence stay. Missing or stale
+  evidence blocks, a preference win never replaces it, and acceptance stays with the KubeDojo lead.
 - Learner-facing Ukrainian in the change also needs the next section's checks and review.
 
 ## Ukrainian lesson
 
 - **Goal:** what the learner does better, such as a 20-point gain on one frozen set of held-out transfer tasks. An editorial preference (four wins of five
   pairs on a frozen rubric) is reported as preference.
-- **Protect** the approved plan, outcomes, progression, CEFR level, required activities and immersion rules, with A1 English support. For A1, run the target
-  repository's executable checks for `IMMERSION_POLICIES` and `compute_immersion_band()` and keep the output. A rule without an executable check goes in the
-  needs list and blocks A1 completion.
+- **Protect** the approved plan, outcomes, progression, CEFR level, required activities and immersion rules, with A1 English support. Run the project's
+  curriculum checks on the candidate revision at every level and keep the output with the revision. For A1 that includes the executable checks for
+  `IMMERSION_POLICIES` and `compute_immersion_band()`; a rule without one goes in the needs list and blocks A1 completion.
 - **Author from Sources MCP** as [verify-ukrainian](../verify-ukrainian/SKILL.md) says. Save the lookups; mark open items `<!-- VERIFY -->`.
-- **Check the exact final page**, headings, glosses, feedback and exercises included, with every step of `verify-ukrainian`, and record checked and total items. An
+- **Check the exact final page**, headings, glosses, feedback and exercises included, with every step of `verify-ukrainian`, and record checked and total items and the revision. An
   unresolved required check blocks approval.
 - **Gate author and reviewers on a positive `sources_mcp_call_count`** and receipts that show item coverage. Unknown or zero stops the run. The count proves
   tool use only; model knowledge or a web fallback never satisfies this gate.
-- **The curriculum owner judges the first comparison** before the method is used on more lessons, apart from the held-out result and the formal review. If the owner
-  cannot judge, stop the rollout.
+- **The curriculum owner judges the first comparison** before the method is used on more lessons: baseline against candidate, on the same learner task and the frozen
+  rubric, with the preference (ties included) and its reasons recorded. Keep it apart from the held-out result and the formal review. If the owner cannot
+  judge, stop the rollout.
 - **Review** at the exact head through the [Ukrainian profile](../review-loop/references/ukrainian.md), with its seats, quorum, family exclusions and mandatory Sources
   calls.
