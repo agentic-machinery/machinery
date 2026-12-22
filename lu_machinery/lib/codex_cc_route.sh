@@ -3,14 +3,7 @@
 # and process-scoped; no foreign inherited route survives launcher_core.
 
 codex_cc_configure_route() {
-  local model="$1"
-  case "$model" in
-    gpt-6.2-sol|gpt-6-luna) ;;
-    *)
-      echo "Error: Codex model $model rejected; approved models are gpt-6-luna, gpt-6.2-sol." >&2
-      return 2
-      ;;
-  esac
+  local model="$1"  # Admitted by launcher_check_model before any adapter runs.
   local base="${CODEX_CC_BASE_URL:-http://127.0.0.1:8317}"
   base="${base%/}"
   case "$base" in

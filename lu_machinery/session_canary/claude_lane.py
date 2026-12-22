@@ -15,7 +15,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.epic_selector import validate_epic
 from lu_machinery.dispatcher.environment import stream_lane
 from lu_machinery.lib import session_record
-from lu_machinery.review.model_catalog import load_model_catalog
+from lu_machinery.review.model_catalog import driver_model_refusal
 from lu_machinery.session_streams.hooks import lease_from_environment
 from lu_machinery.session_supervisor import bind_cto_capsule
 
@@ -31,14 +31,6 @@ def candidate() -> bool:
         (os.getenv("SESSION_EPIC") or os.getenv("SESSION_SEAT") == "cto")
         and os.getenv("SESSION_STREAM_HARNESS") == "claude-code"
         and not any(os.getenv(key) for key in _EXCLUDED)
-    )
-
-
-def seat_model(model: str) -> bool:
-    """Whether the catalog lets ``model`` hold a Claude driver seat: active, with the orchestration role."""
-    spec = load_model_catalog()["models"].get(model.removesuffix("[1m]"), {})
-    return (
-        spec.get("family") == "anthropic" and spec["lifecycle"] == "active" and "orchestration" in spec["roles"]
     )
 
 
@@ -72,8 +64,8 @@ def _restore_identity(payload: dict) -> None:
         raise ValueError("foreign_event")
     # Startup can omit the model. Compact must independently attest it.
     requested = os.environ.get("LEARN_UKRAINIAN_REQUESTED_MODEL_ID", "").removesuffix("[1m]")
-    if not seat_model(requested):
-        raise ValueError("unverified_model")
+    if refusal := driver_model_refusal("claude", requested):
+        raise ValueError(f"unverified_model: {refusal}")
     observed = record.get("observed_model_id", requested)
     if not isinstance(observed, str) or observed.removesuffix("[1m]") != requested:
         raise ValueError("unverified_model")

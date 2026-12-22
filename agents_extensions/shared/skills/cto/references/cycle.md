@@ -31,7 +31,7 @@ the owner the way your harness file says ([Claude](claude.md), [Codex](codex.md)
    unspent-allowance verdict, projected percent left, hours to weekly reset and live
    workers. Fill eligible red pools first, then amber. Name the reason when a red
    pool has no eligible ready work. Use the scorecard to check coverage across all
-   pools, including unused ones, and record gaps. Grok and Cursor share a meter.
+   pools, including unused ones, and record gaps. Grok is closed for the fleet: skip its pool.
    Read each account's burn, headroom and projected use at reset from `/api/state/pace/v1`.
    The routing budget's target-burn comparison guides dispatcher account choice.
    Read 12-hour Opus task-hours per lane and flag low runway or unauthorized use.

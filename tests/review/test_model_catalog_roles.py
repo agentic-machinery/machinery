@@ -883,7 +883,7 @@ def test_catalog_file_path_cli_in_clean_environment(tmp_path, args, expected_sta
     if args and args[0] == "--resolve-kimi-model":
         # Machinery PR #141 removed the retired execution CLI, including its format.
         reason = ("argument --format: invalid choice: 'kimicc'" if "--format" in args
-                  else "one of the arguments --resolve-glm-model --resolve-role --check-retired-model is required")
+                  else "one of the arguments --resolve-glm-model --resolve-role --check-retired-model --configured-seat is required")
         assert reason in result.stderr
     if expected_output is not None:
         assert result.stdout == expected_output
