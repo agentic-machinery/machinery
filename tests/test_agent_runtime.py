@@ -4068,7 +4068,7 @@ def test_retired_native_claude_alias_is_refused_before_launch(monkeypatch):
     from lu_machinery.review import model_catalog
 
     for agent_name in ("claude", "claude-infra", " CLAUDE ", "Claude-Infra"):
-        for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
+        for alias in ("fable", "fable[1m]", "FABLE", " fable [1m] "):
             with pytest.raises(ValueError, match="retired in the model catalog"):
                 runner._refuse_retired_launch_model(agent_name, alias, None)
     # Control: an active native Claude alias stays admitted.
