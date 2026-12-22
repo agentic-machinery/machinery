@@ -20,7 +20,7 @@ import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime import codex_accounts
-from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, store, worker, write_boundary
+from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, queue, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.ops import verify_run
@@ -665,6 +665,18 @@ def test_peer_dry_run_resolves_settings_from_the_selected_source(world, source):
     assert json.loads(output.out)["placement"]["server"] == PEER
     assert world.hands.hello_calls == 1 and not world.hands.audit
     assert store.read(TASK, missing_ok=True) is None
+
+
+@pytest.mark.parametrize("server", [PEER, "main"])
+def test_a_supervisor_starts_no_worker_for_a_start_cancelled_while_queued(world, monkeypatch, server):
+    """Defect class (#2996): every queue process dies after a cancel, and the supervisor runs the cancelled job."""
+    world.enable()
+    assert world.dispatch("--server", server)[0] == 0
+    ticket = {"file": "a.json", "task_id": TASK, "run_nonce": store.read(TASK)["run_nonce"], "queued_at": "", "cancelling": True}
+    queue.directory().mkdir()
+    (queue.directory() / "a.json").write_text(json.dumps(ticket))
+    monkeypatch.setattr(worker.headroom, "check_plan", lambda *a, **k: pytest.fail("prepared a cancelled run"))
+    assert world.supervise()["status"] == "cancelled"
 
 
 @pytest.mark.parametrize("server", [PEER, "main"])

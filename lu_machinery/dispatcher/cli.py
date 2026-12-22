@@ -847,6 +847,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         ownership,
         placement,
         providers,
+        queue,
         scope,
         store,
     )
@@ -1804,7 +1805,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        queued: dict[str, object] = {} if submission is None else {"gate": submission.publishing()}
+        gate = (queue.unclaimed(task_id) if submission is None or submission.request is None else submission.publishing())
+        queued: dict[str, object] = {} if gate is None else {"gate": gate}
         if submission is not None and submission.run_nonce is not None:
             queued["run_nonce"] = submission.run_nonce
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
@@ -1981,8 +1983,6 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             # The record is terminal: preserve the account/placement port's no-relaunch refusal.
             print(f"dispatcher: failed to spawn worker for {task_id!r}: {exc}", file=sys.stderr)
             raise _LaunchRefusalExit(exc) from None
-    if submission is not None:
-        submission.launched()
     if account_choice is not None and account_choice["source"] == "explicit":
         print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
     print(task_id, record["run_nonce"], sep="\n")

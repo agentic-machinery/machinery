@@ -10,8 +10,9 @@ capacity. Placement and every admission check run again on each try.
 
 One rule decides who speaks for a start. Its run is *answered* once the task record with its nonce has a supervisor
 PID or a final status. Until then the ticket stays, whatever else exists: a creation hold can still be discarded.
-A cancel before that point marks the ticket, and whoever settles the ticket carries it out; after it, the task itself
-is cancelled. Every change of a ticket is made under the queue lock.
+A cancel before that point only marks the ticket: the try looks for the mark before it starts a supervisor, and the
+supervisor before it starts the worker. After that point the task itself is cancelled. Every change of a ticket is
+made under the queue lock.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_h
 
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
+_ID_TAKEN = "task id already queued for another job; choose a new task id"
 
 Ticket = dict[str, Any]
 
@@ -139,6 +141,7 @@ def _settle(ticket: Ticket, error: str) -> bool:
     finds it and the next look at the queue tries again.
     """
     from lu_machinery.dispatcher import worker
+    from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
     record = _own_record(ticket)
     if record is None:
@@ -149,8 +152,9 @@ def _settle(ticket: Ticket, error: str) -> bool:
             record = worker._observe(record)  # ends a hold whose dispatcher died
         if not _answered(record):
             return False
-        if ticket["cancelling"] and record["status"] in store.ACTIVE:  # it was cancelled before its PID was known
-            worker.cancel(ticket["task_id"], ticket["run_nonce"])
+        # A cancelled start keeps its mark until its supervisor has ended the run, or is gone.
+        if ticket["cancelling"] and record["status"] in store.ACTIVE and worker_liveness(record) is not False:
+            return False
     (directory() / ticket["file"]).unlink(missing_ok=True)
     return True
 
@@ -222,6 +226,31 @@ def cancel(task_id: str, run_nonce: str | None = None) -> dict[str, Any] | None:
             _settle(ticket, _CANCELLED)
             return store.read(task_id, ticket["run_nonce"])
     return view(ticket)
+
+
+def cancelled(task_id: str, run_nonce: str) -> bool:
+    """For the run's supervisor, once its PID is recorded: whether a cancel came before that and could only mark the ticket.
+
+    Under the queue lock: a cancel that read the record before the PID was in it has written its mark by now.
+    """
+    if _find(task_id, run_nonce) is None:
+        return False
+    with _locked():
+        ticket = _find(task_id, run_nonce)
+        return ticket is not None and ticket["cancelling"]
+
+
+def unclaimed(task_id: str) -> contextlib.AbstractContextManager[None] | None:
+    """Around the publication of a start that never waits: its id may not be a queued one's. None when nothing can wait."""
+    return _unclaimed(task_id) if enabled() or directory().is_dir() else None
+
+
+@contextlib.contextmanager
+def _unclaimed(task_id: str) -> Iterator[None]:
+    with _locked():
+        if any(ticket["task_id"] == task_id for ticket in _sweep()):
+            raise ValueError(_ID_TAKEN)
+        yield
 
 
 def _limits(exc: BaseException) -> list[str]:
@@ -296,11 +325,13 @@ class Submission:
     def _join(self, request: Ticket) -> None:
         for ticket in _sweep():
             if ticket["file"] == request["file"]:
+                if ticket["cancelling"]:
+                    raise ValueError(f"start_already_queued: {ticket['task_id']} is being cancelled; dispatch again once it ended")
                 if self.at_once:
                     raise ValueError(f"start_already_queued: cancel {ticket['task_id']} before starting the same job at once")
                 raise Queued(ticket, joined=True)
             if ticket["task_id"] == request["task_id"]:
-                raise ValueError("task id already queued for another job; choose a new task id")
+                raise ValueError(_ID_TAKEN)
 
     def _own(self) -> None:
         """Refuse a try whose run already has a record, or whose ticket ended or is cancelled."""
@@ -311,30 +342,17 @@ class Submission:
     @contextlib.contextmanager
     def publishing(self) -> Iterator[None]:
         """Around the publication of the start: no job may queue, join or be cancelled between check and start."""
-        if self.request is None:
-            yield
-            return
         with _locked():
             if self.ticket is None:
-                self._join(self.request)
+                self._join(cast("Ticket", self.request))
             else:
                 self._own()
             yield
 
-    def _cancelled(self) -> bool:
-        return self.ticket is not None and (held := _held(self.ticket)) is not None and held["cancelling"]
-
     def launching(self) -> None:
-        """The last look before a worker starts: a start cancelled by now gets none."""
-        if self._cancelled():
+        """The last look before a supervisor starts, which looks once more itself (``cancelled``)."""
+        if self.ticket is not None and (held := _held(self.ticket)) is not None and held["cancelling"]:
             raise ValueError(_CANCELLED)
-
-    def launched(self) -> None:
-        """The first look after its PID is recorded. An earlier cancel could only mark the ticket; a later one finds the PID."""
-        from lu_machinery.dispatcher import worker
-
-        if self._cancelled():
-            worker.cancel(cast("Ticket", self.ticket)["task_id"], self.run_nonce)
 
     def refused(self, exc: BaseException, bucket: StartRefusal, reason: store.RefusalReason | None,
                 hold: Mapping[str, Any] | None = None) -> bool:
@@ -357,14 +375,15 @@ class Submission:
             if (held := _held(self.ticket)) is not None:
                 _save({**held, "limits": limits, "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
-        if full or (reason is not None and reason.retryable):
+        # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
+        if full or (reason is not None and reason.retryable and "host_reading" not in limits):
             raise Queued(self.ticket, again=True) from None
         return True
 
     def _enqueue(self, ticket: Ticket) -> Ticket:
         from lu_machinery.dispatcher import admission
         from lu_machinery.dispatcher.worker import _identity
-        from lu_machinery.orchestration import dispatch_isolation
+        from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
 
         argv = self.argv
         if "--task-id" not in {word.partition("=")[0] for word in argv}:
@@ -373,6 +392,10 @@ class Submission:
         ticket["run_nonce"] = uuid.uuid4().hex
         with _locked():
             self._join(ticket)
+            # Another job may have taken the id since dispatch checked it: this one could then neither start nor end.
+            if ((taken := store.read(ticket["task_id"], missing_ok=True)) is not None
+                    and not dispatch_admission.is_unspawned_terminal_record(taken)):
+                raise ValueError("task id already exists; choose a new task id")
             process, _launch = dispatch_isolation.spawn_detached_worker(
                 [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", ticket["file"], ticket["run_nonce"]],
                 task_id=f"queue-{ticket['task_id']}", run_nonce=ticket["run_nonce"],

@@ -50,7 +50,7 @@ def test_a_start_refused_at_the_write_limit_starts_by_itself_when_a_slot_frees(h
     record = host.settle((task_id, nonce), expected=1)
     assert record["status"] == "no_deliverable"  # the stub worker ran and commits nothing
     assert record["run_nonce"] == nonce and record["started_at"] and record.get("never_started_reason") is None
-    assert not list((host.tasks / "admission-queue").glob("*.json"))
+    wait_until(lambda: not list((host.tasks / "admission-queue").glob("*.json")))
 
 
 def test_a_cancelled_queued_start_never_runs_and_its_waiting_process_ends(host):
