@@ -67,7 +67,7 @@ def _refusal(*limits, reason=FULL):
 
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
-            meanwhile=None, early=None):
+            decision=None, meanwhile=None, early=None):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -77,13 +77,14 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
         submission.bind(args, "codex", repo, task_id, brief)
         with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
                                       refusal_reason=store.RefusalReason.HOST_PREFLIGHT):
+            submission.arrive(args, "codex", decision)
             if early:  # before dispatch frees the id
                 early()
             if (ended := store.read(task_id, missing_ok=True)) is not None:
                 queue.retire(ended)  # as dispatch does for an id whose last run never started
             if meanwhile is not None:
                 meanwhile()
-            with submission.publishing():
+            with submission.publishing("main" if decision is None else decision.server):
                 if refusal is None:
                     _hold(task_id, submission.run_nonce or "own")
             if refusal is not None:
@@ -137,6 +138,11 @@ def _once(failures, real):
     return call
 
 
+def _placed(server, *full, **refused):
+    return placement.Decision(server, "test", {"main": 0.0, server: 1.0},
+                              {**dict.fromkeys(full, "does_not_fit"), **refused})
+
+
 def _lose_waiter(ticket):
     """Its waiting process is gone, as after a kill or a reboot."""
     queue._save({**queue._held(ticket), "process_start": "another-boot:1"})
@@ -183,7 +189,7 @@ def test_a_start_refused_for_capacity_is_queued_and_not_dropped(waiting, capsys)
     out, err = capsys.readouterr()
     [ticket] = queue.tickets()
     assert out.split() == ["first", ticket["run_nonce"]]
-    assert "queued (limit hit: load)" in err
+    assert "queued at position 1 (limit hit: load)" in err
     assert store.list_tasks() == []  # a queued start is no refusal
     # The brief and command reach the waiting process only; the ticket on disk names the brief by its hash.
     payload = json.loads(waiting.spawned[0].stdin.sent)
@@ -247,7 +253,12 @@ def test_a_try_that_is_refused_again_keeps_waiting_and_a_final_refusal_is_record
     assert queue.TICKET_ENV not in os.environ  # else the worker's own dispatches would claim this ticket
     [now] = queue.tickets()
     assert (now["limits"], now["tries"]) == (["write_workers"], 1)
+    assert isinstance(_submit("later", brief=b"later"), queue.Queued)  # it holds this one back
+    queue.cancel("later")
     assert _retry(monkeypatch, ticket, _refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)).again
+    assert isinstance(_submit("later-still", brief=b"still"), queue.Submission)  # still waiting, but in nobody's way
+    for name in ("later", "later-still"):
+        store.record_path(name).unlink()
     with pytest.raises(host_admission.Refused):  # (F13) the host was full and now cannot be read: it could wait for ever
         _retry(monkeypatch, ticket, _refusal("host_reading"))
 
@@ -476,6 +487,116 @@ def test_a_start_left_from_before_the_queue_was_turned_off_is_not_run_twice(wait
     assert [ticket["task_id"] for ticket in queue.tickets()] == ["waits"]
 
 
+def test_starts_keep_their_order_and_a_new_one_cannot_pass(waiting):
+    """Defect class: a start that arrives when capacity frees takes it from one that has waited longer."""
+    _submit("oldest", brief=b"1", refusal=_refusal("write_workers"))
+    # It would have been admitted, but the queue is ahead of it; it learns so before its costly checks.
+    second = _submit("second", brief=b"2", meanwhile=lambda: pytest.fail("went on"))
+    assert isinstance(second, queue.Queued) and second.ticket["limits"] == ["queue_order"]
+    assert [queue.view(ticket)["position"] for ticket in queue.tickets()] == [1, 2]
+    # A read-only start does not need the write slot they wait for.
+    assert isinstance(_submit("reader", brief=b"3", mode="read-only"), queue.Submission)
+    # Only a forced start passes the line.
+    assert isinstance(_submit("forced", "--force-admission", "operator order", brief=b"4"), queue.Submission)
+
+
+@pytest.mark.parametrize("limit", ["load", "host_memory", "memory_pressure", "worker_memory_pool"])
+@pytest.mark.parametrize("later", ["workspace-write", "read-only"])
+def test_a_waiting_review_goes_before_every_other_start_on_its_server(waiting, limit, later):
+    """Defect class (F17): a writer takes the memory a review waits for, because only starts of one kind keep order."""
+    _submit("older", brief=b"1", mode=later, refusal=_refusal(limit))
+    _submit("review", "--review-profile", "code", brief=b"2", mode="read-only", refusal=_refusal(limit))
+    assert [(ticket["task_id"], queue.view(ticket)["position"]) for ticket in queue.tickets()] == [("review", 1), ("older", 2)]
+    queue.cancel("older")
+    assert _submit("newer", brief=b"3", mode=later).ticket["limits"] == ["queue_order"]
+
+
+def test_a_reader_waits_behind_an_older_writer_only_for_what_both_need(waiting):
+    """Defect class: later readers keep the host too loaded for a writer, or a writer's own limit stops all readers."""
+    writer = _submit("writer", brief=b"1", refusal=_refusal("write_workers", "load")).ticket
+    assert _submit("reader", brief=b"2", mode="read-only").ticket["limits"] == ["queue_order"]
+    queue.cancel("reader")
+    queue._save({**writer, "limits": ["write_workers", "subscription"]})
+    assert isinstance(_submit("other-reader", brief=b"3", mode="read-only"), queue.Submission)
+
+
+def test_a_writer_that_lacks_a_slot_on_main_still_holds_the_peer_it_waits_for(waiting):
+    """Defect class: its limits name only main's slot, so later readers keep taking the peer's room before it."""
+    _submit("writer", brief=b"1", refusal=_refusal("write_workers"), decision=_placed("main", "peer"))
+    assert isinstance(_submit("on-main", brief=b"2", mode="read-only", decision=_placed("main")), queue.Submission)
+    assert _submit("on-peer", brief=b"3", mode="read-only", decision=_placed("peer")).ticket["limits"] == ["queue_order"]
+
+
+def test_the_waiting_process_tries_only_in_its_turn(waiting, monkeypatch):
+    """Defect class: a queued start tries out of turn, so each pause runs every waiting job's checks on a full host."""
+    _submit("first", brief=b"1", refusal=_refusal())
+    second = _submit("second", brief=b"2", refusal=_refusal()).ticket
+    tries, looked = [], []
+
+    def sleep(_seconds):
+        looked.append(len(tries))
+        if len(looked) == 3:
+            queue.cancel("first")
+
+    monkeypatch.setattr(queue, "_attempt", lambda *a: tries.append(a) or subprocess.CompletedProcess([], 2, b"", b"x"))
+    monkeypatch.setattr(queue.time, "sleep", sleep)
+    _wait_on(monkeypatch, waiting, 1, second)
+    assert looked == [0, 0, 0] and len(tries) == 1
+
+
+def test_only_a_start_that_can_still_take_the_capacity_holds_others_back(waiting, monkeypatch):
+    """Defect class: a dead entry, or a job that has its capacity and prepares its tree, keeps the next one waiting."""
+    ahead, behind = (_submit(name, brief=name.encode(), refusal=_refusal()).ticket for name in ("ahead", "behind"))
+    assert queue._ahead(behind, ["main"]) == [ahead]
+    _retry(monkeypatch, ahead)  # it holds its capacity now
+    assert queue._ahead(behind, ["main"]) == []
+    store.record_path("ahead").unlink()  # the hold was dropped, so it waits again
+    assert queue._ahead(behind, ["main"]) == [ahead]
+    _lose_waiter(ahead)
+    assert queue._ahead(behind, ["main"]) == []
+
+
+def test_a_job_waits_only_behind_those_that_can_use_the_same_server(waiting, monkeypatch):
+    """Defect class: a job that can run only on main holds back one a peer has room for."""
+    _submit("main-only", brief=b"1", refusal=_refusal(), decision=placement.Decision("main", "class not placeable"))
+    assert isinstance(_submit("fits-peer", brief=b"2", decision=_placed("peer")), queue.Submission)
+    # Full, both wait; the second is still tried, because nobody is ahead of it on the peer.
+    second = _submit("either", brief=b"3", decision=_placed("main", "peer", other="class_not_placeable")).ticket
+    assert second["servers"] == ["main", "peer"] and queue.view(second)["position"] == 2
+    tried = []
+    monkeypatch.setattr(queue, "_attempt", lambda *a: tried.append(a) or subprocess.CompletedProcess([], 2, b"", b"x"))
+    _wait_on(monkeypatch, waiting, 1, second)
+    assert len(tried) == 1
+    # And a later one cannot take the peer from an earlier one that could use it.
+    _submit("both", brief=b"4", refusal=_refusal(), decision=_placed("main", "peer"))
+    assert _submit("pinned", "--server", "peer", brief=b"5", decision=_placed("peer")).ticket["limits"] == ["queue_order"]
+
+
+@pytest.mark.parametrize(("flags", "server"), [((), "main"), (("--force-admission", "operator order"), "peer")])
+def test_placement_passes_over_a_server_an_earlier_start_waits_for(waiting, flags, server):
+    """Defect class: a small job is sent again and again to the peer a bigger one waits for, while main has room."""
+    _submit("big", "--server", "peer", brief=b"1",
+            refusal=placement.PlacementError("placement_server_ineligible", "peer: does_not_fit"))
+    argv = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--prompt", "x", *flags]
+    small = queue.Submission(argv)
+    small.bind(cli.build_parser().parse_args(argv), "codex", "public", "small", b"x")
+    room = placement.Snapshot("peer", 0, True, 8, classes=frozenset({"c"}), memory_psi_some_avg10=0.0,
+                              memory_psi_some_avg60=0.0, memory_psi_some_avg300=0.0, memory_psi_age_s=0.0)
+    decision = placement.place(placement.PlacementSettings(enabled=True), task_class=placement.ClassReserve("c", 1),
+                               snapshots=lambda: {"peer": room}, quarantined=lambda _: False, now=0, awaited=small.awaited())
+    assert (decision.server, decision.refused) == (server, {"peer": "queue_order"} if server == "main" else {})
+
+
+def test_a_waiting_reader_looks_at_the_host_before_its_costly_checks(waiting, monkeypatch):
+    """Defect class: a review in the queue asks GitHub and fetches again at every pause while main is still full."""
+    ticket = _submit("job", mode="read-only", refusal=_refusal()).ticket
+    full = adm.AdmissionDecision("read-only", False, failures=(adm.LimitFailure("load", "full"),))
+    monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: full)
+    assert _retry(monkeypatch, ticket, mode="read-only", meanwhile=lambda: pytest.fail("went on")).again
+    monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: SimpleNamespace(admitted=True))
+    assert isinstance(_retry(monkeypatch, ticket, mode="read-only"), queue.Submission)
+
+
 def test_a_start_whose_waiting_process_died_is_reported(waiting):
     """Defect class: after a reboot the submitter waits for ever for a start that nobody will try again."""
     ticket = _submit("lost", refusal=_refusal()).ticket
@@ -521,6 +642,13 @@ def test_the_last_check_and_the_start_are_one_step(waiting):
     """Defect class: two copies pass the early checks together, one queues, the other starts, and the job runs twice."""
     copy = _submit("copy", meanwhile=lambda: _submit("first", refusal=_refusal()))
     assert copy.joined and copy.ticket["task_id"] == "first" and store.read("copy", missing_ok=True) is None
+    queue.cancel("first")
+
+    def an_earlier_one_queues():
+        queue._save({**_submit("earlier", brief=b"earlier", refusal=_refusal()).ticket, "queued_at": ""})
+
+    late = _submit("late", brief=b"late", meanwhile=an_earlier_one_queues)
+    assert late.ticket["limits"] == ["queue_order"] and store.read("late", missing_ok=True) is None
 
 
 def test_the_reservation_publishes_inside_the_queue_lock(waiting, monkeypatch):
@@ -545,7 +673,7 @@ def test_the_reservation_publishes_inside_the_queue_lock(waiting, monkeypatch):
     monkeypatch.setattr(host_admission, "_capacity_lock", lambda _placed: contextlib.nullcontext())
     with pytest.raises(host_admission.Refused), host_admission.reserve(
             "held", "read-only", decision, agent="codex", disk_guard=lambda: False,
-            gate=submission.publishing()):
+            gate=submission.publishing("main")):
         pass
     assert locked == [True]
     assert isinstance(_submit("next", brief=b"next", refusal=_refusal()), queue.Queued)  # and released with it

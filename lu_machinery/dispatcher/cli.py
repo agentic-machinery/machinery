@@ -1323,6 +1323,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             takeover=takeover and not peer_takeover,
             origin=lambda: git.verification_origin(repo), model=args.model,
             account=getattr(args, f"{agent}_account", None),
+            awaited=frozenset() if submission is None or server is not None else submission.awaited(),
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
@@ -1376,6 +1377,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 raise ValueError(f"owned_path_overlap_refused: owned paths overlap live write tasks {', '.join(overlap)}")
         gate_fields.update(owned_path_overlap=overlap, owned_path_overlap_not_checked=not_checked)
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
+        if submission is not None:
+            submission.arrive(args, agent, placement_decision)
         host_admission.precheck(
             args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
         )
@@ -1819,7 +1822,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        gate = (queue.unclaimed(task_id) if submission is None or submission.request is None else submission.publishing())
+        gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
+                else submission.publishing(str(gate_fields["server"])))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         if submission is not None and submission.run_nonce is not None:
             queued["run_nonce"] = submission.run_nonce

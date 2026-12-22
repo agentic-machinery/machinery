@@ -8,6 +8,10 @@ fixes the task id and run nonce the task will have. One small detached process p
 command, brief and environment in memory only, and runs that same dispatch again until it is not refused for
 capacity. Placement and every admission check run again on each try.
 
+Order is reviews first, then oldest first, among the tickets that wait for the same capacity on the same server. A
+ticket held back by something else (a subscription, a release hold) keeps its place but holds back nobody. The last
+order check and the publication of the start are one step under the queue lock.
+
 One rule decides who speaks for a start. Its run is *answered* once the task record with its nonce has a supervisor
 PID or a final status. Until then the ticket stays, whatever else exists: a creation hold can still be discarded.
 A cancel before that point only marks the ticket: the try looks for the mark before it starts a supervisor, and the
@@ -28,7 +32,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -42,10 +46,17 @@ from lu_machinery.orchestration.task_record_store import task_state_lock
 TICKET_ENV = "LU_ADMISSION_TICKET"
 DIRECTORY = "admission-queue"
 # The limits another job's end can clear. One of them queues a start, unless a hard limit also stops it.
-_HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool", "write_workers", "test_slots"})
+_HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool", "write_workers", "test_slots",
+                          "queue_order"})
 # No other job's end clears these. ``host_reading``: the host's state cannot be read, so nobody knows that it is full.
 _HARD_LIMITS = frozenset({"disk", "release_pause", "host_reading"})
 _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_high"})
+# The peer's own state, not a mismatch with the job: the job can run there once this clears.
+_PEER_FOR_NOW = _PEER_FULL | {"pressure_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined",
+                              "queue_order"}
+# What writers and readers both need on main; a peer has no other room. A writer that waits only for a writer's slot
+# on main holds back no reader there.
+_SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool"})
 
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
@@ -69,8 +80,9 @@ class Queued(Exception):
         if self.again:
             return os.EX_TEMPFAIL
         task_id = self.ticket["task_id"]
-        print(f"dispatcher: {'already queued' if self.joined else 'queued'} (limit hit: {', '.join(self.ticket['limits'])}); "
-              f"{task_id} starts by itself when capacity frees; `dispatch cancel {task_id}` drops it", file=sys.stderr)
+        print(f"dispatcher: {'already queued' if self.joined else 'queued'} at position {view(self.ticket)['position']} "
+              f"(limit hit: {', '.join(self.ticket['limits'])}); {task_id} starts by itself when capacity frees; "
+              f"`dispatch cancel {task_id}` drops it", file=sys.stderr)
         print(task_id, self.ticket["run_nonce"], sep="\n")
         return 0
 
@@ -102,9 +114,14 @@ def _save(ticket: Ticket) -> None:
     placement._write_json(directory() / ticket["file"], ticket, root=tasks_dir())
 
 
+def _order(ticket: Ticket) -> tuple[bool, str]:
+    return not ticket["review"], ticket["queued_at"]
+
+
 def tickets() -> list[Ticket]:
+    """Every ticket, first in line first."""
     found = [_load(path) for path in directory().glob("*.json")]
-    return sorted((ticket for ticket in found if ticket is not None), key=lambda ticket: ticket["queued_at"])
+    return sorted((ticket for ticket in found if ticket is not None), key=_order)
 
 
 def _alive(ticket: Ticket) -> bool:
@@ -126,12 +143,28 @@ def _answered(record: Mapping[str, Any] | None) -> bool:
     return record is not None and (record.get("pid") is not None or record["status"] not in store.ACTIVE)
 
 
+def _ahead(ticket: Ticket, servers: Iterable[str]) -> list[Ticket]:
+    """The earlier tickets that wait for capacity this one would take on one of ``servers``."""
+    def same_capacity(other: Ticket) -> bool:
+        both = wanted.intersection(other["servers"])
+        if other["write"] and not ticket["write"] and _SHARED_LIMITS.isdisjoint(other["limits"]):
+            both.discard(placement.MAIN)
+        return bool(both)
+
+    wanted = set(servers)
+    return [other for other in tickets()
+            if other["file"] != ticket["file"] and _order(other) < _order(ticket) and other["host_full"]
+            and same_capacity(other)
+            and _own_record(other) is None and _alive(other)]  # with a record it has its capacity, or is over
+
+
 def view(ticket: Ticket) -> dict[str, Any]:
     """The ticket as ``status`` and ``wait`` show it."""
     return {
         **{name: ticket[name] for name in ("task_id", "run_nonce", "agent", "model", "mode", "repo", "server", "submitter",
                                            "brief_sha256", "queued_at", "limits", "tries", "cancelling")},
-        "status": "queued", "waiter_alive": _alive(ticket),
+        "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
+        "position": len(_ahead(ticket, ticket["servers"])) + 1,
     }
 
 
@@ -299,6 +332,7 @@ class Submission:
         self.brief = b""
         self.at_once = False  # refused instead of queued
         self.ticket: Ticket | None = None
+        self.passes_line = False  # forced, or the queue is off
         # Removed here, so no worker or nested dispatch inherits it.
         if own := os.environ.pop(TICKET_ENV, None):
             name, _, run_nonce = own.partition(":")
@@ -314,6 +348,7 @@ class Submission:
         """Name the job by what it resolves to. A repeat of a queued one joins it; one id cannot name two jobs."""
         from lu_machinery.dispatcher.ownership import TASK_ID_ENV
         from lu_machinery.dispatcher.providers.claude import model_id
+        from lu_machinery.orchestration import dispatch_admission
 
         self.brief = brief
         self.at_once = args.force_admission is not None or not enabled()
@@ -322,12 +357,16 @@ class Submission:
                  "pinned_head": (args.pinned_head or "").lower() or None}
         named = {**route, "model": model_id(args.model) or args.model}  # an alias is the model it runs
         key = store.digest(json.dumps([brief_sha256, named], sort_keys=True).encode())
+        server = getattr(args, "server", None)  # absent unless given
         self.request = self.ticket or {
             **route, "file": f"{key}.json", "task_id": task_id, "brief_sha256": brief_sha256,
-            "server": getattr(args, "server", None),  # absent unless given
+            "server": server, "servers": [server or placement.MAIN],
+            "write": args.mode in dispatch_admission.WRITE_CAPABLE_MODES,
+            "review": dispatch_admission.is_read_only_review(vars(args)),
             "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "queued_at": store.now(), "tries": 0,
             "cancelling": False, "refusal_reason": None, "never_started_reason": str(StartRefusal.CAPACITY),
         }
+        self.passes_line = args.force_admission is not None or not enabled()
         if self.ticket is not None:
             self._own()  # before this try could retire the record of its own ended run
         elif directory().is_dir():
@@ -351,14 +390,49 @@ class Submission:
         if held is None or held["cancelling"] or _own_record(held) is not None:
             raise ValueError(_GONE)
 
+    def awaited(self) -> frozenset[str]:
+        """The peers an earlier start waits for: automatic placement passes them over."""
+        if self.request is None or self.passes_line:
+            return frozenset()
+        servers = {server for ticket in tickets() for server in ticket["servers"]}
+        return frozenset(server for server in servers if _ahead(self.request, [server]))
+
+    def arrive(self, args: argparse.Namespace, agent: str, decision: placement.Decision | None) -> None:
+        """Once the server is known: refuse a start that would pass earlier ones before its costly checks."""
+        from lu_machinery.dispatcher import host_admission
+
+        if self.request is None:
+            return
+        target = placement.MAIN if decision is None else decision.server
+        if decision is not None and self.request["server"] is None:
+            self.request["servers"] = sorted({placement.MAIN, target, *decision.scores, *(
+                name for name, code in decision.refused.items() if code in _PEER_FOR_NOW)})
+        self._in_order(target)
+        # The early check that follows looks at the host for writers only; a waiting reader comes back every pause.
+        if self.ticket is not None and target == placement.MAIN and not self.request["write"]:
+            now = host_admission.evaluate(args.mode, sweep=False, disk_guard=False, agent=agent, model=args.model,
+                                          record_shadow=False)
+            if not now.admitted:
+                host_admission.report(now)
+
+    def _in_order(self, target: str) -> None:
+        from lu_machinery.dispatcher import host_admission
+
+        if not self.passes_line and (ahead := _ahead(cast("Ticket", self.request), [target])):
+            raise host_admission.Refused(
+                f"❌ dispatch admission deferred: limit hit: queue_order; {len(ahead)} earlier start(s) wait for the same "
+                "capacity", 3, admission_record={"admitted": False, "limits_hit": ["queue_order"]},
+                refusal_reason=store.RefusalReason.HOST_CAPACITY)
+
     @contextlib.contextmanager
-    def publishing(self) -> Iterator[None]:
+    def publishing(self, target: str) -> Iterator[None]:
         """Around the publication of the start: no job may queue, join or be cancelled between check and start."""
         with _locked():
             if self.ticket is None:
                 self._join(cast("Ticket", self.request))
             else:
                 self._own()
+            self._in_order(target)
             yield
 
     def launching(self) -> None:
@@ -378,14 +452,15 @@ class Submission:
         limits = _limits(exc) or [str(reason or bucket)]
         if self.ticket is None:
             try:
-                ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits})
+                ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "host_full": True})
             except (OSError, RuntimeError, ValueError) as failure:
                 print(f"dispatcher: could not queue this start: {type(failure).__name__}", file=sys.stderr)
                 return False
             raise Queued(ticket) from None
         with _locked():
             if (held := _held(self.ticket)) is not None:
-                _save({**held, "limits": limits, "tries": held["tries"] + 1, "never_started_reason": str(bucket),
+                _save({**held, "limits": limits, "host_full": full, "servers": self.ticket["servers"],
+                       "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
         if full or (reason is not None and reason.retryable and "host_reading" not in limits):
@@ -454,6 +529,8 @@ def main(argv: Sequence[str]) -> int:
             return 0
         if ticket["cancelling"]:
             break
+        if all(_ahead(ticket, [server]) for server in ticket["servers"]):
+            continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
         if tried.returncode != os.EX_TEMPFAIL:
             error = (tried.stderr.decode(errors="replace").strip().splitlines() or [error])[-1]
