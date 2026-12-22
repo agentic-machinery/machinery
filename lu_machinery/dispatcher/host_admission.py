@@ -337,7 +337,7 @@ def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
     requires_sources: bool = False, origin: Callable[[], str] | None = None, model: str | None = None,
-    account: str | None = None,
+    account: str | None = None, awaited: frozenset[str] = frozenset(),
 ) -> tuple[placement.Decision | None, tuple[int, frozenset[str]]]:
     """Resolve placement before admission. An explicit peer request cannot become a main run.
 
@@ -411,7 +411,7 @@ def plan_placement(
     decision = placement.place(
         config.settings, task_class=task_class, snapshots=lambda: snapshots,
         quarantined=index.quarantined, now=time.monotonic(), server=server, requires_sources=requires_sources,
-        origin=repository, model=model, account=account,
+        origin=repository, model=model, account=account, awaited=awaited,
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,

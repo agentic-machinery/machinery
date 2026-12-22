@@ -52,7 +52,7 @@ def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | Non
             diagnostic = getattr(refusal_exc, "refusal_reason", None)
             if not isinstance(diagnostic, store.RefusalReason):
                 diagnostic = refusal_reason
-            if submission is not None and submission.refused(refusal_exc, reason, diagnostic):
+            if submission is not None and submission.refused(refusal_exc, reason, diagnostic, hold):
                 raise
             try:
                 store.record_admission_refusal(

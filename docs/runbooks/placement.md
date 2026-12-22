@@ -196,10 +196,10 @@ prints the usual two lines (task id and run nonce) on stdout and its place on st
 dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself when capacity frees; `dispatch cancel <task-id>` drops it
 ```
 
-- **What waits:** a refusal for load, host memory, memory pressure, the worker memory pool, the write-worker cap,
-  test slots or a release hold, and a pinned peer without room. Every refusal names its limits after `limit hit:` and in the
+- **What waits:** a refusal for load, host memory, memory pressure, the worker memory pool, the write-worker cap or
+  test slots, also when a subscription limit is hit at the same time, and a pinned peer without room. Every refusal names its limits after `limit hit:` and in the
   `limits_hit` field of its admission record.
-- **What does not:** disk pressure, a subscription limit, a release pause and every other refusal end the command as
+- **What does not:** disk pressure, a release pause, a subscription limit or a release hold alone, and every other refusal end the command as
   before. So do dry runs, orchestrator turns, relayed or in-process calls and a start with `--expected-head` (the
   release-pause resume), whose callers retry by their own rules.
 - **Same job twice:** the key is the brief's SHA-256 with the agent, model, mode, repository, PR, branch and pinned
@@ -209,15 +209,19 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   waits for a server it needs itself (`limit hit: queue_order`); a job that can run only on main does not hold back
   one that a peer has room for. A job that then meets a subscription limit or a release pause keeps its place without holding the others back.
 - **Where it runs:** placement runs again on every try, so a queued start goes to any server that has room by then.
+  It passes over a server that an earlier start waits for.
 - **Following it:** `dispatch status`, `wait` and `cancel` accept the task id while it is queued. The Monitor's
   Fleet page and the `queued` field of `/api/delegate/active` list position, age and limit, for local reads only.
+- **Cancelling late:** while the worktree is being made, `cancel` marks the ticket and the start ends before its worker
+  runs. Its record is then `failed` with "cancelled while queued", because the tree still needs its cleanup.
 - **At once or not at all:** `--no-queue` and `--force-admission` refuse instead of waiting, also while the same job is
   queued: cancel that one first. `--no-queue` still respects the order. Account watch uses it, because its start is
   worthless after the allowance resets.
 
 One small process per queued start holds the command, brief and environment in memory; the ticket in
 `admission-queue/` under the task store holds neither the brief nor any environment value. The process tries again
-every `min_meter_launch_interval_s` seconds (`admission_limits.json`). If a reboot or a kill ends it, the next submission
+every `min_meter_launch_interval_s` seconds, or `max_sample_age_s` of memory pressure if that is longer
+(`admission_limits.json`). If a reboot or a kill ends it, the next submission
 of any job, or a `status` or `wait` for that task, records the start as failed with `queue_waiter_lost`; dispatch it again. While the task store cannot be written, the
 ticket stays and the next look tries again.
 A start queued by an orchestrator turn that ends first is recorded as failed with `orchestrator_parent_not_running`.

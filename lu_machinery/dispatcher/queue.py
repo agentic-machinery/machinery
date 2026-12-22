@@ -41,9 +41,14 @@ TICKET_ENV = "LU_ADMISSION_TICKET"
 DIRECTORY = "admission-queue"
 _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_high", "pressure_unknown"})
 # The peer's own state, not a mismatch with the job: the job can run there once this clears.
-_PEER_FOR_NOW = _PEER_FULL | {"snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined"}
+_PEER_FOR_NOW = _PEER_FULL | {"snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined", "queue_order"}
+# The limits another job's end can clear. One of them queues a start, unless a hard limit also stops it.
+_HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool", "write_workers", "test_slots",
+                          "queue_order"})
+_HARD_LIMITS = frozenset({"disk", "release_pause"})
 
 _GONE = "queue_ticket_gone: this queued start was cancelled"
+_CANCELLED = "cancelled while queued for host capacity"
 
 Ticket = dict[str, Any]
 
@@ -116,12 +121,12 @@ def tickets(root: Path | None = None) -> list[Ticket]:
     return sorted((ticket for ticket in found if ticket is not None), key=_order)
 
 
-def _ahead(ticket: Ticket, servers: Iterable[str], line: list[Ticket] | None = None) -> list[Ticket]:
-    """The waiting tickets that take capacity on one of ``servers`` before this one."""
-    wanted = set(servers)
+def _ahead(ticket: Ticket, servers: Iterable[str] | None = None, line: list[Ticket] | None = None) -> list[Ticket]:
+    """The waiting tickets that take capacity on one of ``servers`` (None: on any server) before this one."""
+    wanted = None if servers is None else set(servers)
     return [other for other in (tickets() if line is None else line)
             if other["file"] != ticket["file"] and _order(other) < _order(ticket) and other["write"] == ticket["write"]
-            and other["host_full"] and wanted.intersection(other["servers"]) and _alive(other)]
+            and other["host_full"] and (wanted is None or wanted.intersection(other["servers"])) and _alive(other)]
 
 
 def view(ticket: Ticket, line: list[Ticket] | None = None) -> dict[str, Any]:
@@ -132,6 +137,7 @@ def view(ticket: Ticket, line: list[Ticket] | None = None) -> dict[str, Any]:
         "status": "queued", "priority": "review" if ticket["review"] else "ordinary",
         "position": len(_ahead(ticket, ticket["servers"], line)) + 1,
         "age_s": max(0, int(time.time() - ticket["order"] / 1e9)), "waiter_alive": _alive(ticket),
+        "cancelling": ticket.get("cancelling", False),
     }
 
 
@@ -149,13 +155,11 @@ def _started(ticket: Ticket) -> bool:
 def _settle(ticket: Ticket, status: str, error: str) -> None:
     """End a ticket: its own record exists, or this writes the one its submitter waits for. Under the queue lock.
 
-    A failed write keeps the ticket, so the submitter still finds it and the next look at the queue tries again.
+    Any failure to read, move or write a record keeps the ticket, so the submitter still finds it and the next look at
+    the queue tries again.
     """
-    try:
-        if not _started(ticket):  # else it started, or its launch failed: that record is the answer
-            _record_unstarted(ticket, status, error)
-    except ValueError as exc:  # another run took the id for good: no record can ever be written under it
-        logging.getLogger(__name__).warning("queued start %s dropped: %s", ticket["task_id"], type(exc).__name__)
+    if not _started(ticket):  # else it started, or its launch failed: that record is the answer
+        _record_unstarted(ticket, status, error)
     (directory() / ticket["file"]).unlink(missing_ok=True)
 
 
@@ -190,7 +194,7 @@ def _sweep() -> list[Ticket]:
             continue
         try:
             _settle(ticket, "failed", "queue_waiter_lost: the process that held this queued start is gone; dispatch it again")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             logging.getLogger(__name__).warning("queued start %s not settled: %s", ticket["task_id"], type(exc).__name__)
     return live
 
@@ -218,20 +222,32 @@ def cancel(task_id: str, run_nonce: str | None = None) -> dict[str, Any] | None:
         return None
     with _locked():
         ticket = _find(task_id, run_nonce)
-        if ticket is None or _started(ticket):  # started: its process ends the ticket, whatever becomes of the start
+        if ticket is None or ticket.get("launching"):  # from here on it is a task with a worker to stop
             return None
-        _settle(ticket, "cancelled", "cancelled while queued for host capacity")
+        if starting := _started(ticket):  # its tree is being made: that try looks before it starts a worker
+            _save({**ticket, "cancelling": True})
+        else:
+            _settle(ticket, "cancelled", _CANCELLED)
+    if starting:
+        from lu_machinery.dispatcher import worker
+
+        return worker.wait(task_id, ticket["run_nonce"], timeout=10, poll_interval=0.05)[0]
     record = store.read(task_id, ticket["run_nonce"])
     return record if record is not None and record["status"] == "cancelled" else None
 
 
-def _host_full(exc: BaseException, reason: store.RefusalReason | None) -> bool:
-    from lu_machinery.dispatcher import host_admission
-
+def _limits(exc: BaseException) -> list[str]:
+    """The limits a refusal names: the admission decision's, or a placement refusal's own code."""
     if isinstance(exc, placement.PlacementError):
-        return exc.code == "placement_server_ineligible" and str(exc).rpartition(": ")[2] in _PEER_FULL
-    return isinstance(exc, host_admission.Refused) and reason in (
-        store.RefusalReason.HOST_CAPACITY, store.RefusalReason.HOST_PREFLIGHT)
+        return [str(exc).rpartition(": ")[2]]
+    return list((getattr(exc, "admission_record", None) or {}).get("limits_hit") or ())
+
+
+def _host_full(exc: BaseException) -> bool:
+    limits = _limits(exc)
+    if isinstance(exc, placement.PlacementError):
+        return exc.code == "placement_server_ineligible" and _PEER_FULL.issuperset(limits)
+    return bool(_HOST_LIMITS.intersection(limits)) and not _HARD_LIMITS.intersection(limits)
 
 
 class Submission:
@@ -241,6 +257,7 @@ class Submission:
         self.argv = list(argv)
         self.request: Ticket | None = None  # None: this dispatch never waits
         self.brief = b""
+        self.forced = False  # passes the line
         self.at_once = False  # forced, or --no-queue: refused instead of queued
         self.ticket: Ticket | None = None
         # Removed here, so no worker or nested dispatch inherits it.
@@ -261,7 +278,8 @@ class Submission:
         from lu_machinery.orchestration import dispatch_admission
 
         self.brief = brief
-        self.at_once = args.force_admission is not None or getattr(args, "no_queue", False)  # absent unless given
+        self.forced = args.force_admission is not None
+        self.at_once = self.forced or getattr(args, "no_queue", False)  # absent unless given
         brief_sha256 = store.digest(brief)
         route = {"agent": agent, "model": args.model, "mode": args.mode, "repo": repo, "pr": args.pr, "branch": args.branch,
                  "pinned_head": (args.pinned_head or "").lower() or None}
@@ -289,10 +307,29 @@ class Submission:
             if ticket["task_id"] == request["task_id"]:
                 raise ValueError("task id already queued for another job; choose a new task id")
 
+    def awaited(self) -> frozenset[str]:
+        """The servers an earlier start waits for: automatic placement passes them over."""
+        if self.request is None or self.forced:
+            return frozenset()
+        return frozenset(server for other in _ahead(self.request) for server in other["servers"])
+
+    def _own(self) -> None:
+        """Refuse a try whose run already ended, also when its record has been moved aside since."""
+        if self.ticket is not None and (_started(self.ticket) or _held(self.ticket) is None):
+            raise ValueError(_GONE)
+
+    def _amend(self, **changes: Any) -> Ticket:
+        """Change this run's ticket, keeping what others wrote to it. Under the queue lock; nothing once it ended."""
+        ticket = _held(cast("Ticket", self.ticket))
+        if ticket is not None:
+            ticket.update(changes)
+            _save(ticket)
+        return ticket or {}
+
     def _in_order(self, args: argparse.Namespace, target: str) -> None:
         from lu_machinery.dispatcher import host_admission
 
-        if args.force_admission is None and (ahead := _ahead(cast("Ticket", self.request), [target])):
+        if not self.forced and (ahead := _ahead(cast("Ticket", self.request), [target])):
             raise host_admission.Refused(
                 f"❌ dispatch admission deferred for a {args.mode} worker: limit hit: queue_order; "
                 f"{len(ahead)} earlier start(s) wait for the same capacity", 3,
@@ -302,19 +339,19 @@ class Submission:
     def arrive(self, args: argparse.Namespace, agent: str, decision: placement.Decision | None) -> None:
         """Refuse a start that would pass earlier ones, and a retry the host still cannot take, before costly checks."""
         from lu_machinery.dispatcher import host_admission
+        from lu_machinery.orchestration.dispatch_admission import load_thresholds
 
         if self.request is None:
             return
-        # Its run was already ended (this try outlived its waiting process): do not retire that record and start after
-        # all. A run that ends later refuses this start by its record.
-        if self.ticket is not None and (_started(self.ticket) or _held(self.ticket) is None):
-            raise ValueError(_GONE)
+        self._own()  # before this try could retire the record of its own ended run
         target = placement.MAIN if decision is None else decision.server
         if decision is not None and self.request["server"] is None:
             self.request["servers"] = sorted({placement.MAIN, target, *decision.scores, *(
                 name for name, code in decision.refused.items() if code in _PEER_FOR_NOW)})
         self._in_order(args, target)
-        if self.ticket is not None and target == placement.MAIN:
+        # With the write scaler on, only the full check samples the host, and that sample is what raises the limit.
+        if (self.ticket is not None and target == placement.MAIN
+                and not (self.request["write"] and load_thresholds().write_scaler is not None)):
             now = host_admission.evaluate(args.mode, sweep=False, disk_guard=False, agent=agent, model=args.model,
                                           record_shadow=False)
             if not now.admitted:
@@ -329,21 +366,31 @@ class Submission:
         with _locked():
             if self.ticket is None:
                 self._join(self.request)
+            self._own()
             self._in_order(args, target)
             yield
             if self.ticket is not None and _started(self.ticket):  # it has its capacity: hold nobody back
-                self.ticket["host_full"] = False
-                _save(self.ticket)
+                self._amend(host_full=False)
 
-    def refused(self, exc: BaseException, bucket: StartRefusal, reason: store.RefusalReason | None) -> bool:
+    def launching(self) -> None:
+        """The last look before a worker starts: a cancel seen here still stops it, and a later one finds a worker."""
+        if self.ticket is None:
+            return
+        with _locked():
+            if self._amend(launching=True).get("cancelling"):
+                self._amend(launching=False)
+                raise ValueError(_CANCELLED)
+
+    def refused(self, exc: BaseException, bucket: StartRefusal, reason: store.RefusalReason | None,
+                hold: Mapping[str, Any] | None = None) -> bool:
         """Turn a capacity refusal into a wait (raises ``Queued``). True: the ticket keeps this final refusal."""
-        full = _host_full(exc, reason)
+        if (self.ticket is not None and hold is not None and _started(self.ticket)
+                and store.worktree_may_exist((store.read(self.ticket["task_id"], missing_ok=True) or {}).get("worktree_path"))):
+            return False  # it left a tree: the ordinary refusal ends that record, which then answers for the start
+        full = _host_full(exc)
         if self.ticket is None and (self.request is None or self.at_once or not full):
             return False
-        if isinstance(exc, placement.PlacementError):  # its own code, not the phase it was raised in
-            limits = [str(exc).rpartition(": ")[2]]
-        else:
-            limits = (getattr(exc, "admission_record", None) or {}).get("limits_hit") or [str(reason or bucket)]
+        limits = _limits(exc) or [str(reason or bucket)]
         if self.ticket is None:
             try:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "host_full": True})
@@ -351,11 +398,9 @@ class Submission:
                 print(f"dispatcher: could not queue this start: {type(failure).__name__}", file=sys.stderr)
                 return False
             raise Queued(ticket) from None
-        self.ticket.update(limits=limits, host_full=full, tries=self.ticket["tries"] + 1,
-                           never_started_reason=str(bucket), refusal_reason=None if reason is None else str(reason))
         with _locked():
-            if _held(self.ticket) is not None:  # else cancelled during this try
-                _save(self.ticket)
+            self._amend(limits=limits, host_full=full, tries=self.ticket["tries"] + 1, servers=self.ticket["servers"],
+                        never_started_reason=str(bucket), refusal_reason=None if reason is None else str(reason))
         if full or (reason is not None and reason.retryable):
             raise Queued(self.ticket, again=True) from None
         return True
@@ -408,12 +453,15 @@ def main(argv: Sequence[str]) -> int:
         _pause()
         if (ticket := _load(directory() / name, run_nonce)) is None:
             return 0
+        if ticket.get("cancelling"):  # its last try ended without a worker
+            tried = None
+            break
         if all(_ahead(ticket, [server]) for server in ticket["servers"]):
             continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
         if tried.returncode != os.EX_TEMPFAIL:
             break
-    lines = tried.stderr.decode(errors="replace").strip().splitlines()
+    lines = [] if tried is None else tried.stderr.decode(errors="replace").strip().splitlines()
     tries = ticket["tries"]
     while (ticket := _load(directory() / name, run_nonce)) is not None:
         if ticket["tries"] == tries:  # ended outside the recorded refusals: not the capacity it waited for
@@ -421,8 +469,14 @@ def main(argv: Sequence[str]) -> int:
         try:
             with _locked():
                 if _held(ticket) is not None:
-                    _settle(ticket, "failed", lines[-1] if lines else f"queued dispatch exited {tried.returncode}")
-        except OSError:  # the store cannot be written now; the answer is kept until it can
+                    if ticket.get("cancelling"):
+                        _settle(ticket, "cancelled", _CANCELLED)
+                    else:
+                        _settle(ticket, "failed", lines[-1] if lines else "queued dispatch ended without an answer")
+        except (OSError, ValueError):  # no record can be written now: keep the answer until one can, in nobody's way
+            with contextlib.suppress(OSError), _locked():
+                if _held(ticket) is not None:
+                    _save({**ticket, "host_full": False})
             _pause()
     return 0
 
