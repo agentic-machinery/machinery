@@ -147,7 +147,9 @@ class PlacementSettings:
     max_result_files: int = 256
     import_seconds: float = 600.0
     unreachable_grace_s: float = 120.0
-    retry_interval_s: float = 1.0
+    # Between two checks of a running launch: each check starts a process on the server that answers it (#3233).
+    retry_interval_s: float = 15.0  # not-a-parameter: a documented default; the placement settings file sets it
+    stop_check_interval_s: float = 1.0  # between two checks once a stop or a cancel is under way
     seal_max_bytes: int = 256 * 1024
     control_doc_bytes: int = 1024 * 1024  # each receipt, artifact manifest or deferred delivery before decode
     # ssh asks a silent server for a sign of life after each interval and ends the call once this many stay unanswered:
@@ -2336,6 +2338,8 @@ class RemoteChild:
         while True:
             if self.returncode is not None:
                 return self.returncode
+            if self._stop_since is None and self.run.cancel_marked():
+                self._stopping()
             now = clock.now()
             if end is not None and self._next_wait_check > end:
                 if end > now:
@@ -2348,12 +2352,16 @@ class RemoteChild:
             code = self.poll()
             if code is not None:
                 return code
-            self._next_wait_check = clock.now() + self.run.settings.retry_interval_s
+            interval = self.run.settings.retry_interval_s
+            if self._stop_since is not None:
+                interval = min(interval, self.run.settings.stop_check_interval_s)
+            self._next_wait_check = clock.now() + interval
 
     def _stopping(self) -> None:
-        """Start the stop deadline once: at this child's own stop, or the first time it reads the cancel mark."""
+        """Start the stop deadline once: at this child's own stop, or the first time it reads the cancel mark.
+        The next check is then due at once, not one ``retry_interval_s`` after the last."""
         if self._stop_since is None:
-            self._stop_since = self.run.clock.now()
+            self._stop_since = self._next_wait_check = self.run.clock.now()
 
     def _stop_overdue(self) -> bool:
         """Quiet must follow a stop within ``unreachable_grace_s``; the deadline spans every ``wait`` call."""

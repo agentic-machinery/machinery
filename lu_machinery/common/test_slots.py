@@ -1446,11 +1446,29 @@ def verified_claims(pool: Path, locked: set[int]) -> dict[str, tuple[int, int]]:
     return claims if seen == locked else {}
 
 
+def _pays_from_its_own_cap(env: Mapping[str, str]) -> bool:
+    """Whether this run's memory counts against a placed worker's own cap instead of the shared slice.
+
+    A placed worker (``lu-hand-*``) runs beside the slice under a finite ``memory.max``, and
+    :func:`cgroup_slot_cap` already fits the run inside it. An explicitly configured slice keeps its accounting.
+    """
+    if env.get("LU_SLICE_CGROUP", "").strip():
+        return False
+    directory = _own_cgroup_dir(env=env)
+    if (directory is None or not any(part.startswith("lu-hand-") for part in directory.parts)
+            or directory.is_relative_to(_memory["pool_cgroup"](env))):
+        return False
+    try:
+        return (directory / "memory.max").read_text(encoding="ascii").strip().isdigit()
+    except (OSError, UnicodeError):
+        return False
+
+
 def memory_available(pool: Path, env: Mapping[str, str], size: int, count: int) -> bool:
     if not _memory["managed"](pool, env):
         return True
     total = len(locked_slots(pool, size)) + count
-    return total <= size and bool(_memory["fits"](pool, env, size, total))
+    return total <= size and (_pays_from_its_own_cap(env) or bool(_memory["fits"](pool, env, size, total)))
 
 
 def _take_slots(pool: Path, count: int, size: int) -> list[tuple[int, int]] | None:

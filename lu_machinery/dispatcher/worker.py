@@ -60,6 +60,7 @@ from lu_machinery.dispatcher import (
     placement,
     pool_selector,
     providers,
+    queue,
     runtime_context,
     scratch,
     store,
@@ -2957,10 +2958,17 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     supervisor's own is this task's (TRACETEL-1128 Slice 3). A record with no trace identity gets none.
     On a bound host the root settings are validated and canonicalized (``environment.canonical_host_roots``,
     #2067): the supervisor imports product hooks, and a genuine conflict refuses this launch.
+    A placed worker's launch variables name its own run and private task view. A task it dispatches here is not that
+    run, and with the new task's ID the host binding refuses the view (#3193), so on a bound host they end at this
+    boundary. Without a binding the view is this process's task store too, so the supervisor keeps it.
     """
+    from lu_machinery.common.repo_root import configured_host_state_root
     from lu_machinery.telemetry import emit
 
     env = canonical_host_roots({name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV})
+    if env.get("LU_PLACED_LAUNCH") and configured_host_state_root(env) is not None:
+        for name in ("LU_PLACED_LAUNCH", ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):
+            env.pop(name, None)
     if emit.trace_of(record) is not None:
         env[emit.TRACEPARENT_ENV] = emit.traceparent(record)
     return env
@@ -3908,6 +3916,9 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
     stdout_path, stderr_path = store.name_stream_logs(record, path)
     try:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+        if queue.cancelled(spec.task_id, str(record.get("run_nonce"))):
+            cancel_requested = True  # only ever set: a signal may set it during the look
+        checkpoint()
         try:
             git.pin_settlement_registry()
         except (OSError, ValueError) as exc:
@@ -4868,7 +4879,10 @@ def _direct_child_reply(record: dict, caller: str, parent_id: str, nonce: str | 
     this exact run as adopted. The reply is the exact result bytes, which must hash to the record's
     ``result_sha256``: a missing digest refuses.
     """
-    holder = _read_status_record(caller)
+    try:
+        holder = ownership.placed_parent(caller) or _read_status_record(caller)
+    except ValueError:
+        holder = None  # a placed caller's run is main's to confirm
     adopted = ordinary and holder is not None and {
         "task_id": record.get("task_id"), "run_nonce": record.get("run_nonce"),
     } in (holder.get(lineage.ADOPTED_CHILDREN_KEY) or [])
@@ -4944,9 +4958,14 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
     inside = bool(os.environ.get(write_boundary.BROKER_ENV))
     seen: dict | None = None
     while True:
-        current = store.read_for_wait(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
-        record = seen = _read_only(current) if inside else _observe(current)
-        if record["status"] not in store.ACTIVE:
+        # A start waiting for host capacity has no record that speaks for it yet (#2996).
+        queued = queue.find(task_id, nonce) if seen is None else None
+        if queued is not None:
+            record = queued
+        else:
+            current = store.read_for_wait(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
+            record = seen = _read_only(current) if inside else _observe(current)
+        if queued is None and record["status"] not in store.ACTIVE:
             if record.get("schema_version") == 2 and not inside:
                 # Crash recovery settles a terminal task under this lock; report it only after that ends.
                 with store.task_state_lock(store.record_path(task_id)):

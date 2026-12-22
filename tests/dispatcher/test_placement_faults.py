@@ -14,6 +14,7 @@ import os
 import stat
 import subprocess
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -215,8 +216,6 @@ def test_peer_refuses_lost_tunnel_or_unbound_product_before_provider_setup(
     launch, tmp_path, monkeypatch, mode, healthy, reason,
 ):
     """A queued task needs a fresh probe and trusted tool policy. The task clone cannot supply that policy."""
-    from dataclasses import replace
-
     from lu_machinery.dispatcher import hands_serve, worker
     from tests.dispatcher.conftest import CURRENT_SOL
 
@@ -1993,13 +1992,69 @@ def test_s2_census_a_run_settled_outside_commit_keeps_no_private_staging(world: 
 # ---------------------------------------------- redesign (#2222): one locked settle-and-discard path, r3 findings
 
 
+def _watch(child: pl.RemoteChild, clock: FakeClock, until: float) -> int | None:
+    """``watchdog.communicate``'s wait: short timeouts, so a cancel is read between them."""
+    while clock.t < until:
+        try:
+            return child.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            continue
+    return None
+
+
+def _default_pace(world: World) -> pl.PlacementSettings:
+    """The world's run on the default intervals and grace (every other setting stays the fixture's)."""
+    default = pl.PlacementSettings()
+    world.settings = world.run.settings = replace(
+        world.settings, retry_interval_s=default.retry_interval_s, stop_check_interval_s=default.stop_check_interval_s,
+        unreachable_grace_s=default.unreachable_grace_s)
+    return world.settings
+
+
+def test_default_interval_checks_rarely_and_still_sees_a_finished_run(world: World, clock: FakeClock) -> None:
+    """#3233 (defect class: a check a second costs the peer more CPU than the worker, or a rarer one misses the end):
+    a running launch is checked once per 15 seconds, and one that ends is imported within that time."""
+    assert _default_pace(world).retry_interval_s == 15.0
+    world.provider = pl.FakeProvider(outputs(), linger=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    assert _watch(child, clock, clock.t + 150) is None
+    assert 10 <= world.hands.count("check") <= 11
+    world.hands.stop(world.h, linger=True)  # the unit ends by itself: no stop of main's
+    ended = clock.t
+    assert _watch(child, clock, ended + 60) == 0
+    assert clock.t - ended <= 15.0 + 0.1
+
+
+@pytest.mark.parametrize("stop", ["cancel", "terminate", "linger"])
+def test_a_stop_or_cancel_is_not_paced_by_the_check_interval(world: World, clock: FakeClock, stop: str) -> None:
+    """#3233 (defect class: a longer check interval also delays what follows a stop): right after a check that found
+    the unit running, a stop or cancel is confirmed within a second, not at the next 15-second check."""
+    _default_pace(world)
+    world.provider = pl.FakeProvider(outputs(), linger=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    assert _watch(child, clock, clock.t + 0.5) is None and world.hands.count("check") == 1
+    began = clock.t
+    if stop == "cancel":
+        world.run.cancel("client-1")
+    else:
+        child.terminate() if stop == "terminate" else child.end_lingering()
+    assert _watch(child, clock, began + 60) == (0 if stop == "linger" else -15)
+    assert clock.t - began <= 1.0
+
+
+@pytest.mark.parametrize("pace", ["fixture", "default"])
 @pytest.mark.parametrize("stop", ["cancel", "terminate", "linger", "short_waits"])
 def test_w_f15_a_stopped_unit_that_never_quiesces_ends_the_wait_within_the_grace(
-        world: World, clock: FakeClock, stop: str) -> None:
+        world: World, clock: FakeClock, stop: str, pace: str) -> None:
     """r3 F15 (defect class: a stop was answered but its effect never shows, so the wait polls forever): a unit
     whose cgroup a double-forked child holds after a cancel, a fenced terminate or a linger stop must end the wait
     once ``unreachable_grace_s`` passes since the stop (across short ``wait`` calls too), settled through the one
-    exit, with the charge kept and the server quarantined until an operator decides."""
+    exit, with the charge kept and the server quarantined until an operator decides. The default check interval
+    does not move that deadline (#3233)."""
+    if pace == "default":
+        _default_pace(world)
     world.provider = pl.FakeProvider(outputs(), linger=True, hold_cgroup=True)
     world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
     child = world.run.start(1, "inputs")
@@ -2484,7 +2539,6 @@ def test_r1_f1_a_fenced_terminate_records_its_quiet_launch_so_a_later_cancel_set
 ])
 def test_peer_short_rules_recheck_effective_request_before_provider_setup(launch, tmp_path, field, value, code):
     """Missing or conflicting wire evidence must fail before peer state or a provider invocation."""
-    from dataclasses import replace
 
     from lu_machinery.dispatcher import worker
     from lu_machinery.lib import rules_core

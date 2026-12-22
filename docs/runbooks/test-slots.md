@@ -117,6 +117,10 @@ Only the FIFO head tries for it. It keeps its position until both resources fit,
 it cancels, or the existing wait limit expires. The managed pool accepts at most
 eight slots.
 
+A placed worker (`lu-hand-*` unit) runs beside the shared slice under its own finite `memory.max`.
+Its test runs need no memory from the slice, so they take any free slot, activated or not. The clamp
+to the worker's own cap still applies. A configured `LU_SLICE_CGROUP` keeps the slice accounting.
+
 Dispatch takes the admission lock and then `pool.lock` through publication of
 each local worker hold. Under both locks it updates the private `memory.v1`
 file **in place** before creating the hold. A crash between those writes can
