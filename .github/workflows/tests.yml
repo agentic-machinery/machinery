@@ -114,11 +114,21 @@ jobs:
 
       # Before the shards start: an oversized PR is told to split first. It fails here
       # only when lu_machinery/config/review_size_budget.yaml says `mode: block`.
+      # Code and budget come from the base commit, like the selector below: no PR code
+      # runs before it, and a PR cannot raise its own budget. -P keeps the checkout off sys.path.
       - name: Check the pull request size
         env:
-          PYTHONPATH: ${{ github.workspace }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          "$RUNNER_TEMP/test-venv/bin/python" -m lu_machinery.ci.pr_size_warning \
+          set -euo pipefail
+          base_tree="$RUNNER_TEMP/base-size-check"
+          mkdir "$base_tree"
+          git archive --format=tar "$BASE_SHA" -- lu_machinery | tar -x -C "$base_tree"
+          if [ ! -f "$base_tree/lu_machinery/config/review_size_budget.yaml" ]; then
+            echo "::notice title=PR size::The base commit has no size budget yet; not measured."
+            exit 0
+          fi
+          PYTHONPATH="$base_tree" "$RUNNER_TEMP/test-venv/bin/python" -P -m lu_machinery.ci.pr_size_warning \
             --repo "$GITHUB_WORKSPACE" --enforce
 
       - name: Select pull request tests

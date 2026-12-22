@@ -164,7 +164,8 @@ see [`secret-scanning.md`](secret-scanning.md).
 
 In machinery, `Plan PR pytest shards` measures each pull request before it plans the shards. The budget, the
 mode and the paths that never count are in `lu_machinery/config/review_size_budget.yaml`: code counts;
-learner content, data, lockfiles and generated files do not. Test lines are reported beside the budget.
+learner content, data, lockfiles and generated files do not. Test lines are reported beside the budget. CI uses the tool and the budget
+of the base commit, so a pull request cannot change its own limit.
 
 - Above `warn_code_lines` it reports `Split this PR` as an annotation. With `mode: block` it also fails
   the job above `block_code_lines`.

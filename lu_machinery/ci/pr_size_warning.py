@@ -205,7 +205,8 @@ def emit(result: dict, summary: Path | None, *, failed: bool) -> None:
                 stream.write("\n".join(lines) + "\n")
         except OSError:
             result["diagnostics"].append("job summary unavailable")
-    print(json.dumps(result, sort_keys=True, ensure_ascii=True))
+    # Paths are contributor-controlled, and the runner scans the whole line for legacy "##[" commands.
+    print(json.dumps(result, sort_keys=True, ensure_ascii=True).replace("#", "\\u0023"))
     level = "error" if failed else "warning" if result["over_warn"] or result["status"] != "measured" else "notice"
     print(f"::{level} title=PR size::{text}")
 

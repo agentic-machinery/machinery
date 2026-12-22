@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -95,9 +96,51 @@ def test_unmeasured_pr_never_passes_an_enforcing_check(mode, failed) -> None:
     assert pr_size_warning.blocks(unmeasured) is failed
 
 
-def test_pr_ci_enforces_the_budget_before_it_plans_shards() -> None:
-    """Defect: setting `mode: block` changes nothing because PR CI does not enforce it."""
+def test_a_path_cannot_inject_a_runner_command(change, monkeypatch, capsys) -> None:
+    """Defect: a file name holding a legacy `##[` command suppresses or forges the PR's annotations."""
+    name = "a##[stop-commands]x.py"
+    repo, base, head = change({name: 1})
+    monkeypatch.setattr(sys, "argv", ["pr_size_warning", "--repo", str(repo), "--base", base, "--head", head])
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    assert pr_size_warning.main() == 0
+    record = capsys.readouterr().out.splitlines()[0]
+    assert "##[" not in record
+    assert [row["path"] for row in json.loads(record)["files"]] == [name]
+
+
+@pytest.mark.parametrize(("base_has_budget", "expected"), [(True, "base --enforce"), (False, "not measured")])
+def test_pr_ci_enforces_the_budget_with_the_base_commits_code(
+    tmp_path: Path, base_has_budget: bool, expected: str
+) -> None:
+    """Defect: code of the PR runs before the base-pinned test selector, or decides its own size check;
+    or a base commit older than the budget breaks every open PR."""
     steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["plan-pr"]["steps"]
-    check = next(i for i, step in enumerate(steps) if "lu_machinery.ci.pr_size_warning" in step.get("run", ""))
-    assert "--enforce" in steps[check]["run"]
+    check = next(i for i, step in enumerate(steps) if step.get("name") == "Check the pull request size")
     assert check < next(i for i, step in enumerate(steps) if step.get("id") == "plan")
+
+    repo, temp = tmp_path / "repo", tmp_path / "runner"
+    tool, budget = repo / "lu_machinery/ci/pr_size_warning.py", repo / "lu_machinery/config/review_size_budget.yaml"
+    for path in (tool, budget):
+        path.parent.mkdir(parents=True)
+    for package in ("lu_machinery", "lu_machinery/ci"):
+        (repo / package / "__init__.py").touch()
+    tool.write_text("import sys\nprint('base', sys.argv[-1])\n", encoding="utf-8")
+    if base_has_budget:
+        budget.touch()
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    tool.write_text("print('pull request code')\n", encoding="utf-8")
+    budget.touch()
+    python = temp / "test-venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+    python.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", steps[check]["run"]], cwd=repo, capture_output=True, text=True, timeout=30, check=False,
+        env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(temp), "GITHUB_WORKSPACE": str(repo), "BASE_SHA": base},
+    )
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
+    assert "pull request code" not in result.stdout
