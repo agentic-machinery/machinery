@@ -1,46 +1,27 @@
 ## Health
 
-Run this read-only command at a session boundary. It returns `status: none`, one
-validated `pending_start`/`resumed` packet, or exit 2 with explicit corruption,
-identity, path, or structured ambiguity evidence. Multiple candidates include
-semantic title, issue, lineage/generation, rollover and task IDs, timestamps,
-confirmation states, and a safe exact-ID resolution; never choose one by order.
+Read-only, at a session boundary:
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.thread_handoff detect --agent codex
-```
-
-For a known packet, inspect health without changing it.
-
-```bash
 .venv/bin/python -m lu_machinery.orchestration.thread_handoff check --agent codex --lineage-id <lineage-id>
 ```
 
-When more than one unrelated packet is pending, generic detection stays
-read-only and returns the exact candidate IDs. Inspect the selected lineage
-with `check --agent <agent> --lineage-id <lineage-id>` and match its rollover
-ID to the intended candidate before using the exact replacement commands in
-[resume and confirm](resume.md). Never select by title or listing order.
+`detect` returns `status: none`, one validated `pending_start` or `resumed` packet, or exit 2 with the corruption, identity, path or ambiguity evidence. Several
+candidates come with their exact IDs: `check` the intended lineage, match its rollover ID, then use the exact commands in [resume and confirm](resume.md). Never
+choose by title or order.
 
-Use `reconcile-native` with authoritative native evidence for interrupted
-successor creation. Exact native IDs, title readback and binding still govern
-resume and confirmation; a missing local process never authorizes cleanup.
+For an interrupted successor creation, use `reconcile-native` with authoritative native evidence. A missing local process never authorizes cleanup.
 
 ## Claude compaction
 
-At each context warning, save decisions and reasons, holds, owner questions, worker purpose
-and the next step. Keep working. An already prepared handoff keeps its normal protection.
+At each context warning, save decisions and reasons, holds, owner questions, worker purpose and the next step, and keep working. An already prepared
+handoff keeps its normal protection.
 
-After compaction, the [Claude CTO](../../cto/references/claude.md#protect-your-context)
-rereads `claude.md`, runs `lu-driver-state render --lane cto` and
-`lu-driver-state check --lane cto`, reads the newest active `handoff_note` and verifies the
-lease and live workers before acting. Hand over only when the post-compaction starting
-context exceeds about 200K tokens or on visible quality symptoms such as wrong facts or
-forgotten orders. The launcher owns the lease throughout.
-
-Claude coordinators run `lu-driver-state render --lane <lane>` and
-`lu-driver-state check --lane <lane>` after compaction. Reconcile the newest active
-`handoff_note`, lease, live workers and current instructions before acting.
+After compaction, a Claude coordinator runs `lu-driver-state render --lane <lane>` and `lu-driver-state check --lane <lane>`, reads the newest active `handoff_note`,
+and reconciles it with the lease, live workers and current instructions before acting. The CTO follows
+[its own page](../../cto/references/claude.md#protect-your-context) with lane `cto`. Hand over only when the context after compaction exceeds about 200K tokens
+or on visible quality symptoms such as wrong facts or forgotten orders. The launcher owns the lease throughout.
 
 ## Codex CTO recall
 

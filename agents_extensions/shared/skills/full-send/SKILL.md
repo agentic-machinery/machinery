@@ -86,10 +86,10 @@ At every step boundary, and while you wait, drain your inbox for a
     - *When no dispatcher settles the merge* (custody, a `full-stop` hand-off, a timeout), the driver or
       custodian runs `merge_closeout` as that section says, from outside the PR's worktrees.
     - *Each driver, custodian or steward pass* reads
-      `curl -s "http://127.0.0.1:8765/api/git/cleanup?repo=<fleet repository key>"` once. Without HTTP
-      200, `availability: ok` and `public: true` the answer is unknown, not empty. Except as a steward, run
-      `merge_closeout` once per `merged` branch row. Report the other rows and non-zero counts to
-      `claude-cto`, and delete nothing by hand.
+      `curl -s "http://127.0.0.1:8765/api/git/cleanup?repo=<fleet repository key>"` once. Without HTTP 200,
+      `availability: ok` and `public: true` the answer is unknown, not empty. Except as a steward, run
+      `merge_closeout` once per `merged` branch row. Report other rows and non-zero counts to
+      `claude-cto`; delete nothing by hand.
 11. **Dispose of the linked issues.** The worker reports its evidence on the merged SHA. The driver or
     custodian closes an issue as completed only with the step 10 receipt and evidence for every
     criterion; otherwise it records the work left, its owner and dependency. With a ledger, follow
@@ -99,15 +99,12 @@ At every step boundary, and while you wait, drain your inbox for a
 
 ## Optional DeepSeek author pre-check (DS-PRECHECK-1101)
 
-The author may run one read-only DeepSeek pass per PR lineage, on the pushed head, before the first
-review. It is never a review of record and changes no gate, reviewer choice, risk floor or budget.
-
-- Only for low- or medium-risk **public** code: never secrets, a private repository, a security path or
-  Ukrainian content.
-- Skip it when `api_accounts.deepseek.total_balance` from
-  `http://127.0.0.1:8765/api/state/routing-budget` is missing or below $0.10.
-- Nothing triggers, retries or repeats it, and a failed run blocks nothing.
-- Findings and dispositions go in the PR body and, as author context, in the review brief.
+The author may run one read-only DeepSeek pass per PR lineage, on the pushed head, before the first review. It is
+never a review of record and changes no gate, reviewer choice, risk floor or budget; a failed run blocks nothing and
+is not repeated. Only for low- or medium-risk **public** code: never secrets, a private repository, a security path or
+Ukrainian content. Skip it when `api_accounts.deepseek.total_balance` in
+`http://127.0.0.1:8765/api/state/routing-budget` is missing or below $0.10. Findings and dispositions go in the PR body
+and, as author context, in the review brief.
 
 ```bash
 "$PY" -m lu_machinery.dispatch dispatch \
@@ -149,15 +146,14 @@ recipient is your bare task ID:
   --worker-id "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --fence-token "<delivery.fence_token>"
 ```
 
-- Keep the whole output and exit code, unfiltered. Exit 0 with `"delivery": null` means no reply yet.
-  Exit 3, or `delivery.kind: delivery-error`, is an error: report it with its ID and `reason_code`,
-  acknowledge a delivered one, and stop dependent work.
-- Apply `delivery.body`, then acknowledge with the ID and fence from that same output and confirm
-  `state: acknowledged`. If the lease expired, receive again and acknowledge the new fence without
-  repeating what you applied. Use `receive`, not `claim`, which returns no body.
-- **A path grant** is a record, not a reply: the coordinator runs `dispatch grant-paths`. Check that the
-  grant ID, task ID and nonce are in your task record before you commit the path. If it is refused, ask
-  for a successor; never widen the record or bypass a hook.
+- Exit 0 with `"delivery": null` means no reply yet. Exit 3, or `delivery.kind: delivery-error`, is an error:
+  report its ID and `reason_code`, acknowledge a delivered one, and stop dependent work. Never filter the output.
+- Apply `delivery.body`, then acknowledge with the ID and fence of that same output and confirm
+  `state: acknowledged`. After an expired lease, receive again and acknowledge the new fence without applying it
+  twice. `claim` returns no body.
+- **A path grant** is a record, not a reply: the coordinator runs `dispatch grant-paths`. Check that the grant ID,
+  task ID and nonce are in your task record before you commit the path. If it is refused, ask for a successor;
+  never widen the record or bypass a hook.
 
 With no answer, end as `BLOCKED waiting on <the question>` with a hand-off record.
 
