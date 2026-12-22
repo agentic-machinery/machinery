@@ -338,12 +338,13 @@ def plan_placement(
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
     requires_sources: bool = False, origin: Callable[[], str] | None = None, model: str | None = None,
     account: str | None = None,
-) -> tuple[placement.Decision | None, int]:
+) -> tuple[placement.Decision | None, tuple[int, frozenset[str]]]:
     """Resolve placement before admission. An explicit peer request cannot become a main run.
 
-    The second value is the most charges the chosen peer may have open when ``placement.reserve_slot`` takes this one:
-    those open before its memory was read, plus the workers of this class that reading has room for.
+    The second value is for ``placement.reserve_slot``: how many workers of this class the chosen peer's memory
+    reading has room for, and the charges that were open before that reading.
     """
+    no_room: tuple[int, frozenset[str]] = (0, frozenset())
     if config.missing_default is not None and server not in (None, placement.MAIN):
         raise placement.PlacementError("placement_disabled", f"no settings file at {config.missing_default}")
     if not config.settings.enabled or server == placement.MAIN:
@@ -351,17 +352,17 @@ def plan_placement(
             config.settings, task_class=placement.ClassReserve(job_class, 1), snapshots=dict,
             quarantined=lambda _: False, now=time.monotonic(), server=server,
         )
-        return (decision if config.settings.enabled else None), 0
+        return (decision if config.settings.enabled else None), no_room
     task_class = config.classes.get(job_class)
     if not eligible or task_class is None:
         if server is not None:
             raise placement.PlacementError("placement_class_unsupported", job_class)
-        return placement.Decision(placement.MAIN, "class not placeable"), 0
+        return placement.Decision(placement.MAIN, "class not placeable"), no_room
     if reason := placement.main_only_reason(record_path, takeover=takeover, budget=config.settings.upload_budget_bytes,
                                             check_upload=check_upload):
         if server is not None:
             raise placement.PlacementError("placement_requires_main", reason)
-        return placement.Decision(placement.MAIN, reason), 0
+        return placement.Decision(placement.MAIN, reason), no_room
     if server is not None and server not in config.servers:
         raise placement.PlacementError("placement_server_ineligible", f"{server}: unknown")
     repository = None
@@ -371,7 +372,7 @@ def plan_placement(
         except (OSError, ValueError, subprocess.SubprocessError):
             if server is not None:
                 raise
-            return placement.Decision(placement.MAIN, "origin unverified"), 0
+            return placement.Decision(placement.MAIN, "origin unverified"), no_room
 
     from lu_machinery.dispatcher import worker
 
@@ -418,10 +419,8 @@ def plan_placement(
     )
     chosen = snapshots.get(decision.server)
     if chosen is None:
-        return decision, 0
-    still_open = {f"{charge.task_id}.{charge.nonce}.json" for charge in index.entries(decision.server)}
-    room = int(placement.memory_fit(chosen, task_class, floor_bytes))
-    return decision, len(still_open & covered[decision.server]) + room
+        return decision, no_room
+    return decision, (int(placement.memory_fit(chosen, task_class, floor_bytes)), covered[decision.server])
 
 
 def _runs_on(agent: str, model: str | None, account: str | None) -> tuple[str, str | None]:
@@ -1183,7 +1182,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 @contextlib.contextmanager
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
-            placement_decision=None, peer_limit=0, review: bool = False, observation=None):
+            placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1263,8 +1262,9 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         if store.read(task_id, missing_ok=True) is not None:
                             raise RuntimeError(f"task record for {task_id!r} exists; refusing to overwrite it")
                         if placed:
-                            placement.reserve_slot(path.parent, placement_decision.server, peer_limit, task_id, nonce,
-                                                   lambda: store._write(path, hold, exclusive=True))
+                            room, covered = peer_room
+                            placement.reserve_slot(path.parent, placement_decision.server, room, task_id, nonce,
+                                                   lambda: store._write(path, hold, exclusive=True), covered)
                         else:
                             store._write(path, hold, exclusive=True)
                 else:

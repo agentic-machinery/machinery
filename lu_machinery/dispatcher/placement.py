@@ -1042,18 +1042,21 @@ def reserve_charge(index: ChargeIndex, charge: Charge, hold: Callable[[], None])
         raise
 
 
-def reserve_slot(tasks: Path, server: str, limit: int, task_id: str, nonce: str, hold: Callable[[], None]) -> None:
+def reserve_slot(tasks: Path, server: str, room: int, task_id: str, nonce: str, hold: Callable[[], None],
+                 covered: frozenset[str] = frozenset()) -> None:
     """Called under the main admission lock, with no network calls.
 
-    ``limit`` is ``host_admission.plan_placement``'s: the charges its memory reading already covered plus the workers
-    that reading had room for. Dispatches that planned on the same reading cannot together exceed it.
+    ``room`` and ``covered`` are ``host_admission.plan_placement``'s: the workers its memory reading had room for and
+    the charges open before that reading. Only charges opened since then take the room, so dispatches that planned on
+    one reading cannot together exceed it, also when a covered charge closes in between.
     """
     from lu_machinery.dispatcher.worker import _identity
 
     index = ChargeIndex(state_directory(tasks))
     if index.quarantined(server):
         raise PlacementError("placement_server_ineligible", f"{server}: quarantined")
-    if index.count(server) >= limit:
+    opened = {index._path(server, charge.task_id, charge.nonce).name for charge in index.entries(server)}
+    if len(opened - covered) >= room:
         raise PlacementError("placement_server_ineligible", f"{server}: does_not_fit")
     pid = os.getpid()
     start = _identity(pid)

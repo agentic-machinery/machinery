@@ -71,7 +71,7 @@ under the admission lock, workers admitted since that reading count against it, 
 dispatch that no longer fits is refused with `does_not_fit`.
 
 The peer also reports the model IDs in its own model catalog, runtime overlay included and
-retired models left out, and the account labels it can bind. It sends labels only, never a
+retired models left out, and the account labels bound to a directory it has. It sends labels only, never a
 path, identity or secret. Placement refuses a peer that cannot run the task and names what is
 missing, for example `placement_server_ineligible: <peer>: account_binding_missing:codex:api`
 or `model_missing:<model id>`. A default label (`claude:a`, `codex:sub`, `agy:a`) needs no

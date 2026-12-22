@@ -348,6 +348,20 @@ def test_sol7_1_missing_or_stale_snapshot_is_ineligible_not_spare_capacity(setti
     assert pl.place(settings, task_class=cls, snapshots=lambda: fresh, quarantined=lambda s: False, now=100.0).server == "server2"
 
 
+def test_a_covered_charge_that_closes_gives_its_reading_no_extra_room(world: World) -> None:
+    """Defect class: a finished worker's charge closes between planning and reservation, and two dispatches that
+    planned on one reading with room for one worker are both admitted (#2960)."""
+    index = pl.ChargeIndex(pl.state_directory(world.state))
+    index.durable_root.mkdir()
+    index.open(pl.Charge(SERVER, "settling-task", NONCE, pl.run_hash("settling-task", NONCE), 1, "x"))
+    covered = index.names(SERVER)  # both dispatches read the peer's memory here
+    index.remove(SERVER, "settling-task", NONCE)
+    pl.reserve_slot(world.state, SERVER, 1, TASK, NONCE, lambda: None, covered)
+    with pytest.raises(pl.PlacementError, match=f"{SERVER}: does_not_fit"):
+        pl.reserve_slot(world.state, SERVER, 1, "second-task", NONCE, lambda: None, covered)
+    assert index.count(SERVER) == 1
+
+
 def test_sol9_b1_open_charges_take_the_measured_room_even_for_terminal_records(
         world: World, settings: pl.PlacementSettings) -> None:
     """sol-9 B1 / sol-10.3: a charge kept open by a terminal or unreachable record must still take its room."""
@@ -358,6 +372,9 @@ def test_sol9_b1_open_charges_take_the_measured_room_even_for_terminal_records(
     with pytest.raises(pl.PlacementError, match=f"{SERVER}: does_not_fit"):
         pl.reserve_slot(world.state, SERVER, 1, TASK, NONCE, lambda: held.append(1))
     assert not held and index.count(SERVER) == 1
+    # Covered by the memory reading, it takes no room.
+    pl.reserve_slot(world.state, SERVER, 1, TASK, NONCE, lambda: held.append(1), index.names(SERVER))
+    assert held == [1] and index.count(SERVER) == 2
     world.index.quarantine(SERVER, "test")
     decision = pl.place(settings, task_class=pl.ClassReserve("review", 1),
                         snapshots=lambda: {"main": _snap("main", weight="normal"), SERVER: _snap(SERVER)},

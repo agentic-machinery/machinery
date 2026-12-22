@@ -40,6 +40,7 @@ from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
 from lu_machinery.dispatcher.providers import codex
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.review import model_catalog
+from tests.agent_runtime.attempt_boundary_support import BOUND_ACCOUNT_UUID, _mock_selected_account_runtime
 from tests.agent_runtime.test_claude_account_worker import _calls
 from tests.agent_runtime.test_claude_account_worker import accounts as accounts
 from tests.conftest import HOST_BINDING_ENV_VARS
@@ -534,14 +535,15 @@ def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytes
     assert requested == [[head, base], [missing]]
 
 
-@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize(("private", "helper"), [(True, True), (True, False), (False, True)])
 def test_only_a_private_repository_is_fetched_with_the_peers_login(
-    peer: PeerHost, monkeypatch: pytest.MonkeyPatch, private: bool,
+    peer: PeerHost, monkeypatch: pytest.MonkeyPatch, private: bool, helper: bool,
 ) -> None:
     """Defect class (#3162): the peer cannot fetch a private repository's commits, or a public fetch carries a login."""
     origin = "https://github.com/sample-org/some-repo.git"
     monkeypatch.setattr(worker.agy_sandbox, "private_repository", lambda slug: private and slug == "sample-org/some-repo")
-    monkeypatch.setattr(git_credentials, "verification_credentials", lambda remote: [f"credential.{remote}.helper=!gh"])
+    monkeypatch.setattr(git_credentials, "verification_credentials", lambda remote: (
+        [f"credential.{remote}.helper=!gh"] if helper else []))
     monkeypatch.setenv("GH_CONFIG_DIR", "/peer/gh")
     real_popen, seen = subprocess.Popen, []
 
@@ -553,7 +555,7 @@ def test_only_a_private_repository_is_fetched_with_the_peers_login(
 
     monkeypatch.setattr(subprocess, "Popen", refused)
     assert hs._fetch_commits(peer.primary, origin, ["1" * 40], 30) == "commit_fetch_failed"
-    assert seen == [(True, "/peer/gh") if private else (False, None)]
+    assert seen == [(True, "/peer/gh") if private and helper else (False, None)]
 
 
 def test_unit_names_are_deterministic_and_stop_and_check_use_them(tmp_path: Path,
@@ -1520,7 +1522,7 @@ def test_hello_reports_this_servers_own_models_and_account_labels(
     peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class (#3162): hello names a model this server's catalog lacks or retired, or an account it does not
-    bind, or sends more than a label."""
+    bind to an existing private directory, or sends more than a label."""
     home = tmp_path / "account-home"
     bound = home / "codex-b"
     bound.mkdir(parents=True, mode=0o700)
@@ -1531,7 +1533,16 @@ def test_hello_reports_this_servers_own_models_and_account_labels(
     codex.chmod(0o600)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(codex))
-    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", "")
+    (home / "claude-b").mkdir(mode=0o700)
+    (home / "claude-szb").mkdir(mode=0o700)
+    (home / "claude-szb").chmod(0o777)
+    claude = home / "claude_accounts.json"
+    claude.write_text(json.dumps({"schema_version": 1, "accounts": {
+        "b": {"config_dir": str(home / "claude-b"), "account_uuid": BOUND_ACCOUNT_UUID},
+        "kk": {"config_dir": str(home / "gone")}, "szb": {"config_dir": str(home / "claude-szb")}}}))
+    claude.chmod(0o600)
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", str(claude))
+    _mock_selected_account_runtime(tmp_path, monkeypatch)  # shared scratch above tmp_path counts as private
     monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
     monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
     monkeypatch.setattr(hs, "sources_available", lambda: False)
@@ -1543,7 +1554,7 @@ def test_hello_reports_this_servers_own_models_and_account_labels(
     hello = peer.host.hello()
     assert hello["repositories"] == [ORIGIN]
     assert hello["models"] == ["m-back", "m-new"]
-    assert hello["accounts"] == ["agy:a", "claude:a", "codex:b-sub", "codex:sub"]
+    assert hello["accounts"] == ["agy:a", "claude:a", "claude:b", "codex:b-sub", "codex:sub"]
 
     def unreadable() -> dict:
         raise model_catalog.ModelCatalogError("overlay")

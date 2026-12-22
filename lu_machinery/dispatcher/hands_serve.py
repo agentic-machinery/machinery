@@ -104,9 +104,13 @@ def runnable_accounts() -> list[str]:
     """``<agent>:<label>`` for every account a worker here can bind: labels only, never a path, identity or secret.
 
     A default label needs no binding and is always listed; its login is not probed. Any other label is listed only
-    when this server's private binding file binds it.
+    when this server's private binding file binds it to a private directory that exists.
     """
     from lu_machinery.agent_runtime import agy_accounts, attempt_boundary, codex_accounts
+
+    def claude_home(label: str) -> None:
+        with attempt_boundary._open_claude_directory(attempt_boundary.load_claude_account_binding(label).config_dir):
+            pass
 
     found = [f"agy:{agy_accounts.DEFAULT_AGY_ACCOUNT}", f"claude:{attempt_boundary.DEFAULT_CLAUDE_ACCOUNT}",
              f"codex:{codex_accounts.DEFAULT_CODEX_ACCOUNT}"]
@@ -114,7 +118,7 @@ def runnable_accounts() -> list[str]:
         ("agy", agy_accounts.AGY_BOUND_ACCOUNTS, agy_accounts.agy_account_home),
         ("claude", tuple(label for label in attempt_boundary.CLAUDE_ACCOUNT_LABELS
                          if label != attempt_boundary.DEFAULT_CLAUDE_ACCOUNT),
-         attempt_boundary.load_claude_account_binding),
+         claude_home),
         ("codex", codex_accounts.CODEX_BOUND_ACCOUNTS, codex_accounts.codex_account_home),
     )
     for agent, labels, binding in bound:
@@ -1244,6 +1248,8 @@ def _private_fetch_login(origin: str, path: str) -> tuple[list[str], dict[str, s
     try:
         settings = verification_credentials(origin)
     except (OSError, ValueError):
+        settings = []
+    if not settings:
         return [], {}
     # The fetch has a temporary HOME, so gh is told where this server's login is.
     config = os.environ.get("GH_CONFIG_DIR") or str(

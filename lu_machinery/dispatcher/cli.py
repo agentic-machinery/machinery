@@ -1294,7 +1294,7 @@ def _dispatch(args) -> int:
         takeover = args.mode == "workspace-write" and (args.branch is not None or args.pr is not None)
         # --pinned-head skips publish_start. A peer takeover needs the actual remote branch tip.
         peer_takeover = server is not None and args.branch is not None and not args.pinned_head
-        placement_decision, peer_limit = host_admission.plan_placement(
+        placement_decision, peer_room = host_admission.plan_placement(
             server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
             check_upload=check_upload, record_path=path, requires_sources=requires_sources,
             takeover=takeover and not peer_takeover,
@@ -1801,7 +1801,7 @@ def _dispatch(args) -> int:
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn,
-                placement_decision=placement_decision, peer_limit=peer_limit,
+                placement_decision=placement_decision, peer_room=peer_room,
                 review=read_only_review, observation=observation,
             ))
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
