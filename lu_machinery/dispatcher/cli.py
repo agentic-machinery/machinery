@@ -1790,7 +1790,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
 
     if previous is not None:
         with record_refusal(args, agent, StartRefusal.SETUP):
-            worker.retire_unspawned_run(previous)
+            queue.retire(previous)
     with contextlib.ExitStack() as stack:
         if takeover_grant is not None:
             stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))

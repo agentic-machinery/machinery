@@ -241,6 +241,17 @@ def cancelled(task_id: str, run_nonce: str) -> bool:
         return ticket is not None and ticket["cancelling"]
 
 
+def retire(previous: dict[str, Any]) -> None:
+    """Free the id of a run that never started. The queue settles first: that record is what tells it the run ended."""
+    from lu_machinery.dispatcher import worker
+
+    if directory().is_dir():
+        with _locked():
+            if any(ticket["run_nonce"] == previous.get("run_nonce") for ticket in _sweep()):
+                raise ValueError(_ID_TAKEN)
+    worker.retire_unspawned_run(previous)
+
+
 def unclaimed(task_id: str) -> contextlib.AbstractContextManager[None] | None:
     """Around the publication of a start that never waits: its id may not be a queued one's. None when nothing can wait."""
     return _unclaimed(task_id) if enabled() or directory().is_dir() else None
@@ -383,7 +394,7 @@ class Submission:
 
     def _enqueue(self, ticket: Ticket) -> Ticket:
         from lu_machinery.dispatcher import admission
-        from lu_machinery.dispatcher.worker import _identity, retire_unspawned_run
+        from lu_machinery.dispatcher.worker import _identity
         from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
 
         argv = self.argv
@@ -395,7 +406,7 @@ class Submission:
         if (previous := store.read(ticket["task_id"], missing_ok=True)) is not None:
             if not dispatch_admission.is_unspawned_terminal_record(previous):
                 raise ValueError(_ID_SPENT)
-            retire_unspawned_run(previous)
+            retire(previous)
         with _locked():
             self._join(ticket)
             if store.read(ticket["task_id"], missing_ok=True) is not None:

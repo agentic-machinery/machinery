@@ -688,6 +688,22 @@ def test_a_cancel_during_the_supervisors_look_at_the_queue_is_kept(world, monkey
     assert world.supervise()["status"] == "cancelled"
 
 
+def test_a_dispatch_settles_the_queue_before_it_frees_the_id(world):
+    """Defect class (#2996): dispatch moves an ended run's record aside first, and its ticket then waits for ever."""
+    ended = {"schema_version": 2, "task_id": TASK, "requested_task_id": TASK, "run_nonce": "a" * 32, "pid": None,
+             "agent": "codex", "status": "failed", "never_started_reason": "setup", "started_at": store.now(),
+             "finished_at": store.now()}
+    store._write(store.record_path(TASK), ended, exclusive=True)
+    queue.directory().mkdir()
+    ticket = queue.directory() / "a.json"
+    ticket.write_text(json.dumps({"file": ticket.name, "task_id": TASK, "run_nonce": ended["run_nonce"], "queued_at": "",
+                                  "cancelling": False}))
+    code, output = world.dispatch()
+    assert code == 0, output.err
+    assert not ticket.exists() and store.read(TASK)["run_nonce"] != ended["run_nonce"]
+    assert store.read_for_wait(TASK, ended["run_nonce"])["status"] == "failed"
+
+
 @pytest.mark.parametrize("server", [PEER, "main"])
 def test_dispatched_task_record_names_its_server(world, server):
     """Defect class: a task record leaves ``server`` null, so no view can say which server the task runs on."""

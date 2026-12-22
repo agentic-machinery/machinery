@@ -67,7 +67,7 @@ def _refusal(*limits, reason=FULL):
 
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
-            meanwhile=None, early=False):
+            meanwhile=None, early=None):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -77,10 +77,10 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
         submission.bind(args, "codex", repo, task_id, brief)
         with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
                                       refusal_reason=store.RefusalReason.HOST_PREFLIGHT):
-            if early:
-                raise refusal
+            if early:  # before dispatch frees the id
+                early()
             if (ended := store.read(task_id, missing_ok=True)) is not None:
-                worker.retire_unspawned_run(ended)  # as dispatch does for an id whose last run never started
+                queue.retire(ended)  # as dispatch does for an id whose last run never started
             if meanwhile is not None:
                 meanwhile()
             with submission.publishing():
@@ -91,6 +91,10 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
     except queue.Queued as queued:
         return queued
     return submission
+
+
+def _full():
+    raise _refusal()
 
 
 def _hold(task_id, run_nonce):
@@ -381,12 +385,35 @@ def test_a_start_is_queued_only_under_an_id_it_can_use(waiting, archived):
         path.parent.mkdir(parents=True, exist_ok=True)
         store.record_path("job").rename(path)
         with pytest.raises(host_admission.Refused):
-            _submit("job", brief=b"again", refusal=_refusal(), early=True)
+            _submit("job", brief=b"again", early=_full)
         assert queue.tickets() == []
     else:
-        ticket = _submit("job", brief=b"again", refusal=_refusal(), early=True).ticket
+        ticket = _submit("job", brief=b"again", early=_full).ticket
         assert store.read("job", missing_ok=True) is None  # the last run's record is out of the way
         assert queue.cancel("job")["run_nonce"] == ticket["run_nonce"]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_repeat_does_not_join_a_run_that_just_crashed_under_the_same_id(waiting, monkeypatch, refused):
+    """Defect class (F21): freeing the id first hides that the queued run ended, so the repeat waits for a dead run."""
+    first = []
+
+    def queued_and_crashed():
+        first.append(_submit("job", refusal=_refusal()).ticket)
+        _retry(monkeypatch, first[0])
+        with monkeypatch.context() as gone:
+            gone.setattr(adm.worktree_prep, "owner_gone", lambda _hold: True)
+            assert worker._observe(store.read("job"))["status"] == "crashed"
+        if refused:
+            raise _refusal()
+
+    repeat = _submit("job", early=queued_and_crashed)
+    if refused:
+        assert not repeat.joined and [ticket["run_nonce"] for ticket in queue.tickets()] == [repeat.ticket["run_nonce"]]
+        assert repeat.ticket["run_nonce"] != first[0]["run_nonce"] and len(waiting.spawned) == 2
+    else:
+        assert isinstance(repeat, queue.Submission) and queue.tickets() == [] and store.read("job")["run_nonce"] == "own"
+    assert store.read_for_wait("job", first[0]["run_nonce"])["status"] == "crashed"
 
 
 def test_a_start_that_never_waits_cannot_take_a_queued_id(waiting, monkeypatch):
