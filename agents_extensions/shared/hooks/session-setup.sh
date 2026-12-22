@@ -877,7 +877,7 @@ if [ -f "$HANDOFF_IDENTITY_SH" ]; then
   source "$HANDOFF_IDENTITY_SH"
 fi
 
-SESSION_EPIC_VALID=1
+SESSION_EPIC_VALID=1  # not-a-parameter: a true/false flag, not an issue number
 if [ -n "${SESSION_EPIC:-}" ]; then
   if declare -f launcher_selector_resolve >/dev/null 2>&1 \
      && ! launcher_selector_resolve "$SESSION_EPIC" >/dev/null 2>&1; then
