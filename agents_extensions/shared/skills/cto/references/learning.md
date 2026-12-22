@@ -22,8 +22,8 @@ An operator correction is always an entry.
 ## 2. Fix at the source
 
 Revert or fix forward, then fix the cause: code, a test, a lint rule or one line in a skill. Do not add a refusal check,
-wrapper, checklist or ritual for a single slip. Record the landed fix with `evidence`, then set
-`status <id> done --reason <reason>`.
+wrapper, checklist or ritual for a single slip. Record the landed fix with
+`lu-driver-state evidence`, then set `lu-driver-state status <id> done --reason <reason>`.
 
 ## 3. On a repeat
 
@@ -49,5 +49,7 @@ reading) and a `--statement` with:
 - the target, its direction and a paired counter-metric (never put targets in worker or reviewer briefs);
 - the accountable owner and the next check date, updated with `lu-driver-state note <id> <text>`.
 
-Close an item only after its qualifying reading is recorded with `evidence`, then `status <id> done --reason '<why>'`. Drop
-an ineffective one with `status <id> dropped --reason 'operator order C-9215: <why>'`; dropping needs an operator reference.
+List open items with `lu-driver-state list --lane cto --kind goal` (filter `IMP-`). Close an item only after its qualifying reading is recorded with
+`lu-driver-state evidence <id> --claim '<reading>' --command '<command>' --excerpt '<excerpt>'`, then
+`lu-driver-state status <id> done --reason '<why>'`. Drop an ineffective one with
+`lu-driver-state status <id> dropped --reason 'operator order C-9215: <why>'`; dropping needs an operator reference.

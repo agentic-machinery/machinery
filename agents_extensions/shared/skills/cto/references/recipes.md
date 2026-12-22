@@ -135,8 +135,8 @@ jq -ej '.delivery.body | select(type == "string")' '<absolute private scratch pa
    you must hold counts as applied once its issue records it with an owner and a next action and an open
    tracker item links that issue. Your successor finds held work through `render`, which lists only some kinds.
    Give the item one of these: `operator_order`, `standing_order`, `goal`, `inflight`, `blocker` or `owner_wait`.
-3. For a `claude-cto` delivery without a digest, bind the `sha256sum` of the recorded outcome, so a successor sees
-   it if you stop here. Other inboxes refuse this command.
+3. For a `claude-cto` delivery without `delivery.effect_sha256`, bind the `sha256sum` of the recorded outcome with
+   `deliveries effect` before you acknowledge, so a successor sees it if you stop here. Other inboxes refuse this command.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms deliveries effect '<delivery-id>' \
@@ -190,8 +190,9 @@ release condition, and clear it when met.
 
 `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.pr_ownership check` prints a row for each PR it cannot
 treat as owned. Exit 1: at least one is ownerless. Exit 2: the observation failed, or every row is unknown. The
-keeper checks every five minutes and alerts after 15 minutes without an owner. Assign a successor this cycle (in
-CTO-only mode the integration owner takes queue work), and begin its brief with
+keeper checks every five minutes and alerts after 15 minutes without an owner. Recheck a row with `unknown: true`
+before you act on it. Assign a successor this cycle to each PR confirmed ownerless and each keeper alert (in CTO-only
+mode the integration owner takes queue work), and begin its brief with
 `lu_machinery.orchestration.pr_ownership accept --pr <N> --repo <owner/name>`.
 
 Read `pr_ownership status` before using custody:

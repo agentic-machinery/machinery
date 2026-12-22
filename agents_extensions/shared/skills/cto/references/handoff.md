@@ -7,10 +7,11 @@ Act on an authorized handover order or on the keeper's context request, which ar
 still applies to your session. Finish the current step and preserve active goals and holds. Leave the provider and account
 alone unless the operator has selected a change.
 
-1. Run a last [cycle](cycle.md) so every number is current, and queue work on every pool that outlasts the expected gap.
+1. Run a last [cycle](cycle.md) so every number is current. Check that the work queued in each pool
+   outlasts the expected gap to the next session, and cover a shortfall with the cycle's queue step.
 2. Update the [mistakes ledger](learning.md) and record the session scorecard there or on its tracker item: PRs merged, median
    approved-to-merged time, rework rounds per PR, disk cleaned, new mistakes and repeats.
-3. Reconcile `lu-driver-state render --lane cto` and `check --lane cto`. Every open order, goal, commitment, in-flight task,
+3. Reconcile `lu-driver-state render --lane cto` and `lu-driver-state check --lane cto`. Every open order, goal, commitment, in-flight task,
    blocker, parked item and next action has an item; update existing ones and never replace unfinished items with a session
    summary. Reconcile the open owner waits as the
    [owner-promise recipe](recipes.md#journal-and-owner-promises) says.
