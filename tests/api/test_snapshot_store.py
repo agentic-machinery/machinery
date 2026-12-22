@@ -1171,6 +1171,8 @@ ctx = fixture_context(Path(sys.argv[1]))
 job = collector.SnapshotCollector(ctx)
 child = collector.CollectorSubprocess(ctx)
 child._spawn()
+writing, reading = (conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                    for conn in (job.writer._ensure_open(), child._reader._connection()))
 specs = store.SNAPSHOT_SPECS_BY_KEY
 pending = job._render_cache_only_milestones(specs["milestones:default"])[1]
 retry = {key.lower(): value for key, value in pending.items()}["retry-after"]
@@ -1198,7 +1200,7 @@ print(json.dumps({
                 "timeout_s": job._metrics_timeout_s},
     "host_load": {"interval_s": collector._HOST_LOAD_INTERVAL_S, "timeout_s": collector._HOST_LOAD_TIMEOUT_S},
     "repo_leftovers": {"timeout_s": collector._REPO_LEFTOVERS_TIMEOUT_S},
-    "store": {"read_busy_timeout_ms": store._READ_BUSY_TIMEOUT_MS, "write_busy_timeout_ms": store._WRITE_BUSY_TIMEOUT_MS,
+    "store": {"read_busy_timeout_ms": reading, "write_busy_timeout_ms": writing,
               "empty_retry_after_s": int(store.build_warming_response(alerts).headers["Retry-After"])},
     "collector": {
         "concurrency": job.concurrency, "heartbeat_interval_s": job._heartbeat_interval_s,

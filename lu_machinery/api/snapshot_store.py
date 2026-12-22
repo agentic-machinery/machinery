@@ -446,7 +446,6 @@ class SnapshotStoreWriter:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA wal_autocheckpoint=100")
-            conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_DDL)
         except (OSError, sqlite3.Error) as exc:
             raise SnapshotStoreWriteError(f"snapshot_store_open_failed:{type(exc).__name__}") from exc
@@ -670,7 +669,6 @@ class SnapshotStoreReader:
             uri = self.db_path.resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=_READ_BUSY_TIMEOUT_MS / 1000.0)
             conn.execute("PRAGMA query_only=ON")
-            conn.execute("PRAGMA busy_timeout=2000")
         except (OSError, sqlite3.Error):
             return None
         self._local.entry = (identity, conn)

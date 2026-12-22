@@ -39,7 +39,7 @@ metrics: {interval_s: 45, stale_after_s: 180, timeout_s: 45}
 host_load: {interval_s: 30, timeout_s: 10}
 repo_leftovers: {timeout_s: 45}
 
-store: {read_busy_timeout_ms: 50, write_busy_timeout_ms: 2000, empty_retry_after_s: 2}
+store: {read_busy_timeout_ms: 2000, write_busy_timeout_ms: 5000, empty_retry_after_s: 2}
 collector:
   concurrency: 2
   heartbeat_interval_s: 10
