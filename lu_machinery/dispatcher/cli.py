@@ -1050,7 +1050,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     args.owned_path = list(dict.fromkeys(args.owned_path))
     target = None
     card_text = None
-    if args.task_card and args.mode == "workspace-write" and not args.print_advisory_binding:
+    if args.task_card and args.mode == "workspace-write":
         target = git.resolve_repo(args.repo)
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
             card_text, _ = checks.read_task_card_text(args.task_card, target[1].get("github"))

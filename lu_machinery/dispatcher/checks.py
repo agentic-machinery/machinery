@@ -824,12 +824,12 @@ _ISSUE_REF = re.compile(r"(?:([A-Za-z0-9][\w.-]*/[\w.-]+))?#([1-9][0-9]*)", re.A
 _SLUG = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+", re.ASCII)
 _DEPENDENCIES = re.compile(r"^##[ \t]+Dependencies[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL)
 _NONE_DEPENDENCY = re.compile(r"^none(?:\s*$|[.,;:\u2014\u2013]|\s*(?:\(|[\u2014\u2013])|\s+-)", re.I)
-_DEPENDENCY_ISSUE_HINT = re.compile(r"#\d|\bissues/\d+", re.I)
+_DEPENDENCY_REFERENCE = re.compile(r"#\d|https?://|\b(?:gh-|(?:issues?|pulls?|prs?|pull requests?)[\s/]*)\d", re.I)
 
 
 def _is_none_dependency(line: str) -> bool:
-    """True for ``None`` alone or followed by plain prose that contains no issue reference."""
-    return bool(_NONE_DEPENDENCY.match(line)) and not _DEPENDENCY_ISSUE_HINT.search(line)
+    """True for ``None`` alone or followed by plain prose without a link or an issue or pull request number."""
+    return bool(_NONE_DEPENDENCY.match(line)) and not _DEPENDENCY_REFERENCE.search(line)
 
 
 def card_dependencies(text: str) -> list[str] | None:
@@ -879,7 +879,7 @@ def check_task_card(card: str, allowed: list[str], repo: str | None, *, text: st
 
     ``card`` is ``#N`` or ``owner/repo#N`` (the issue body is the card) or a card file. Each entry of its
     ``## Dependencies`` section must be ``#N`` (in the card's repository) or ``owner/repo#N`` alone on its line,
-    or ``none`` (alone or followed by plain prose with no issue reference). An entry that is open, unreadable or
+    or ``none`` (alone or followed by plain prose without a link or an issue or pull request number). An entry that is open, unreadable or
     not such a reference refuses unless ``allowed`` (``--allow-open-dependency``) names it. Returns the
     ``task_card`` record field.
     """

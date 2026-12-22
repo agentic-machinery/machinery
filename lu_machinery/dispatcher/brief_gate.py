@@ -43,8 +43,10 @@ _INPUT = re.compile(r"""(?<![^\s`'"(,;:])(?P<root>[^\s`'"[\](){},;:]*\.inputs)(?
 _TEST_MANIFEST = "tests/machinery_tests.txt"
 _REGISTRIES = ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json")
 _TERMINAL_GOAL = re.compile(
-    r"^#{2,3}[ \t]+Terminal goal[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE,
+    r"^ {0,3}#{1,6}[ \t]+Terminal goal[ \t]*#*[ \t]*$(.*?)(?=^ {0,3}#{1,6}[ \t]|\Z)",
+    re.MULTILINE | re.DOTALL | re.IGNORECASE,
 )
+_HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _TERMINAL_GOAL_DELIVERY = {
     "merge": "full-send", "full-send": "full-send", "full send": "full-send",
     "pr": "full-stop", "ready": "full-stop", "full-stop": "full-stop", "full stop": "full-stop",
@@ -206,12 +208,13 @@ def _review_words(result: Result, args: Namespace) -> None:
 
 
 def derive_delivery(card_text: str) -> tuple[str, str] | None:
-    """``(delivery, terminal goal)`` from a card's one-line ``## Terminal goal``; None for any other goal."""
-    section = _TERMINAL_GOAL.search(_without_code_fences(card_text, keep_unclosed=False))
-    if section is None:
+    """``(delivery, terminal goal)`` from a card's only, one-line ``## Terminal goal``; None for any other goal."""
+    visible = _HTML_COMMENT.sub("", _without_code_fences(card_text, keep_unclosed=False))
+    sections = _TERMINAL_GOAL.findall(visible)
+    if len(sections) != 1:
         return None
     items = (re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?", "", line).strip().strip("`\"'*_").rstrip(".").strip()
-             for line in section.group(1).splitlines() if not line.lstrip().startswith(">"))
+             for line in sections[0].splitlines() if not line.lstrip().startswith(">"))
     goals = [item for item in items if item]
     if len(goals) != 1 or (delivery := _TERMINAL_GOAL_DELIVERY.get(goals[0].casefold())) is None:
         return None

@@ -528,6 +528,10 @@ def test_delivery_derived_from_task_card_terminal_goal_and_recorded(
     "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\ndecision-only\n",
     "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n## Terminal goal\nmerge\npr\n",
     "## Outcome\nShip it.\n\n## Dependencies\nNone.\n\n```markdown\n## Terminal goal\nmerge\n```\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n## Terminal goal\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n#### terminal goal ##\nready\n",
+    "## Dependencies\nNone.\n\n## Terminal goal\nmerge\n\n ## Terminal goal\nmerge\n",
+    "## Dependencies\nNone.\n\n<!--\n## Terminal goal\nmerge\n-->\n",
 ])
 def test_missing_delivery_without_valid_card_terminal_goal_stays_refused(
     admission_dispatch, tmp_path, capsys, card_body,
@@ -542,3 +546,22 @@ def test_missing_delivery_without_valid_card_terminal_goal_stays_refused(
     assert admission_dispatch.dispatch(*flags) == 2
     assert "brief_delivery_missing" in capsys.readouterr().err
     assert not admission_dispatch.spawned
+
+
+def test_advisory_binding_covers_the_delivery_taken_from_the_card(admission_dispatch, tmp_path, monkeypatch, capsys):
+    """Defect class: the advisory binding refuses a card-derived delivery, or binds another prompt than the launch."""
+    card = tmp_path / "card.md"
+    card.write_text("## Dependencies\nNone.\n\n## Terminal goal\nmerge\n", encoding="utf-8")
+    flags = ("--prompt", "Card: #2984\nX-Agent: codex/adm-worker\nFix the reader.", "--owned-path", SOURCE,
+             "--task-card", str(card))
+    bound = []
+    binding = checks.advisory_binding
+    monkeypatch.setattr(checks, "advisory_binding", lambda args, prompt: bound.append(prompt) or binding(args, prompt))
+
+    assert admission_dispatch.dispatch(*flags, "--print-advisory-binding") == 0
+    assert len(capsys.readouterr().out.strip()) == 64
+    assert not admission_dispatch.spawned
+    assert admission_dispatch.dispatch(*flags) == 0
+    record, = admission_dispatch.spawned
+    assert b"\nDelivery: full-send\n" in bound[0]
+    assert bound[0] == Path(record["prompt_file"]).read_bytes()
