@@ -236,6 +236,7 @@ def fetch_action_rows(
     *,
     signal_id: str | None = None,
     case_id: str | None = None,
+    subject: str | None = None,
 ) -> list[dict[str, Any]]:
     """Read action ledger rows in deterministic append order."""
     clauses: list[str] = []
@@ -246,6 +247,9 @@ def fetch_action_rows(
     if case_id is not None:
         clauses.append("case_id = %s")
         params.append(case_id)
+    if subject is not None:
+        clauses.append("subject = %s")
+        params.append(subject)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     try:
         rows = conn.execute(
@@ -421,9 +425,7 @@ def active_case_for_subject(
     subject: str,
 ) -> CaseState | None:
     """Return the newest non-resolved case for ``(signal_id, subject)``, or None."""
-    rows = fetch_action_rows(conn, signal_id=signal_id)
-    matching = [r for r in rows if str(r["subject"]) == subject]
-    cases = reconstruct_cases_from_rows(matching)
+    cases = reconstruct_cases_from_rows(fetch_action_rows(conn, signal_id=signal_id, subject=subject))
     active = [c for c in cases.values() if c.status != "resolved"]
     if not active:
         return None

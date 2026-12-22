@@ -6,6 +6,7 @@ AC-05 & Council conditions:
 - Every external message passes BOTH ``opsec_scan.scan_text`` (with canaries) AND ``secret_redactor.redact_text``;
   any finding, redaction, or scanner error fails closed to the strictly opaque template.
 - Operator-only signals (``escalate_owner_immediately=True``) escalate to the owner immediately.
+- Stalled work follows the ownership ladder (#3195): owner, deputy, bot helper, then the operator.
 - External dead-man heartbeat sends an empty HEAD/GET request with a non-identifying User-Agent and no body.
 """
 
@@ -15,6 +16,8 @@ import os
 import re
 import smtplib
 import ssl
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -31,7 +34,7 @@ from lu_machinery.config_layer import load_config_data
 from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, AuthorityService
 from lu_machinery.fleet_comms.paths import default_plane_root
 from lu_machinery.secret_redactor import redact_text
-from lu_machinery.signals.types import OPAQUE_CATEGORIES, SIGNAL_LEVELS, CaseState, SignalSpec
+from lu_machinery.signals.types import OPAQUE_CATEGORIES, SIGNAL_LEVELS, CaseState, SignalSpec, StallLadder
 
 HEARTBEAT_URL_ENV = "LU_SIGNALS_HEARTBEAT_URL"
 HEARTBEAT_USER_AGENT = "signal-loop/1"
@@ -44,6 +47,10 @@ SMTP_PASS_ENV = "LU_SIGNALS_SMTP_PASSWORD"
 SMTP_FROM_ENV = "LU_SIGNALS_EMAIL_FROM"
 SMTP_TO_ENV = "LU_SIGNALS_EMAIL_TO"
 SMTP_STARTTLS_ENV = "LU_SIGNALS_SMTP_STARTTLS"
+
+# The bot gateway's own send command. It stores the message in Fleet Comms and wakes the bot.
+BOT_SCRIPT_ENV = "LU_SIGNALS_BOT_SCRIPT"
+BOT_CONFIG_ENV = "LU_SIGNALS_BOT_CONFIG"
 
 _CASE_REF_RE = re.compile(r"^SIG-[0-9A-F]{12}\Z")
 _ACT_NOW_CTO_DELAY_S = 600.0
@@ -83,7 +90,7 @@ class EscalationDecision:
 
     should_notify: bool
     stage: int
-    target: str  # "owner_lane" | "cto" | "owner_channel" | "none"
+    target: str  # "owner_lane" | "cto" | "deputy" | "helper" | "owner_channel" | "none"
     reason_code: str
     missed_target: bool = False
 
@@ -327,6 +334,76 @@ def evaluate_escalation(
     if elapsed_s >= spec.escalate_after_s:
         due.append((1, "owner_lane", "this_week_escalate_lane", False))
     return _pick_highest_due_escalation(case, due, retry_since=retry_since_tw)
+
+
+_STALL_STEPS = (
+    ("owner_lane", "stall_owner"),
+    ("deputy", "stall_deputy"),
+    ("helper", "stall_helper"),
+    ("owner_channel", "stall_operator"),
+)
+
+
+def evaluate_stall(*, spec: SignalSpec, case: CaseState, ladder: StallLadder, now: datetime) -> EscalationDecision:
+    """The next step of the ownership ladder, one step at a time and never out of order.
+
+    A step is due ``step_s`` after the previous one was delivered, so a loop that was down still tells
+    the owner first. A step nobody can receive is passed over once its retries are spent, except the
+    operator's: that one is tried again in every later ``step_s`` window. An acknowledgement holds the
+    ladder until its deadline.
+    """
+    def wait(reason: str) -> EscalationDecision:
+        return EscalationDecision(False, case.escalation_stage, "none", reason)
+
+    if case.status in {"resolved", "accepted"}:
+        return wait(f"already_{case.status}")
+    if case.escalation_stage == 0 or case.last_notified_at is None:
+        due_at = case.first_observed_at + timedelta(seconds=spec.escalate_after_s)
+    else:
+        due_at = case.last_notified_at + timedelta(seconds=ladder.step_s)
+    if case.status == "acknowledged" and case.follow_through_deadline_at is not None:
+        due_at = max(due_at, case.follow_through_deadline_at)
+    if now < due_at:
+        return wait("awaiting_next_window")
+    for stage, (target, reason_code) in enumerate(_STALL_STEPS, start=1):
+        if stage <= case.escalation_stage:
+            continue
+        since = now - timedelta(seconds=ladder.step_s) if stage == len(_STALL_STEPS) else None
+        if case.failed_attempts_for_stage(stage, since=since) < _MAX_FAILED_ESCALATION_RETRIES:
+            return EscalationDecision(True, stage, target, reason_code)
+    return wait("ladder_complete")
+
+
+class HelperNotifier(Protocol):
+    """Delivery to the off-server bot helper."""
+
+    def send(self, *, bot: str, body: str, idempotency_key: str, timeout_s: float) -> DeliveryReceipt: ...
+
+
+class BotGatewayNotifier:
+    """Send to a bot through the host's bot gateway, which also wakes it. Private paths come from the environment."""
+
+    def send(self, *, bot: str, body: str, idempotency_key: str, timeout_s: float) -> DeliveryReceipt:
+        script = os.environ.get(BOT_SCRIPT_ENV, "").strip()
+        config = os.environ.get(BOT_CONFIG_ENV, "").strip()
+        error: str | None = None
+        if not script or not config:
+            error = "bot_gateway_unconfigured"
+        else:
+            try:
+                done = subprocess.run(
+                    [sys.executable, "-I", script, "--config", config, "send", "--bot", bot,
+                     "--idempotency-key", idempotency_key],
+                    input=body, text=True, capture_output=True, timeout=timeout_s, check=False,
+                )
+                # Its output can name private paths, so only the exit status is kept.
+                error = None if done.returncode == 0 else f"bot_gateway_exit:{done.returncode}"
+            except (OSError, subprocess.SubprocessError) as exc:
+                error = f"bot_gateway_error:{type(exc).__name__}"
+        return DeliveryReceipt(
+            ok=error is None, channel="bot-gateway", recipient=bot,  # not-a-parameter: receipt label
+            receipt_id=f"bot:{idempotency_key}" if error is None else None, error=error,
+        )
 
 
 class FleetCommsNotifier:

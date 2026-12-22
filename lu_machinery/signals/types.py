@@ -9,7 +9,8 @@ from typing import Any
 
 REGISTRY_SCHEMA_VERSION = "signal-registry.v1"
 
-SIGNAL_LEVELS = frozenset({"act-now", "this-week", "record-only"})
+# "stalled" follows the ownership ladder (#3195): owner, deputy, bot helper, then the operator.
+SIGNAL_LEVELS = frozenset({"act-now", "this-week", "stalled", "record-only"})
 SIGNAL_MODES = frozenset({"observe", "propose", "act"})
 SOURCE_KINDS = frozenset({"ledger", "api", "alert", "timer", "watcher", "ui"})
 SURFACE_KINDS = frozenset({"route", "alert", "timer", "watcher", "ui_predicate"})
@@ -213,6 +214,16 @@ class SignalSpec:
 
 
 @dataclass(frozen=True)
+class StallLadder:
+    """Who hears about a stalled signal after its owner, and how long each of them has."""
+
+    step_s: int
+    deputy: str
+    cto_deputy: str
+    helper: str
+
+
+@dataclass(frozen=True)
 class SignalRegistry:
     """Validated signal registry (packaged base plus optional private overlay)."""
 
@@ -226,6 +237,7 @@ class SignalRegistry:
     signals: tuple[SignalSpec, ...]
     exempt_surfaces: tuple[ExemptSurface, ...]
     thresholds: dict[str, Any] = field(default_factory=dict)
+    stall_ladder: StallLadder | None = None
 
     def by_id(self, signal_id: str) -> SignalSpec | None:
         for spec in self.signals:
