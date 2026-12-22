@@ -15,7 +15,6 @@ import re
 import signal
 import sys
 import threading
-from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -57,35 +56,6 @@ def refuse_kimi_compat(command_target: str, *, model: str | None = None, data: o
     from lu_machinery.agent_runtime.target_admission import resolve_and_admit
 
     resolve_and_admit((command_target,), mode=ACP_MODE, model=model, attachments=(data,))
-
-
-def refuse_kimi_recipients(
-    recipients: Iterable[str | None],
-    models: Iterable[str | None] = (),
-    *,
-    attachments: Iterable[object] = (),
-) -> None:
-    """Kimi is not a bridge recipient: refuse any Kimi recipient seat, its registered route, or a Kimi model.
-
-    ``attachments`` are the request's ``data`` payloads (JSON strings, mappings
-    or lists of mappings): the model and recipient keys they carry are gated
-    with the explicit names, after the explicit model overrides an attached
-    ``to_model`` as ``send_message`` stores it. Raises ``KimiAdmissionRefused``
-    (a ``ValueError``). Decided from the names and the static route registry
-    alone, before any broker access. Entry points that deliver take their
-    targets from ``resolve_and_admit`` instead.
-    """
-    from lu_machinery.agent_runtime.retired_seat_admission import BRIDGE_MODE
-    from lu_machinery.agent_runtime.target_admission import resolve_and_admit
-
-    explicit_models = [model for model in models if model]
-    resolve_and_admit(
-        recipients,
-        mode=BRIDGE_MODE,
-        model=explicit_models[0] if explicit_models else None,
-        also_models=explicit_models[1:],
-        attachments=attachments,
-    )
 
 
 def registered_participant_model(participant: str) -> str | None:

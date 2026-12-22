@@ -75,6 +75,20 @@ CLAUDE_GUARD_MODES = (
     "claude-guard-primary-checkout-write",
     "claude-guard-public-github-text",
 )
+# Every guard for one Claude Bash PreToolUse event, in order, with its deadline in seconds.
+# One process runs them all (guard_runner), so the hook's timeout must cover their sum.
+CLAUDE_BASH_MODE = "claude-bash-guards"
+CLAUDE_BASH_GUARDS: tuple[tuple[str, int], ...] = (
+    ("enforce-venv.sh", 10),
+    ("heal-core-bare", 10),
+    ("guard-branch-switch-in-main", 10),
+    ("guard-admin-merge", 30),
+    ("guard-pr-merge", 30),
+    ("guard-secret-print", 10),
+    ("guard-primary-checkout-write", 10),
+    ("guard-public-github-text", 10),
+    ("audit-primary-checkout-dirt", 10),
+)
 _CODEX_SHELL_HOOKS = {
     "codex-session-setup": "session-setup.sh",
     "codex-post-compact": "post-compact.sh",
@@ -92,6 +106,7 @@ NATIVE_HOOK_MODES = (
     "claude-hook",
     "claude-stop-hook",
     "claude-audit-hook",
+    CLAUDE_BASH_MODE,
     "codex-pre-tool-use",
     "codex-post-tool-use",
     "codex-user-prompt-submit",
@@ -209,6 +224,14 @@ def run_native_hook(mode: str) -> int:
 
     env = {**os.environ, **hook_environment(context)}
     python = os.fspath(context.runtime.python)
+    if mode == CLAUDE_BASH_MODE:
+        try:
+            from lu_machinery.agent_runtime.guard_runner import run_guards
+
+            os.environ.update(hook_environment(context))
+            return run_guards(CLAUDE_BASH_GUARDS, sys.stdin.buffer.read())
+        except (ImportError, OSError):
+            return _refuse_hook(mode, "hook_exec_failed", "installed guards could not be started")
     if mode in CLAUDE_GUARD_MODES:
         argv = [python, "-I", "-m", f"agents_extensions.shared.hooks.{mode.removeprefix('claude-')}"]
     elif mode == "claude-audit-hook":

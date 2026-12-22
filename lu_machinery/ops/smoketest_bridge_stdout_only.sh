@@ -6,7 +6,7 @@
 # 2026-04-18 had `--stdout-only` suppress broker delivery WITHOUT writing the
 # response to stdout — wiki reviews silently returned 0.0/10 across every
 # dimension and the per-dim audit floor failed the article. Run this after any
-# change to lu_machinery/ai_agent_bridge/_ui_agy.py or _cli.py to catch a re-regression
+# change to lu_machinery/ai_agent_bridge/_acp_compat.py or _cli.py to catch a re-regression
 # before it pollutes a wiki compile run.
 #
 # Pass criteria: a single non-empty line of output, no bridge progress

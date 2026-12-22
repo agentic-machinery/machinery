@@ -8,6 +8,8 @@ routes:
   gpt-6.2-sol: {agent: codex, effort: high}
   gpt-6.3-astra: {agent: codex, effort: high}
   gpt-6-luna: {agent: codex, effort: high}
+  claude-opus-5-6: {agent: claude, effort: high}
+  # Review and approval rows follow the review seat, which still names Opus 5.5.
   claude-opus-5-5: {agent: claude, effort: high}
   claude-haiku-5-5: {agent: claude, effort: high}
   gemini-4-neon: {agent: agy, effort: high}
@@ -17,20 +19,20 @@ pool_limits:
   - {model: gpt-6.3-astra, while: over_pace, only: [ukrainian_writing, council]}
 jobs:
   coordinator:
-    tiers: [[gpt-6.2-sol, claude-opus-5-5, gemini-4-neon]]
+    tiers: [[gpt-6.2-sol, claude-opus-5-6, gemini-4-neon]]
     modes: [orchestrator]
   hard_code:
-    tiers: [[gpt-6.3-astra, claude-opus-5-5, gemini-4-neon]]
+    tiers: [[gpt-6.3-astra, claude-opus-5-6, gemini-4-neon]]
     modes: [workspace-write]
   machinery_security_code:
     # #2699: no fallback when Astra is unavailable.
     tiers: [[gpt-6.3-astra]]
     modes: [workspace-write]
   security_code:
-    tiers: [[gpt-6.3-astra, claude-opus-5-5, gemini-4-neon]]
+    tiers: [[gpt-6.3-astra, claude-opus-5-6, gemini-4-neon]]
     modes: [workspace-write]
   everyday_code:
-    tiers: [[gpt-6.2-sol, gemini-helium, claude-opus-5-5]]
+    tiers: [[gpt-6.2-sol, gemini-helium, claude-opus-5-6]]
     modes: [workspace-write]
   bounded_code:
     tiers: [[gemini-helium, gpt-6.2-sol, claude-haiku-5-5]]
@@ -49,7 +51,7 @@ jobs:
     modes: [read-only]
     review: ukrainian
   advice:
-    tiers: [[claude-opus-5-5, gemini-4-neon]]
+    tiers: [[claude-opus-5-6, gemini-4-neon]]
     modes: [read-only]
   council:
     tiers: [[gpt-6.3-astra, claude-opus-5-5, gemini-4-neon]]
@@ -58,18 +60,18 @@ jobs:
   code_review:
     via: reviewer_resolver
   kubedojo_coordinator:
-    tiers: [[claude-opus-5-5]]
+    tiers: [[claude-opus-5-6]]
     modes: [orchestrator]
   kubedojo_writing:
-    tiers: [[claude-opus-5-5, gemini-4-neon]]
+    tiers: [[claude-opus-5-6, gemini-4-neon]]
     modes: [workspace-write]
   kubedojo_hard_writing:
-    tiers: [[gpt-6.3-astra], [claude-opus-5-5, gemini-4-neon]]
+    tiers: [[gpt-6.3-astra], [claude-opus-5-6, gemini-4-neon]]
     modes: [workspace-write]
   kubedojo_review:
     tiers: [[gpt-6.2-sol, gemini-4-neon, claude-opus-5-5]]
     modes: [read-only]
     review: any
   kubedojo_research:
-    tiers: [[claude-opus-5-5, gemini-4-neon]]
+    tiers: [[claude-opus-5-6, gemini-4-neon]]
     modes: [read-only]

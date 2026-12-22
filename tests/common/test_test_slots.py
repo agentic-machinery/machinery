@@ -1316,6 +1316,32 @@ def test_bad_authority_cannot_expand_past_resident_slots(tmp_path, pool, monkeyp
     assert test_slots.status()["slots_in_use"] == 0
 
 
+@pytest.mark.parametrize(("unit", "limit", "grows"), [
+    ("app.slice/lu-hand-r1-1.service", "1024", True),
+    ("app.slice/lu-hand-r1-1.service", "max", False),
+    ("app.slice/session.scope", "1024", False),
+    ("lu.slice/lu-hand-r1-1.service", "1024", False),
+])
+def test_only_a_placed_worker_with_its_own_cap_grows_an_unactivated_pool(
+    tmp_path, pool, monkeypatch, unit, limit, grows,
+):
+    """Defect class: a server with no activated slice accounting gives all its placed workers two slots together."""
+    directory = tmp_path / unit
+    directory.mkdir(parents=True)
+    (directory / "memory.max").write_text(limit)
+    (tmp_path / "lu.slice").mkdir(exist_ok=True)
+    monkeypatch.delenv("LU_SLICE_CGROUP", raising=False)
+    monkeypatch.setitem(test_slots._memory, "pool_cgroup", lambda env: tmp_path / "lu.slice")
+    monkeypatch.setitem(test_slots._memory["managed"].__globals__, "pool_cgroup", lambda env: tmp_path / "lu.slice")
+    monkeypatch.setattr(test_slots, "_own_cgroup_dir", lambda env=None: directory)
+    monkeypatch.setattr(test_slots, "cgroup_slot_cap", lambda *args, **kwargs: None)
+    monkeypatch.setenv(test_slots.COUNT_ENV, "3")
+    pool = test_slots._open_pool(os.environ)
+    with test_slots.acquire(2, kind="pytest", wait_s=0):
+        assert test_slots.memory_available(pool, os.environ, 3, 1) is grows
+        assert not test_slots.memory_available(pool, os.environ, 3, 2)  # the pool size always holds
+
+
 def test_launcher_rejects_non_numeric_authority_and_live_out_of_range_slot(pool, tmp_path, monkeypatch):
     """A private file with unrelated content cannot cross the boundary or hide a held slot."""
     _capacity_fixture(tmp_path, monkeypatch, ceiling=10)

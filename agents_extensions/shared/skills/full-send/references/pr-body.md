@@ -22,7 +22,8 @@ words in a title or body (rules core P8).
    superseded PR and its head, and lists every inherited blocker by source PR and finding ID with owner,
    disposition and evidence from this head, or the public work item where it stays open. Keep its rounds
    apart from yours, and cite a CTO round extension.
-5. `Size justification: <reason>` above the size signal (`workflow.md` § Merge policy).
+5. `Size justification: <reason>` above the size limit, only for one self-contained change
+   (`workflow.md` § Merge policy, Small PRs).
 6. `Fixes #N` only when every acceptance criterion is delivered; it closes the issue. Otherwise
    `Refs #N`.
 7. **Credit**: the original contributors, then the model and harness that wrote the change, as the

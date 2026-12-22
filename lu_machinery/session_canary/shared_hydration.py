@@ -15,7 +15,6 @@ import math
 import os
 import re
 import socket
-import subprocess
 import threading
 import time
 from contextlib import suppress
@@ -235,22 +234,6 @@ def sanitize_hydration_value(value: Any, *, repo_root: Path | None = None, key: 
             sanitized[raw_key] = sanitize_hydration_value(item, repo_root=repo_root, key=raw_key)
         return sanitized
     raise HydrationSanitizationError("non-json-value")
-
-
-def _reap_pid(process: subprocess.Popen[str], *, timeout: float) -> bool:
-    """Reap ``process.pid`` with waitpid; return whether the child exited."""
-    end = time.monotonic() + timeout
-    while True:
-        try:
-            pid, status = os.waitpid(process.pid, os.WNOHANG)
-        except ChildProcessError:
-            return True
-        if pid:
-            process.returncode = os.waitstatus_to_exitcode(status)
-            return True
-        if time.monotonic() >= end:
-            return False
-        time.sleep(min(0.01, max(0.0, end - time.monotonic())))
 
 
 def _unavailable(reason: str) -> dict[str, str]:

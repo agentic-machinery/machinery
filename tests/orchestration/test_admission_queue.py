@@ -1,0 +1,634 @@
+"""A start refused for host capacity waits and starts by itself (#2996)."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import io
+import json
+import os
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from lu_machinery.dispatcher import admission, cli, host_admission, placement, queue, store, worker
+from lu_machinery.dispatcher.providers.claude import model_id
+from lu_machinery.dispatcher.types import StartRefusal
+from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
+from lu_machinery.orchestration import dispatch_admission as adm
+from lu_machinery.orchestration.task_record_store import archived_task_record_path
+from tests.helpers.product_tree import configured_roots as configured_roots
+
+pytestmark = pytest.mark.usefixtures("configured_roots")
+
+BRIEF = b"Map the parser flags."
+FULL = store.RefusalReason.HOST_CAPACITY
+
+
+class _Pipe(io.BytesIO):
+    def close(self) -> None:
+        self.sent = self.getvalue()
+        super().close()
+
+
+@pytest.fixture
+def waiting(tmp_path, monkeypatch):
+    """The real queue over a private task store; the detached process is this test process."""
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    pauses: list[float] = []
+
+    def sleep(seconds):
+        pauses.append(seconds)
+        assert len(pauses) < 20, "the waiting process never ends"
+
+    monkeypatch.setattr(queue.time, "sleep", sleep)
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    # The waiting process here is this one, so its liveness can be judged also inside a sandbox's own process view.
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+    spawned: list[SimpleNamespace] = []
+
+    def spawn(_cmd, **_kwargs):
+        process = SimpleNamespace(pid=os.getpid(), stdin=_Pipe())
+        spawned.append(process)
+        return process, None
+
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker", spawn)
+    return SimpleNamespace(tasks=tasks, spawned=spawned)
+
+
+def _refusal(*limits, reason=FULL):
+    return host_admission.Refused("❌ refused", 3, admission_record={"limits_hit": list(limits or ["load"])},
+                                  refusal_reason=reason)
+
+
+def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
+            meanwhile=None, early=None):
+    """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
+    argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
+            "--prompt", brief.decode(), *flags]
+    args = cli.build_parser().parse_args(argv)
+    submission = queue.Submission(argv)
+    try:
+        submission.bind(args, "codex", repo, task_id, brief)
+        with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
+                                      refusal_reason=store.RefusalReason.HOST_PREFLIGHT):
+            if early:  # before dispatch frees the id
+                early()
+            if (ended := store.read(task_id, missing_ok=True)) is not None:
+                queue.retire(ended)  # as dispatch does for an id whose last run never started
+            if meanwhile is not None:
+                meanwhile()
+            with submission.publishing():
+                if refusal is None:
+                    _hold(task_id, submission.run_nonce or "own")
+            if refusal is not None:
+                raise refusal
+    except queue.Queued as queued:
+        return queued
+    return submission
+
+
+def _full():
+    raise _refusal()
+
+
+def _hold(task_id, run_nonce):
+    """The creation hold ``host_admission.reserve`` publishes: admitted, but no worker yet."""
+    owner = adm.new_admission_hold(run_nonce)
+    store._write(store.record_path(task_id), {
+        "schema_version": 2, "task_id": task_id, "status": "spawning", "agent": "codex", "run_nonce": run_nonce, "pid": None,
+        "mode": "workspace-write", "started_at": owner["admitted_at"], "finished_at": None, "admission_hold": owner,
+    }, exclusive=True)
+
+
+def _worker_starts(task_id):
+    """What ``worker.start`` records once the supervisor process exists."""
+    store._write(store.record_path(task_id), {**store.read(task_id), "status": "running", "pid": os.getpid(),
+                                              "process_start": worker._identity(os.getpid())})
+
+
+def _own(ticket):
+    return f"{ticket['file']}:{ticket['run_nonce']}"
+
+
+def _retry(monkeypatch, ticket, refusal=None, **options):
+    monkeypatch.setenv(queue.TICKET_ENV, _own(ticket))
+    return _submit(ticket["task_id"], refusal=refusal, **options)
+
+
+def _wait_on(monkeypatch, waiting, index, ticket):
+    """Run the process behind ``ticket`` (the ``index``-th one spawned) to its end."""
+    monkeypatch.setattr("sys.stdin", io.StringIO(waiting.spawned[index].stdin.sent.decode()))
+    return queue.main([ticket["file"], ticket["run_nonce"]])
+
+
+def _once(failures, real):
+    """``real``, which finds the disk full the first time."""
+    def call(*args, **kwargs):
+        if not failures:
+            failures.append(True)
+            raise OSError(errno.ENOSPC, "no space")
+        return real(*args, **kwargs)
+    return call
+
+
+def _lose_waiter(ticket):
+    """Its waiting process is gone, as after a kill or a reboot."""
+    queue._save({**queue._held(ticket), "process_start": "another-boot:1"})
+
+
+@pytest.mark.parametrize(
+    ("mode", "probe", "limit"),
+    [
+        ("workspace-write", adm.HostProbe(64 * 1024**3, 9.0, 1, True), "load"),
+        ("read-only", adm.HostProbe(64 * 1024**3, 9.0, 1, True), "load"),
+        ("read-only", adm.HostProbe(64 * 1024**3, None, 1, True), "host_reading"),
+        ("workspace-write", adm.HostProbe(1024**3, 0.0, 1, True), "host_memory"),
+        ("workspace-write", adm.HostProbe(64 * 1024**3, 0.0, 1, True), "write_workers"),
+    ],
+)
+def test_a_refusal_names_the_limit_it_hit(tmp_path, monkeypatch, mode, probe, limit):
+    """Defect class: every host refusal looks the same, so a reading that failed passes for a full host."""
+    monkeypatch.setattr(adm, "probe_host", lambda *_a, **_k: probe)
+    cap = 0 if limit == "write_workers" else 9
+    decision = adm.evaluate(mode, tmp_path, thresholds=adm.Thresholds(cap, 3.5, 1.5))
+    assert decision.limits_hit == (limit,) == tuple(decision.to_record()["limits_hit"])
+
+
+@pytest.mark.parametrize("mode", ["workspace-write", "read-only"])
+@pytest.mark.parametrize("unreadable", ["memory pressure", "memory authority"])
+def test_state_that_cannot_be_read_is_no_full_host(tmp_path, monkeypatch, mode, unreadable):
+    """Defect class: broken memory accounting queues a start that no finished worker can ever admit."""
+    monkeypatch.setattr(adm, "probe_host", lambda *_a, **_k: adm.HostProbe(64 * 1024**3, 0.0, 1, True))
+    if unreadable == "memory pressure":
+        monkeypatch.setattr(adm, "probe_memory_pressure", lambda: adm.MemoryPressureSample(error="unavailable"))
+    else:
+        gib = 1024**3
+        pool = adm.pool_headroom.PoolCheck(gib, adm.pool_headroom.SliceMemory(current=gib, file_cache=0, high=64 * gib, max=None))
+        monkeypatch.setattr(adm, "probe_pool", lambda _reserve: pool)
+        monkeypatch.setattr(adm, "probe_test_slots", lambda: adm.SlotQueueProbe(skipped="unreadable", memory_error=True))
+    decision = adm.evaluate(mode, tmp_path, thresholds=adm.Thresholds(9, 3.5, 1.5))
+    assert decision.limits_hit == ("host_reading",)
+
+
+def test_a_start_refused_for_capacity_is_queued_and_not_dropped(waiting, capsys):
+    """Defect class: a refused start leaves only a refusal record, so the job is lost unless a caller retries it."""
+    queued = _submit("first", refusal=_refusal("load"))
+    assert queued.report() == 0
+    out, err = capsys.readouterr()
+    [ticket] = queue.tickets()
+    assert out.split() == ["first", ticket["run_nonce"]]
+    assert "queued (limit hit: load)" in err
+    assert store.list_tasks() == []  # a queued start is no refusal
+    # The brief and command reach the waiting process only; the ticket on disk names the brief by its hash.
+    payload = json.loads(waiting.spawned[0].stdin.sent)
+    assert payload["argv"][-1] == BRIEF.decode() and BRIEF.decode() not in json.dumps(ticket)
+    assert ticket["brief_sha256"] == store.digest(BRIEF)
+
+
+def test_a_full_peer_queues_the_start_it_was_pinned_to(waiting):
+    """Defect class: only main's own refusals wait, so a start pinned to a full server is still dropped."""
+    full = placement.PlacementError("placement_server_ineligible", "peer: does_not_fit")
+    assert isinstance(_submit("pinned", "--server", "peer", refusal=full), queue.Queued)
+    for code in ("hello_mismatch", "pressure_unknown"):  # its state is unknown, which is not full
+        with pytest.raises(placement.PlacementError):
+            _submit("broken", "--server", "peer", brief=b"other",
+                    refusal=placement.PlacementError("placement_server_ineligible", f"peer: {code}"))
+
+
+def test_a_refusal_waiting_cannot_fix_is_not_queued(waiting):
+    """Defect class: a full disk or a subscription limit is queued as if a finished worker could free it."""
+    for index, limits in enumerate((["disk", "load"], ["subscription"], ["release_hold"], ["release_pause", "load"],
+                                    ["host_reading", "load"])):
+        with pytest.raises(host_admission.Refused):
+            _submit(f"no-{index}", brief=b"%d" % index, refusal=_refusal(*limits))  # whatever reason it was given
+    assert queue.tickets() == [] and len(store.list_tasks()) == 5
+    # A host limit is worth waiting for even if another limit is named as the reason.
+    both = _refusal("write_workers", "subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
+    assert _submit("both", refusal=both).ticket["limits"] == ["write_workers", "subscription"]
+
+
+def test_the_same_brief_joins_the_queued_job_and_another_model_does_not(waiting):
+    """Defect class: a hand retry starts the job twice, or one brief sent to two models becomes one job."""
+    first = _submit("first", refusal=_refusal())
+    again = _submit("retry", refusal=_refusal())
+    assert again.joined and again.ticket["run_nonce"] == first.ticket["run_nonce"] and len(waiting.spawned) == 1
+    other = _submit("second-model", model="gpt-6.3-astra", refusal=_refusal())
+    assert not other.joined and len(queue.tickets()) == 2
+    with pytest.raises(ValueError, match="start_already_queued"):  # forcing it would run the job twice
+        _submit("forced", "--force-admission", "operator order")
+
+
+def test_one_task_id_cannot_name_two_queued_jobs(waiting):
+    """Defect class: two queued jobs share an id, so the second can never start."""
+    _submit("first", refusal=_refusal())
+    with pytest.raises(ValueError, match="task id already queued"):
+        _submit("first", brief=b"another job", refusal=_refusal())
+
+
+def test_another_spelling_of_the_same_job_joins_it(waiting):
+    """Defect class: a job repeated with a model alias or an upper-case head waits, and later runs, twice."""
+    newest = model_id("opus")
+    _submit("plain", "--pinned-head", "AB" * 20, model="opus", refusal=_refusal())
+    assert _submit("spelled", "--pinned-head", "ab" * 20, model=newest, refusal=_refusal()).joined
+    assert not _submit("elsewhere", "--pinned-head", "ab" * 20, model=newest, repo="other", refusal=_refusal()).joined
+
+
+def test_a_try_that_is_refused_again_keeps_waiting_and_a_final_refusal_is_recorded_once(waiting, monkeypatch):
+    """Defect class: a second refusal drops the job, or a job that can never start waits forever and unreported."""
+    ticket = _submit("job", refusal=_refusal("load")).ticket
+    again = _retry(monkeypatch, ticket, _refusal("write_workers"))
+    assert again.report() == os.EX_TEMPFAIL
+    assert queue.TICKET_ENV not in os.environ  # else the worker's own dispatches would claim this ticket
+    [now] = queue.tickets()
+    assert (now["limits"], now["tries"]) == (["write_workers"], 1)
+    assert _retry(monkeypatch, ticket, _refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)).again
+    with pytest.raises(host_admission.Refused):  # (F13) the host was full and now cannot be read: it could wait for ever
+        _retry(monkeypatch, ticket, _refusal("host_reading"))
+
+    def attempt(*_args):
+        with pytest.raises(host_admission.Refused):
+            _retry(monkeypatch, ticket, _refusal("disk", reason=store.RefusalReason.DISK_PRESSURE))
+        assert store.list_tasks() == []  # the waiting process records it, once
+        return subprocess.CompletedProcess([], 4, b"", b"x\ndisk is full\n")
+
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    assert _wait_on(monkeypatch, waiting, 0, ticket) == 0
+    [record] = store.list_tasks()
+    assert (record["task_id"], record["run_nonce"], record["status"]) == ("job", ticket["run_nonce"], "failed")
+    assert record["refusal_reason"] == "disk_pressure" and record["error"].endswith("disk is full")
+    assert adm.is_unspawned_terminal_record(record) and queue.tickets() == []
+
+
+def test_cancel_drops_a_queued_start_and_its_next_try(waiting, monkeypatch):
+    """Defect class: a queued job cannot be stopped, or starts after its submitter cancelled it."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    assert queue.find("job", ticket["run_nonce"])["status"] == "queued"
+    assert queue.cancel("job", ticket["run_nonce"])["status"] == "cancelled"
+    assert queue.find("job") is None and store.read("job", ticket["run_nonce"])["status"] == "cancelled"
+    monkeypatch.setenv(queue.TICKET_ENV, _own(ticket))
+    with pytest.raises(ValueError, match="queue_ticket_gone"):
+        queue.Submission([])
+
+
+@pytest.mark.parametrize("release_pause", [False, True])
+def test_a_ticket_outlives_a_hold_that_can_still_be_dropped(waiting, monkeypatch, release_pause):
+    """Defect class (F3): a look at the queue removes the ticket for a mere hold, the hold is dropped, the start is lost."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    _retry(monkeypatch, ticket)
+    _lose_waiter(ticket)
+    assert queue.find("job", ticket["run_nonce"])["status"] == "queued"  # this look sweeps
+    assert _submit("again", refusal=_refusal()).joined  # and so does this one
+    if release_pause:
+        host_admission._discard_unused_hold("job", store.read("job"), yielded=True)
+        assert store.read("job", missing_ok=True) is None
+        assert queue.find("job") is None and "queue_waiter_lost" in store.read("job", ticket["run_nonce"])["error"]
+    else:
+        _worker_starts("job")
+        assert queue.find("job") is None and store.read("job")["status"] == "running"
+        _submit("next", brief=b"next", refusal=_refusal())
+        assert [open_ticket["task_id"] for open_ticket in queue.tickets()] == ["next"]
+
+
+def test_a_repeat_does_not_join_a_run_that_already_ended(waiting, monkeypatch):
+    """Defect class: the first run just failed, its process has not tidied up, and the repeat is told to wait for it."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    _retry(monkeypatch, ticket)
+    store._write(store.record_path("job"), {**store.read("job"), "status": "failed", "error": "checkout failed"})
+    repeat = _submit("repeat", refusal=_refusal())
+    assert not repeat.joined and [open_ticket["task_id"] for open_ticket in queue.tickets()] == ["repeat"]
+
+
+def test_a_try_that_dies_with_its_hold_ends_the_start(waiting, monkeypatch):
+    """Defect class: the try is killed after its reservation, and its start waits for ever or vanishes."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+
+    def killed(*_args):
+        _retry(monkeypatch, ticket)
+        monkeypatch.setattr(adm.worktree_prep, "owner_gone", lambda _hold: True)
+        return subprocess.CompletedProcess([], -9, b"", b"")
+
+    monkeypatch.setattr(queue, "_attempt", killed)
+    assert _wait_on(monkeypatch, waiting, 0, ticket) == 0
+    assert store.read("job", ticket["run_nonce"])["status"] == "crashed" and queue.tickets() == []
+
+
+def test_a_cancel_before_the_supervisor_starts_stops_the_try(waiting, monkeypatch):
+    """Defect class (F12): a cancel between the reservation and the start is refused or lost, and the job runs."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    submission = _retry(monkeypatch, ticket)
+    assert queue.cancel("job", ticket["run_nonce"])["cancelling"] is True
+    with pytest.raises(ValueError, match="cancelled while queued"):
+        submission.launching()
+    host_admission._discard_unused_hold("job", store.read("job"), yielded=True)
+    monkeypatch.setattr(queue, "_attempt", lambda *_a: pytest.fail("a cancelled start was tried again"))
+    assert _wait_on(monkeypatch, waiting, 0, ticket) == 0
+    assert store.read("job")["status"] == "cancelled" and queue.tickets() == []
+
+
+@pytest.mark.parametrize("end", ["it stops itself", "it dies first"])
+def test_a_cancel_the_try_missed_reaches_the_supervisor(waiting, monkeypatch, end):
+    """Defect class (F12): try and waiting process die, or a look at the queue drops the mark, and the worker runs on."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    submission = _retry(monkeypatch, ticket)
+    submission.launching()
+    assert not queue.cancelled("job", ticket["run_nonce"])
+    queue.cancel("job")
+    _worker_starts("job")
+    _lose_waiter(ticket)
+    with pytest.raises(ValueError, match="is being cancelled"):  # nobody joins it, and this look keeps the mark
+        _submit("again", refusal=_refusal())
+    assert queue.cancelled("job", ticket["run_nonce"]) and not queue.cancelled("job", "another run")
+    if end == "it stops itself":
+        store._write(store.record_path("job"), {**store.read("job"), "status": "cancelled"})
+    else:
+        store._write(store.record_path("job"), {**store.read("job"), "process_start": "another-boot:1"})
+    _submit("next", brief=b"next", refusal=_refusal())
+    assert [open_ticket["task_id"] for open_ticket in queue.tickets()] == ["next"]
+
+
+def test_a_cancel_after_the_pid_is_known_goes_to_the_task(waiting, monkeypatch):
+    """Defect class: the ticket still answers for a running task, so a late cancel only marks a file."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    _retry(monkeypatch, ticket)
+    _worker_starts("job")
+    assert queue.cancel("job") is None and queue.find("job") is None
+    assert not queue.cancelled("job", ticket["run_nonce"])
+
+
+@pytest.mark.parametrize("last_moment", [False, True])
+def test_no_start_is_queued_under_an_id_another_run_took(waiting, monkeypatch, last_moment):
+    """Defect class (F18): two jobs with one id pass the early check, one starts, the other waits and can never end."""
+    def the_other_job_starts():
+        _hold("job", "other")
+        _worker_starts("job")
+
+    if last_moment:  # after this start found the id free
+        monkeypatch.setattr(queue.Submission, "_join", lambda _self, request: "run_nonce" in request and the_other_job_starts())
+    with pytest.raises(host_admission.Refused):
+        _submit("job", refusal=_refusal(), meanwhile=None if last_moment else the_other_job_starts)
+    assert queue.tickets() == [] == waiting.spawned and store.read("job")["run_nonce"] == "other"
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_a_start_is_queued_only_under_an_id_it_can_use(waiting, archived):
+    """Defect class (F18): the id's last run never started, but its record is archived, so nothing can replace it."""
+    _lose_waiter(_submit("job", refusal=_refusal()).ticket)
+    assert queue.find("job") is None and adm.is_unspawned_terminal_record(store.read("job"))
+    if archived:
+        path = archived_task_record_path(waiting.tasks, "job")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store.record_path("job").rename(path)
+        with pytest.raises(host_admission.Refused):
+            _submit("job", brief=b"again", early=_full)
+        assert queue.tickets() == []
+    else:
+        ticket = _submit("job", brief=b"again", early=_full).ticket
+        assert store.read("job", missing_ok=True) is None  # the last run's record is out of the way
+        assert queue.cancel("job")["run_nonce"] == ticket["run_nonce"]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_repeat_does_not_join_a_run_that_just_crashed_under_the_same_id(waiting, monkeypatch, refused):
+    """Defect class (F21): freeing the id first hides that the queued run ended, so the repeat waits for a dead run."""
+    first = []
+
+    def queued_and_crashed():
+        first.append(_submit("job", refusal=_refusal()).ticket)
+        _retry(monkeypatch, first[0])
+        with monkeypatch.context() as gone:
+            gone.setattr(adm.worktree_prep, "owner_gone", lambda _hold: True)
+            assert worker._observe(store.read("job"))["status"] == "crashed"
+        if refused:
+            raise _refusal()
+
+    repeat = _submit("job", early=queued_and_crashed)
+    if refused:
+        assert not repeat.joined and [ticket["run_nonce"] for ticket in queue.tickets()] == [repeat.ticket["run_nonce"]]
+        assert repeat.ticket["run_nonce"] != first[0]["run_nonce"] and len(waiting.spawned) == 2
+    else:
+        assert isinstance(repeat, queue.Submission) and queue.tickets() == [] and store.read("job")["run_nonce"] == "own"
+    assert store.read_for_wait("job", first[0]["run_nonce"])["status"] == "crashed"
+
+
+def test_a_start_that_never_waits_cannot_take_a_queued_id(waiting, monkeypatch):
+    """Defect class (F18): a relayed start publishes a record under a waiting start's id, which can then never end."""
+    _submit("job", refusal=_refusal())
+    with pytest.raises(ValueError, match="task id already queued"), queue.unclaimed("job"):
+        pytest.fail("published")
+    with queue.unclaimed("other"):
+        pass
+    monkeypatch.setattr(queue, "enabled", lambda: False)
+    monkeypatch.setenv("LU_TASKS_DIR", str(waiting.tasks / "unused"))
+    assert queue.unclaimed("job") is None  # with the queue off and never used, nothing is locked
+
+
+def test_the_waiting_process_tries_until_the_job_started(waiting, monkeypatch):
+    """Defect class: a queued start needs someone to run it again, or is tried once more after it started."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    tries = []
+
+    def attempt(_payload, brief, own):
+        tries.append((own, brief))
+        if len(tries) < 3:
+            return subprocess.CompletedProcess([], os.EX_TEMPFAIL, b"", b"")
+        _hold("job", ticket["run_nonce"])
+        _worker_starts("job")
+        return subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    assert _wait_on(monkeypatch, waiting, 0, ticket) == 0
+    assert tries == [(_own(ticket), BRIEF)] * 3
+    assert queue.tickets() == [] and store.read("job")["status"] == "running"
+
+
+def test_a_brief_that_cannot_reach_the_waiting_process_is_refused(waiting, monkeypatch):
+    """Defect class: the submitter is told "refused" while a ticket without a brief stays behind."""
+    monkeypatch.setattr(_Pipe, "write", lambda *_a: (_ for _ in ()).throw(BrokenPipeError()), raising=False)
+    with pytest.raises(host_admission.Refused):
+        _submit("job", refusal=_refusal())
+    assert queue.tickets() == [] and [record["requested_task_id"] for record in store.list_tasks()] == ["job"]
+
+
+def test_the_queue_is_off_unless_the_setting_is_true(waiting, monkeypatch, tmp_path):
+    """Defect class: landing the queue changes what a refused dispatch does before anyone turned it on."""
+    monkeypatch.undo()
+    monkeypatch.setenv("LU_TASKS_DIR", str(waiting.tasks))
+    assert queue.enabled() is False and queue.submission(["dispatch"]) is None
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    assert queue.submission(["dispatch"]) is not None
+
+
+def test_a_start_left_from_before_the_queue_was_turned_off_is_not_run_twice(waiting, monkeypatch):
+    """Defect class: turning the queue off hides the waiting starts, and a repeated brief runs beside them."""
+    _submit("waits", refusal=_refusal())
+    monkeypatch.setattr(queue, "enabled", lambda: False)
+    assert queue.submission(["dispatch"]) is not None
+    with pytest.raises(ValueError, match="start_already_queued"):
+        _submit("repeat", refusal=_refusal())
+    with pytest.raises(host_admission.Refused):
+        _submit("new", brief=b"new", refusal=_refusal())
+    assert [ticket["task_id"] for ticket in queue.tickets()] == ["waits"]
+
+
+def test_a_start_whose_waiting_process_died_is_reported(waiting):
+    """Defect class: after a reboot the submitter waits for ever for a start that nobody will try again."""
+    ticket = _submit("lost", refusal=_refusal()).ticket
+    _lose_waiter(ticket)
+    assert not _submit("next", brief=b"next", refusal=_refusal()).joined
+    record = store.read("lost", ticket["run_nonce"])
+    assert record["status"] == "failed" and "queue_waiter_lost" in record["error"]
+
+
+def test_an_old_waiting_process_leaves_the_job_queued_again_alone(waiting, monkeypatch):
+    """Defect class: the process of a cancelled start finds its successor under the same file name and ends it."""
+    old = _submit("old", refusal=_refusal()).ticket
+    queue.cancel("old", old["run_nonce"])
+    new = _submit("new", refusal=_refusal()).ticket
+    assert new["file"] == old["file"] and new["run_nonce"] != old["run_nonce"]
+    monkeypatch.setattr(queue, "_attempt", lambda *_a: pytest.fail("the cancelled start was tried again"))
+    assert _wait_on(monkeypatch, waiting, 0, old) == 0
+    monkeypatch.setenv(queue.TICKET_ENV, _own(old))
+    with pytest.raises(ValueError, match="queue_ticket_gone"):
+        queue.Submission([])
+    assert queue.tickets() == [new] and store.read("new", missing_ok=True) is None
+
+
+@pytest.mark.parametrize("end", ["failed", "cancelled"])
+def test_a_try_whose_job_ended_and_was_queued_again_does_not_run_or_change_the_new_one(waiting, monkeypatch, end):
+    """Defect class: a try outlives its cancelled or lost ticket and starts it after all, or changes the new job's."""
+    old = _submit("old", refusal=_refusal()).ticket
+
+    def replace():
+        if end == "cancelled":
+            queue.cancel("old", old["run_nonce"])
+        else:
+            queue._save({**old, "process_start": "another-boot:1"})
+        _submit("new", refusal=_refusal("write_workers"))
+
+    assert _retry(monkeypatch, old, meanwhile=replace).again  # its process then finds no ticket of its own
+    [new] = queue.tickets()
+    assert (new["task_id"], new["limits"], new["tries"]) == ("new", ["write_workers"], 0)
+    assert store.read("old")["status"] == end
+
+
+def test_the_last_check_and_the_start_are_one_step(waiting):
+    """Defect class: two copies pass the early checks together, one queues, the other starts, and the job runs twice."""
+    copy = _submit("copy", meanwhile=lambda: _submit("first", refusal=_refusal()))
+    assert copy.joined and copy.ticket["task_id"] == "first" and store.read("copy", missing_ok=True) is None
+
+
+def test_the_reservation_publishes_inside_the_queue_lock(waiting, monkeypatch):
+    """Defect class: the start is published after the queue lock is gone, so a copy can queue in between."""
+    argv = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--prompt", "x"]
+    args = cli.build_parser().parse_args(argv)
+    submission = queue.Submission(argv)
+    submission.bind(args, "codex", "public", "held", b"x")
+    locked = []
+
+    def look(*_args, **_kwargs):
+        with (queue.directory() / "queue.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                locked.append(True)
+                return adm.AdmissionDecision(admitted=False, mode="read-only", failures=("full",))
+        raise AssertionError("the queue lock is free while the reservation decides")
+
+    decision = SimpleNamespace(thresholds=None)
+    monkeypatch.setattr(host_admission, "evaluate", look)
+    monkeypatch.setattr(host_admission, "_capacity_lock", lambda _placed: contextlib.nullcontext())
+    with pytest.raises(host_admission.Refused), host_admission.reserve(
+            "held", "read-only", decision, agent="codex", disk_guard=lambda: False,
+            gate=submission.publishing()):
+        pass
+    assert locked == [True]
+    assert isinstance(_submit("next", brief=b"next", refusal=_refusal()), queue.Queued)  # and released with it
+
+
+def test_a_lost_run_relaunched_under_its_id_stays_ended(waiting, monkeypatch):
+    """Defect class: a try sees no record, because a relaunch just moved it aside, and starts the ended run."""
+    old = _submit("job", refusal=_refusal()).ticket
+
+    def lost_and_moved_aside():
+        _lose_waiter(old)
+        assert queue.find("job") is None
+        worker.retire_unspawned_run(store.read("job"))
+
+    assert _retry(monkeypatch, old, meanwhile=lost_and_moved_aside).again
+    assert store.read("job", missing_ok=True) is None
+
+
+def test_a_setup_failure_that_leaves_a_tree_ends_the_start_with_that_failure(waiting, monkeypatch, tmp_path):
+    """Defect class: the record of such a start stays "spawning" until a cleanup reports a crash instead."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    submission = _retry(monkeypatch, ticket)
+    hold = {**store.read("job"), "worktree_path": str(tmp_path), "repo": "public"}
+    store._write(store.record_path("job"), hold)
+    args = cli.build_parser().parse_args(["dispatch", "--agent", "codex", "--model", "m", "--mode", "read-only", "--prompt", "x"])
+    with pytest.raises(ValueError, match="checkout failed"), admission.record_refusal(
+            args, "codex", StartRefusal.SETUP, task_id="job", hold=hold, submission=submission):
+        raise ValueError("checkout failed")
+    [record] = store.list_tasks()
+    assert (record["task_id"], record["status"], record["never_started_reason"]) == ("job", "failed", "setup_refusal")
+    assert "checkout failed" in record["error"]
+
+
+@pytest.mark.parametrize("end", ["cancelled", "lost", "refused", "previous run"])
+def test_a_ticket_stays_until_its_record_is_written(waiting, monkeypatch, end):
+    """Defect class: the store is full for a moment, the ticket goes without a record, and the job vanishes."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    failures: list[bool] = []
+    full_once = _once(failures, store._write)
+    if end == "previous run":  # the id's earlier run cannot be moved aside for a moment
+        store._write(store.record_path("job"), {
+            "schema_version": 2, "task_id": "job", "run_nonce": "earlier", "status": "failed", "pid": None,
+            "never_started_reason": "setup_refusal", "requested_task_id": "job"}, exclusive=True)
+        monkeypatch.setattr(store, "archive_superseded", _once(failures, store.archive_superseded))
+        with pytest.raises((OSError, ValueError)):
+            queue.cancel("job")
+        assert queue.find("job")["status"] == "queued" and queue.cancel("job")["status"] == "cancelled"
+        assert failures and queue.tickets() == []
+        return
+    monkeypatch.setattr(store, "_write", full_once)
+    if end == "cancelled":
+        with pytest.raises(OSError, match="no space"):
+            queue.cancel("job")
+        assert queue.find("job")["status"] == "queued"
+        assert queue.cancel("job")["status"] == "cancelled"
+    elif end == "lost":
+        queue._save({**ticket, "process_start": "another-boot:1"})
+        assert queue.find("job")["waiter_alive"] is False
+        assert queue.find("job") is None and "queue_waiter_lost" in store.read("job")["error"]
+    else:
+        monkeypatch.setattr(queue, "_attempt", lambda *_a: subprocess.CompletedProcess([], 2, b"", b"no such model\n"))
+        assert _wait_on(monkeypatch, waiting, 0, ticket) == 0
+        assert store.read("job")["error"].endswith("no such model")
+    assert failures and queue.tickets() == []
+
+
+@pytest.mark.parametrize(("typed", "bucket"), [(True, "route_eligibility"), (False, "setup_refusal")])
+def test_a_try_refused_before_the_queue_step_ends_under_its_own_id_and_reason(waiting, monkeypatch, typed, bucket):
+    """Defect class: such a try leaves a second record under a new id and blames the capacity it first waited for."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+
+    def attempt(payload, _brief, own):
+        monkeypatch.setenv(queue.TICKET_ENV, own)
+        submission = queue.Submission(payload["argv"])
+        args = cli.build_parser().parse_args(payload["argv"])
+        args.task_id = None
+        if typed:
+            with pytest.raises(host_admission.Refused), admission.record_refusal(
+                    args, "codex", StartRefusal.ELIGIBILITY, submission=submission):
+                raise host_admission.Refused("safe mode", 2)
+        return subprocess.CompletedProcess([], 2, b"", b"safe mode\n")
+
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    _wait_on(monkeypatch, waiting, 0, ticket)
+    [record] = store.list_tasks()
+    assert (record["task_id"], record["never_started_reason"]) == ("job", bucket) and "refusal_reason" not in record

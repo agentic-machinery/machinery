@@ -111,12 +111,6 @@ def _parse_fleet_taxonomy(path: Path, content: bytes) -> TaxonomyRegistry:
     )
 
 
-def list_valid_names(*, taxonomy_path: Path | None = None) -> tuple[str, ...]:
-    """Return all valid area IDs and aliases sorted alphabetically."""
-    registry = load_fleet_taxonomy(taxonomy_path)
-    return tuple(sorted(registry.alias_to_area.keys()))
-
-
 def resolve_area(
     name: str | int,
     *,
