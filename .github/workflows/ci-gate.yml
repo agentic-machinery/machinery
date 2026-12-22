@@ -1458,7 +1458,9 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
           product="$GITHUB_WORKSPACE/product"
-          candidate="$work/product-consumer/.venv/bin/python"
+          # As in the release cut, the project interpreter is the checkout's .venv and no interpreter variable is set.
+          ln -s "$work/product-consumer/.venv" "$product/.venv"
+          candidate="$product/.venv/bin/python"
           plan="$work/affected-product.json"
           jq -j '.tests[] + "\u0000"' "$plan" > "$work/affected-tests"
           mapfile -d '' -t tests < "$work/affected-tests"
@@ -1474,7 +1476,7 @@ jobs:
           state="$(mktemp -d "$work/affected-state.XXXXXX")"
           cd "$product"
           # Distribute the whole selection by file. A crashed worker fails the run.
-          env -u PYTHONPATH LEARN_UKRAINIAN_PYTHON="$candidate" LU_BACKUP_PYTHON="$candidate" LU_PRODUCT_ROOT="$product" \
+          env -u PYTHONPATH -u LEARN_UKRAINIAN_PYTHON -u LU_PYTHON LU_BACKUP_PYTHON="$candidate" LU_PRODUCT_ROOT="$product" \
             LU_STATE_ROOT="$state" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$product" \
             "$candidate" -m pytest -q -p no:cacheprovider -p no:rerunfailures -n 2 --dist=loadfile --max-worker-restart=0 \
             --timeout=120 --timeout-method=thread --strict-markers -m "$marker" -- "${tests[@]}"
