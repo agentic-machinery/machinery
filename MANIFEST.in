@@ -46,7 +46,6 @@ include agents_extensions/shared/hooks/stamp-pytest.sh
 include agents_extensions/shared/hooks/tool-timing.sh
 include agents_extensions/shared/hooks/tool_names.py
 include agents_extensions/shared/prompts/dynamic-area-epic-fleet-governor.md
-include agents_extensions/shared/prompts/nightly-audit.md
 include agents_extensions/shared/rules/_load-via-api.md
 include agents_extensions/shared/rules/catalog-routing-tables.md
 include agents_extensions/shared/rules/cli-help-standard.md
@@ -106,13 +105,7 @@ include agents_extensions/shared/skills/full-stop/SKILL.md
 include agents_extensions/shared/skills/local-code-review/SKILL.md
 include agents_extensions/shared/skills/local-code-review/local-code-review-checklist.md
 include agents_extensions/shared/skills/modernize/SKILL.md
-include agents_extensions/shared/skills/moonshot-code/SKILL.md
-include agents_extensions/shared/skills/moonshot-code/references/code.md
-include agents_extensions/shared/skills/moonshot-code/references/moonshot-core.md
-include agents_extensions/shared/skills/moonshot-it-lessons/SKILL.md
-include agents_extensions/shared/skills/moonshot-it-lessons/references/it.md
-include agents_extensions/shared/skills/moonshot-uk-lessons/SKILL.md
-include agents_extensions/shared/skills/moonshot-uk-lessons/references/ukrainian.md
+include agents_extensions/shared/skills/moonshot/SKILL.md
 include agents_extensions/shared/skills/pr-comments/SKILL.md
 include agents_extensions/shared/skills/pstack-provenance.md
 include agents_extensions/shared/skills/review-loop/SKILL.md
@@ -129,10 +122,8 @@ include agents_extensions/shared/skills/task-family-manager/references/restore-r
 include agents_extensions/shared/skills/test-prune/SKILL.md
 include agents_extensions/shared/skills/test-prune/references/categories.md
 include agents_extensions/shared/skills/test-prune/references/classifier-brief.md
-include agents_extensions/shared/skills/test-prune/references/design.md
 include agents_extensions/shared/skills/test-prune/references/evidence.md
 include agents_extensions/shared/skills/test-prune/references/pr-template.md
-include agents_extensions/shared/skills/test-prune/references/research.md
 include agents_extensions/shared/skills/test-prune/scripts/ci_test_env.sh
 include agents_extensions/shared/skills/test-prune/scripts/prune_evidence.py
 include agents_extensions/shared/skills/test-prune/scripts/prune_pytest_plugin.py
