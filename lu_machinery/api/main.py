@@ -60,7 +60,7 @@ except ImportError:
     from ..path_safety import _clean_parts  # scripts.api package import (production)
 
 from lu_machinery.orchestration import issue_stream_audit as isa
-from lu_machinery.orchestration.fleet_repos import FleetRepoError, registered_repo, resolve_active_fleet_repo
+from lu_machinery.orchestration.fleet_repos import FleetRepoError, learn_ukrainian_slug, resolve_active_fleet_repo
 
 from . import config, orient_steering, subscriptions
 from . import delegate_router as delegate_api
@@ -676,7 +676,7 @@ def _collect_issues_orient_data(ctx: MonitorContext | None = None) -> dict:
     """
     issue_limit = 10
     try:
-        payload = github_rest.list_open_issues(registered_repo().github, limit=issue_limit, timeout=5.0)
+        payload = github_rest.list_open_issues(learn_ukrainian_slug(), limit=issue_limit, timeout=5.0)
     except github_rest.GitHubRestTimeout as exc:
         raise RuntimeError(str(exc)) from exc
     except github_rest.GitHubRestError as exc:
@@ -820,7 +820,7 @@ def _collect_idle_prs_orient_data(ctx: MonitorContext | None = None) -> dict[str
     """
     try:
         payload = github_rest.list_open_prs(
-            registered_repo().github,
+            learn_ukrainian_slug(),
             limit=1000,
             timeout=IDLE_PR_FETCH_TIMEOUT_S,
             include_comments=True,

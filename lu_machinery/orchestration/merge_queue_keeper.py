@@ -4497,14 +4497,12 @@ _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 
 def _is_default_repo(repo: str) -> bool:
-    norm = normalize_repository(repo)
-    if norm == normalize_repository(registered_repo().github):
-        return True
+    """Whether *repo* owns the unsuffixed state and lock: the configured product, else the registry default."""
     try:
-        configured_slug = configured_github_slug()
+        owner = configured_github_slug()
     except MachineryConfigError:
-        return False
-    return configured_slug is not None and norm == normalize_repository(configured_slug)
+        owner = None
+    return normalize_repository(repo) == normalize_repository(owner or registered_repo().github)
 
 
 def default_keeper_paths(repo_root: Path, repo: str | None = None) -> tuple[Path, Path]:

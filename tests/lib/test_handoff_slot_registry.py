@@ -372,7 +372,8 @@ def test_kube_dojo_wrapper_dry_run_binds_its_claude_lane(launch_root: Path) -> N
     assert "session epic=kube-dojo slot=claude-kube-dojo handoff=" in result.stdout
     assert "would select agent infra-orchestrator for lane kube-dojo" in result.stdout
     assert "--model claude-opus-5-6" in result.stdout
-    assert "drive epic #2272 of the fleet repository kube-dojo" in result.stdout
+    prompt = next(line for line in result.stdout.splitlines() if "#2272" in line)
+    assert "--repo kube-dojo" in prompt
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])

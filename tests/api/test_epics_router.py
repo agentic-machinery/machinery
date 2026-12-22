@@ -498,6 +498,7 @@ def test_epics_graph_endpoint_contract_and_structure(tmp_path: Path, monkeypatch
     client = _client(tmp_path, monkeypatch)
 
     mock_audit = {
+        "repository": "invented-org/audited",
         "generated_at": 1700000000,
         "membership_complete": True,
         "incomplete_nodes": [],
@@ -569,7 +570,7 @@ def test_epics_graph_endpoint_contract_and_structure(tmp_path: Path, monkeypatch
     assert first_item["number"] == 7269
     assert first_item["title"] == "Epics graph endpoint"
     assert first_item["state"] == "open"
-    assert first_item["url"] == "https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/7269"
+    assert first_item["url"] == "https://github.com/invented-org/audited/issues/7269"
 
 
 def test_epics_graph_stale_and_no_cache_fallbacks(tmp_path: Path, monkeypatch) -> None:

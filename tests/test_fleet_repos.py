@@ -885,6 +885,34 @@ def test_the_pinned_product_identity_follows_only_the_installed_registry(invente
         public_repository_id()
 
 
+def test_one_repository_owns_the_unsuffixed_keeper_state(invented_registry, tmp_path, monkeypatch):
+    """Defect class: two repositories share one queue history, whose entries are bare PR numbers."""
+    from lu_machinery.orchestration.merge_queue_keeper import default_keeper_paths
+
+    (tmp_path / "state").mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path / "state"))
+    owner = default_keeper_paths(tmp_path)
+    assert default_keeper_paths(tmp_path, "invented-org/site") == owner
+    rows, write = invented_registry
+    del rows["public"]["default"]
+    rows["machinery"]["default"] = True
+    write()
+    assert default_keeper_paths(tmp_path, "invented-org/site") == owner
+    assert not set(default_keeper_paths(tmp_path, "invented-org/tools")) & set(owner)
+
+
+def test_orient_reads_only_the_installed_public_repository(invented_registry, monkeypatch):
+    """Defect class: the Orient sections follow a profile instead of the installed public repository."""
+    from lu_machinery.api import main
+
+    read: list[str] = []
+    for name in ("list_open_issues", "list_open_prs"):
+        monkeypatch.setattr(main.github_rest, name, lambda repo, **_kw: read.append(repo) or [])
+    main._collect_issues_orient_data()
+    main._collect_idle_prs_orient_data()
+    assert read == [fleet_repos.learn_ukrainian_slug()] * 2
+
+
 @pytest.mark.parametrize("trackers", [[7], {"epic": 0}, {"epic": True}, {"epic": "7"}, {" ": 7}])
 def test_invalid_trackers_are_refused_by_the_loader_and_the_schema(tmp_path, trackers):
     """Defect class: a malformed issue number passes validation and is read as another issue."""

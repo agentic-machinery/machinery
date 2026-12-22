@@ -122,6 +122,17 @@ def test_configured_public_epic_allows_without_api_lookup() -> None:
     assert decision.destination is None
 
 
+def test_configured_epic_outside_the_stream_registry_is_refused() -> None:
+    """Defect class: a moved tracker approves new work on an epic that the stream registry does not list."""
+    with pytest.raises(ValueError, match="stream registry does not match"):
+        gate.decide_scope(
+            action="new_dispatch",
+            issue=_issue(PUBLIC, 4542),
+            stream_registry={**REGISTRY, "hramatka": [4543]},
+            reader=lambda _issue_ref: pytest.fail("a mismatch needs no lookup"),
+        )
+
+
 def test_public_native_child_of_hramatka_epic_allows() -> None:
     decision = gate.decide_scope(
         action="new_scope",

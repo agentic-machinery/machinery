@@ -336,6 +336,9 @@ def evaluate_scope(
             outcome=Outcome.ESCALATE,
             reason=f"{issue.display()} is operator-only host mutation work and needs verified operator GO",
         )
+    destinations = _stream_destinations(stream_registry)
+    if config.stream_name not in destinations or config.public_epic not in stream_registry[config.stream_name]:
+        raise ValueError("stream registry does not match the configured Hramatka epic")
     if issue.repository == config.public_repository and issue.number == config.public_epic:
         return GateDecision(
             outcome=Outcome.ALLOW,
@@ -348,9 +351,6 @@ def evaluate_scope(
             reason=f"{repository_kind} issue authority is UNKNOWN; new Hramatka work is fail-closed",
         )
 
-    destinations = _stream_destinations(stream_registry)
-    if config.stream_name not in destinations or config.public_epic not in stream_registry[config.stream_name]:
-        raise ValueError("stream registry does not match the configured Hramatka epic")
     if issue.repository == config.public_repository:
         return _gate_public_issue(
             issue,
