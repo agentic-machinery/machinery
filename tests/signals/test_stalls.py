@@ -209,7 +209,7 @@ def test_observe_only_records_stalls_and_tells_nobody(stall_loop: _Loop) -> None
 def test_bot_helper_uses_the_gateway_and_never_reports_a_failed_send_as_sent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """Defect class: an unset or failing gateway counts as told, or its private output reaches the ledger."""
+    """Defect class: an unset or failing gateway counts as told, its private output reaches the ledger, or a long list is refused."""
     def send() -> DeliveryReceipt:
         return BotGatewayNotifier().send(bot="eggbot", body="two stalled", idempotency_key="k:1", timeout_s=20)
 
@@ -227,6 +227,9 @@ def test_bot_helper_uses_the_gateway_and_never_reports_a_failed_send_as_sent(
     assert json.loads(seen.read_text()) == [
         ["--config", "cfg", "send", "--bot", "eggbot", "--idempotency-key", "k:1"], "two stalled",
     ]
+    assert BotGatewayNotifier().send(bot="eggbot", body="- stall é\n" * 5000, idempotency_key="k:2", timeout_s=20).ok
+    long_body = json.loads(seen.read_text())[1]
+    assert len(long_body.encode()) <= notify.BOT_BODY_MAX_BYTES and long_body.endswith("- stall é" + notify._BOT_BODY_CUT)
     script.write_text("import sys\nsys.exit('private detail')\n", encoding="utf-8")
     assert (send().ok, send().error) == (False, "bot_gateway_exit:1")
 

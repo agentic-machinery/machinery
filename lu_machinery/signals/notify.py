@@ -51,6 +51,8 @@ SMTP_STARTTLS_ENV = "LU_SIGNALS_SMTP_STARTTLS"
 # The bot gateway's own send command. It stores the message in Fleet Comms and wakes the bot.
 BOT_SCRIPT_ENV = "LU_SIGNALS_BOT_SCRIPT"
 BOT_CONFIG_ENV = "LU_SIGNALS_BOT_CONFIG"
+BOT_BODY_MAX_BYTES = 16 * 1024  # not-a-parameter: the gateway refuses a longer message
+_BOT_BODY_CUT = "\n(list cut, the rest is in `signals status`)"
 
 _CASE_REF_RE = re.compile(r"^SIG-[0-9A-F]{12}\Z")
 _ACT_NOW_CTO_DELAY_S = 600.0
@@ -387,6 +389,9 @@ class BotGatewayNotifier:
         script = os.environ.get(BOT_SCRIPT_ENV, "").strip()
         config = os.environ.get(BOT_CONFIG_ENV, "").strip()
         error: str | None = None
+        if len(body.encode()) > BOT_BODY_MAX_BYTES:
+            room = BOT_BODY_MAX_BYTES - len(_BOT_BODY_CUT)
+            body = body.encode()[:room].decode(errors="ignore").rpartition("\n")[0] + _BOT_BODY_CUT
         if not script or not config:
             error = "bot_gateway_unconfigured"
         else:
