@@ -544,6 +544,7 @@ tests/orchestration/task_family/test_graph_planner.py
 tests/orchestration/task_family/test_rollover.py
 tests/orchestration/task_family/test_rollover_registry.py
 tests/orchestration/test_admission_shadow.py
+tests/orchestration/test_admission_queue.py
 tests/orchestration/test_archived_thread_cleanup.py
 tests/orchestration/test_backup_failure_alert.py
 tests/orchestration/test_check_worktree_cleanup_integrity.py
@@ -711,6 +712,7 @@ tests/dispatcher/test_codex_accounts.py
 tests/dispatcher/test_codex_read_only_scratch.py
 tests/dispatcher/test_core.py
 tests/dispatcher/test_core_admission.py
+tests/dispatcher/test_queued_start.py
 tests/dispatcher/test_dispatch_card_gate.py
 tests/dispatcher/test_core_branch_start.py
 tests/dispatcher/test_core_delivery.py

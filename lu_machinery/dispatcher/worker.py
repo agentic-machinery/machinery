@@ -60,6 +60,7 @@ from lu_machinery.dispatcher import (
     placement,
     pool_selector,
     providers,
+    queue,
     runtime_context,
     scratch,
     store,
@@ -3915,6 +3916,9 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
     stdout_path, stderr_path = store.name_stream_logs(record, path)
     try:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+        if queue.cancelled(spec.task_id, str(record.get("run_nonce"))):
+            cancel_requested = True  # only ever set: a signal may set it during the look
+        checkpoint()
         try:
             git.pin_settlement_registry()
         except (OSError, ValueError) as exc:
@@ -4954,9 +4958,14 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
     inside = bool(os.environ.get(write_boundary.BROKER_ENV))
     seen: dict | None = None
     while True:
-        current = store.read_for_wait(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
-        record = seen = _read_only(current) if inside else _observe(current)
-        if record["status"] not in store.ACTIVE:
+        # A start waiting for host capacity has no record that speaks for it yet (#2996).
+        queued = queue.find(task_id, nonce) if seen is None else None
+        if queued is not None:
+            record = queued
+        else:
+            current = store.read_for_wait(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
+            record = seen = _read_only(current) if inside else _observe(current)
+        if queued is None and record["status"] not in store.ACTIVE:
             if record.get("schema_version") == 2 and not inside:
                 # Crash recovery settles a terminal task under this lock; report it only after that ends.
                 with store.task_state_lock(store.record_path(task_id)):
