@@ -52,3 +52,13 @@ def current_sol() -> str:
 
     # Plain read: leaves load_model_catalog's cache cold for tests that patch or clear it.
     return yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8"))["seats"]["openai_frontier"]["model_id"]
+
+
+@functools.cache
+def configured_claude(seat: str) -> str:
+    """The configured model of a Claude seat: ``cto``, ``driver`` or ``interactive`` (``config/driver_lanes.json``)."""
+    import json
+
+    from lu_machinery.common.repo_root import machinery_path
+
+    return json.loads(machinery_path("config/driver_lanes.json").read_text(encoding="utf-8"))["claude_models"][seat]

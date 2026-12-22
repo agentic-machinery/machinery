@@ -20,7 +20,7 @@ from lu_machinery.session_streams.model import LeaseHolder
 from lu_machinery.session_streams.store import NotFoundError, SessionStreamStore
 from tests.epics_monitor_stub import epics_monitor_stub as epics_monitor_stub
 from tests.epics_monitor_stub import isolated_monitor_state as isolated_monitor_state
-from tests.helpers import current_sol
+from tests.helpers import configured_claude, current_sol
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import HostLayout, build_host_layout
 from tests.host_context.conftest import git as fixture_git
@@ -58,7 +58,7 @@ def clean_selection(monkeypatch: pytest.MonkeyPatch, _launcher_parent_environmen
 @pytest.mark.parametrize("name", WRAPPERS)
 @pytest.mark.parametrize("case", ("default", "model", "effort", "environment", "precedence"))
 def test_cto_selection_and_dry_run(name: str, case: str, launch_with_usage) -> None:
-    model = "claude-opus-5-5" if name == WRAPPERS[0] else CURRENT_SOL
+    model = configured_claude("cto") if name == WRAPPERS[0] else CURRENT_SOL
     alternate = "claude-opus-5-5[1m]" if name == WRAPPERS[0] else model
     args: tuple[str, ...] = ()
     env: dict[str, str] = {}
@@ -232,7 +232,7 @@ def test_cto_epics_refusal_gates_execute_without_dry_run(
 
 @pytest.mark.parametrize(
     "name, model",
-    ((WRAPPERS[0], "claude-opus-5-5"), (WRAPPERS[0], "claude-opus-5-5[1m]"), (WRAPPERS[1], CURRENT_SOL)),
+    ((WRAPPERS[0], configured_claude("cto")), (WRAPPERS[0], "claude-opus-5-5[1m]"), (WRAPPERS[1], CURRENT_SOL)),
 )
 def test_scope_reentry_preserves_cto_defaults_and_explicit_opus(tmp_path: Path, name: str, model: str) -> None:
     root, env = _runtime_checkout(tmp_path)
@@ -682,10 +682,22 @@ def test_cto_workspace_launch_supervisor_and_driver_state_from_a_non_git_directo
     assert result.returncode == 0, result.stdout + result.stderr
     argv = argv_file.read_bytes().split(b"\0")[:-1]
     assert argv[0] == b"claude" and argv[argv.index(b"--agent") + 1] == b"cto"
+    assert argv[argv.index(b"--model") + 1].decode() == configured_claude("cto")
     assert f"would verify agent extensions (workspace {workspace})" in result.stdout
     assert f"workspace {workspace}" in result.stdout
     assert "would bind cto after lease" in result.stdout
     assert not list(workspace.iterdir()) and not list(state.iterdir())
+
+    # Defect class: hardcoded model pin. The same launcher with another configured CTO model starts on that one.
+    lanes = json.loads(machinery_path("config/driver_lanes.json").read_text(encoding="utf-8"))
+    other = lanes["claude_models"]["driver"]
+    assert other != configured_claude("cto")
+    lanes["claude_models"]["cto"] = other
+    view = _build_view(tmp_path / "view", {("lu_machinery", "config", "driver_lanes.json"): json.dumps(lanes)})
+    result = launch(entry=view / "lu_machinery/start-claude-cto.sh")
+    assert result.returncode == 0, result.stdout + result.stderr
+    argv = argv_file.read_bytes().split(b"\0")[:-1]
+    assert argv[argv.index(b"--model") + 1].decode() == other
 
     nested = primary / "workspace"
     nested.mkdir()

@@ -15,6 +15,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.epic_selector import validate_epic
 from lu_machinery.dispatcher.environment import stream_lane
 from lu_machinery.lib import session_record
+from lu_machinery.ops.driver_lanes import load_registry
 from lu_machinery.session_streams.hooks import lease_from_environment
 from lu_machinery.session_supervisor import bind_cto_capsule
 
@@ -63,7 +64,7 @@ def _restore_identity(payload: dict) -> None:
         raise ValueError("foreign_event")
     # Startup can omit the model. Compact must independently attest it.
     requested = os.environ.get("LEARN_UKRAINIAN_REQUESTED_MODEL_ID", "").removesuffix("[1m]")
-    if requested != "claude-opus-5-5":
+    if requested != load_registry().claude_models["cto" if cto else "driver"]:
         raise ValueError("unverified_model")
     observed = record.get("observed_model_id", requested)
     if not isinstance(observed, str) or observed.removesuffix("[1m]") != requested:

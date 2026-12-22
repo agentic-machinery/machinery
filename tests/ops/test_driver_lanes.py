@@ -8,11 +8,11 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
-from lu_machinery.common.repo_root import machinery_path
 
 import pytest
-from lu_machinery.ops import driver_lanes as dl
 
+from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.ops import driver_lanes as dl
 from tests._host_path_guard import assert_no_host_facts
 from tests.helpers import current_sol
 
@@ -46,6 +46,18 @@ def test_lane_models_are_active_catalog_models() -> None:
         assert retired_model_refusal(lane.model, catalog) is None, lane.session
 
 
+def test_every_claude_lane_starts_on_its_configured_model() -> None:
+    """Defect class: hardcoded model pin. The configuration moves the CTO and every Claude driver, and no Codex lane."""
+    data = json.loads(dl.DATA_FILE.read_text(encoding="utf-8"))
+    before = {lane.session: lane.model for lane in dl.parse_registry(data).lanes}
+    models = {"cto": "claude-fixture-9", "driver": "claude-fixture-8", "interactive": "claude-fixture-7"}
+    registry = dl.parse_registry({**data, "claude_models": models})
+    for lane in registry.lanes:
+        expected = before[lane.session] if lane.kind != "claude" else models["cto" if lane.lead else "driver"]
+        argv = dl.generic_argv(lane)
+        assert argv[argv.index("--model") + 1] == lane.model == expected, lane.session
+
+
 def test_practice_lane_uses_the_infra_claude_pattern() -> None:
     registry = dl.load_registry()
     lane = registry.by_session("practice")
@@ -55,13 +67,13 @@ def test_practice_lane_uses_the_infra_claude_pattern() -> None:
     )
     assert lane.goal == ".claude/practice-epic/DRIVER-STATE.md"
     assert (lane.launcher, lane.model, lane.effort) == (
-        "start-claude-driver.sh", "claude-opus-5-5", "high",
+        "start-claude-driver.sh", registry.claude_models["driver"], "high",
     )
     assert lane.account_env == infra.account_env == ("CLAUDE_CONFIG_DIR",)
     assert lane.provider_args == infra.provider_args == ("--dangerously-skip-permissions",)
     assert lane.kick == infra.kick.replace("Infra", "Practice").replace("infra", "practice")
     assert dl.generic_argv(lane) == (
-        "./start-claude-driver.sh", "--epic", "practice", "--model", "claude-opus-5-5",
+        "./start-claude-driver.sh", "--epic", "practice", "--model", registry.claude_models["driver"],
         "--effort", "high", lane.kick, "--", "--dangerously-skip-permissions",
     )
     plan = dl.launch_plan(lane, repo_root=REPO, local={})
@@ -143,6 +155,10 @@ def test_symlinked_local_config_is_refused(tmp_path: Path) -> None:
         (lambda d: d["lanes"][1].update(session="infra-muse"), "duplicate"),
         (lambda d: d["lanes"][0].update(kind="gemini"), "kind"),
         (lambda d: d.update(claude_handoff_pct=0), "claude_handoff_pct"),
+        (lambda d: d.pop("claude_models"), "claude_models"),
+        (lambda d: d["claude_models"].pop("driver"), "claude_models"),
+        (lambda d: d["claude_models"].update(cto="two words"), "claude_models"),
+        (lambda d: d["lanes"][0].update(model="claude-fixture-9"), "claude_models"),
     ],
 )
 def test_invalid_lane_data_is_rejected(mutate, message: str) -> None:

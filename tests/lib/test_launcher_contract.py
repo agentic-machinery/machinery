@@ -29,7 +29,7 @@ from lu_machinery.session_streams.store import SessionStreamStore
 from lu_machinery.session_supervisor import LaunchRole, SessionSupervisor
 from tests.epics_monitor_stub import epics_monitor_stub
 from tests.epics_monitor_stub import isolated_monitor_state as isolated_monitor_state
-from tests.helpers import current_sol, product_checkout
+from tests.helpers import configured_claude, current_sol, product_checkout
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import git as fixture_git
 from tests.launcher_sandbox import (
@@ -498,7 +498,7 @@ def test_help_is_machine_usable(name: str) -> None:
     assert "EXIT CODES:" in result.stdout
     assert "LAUNCHER_DRY_RUN=1" in result.stdout
     if name in {"start-claude.sh", "start-claude-driver.sh"}:
-        assert "Claude interactive default: claude-opus-5-5" in result.stdout
+        assert "claude_models in config/driver_lanes.json" in result.stdout
 
 
 @pytest.mark.parametrize("name", PUBLIC)
@@ -1988,7 +1988,7 @@ def test_claude_driver_injects_lane_agent_type() -> None:
         "exec",
         "claude",
         "--model",
-        "claude-opus-5-5[1m]",
+        configured_claude("driver"),
         "--effort",
         "high",
         "--agent",

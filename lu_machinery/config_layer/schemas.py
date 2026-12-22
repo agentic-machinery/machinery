@@ -738,11 +738,12 @@ def _validate_driver_lanes(data: Any, file_path: Path) -> None:
         root,
         file_path,
         "",
-        required=frozenset({"schema_version", "lanes", "cto_note_max_chars"}),
+        required=frozenset({"schema_version", "lanes", "cto_note_max_chars", "claude_models"}),
         allowed=frozenset({
             "schema_version",
             "description",
             "guard_sender",
+            "claude_models",
             "cto_note_max_chars",
             "claude_handoff_pct",
             "codex_max_compactions",
@@ -1819,7 +1820,7 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
     elif name == "credit_lanes.yaml" and merged["lanes"] != base["lanes"]:
         _fail(path, "lanes", "model eligibility is pinned to the installed policy")
     elif name == "driver_lanes.json":
-        for key in ("lanes", "guard_sender"):
+        for key in ("lanes", "guard_sender", "claude_models"):
             if merged.get(key) != base.get(key):
                 _fail(path, key, "launcher identities and commands are pinned to the installed registry")
     elif name == "stack_pins.yaml":

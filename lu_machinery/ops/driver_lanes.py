@@ -60,6 +60,9 @@ _PACKAGED_DATA_FILE = REPO_ROOT / _MACHINERY / "config" / "driver_lanes.json"
 DATA_FILE = _PACKAGED_DATA_FILE
 LOCAL_ENV = "LU_DRIVER_LANES_LOCAL"
 KINDS = frozenset({"claude", "codex"})
+# Each kind of Claude seat has one configured default model.
+CLAUDE_SEATS = ("cto", "driver", "interactive")
+MODEL_RE = re.compile(r"[a-z0-9][a-z0-9.-]*\Z")
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]*\Z")
 # One wrapper word: only the characters shlex leaves unquoted, so no shell syntax, whitespace or
@@ -122,6 +125,7 @@ class Registry:
     lanes: tuple[Lane, ...]
     settings: dict[str, int]
     guard_sender: str = ""
+    claude_models: dict[str, str] = field(default_factory=dict)
 
     def by_session(self, session: str) -> Lane:
         for lane in self.lanes:
@@ -195,6 +199,12 @@ def parse_registry(data: Any) -> Registry:
             raise LaneConfigError(f"lane data: {key} must be a positive integer")
         settings[key] = value
     guard_sender = _string(data, "guard_sender", "lane data")
+    claude_models = data.get("claude_models")
+    if (
+        not isinstance(claude_models, dict) or set(claude_models) != set(CLAUDE_SEATS)
+        or not all(isinstance(model, str) and MODEL_RE.match(model) for model in claude_models.values())
+    ):
+        raise LaneConfigError(f"lane data: claude_models must name one model for each of {', '.join(CLAUDE_SEATS)}")
     raw_lanes = data.get("lanes")
     if not isinstance(raw_lanes, list) or not raw_lanes:
         raise LaneConfigError("lane data: lanes must be a non-empty list")
@@ -209,6 +219,8 @@ def parse_registry(data: Any) -> Registry:
         kind = _string(raw, "kind", where)
         if kind not in KINDS:
             raise LaneConfigError(f"{where}: kind must be one of {sorted(KINDS)}")
+        if kind == "claude" and "model" in raw:
+            raise LaneConfigError(f"{where}: a Claude lane names no model; set claude_models")
         account_env = _strings(raw, "account_env", where)
         if not all(ENV_KEY_RE.match(key) for key in account_env):
             raise LaneConfigError(f"{where}: account_env holds an invalid variable name")
@@ -229,7 +241,10 @@ def parse_registry(data: Any) -> Registry:
                 sender=_string(raw, "sender", where),
                 goal=_relative(_string(raw, "goal", where), where),
                 launcher=_relative(_string(raw, "launcher", where), where),
-                model=_string(raw, "model", where),
+                model=(
+                    claude_models["cto" if session == "cto" else "driver"]
+                    if kind == "claude" else _string(raw, "model", where)
+                ),
                 effort=_string(raw, "effort", where),
                 lead=lead,
                 kick=_string(raw, "kick", where, required=False),
@@ -243,7 +258,7 @@ def parse_registry(data: Any) -> Registry:
         values = [getattr(lane, attr) for lane in lanes]
         if len(set(values)) != len(values):
             raise LaneConfigError(f"lane data: duplicate lane {attr}")
-    return Registry(lanes=tuple(lanes), settings=settings, guard_sender=guard_sender)
+    return Registry(lanes=tuple(lanes), settings=settings, guard_sender=guard_sender, claude_models=claude_models)
 
 
 def default_data_path() -> Path:
@@ -409,6 +424,7 @@ def main(argv: list[str] | None = None) -> int:
         epilog=(
             "Examples:\n"
             f"  .venv/bin/python -m {_MACHINERY}.ops.driver_lanes\n"
+            f"  .venv/bin/python -m {_MACHINERY}.ops.driver_lanes --claude-models driver\n"
             f"  .venv/bin/python {_MACHINERY}/ops/driver_lanes.py --data {_MACHINERY}/config/driver_lanes.json\n"
             "Outputs: JSON on stdout; nothing is written.\n"
             "Exit codes: 0 valid; 1 invalid lane data; 2 invalid arguments.\n"
@@ -422,13 +438,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=f"Lane data file (default: the active profile's, else {_MACHINERY}/config/driver_lanes.json).",
     )
+    parser.add_argument(
+        "--claude-models", choices=CLAUDE_SEATS, metavar="SEAT",
+        help="Print the configured Claude models on one line, the default of SEAT first (cto, driver or interactive).",
+    )
     args = parser.parse_args(argv)
     try:
         registry = load_registry(args.data)
     except LaneConfigError as exc:
         print(f"invalid lane data: {exc}", file=sys.stderr)
         return 1
+    if args.claude_models:
+        print(*dict.fromkeys((registry.claude_models[args.claude_models], *registry.claude_models.values())))
+        return 0
     payload = {
+        "claude_models": registry.claude_models,
         "settings": registry.settings,
         "guard_sender": registry.guard_sender,
         "lanes": [{**lane.__dict__, "target": lane.target} for lane in registry.lanes],

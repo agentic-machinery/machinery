@@ -1024,6 +1024,7 @@ def test_settings_cannot_replace_pinned_authority(tmp_path: Path) -> None:
     directory = _make_override_dir(tmp_path)
     for name, keys, value in [
         ("driver_lanes.json", ("guard_sender",), "different-sender"),
+        ("driver_lanes.json", ("claude_models", "driver"), "different-model"),
         ("credit_lanes.yaml", ("lanes", "codex", "allowed_models"), ["different-model"]),
         ("fleet_repos.yaml", ("repos", "public", "local_name"), "different-repo"),
         ("fleet_communications.yaml", ("formal_review_eligibility_source",), "different-policy"),
@@ -1037,7 +1038,7 @@ def test_settings_cannot_replace_pinned_authority(tmp_path: Path) -> None:
         _write_override(directory, name, json.dumps({"merge_mode": "replace", **data}))
         with pytest.raises(ConfigOverrideError) as error:
             load_config(name, override_dir=directory)
-        assert error.value.key_path.endswith(str(keys[-1])) or error.value.key_path == "lanes"
+        assert error.value.key_path.endswith(str(keys[-1])) or error.value.key_path in ("lanes", "claude_models")
 
 
 def test_recreated_directory_cannot_inherit_last_valid_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

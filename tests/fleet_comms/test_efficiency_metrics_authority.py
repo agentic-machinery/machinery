@@ -1057,12 +1057,13 @@ def test_metrics_and_detail_share_whole_second_cutoff_precision(
     lanes_path = tmp_path / "driver_lanes.json"
     lane_defaults = {
         "kind": "claude", "goal": "driver.md", "launcher": "launch.sh",
-        "model": "test-model", "effort": "high",
+        "effort": "high",
     }
     lanes_path.write_text(
         json.dumps({
             "schema_version": 1,
             "guard_sender": "guard",
+            "claude_models": dict.fromkeys(driver_lanes.CLAUDE_SEATS, "test-model"),
             **dict.fromkeys(driver_lanes.SETTINGS, 1),
             "lanes": [dict(lane_defaults, session="cto", name="cto", epic="epics", sender="claude-epics", lead=True)],
         }),
@@ -1152,12 +1153,13 @@ def test_metrics_and_detail_share_canonical_seat_keys_while_preserving_prometheu
     lanes_path = tmp_path / "driver_lanes.json"
     lane_defaults = {
         "kind": "claude", "goal": "driver.md", "launcher": "launch.sh",
-        "model": "test-model", "effort": "high",
+        "effort": "high",
     }
     lanes_path.write_text(
         json.dumps({
             "schema_version": 1,
             "guard_sender": "guard",
+            "claude_models": dict.fromkeys(driver_lanes.CLAUDE_SEATS, "test-model"),
             **dict.fromkeys(driver_lanes.SETTINGS, 1),
             "lanes": [
                 dict(lane_defaults, session="cto", name="cto", epic="epics", sender="claude-epics", lead=True),

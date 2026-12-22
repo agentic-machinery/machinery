@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -9,15 +10,18 @@ import pytest
 
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.review.model_catalog import load_model_catalog
-from tests.helpers import current_sol
+from tests.helpers import configured_claude, current_sol
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.launcher_sandbox import launcher_toolchain_path
 from tests.lib.test_launcher_contract import (
     _core_driver_exit_fixture,
     run_launcher,
 )
+from tests.rules_core_view import _build_view
 
 CURRENT_SOL = current_sol()
+DRIVER = configured_claude("driver")
+INTERACTIVE = configured_claude("interactive")
 
 pytestmark = [pytest.mark.usefixtures("configured_roots"), pytest.mark.usefixtures("hermetic_monitor")]
 
@@ -47,7 +51,7 @@ def test_claude_interactive_pins_opus_unless_explicit() -> None:
     fable = run_launcher("start-claude.sh", "--model", "fable")
     assert default.returncode == 0
     assert fable.returncode == 2
-    assert "would exec claude --model claude-opus-5-5" in default.stdout
+    assert f"would exec claude --model {INTERACTIVE} " in default.stdout
     assert "--effort" not in default.stdout
     assert "would exec claude " in default.stdout
     assert "is retired in the model catalog" in fable.stderr
@@ -59,7 +63,7 @@ def test_claude_interactive_pins_opus_unless_explicit() -> None:
 def test_claude_interactive_injects_effort_when_explicit() -> None:
     result = run_launcher("start-claude.sh", "--effort", "high")
     assert result.returncode == 0, result.stderr
-    assert "would exec claude --model claude-opus-5-5 --effort high" in result.stdout
+    assert f"would exec claude --model {INTERACTIVE} --effort high" in result.stdout
 
     both = run_launcher("start-claude.sh", "--model", "claude-opus-5-5", "--effort", "xhigh")
     assert both.returncode == 0, both.stderr
@@ -118,14 +122,43 @@ def test_interactive_launcher_refuses_every_retired_catalog_id(model, suffix, vi
     assert "would exec claude" not in result.stdout
 
 
-OPUS_5_5_1M = "claude-opus-5-5\\[1m\\]"  # printf %q form of claude-opus-5-5[1m]
+def test_claude_seat_launchers_follow_the_configured_model(tmp_path: Path) -> None:
+    """Defect class: hardcoded model pin. Each entry point starts on its seat's configured value.
+
+    The CTO launcher needs its workspace: see test_start_cto_wrappers.
+    """
+    data = json.loads(machinery_path("config/driver_lanes.json").read_text(encoding="utf-8"))
+    # Launchable models, each different from the packaged default of its seat.
+    models = {**data["claude_models"], "driver": "claude-opus-5-6", "interactive": "claude-opus-5-5"}
+    assert all(data["claude_models"][seat] != model for seat, model in models.items() if seat != "cto")
+    view = _build_view(tmp_path / "view", {
+        ("lu_machinery", "config", "driver_lanes.json"): json.dumps({**data, "claude_models": models}),
+        ("lu_machinery", "lib", "claude_weekly_used.py"): "print('0')\n",
+    })
+    for name, args, seat in (
+        ("start-claude.sh", (), "interactive"),
+        ("start-claude-driver.sh", ("--epic", "devops"), "driver"),
+        ("lu_machinery/start-kube-dojo-driver.sh", (), "driver"),
+    ):
+        result = run_launcher(name, *args, root=view)
+        assert result.returncode == 0, (name, result.stderr)
+        assert f"would exec claude --model {models[seat]} " in result.stdout, name
 
 
-def test_claude_driver_default_seat_runs_opus_at_high() -> None:
-    """#2643: the seat default, Opus 5.5 (1M) at high, is what launches."""
+def test_unreadable_model_configuration_refuses_the_launch(tmp_path: Path) -> None:
+    """Defect class: a launcher that falls back to a built-in model when the configuration is broken."""
+    view = _build_view(tmp_path / "view", {("lu_machinery", "config", "driver_lanes.json"): "{}"})
+    result = run_launcher("start-claude-driver.sh", "--epic", "devops", root=view)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "invalid lane data" in result.stderr
+    assert "would exec" not in result.stdout
+
+
+def test_claude_driver_default_seat_runs_the_configured_model_at_high() -> None:
+    """#2643: the seat default, the configured model at high, is what launches."""
     result = run_launcher("start-claude-driver.sh", "--epic", "devops")
     assert result.returncode == 0, result.stderr
-    assert f"would exec claude --model {OPUS_5_5_1M} --effort high" in result.stdout
+    assert f"would exec claude --model {DRIVER} --effort high" in result.stdout
 
 
 @pytest.mark.parametrize("inherited", ["", "0", "1"])
@@ -227,7 +260,7 @@ def test_claude_driver_default_yields_to_launcher_env() -> None:
 def test_claude_driver_accepts_effort_before_or_after_epic(argv: tuple[str, ...]) -> None:
     result = run_launcher("start-claude-driver.sh", *argv)
     assert result.returncode == 0, result.stderr
-    assert f"would exec claude --model {OPUS_5_5_1M} --effort xhigh" in result.stdout
+    assert f"would exec claude --model {DRIVER} --effort xhigh" in result.stdout
 
 
 def test_claude_rejects_unknown_effort() -> None:

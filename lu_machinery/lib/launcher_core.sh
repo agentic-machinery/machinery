@@ -118,7 +118,7 @@ launcher_usage() {
   esac
   case "$name" in
     start-claude-cto.sh)
-      example_three='./start-claude-cto.sh --epic epics --model claude-opus-5-5 --effort high'
+      example_three='./start-claude-cto.sh --epic epics --effort high'
       driver_mode="  driver       Validates a certified model and the epics lane, claims its lease,
                runs a semantic canary where available (otherwise reports not run),
                then injects the CTO binding (lu-driver-state --lane cto, cto skill)."
@@ -137,9 +137,9 @@ $driver_mode
 
 Options:
   -h, --help                 Show this help and exit.
-  --model MODEL              Provider model. Claude driver default: claude-opus-5-5[1m].
+  --model MODEL              Provider model. Claude default, driver and interactive:
+                             claude_models in config/driver_lanes.json.
                              Gemini default: ${LC_GEMINI_DRIVER_MODEL} (only certified driver id).
-                             Claude interactive default: claude-opus-5-5.
   --effort LEVEL             Session effort when supported (Claude Code/AGY --effort).
                              Gemini selects the matching model
                              variant; its driver requires medium and forbids forwarded
@@ -160,8 +160,8 @@ Environment:
   LAUNCHER_DRY_RUN_ARGV_FILE With dry-run, also write the exact NUL-separated argv here.
   LU_RULES_SEAT              Rules core seat: core or content (default: content for a
                              curriculum driver lane, else core). Exported to the session.
-  LAUNCHER_MODEL             Default model when --model is omitted (Claude driver:
-                             claude-opus-5-5[1m]; interactive: claude-opus-5-5).
+  LAUNCHER_MODEL             Default model when --model is omitted (Claude:
+                             claude_models in config/driver_lanes.json).
   LAUNCHER_EFFORT            Default effort when --effort is omitted (Claude driver: high;
                              empty for Claude interactive = last session).
   LAUNCHER_HARNESS           Default harness when --harness is omitted.
@@ -543,15 +543,10 @@ launcher_export_git_identity() {
 launcher_defaults() {
   case "$LC_PROVIDER" in
     claude)
-      # Driver seats the orchestrator on Opus 5.5 with the 1M window (operator
-      # 2026-09-22); effort defaults to high below. Interactive pins Opus 5.5 too,
-      # so a resumed session or saved setting cannot select a retired model
-      # (#2643), and leaves effort to the session selection.
-      if [ "$LC_MODE" = driver ]; then
-        LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5[1m]}"
-      else
-        LC_MODEL="${LAUNCHER_MODEL:-claude-opus-5-5}"
-      fi
+      # launcher_normalize_model turns "default" into the configured Claude model.
+      # Interactive pins it too, so a resumed session or saved setting cannot
+      # select a retired model (#2643), and leaves effort to the session selection.
+      LC_MODEL="${LAUNCHER_MODEL:-default}"
       LC_HARNESS="${LAUNCHER_HARNESS:-claude-code}"
       ;;
     codex)
@@ -575,7 +570,7 @@ launcher_defaults() {
     LC_EFFORT=high
   fi
   if [ "$LC_PROVIDER" = claude ] && [ "$LC_MODE" = driver ] && [ -z "$LC_EFFORT" ]; then
-    # Opus 5.5 API default is medium; orchestrating seats run at high.
+    # The API default can be lower; orchestrating seats run at high.
     LC_EFFORT=high
   fi
   LC_DRY_RUN="${LAUNCHER_DRY_RUN:-0}"
@@ -731,9 +726,17 @@ launcher_normalize_model() {
     launcher_error "--model requires a nonempty value."
     exit 2
   fi
+  local py
+  if [ "$LC_PROVIDER" = claude ]; then
+    # The configured Claude models, this seat's default first. All are certified driver models.
+    local seat="$LC_MODE"
+    if [ "${0##*/}" = start-claude-cto.sh ]; then seat=cto; fi
+    py="$(launcher_project_python)" || exit 2
+    LC_CLAUDE_MODELS="$(project_python_run "$py" -m "$LC_MACHINERY_PACKAGE.ops.driver_lanes" --claude-models "$seat")" || exit 2
+  fi
   case "$LC_PROVIDER:${LC_MODEL,,}" in
     claude:sonnet\[*|claude:opusplan*) LC_MODEL='claude-sonnet-5-5' ;;
-    claude:default) LC_MODEL='claude-opus-5-5' ;;
+    claude:default) LC_MODEL="${LC_CLAUDE_MODELS%% *}" ;;
     claude:fable) LC_MODEL='claude-fable-5-1' ;;
     claude:fable-5) LC_MODEL='claude-fable-5' ;;
     claude:sonnet) LC_MODEL='claude-sonnet-5-5' ;;
@@ -741,7 +744,6 @@ launcher_normalize_model() {
     claude:opus-5) LC_MODEL='claude-opus-5' ;;
   esac
   if [ -n "$LC_MODEL" ]; then
-    local py
     py="$(launcher_project_python)" || exit 2
     project_python_run "$py" -m "$LC_MACHINERY_PACKAGE.review.model_catalog" \
       --check-retired-model "$LC_MODEL" || exit 2
@@ -1056,6 +1058,13 @@ launcher_validate_driver_certification() {
   [ "$LC_MODE" = "driver" ] || return 0
   [ "$LC_GOVERNOR" = "0" ] || return 0
   [ "${LC_CODEX_CTO:-0}" != 1 ] || return 0  # Verified against the catalog and profile by the CTO launcher.
+  if [ "$LC_PROVIDER" = claude ]; then
+    local configured
+    # Unquoted on purpose: one word per configured model, which the lane reader keeps free of spaces and globs.
+    for configured in $LC_CLAUDE_MODELS; do
+      [ "${LC_MODEL%"[1m]"}" != "$configured" ] || return 0
+    done
+  fi
   case "$LC_PROVIDER:$LC_MODEL" in
     claude:claude-opus-5-5|claude:claude-opus-5-5\[1m\]|claude:claude-fable-5-1|claude:claude-fable-5-2|codex:gpt-6.2-sol|gemini:"$LC_GEMINI_DRIVER_MODEL"|muse:muse-wonder-full-1.0)
       return 0

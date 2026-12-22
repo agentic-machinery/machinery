@@ -225,10 +225,11 @@ def fleet_panels(tmp_path, monkeypatch, fleet_root):
     registry_path = tmp_path / "driver_lanes.json"
     lane = {
         "kind": "claude", "goal": "driver.md", "launcher": "launch.sh",
-        "model": "test-model", "effort": "high",
+        "effort": "high",
     }
     registry_path.write_text(json.dumps({
         "schema_version": 1, "guard_sender": "guard",
+        "claude_models": dict.fromkeys(driver_lanes.CLAUDE_SEATS, "test-model"),
         **dict.fromkeys(driver_lanes.SETTINGS, 1),
         "lanes": [
             dict(lane, session="cto", name="cto", epic="lead-selector", sender="claude-epics", lead=True),

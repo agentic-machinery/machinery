@@ -107,6 +107,8 @@ exit 7
     assert "exit=7" in (cfg / "journal").read_text()
     assert (cfg / "args").read_text().splitlines()[-1] == (
         "fixture role" if provider == "claude" else str(cfg / "CTO-ROLE-PROMPT.txt"))
+    # Defect class: hardcoded model pin. The rendered MODEL never overrides the configured model.
+    assert "--model" not in (cfg / "args").read_text().splitlines()
     assert svc._status(seat)["reason"] == ("CTO_CLAUDE_USAGE_REFUSED" if provider == "claude" else "CTO_LAUNCHER_EXITED")
 
 

@@ -20,6 +20,7 @@ import pytest
 
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.lib import claude_weekly_used
+from tests.helpers import configured_claude
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.launcher_sandbox import launcher_environment
 from tests.lib.test_launcher_contract import run_launcher
@@ -288,12 +289,12 @@ def _exec_line(stdout: str) -> str:
 
 @pytest.mark.rules_core_absent
 @pytest.mark.parametrize("pct", ("0", "98.999", "unknown"))
-def test_default_driver_launches_opus(pct, launch_with_usage) -> None:
+def test_default_driver_launches_the_configured_model(pct, launch_with_usage) -> None:
     """#2643 defect class: the driver default is swapped for a retired model at launch."""
     result = launch_with_usage(pct, "--epic", "infra")
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
-    assert command[command.index("--model") + 1] == "claude-opus-5-5[1m]"
+    assert command[command.index("--model") + 1] == configured_claude("driver")
 
 
 @pytest.mark.rules_core_absent
@@ -384,7 +385,7 @@ def test_cto_default_opus_obeys_weekly_cap_and_override(override, launch_with_us
     assert result.returncode == (0 if override == "1" else 7), result.stderr
     if override == "1":
         assert "stop bypassed by operator override" in result.stderr
-        assert "--model claude-opus-5-5 " in _exec_line(result.stdout)
+        assert f"--model {configured_claude('cto')} " in _exec_line(result.stdout)
     else:
         assert "stop at 99%" in result.stderr
         assert "would exec" not in result.stdout
@@ -859,8 +860,9 @@ def test_unknown_or_invalid_usage_warns_and_allows_launch(name, pct, model, laun
     result = launch_with_usage(pct, *args, *model, name=name)
     assert result.returncode == 0, result.stderr
     assert "warning: Claude weekly usage unknown or invalid" in result.stderr
-    assert "would exec" in result.stdout
-    assert "claude-opus-5-5" in _exec_line(result.stdout)
+    # Unknown usage never changes the model.
+    seat = "driver" if name == "start-claude-driver.sh" else "interactive"
+    assert ("claude-opus-5-5" if model else configured_claude(seat)) in _exec_line(result.stdout)
 
 
 @pytest.mark.rules_core_absent
@@ -868,7 +870,7 @@ def test_claude_still_forwards_other_provider_arguments(launch_with_usage) -> No
     result = launch_with_usage("85", "--epic", "infra", "--", "--verbose", "synthetic prompt")
     assert result.returncode == 0, result.stderr
     command = _exec_line(result.stdout)
-    assert "--model claude-opus-5-5" in command
+    assert f"--model {configured_claude('driver')} " in command
     assert "--verbose" in command
     assert "synthetic" in command
 

@@ -25,6 +25,7 @@ from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import handoff_slot_registry as registry
 from lu_machinery.orchestration.slot_routing import resolve_slot_holder
 from lu_machinery.session_streams.inventory import stream_anchor_id, stream_map
+from tests.helpers import configured_claude
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.launcher_sandbox import bind_launcher_environment, launcher_environment
 from tests.rules_core_view import launch_checkout
@@ -356,7 +357,7 @@ REGISTERED_SELECTORS = (
 
 
 def test_kube_dojo_wrapper_dry_run_binds_its_claude_lane(launch_root: Path) -> None:
-    """The kube-dojo lane wrapper claims its own stream and slot on Opus 5.5 (#12553)."""
+    """The kube-dojo lane wrapper claims its own stream and slot on the configured model (#12553)."""
     result = subprocess.run(
         [str(launch_root / MACHINERY.name / "start-kube-dojo-driver.sh")],
         cwd=launch_root,
@@ -371,7 +372,7 @@ def test_kube_dojo_wrapper_dry_run_binds_its_claude_lane(launch_root: Path) -> N
     assert f"would claim lease stream={stream} agent=claude" in result.stdout
     assert "session epic=kube-dojo slot=claude-kube-dojo handoff=" in result.stdout
     assert "would select agent infra-orchestrator for lane kube-dojo" in result.stdout
-    assert "--model claude-opus-5-5" in result.stdout
+    assert f"--model {configured_claude("driver")} " in result.stdout
     assert "drive kube-dojo/kube-dojo.github.io epic #2272" in result.stdout
 
 

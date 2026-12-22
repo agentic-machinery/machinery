@@ -11,14 +11,23 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery.hooks import session_start_gate
+from lu_machinery.ops import driver_lanes
 from lu_machinery.session_canary import claude_lane as lane
 from lu_machinery.session_canary import shared_hydration
 from tests.session_canary.test_shared_hydration import _published, _remote_stream
+
+# Models no code names: the check can only know them from the configuration.
+CONFIGURED = {"cto": "claude-fixture-9", "driver": "claude-fixture-8", "interactive": "claude-fixture-7"}
 
 
 @pytest.fixture
 def launch(tmp_path, monkeypatch, request):
     epic, cto = getattr(request, "param", ("devops", False))
+    model = CONFIGURED["cto" if cto else "driver"]
+    data = json.loads(driver_lanes.DATA_FILE.read_text())
+    lanes = tmp_path / "driver_lanes.json"
+    lanes.write_text(json.dumps({**data, "claude_models": CONFIGURED}))
+    monkeypatch.setattr(driver_lanes, "DATA_FILE", lanes)
     sid = str(uuid.uuid4())
     transcript = tmp_path / f"{sid}.jsonl"
     transcript.touch()
@@ -40,13 +49,13 @@ def launch(tmp_path, monkeypatch, request):
         "CLAUDE_PROJECT_DIR": tmp_path, "LC_SESSION_ROOT": tmp_path, "LU_STATE_ROOT": tmp_path,
         "LU_DRIVER_STATE_FILE": tmp_path / ".claude" / f"{epic}-epic/DRIVER-STATE.md",
         "SESSION_SUPERVISOR_CAPSULE_PATH": capsule, "LEARN_UKRAINIAN_SESSION_ID": sid,
-        "LEARN_UKRAINIAN_REQUESTED_MODEL_ID": "claude-opus-5-5[1m]",
+        "LEARN_UKRAINIAN_REQUESTED_MODEL_ID": f"{model}[1m]",
     }.items():
         monkeypatch.setenv(name, str(value))
     monkeypatch.setattr(lane, "stream_lane", lambda stream: epic if stream == "epic:123" else None)
     monkeypatch.setattr(shared_hydration, "_fetch_remote_stream", lambda *a, **kw: _published(monitor))
     args = SimpleNamespace(
-        record_session_id=sid, session_id=sid, source="startup", observed_model="claude-opus-5-5",
+        record_session_id=sid, session_id=sid, source="startup", observed_model=model,
         profile_id="native_claude", primary_checkout=str(tmp_path), repo_root=str(tmp_path), project_dir=str(tmp_path),
         transcript_path=str(transcript), agent_type=None,
     )
@@ -55,7 +64,7 @@ def launch(tmp_path, monkeypatch, request):
     payload = {"session_id": sid, "transcript_path": str(transcript), "cwd": str(tmp_path),
                "model": args.observed_model, "hook_event_name": "SessionStart", "source": "compact",
                "prompt_id": str(uuid.uuid4())}
-    return SimpleNamespace(payload=payload, capsule=capsule, monitor=monitor, sid=sid)
+    return SimpleNamespace(payload=payload, capsule=capsule, monitor=monitor, sid=sid, model=model)
 
 
 @pytest.mark.parametrize("launch", [("epics", True), ("devops", False), ("epics", False)], indirect=True)
@@ -105,5 +114,14 @@ def test_native_compact_requires_model_even_when_startup_omits_it(launch, tmp_pa
         launch.payload["model"] = model
         with pytest.raises(ValueError, match="unverified_model"):
             lane._restore_identity(launch.payload)
-    launch.payload["model"] = {"id": "claude-opus-5-5"}
+    launch.payload["model"] = {"id": launch.model}
     lane._restore_identity(launch.payload)
+
+
+@pytest.mark.parametrize("launch", [("epics", True), ("devops", False)], indirect=True)
+def test_compact_refuses_a_session_on_another_model_than_the_configured_one(launch):
+    """Defect class: hardcoded model pin. A consistent session on an unconfigured model is not the seat."""
+    data = json.loads(driver_lanes.DATA_FILE.read_text())
+    driver_lanes.DATA_FILE.write_text(json.dumps({**data, "claude_models": dict.fromkeys(CONFIGURED, "claude-fixture-10")}))
+    with pytest.raises(ValueError, match="unverified_model"):
+        lane._restore_identity(launch.payload)
