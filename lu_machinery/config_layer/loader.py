@@ -64,6 +64,7 @@ NON_LIVE_CONFIGS = {
     "pip-audit-ignore.yaml": "pip audit uses repository policy or an explicit ignore file",
     "red-ci-known-failures.yaml": "red CI lookup requires an explicit registry",
     "reliability_checklist.yaml": "review checklist is pinned to the merge base or trusted package",
+    "review_size_budget.yaml": "the pull request size check reads the budget of the checkout it tests",
     "tool_readiness.yaml": "canary dispatch settings are pinned to the installed package",
 }
 

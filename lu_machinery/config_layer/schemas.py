@@ -344,6 +344,19 @@ def _validate_review_budget_policy(data: Any, file_path: Path) -> None:
         _require_str(row["basis"], file_path, f"{prefix}.basis")
 
 
+def _validate_review_size_budget(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "mode", "warn_code_lines", "block_code_lines", "exclude"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "review-size-budget.v1":
+        _fail(file_path, "schema_version", "must be 'review-size-budget.v1'")
+    if root["mode"] not in ("warn", "block"):
+        _fail(file_path, "mode", "must be 'warn' or 'block'")
+    warn = _require_int(root["warn_code_lines"], file_path, "warn_code_lines", min_val=1)
+    _require_int(root["block_code_lines"], file_path, "block_code_lines", min_val=warn)
+    _require_str_list(root["exclude"], file_path, "exclude", allow_empty_list=True)
+
+
 _REVIEW_TIER_LIST_KEYS = frozenset({"high", "ukrainian-content", "trivial", "low"})
 _REVIEW_TIER_DEFAULT_VALUES = frozenset({"medium", "high"})
 _REVIEW_TIER_RELEASE_KINDS = frozenset({"machinery-lock"})
@@ -1824,6 +1837,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "reliability_checklist.yaml": _validate_reliability_checklist,
     "review_budget_policy.yaml": _validate_review_budget_policy,
     "review_parameters.yaml": _validate_review_parameters,
+    "review_size_budget.yaml": _validate_review_size_budget,
     "review_tiers.yaml": _validate_review_tiers,
     "routing_defaults.yaml": _validate_routing_defaults,
     "signals.yaml": _validate_signals,
