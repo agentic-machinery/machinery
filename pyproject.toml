@@ -14,6 +14,7 @@ dependencies = [
     "graphql-core==3.3.1",
     "ijson>=3.6.0",
     "jsonschema>=4.20",
+    "machinery-shfmt==3.15.0",  # Bash parser for the primary-checkout write guard.
     "markdown-it-py>=4.2.0",
     "packaging>=26.3",
     "pre-commit>=4.6.0",

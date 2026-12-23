@@ -1002,6 +1002,7 @@ dependencies = [
     { name = "graphql-core" },
     { name = "ijson" },
     { name = "jsonschema" },
+    { name = "machinery-shfmt" },
     { name = "markdown-it-py" },
     { name = "packaging" },
     { name = "pre-commit" },
@@ -1074,6 +1075,7 @@ requires-dist = [
     { name = "hypothesis", marker = "extra == 'test'", specifier = "==6.170.15" },
     { name = "ijson", specifier = ">=3.6.0" },
     { name = "jsonschema", specifier = ">=4.20" },
+    { name = "machinery-shfmt", specifier = "==3.15.0" },
     { name = "markdown-it-py", specifier = ">=4.2.0" },
     { name = "packaging", specifier = ">=26.3" },
     { name = "pre-commit", specifier = ">=4.6.0" },
@@ -1117,6 +1119,19 @@ test = [
     { name = "pytest-timeout", specifier = "==2.4.0" },
 ]
 typecheck = [{ name = "mypy", specifier = "==2.4.0" }]
+
+[[package]]
+name = "machinery-shfmt"
+version = "3.15.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/eb/fd/ab16dd52b47b00e5ea5fed332187812fad54ecb6e8a289c378a348ced966/machinery_shfmt-3.15.0-py3-none-macosx_12_0_arm64.whl", hash = "sha256:db7cd02b7a4a233a3e2faf1a900791165892989f8c6e49c07bca91e9ca81b347", size = 3174163, upload-time = "2026-12-12T15:47:39.326Z" },
+    { url = "https://files.pythonhosted.org/packages/29/17/9c429be361d9feab54a197ad56bb4f46fc719d2b898da361981869d39309/machinery_shfmt-3.15.0-py3-none-macosx_12_0_x86_64.whl", hash = "sha256:08b1284b78af03fad694b5dcf95be59c4e791dfe629703c09d2e92f117e4e725", size = 3329938, upload-time = "2026-12-12T15:47:40.695Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/d5/14015f8a7faf88c9da76153b100d34885de4e9dd27e6b0ebf948b8ad42ba/machinery_shfmt-3.15.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:e6b73419590f2d161f1d47c6db795a198589f44b0e23a662c54ecf244beed043", size = 3175837, upload-time = "2026-12-12T15:47:42.132Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/66/2cdb010e6886c226c2540723622cc83de234eab62d24a742f8cd24d58898/machinery_shfmt-3.15.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:9d8d2accbdec231a6a9ed4b11690a46daf91cc4b0ca02f709bf56e8a9ce32ba8", size = 3319195, upload-time = "2026-12-12T15:47:43.535Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/d2/d8191687a41d85970ba3838e555079a5f50e0c90487b1c630f85f410b3a7/machinery_shfmt-3.15.0-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:b0269e4f9979306753eabdf54e4ac2ad88ea53a186c24de253f76caeb5241f6f", size = 3175799, upload-time = "2026-12-12T15:47:45.118Z" },
+    { url = "https://files.pythonhosted.org/packages/96/f3/47c7e113977d3196cdc909815e82a87a43061890450ef1d429e6cb4f9803/machinery_shfmt-3.15.0-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:c2298bca5d91669c14f4ee9382e85106b10aca1be44bbd2c82a8b7a3147582d6", size = 3319158, upload-time = "2026-12-12T15:47:46.819Z" },
+]
 
 [[package]]
 name = "markdown-it-py"
