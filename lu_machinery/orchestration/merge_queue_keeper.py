@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import zipfile
 from collections import defaultdict
@@ -101,6 +102,9 @@ ARMED_UNMET = "armed-requirement-unmet"
 MIN_INTERVAL_ENV = "MQ_KEEPER_MIN_INTERVAL_SECONDS"
 SLOW_FLAG_ENV = "MQ_KEEPER_SLOW_FLAG"
 SLOW_INTERVAL_SECONDS = 300
+# An --apply pass starts no further pull request after this many seconds; the next pass starts there (#3379).
+READ_SECONDS = 120  # not-a-parameter: the three minutes a run may take, less one request timeout
+PARTIAL_PASS = "merge queue keeper: time budget reached"
 # Timer jitter allowance so a throttled minute timer still runs on the fifth minute.
 INTERVAL_SLACK_SECONDS = 15
 # Per ``"<pr>:<head>"`` state for queue exits (rules core P4): every exit a pass saw, with the
@@ -1149,6 +1153,13 @@ def _exit_unreported(previous: Mapping[str, Any], number: int, head: str) -> boo
         )
         or any(item.startswith(f"{number}:") for item in previous.get("pending_comments", {}))
     )
+
+
+def _reading_order(rows: Sequence[dict[str, Any]], resume_at: object) -> list[dict[str, Any]]:
+    """``rows`` as the snapshot lists them (newest first), rotated to start at ``resume_at``."""
+    if type(resume_at) is not int:
+        return list(rows)
+    return sorted(rows, key=lambda row: isinstance(row.get("number"), int) and row["number"] > resume_at)
 
 
 def _latest(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3087,7 +3098,9 @@ def run(
     repair_prover: Callable[..., str | None] | None = None,
     repair_receipt_root: Path | None = None,
     lock_path: Path | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[list[str], bool]:
+    started = clock()
     branches = gh.branch_names()
     snap = gh.snapshot(branches)
     lines: list[str] = []
@@ -3308,7 +3321,9 @@ def run(
             return False
         return True
 
-    for pr in snap["prs"]:
+    resume_at: int | None = None  # the first pull request this pass had no time to read
+    read = 0
+    for pr in _reading_order(snap["prs"], previous.pop("resume_at", None)):
         number, head, node_id = pr.get("number"), pr.get("headRefOid"), pr.get("id")
         if not isinstance(number, int) or not isinstance(head, str) or not isinstance(node_id, str):
             lines.append("invalid PR identity: unknown, no mutation")
@@ -3318,13 +3333,6 @@ def run(
         approved_before = previous.get("approved", {}).get(key) == head
         queued = pr.get("isInMergeQueue")
         armed = _auto_merge_armed(pr)
-        if queued is True:
-            queued_now[key] = head
-            if f"{number}:{head}" not in previous.get("ejections", {}):
-                # Owner reentry ends a keeper-removal suppression; a later real exit may alert.
-                previous.get("ejection_alerts", {}).pop(f"{number}:{head}", None)
-        elif queued is False:
-            queued_now.pop(key, None)
         queue_enabled = snap["queues"].get(base_name)
         direct_candidate = direct_config is not None and queue_enabled is False
         blocked_as = "draft" if pr.get("isDraft") is True else "hold" if _hold(pr) is True else None
@@ -3343,6 +3351,31 @@ def run(
                 f"#{number} head={head[:12]} state=blocked {blocked_as} reason={blocked_as} queued=False armed=False"
             )
             continue
+        if apply and read:
+            if resume_at is None and clock() - started >= READ_SECONDS:
+                resume_at = number
+            if resume_at is not None:
+                if key in previous.get("approved", {}):
+                    approved_now[key] = previous["approved"][key]
+                if queued is False and key in previous["queued"]:
+                    # Its exit is reported when it is read; the search for its run starts at the last sighting.
+                    previous.setdefault("undiagnosed", {}).setdefault(
+                        f"{number}:{previous['queued'][key]}", previous.get("observed", "")
+                    )
+                continue
+            # A killed pass keeps what it finished. The pull request it was killed in comes last next time.
+            _save(state_path, {
+                **previous, "queued": queued_now, "approved": {**previous.get("approved", {}), **approved_now},
+                "resume_at": number - 1,
+            })
+        read += 1
+        if queued is True:
+            queued_now[key] = head
+            if f"{number}:{head}" not in previous.get("ejections", {}):
+                # Owner reentry ends a keeper-removal suppression; a later real exit may alert.
+                previous.get("ejection_alerts", {}).pop(f"{number}:{head}", None)
+        elif queued is False:
+            queued_now.pop(key, None)
         comment_safe = True
         # Whether the PR changes learner content, which takes the Ukrainian seats; None when unread.
         learner_content: bool | None = None
@@ -4333,6 +4366,9 @@ def run(
         previous["queued"] = queued_now
         previous["approved"] = approved_now
         previous["observed"] = observed
+        if resume_at is not None:
+            previous["resume_at"] = resume_at
+            lines.append(f"{PARTIAL_PASS}, read {read} pull requests; the next run starts at #{resume_at}")
         for name in ("squash_revoked", "undiagnosed", "pending_comments", *REQUEUE_STATE):
             if name in previous:
                 previous[name] = {
@@ -4448,7 +4484,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")
@@ -4638,6 +4674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             # The budget stop returns before any PR is read. It is not a full observation.
             full_pass = not (len(lines) == 1 and lines[0].startswith("GraphQL budget stop:"))
+            full_pass = full_pass and not any(line.startswith(PARTIAL_PASS) for line in lines)
         try:
             alert_lines = _deliver_alerts(state_path)
         except KeeperError as exc:

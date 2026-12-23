@@ -288,6 +288,88 @@ def test_drafts_and_held_prs_cost_no_read_beyond_the_snapshot(tmp_path: Path) ->
     assert set(read) == {42}  # reported once, then as cheap as the others
 
 
+class SlowGitHub(FakeGitHub):
+    """Many approved, green pull requests on a GitHub that takes ``seconds`` for each answer."""
+
+    def __init__(self, numbers: range, *, seconds: float = 0.0, drafts: range = range(0)) -> None:
+        super().__init__()
+        self.now, self.seconds, self.read = 0.0, seconds, []
+        self.killed_in: int | None = None
+        self.rows = {n: pr(number=n, id=f"PR_{n}", headRefOid=f"{n:040x}") for n in reversed(numbers)}
+        self.rows |= {n: pr(number=n, id=f"PR_{n}", isDraft=True) for n in reversed(drafts)}
+
+    def _answer(self, value: Any) -> Any:
+        self.now += self.seconds
+        return value
+
+    def snapshot(self, branches: set[str]) -> dict[str, Any]:
+        rows = [dict(row) for row in self.rows.values()]
+        return self._answer({"prs": rows, "queues": {"main": True}, "remaining": 5000, "cost": 1})
+
+    def comments(self, number: int) -> list[dict[str, Any]]:
+        if self.killed_in == number:
+            raise SystemExit("killed")
+        if number not in self.read:
+            self.read.append(number)
+        return self._answer([recorded("APPROVED", "2026-09-23T12:00:00.000001+00:00", f"{number:040x}")])
+
+    def pr_file_rows(self, number: int) -> list[dict[str, Any]]:
+        return self._answer(super().pr_file_rows(number))
+
+    def checks(self, head: str) -> list[dict[str, Any]]:
+        return self._answer(checks(head))
+
+    def timeline(self, number: int) -> list[dict[str, Any]]:
+        return self._answer([])
+
+    def current(self, number: int) -> dict[str, Any]:
+        return self._answer({**self.rows[number], "state": "OPEN", "labels": []})
+
+    def enqueue(self, number: int, head: str) -> None:
+        self.rows[number]["isInMergeQueue"] = self._answer(True)
+
+    def pass_(self, path: Path) -> tuple[list[int], float]:
+        """The pull requests one ``--apply`` pass read, and how long it took."""
+        self.read, started = [], self.now
+        keeper.run(self, path, apply=True, clock=lambda: self.now)
+        return self.read, self.now - started
+
+
+def test_slow_github_ends_the_pass_in_time_and_the_next_one_goes_on(tmp_path: Path) -> None:
+    """Defect class: with many open PRs or slow answers a pass outlives its time limit and starts over (#3379)."""
+    fake = SlowGitHub(range(1, 41), seconds=2.0, drafts=range(41, 101))
+    path = tmp_path / "state.json"
+    old = "b" * 40  # 1 left the queue since the last pass, and this pass has no time for it
+    path.write_text(json.dumps({"queued": {"1": old}, "observed": "2026-09-23T12:00:00+00:00", "approved": {"2": old}}))
+
+    read, seconds = fake.pass_(path)
+    state = json.loads(path.read_text())
+    assert seconds <= 180 and read == list(range(40, 40 - len(read), -1)) and 3 < len(read) < 39
+    assert state["resume_at"] == read[-1] - 1 and set(state["queued"]) == {"1", *map(str, read)}
+    assert state["undiagnosed"] == {f"1:{old}": "2026-09-23T12:00:00+00:00"} and state["approved"]["2"] == old
+
+    seen = list(read)
+    while len(seen) < 40:
+        read, seconds = fake.pass_(path)
+        assert seconds <= 180 and read[0] == seen[-1] - 1
+        seen += [number for number in read if number not in seen]
+    assert seen == list(range(40, 0, -1)) and all(fake.rows[n]["isInMergeQueue"] for n in range(2, 41))
+    fake.seconds = 0.0
+    assert len(fake.pass_(path)[0]) == 40 and "resume_at" not in json.loads(path.read_text())
+
+
+def test_killed_pass_keeps_what_it_finished(tmp_path: Path) -> None:
+    """Defect class: a pass stopped from outside loses its record of the PRs it already handled (#3379)."""
+    fake = SlowGitHub(range(1, 6))
+    path = tmp_path / "state.json"
+    fake.killed_in = 3
+    with pytest.raises(SystemExit):
+        fake.pass_(path)
+    assert set(json.loads(path.read_text())["queued"]) == {"5", "4"}
+    fake.killed_in = None
+    assert fake.pass_(path)[0] == [2, 1, 5, 4, 3]  # the one it was killed in comes last
+
+
 def test_queued_without_cf_at_head_is_revoked(tmp_path: Path) -> None:
     fake = FakeGitHub(pr(isInMergeQueue=True))
     fake.comments_rows = []

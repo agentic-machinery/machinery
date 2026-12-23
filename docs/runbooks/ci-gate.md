@@ -665,6 +665,8 @@ merge-queue keeper never re-enqueues an ejected head: it holds it, comments once
 it to the CTO inbox, and the owner decides between a fix and the one evidenced re-enqueue.
 When it finds no failed merge-group run for the exit, it reports the cause as unknown, not as an
 ejection; the owner reads the PR's queue events and runs before enqueueing it again.
+A keeper run starts no further PR after two minutes. It keeps what it finished, and the next run goes on with the
+first PR it did not read.
 CI recovery uses one durable Git-common-directory `ci-recovery.sqlite3` record per
 repository/PR/head on each host for both failed-job reruns and the owner's
 re-enqueue. Before recovery, post
