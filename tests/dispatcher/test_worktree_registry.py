@@ -121,8 +121,9 @@ def test_a_clone_without_the_ignored_registry_directory_gets_an_empty_registry(t
     assert registry.is_symlink()
 
 
-def test_a_new_registry_is_never_readable_by_others(tmp_path, monkeypatch):
-    """Defect class (#3323): the file is private only after publication, not from its creation."""
+@pytest.mark.parametrize("umask", [0o022, 0o400])
+def test_a_new_registry_is_private_from_its_creation_and_readable_by_its_owner(tmp_path, monkeypatch, umask):
+    """Defect class (#3323): the file is private only after publication, or a umask leaves its owner unable to read it."""
     from lu_machinery.dispatcher import git
 
     registry, modes = tmp_path / REGISTRY, []
@@ -134,13 +135,16 @@ def test_a_new_registry_is_never_readable_by_others(tmp_path, monkeypatch):
         return handle
 
     monkeypatch.setattr(git, "open", opened, raising=False)
-    before = os.umask(0o022)
+    registry.parent.mkdir()
+    before = os.umask(umask)
     try:
         git.register_worktree(registry, tmp_path / "tree", agent="claude", task_id="first", initiator=None, purpose="p",
                               branch="b", sha="0" * 40)
     finally:
         os.umask(before)
-    assert modes[-1] == registry.stat().st_mode & 0o777 == 0o600
+    assert modes[-1] & 0o077 == 0
+    assert registry.stat().st_mode & 0o777 == 0o600
+    assert git.archive_worktree(registry, tmp_path / "tree", "gone") is True
     assert sorted(path.name for path in registry.parent.iterdir()) == [registry.name, registry.name + ".lock"]
 
 

@@ -835,13 +835,13 @@ def registry_update(registry: Path, key: str, change, *, timeout: float | None =
         if entry is None:
             return None
         data["worktrees"][key] = entry
-        # A new registry is private, like the task records it names: ``mkstemp`` creates it 0600, whatever the umask is.
+        # A new registry is private, like the task records it names. ``mkstemp`` never creates it wider than 0600, and
+        # the explicit mode restores what the umask took from the owner. An existing registry keeps its mode.
         descriptor, staged = tempfile.mkstemp(dir=registry.parent, prefix=f".{registry.name}.", suffix=".tmp")
         temporary = Path(staged)
         try:
             with open(descriptor, "w", encoding="utf-8") as handle:
-                if registry.exists():  # an existing one keeps its mode
-                    os.fchmod(handle.fileno(), stat.S_IMODE(registry.stat().st_mode))
+                os.fchmod(handle.fileno(), stat.S_IMODE(registry.stat().st_mode) if registry.exists() else 0o600)
                 handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
