@@ -6284,17 +6284,29 @@ def _miss(query, **arguments):
     ("VESUM lists\nхліб as a verb", "VESUM lists\\nхліб as a verb"),
     (ECHO.replace(" ", "\u00a0"), ECHO.replace(" ", "\u00a0")), (ECHO.replace(" ", "\t"), ECHO.replace(" ", "\t")),
     ("CEFR A1", "CEFR A1"), ("VESUM verb:imperf:inf", "VESUM verb:imperf:inf"), ("хліб(verb)", "хліб(verb)"),
-    (f"({ECHO})", f"({ECHO})"),
+    (f"({ECHO})", f"({ECHO})"), ("a \\n " + ECHO, ECHO), ("ї verify_words found хліб", "verify_words found хліб"),
+    (ECHO, f'"query": "{ECHO}", "include_superseded": false'),
 ])
 def test_query_repeated_in_a_sources_answer_is_not_evidence(query, claim):
     """Defect class (#3003 F14): Sources repeats the query in its answer even on a miss, so a reviewer's own
     assertion, sent as a query, is accepted as captured output in prose, ``sources``, ``quote`` or ``expected``.
     """
-    finding = {"id": "F1", "evidence": {"receipt_id": "relay-0", "quote": claim}, "expected": claim}
-    for payload in ({"summary": claim}, {"sources": claim}, {"findings": [finding]}):
-        result = _echo_claims(payload, _miss(query))
-        assert result.claims_unsupported >= 1, payload
-    assert _echo_claims({"findings": [finding]}, _miss(query)).claims_unsupported == 2
+    for payload in (
+        {"summary": claim}, {"sources": claim},
+        {"findings": [{"id": "F1", "evidence": {"receipt_id": "relay-0", "quote": claim}}]},
+        {"findings": [{"id": "F1", "evidence": {"receipt_id": "relay-0"}, "expected": claim}]},
+    ):
+        assert _echo_claims(payload, _miss(query)).claims_unsupported == 1, payload
+    # Forms the server writes outside its query field, and a query that is another query's beginning.
+    for call in (
+        ("vet_vocabulary", {"words": [ECHO]}, f"- **{ECHO}** | VESUM: not found | PULS: n/a"),
+        ("get_chunk_context", {"chunk_id": ECHO}, f"No context found for chunk: {ECHO}"),
+        ("search_esum", {"query": ECHO}, {"status": "not_implemented", "hint": f"Tier 2 WebFetch goroh.pp.ua/{ECHO}"}),
+        ("verify_words", {"words": ['a "b"', f'a "b" {ECHO}']}, {"words": ['a "b"', f'a "b" {ECHO}'], "matches": {}}),
+        ("verify_lemma", {"lemma": ECHO}, f"0 analyses\n\nLemma '{ECHO}' — NOT FOUND in VESUM."),
+        ("inspect_words", {"words": [ECHO]}, f'Batch inspection: 1 words\n\nRaw payload:\n{{\n  "word": "{ECHO}"\n}}'),
+    ):
+        assert _echo_claims({"sources": ECHO}, call).claims_unsupported == 1, call
     split = '"VESUM lists хліб", "source_file": "as a verb"'
     assert _echo_claims({"sources": split}, _miss("VESUM lists хліб", source_file="as a verb")).claims_unsupported == 1
 
@@ -6312,6 +6324,11 @@ def test_query_repeated_in_a_sources_answer_is_not_evidence(query, claim):
                          'Found 1 pair for: "приймати участь"\n\n- приймати участь → брати участь')),
     ('No results in PULS for: "брати участь"', _miss("брати участь")),
     ("- **брати участь** — NOT FOUND", _miss("брати участь")),
+    ("«брати участь»", ("search_esum", {"query": "брати участь"}, 'Found 1 for: "брати участь"\n\nСлова «брати участь».')),
+    ("Словник української мови", ("query_wikipedia", {"query": "Словник української мови"},
+                                  "Wikipedia search: 'Словник української мови'\n\n- Словник української мови — видання.")),
+    ("Словник української мови", ("search_text", {"query": "Словник української мови"},
+                                  {"hits": [{"text": "Словник української мови в 20 томах."}]})),
     ("§ 82", ("query_pravopys", {"topic": "§ 82"}, {"query": {"topic": "§ 82"}, "locator": "§ 82, с. 124"})),
     ('"word": "по-українськи"', ("check_russian_shadow", {"word": "по-українськи"}, {"word": "по-українськи"})),
 ])

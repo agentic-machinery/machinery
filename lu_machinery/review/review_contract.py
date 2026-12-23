@@ -11,15 +11,13 @@ import hashlib
 import json
 import re
 import unicodedata
-from bisect import bisect_left
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from importlib.resources import (  # nosemgrep: python.lang.compatibility.python37-compatibility-importlib2
     files as _package_files,
 )
-from itertools import accumulate
 from pathlib import Path
 from typing import Any
 
@@ -1872,48 +1870,40 @@ def _structured_source_texts(value: Any) -> Iterator[str]:
             yield from _structured_source_texts(child)
 
 
-# Result lists that hold only what a call found. A miss leaves them empty.
-_FOUND_KEYS = ("hits", "matched_lines", "evidence", "records", "problems", "suspicions")
-_ECHO_WORD = re.compile(r"[^\W_]+")
-_ECHO_ESCAPE = re.compile(r'\\([nrtbf"\\/])')
-_ECHO_MISS = re.compile(r"\b(?:no|not|empty|false|unavailable)\b|NOT[ _]FOUND", re.IGNORECASE)
+# JSON result fields that hold only what a call found. A miss leaves them empty or out.
+_FOUND_KEYS = ("hits", "matched_lines", "evidence", "records", "problems", "suspicions", "entry", "response")
+_QUERY_WORD = re.compile(r"[\w\u0300-\u036f]+")
+_MISS_LINE = re.compile(r"\bno\b|not[ _]found|unavailable", re.IGNORECASE)
 
 
-def _blank_queries(text: str, queries: Sequence[tuple[int, str]]) -> str:
-    """``text`` with each repeated query replaced by a mark, compared word by word in linear time.
+def _query_words(text: str) -> list[str]:
+    """Words without case or marks, as Sources may write a query (``verify_quote`` turns ``ї`` into ``і``)."""
+    return [
+        re.sub("[\u0300-\u036f]", "", unicodedata.normalize("NFKD", word)).casefold() for word in _QUERY_WORD.findall(text)
+    ]
 
-    A repeat is the whole query as a quoted string or a whole text, or in bold on a NOT FOUND line. Sources may
-    change its case, spacing or quotes. A query of one word, or a locator, asserts nothing and stays.
+
+def _states_own_query(claim: str, arguments: Any) -> bool:
+    """Whether ``claim`` names a source, or glosses a word, in words the reviewer sent as the call's arguments.
+
+    A source name counts with the word before or after it, so a query for one word or a locator states nothing.
     """
-    plain = _ECHO_ESCAPE.sub(lambda escape: ' "' if escape[1] == '"' else "  ", text)
-    spans = [word.span() for word in _ECHO_WORD.finditer(plain)]
-    words = [plain[start:end].casefold() for start, end in spans]
-    joined = "\n" + "\n".join(words) + "\n"
-    offsets = list(accumulate((len(word) + 1 for word in words), initial=0))
-    repeats = []
-    for mark, query in queries:
-        asked = [word.casefold() for word in _ECHO_WORD.findall(_ECHO_ESCAPE.sub("  ", query))]
-        if len(asked) < 2 or re.fullmatch(_RESULT_WORD, query.strip()):
+    sent = [" ".join(_structured_source_texts(arguments)), *(
+        json.dumps(arguments, ensure_ascii=ascii_only) for ascii_only in (False, True)
+    )]
+    asked = ["\n".join(["", *_query_words(text), ""]) for text in sent]
+    spans = [word.span() for word in _QUERY_WORD.finditer(claim)]
+    for start, end in _cited_fact_spans(claim):
+        inside = [index for index, span in enumerate(spans) if span[0] < end and span[1] > start]
+        if not inside:
             continue
-        needle = "\n" + "\n".join(asked) + "\n"
-        at = joined.find(needle)
-        while at >= 0:
-            first = bisect_left(offsets, at)
-            last = first + len(asked) - 1
-            start, end = spans[first][0], spans[last][1]
-            before = plain[spans[first - 1][1] if first else 0:start]
-            after = plain[end:spans[last + 1][0] if last + 1 < len(spans) else len(plain)]
-            if ((not first or re.search("[\"'«“„]", before)) and (last + 1 == len(spans) or re.search("[\"'»”]", after))) or (
-                "**" in before and "**" in after and re.search("NOT[ _]FOUND", plain[end:end + 40])
-            ):
-                repeats.append((start, end, mark))
-            at = joined.find(needle, at + len(needle) - 1)
-    parts, done = [], 0
-    for start, end, mark in sorted(repeats):
-        if start >= done:
-            parts.append(f"{text[done:start]}\0{mark}\0")
-            done = end
-    return "".join(parts) + text[done:]
+        first, last = inside[0], inside[-1] + 1
+        runs = [(first, last)] if last - first > 1 else [(max(first - 1, 0), last), (first, last + 1)]
+        for run in runs:
+            words = _query_words(" ".join(claim[slice(*span)] for span in spans[slice(*run)]))
+            if len(words) > 1 and any("\n".join(["", *words, ""]) in text for text in asked):
+                return True
+    return False
 
 
 def _shown_by_call(
@@ -1921,30 +1911,24 @@ def _shown_by_call(
 ) -> bool:
     """Whether a call's output holds ``claim`` other than by repeating the reviewer's query (#3003 review F14).
 
-    Sources repeats the query in its answer even on a miss. A repeated query supports a claim only with the
-    answer's own words for a miss, or in a passage the call found.
+    Sources repeats the query in its answer even on a miss. A claim that states its own query is supported only by
+    a passage the call found: in a found field, or below the first line of a plain-text answer to a single query.
     """
-    def held(excerpt: str, texts: Sequence[str]) -> bool:
-        return any(matches(excerpt, text, always_bounded=always_bounded) for text in texts)
+    def held(texts: Iterable[str]) -> bool:
+        return any(matches(claim, text, always_bounded=always_bounded) for text in texts)
 
-    outputs = [text for text in outputs if held(claim, (text,))]
-    if not outputs:
+    arguments = _result_arguments(event.get("arguments"))
+    if not held(outputs):
         return False
-    queries = [
-        (index, spelling)
-        for index, query in enumerate(_structured_source_texts(_result_arguments(event.get("arguments"))))
-        for spelling in dict.fromkeys((query, _result_word_key(query), json.dumps(query)[1:-1]))
-    ]
-    blanked = [_blank_queries(text, queries) for text in outputs]
-    if held(claim, blanked):
+    if not _states_own_query(claim, arguments):
         return True
-    reported = _blank_queries(claim, queries)
-    if _ECHO_MISS.search(reported) and held(reported, blanked):
+    found = [view[key] for key in _FOUND_KEYS for view in _result_views(event, key)]
+    if held(text for value in found for text in (*_structured_source_texts(value), json.dumps(value, ensure_ascii=False))):
         return True
-    return any(
-        held(claim, (*_structured_source_texts(view[key]), json.dumps(view[key], ensure_ascii=False),
-                     json.dumps(view[key], ensure_ascii=False, separators=(",", ":"))))
-        for key in _FOUND_KEYS for view in _result_views(event, key)
+    batch = not isinstance(arguments, Mapping) or any(isinstance(value, list) for value in arguments.values())
+    return not batch and held(
+        "\n".join(line for line in text.split("\n")[1:] if not _MISS_LINE.search(line))
+        for text in outputs if text.lstrip()[:1] not in ("{", "[") and not event.get("structured")
     )
 
 
