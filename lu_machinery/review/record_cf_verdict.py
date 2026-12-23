@@ -107,6 +107,7 @@ from lu_machinery.orchestration.integration_sweep import (
     lookup_verdict,
     parse_marker,
     pr_file_paths,
+    reviewed_head,
     reviews_of_record,
 )
 from lu_machinery.orchestration.task_record_store import (
@@ -649,7 +650,7 @@ def _open_security_reviews(
     for index, marker in _trusted_markers(comments, login):
         if (marker["task"], marker["started"]) == (task_id, started):
             continue
-        if (marker["task"], marker["started"], marker["sha"]) in seen:
+        if (marker["task"], marker["started"], reviewed_head(marker)) in seen:
             continue
         prior: str | None = None
         try:
@@ -657,7 +658,7 @@ def _open_security_reviews(
         except RecordError:
             pass
         else:
-            if record.get("worktree_base_sha") == marker["sha"] and _normalized_started(record) == marker["started"]:
+            if record.get("worktree_base_sha") == reviewed_head(marker) and _normalized_started(record) == marker["started"]:
                 prior = sealed
         if prior is None:
             prior = _published_reply(comments[index])
@@ -800,6 +801,7 @@ def _require_security_approval(
 
 COMPLETION_REFUSED = "COMPLETION_ATTESTATION_REFUSED"
 NOT_A_PR_REVIEW_DISPATCH = "NOT_A_PR_REVIEW_DISPATCH"
+HEAD_MOVED = "PR head moved since review; re-run exact-head review"
 
 
 def _completion_refusal(reply: str, *, allow_p3_only: bool = False, carry_p2: bool = False) -> str | None:
@@ -2102,7 +2104,7 @@ def pr_review_facts(
     pr = _run_json(["gh", "pr", "view", str(pr_number), "--repo", remote, "--json", "headRefOid"])
     head = pr.get("headRefOid") if isinstance(pr, dict) else None
     if current_head and head != head_sha:
-        raise RecordError("PR head moved since review; re-run exact-head review")
+        raise RecordError(HEAD_MOVED)
     listed = _pages(Request("read-commits", repo=remote, number=pr_number))
     if not listed:
         raise RecordError("PR commit set unavailable")
@@ -2509,6 +2511,7 @@ def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["u
         scope_commits=fields["scope_commits"],
         second_review=fields["second_review"],
         shared_commit=bool(fields.get("shared_commit")),
+        carried_from=fields.get("carried_from"),
         effort=fields.get("effort"),
     )
 
@@ -2538,6 +2541,7 @@ def build_comment(
     scope_commits: Iterable[str] | None = None,
     second_review: bool = False,
     shared_commit: bool = False,
+    carried_from: str | None = None,
     effort: str | None = None,
 ) -> str:
     if not SHA.fullmatch(sha):
@@ -2601,6 +2605,15 @@ def build_comment(
             raise RecordError("a second review is a whole-head cross-family code/infra record")
         second_field = f" second_review={SECOND_REVIEW_TOKEN}"
         second_line = f"{SECOND_REVIEW_LINE}\n"
+    carried_field = carried_line = ""
+    if carried_from is not None:
+        if (
+            not SHA.fullmatch(carried_from) or carried_from == sha
+            or verdict != "APPROVED" or review_mode != "cross_family"
+        ):
+            raise RecordError("only a cross-family approval of an earlier head is carried")
+        carried_field = f" carried_from={carried_from}"
+        carried_line = f"Carried from: {carried_from}\n"
     effort_field = effort_line = ""
     if effort is not None:
         if not isinstance(effort, str) or _EFFORT_TOKEN.fullmatch(effort) is None:
@@ -2610,7 +2623,7 @@ def build_comment(
     marker = (
         f"<!-- cf-verdict v1 sha={sha} task={task_id} started={started} verdict={verdict} "
         f"model={model} family={family}{mode_field}{history_field}{authorship_field}{profile_field}{sources_field}"
-        f"{coverage_field}{pair_field}{second_field}{shared_field}{effort_field} -->"
+        f"{coverage_field}{pair_field}{second_field}{shared_field}{carried_field}{effort_field} -->"
     )
     prefix = (
         ("### Adversarial red-team review\n" if review_mode == "red_team" else "### Cross-family review\n")
@@ -2635,6 +2648,7 @@ def build_comment(
         + pair_lines
         + second_line
         + shared_line
+        + carried_line
         + "\n"
     )
     residual_items = tuple(residuals or ())
@@ -3219,6 +3233,74 @@ def clean_base_merge_descent(
     return [parents[1]]
 
 
+def _own_diff(repo_root: Path, start: str, end: str) -> tuple[bytes, set[bytes]]:
+    """Git's verbatim patch ID of ``start..end`` (every byte and mode counts, line numbers do not) and its paths."""
+    options = ["--no-renames", "--no-ext-diff", "--no-textconv", start, end, "--"]
+    with isolated_object_store(repo_root) as env:
+        def git(*args: str, stdin: bytes | None = None) -> bytes:
+            return subprocess.run(
+                ["git", "--no-replace-objects", *args],
+                env=env, input=stdin, capture_output=True, check=True, timeout=_GIT_STEP_TIMEOUT_S,
+            ).stdout
+
+        patch = git("diff", "--binary", "--full-index", "-U3", *options)
+        paths = git("diff", "--name-only", "-z", *options)
+        return git("patch-id", "--verbatim", stdin=patch), set(paths.split(b"\0")) - {b""}
+
+
+def _require_clean_update(repo_root: Path, *, reviewed: str, base: object, head: str) -> None:
+    """``head`` is one clean merge of the default branch onto ``reviewed`` that leaves the PR's own diff alone.
+
+    ``base`` is the merge base of the brief the reviewer read, from the dispatch record. Today's merge base can be a later
+    commit, when the default branch has taken in a part of the reviewed range. The merged part of the default
+    branch may touch no file of the PR: a clean merge can still change what an unchanged line of the same file does.
+    """
+    try:
+        if not isinstance(base, str) or not SHA.fullmatch(base):
+            raise RecordError("the review has no merge base on record")
+        _import_commit(repo_root, head)
+        base_tip, _ = default_branch_review_base(repo_root, head)
+        merged = clean_base_merge_descent(repo_root, approved=reviewed, head=head, base_tip=base_tip)
+        if merged is None:
+            raise RecordError("it is not one clean merge of the default branch onto the reviewed head")
+        own, paths = _own_diff(repo_root, base, reviewed)
+        if not paths or own != _own_diff(repo_root, merged[0], head)[0]:
+            raise RecordError("the PR's own diff changed")
+        if paths & _own_diff(repo_root, base, merged[0])[1]:
+            raise RecordError("the merged part of the default branch touches a file of the PR")
+    except (RecordError, OSError, subprocess.SubprocessError) as exc:
+        raise RecordError(f"{HEAD_MOVED}: {exc}") from exc
+
+
+def review_comments(comments: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The comments without carried approvals: a PR's lineage holds only what reviewers read."""
+    return [
+        item for item in comments
+        if not (isinstance(body := item.get("body"), str) and (parse_marker(body) or {}).get("carried_from"))
+    ]
+
+
+def _require_approval_to_carry(
+    comments: Sequence[Mapping[str, Any]], login: str, runs: Sequence[ReviewRun], *,
+    task_id: str, started: str, reviewed: str, repository: str, low_tier: bool,
+) -> None:
+    """This review's own approval stands at ``reviewed``, and the PR's whole review lineage is settled there."""
+    from lu_machinery.review.review_lineage import LineageRefused, check_lineage
+
+    reviews = review_comments(comments)
+    if not any(
+        (marker["task"], marker["started"], marker["sha"], marker["verdict"]) == (task_id, started, reviewed, "APPROVED")
+        for _, marker in _trusted_markers(reviews, login)
+    ):
+        raise RecordError(f"{HEAD_MOVED}: this review has no approval on record at {reviewed[:12]}")
+    try:
+        check_lineage(
+            runs=runs, comments=reviews, login=login, approved=reviewed, repository=repository, low_tier=low_tier,
+        )
+    except LineageRefused as exc:
+        raise RecordError(f"{HEAD_MOVED}: {exc}") from exc
+
+
 def _clean_merge_descent_prover(
     repo_root: Path, head: str, *, fetch: bool = True
 ) -> Callable[[str, str], list[str] | None]:
@@ -3298,13 +3380,14 @@ def budget_exempt_heads(
     :func:`clean_base_merge_descent`). A head dispatched for review with no
     recorded verdict (``unrecorded``) is weighed like ``sha``, against the last
     fully approved head on record. The exemption changes accounting only:
-    every head still needs its own exact-head verdict, no approval carries
-    forward, a recorded rejection stands, and no verdict is dropped. Each
+    every head still needs its own exact-head verdict (a new review or, once, a
+    carried approval), a recorded rejection stands, and no verdict is dropped. Each
     approved anchor grants at most one exempt head. A further merge needs a
     new exact-head approval first; unreviewed merges cannot chain. Exemptions
     are re-proven from Git on every call, so a head whose proof is lost counts.
     """
-    markers = _trusted_markers(comments, login)
+    # A carried approval reviewed nothing, so it anchors no further merge (#3319).
+    markers = [item for item in _trusted_markers(comments, login) if not item[1].get("carried_from")]
     first: dict[str, int] = {}
     first_approval: dict[str, int] = {}
     for index, marker in markers:
@@ -3387,7 +3470,8 @@ def require_review_round_within_budget(
     itself stays as published: a BLOCKED is cleared only by an APPROVE at a new head.
     Returns the result fields that record the exception used, else nothing.
     """
-    markers = _trusted_markers(comments, login)
+    # A carried approval is no review, so its head is no reviewed head (#3319).
+    markers = [item for item in _trusted_markers(comments, login) if not item[1].get("carried_from")]
     at_head = {(marker["task"], marker["started"], marker["verdict"]) for _, marker in markers if marker["sha"] == sha}
     # Only a head whose one verdict is one run's BLOCKED can be the exempt head; any other reviewed head opens no round.
     if at_head and (len(at_head) > 1 or next(iter(at_head))[2] != "BLOCKED"):
@@ -3813,6 +3897,8 @@ def budget_admission(
         exempt_run = (exempt["task"], exempt["started"]) if exempt is not None else None
         charged: dict[str, list[str]] = {head: list(tasks) for head, tasks in rounds().rounds.items()}
         for _, marker in _trusted_markers(comments, login):
+            if marker.get("carried_from"):
+                continue
             if (marker["task"], marker["started"]) != exempt_run and marker["task"] not in charged.get(marker["sha"], []):
                 charged.setdefault(marker["sha"], []).append(marker["task"])
         counted = {head: tasks for head, tasks in charged.items() if head in exc.counted}
@@ -3827,7 +3913,7 @@ def budget_admission(
         uncharged = history.exemption
         exempt_key = (uncharged["task"], uncharged["started"]) if uncharged is not None else None
         heads = {marker["sha"] for _, marker in _trusted_markers(comments, login)
-                 if (marker["task"], marker["started"]) != exempt_key}
+                 if (marker["task"], marker["started"]) != exempt_key and not marker.get("carried_from")}
         unrecorded = {head: tasks for head, tasks in history.rounds.items() if head not in heads}
         reviewed = heads | set(unrecorded)
         used = len(reviewed - {sha})
@@ -4203,6 +4289,8 @@ def publication_of(
         return None, "no intact verdict marker"
     if marker.get("void"):
         return None, "voided chunk"
+    if marker.get("carried_from"):
+        return None, "carried approval"
     if is_second_review(marker) or not reviews_of_record(marker["model"], recorded=True):
         return None, "not a reviewer of record"
     verdict = integration_sweep.VERDICT_ALIASES.get(marker["verdict"], marker["verdict"])
@@ -4270,7 +4358,7 @@ def _store_publication(
     try:
         entry, reason = publication_of(repository, number, comment, fleet_repo_selector=fleet_repo_selector)
         if entry is None:
-            if reason in ("not a reviewer of record", "voided chunk"):
+            if reason in ("not a reviewer of record", "voided chunk", "carried approval"):
                 receipt = verdict_receipt_of(
                     repository, number, comment, fleet_repo_selector=fleet_repo_selector,
                 )
@@ -4291,7 +4379,9 @@ def review_round_of(comments: Sequence[Mapping[str, Any]], login: str, sha: str)
     Deterministic from the PR's own comments: every distinct reviewed head is one round, so a later verdict at an
     already reviewed head keeps that head's round.
     """
-    heads = list(dict.fromkeys(marker["sha"] for _, marker in _trusted_markers(comments, login)))
+    heads = list(dict.fromkeys(
+        marker["sha"] for _, marker in _trusted_markers(comments, login) if not marker.get("carried_from")
+    ))
     return heads.index(sha) + 1 if sha in heads else len(heads) + 1
 
 
@@ -5511,18 +5601,31 @@ def record(
     pr = _pr(github.active, branch, pr_number)
     if pr.get("headRefName") != branch:
         raise RecordError("review branch does not match PR head ref")
-    if pr.get("headRefOid") != sha:
-        raise RecordError("PR head moved since review; re-run exact-head review")
+    head = pr.get("headRefOid")
+    if head != sha and (
+        not isinstance(head, str) or not SHA.fullmatch(head) or review_mode != "cross_family"
+        or (verdict != "APPROVED" and not publish_p3_approval)
+    ):
+        raise RecordError(HEAD_MOVED)
     number = pr.get("number")
     if not isinstance(number, int) or number < 1:
         raise RecordError("PR number unavailable")
-    from lu_machinery.review.review_lineage import lineage_member
+    from lu_machinery.review.review_lineage import (
+        LineageRefused,
+        lineage_member,
+        lineage_runs,
+    )
 
     if not lineage_member(task, number=number, branch=branch, created_at=pr.get("createdAt")):
         raise RecordError("review belongs to a different PR or predates this PR")
     # Task records and SHA locks stay in the provenance checkout. Git facts
     # and citations belong to the task's registered target repository.
     review_root = _review_repository_root(repository, root or _repo_root())
+    carried_from = None
+    if head != sha:
+        # One clean update from the default branch keeps the approval: every check below runs at the new head (#3319).
+        _require_clean_update(review_root, reviewed=sha, base=task.get("review_base_sha"), head=head)
+        carried_from, sha = sha, head
     unknown_history = (
         admitted_unknown_history(
             repository=repository,
@@ -5560,6 +5663,11 @@ def record(
     file_rows, tier = _pr_files_and_tier(GitHubAdapter(review_root), github.active, number)
     low_tier = tier == "low" and not ukrainian and review_mode == "cross_family"
     learner_content = file_rows is None or _learner_content(pr_file_paths(file_rows), repository=github.active)
+    if carried_from is not None and (
+        critical or str(task.get("review_risk") or "").strip().casefold() == "high"
+        or ukrainian or learner_content or tier not in {"trivial", "low", "medium"}
+    ):
+        raise RecordError(f"{HEAD_MOVED}: a High tier, critical, Ukrainian or learner-content approval is never carried")
     shared = review_mode == "cross_family" and not ukrainian and not low_tier and facts.shared_commit
     mixed_pair = review_mode == "cross_family" and not ukrainian and not low_tier and facts.mixed_family and (
         not shared or family in facts.excluded_families
@@ -5631,10 +5739,17 @@ def record(
         scope_commits=scope_commits,
         shared_commit=shared,
         second_review=second_review,
+        carried_from=carried_from,
         effort=review.effort,
     )
     posted = False
-    with pr_lock(repository, number, lock_root):
+    with ExitStack() as locks:
+        if carried_from is not None:
+            # No review of this PR may start between the lineage check and the published approval.
+            from lu_machinery.dispatcher.git import review_budget_lock
+
+            locks.enter_context(review_budget_lock(repository, tasks_root=task_root))
+        locks.enter_context(pr_lock(repository, number, lock_root))
         # The PR may move while an earlier recorder owns the lock.
         current = _pr(github.active, branch, number)
         if current.get("headRefOid") != sha:
@@ -5650,28 +5765,33 @@ def record(
         if review_mode == "red_team":
             require_no_outside_rejection(comments, sha)
             require_no_outside_review_in_flight(task_root, repository, sha)
-        budget = _pr_review_rounds(repository, sha, facts, task.get("review_profile"))
-        budget_receipt = budget_admission(
-            repository=repository,
-            number=number,
-            branch=branch,
-            sha=sha,
-            budget=budget,
-            comments=comments,
-            login=login,
-            task_root=task_root,
-            review_root=review_root,
-            pr_view=pr,
-            report_usage=repository == learn_ukrainian_slug(),
-            recording_run=(task_id, task["run_nonce"]) if isinstance(task.get("run_nonce"), str) else None,
-            recording_seat=(family, "ukrainian" if ukrainian else "code"),
-        )
+        if carried_from is not None:
+            _require_approval_to_carry(
+                comments, login, lineage_runs(task_root, repository=repository, number=number, branch=branch, pr_view=pr),
+                task_id=task_id, started=started, reviewed=carried_from, repository=github.active, low_tier=low_tier,
+            )
+            budget_receipt: dict[str, Any] = {"carried_from": carried_from}
+        else:
+            budget_receipt = budget_admission(
+                repository=repository,
+                number=number,
+                branch=branch,
+                sha=sha,
+                budget=_pr_review_rounds(repository, sha, facts, task.get("review_profile")),
+                comments=comments,
+                login=login,
+                task_root=task_root,
+                review_root=review_root,
+                pr_view=pr,
+                report_usage=repository == learn_ukrainian_slug(),
+                recording_run=(task_id, task["run_nonce"]) if isinstance(task.get("run_nonce"), str) else None,
+                recording_seat=(family, "ukrainian" if ukrainian else "code"),
+            )
         from lu_machinery.review.repair_round import (
             receipt_at,
             record_admission,
             require_repair_verified,
         )
-        from lu_machinery.review.review_lineage import LineageRefused, lineage_runs
 
         repair = budget_receipt.get("repair_round")
         repaired = repair or receipt_at(
@@ -5702,6 +5822,7 @@ def record(
                         or marker.get("review_mode", "cross_family") != review_mode
                         or is_second_review(marker) != second_review
                         or bool(marker.get("shared_commit")) != shared
+                        or marker.get("carried_from") != carried_from
                         or marker.get("unknown_history", []) != list(facts.unknown_history)
                         or marker.get("authorship") != (VERIFIED_APP_BOT if facts.app_bot_commits else None)
                         or marker.get("review_profile", "code") != ("ukrainian" if ukrainian else "code")
@@ -5749,7 +5870,7 @@ def record(
                 if repaired is not None:
                     require_repair_verified(reply, repaired)
             except RecordError as exc:
-                if not publish_p3_approval or isinstance(exc, LineageRefused):
+                if not publish_p3_approval or carried_from is not None or isinstance(exc, LineageRefused):
                     raise
             else:
                 verdict = "APPROVED"
@@ -5880,15 +6001,19 @@ def record(
             task_root, repository=github.stored, number=number, comment=posted_comment if posted else existing or {},
             fleet_repo_selector=github.selector,
         )
-        _emit_review_round(task, task_root, number=number, sha=sha, verdict=verdict, comments=comments, login=login)
+        if carried_from is None:
+            _emit_review_round(task, task_root, number=number, sha=sha, verdict=verdict, comments=comments, login=login)
         # The PR's own verdict comments name the round a contest or resolution binds, whatever the local ledger holds.
         verdict_entries = _pr_verdict_entries(
             comments, login, repository=github.stored, number=number, selector=github.selector,
         )[0]
-        contests = _store_contests(task_root, task_id, reply, head=sha, started=started, publications=verdict_entries)
+        contests = _store_contests(
+            task_root, task_id, reply, head=carried_from or sha, started=started, publications=verdict_entries,
+        )
         resolutions = (
             _store_resolutions(
-                task_root, task_id, review_root=review_root, head=sha, started=started, publications=verdict_entries,
+                task_root, task_id, review_root=review_root, head=carried_from or sha, started=started,
+                publications=verdict_entries,
             )
             if verdict == "APPROVED"
             else None

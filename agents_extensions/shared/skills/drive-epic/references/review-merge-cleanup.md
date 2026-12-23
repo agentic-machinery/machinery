@@ -82,7 +82,10 @@ Freeze sections 2 to 4 in round 1. Later rounds follow
 [delta rounds](../../review-loop/references/brief.md#delta-rounds-round-2-and-later). Use
 [read-only wording](../../review-loop/references/brief.md#wording-that-read-only-admission-accepts).
 
-1. **Target**: exact head, merge base, branch, issue, profile, risk and round.
+1. **Target**: the exact head and merge base on a line of their own, `Review target: <merge base>..<head>` with full
+   SHAs, then branch, issue, profile, risk and round. The dispatcher reads that line, and only a review with it can
+   [carry its approval](../../review-loop/references/policy.md#carry-an-approval-over-a-clean-update). Generate the
+   checklist section with that merge base as `--base`.
 2. **Outcome**: the frozen behaviour, acceptance criteria and non-goals.
 3. **Input contract**: the invocation, supported inputs, actors and exact-head check evidence. For security, the trust
    boundary and controls. For Ukrainian, the learning goals, level, contracts and required Sources evidence.

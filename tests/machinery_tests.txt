@@ -691,6 +691,7 @@ tests/review/test_ask_review_admission_floor.py
 tests/review/test_bench_health.py
 tests/review/test_capability_charge.py
 tests/review/test_capability_failure.py
+tests/review/test_carried_approval.py
 tests/review/test_findings_db.py
 tests/review/test_luna_max_routing_contract.py
 tests/review/test_mixed_review_sets.py

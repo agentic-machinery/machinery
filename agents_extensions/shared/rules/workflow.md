@@ -214,7 +214,8 @@ with `review-loop` for review rounds and the budget.
    a recorded rejection or unreadable review evidence on that head still blocks) and a green
    PR CI Gate, each bound to the current PR head. Never arm auto-merge ahead of either gate —
 early-armed auto-merge is how #7447–#7449 landed with empty reviews, and a moved head
-voids that enqueue gate and CI; re-establish that gate and CI on the new head. Automated merge pipelines cannot replace review gates; land
+voids that enqueue gate and CI; re-establish that gate and CI on the new head (the recorder can
+[carry an approval](../skills/review-loop/references/policy.md#carry-an-approval-over-a-clean-update) over one clean update). Automated merge pipelines cannot replace review gates; land
 with the task-prescribed interpreter and `-m lu_machinery.publish pr-merge --number <N> --match-head <head>
 --expect-queue <true|false>` after both gates, passing the `isMergeQueueEnabled` reading the gate was checked for
 (`full-send` steps 7 and 8; never `--auto` as a substitute for review). Do **not** pass `--delete-branch` while this repo uses a

@@ -96,7 +96,9 @@ in `local`, `dispatch_worktree_used`, `worktree_present` and `worktree_branch_ma
 
 ## The gate
 
-Every item holds on the **current** head; a moved head voids the verdict and the CI.
+Every item holds on the **current** head; a moved head voids the verdict and the CI. After one clean update from
+the base, the recorder may
+[carry the approval](../../review-loop/references/policy.md#carry-an-approval-over-a-clean-update); CI always reruns.
 
 1. Proof covers every change in the diff.
 2. A recorded exact-head APPROVE from the reviewer of record, with no open blocker. A
