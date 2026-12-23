@@ -165,7 +165,8 @@ PROVIDERS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...] = 
 NO_MONITOR_READING = "no_monitor_reading"
 GROK_USAGE_HTTP_503 = "grok_usage_http_503"
 # A pool with quota groups: each account reads its group's titled "<group> weekly" and "<group> 5-hour" windows.
-_CACHE_GROUPS = {"AGY Gemini": "Gemini", "AGY Claude/GPT": "Claude/GPT"}
+# CodexBar names the second group "Claude/GPT" or, since 2026-12-21, "Claude"; the first name found wins.
+_CACHE_GROUPS = {"AGY Gemini": ("Gemini",), "AGY Claude/GPT": ("Claude/GPT", "Claude")}
 # The external cache can mirror the weekly percent in its session slot (CodexBar 0.69).
 _NO_CACHE_SESSION_PROVIDERS = frozenset({"claude", "codex"})
 _ACCOUNT_NOTES = {
@@ -350,8 +351,11 @@ def _blank_usage(reason: str) -> dict[str, Any]:
 
 def _computed_pace(weekly: Mapping[str, Any], read_at: datetime, now: datetime) -> dict[str, Any]:
     """CodexBar's pace algorithm applied to a weekly window, at the reading's time."""
-    if weekly.get("status") != "ok" or weekly.get("resets_at") is None:
+    if weekly.get("status") != "ok":
         return _unknown("not_reported")
+    if weekly.get("resets_at") is None:
+        # The provider starts a week with its first use: an unused one has no reset time yet.
+        return _unknown("too_early_in_window" if weekly.get("used_pct_exact") == 0 else "not_reported")
     pace = compute_usage_pace(weekly["used_pct"], weekly["resets_at"], window_minutes=weekly.get("window_minutes"),
                               now=read_at)
     if pace is None or not pace_is_visible(pace):
@@ -398,7 +402,7 @@ def _cache_windows(usage: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
 
 
 def _cache_usage(entry: Mapping[str, Any], read_at: datetime, now: datetime, *, provider: str,
-                 group: str | None) -> dict[str, Any]:
+                 group: tuple[str, ...] | None) -> dict[str, Any]:
     report = _dict(entry.get("usage"))
     usage = _dict(report.get("usage"))
     labels = _dict(report.get("rateWindowLabels"))
@@ -423,7 +427,8 @@ def _cache_usage(entry: Mapping[str, Any], read_at: datetime, now: datetime, *, 
     weekly_key = None
     if group is not None:
         # One quota group of a shared pool: only its own titled windows; the plain windows repeat them.
-        weekly_raw, session_raw = titled.get(f"{group} weekly"), titled.get(f"{group} 5-hour")
+        name = next((g for g in group if f"{g} weekly" in titled), group[0])
+        weekly_raw, session_raw = titled.get(f"{name} weekly"), titled.get(f"{name} 5-hour")
         result["weekly"] = window_from("Weekly", weekly_raw) if weekly_raw else _unknown("no_weekly_window")
         result["session"] = window_from("Session", session_raw) if session_raw else {"status": "none"}
     else:
@@ -508,7 +513,8 @@ def _cache_usage(entry: Mapping[str, Any], read_at: datetime, now: datetime, *, 
     return result
 
 
-def _cache_account(entry: Any, now: datetime, *, provider: str, group: str | None = None) -> dict[str, Any]:
+def _cache_account(entry: Any, now: datetime, *, provider: str,
+                   group: tuple[str, ...] | None = None) -> dict[str, Any]:
     if not isinstance(entry, dict):
         return {"reading": _reading(None, now), **_blank_usage("no_reading")}
     read_at, why = _read_time(entry.get("read_at"), now)
@@ -1692,6 +1698,10 @@ def pool_status(
         # The bound plan closes this pool until its window resets, whatever it has left (#2216):
         # ``near_cap`` is the one status every automatic route already refuses.
         result.update(status="near_cap", pace_reason="conserve", runs_out_at=None, runs_out_in_s=None)
+        return result
+    if result["status"] == "cool" and reset is None and used == 0:
+        # An unused week has no target yet, and nothing of it is spent.
+        result["spend_allowed"] = True
         return result
     if result["status"] == "unknown" or reset is None or target is None or target <= now or used is None:
         return result

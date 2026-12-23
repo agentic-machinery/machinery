@@ -472,6 +472,40 @@ def test_subscriptions_view_is_cache_only_and_marks_missing_stale_unknown(usage_
     assert (headers["X-Snapshot-State"], headers["X-Snapshot-Age-S"]) == ("unavailable", "unknown")
 
 
+def _agy_group(usage_files, weekly: dict) -> tuple[dict, dict]:
+    """The Claude/GPT row and its pool verdict when the provider names that group ``Claude``."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import subscriptions
+
+    cache = json.loads(usage_files.cache.read_text())
+    extra = cache["pools"]["AGY"]["usage"]["usage"]["extraRateWindows"]
+    extra[2:] = [{"title": "Claude 5-hour", "window": {"windowMinutes": 300, "usedPercent": 0}},
+                 {"title": "Claude weekly", "window": {"windowMinutes": 10080, **weekly}}]
+    usage_files.cache.write_text(json.dumps(cache))
+    now = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)
+    row = _accounts(subscriptions.subscriptions_snapshot(now=now))["AGY Claude/GPT"]
+    return row, subscriptions.pool_status(row, now=now, pool="agy:claude_gpt")
+
+
+def test_renamed_group_window_is_still_read(usage_files):
+    """Defect class: the provider renames a quota group's window and the pool reads as unknown."""
+    row, verdict = _agy_group(usage_files, {"usedPercent": 20, "resetsAt": "2030-01-03T00:00:00Z"})
+    assert (row["weekly"]["left_pct"], row["session"]["left_pct"]) == (80.0, 100.0)
+    assert (verdict["status"], verdict["spend_allowed"]) == ("cool", True)
+
+
+@pytest.mark.parametrize(("used", "expected"), [
+    (0, ("cool", "too_early_in_window", True)),
+    (20, ("unknown", "not_reported", False)),
+])
+def test_only_an_unused_week_may_lack_its_reset(usage_files, used, expected):
+    """Defect class: an unused pool, whose week has no reset time yet, reads as unknown and gets no work; or a
+    used week whose reset time is missing passes as healthy."""
+    _, verdict = _agy_group(usage_files, {"usedPercent": used})
+    assert (verdict["status"], verdict["pace_reason"], verdict["spend_allowed"]) == expected
+
+
 def _fixture_now():
     from datetime import UTC, datetime
 
