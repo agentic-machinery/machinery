@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery import config_layer
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import host_admission, pool_selector
 from lu_machinery.orchestration import dispatch_admission as adm
@@ -1573,6 +1574,37 @@ def test_every_failed_check_is_named_in_one_refusal_line(tmp_path, probe):
     assert len(decision.failures) == 3
     for name in (adm.ENV_MAX_LIVE_WRITE_WORKERS, adm.ENV_MIN_MEM_AVAILABLE_GIB, adm.ENV_MAX_LOAD_PER_CPU):
         assert name in line
+
+
+@pytest.mark.parametrize("broken", ["{", '{"admission": {"max_load_per_cpu": "high"}}', '{"admission": {"max_lod": 1}}'])
+def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monkeypatch, broken):
+    """Defect class: a typo in the limits file stops every dispatch, or quietly restores the packaged limits."""
+    alerts: list[str] = []
+    monkeypatch.setattr(adm, "post_disk_alert", lambda body, _key: alerts.append(body))
+
+    def override(name: str, text: str) -> tuple[Path, dict[str, str]]:
+        folder = tmp_path / name
+        folder.mkdir(mode=0o755)
+        path = folder / "admission_limits.json"
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o644)
+        return path, {"LU_CONFIG_DIR": str(folder)}
+
+    path, env = override("settings", '{"admission": {"max_load_per_cpu": 0.5}}')
+    assert adm.config_defaults(env).max_load_per_cpu == 0.5
+
+    path.write_text(broken, encoding="utf-8")
+    config_layer.loader.clear_runtime_cache("admission_limits.json")  # the next decision is another process
+    for _ in range(2):
+        assert adm.config_defaults(env).max_load_per_cpu == 0.5
+    assert len(alerts) == 1 and str(tmp_path) not in alerts[0]
+
+    path.write_text('{"admission": {"max_load_per_cpu": 0.75}}', encoding="utf-8")
+    assert adm.config_defaults(env).max_load_per_cpu == 0.75  # a repaired file wins over the kept limits
+
+    _other, other_env = override("other", broken)  # these last good limits belong to another settings directory
+    with pytest.raises(ValueError, match=r"admission_limits\.json"):
+        adm.config_defaults(other_env)
 
 
 @pytest.mark.parametrize("mode", ["read-only", "research"])
