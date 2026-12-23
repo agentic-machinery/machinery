@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from lu_machinery.common import json_depth
-from lu_machinery.dispatcher import placement
+from lu_machinery.dispatcher import placement, placement_base
 from lu_machinery.dispatcher.hands_serve import PROTOCOL, REQUEST_MAX_BYTES, SAFE_PATH
 from lu_machinery.dispatcher.placement import (
     CheckReply,
@@ -258,6 +258,14 @@ class SshHands:
                 reason is None or (isinstance(reason, str) and _REASON.fullmatch(reason))):
             raise HandsReplyLost("can_run")
         return reason
+
+    def test_slots(self, *, timeout: float) -> Mapping[str, int]:
+        """The peer's test-slot counts (``placement_base.SLOT_COUNTS``). An older peer refuses the request."""
+        reply, _ = self._call("test_slots", timeout=timeout)
+        counts = {name: reply.get(name) for name in placement_base.SLOT_COUNTS}
+        if set(reply) != {"ok", *counts} or not all(type(count) is int and count >= 0 for count in counts.values()):
+            raise HandsReplyLost("test_slots")
+        return cast(Mapping[str, int], counts)
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:
         reply, _ = self._call("prepare", {"h": h, "task_id": task_id, "nonce": nonce, "spec": dict(spec)})

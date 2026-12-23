@@ -37,6 +37,8 @@ workers: {stale_after_s: 10}
 
 metrics: {interval_s: 45, stale_after_s: 180, timeout_s: 45}
 host_load: {interval_s: 30, timeout_s: 10}
+# The timeout is the total budget for reading placement test-slot counts in one API request.
+server_test_slots: {interval_s: 30, timeout_s: 5}
 repo_leftovers: {timeout_s: 45}
 
 store: {read_busy_timeout_ms: 2000, write_busy_timeout_ms: 5000, empty_retry_after_s: 2}

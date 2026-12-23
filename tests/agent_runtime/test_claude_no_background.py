@@ -310,8 +310,13 @@ def test_acp_claude_launcher_reaches_the_child_with_every_control(
     assert child["argv"] == [
         "--disallowedTools",
         ",".join(HEADLESS_BACKGROUND_TOOL_DENIES),
-        "--tools=Read,Glob,Grep,ToolSearch",
         "--permission-mode=default",
+        # Text-only talk: no tool, no MCP server of the user's own settings, no command, no @path mention (#3410).
+        "--tools=",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--settings",
+        '{"permissions":{"deny":["Read"]}}',
         *_SDK_CHILD_ARGS,
     ]
     assert child["env"][SWITCH] == "1"

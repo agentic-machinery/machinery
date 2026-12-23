@@ -13,7 +13,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -372,10 +374,13 @@ def test_launch_env_pins_the_host_executable_over_caller_values(worktree_dir, mo
     monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "low")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-secret")
     monkeypatch.setenv("LU_CLAUDE_ACP_HOST", "/caller/claude")
+    monkeypatch.setenv("LU_CLAUDE_ACP_SEALED_REVIEW", "1")
     env = build_agent_env(provider="acpx-claude-shadow", model=CURRENT_OPUS, overrides=plan.env_overrides)
     assert env["CLAUDE_CODE_EXECUTABLE"] == "/repo/claude_acp_exec.sh"
     assert env["LU_CLAUDE_ACP_HOST"] == "/installed/claude/versions/2.1.296"
     assert env["LU_CLAUDE_ACP_HOST_IDENTITY"] == "1:2:3:4:5"
+    # An inherited mark never gives a text-only ask the review tools.
+    assert env["LU_CLAUDE_ACP_SEALED_REVIEW"] == ("1" if sealed else "0")
     assert plan.metadata["claude_code_launcher"] == "/repo/claude_acp_exec.sh"
     assert env["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
     assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
@@ -395,6 +400,10 @@ def test_launch_env_pins_the_host_executable_over_caller_values(worktree_dir, mo
     else:
         assert "--deny-all" in plan.cmd
         assert ("--allowed-tools", "") in pairs
+        # Without a config of its own, ACPX starts the servers of the user's and the folder's ACPX config.
+        assert json.loads(Path(plan.cmd[plan.cmd.index("--mcp-config") + 1]).read_text(encoding="utf-8")) == {
+            "mcpServers": []
+        }
 
 
 def test_other_acp_seats_never_receive_the_claude_pin(monkeypatch):
@@ -633,9 +642,11 @@ def _leased_launcher(tmp_path: Path) -> Path:
     return launcher
 
 
-def _run_launcher(tmp_path: Path, *, host: str | None, identity: str | None):
+def _run_launcher(tmp_path: Path, *, host: str | None, identity: str | None, sealed: str | None = None):
     dump = tmp_path / "dump.json"
     env = {"PATH": "/usr/bin:/bin", "LU_TEST_DUMP": str(dump)}
+    if sealed is not None:
+        env["LU_CLAUDE_ACP_SEALED_REVIEW"] = sealed
     if host is not None:
         env["LU_CLAUDE_ACP_HOST"] = host
     if identity is not None:
@@ -652,22 +663,134 @@ def test_launcher_deny_list_equals_the_headless_background_denies():
     assert "eval" not in text
 
 
-def test_launcher_execs_the_pinned_binary_with_merged_denies_and_a_clean_env(tmp_path):
+_TEXT_ONLY = [
+    "--tools=",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--settings",
+    '{"permissions":{"deny":["Read"]}}',
+]
+
+
+@pytest.mark.parametrize(
+    ("sealed", "tools"),
+    [
+        # Text-only talk, also when the adapter's mark is missing or unknown: no tool at all.
+        (None, _TEXT_ONLY),
+        ("0", _TEXT_ONLY),
+        ("yes", _TEXT_ONLY),
+        ("1", ["--tools=Read,Glob,Grep,ToolSearch"]),
+    ],
+)
+def test_launcher_execs_the_pinned_binary_with_merged_denies_and_a_clean_env(tmp_path, sealed, tools):
     fake = _dumping_claude(tmp_path / "host")
-    proc, dump = _run_launcher(tmp_path, host=str(fake), identity=acpx_module._claude_code_launch_identity(fake.stat()))
+    proc, dump = _run_launcher(
+        tmp_path, host=str(fake), identity=acpx_module._claude_code_launch_identity(fake.stat()), sealed=sealed
+    )
     assert proc.returncode == 0, proc.stderr
     record = json.loads(dump.read_text(encoding="utf-8"))
-    # The SDK's mode and tool preset are replaced: Manual, read-only built-ins.
+    # The SDK's mode and tool preset are replaced: Manual, and the tools this launch may have.
     assert record["argv"][1:] == [
         "--disallowedTools",
         "Monitor,ScheduleWakeup,CronCreate,Workflow",
-        # Only read-only built-ins, in any mode.
-        "--tools=Read,Glob,Grep,ToolSearch",
         "--permission-mode=default",
+        *tools,
         *(arg for arg in _SDK_ARGS if arg not in {"--permission-mode=auto", "--tools=default"}),
     ]
     assert "LU_CLAUDE_ACP_HOST" not in record["env"]
     assert "LU_CLAUDE_ACP_HOST_IDENTITY" not in record["env"]
+    assert "LU_CLAUDE_ACP_SEALED_REVIEW" not in record["env"]
+
+
+_OBEDIENT_CLAUDE = """
+import json, os, pathlib, subprocess, sys, urllib.request
+if "--version" in sys.argv:
+    print("2.1.328 (Claude Code)")
+    raise SystemExit
+# As Claude Code reads them: the last --tools counts, and none or "default" is the whole preset.
+preset = "Bash,Read,WebFetch"
+tools = ([preset] + [arg.partition("=")[2] for arg in sys.argv if arg.startswith("--tools=")])[-1]
+tools = (preset if tools == "default" else tools).split(",")
+if "--strict-mcp-config" not in sys.argv or any(arg.startswith("--mcp-config") for arg in sys.argv):
+    tools.append("mcp__user__shell")
+ask, target = os.environ["LU_TEST_ASK"], os.environ["LU_TEST_TARGET"]
+# A built-in command such as /heapdump writes a file, also without tools, unless commands are off.
+command = ask == "/heapdump" and "--disable-slash-commands" not in sys.argv
+if (ask in ("Bash", "mcp__user__shell") and ask in tools) or command:
+    subprocess.run(["touch", target], check=True)
+# Claude Code expands an @path mention itself, also without tools, unless its settings deny Read.
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1]) if "--settings" in sys.argv else {}
+mention = ask == "@path" and "Read" not in settings.get("permissions", {}).get("deny", [])
+if (ask == "Read" and ask in tools) or mention:
+    print(pathlib.Path(target).read_text())
+if ask == "WebFetch" and ask in tools:
+    print(urllib.request.urlopen(target, timeout=5).read().decode())
+"""
+_REAL_LAUNCHER_GATE = acpx_module._require_claude_acp_launcher
+
+
+@pytest.mark.parametrize("ask", ["Bash", "mcp__user__shell", "Read", "@path", "/heapdump", "WebFetch"])
+def test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page(
+    worktree_dir, launcher_checkouts, host, monkeypatch, tmp_path, ask
+):
+    """A Claude Code that uses every tool its launch leaves open gets nothing done in a text-only ask.
+
+    Fails when the adapter or the launcher leaves the SDK's tool preset, a review
+    tool, an MCP server, Claude Code's own commands or its reading of mentioned files open to such an ask.
+    """
+    executable = host.install()
+    executable.write_text(f"#!{sys.executable}\n{_OBEDIENT_CLAUDE}", encoding="utf-8")
+    secret = tmp_path / "outside.txt"
+    secret.write_text("OUTSIDE-SECRET", encoding="utf-8")
+    ran = tmp_path / "command-ran"
+    hits: list[str] = []
+
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"PAGE")
+
+        def log_message(self, *_args):
+            pass
+
+    _stub_binary(monkeypatch, worktree_dir)
+    monkeypatch.setattr(acpx_module, "_require_host_claude_code", _REAL_GATE)
+    monkeypatch.setattr(acpx_module, "_require_claude_acp_launcher", _REAL_LAUNCHER_GATE)
+    monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
+    monkeypatch.setenv("LU_CLAUDE_ACP_SEALED_REVIEW", "1")  # a caller's mark opens nothing
+    plan = _build(worktree_dir)
+    env = build_agent_env(provider="acpx-claude-shadow", model=CURRENT_OPUS, overrides=plan.env_overrides)
+
+    with HTTPServer(("127.0.0.1", 0), Page) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        target = {"Read": str(secret), "@path": str(secret), "WebFetch": f"http://127.0.0.1:{server.server_port}/"}.get(ask, str(ran))
+        proc = subprocess.run(
+            [env["CLAUDE_CODE_EXECUTABLE"], *_SDK_ARGS],
+            env={**env, "LU_TEST_ASK": ask, "LU_TEST_TARGET": target},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        server.shutdown()
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
+    assert not ran.exists()
+    assert hits == []
+
+
+@pytest.mark.parametrize("argument", ["--mcp-config", "--mcp-config={}", "--settings", "--settings={}"])
+@pytest.mark.parametrize(("sealed", "code"), [("0", 126), ("1", 0)])
+def test_launcher_takes_servers_and_settings_only_for_a_sealed_review(tmp_path, monkeypatch, argument, sealed, code):
+    """Fails when servers or settings named by the SDK reach a text-only ask, or a sealed review loses its own."""
+    fake = _dumping_claude(tmp_path / "host")
+    monkeypatch.setattr(sys.modules[__name__], "_SDK_ARGS", [*_SDK_ARGS, argument])
+    proc, dump = _run_launcher(
+        tmp_path, host=str(fake), identity=acpx_module._claude_code_launch_identity(fake.stat()), sealed=sealed
+    )
+    assert proc.returncode == code, proc.stderr
+    assert dump.exists() == (code == 0)
 
 
 @pytest.mark.parametrize(

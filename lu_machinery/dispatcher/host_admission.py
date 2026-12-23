@@ -310,7 +310,7 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
         report(decision)
 
 
-def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False):
+def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False, intake=False):
     """The first check. ``reserve`` decides an admitted start again, on Monitor's own answer.
 
     Nothing checks a refusal or a dry run again, so neither rests on the answer dispatch processes share.
@@ -339,6 +339,13 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
         diagnostic = exc.refusal_reason if isinstance(exc, Refused) else None
         raise Refused(f"❌ {failure} ({clause})", 2, admission_record=record,
                       refusal_reason=diagnostic or RefusalReason.ADMISSION_CONFIG) from exc
+    if intake and dry_run and not decision.admitted:
+        from lu_machinery.dispatcher import queue
+
+        # A future job needs no slot now. Keep the refusal intact and tolerate
+        # only known transient host limits, never a mixed or untyped failure.
+        if decision.limits_hit and queue._HOST_LIMITS.issuperset(decision.limits_hit):
+            return decision
     report(decision, force_reason=force_reason)
     return decision
 
@@ -431,6 +438,7 @@ def plan_placement(
     chosen = snapshots.get(decision.server)
     if chosen is None:
         return decision, no_room
+    decision = replace(decision, load_per_cpu=chosen.load_per_cpu, max_load_per_cpu=limits.max_load_per_cpu)
     if forced:
         decision = replace(decision, overridden=placement.load_refusal(chosen, limits.max_load_per_cpu))
     return decision, (int(placement.memory_fit(chosen, task_class, floor_bytes)), covered[decision.server])
@@ -1225,7 +1233,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
             placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
-            gate=None, on_published=None):
+            gate=None, on_published=None, write_scope=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1286,6 +1294,14 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     taken = "task id already exists; choose a new task id"  # since dispatch looked
                     if store.read(task_id, missing_ok=True) is not None:
                         raise ValueError(taken)  # before its lock: that run may hold it and wait for this gate
+                    if write_scope is not None and write_scope[2]:
+                        from lu_machinery.dispatcher import checks
+
+                        # The early scan can race another admission. Publish the claim with the
+                        # hold under the same lock, before worktree preparation or peer launch.
+                        repo, paths, _ = write_scope
+                        if checks.owned_path_overlap(paths, task_id, repo)[0]:
+                            raise ValueError("owned_path_overlap_refused: live writer acquired scope during admission")
                     if capacity_pool is not None:
                         _publish_capacity(capacity_pool, current, sampled_ns)
                     locked = current
@@ -1294,6 +1310,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     hold = dict(schema_version=2, task_id=task_id, agent=agent, run_nonce=nonce, status="spawning", pid=None,
                                 mode=mode, started_at=owner["admitted_at"], finished_at=None, admission_hold=owner,
                                 **(linkage or {}))
+                    if write_scope is not None:
+                        hold.update(repo=write_scope[0], owned_paths=write_scope[1])
                     if is_review:
                         hold[legacy.TURN_CHILD_SLOT_KEY] = legacy.TURN_CHILD_SLOT_REVIEW
                     if orchestrator is not None:

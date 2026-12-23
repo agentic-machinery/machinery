@@ -240,11 +240,33 @@ _CLAUDE_ACP_MANIFEST_LIMIT_BYTES = 64 * 1024
 _STRICT_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _TEXT_AGENT_PATH = machinery_path("agent_runtime/acp_text_agent.mjs")
 _TEXT_AGENT_SHA256 = "df357d04e33a15efce1c436ac6a9655586073c48f77677109f34bb249d797116"
-_OPENCODE_DENY_ALL_CONFIG = json.dumps(
-    {"permission": {"*": "deny"}, "tools": {"*": False}},
-    separators=(",", ":"),
-    sort_keys=True,
-)
+# OpenCode takes an ACP prompt that starts with "/" as a command, and then runs the
+# !`shell` parts and reads the @paths of its text without asking any permission. This
+# first line keeps every prompt ordinary text, where OpenCode does neither (#3410).
+_OPENCODE_PROMPT_HEAD = "Message:\n"
+
+
+def _opencode_text_only_env() -> dict[str, str]:
+    """OpenCode settings that leave a text-only ask no tool, whatever the user or the working folder configures.
+
+    The rules of the active agent come after the top-level ones, so the ask runs
+    as its own agent with its own deny. User settings for an agent of the same name
+    would still win (``mode``, ``disable``, an earlier ``*``), so each launch takes
+    a new name, and OpenCode reads no settings from the working folder (#3410).
+    """
+    agent = f"acp-text-only-{secrets.token_hex(16)}"
+    config = {
+        "permission": {"*": "deny"},
+        "tools": {"*": False},
+        "agent": {agent: {"mode": "primary", "permission": {"*": "deny"}}},
+        "default_agent": agent,
+    }
+    return {
+        "OPENCODE_CONFIG_CONTENT": json.dumps(config, separators=(",", ":"), sort_keys=True),
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+    }
+
+
 _OPENCODE_SEALED_REVIEW_CONFIG = json.dumps(
     {
         # OpenCode normalizes MCP tools to <server>_<tool>. Keep every
@@ -2022,6 +2044,8 @@ _CLAUDE_ACP_COPY_LEASES: dict[str, int] = {}
 _CLAUDE_ACP_COPY_LEASES_LOCK = threading.Lock()
 CLAUDE_ACP_HOST_ENV = "LU_CLAUDE_ACP_HOST"
 CLAUDE_ACP_HOST_IDENTITY_ENV = "LU_CLAUDE_ACP_HOST_IDENTITY"
+# "1" lets the launcher keep the read tools; any other value starts Claude Code without tools (#3410).
+CLAUDE_ACP_SEALED_REVIEW_ENV = "LU_CLAUDE_ACP_SEALED_REVIEW"
 _CLAUDE_CODE_PROBE_TIMEOUT_S = 10
 _CLAUDE_SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _CLAUDE_TRANSCRIPT_MAX_LINES = 64
@@ -2875,6 +2899,11 @@ def _attest_claude_code_child(parsed: ParseResult, *, plan: InvocationPlan | Non
     return parsed
 
 
+# An explicit MCP config replaces the servers of the user's and the working folder's
+# ACPX config files, which ACPX would otherwise start and offer to the model (#3410).
+_NO_MCP_SERVERS_CONFIG = machinery_path("agent_runtime/acp_no_mcp_servers.json")
+
+
 def _confinement_prefix_argv(
     binary: str,
     cwd: Path,
@@ -2885,7 +2914,7 @@ def _confinement_prefix_argv(
     auth_policy: str = "fail",
 ) -> list[str]:
     """Shared confinement, optionally admitting only sealed review tools."""
-    permission_args = ["--deny-all", "--allowed-tools", ""]
+    permission_args = ["--deny-all", "--allowed-tools", "", "--mcp-config", str(_NO_MCP_SERVERS_CONFIG)]
     if sealed_review_mcp_config is not None:
         allowed_tools = _SEALED_REVIEW_TOOL_NAMES if sealed_review_tool_names is None else sealed_review_tool_names
         if not allowed_tools or not set(allowed_tools).issubset(_SEALED_REVIEW_TOOL_NAMES):
@@ -3810,6 +3839,8 @@ class _AcpxDiscussionAdapter:
     sealed_review_tool_names: tuple[str, ...] = _SEALED_REVIEW_TOOL_NAMES
     # ACP session mode set before the prompt; None keeps the participant's own.
     session_mode: str | None = None
+    # Text put before every prompt, for a participant that reads commands from its start.
+    prompt_head: str = ""
 
     def _custom_agent_command(self, cwd: Path) -> tuple[str, dict[str, Any]] | None:
         _ = cwd
@@ -3980,7 +4011,7 @@ class _AcpxDiscussionAdapter:
         return InvocationPlan(
             cmd=cmd,
             cwd=cwd,
-            stdin_payload=prompt,
+            stdin_payload=self.prompt_head + prompt,
             output_file=None,
             env_overrides=self._env_overrides(
                 sealed_review_mcp_config=sealed_review_mcp_config,
@@ -4083,6 +4114,8 @@ class AcpxClaudeShadowAdapter(_AcpxDiscussionAdapter):
                 CLAUDE_ACP_HOST_ENV: host["claude_code_executable"],
                 CLAUDE_ACP_HOST_IDENTITY_ENV: host["claude_code_launch_identity"],
                 CLAUDE_CODE_EFFORT_ENV: self.fixed_effort,
+                # Always set, so an inherited value cannot give a text-only ask its tools back.
+                CLAUDE_ACP_SEALED_REVIEW_ENV: "1" if plan.metadata.get("tool_policy") == "sealed-review-only" else "0",
             },
             metadata={**plan.metadata, **host, "claude_code_launcher": launcher},
         )
@@ -4184,6 +4217,7 @@ class AcpxGlmShadowAdapter(_AcpxDiscussionAdapter):
     fixed_model = GLM_ACP_MODEL
     acpx_model = GLM_ACP_INVOCATION_MODEL
     default_model = fixed_model
+    prompt_head = _OPENCODE_PROMPT_HEAD
     fixed_effort = "high"
 
     def _custom_agent_command(self, cwd: Path) -> tuple[str, dict[str, Any]]:
@@ -4209,10 +4243,10 @@ class AcpxGlmShadowAdapter(_AcpxDiscussionAdapter):
         return _acpx_runtime_env_overrides(
             {
                 GLM_AUTH_OPENCODE_LOGIN_ENV: "1",
-                "OPENCODE_CONFIG_CONTENT": (
-                    _OPENCODE_SEALED_REVIEW_CONFIG
+                **(
+                    {"OPENCODE_CONFIG_CONTENT": _OPENCODE_SEALED_REVIEW_CONFIG}
                     if sealed_review_mcp_config is not None
-                    else _OPENCODE_DENY_ALL_CONFIG
+                    else _opencode_text_only_env()
                 ),
             },
             adapter_label=type(self).__name__,
@@ -4233,6 +4267,7 @@ class AcpxGemmaShadowAdapter(_AcpxDiscussionAdapter):
     target_agent = "gemma"
     fixed_model = GEMMA_ACP_MODEL
     default_model = fixed_model
+    prompt_head = _OPENCODE_PROMPT_HEAD
 
     def _custom_agent_command(self, cwd: Path) -> tuple[str, dict[str, Any]]:
         _ = cwd
@@ -4257,7 +4292,7 @@ class AcpxGemmaShadowAdapter(_AcpxDiscussionAdapter):
         return _acpx_runtime_env_overrides(
             {
                 GLM_AUTH_OPENCODE_LOGIN_ENV: "1",
-                "OPENCODE_CONFIG_CONTENT": _OPENCODE_DENY_ALL_CONFIG,
+                **_opencode_text_only_env(),
             },
             adapter_label=type(self).__name__,
         )
@@ -4278,6 +4313,7 @@ class AcpxDeepSeekShadowAdapter(_AcpxDiscussionAdapter):
     fixed_model = DEEPSEEK_ACP_MODEL
     acpx_model = DEEPSEEK_ACP_INVOCATION_MODEL
     default_model = fixed_model
+    prompt_head = _OPENCODE_PROMPT_HEAD
     fixed_effort = "high"
 
     def _custom_agent_command(self, cwd: Path) -> tuple[str, dict[str, Any]]:
@@ -4310,10 +4346,10 @@ class AcpxDeepSeekShadowAdapter(_AcpxDiscussionAdapter):
         return _acpx_runtime_env_overrides(
             {
                 GLM_AUTH_OPENCODE_LOGIN_ENV: "1",
-                "OPENCODE_CONFIG_CONTENT": (
-                    _OPENCODE_SEALED_REVIEW_CONFIG
+                **(
+                    {"OPENCODE_CONFIG_CONTENT": _OPENCODE_SEALED_REVIEW_CONFIG}
                     if sealed_review_mcp_config is not None
-                    else _OPENCODE_DENY_ALL_CONFIG
+                    else _opencode_text_only_env()
                 ),
             },
             adapter_label=type(self).__name__,

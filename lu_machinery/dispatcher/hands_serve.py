@@ -334,6 +334,7 @@ _FIELD: dict[str, Callable[[object], bool]] = {
 }
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
+    "test_slots": frozenset(),
     "can_run": frozenset({"origin_url", "head", "mode", "push_gate", "branch"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
@@ -372,6 +373,19 @@ def _no_constant(name: str) -> object:
 
 
 # ----------------------------------------------------------------------------------------------- the host
+
+
+def _refusing_function(exc: BaseException) -> str:
+    """The innermost function of this package that ``exc`` passed through, as ``module.function``: names from the
+    code only, never a file path or a value."""
+    name, trace = "unknown", exc.__traceback__
+    while trace is not None:
+        # The spec keeps the module's own name when ``python -m`` runs it as ``__main__``.
+        module = str(getattr(trace.tb_frame.f_globals.get("__spec__"), "name", ""))
+        if module.startswith("lu_machinery."):
+            name = f"{module.removeprefix('lu_machinery.')}.{trace.tb_frame.f_code.co_name}"
+        trace = trace.tb_next
+    return name
 
 
 class Host:
@@ -523,6 +537,18 @@ class Host:
             "repositories": sorted(url for url, path in self.settings.repositories.items() if path.is_dir()),
             **memory_pressure(),
         }
+
+    def test_slots(self) -> dict[str, Any]:
+        """This server's test-slot pool for the Monitor (#3227): counts only, never a holder or a path.
+
+        A request of its own, because an older main refuses a ``hello`` with a field it does not know.
+        """
+        from lu_machinery.common import test_slots
+
+        report = test_slots.status()
+        if report["error"] is not None:
+            raise Refusal("test_slots_unavailable")
+        return {name: report[name] for name in placement_base.SLOT_COUNTS}
 
     def _memory_current(self, cgroup: str) -> int | None:
         """``memory.current`` of a cgroup, or ``None`` when the cgroup does not exist."""
@@ -1130,6 +1156,7 @@ class Host:
             finally:
                 os.close(fd)
         cgroup_path = gate.get("cgroup")
+        tasks: dict[str, int | None] | None = None
         mem_stats: dict[str, int | None] = {
             "oom_kill": None,
             "memory_peak_bytes": None,
@@ -1144,10 +1171,11 @@ class Host:
             mem_stats["memory_peak_bytes"] = live_stats["memory_peak_bytes"]
             if live_stats["memory_max_bytes"] is not None:
                 mem_stats["memory_max_bytes"] = live_stats["memory_max_bytes"]
+            tasks = dispatch_isolation.read_cgroup_task_stats(cg_dir)
         placement_base._write_json(launch / "seal", {
             "launch_digest": recorded.get("launch_digest"), "invocation_id": invocation,
             "service_result": os.environ.get("SERVICE_RESULT"), "exit_code": os.environ.get("EXIT_CODE"),
-            "exit_status": exit_status, "files": files, "memory": mem_stats,
+            "exit_status": exit_status, "files": files, "memory": mem_stats, "tasks": tasks,
         }, root=self.root, exclusive=True)
         return 0
 
@@ -1245,10 +1273,12 @@ class Host:
             self._exec_failed(h, n, f"hands_serve: exec_failed: {type(exc).__name__} reason={reason} "
                                     f"path={self._path_category(h, exc.filename)}")
         except ValueError as exc:
-            # Only the leading typed code of the message (worker's provider-setup rule); its detail can name paths.
+            # Only the leading typed code of the message (worker's provider-setup rule), or without one the function
+            # that refused; the message's detail can name paths.
             message = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else ""
             code = worker._MESSAGE_REFUSAL_CODE.match(message)
-            suffix = f" code={code.group(1)}" if code is not None and "_" in code.group(1) else ""
+            suffix = (f" code={code.group(1)}" if code is not None and "_" in code.group(1)
+                      else f" check={_refusing_function(exc)}")
             # claude_launch wraps a value-free refusal. A label verified on main still needs its own peer binding.
             if message.startswith("CLAUDE_ACCOUNT_REFUSED: "):
                 from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_REFUSAL_CODES
@@ -1612,6 +1642,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         verb = request["verb"]
         if verb == "hello":
             header = host.hello()
+        elif verb == "test_slots":
+            header = host.test_slots()
         elif verb == "can_run":
             header = host.can_run(request["origin_url"], request["head"], request["mode"], request["push_gate"],
                                   request["branch"])

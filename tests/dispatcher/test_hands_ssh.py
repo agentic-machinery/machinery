@@ -32,7 +32,7 @@ import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
-from lu_machinery.common import git_credentials
+from lu_machinery.common import git_credentials, test_slots
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
 from lu_machinery.dispatcher import environment, hands_ssh, ownership, site_deps, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
@@ -848,6 +848,52 @@ def test_placed_claude_write_requires_peer_binding_and_keeps_refusal_reason(
     assert status == 2 and not accounts.dump.exists()
     assert not (out / "stdout").exists()
     assert (out / "stderr").read_text() == "hands_serve: exec_failed: ValueError code=claude_account_binding_missing\n"
+
+
+
+@pytest.mark.parametrize(("options", "refusal"), [
+    ({"require_review_verdict": "True", "review_profile": "ukrainian", "risk": "medium"},
+     "code=UKRAINIAN_REVIEW_SEAT_REFUSED"),
+    ({"data_class": "public-code"}, "check=dispatcher.checks.check_model_admission"),  # its message has no code
+])
+def test_placed_claude_review_names_the_admission_check_that_refused_it(
+    peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, str], refusal: str,
+) -> None:
+    """Defect class: the peer's own admission refuses a run main admitted, and main reads only ``ValueError`` (#3162).
+
+    The peer's catalog override predates the Ukrainian review seat of the model, as on the second server."""
+    config = tmp_path / "config"
+    config.mkdir(mode=0o700)
+    override = config / "model_catalog.yaml"
+    override.write_text("models:\n  claude-opus-5-6:\n    roles: [orchestration, architecture, agentic_coding,"
+                        " standard_review, critical_review, security_review]\n",
+                        encoding="utf-8")
+    override.chmod(0o600)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(config.resolve()))
+    binding = build_host_layout(tmp_path / "host")
+    for name in HOST_BINDING_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding.file))
+    monkeypatch.setenv("LU_PYTHON", str(binding.python))
+    for name in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, ownership.TASK_ID_ENV, "LU_RUNTIME_TMP_BASE_ROOT",
+                 hs.MONITOR_HOST_ID_ENV):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setattr(hs, "sources_available", lambda: True)
+    monkeypatch.setattr(worker, "_placed_sources_product", lambda: None)
+    request = {"version": 1, "task_id": TASK, "run_nonce": NONCE, "mode": "read-only", "agent": "claude",
+               "model": "claude-opus-5-6", "effort": "high", "provider": None, "claude_account": "a",
+               "codex_account": None, "recipient": None,
+               "options": {"placement_github_networks": "192.0.2.0/24", **options},
+               "hard_timeout": 600, "silence_timeout": 300, "initial_response_timeout": 300}
+    started = peer.launch(1, inputs={"spec": json.dumps(request).encode(), "prompt": b"Review this."})
+    monkeypatch.setenv("INVOCATION_ID", started["invocation_id"])
+    umask = os.umask(0o077)
+    try:
+        assert peer.host.exec(H, 1) == 2
+    finally:
+        os.umask(umask)
+    stderr = (peer.host.launch_dir(H, 1) / "out" / "stderr").read_text()
+    assert stderr == f"hands_serve: exec_failed: ValueError {refusal}\n"
 
 
 def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1734,6 +1780,32 @@ def quiet_peer(sshd: Sshd) -> Any:
             os.kill(pid, signal.SIGKILL)
 
 
+def test_a_peer_reports_its_test_slots_as_counts_only(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3227): a holder leaves the peer, an unreadable pool or a malformed reply reads as counts, or
+    ``hello`` gains a field, which a main server on an older release refuses."""
+    counts = {"pool_size": 8, "slots_in_use": 5, "queue_depth": 1}
+    report = {**counts, "error": None, "holders": [{"task_id": "other"}]}
+    monkeypatch.setattr(test_slots, "status", lambda: report)
+    reply, _ = peer.call("test_slots")
+    assert reply == {"ok": True, **counts}
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    monkeypatch.setattr(hs, "runnable_accounts", lambda: [])
+    monkeypatch.setattr(hs, "runnable_models", lambda: [])
+    monkeypatch.setattr(hs, "sources_available", lambda: False)
+    assert set(peer.call("hello")[0]) == {"ok", "server", *hands_ssh.HELLO_FIELDS}
+
+    hands = SshHands.__new__(SshHands)
+    monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
+    assert hands.test_slots(timeout=1) == counts
+    for bad in ({"slots_in_use": True}, {"queue_depth": -1}, {"holders": []}):
+        monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout, bad=bad: ({**reply, **bad}, b""))
+        with pytest.raises(pl.HandsReplyLost):
+            hands.test_slots(timeout=1)
+
+    report["error"] = {"reason": "pool_unavailable"}
+    assert peer.call("test_slots")[0] == {"ok": False, "code": "test_slots_unavailable"}
+
+
 def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: an SSH call without a liveness bound (#2884), or one that ignores the placement settings."""
     started: list[list[str]] = []
@@ -1746,7 +1818,7 @@ def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytes
     calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
         ("hello", (), {}), ("can_run", (ORIGIN, "0" * 40, "read-only"), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
         ("put", (H, "spec", WHEEL, 1, 0, b"x"), {"timeout": 1}), ("get", (H, 1, "final", 0, 1), {"timeout": 1}),
-        ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}),
+        ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}), ("test_slots", (), {"timeout": 1}),
     ]
     for settings, interval, count in (({}, 15, 3), ({"ssh_alive_interval_s": 7, "ssh_alive_count_max": 2}, 7, 2)):
         started.clear()

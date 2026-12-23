@@ -1,7 +1,8 @@
 # Machinery tests (machinery-move contract v3 step 8, first and second tranches).
 #
 # On merge_group, push and workflow_dispatch, the `pytest` job runs every
-# [run] file of tests/machinery_tests.txt as a whole file, six shards. The
+# [run] file of tests/machinery_tests.txt as a whole file. Merge groups use eleven
+# shards. Push and workflow_dispatch use six. The
 # manifest is the only list for that full suite: the job never discovers
 # tests by itself, and it fails when the manifest is malformed, names anything
 # but a tracked regular file under tests/ (a symlink or gitlink is refused),
@@ -10,7 +11,7 @@
 # On pull_request, a planning job uses the base commit's affected-test selector
 # to partition the selection into up to six shards. A separate job collects
 # and runs the repo_wide invariants in parallel with planning. CI Gate
-# requires both on pull_request and the full six-shard suite on merge_group.
+# requires both on pull_request and the full eleven-shard suite on merge_group.
 #
 # - The job is a matrix of shards. Each shard gives the validated [run] list
 #   to lu_machinery.ci.split_tests (the source repository's ci.yml pattern):
@@ -21,9 +22,9 @@
 #   never dropped and never runs twice. No file is pinned to a shard
 #   (--history /dev/null), because every shard has the same shallow checkout.
 #   Weights change only the balance, never which files run.
-# - Shard count: nine merge-group runs on 2026-12-20 measured about 13,100
-#   test-seconds over the 767 [run] files on a median runner, so 2,180 s per shard
-#   over six shards on four workers. Runners ran from 0.7 to 1.25 times that pace.
+# - Shard count: three merge-group runs on 2026-12-23 measured about 13,907
+#   normalized test-seconds over 791 [run] files, or 1,264 s per merge-group
+#   shard on eleven shards with four workers each.
 #   --dist=worksteal keeps all four workers busy to the end: the default hands each
 #   worker a long block up front, and one block of slow tests then outlasts the rest
 #   by minutes. Add shards when the slowest shard nears 15 of its 20 minutes.
@@ -280,7 +281,7 @@ jobs:
       # Every shard reports, so one failure does not hide another's.
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan-pr.outputs.matrix || '[1, 2, 3, 4, 5, 6]') }}
+        shard: ${{ fromJSON(needs.plan-pr.outputs.matrix || (github.event_name == 'merge_group' && '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]') || '[1, 2, 3, 4, 5, 6]') }}
     steps:
       - &checkout_tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

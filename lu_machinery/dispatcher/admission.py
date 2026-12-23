@@ -513,13 +513,16 @@ def worker_scope_memory_limits(
     mode: str,
     env: Mapping[str, str] | None = None,
 ) -> dispatch_isolation.ScopeMemoryLimits:
-    """Build the per-worker cgroup memory limits (``MemoryHigh == MemoryMax``, swap 0, ``OOMPolicy=continue``)."""
+    """Build the per-worker cgroup limits: ``MemoryHigh == MemoryMax``, swap 0, ``OOMPolicy=continue`` and ``TasksMax``."""
+    from lu_machinery.orchestration import dispatch_admission
+
     cap_bytes = worker_memory_cap_bytes(mode, env)
     return dispatch_isolation.ScopeMemoryLimits(
         memory_max_bytes=cap_bytes,
         memory_high_bytes=cap_bytes,
         memory_swap_max_bytes=0,
         oom_policy="continue",
+        tasks_max=dispatch_admission.limits_section(os.environ if env is None else env)["worker_tasks_max"],
     )
 
 

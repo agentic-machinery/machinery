@@ -91,6 +91,13 @@ nothing, because agent workers mostly wait on model APIs. The peer still reports
 `available_cpu` for information. In `placement.json`, `worker_limit` and a class's
 `cpu` are accepted keys with no effect. Each worker keeps its own memory cap.
 
+**Task limit.** Each worker, on main or on a peer, may hold at most `admission.worker_tasks_max`
+processes and threads together (`admission_limits.json`, packaged value 4096; systemd
+`TasksMax`). At the limit the kernel refuses the new one to the command that asked for it
+(`Resource temporarily unavailable`). Nothing is killed and the worker goes on. The task record
+holds `worker_tasks` (`limit`, `peak`, `refused`), and `worker_tasks_warning` names the limit when
+it was reached. A new value applies from the next start; each server reads its own file.
+
 Dispatches that plan on the same memory reading share its room. When the slot is reserved
 under the admission lock, workers admitted since that reading count against it, and a
 dispatch that no longer fits is refused with `does_not_fit`.
@@ -139,6 +146,13 @@ that does not answer within its `systemd_timeout_s` counts as `can_run_unknown`.
 `--server <peer>` fails with `placement_server_ineligible: <peer>: <reason>`. To give the work
 back to the peer, fix the named cause there: refresh the checkout and its `node_modules`, or
 create the repository's `.venv`.
+
+A placed run that ends with `hands_serve: exec_failed: ValueError` names the check that refused it:
+`code=` is the check's own code, and `check=` is the function when it has none. For example,
+`code=UKRAINIAN_REVIEW_SEAT_REFUSED` means that the peer has no review route for that model with the
+`ukrainian` profile. Look in the peer's `model_catalog.yaml` override: a list there replaces the whole
+packaged list, so an older one can lack `ukrainian_review` in the model's `roles` or `ukrainian` in the
+route's `review_profiles`.
 
 The machinery test environment needs the uv version that `pyproject.toml` requires. The
 launcher tries the user's and the system's uv, then any uv on the unit's `PATH` whose file and
@@ -234,12 +248,16 @@ a launch that then fails prints its refusal after them. If the shell ended befor
 you read the nonce, never dispatch again: `dispatch wait TASK` without a nonce
 finds the current run, for the run that dispatched it only.
 
+Main's ownership ledger (`pr_ownership`) decides which task may act on a PR, whatever the PR's branch is
+called. When it names no task, the PR belongs to the writer of its branch. Every other task is refused with
+`relay_review_branch_mismatch`, also the previous owner on its own branch; it can still read a review it
+ordered.
+
 A worker can also finish a review of its own PR that another session dispatched: record the sealed
-verdict, or label a finding `fixed`. The verdict always comes from the sealed reply. Any other label
-stays with the session that ordered the review (`relay_review_label_not_owned`). So does a `BLOCKED`
-reply without findings (`relay_review_blocked_without_findings`), because the CTO may classify it as a
-capability failure. A task that does not own the PR is refused with `relay_review_branch_mismatch`; a
-takeover owns it only after `pr_ownership accept`.
+verdict, or label a finding `fixed`. The verdict always comes from the sealed reply. The owner in the ledger
+can also wait for that review and give the other labels; without that entry they stay with the session that
+ordered the review (`relay_review_label_not_owned`). A `BLOCKED` reply without findings always does
+(`relay_review_blocked_without_findings`), because the CTO may classify it as a capability failure.
 
 For review, the relay verifies the live task, repository and PR on main before
 loading the checkout settings from main's host binding. This covers the default

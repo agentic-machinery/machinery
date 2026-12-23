@@ -20,11 +20,57 @@ from lu_machinery.fleet import account_watch as aw
 from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES
 from lu_machinery.review.reviewer_scheduler import bind_agy_review_account
 
+_REAL_DISPATCH = aw._default_dispatch
+
 
 def _brief(tmp_path: Path, name: str = "audit.md", body: str = "Run read-only audit.\n") -> tuple[Path, str]:
     path = tmp_path / name
     path.write_text(body, encoding="utf-8")
     return path, aw.sha256_file(path)
+
+
+@pytest.fixture(autouse=True)
+def intake_commands(monkeypatch, tmp_path):
+    """Keep the timer fixtures offline. Dispatcher admission is covered in test_dispatch_card_gate."""
+    from lu_machinery.dispatcher.cli import build_parser
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    commands = []
+
+    def preview(cmd):
+        args = build_parser().parse_args(cmd[4:])
+        assert args.dry_run and args.worklist_intake and args.no_queue
+        assert not (args.codex_account or args.agy_account or args.claude_account)
+        commands.append(args)
+        return 0, json.dumps({"worklist_brief_sha256": args.brief_sha256})
+
+    monkeypatch.setattr(aw, "_default_dispatch", preview)
+    return commands
+
+
+def _record(cmd, now, **fields):
+    task = cmd[cmd.index("--task-id") + 1]
+    row = dict(task_id=task, run_nonce="a" * 32, status="running", provider_started_at=now.isoformat(),
+               server="main", admission={"load_per_cpu": 0.4, "max_load_per_cpu": 1.0})
+    row.update(fields)
+    aw.store.record_path(task).write_text(json.dumps(row))
+    return 0, f"{task}\n{row['run_nonce']}"
+
+
+def _capture_dispatch(calls, outcome=None, *, now=None):
+    def dispatch(cmd):
+        calls.append(cmd)
+        return outcome or _record(cmd, now or dt.datetime.now(dt.UTC))
+    return dispatch
+
+
+def _capture_notice(notices, *, with_key=False):
+    def notify(recipient, body, key):
+        notices.append((recipient, body, key) if with_key else (recipient, body))
+        return True
+    return notify
 
 
 def _enqueue(
@@ -46,6 +92,7 @@ def _enqueue(
         {
             "item_id": item_id,
             "repo": "machinery",
+            "mode": "read-only", "owned_paths": [], "track": "machinery", "job_kind": "fact_gathering",
             "agent": agent,
             "model": model,
             "brief_path": str(brief_path),
@@ -130,8 +177,8 @@ def test_account_watch_respects_owner_reserve_cto_reserve_conserve_and_stale(tmp
             history_path=tmp_path / "missing.jsonl",
             state_dir=state_dir,
             now=now,
-            dispatch_fn=lambda cmd, out=dispatched: (out.append(cmd) or (0, "ok")),
-            notify_fn=lambda rcpt, body, _k, out=notices: (out.append((rcpt, body)) or True),
+            dispatch_fn=_capture_dispatch(dispatched, now=now),
+            notify_fn=_capture_notice(notices),
         )
         assert dispatched == [], name
         assert report["pools"]["agy:gemini:b"]["reason"] == expected_reason, (name, report["pools"]["agy:gemini:b"])
@@ -148,8 +195,8 @@ def test_account_watch_respects_owner_reserve_cto_reserve_conserve_and_stale(tmp
             history_path=tmp_path / "missing.jsonl",
             state_dir=stale_dir,
             now=now,
-            dispatch_fn=lambda cmd: (dispatched_stale.append(cmd) or (0, "ok")),
-            notify_fn=lambda rcpt, body, _k: (stale_notices.append((rcpt, body)) or True),
+            dispatch_fn=_capture_dispatch(dispatched_stale),
+            notify_fn=_capture_notice(stale_notices),
         )
         assert rep["snapshot_error"] == "diagnostics_stale"
     assert dispatched_stale == []
@@ -166,7 +213,7 @@ def test_account_watch_respects_owner_reserve_cto_reserve_conserve_and_stale(tmp
         history_path=tmp_path / "missing.jsonl",
         state_dir=corrupt_dir,
         now=now,
-        dispatch_fn=lambda cmd: (corrupt_dispatched.append(cmd) or (0, "ok")),
+        dispatch_fn=_capture_dispatch(corrupt_dispatched),
         notify_fn=lambda _r, _b, _k: True,
     )
     assert rep_corrupt["snapshot_error"] == "state_corrupt" and corrupt_dispatched == []
@@ -221,12 +268,12 @@ def test_account_watch_dispatches_nothing_and_alerts_when_queue_empty(tmp_path: 
             state_dir=state_dir,
             now=tick_time,
             coordinators=["claude-infra"],
-            dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-            notify_fn=lambda rcpt, body, key: (notices.append((rcpt, body, key)) or True),
+            dispatch_fn=_capture_dispatch(dispatched, now=now),
+            notify_fn=_capture_notice(notices, with_key=True),
         )
         assert report["pools"]["agy:gemini:b"]["action"] == "queue_empty"
     assert dispatched == []
-    empty_notices = [n for n in notices if "standby queue has no eligible read-only job" in n[1]]
+    empty_notices = [n for n in notices if "standby queue has no eligible job" in n[1]]
     assert {n[0] for n in empty_notices} == {"claude-infra", "claude-cto"}
     assert len(empty_notices) == 2  # once per recipient, never repeated on second tick
 
@@ -257,8 +304,8 @@ def test_account_watch_enforces_read_only_and_window_idempotency(tmp_path: Path)
         history_path=tmp_path / "missing.jsonl",
         state_dir=state_dir,
         now=now,
-        dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(dispatched, now=now),
+        notify_fn=_capture_notice(notices),
     )
     assert len(dispatched) == 1
     cmd = dispatched[0]
@@ -276,8 +323,8 @@ def test_account_watch_enforces_read_only_and_window_idempotency(tmp_path: Path)
         history_path=tmp_path / "missing.jsonl",
         state_dir=state_dir,
         now=later,
-        dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(dispatched, now=now),
+        notify_fn=_capture_notice(notices),
     )
     assert len(dispatched) == 1
     assert second_report["pools"]["agy:gemini:b"]["action"] == "already_dispatched"
@@ -303,8 +350,8 @@ def test_account_watch_kill_switch_stops_automatic_starts_next_tick(tmp_path: Pa
         history_path=tmp_path / "missing.jsonl",
         state_dir=state_dir,
         now=now,
-        dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(dispatched, now=now),
+        notify_fn=_capture_notice(notices),
     )
     assert report["enabled"] is False
     assert dispatched == []
@@ -379,7 +426,7 @@ def test_account_watch_replay_december_16_to_17_agy_gemini_b(tmp_path: Path) -> 
         history_path=history,
         state_dir=state_dir,
         now=replay_now,
-        dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
+        dispatch_fn=_capture_dispatch(dispatched, now=replay_now),
         notify_fn=lambda _r, _b, _k: True,
     )
     assert len(dispatched) == 1
@@ -392,14 +439,14 @@ def test_account_watch_replay_december_16_to_17_agy_gemini_b(tmp_path: Path) -> 
 def _tick(tmp_path: Path, pools: dict[str, dict[str, Any]], now: dt.datetime, dispatched: list[list[str]]) -> dict[str, Any]:
     return aw.tick(
         budget=_budget(now, pools), config=subscriptions.read_pace_config(), history_path=tmp_path / "missing.jsonl",
-        state_dir=tmp_path / "state", now=now, dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
+        state_dir=tmp_path / "state", now=now, dispatch_fn=_capture_dispatch(dispatched, now=now),
         notify_fn=lambda _r, _b, _k: True,
     )
 
 
 @pytest.mark.parametrize(("used", "hours", "duration_s", "action"), [
     pytest.param(90.0, 20.0, 3600, "dispatched", id="last-day"),
-    pytest.param(50.0, 25.0, 3600, "observe", id="before-last-day"),
+    pytest.param(50.0, 25.0, 3600, "dispatched", id="before-last-day"),
     pytest.param(95.0, 20.0, 1200, "observe", id="target-left"),
     pytest.param(96.4, 1.5, 1200, "dispatched", id="last-two-hours-short-job"),
     pytest.param(96.4, 1.5, 1800, "queue_empty", id="last-two-hours-long-job"),
@@ -424,17 +471,17 @@ def test_account_watch_starts_in_last_day_until_target_left(
     assert len(dispatched) == int(action == "dispatched")
 
 
-def test_account_watch_ignores_an_early_target_outside_the_last_day(tmp_path: Path) -> None:
+def test_account_watch_does_not_apply_final_window_limits_to_early_plan_target(tmp_path: Path) -> None:
     """Defect class (#2906): a pace target days before the reset counts as the reset, though nothing expires there."""
     now = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC)
     brief, digest = _brief(tmp_path)
-    _enqueue(tmp_path / "state", brief, digest, agent="claude", model="claude-sonnet-5-5",
+    _enqueue(tmp_path / "state", brief, digest, agent="claude", model="claude-sonnet-5-6",
              expires_at=now + dt.timedelta(days=5), now=now)
     row = _pool_row(now, used_pct=50.0, hours_left=90.0)
-    row["target_at"] = (now + dt.timedelta(hours=6)).isoformat()
+    row["target_at"] = (now + dt.timedelta(minutes=10)).isoformat()
     dispatched: list[list[str]] = []
-    assert _tick(tmp_path, {"claude:a": row}, now, dispatched)["pools"]["claude:a"]["action"] == "observe"
-    assert dispatched == []
+    assert _tick(tmp_path, {"claude:a": row}, now, dispatched)["pools"]["claude:a"]["action"] == "dispatched"
+    assert len(dispatched) == 1
 
 
 @pytest.mark.parametrize(("used", "burn", "hours", "target_hours", "action"), [
@@ -491,6 +538,7 @@ def test_account_watch_starts_the_next_job_only_after_the_last_one_ended(
     # An unconfirmed launch, and a record from before durations were kept, hold the pool for the rest of its window.
     state_path = tmp_path / "state" / "account_watch_state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
+    aw.store.record_path(state["dispatches"]["agy:gemini:b"]["task_id"]).unlink()
     for change in ({"status": "launching"}, {"status": "timeout_uncertain"}, {"max_duration_s": None}):
         held = {**state, "dispatches": {"agy:gemini:b": {**state["dispatches"]["agy:gemini:b"], **change}}}
         state_path.write_text(json.dumps(held), encoding="utf-8")
@@ -514,7 +562,7 @@ def test_account_watch_holds_the_pool_from_the_launch_not_the_start_of_the_run(
     aw.tick(
         budget=_budget(now, {"agy:gemini:b": _pool_row(now, used_pct=80.0, hours_left=20.0)}),
         config=subscriptions.read_pace_config(), history_path=tmp_path / "missing.jsonl", state_dir=tmp_path / "state",
-        now=now, dispatch_fn=lambda _cmd: spend(5.0, (0, "ok")), notify_fn=lambda _r, _b, _k: spend(25.0, True),
+        now=now, dispatch_fn=lambda cmd: spend(5.0, _record(cmd, now + dt.timedelta(seconds=30))), notify_fn=lambda _r, _b, _k: spend(25.0, True),
     )
     state = json.loads((tmp_path / "state" / "account_watch_state.json").read_text(encoding="utf-8"))
     assert state["dispatches"]["agy:gemini:b"]["dispatched_at"] == "2026-12-20T10:00:30Z"  # one warning, then the launch
@@ -667,6 +715,7 @@ def test_account_watch_prometheus_gauges_cli_and_systemd_units(tmp_path: Path, m
         "--item-id", "cli-job-1", "--repo", "machinery", "--agent", "agy", "--model", "gemini-4-neon-high",
         "--brief-path", str(brief), "--owner-coordinator", "claude-cto",
         "--issue-ref", "#2906", "--max-duration-s", "900",
+        "--mode", "read-only", "--track", "machinery", "--job-kind", "advice",
         "--expires-at", (now + dt.timedelta(days=1)).isoformat(),
     ]) == 0
     capsys.readouterr()
@@ -710,7 +759,6 @@ def test_build_dispatch_command_parses_with_real_dispatcher_cli_for_every_pool(t
         "claude:b": ("claude", "claude-sonnet-5-5"),
         "codex:a": ("codex", "gpt-6.2-sol"),
         "codex:b": ("codex", "gpt-6.2-sol"),
-        "grok": ("grok", "grok-4.7"),
     }
     assert set(pool_models) == set(aw.POOL_ACCOUNT_FLAGS)
     for pool, (agent, model) in pool_models.items():
@@ -738,7 +786,7 @@ def test_account_watch_tolerates_reset_jitter_for_idempotency_and_notices(tmp_pa
     for idx in range(3):
         brief, digest = _brief(tmp_path, f"claude-{idx}.md", f"Audit {idx}.\n")
         _enqueue(
-            state_dir, brief, digest, item_id=f"job-{idx}", agent="claude", model="claude-sonnet-5-5",
+            state_dir, brief, digest, item_id=f"job-{idx}", agent="claude", model="claude-sonnet-5-6",
             expires_at=t0 + dt.timedelta(days=1), now=t0,
         )
     dispatched: list[list[str]] = []
@@ -753,8 +801,8 @@ def test_account_watch_tolerates_reset_jitter_for_idempotency_and_notices(tmp_pa
             history_path=tmp_path / "missing.jsonl",
             state_dir=state_dir,
             now=tick_now,
-            dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-            notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+            dispatch_fn=_capture_dispatch(dispatched, now=tick_now),
+            notify_fn=_capture_notice(notices),
         )
     assert len(dispatched) == 1
     assert sum(1 for _, body in notices if "projected to leave" in body) == 1
@@ -773,9 +821,9 @@ def test_account_watch_tolerates_reset_jitter_for_idempotency_and_notices(tmp_pa
             state_dir=empty_dir,
             now=tick_now,
             dispatch_fn=lambda _cmd: (0, "ok"),
-            notify_fn=lambda rcpt, body, _k: (empty_notices.append((rcpt, body)) or True),
+            notify_fn=_capture_notice(empty_notices),
         )
-    assert sum(1 for _, body in empty_notices if "no eligible read-only job" in body) == 1
+    assert sum(1 for _, body in empty_notices if "no eligible job" in body) == 1
 
 
 def test_default_state_dir_matches_between_host_context_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -831,16 +879,16 @@ def test_account_watch_keeps_reservation_on_dispatch_timeout_and_alerts_on_failu
     budget = _budget(now, {"agy:gemini:b": _pool_row(now, used_pct=92.0, hours_left=4.0)})
     r1 = aw.tick(
         budget=budget, config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=to_dir, now=now,
-        dispatch_fn=lambda cmd: (calls.append(cmd) or (124, "dispatch_timeout")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(calls, (124, "dispatch_timeout")),
+        notify_fn=_capture_notice(notices),
     )
     assert r1["pools"]["agy:gemini:b"]["action"] == "dispatch_timeout"
     assert any("timed out" in body for _, body in notices)
     r2 = aw.tick(
         budget=_budget(now + dt.timedelta(minutes=10), {"agy:gemini:b": _pool_row(now, used_pct=92.0, hours_left=4.0)}),
         config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=to_dir, now=now + dt.timedelta(minutes=10),
-        dispatch_fn=lambda cmd: (calls.append(cmd) or (0, "ok")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(calls),
+        notify_fn=_capture_notice(notices),
     )
     assert len(calls) == 1 and r2["pools"]["agy:gemini:b"]["action"] == "already_dispatched"
 
@@ -851,7 +899,7 @@ def test_account_watch_keeps_reservation_on_dispatch_timeout_and_alerts_on_failu
     r_fail = aw.tick(
         budget=budget, config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=fail_dir, now=now,
         dispatch_fn=lambda _cmd: (2, "refused"),
-        notify_fn=lambda rcpt, body, _k: (fail_notices.append((rcpt, body)) or True),
+        notify_fn=_capture_notice(fail_notices),
     )
     assert r_fail["pools"]["agy:gemini:b"]["action"] == "dispatch_failed"
     assert any("failed (exit 2)" in body for _, body in fail_notices)
@@ -939,3 +987,387 @@ def test_burn_alert_stays_silent_without_evidence(row: dict[str, Any], fc: dict[
     now = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.UTC)
     forecast = {"guard_reason": None, "in_flight": 0, "spendable_pct": 89.0, **fc}
     assert aw.burn_alert(_burn_row(now, **row), forecast, now=now) is None
+
+
+def _writer(tmp_path):
+    brief, digest = _brief(tmp_path, "write.md", "Delivery: full-send\nUpdate the guide.\n")
+    return dict(item_id="write-1", repo="machinery", agent="codex", model="gpt-6.3-astra",
+                brief_path=str(brief), brief_sha256=digest, mode="workspace-write", job_kind="hard_code",
+                track="machinery", owned_paths=["docs/guide.md", "docs/index.md"], issue_ref="#3408",
+                owner_coordinator="claude-cto", max_duration_s=1800, expires_at="2099-01-01T00:00:00Z")
+
+
+def test_writer_scope_is_preserved_in_order_and_partial_row_cannot_become_legacy_reader(tmp_path, intake_commands):
+    """The timer must not downgrade a writer or a partial row to a legacy reader."""
+    state = tmp_path / "state"
+    now = dt.datetime.now(dt.UTC)
+    writer = _writer(tmp_path)
+    assert aw.main(["--state-dir", str(state), "enqueue",
+                    *(arg for key, value in writer.items() if key != "owned_paths"
+                      for arg in ("--" + key.replace("_", "-"), str(value))),
+                    "--owned-path", "docs/guide.md", "--owned-path", "docs/index.md"]) == 0
+    [preview] = intake_commands
+    assert (preview.mode, preview.job_kind, preview.task_card, preview.owned_path) == (
+        "workspace-write", "hard_code", "#3408", writer["owned_paths"])
+    assert (preview.agent, preview.model, preview.brief_sha256) == ("codex", writer["model"], writer["brief_sha256"])
+    [stored] = aw.load_queue(state)
+    assert stored == {**writer, "created_at": stored["created_at"]}
+
+    legacy_brief, digest = _brief(tmp_path)
+    legacy = {key: value for key, value in stored.items() if key not in {"mode", "job_kind", "track", "owned_paths"}}
+    legacy.update(item_id="old", brief_path=str(legacy_brief), brief_sha256=digest)
+    partial = {**stored, "item_id": "partial"}
+    del partial["mode"]
+    aw._write_json(state, "account_watch_queue.json", {"schema_version": aw.QUEUE_SCHEMA, "items": [stored, partial, legacy]})
+    last = aw.enqueue_item(state, {**writer, "item_id": "last", "track": "history"})
+    assert aw.load_queue(state) == [stored, partial, legacy, last]
+    launched = []
+    _tick(tmp_path, {"codex:b": _pool_row(now, used_pct=80, hours_left=6)}, now, launched)
+    [write] = launched
+    assert write[write.index("--mode") + 1] == "workspace-write"
+    assert "--refuse-on-overlap" in write and "--worklist-start" in write and "--no-queue" in write
+    assert [a for a in write if a.startswith("--owned-path=")] == ["--owned-path=docs/guide.md", "--owned-path=docs/index.md"]
+    assert aw.load_queue(state) == [partial, legacy, last]
+    _tick(tmp_path, {"codex:a": _pool_row(now, used_pct=80, hours_left=6)}, now, launched)
+    _, cmd = launched
+    assert cmd[cmd.index("--mode") + 1] == "read-only" and str(legacy_brief) in cmd
+    assert cmd[cmd.index("--brief-sha256") + 1] == digest and "--worklist-intake" not in cmd
+    assert "--task-card" not in cmd and aw.load_queue(state) == [partial, last]
+
+
+@pytest.mark.parametrize("change", [
+    {"mode": "write"}, {"track": "a1"}, {"agent": "grok"}, {"codex_account": "b-sub"}, {"provider": "api"},
+    {"agent": "claude"}, {"model": "bad-model"}, {"issue_ref": "card.md"}, {"job_kind": "unknown"},
+    {"job_kind": "fact_gathering"}, {"job_kind": []}, {"brief_sha256": "0" * 64},
+    *({"owned_paths": paths} for paths in ([], "a", [None], [""], ["a", "a"], ["/root"], ["../x"], ["a/../b"],
+                                          ["C:/x"], ["a\\b"], ["a//b"], ["."], [".git/config"], ["a\u202eb"],
+                                          ["a\nb"], ["*.py"], ["a?"], ["[ab]"])),
+])
+def test_bad_worklist_inputs_never_reach_dispatch_or_storage(tmp_path, intake_commands, change):
+    state = tmp_path / "state"
+    with pytest.raises(aw.AccountWatchError):
+        aw.enqueue_item(state, {**_writer(tmp_path), **change})
+    assert not intake_commands and not aw.load_queue(state)
+
+
+@pytest.mark.parametrize("result", [(3, "busy"), (124, ""), (0, "not a plan"), (0, "{}"), (0, '{"worklist_brief_sha256":"wrong"}')])
+def test_dry_run_failure_or_missing_proof_preserves_queue(tmp_path, monkeypatch, result):
+    state = tmp_path / "state"
+    writer = _writer(tmp_path)
+    stored = aw.enqueue_item(state, writer)
+    monkeypatch.setattr(aw, "_default_dispatch", lambda _: result)
+    with pytest.raises(aw.AccountWatchError, match="intake_"):
+        aw.enqueue_item(state, {**writer, "item_id": "next"})
+    assert aw.load_queue(state) == [stored]
+
+
+def test_changed_brief_after_dry_run_is_not_appended(tmp_path, monkeypatch):
+    writer = _writer(tmp_path)
+
+    def replace_brief(cmd):
+        Path(writer["brief_path"]).write_bytes(b"other job")
+        return 0, json.dumps({"worklist_brief_sha256": writer["brief_sha256"]})
+
+    monkeypatch.setattr(aw, "_default_dispatch", replace_brief)
+    with pytest.raises(aw.AccountWatchError, match="brief_sha256_mismatch"):
+        aw.enqueue_item(tmp_path / "state", writer)
+    assert not aw.load_queue(tmp_path / "state")
+
+
+def test_new_entries_cannot_use_legacy_shape_or_overwrite_a_damaged_list(tmp_path, intake_commands):
+    state = tmp_path / "state"
+    job = _writer(tmp_path)
+    old = {k: v for k, v in job.items() if k not in {"mode", "job_kind", "track", "owned_paths"}}
+    with pytest.raises(aw.AccountWatchError):
+        aw.enqueue_item(state, old)
+    assert not intake_commands
+    stored = aw.enqueue_item(state, job)
+    with pytest.raises(aw.AccountWatchError, match="duplicate_item_id"):
+        aw.enqueue_item(state, job)
+    assert aw.load_queue(state) == [stored]
+    queue = state / "account_watch_queue.json"
+    queue.write_text('{"items": [', encoding="utf-8")
+    with pytest.raises(aw.AccountWatchError, match="corrupt"):
+        aw.enqueue_item(state, {**job, "item_id": "next"})
+    assert queue.read_text(encoding="utf-8") == '{"items": ['
+
+
+def test_directory_and_symlink_are_not_brief_files(tmp_path):
+    brief, _ = _brief(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(brief)
+    for path in (tmp_path, link):
+        with pytest.raises(aw.AccountWatchError):
+            aw.sha256_file(path)
+
+
+def _cycle(tmp_path, pools, dispatch, now, **options):
+    return aw.tick(budget=_budget(now, pools), config={"account_watch": {"enabled": True}},
+                   history_path=tmp_path / "empty", state_dir=tmp_path / "state", now=now,
+                   dispatch_fn=dispatch, notify_fn=lambda *_: True, **options)
+
+
+def _state(tmp_path):
+    return json.loads((tmp_path / "state/account_watch_state.json").read_text())
+
+
+@pytest.mark.parametrize("hours, expected", [(100, "dispatched"), (20, "covered")])
+def test_one_active_worker_cannot_cover_an_entire_week_of_ordinary_work(tmp_path, hours, expected):
+    """The final-day burn projection must not exclude an ordinary account with room."""
+    now = dt.datetime.now(dt.UTC)
+    aw.enqueue_item(tmp_path / "state", _writer(tmp_path))
+    pools = {"codex:a": _pool_row(now, hours_left=hours, used_pct=65, in_flight=1)}
+    calls = []
+    assert _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)["pools"]["codex:a"]["action"] == expected
+    assert len(calls) == int(expected == "dispatched")
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_legacy_timeout_reconciles_once_without_consuming_a_replacement(tmp_path, replacement):
+    """Pre-upgrade pending readers lack a row fingerprint and must not permanently occupy the pool."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    item = _enqueue(state, *_brief(tmp_path), now=now, expires_at=now + dt.timedelta(days=2))
+    at = now + dt.timedelta(minutes=-1 if replacement else 1)
+    attempt = dict(status="timeout_uncertain", task_id="aw-old", item_id=item["item_id"], issue_ref=item["issue_ref"],
+                   dispatched_at=at.isoformat(), max_duration_s=1200)
+    aw._write_json(state, "account_watch_state.json", {"dispatches": {"agy:gemini": attempt}})
+    _record(["--task-id", "aw-old"], at, prompt_sha256=item["brief_sha256"], repo=item["repo"])
+    for _ in range(2):
+        _cycle(tmp_path, {}, pytest.fail, now)
+        assert _state(tmp_path)["totals"] == {"agy:gemini": 1}
+        assert aw.load_queue(state) == ([item] if replacement else [])
+
+
+def test_weekly_order_comes_before_pool_order_and_two_start_cap(tmp_path):
+    """Sorting by reset first used to skip the coordinator's first job. A preview must reserve its choices too."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    first = aw.enqueue_item(state, _writer(tmp_path))
+    second = _enqueue(state, *_brief(tmp_path), expires_at=now + dt.timedelta(days=2), now=now)
+    last = aw.enqueue_item(state, {**first, "item_id": "last", "owned_paths": ["other"]})
+    pools = {p: _pool_row(now, hours_left=h, used_pct=30)
+             for p, h in [("agy:gemini", 5), ("codex:a", 60), ("codex:b", 80)]}
+    pools["codex:b"]["pace_deficit_pct_per_hour"] = 0.6
+    preview = _cycle(tmp_path, pools, pytest.fail, now, dry_run=True)
+    assert [r["pool"] for r in preview["dispatches"]] == ["codex:b", "agy:gemini"]
+    assert aw.load_queue(state) == [first, second, last] and not (state / "account_watch_state.json").exists()
+    calls = []
+    actual = _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
+    assert [r["item_id"] for r in actual["dispatches"]] == [first["item_id"], second["item_id"]]
+    assert len(calls) == 2 and aw.load_queue(state) == [last]
+    assert _state(tmp_path)["dispatches"]["codex:b"]["load_per_cpu"] == 0.4
+
+
+@pytest.mark.parametrize("other", ["site/src/components/button", "site/src/components", "site/src",
+                                    "docs/lesson-schema.yaml", "docs"])
+def test_crash_before_reply_keeps_effective_writer_scope_across_reset(tmp_path, other):
+    """Neither an ancestor, a descendant, an equal path nor a generated output can race a lost launch."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    first = aw.enqueue_item(state, {**_writer(tmp_path), "repo": "public", "owned_paths": ["site/src/components"]})
+    overlap = aw.enqueue_item(state, {**first, "item_id": "overlap", "owned_paths": [other]})
+    aw.enqueue_item(state, {**overlap, "item_id": "other-repo", "repo": "machinery"})
+    pools = {p: _pool_row(now, hours_left=48, used_pct=30) for p in ("codex:a", "codex:b")}
+
+    def die(cmd):
+        assert "--owned-path=docs/lesson-schema.yaml" in cmd
+        assert _state(tmp_path)["dispatches"]["codex:a"]["task_id"] == cmd[cmd.index("--task-id") + 1]
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        _cycle(tmp_path, pools, die, now)
+    later = now + dt.timedelta(days=3)
+    calls = []
+    pools = {p: _pool_row(later, hours_left=48, used_pct=30) for p in pools}
+    result = _cycle(tmp_path, pools, _capture_dispatch(calls, now=later), later)
+    assert [d["item_id"] for d in result["dispatches"]] == ["other-repo"]
+    assert len(calls) == 1 and aw.load_queue(state) == [first, overlap]
+
+
+@pytest.mark.parametrize("reply", [(124, ""), (0, ""), (1, "private failure detail")])
+def test_unconfirmed_reply_holds_item_and_counts_against_limit_until_exact_record(tmp_path, reply):
+    """A missing record, even on exit zero, cannot justify counting, retrying or dropping the entry."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    job = aw.enqueue_item(state, _writer(tmp_path))
+    _enqueue(state, *_brief(tmp_path), now=now, expires_at=now + dt.timedelta(days=1))
+    other = _enqueue(state, *_brief(tmp_path, "second"), item_id="second", now=now, expires_at=now + dt.timedelta(days=1))
+    pools = {p: _pool_row(now, used_pct=25) for p in ("codex:a", "codex:b", "agy:gemini", "agy:gemini:b")}
+    calls = []
+    result = _cycle(tmp_path, pools, _capture_dispatch(calls, reply), now)
+    assert len(calls) == 2 and result["dispatches"] == [] and _state(tmp_path)["totals"] == {}
+    assert "private failure detail" not in json.dumps([result, _state(tmp_path)])
+    assert calls[0][calls[0].index("--agent") + 1] == "codex" and "--agy-account" in calls[1]
+    _record(calls[0], now, server="peer", placement={"load_per_cpu": 0.2, "max_load_per_cpu": 0.8})
+    recovered = _cycle(tmp_path, {}, pytest.fail, now)
+    assert recovered["dispatches"] == [] and [d["item_id"] for d in recovered["reconciled"]] == [job["item_id"]]
+    assert not _cycle(tmp_path, {}, pytest.fail, now).get("reconciled")
+    saved = _state(tmp_path)
+    assert saved["totals"] == {"codex:a": 1}
+    receipt = saved["dispatches"]["codex:a"]
+    assert (receipt["server"], receipt["load_per_cpu"], receipt["max_load_per_cpu"]) == ("peer", 0.2, 0.8)
+    assert job not in aw.load_queue(state) and aw.load_queue(state)[-1] == other
+
+
+@pytest.mark.parametrize("cut", ["count", "queue", "clear"])
+def test_crash_between_count_and_queue_writes_cannot_lose_or_double_charge(tmp_path, monkeypatch, cut):
+    """Every interrupted write following proof must recover the same one removal and one count."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    aw.enqueue_item(state, _writer(tmp_path))
+    calls = []
+    write = aw._write_json
+
+    def stop(directory, filename, data):
+        if data.get("totals"):
+            point = "count" if data["dispatches"]["codex:a"].get("queue_pending") else "clear"
+        elif "items" in data:
+            point = "queue"
+        else:
+            point = None
+        if point == cut:
+            raise OSError("interrupted")
+        write(directory, filename, data)
+
+    pools = {"codex:a": _pool_row(now, used_pct=35)}
+    with monkeypatch.context() as patch:
+        patch.setattr(aw, "_write_json", stop)
+        with pytest.raises(OSError, match="interrupted"):
+            _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
+    for _ in range(2):
+        _cycle(tmp_path, pools, pytest.fail, now)
+        assert _state(tmp_path)["totals"] == {"codex:a": 1} and aw.load_queue(state) == []
+    assert len(calls) == 1
+
+
+def test_nonce_mismatch_does_not_consume_or_free_the_writer(tmp_path):
+    """A different run under the same ID cannot confirm or refuse this one, even after restart."""
+    now = dt.datetime.now(dt.UTC)
+    job = aw.enqueue_item(tmp_path / "state", _writer(tmp_path))
+    pools = {p: _pool_row(now, used_pct=20) for p in ("codex:a", "codex:b")}
+    calls = []
+
+    def mismatch(cmd):
+        calls.append(cmd)
+        _, output = _record(cmd, now)
+        return 124, output.replace("a" * 32, "b" * 32)
+
+    _cycle(tmp_path, pools, mismatch, now)
+    _cycle(tmp_path, pools, pytest.fail, now)
+    assert len(calls) == 1 and _state(tmp_path)["totals"] == {}
+    assert aw.load_queue(tmp_path / "state") == [job]
+
+
+def test_proven_refusals_leave_room_for_later_work_and_retry_with_unique_identity(tmp_path):
+    """A refusal is not a potential start. A retry in the same minute cannot adopt the earlier refusal."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    first = aw.enqueue_item(state, _writer(tmp_path))
+    second = aw.enqueue_item(state, {**first, "item_id": "second"})
+    aw.enqueue_item(state, {**first, "item_id": "last"})
+    calls = []
+
+    def submit(cmd):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return 3, "worklist_refused " + cmd[cmd.index("--task-id") + 1]
+        if len(calls) == 2:
+            return _record(cmd, now, status="failed", provider_started_at=None, never_started_reason="capacity")
+        return _record(cmd, now)
+
+    result = _cycle(tmp_path, {"codex:a": _pool_row(now, used_pct=20)}, submit, now)
+    assert len({cmd[cmd.index("--task-id") + 1] for cmd in calls}) == 3
+    assert [d["item_id"] for d in result["dispatches"]] == ["last"]
+    assert aw.load_queue(state) == [first, second] and _state(tmp_path)["totals"] == {"codex:a": 1}
+
+
+def test_attempt_budget_leaves_time_for_receipt_even_on_a_long_list_of_refusals(tmp_path, monkeypatch):
+    """Repeated refusals must not run the packaged timer into its service timeout."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    job = aw.enqueue_item(state, _writer(tmp_path))
+    for idx in range(4):
+        aw.enqueue_item(state, {**job, "item_id": f"more-{idx}"})
+    spent = [0]
+    monkeypatch.setattr(aw, "time", SimpleNamespace(monotonic=lambda: spent[0]))
+
+    def slow(cmd):
+        spent[0] += aw.DISPATCH_TIMEOUT_S
+        return 3, "worklist_refused " + cmd[cmd.index("--task-id") + 1]
+
+    _cycle(tmp_path, {"codex:a": _pool_row(now, used_pct=20)}, slow, now)
+    assert spent[0] == 2 * aw.DISPATCH_TIMEOUT_S <= aw.TICK_BUDGET_S
+    assert len(aw.load_queue(state)) == 5 and _state(tmp_path)["dispatches"] == {}
+
+
+def test_lost_pre_admission_refusal_does_not_wedge_the_next_tick(tmp_path):
+    """The pre-hold refusal record has its own ID and points back to the request that was refused."""
+    now = dt.datetime.now(dt.UTC)
+    aw.enqueue_item(tmp_path / "state", _writer(tmp_path))
+    pools = {"codex:a": _pool_row(now, used_pct=30)}
+
+    def lost(cmd):
+        task = cmd[cmd.index("--task-id") + 1]
+        aw.store.record_path("refusal").write_text(json.dumps(dict(
+            task_id="refusal", run_nonce="a" * 32, schema_version=2, status="failed", requested_task_id=task,
+            never_started_reason="capacity", finished_at=now.isoformat(), pid=None)))
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        _cycle(tmp_path, pools, lost, now)
+    calls = []
+    _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
+    assert len(calls) == 1 and _state(tmp_path)["totals"] == {"codex:a": 1}
+
+
+@pytest.mark.parametrize("evidence, expected", [
+    ({"provider_pgid": None}, "later"),
+    ({"provider_pgid": None, "status": "cancelled"}, "later"),
+    ({"provider_pgid": None, "status": "crashed"}, "later"),
+    ({"provider_pgid": None, "status": "crashed", "server": "peer"}, None),
+    ({"status": "cancelled"}, None),
+    ({"status": "crashed", "returncode_reason": "spawn_process_missing", "pid": None}, "later"),
+    ({"status": "crashed", "returncode_reason": "spawn_process_missing"}, None),
+    ({}, None),
+    ({"provider_pgid": 42}, None),
+    ({"provider_pgid": None, "first_output_at": "seen"}, None),
+])
+def test_late_supervisor_refusal_needs_positive_proof_before_releasing_scope(tmp_path, evidence, expected):
+    """A supervisor PID alone cannot tell a pre-provider refusal from a lost start."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    first = aw.enqueue_item(state, _writer(tmp_path))
+    later = aw.enqueue_item(state, {**first, "item_id": "later"})
+    pools = {"codex:a": _pool_row(now, used_pct=30)}
+    calls = []
+
+    def spawning(cmd):
+        calls.append(cmd)
+        return _record(cmd, now, status="spawning", provider_started_at=None)
+
+    _cycle(tmp_path, pools, spawning, now)
+    refusal = {} if "status" in evidence else {"status": "failed", "never_started_reason": "headroom"}
+    _record(calls[0], now, provider_started_at=None, **{"pid": 11, **refusal, **evidence})
+    report = _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
+    assert [row["item_id"] for row in report["dispatches"]] == ([expected] if expected else [])
+    assert aw.load_queue(state) == ([first] if expected else [first, later])
+    assert len(calls) == (2 if expected else 1)
+
+
+def test_timeout_stdout_keeps_nonce_but_never_copies_stderr(tmp_path, monkeypatch):
+    """After an announced hold, communicate() may time out with byte output even in text mode."""
+    import subprocess
+
+    now = dt.datetime.now(dt.UTC)
+    aw.enqueue_item(tmp_path / "state", _writer(tmp_path))
+
+    def timed_out(cmd, **kwargs):
+        task = cmd[cmd.index("--task-id") + 1]
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"], output=f"{task}\n{'d' * 32}\n".encode(), stderr=b"private-error")
+
+    monkeypatch.setattr(aw.subprocess, "run", timed_out)
+    result = _cycle(tmp_path, {"codex:a": _pool_row(now, used_pct=20)}, _REAL_DISPATCH, now)
+    state = _state(tmp_path)
+    assert state["dispatches"]["codex:a"]["run_nonce"] == "d" * 32
+    assert "private-error" not in json.dumps([result, state])

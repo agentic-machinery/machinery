@@ -97,6 +97,7 @@ seat the next eligible reviewer the resolver returns.
 | Start or resume | [Startup](references/startup.md), then the first [cycle](references/cycle.md) |
 | Each cycle, at the pace your harness file sets | [Cycle checklist](references/cycle.md) |
 | Before every brief and dispatch | The owner's [brief and dispatch rules](../drive-epic/references/routing-and-dispatch.md#cto-brief-and-dispatch-rules) |
+| Preparing future work | Use [account-watch enqueue](../../../../docs/runbooks/account-watch.md#add-future-work) in priority order. Writers stay queued. |
 | A tool or diagnostic is needed | The matching section of [Recipes](references/recipes.md) (`rg -n '^##'` lists them) |
 | Changing priority, sequence, routing or approach, or posting a claim | [Decisions](references/decisions.md) |
 | Publishing a proposal for designated approval | [Decision report](../drive-epic/references/decision-report.md) |

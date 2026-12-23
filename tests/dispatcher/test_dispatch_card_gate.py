@@ -163,3 +163,168 @@ def test_none_followed_by_plain_prose_in_dependencies_is_accepted_and_issue_refs
     assert admission_dispatch.dispatch("--task-card", refused_card, "--dry-run") == 2
     err = capsys.readouterr().err
     assert "task_card_dependency_refused" in err and "unparseable" in err
+
+
+def test_worklist_requires_an_open_issue_even_when_the_body_has_no_blockers(tmp_path, monkeypatch):
+    """The issues endpoint can also return a PR, a closed issue or incomplete evidence."""
+    body = "## Dependencies\nNone.\n"
+    for issue in ({"state": "closed"}, {"state": "open", "pull_request": {}}, {}):
+        monkeypatch.setattr(git, "_gh", lambda *_args, issue=issue: json.dumps({**issue, "body": body}))
+        with pytest.raises(ValueError, match="task_card_unreadable"):
+            checks.check_task_card(OPEN, [], None, require_open_issue=True)
+    with pytest.raises(ValueError, match="requires a GitHub issue"):
+        checks.check_task_card(_card(tmp_path, "None."), [], None, require_open_issue=True)
+
+
+def test_busy_intake_checks_real_brief_scope_model_and_dependencies_without_launch(
+    admission_dispatch, tmp_path, monkeypatch, capsys,  # noqa: F811
+):
+    """A full host cannot hide a bad future job, turn intake into a launch or relax ordinary admission."""
+    from lu_machinery.dispatcher import cli
+    from lu_machinery.fleet import account_watch as aw
+    from tests.helpers import current_sol
+
+    monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "0")
+    brief = tmp_path / "brief.md"
+    brief.write_bytes(b"Delivery: full-send\r\nUpdate the guide.\r\n")
+    item = dict(item_id="job", repo="public", agent="codex", model=current_sol(), job_kind="everyday_code",
+                mode="workspace-write", track="machinery", owned_paths=["docs/guide.md"], issue_ref=OPEN,
+                owner_coordinator="claude-cto", max_duration_s=900, expires_at="2099-01-01T00:00:00Z",
+                brief_path=str(brief), brief_sha256=store.digest(brief.read_bytes()))
+    card = {"state": "open", "body": "## Dependencies\n- #12\n"}
+    dependency = {"state": "closed"}
+    monkeypatch.setattr(git, "_gh", lambda _, url: json.dumps(card if url.endswith("/575") else dependency))
+    args = aw._build_dispatch_command(None, item, "preview", "python")[4:]
+    assert cli.main(args[:-1]) == 3
+    assert "live write workers" in capsys.readouterr().err
+    assert cli.main([arg for arg in args if arg != "--dry-run"]) == 2
+    assert "requires --dry-run" in capsys.readouterr().err
+    assert cli.main([*args, "--codex-account", "sub"]) == 2
+    assert "no overrides" in capsys.readouterr().err
+    assert cli.main([*args, "--job-kind", "unknown"]) == 2
+    assert "invalid_job_kind" in capsys.readouterr().err
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"worklist_brief_sha256": item["brief_sha256"],
+                                                  "deferred_limits": ["write_workers"]}
+    start = aw._build_dispatch_command("codex:a", item, "real-start", "python")[4:]
+    for override in (["--allow-open-dependency", CLOSED], ["--dry-run"]):
+        assert cli.main([*start, *override]) == 2
+        assert "--worklist-start requires" in capsys.readouterr().err
+    assert cli.main([arg for arg in start if arg != "--no-queue"]) == 2
+    assert "--worklist-start requires" in capsys.readouterr().err
+    assert cli.main(start) == 3
+    assert capsys.readouterr().out.strip() == "worklist_refused real-start"
+    dependency["state"] = "open"
+    assert cli.main(start) == 2
+    assert "task_card_dependency_refused" in capsys.readouterr().err
+    assert cli.main(args) == 2
+    assert "task_card_dependency_refused" in capsys.readouterr().err
+    assert cli.main([*args, "--allow-open-dependency", CLOSED]) == 2
+    dependency["state"] = "closed"
+    card["state"] = "closed"
+    assert cli.main(start) == 2
+    assert "requires an open issue" in capsys.readouterr().err
+    assert cli.main(args) == 2
+    assert "requires an open issue" in capsys.readouterr().err
+    card["state"] = "open"
+    assert cli.main([*args, "--model", "not-a-catalog-model"]) == 2
+    assert "invalid_agent_model" in capsys.readouterr().err
+    assert cli.main([*args, "--owned-path", "../outside"]) == 2
+    assert "invalid_owned_paths" in capsys.readouterr().err
+    outside = b"Delivery: full-send\nTest path: tests/outside.py\n"
+    brief.write_bytes(outside)
+    assert cli.main([*args, "--brief-sha256", store.digest(outside)]) == 2
+    assert "brief_scope_incomplete" in capsys.readouterr().err
+    brief.write_bytes(b"Delivery: full-send\r\nUpdate the guide.\r\n")
+
+    def dispatch(cmd):
+        code = cli.main(cmd[4:])
+        captured = capsys.readouterr()
+        return code, captured.out or captured.err
+
+    monkeypatch.setattr(aw, "_default_dispatch", dispatch)
+    state = tmp_path / "state"
+    stored = aw.enqueue_item(state, item)
+    assert aw.load_queue(state) == [stored]
+    brief.write_bytes(brief.read_bytes().replace(b"\r\n", b"\n"))
+    for command in (args, aw._build_dispatch_command("codex:b", {**item, "mode": "read-only", "owned_paths": [],
+                                                               "job_kind": "fact_gathering"}, "start", "python")[4:]):
+        assert cli.main(command) == 2
+        assert "brief_sha256_mismatch" in capsys.readouterr().err
+    assert not admission_dispatch.spawned and not (admission_dispatch.box.tasks / "preview.json").exists()
+
+
+def test_intake_never_masks_unknown_or_mixed_safety_failures(monkeypatch):
+    """A transient limit beside a disk, telemetry or policy refusal must still block the dry run."""
+    from lu_machinery.dispatcher import host_admission
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    for other in ("disk", "host_reading", "release_pause", "subscription", "other"):
+        decision = admission.AdmissionDecision(
+            mode="workspace-write", admitted=False, thresholds=admission.load_thresholds(), probe=admission.probe_host(),
+            failures=(admission.LimitFailure("load", "busy"), admission.LimitFailure(other, "hard stop")),
+        )
+        monkeypatch.setattr(host_admission, "evaluate", lambda *_, result=decision, **_kw: result)
+        with pytest.raises(host_admission.Refused, match="hard stop"):
+            host_admission.check("workspace-write", dry_run=True, disk_guard=True, intake=True)
+
+
+def test_busy_host_exception_cannot_authorize_a_real_launch(monkeypatch):
+    from lu_machinery.dispatcher import host_admission
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    busy = admission.AdmissionDecision(
+        mode="workspace-write", admitted=False, thresholds=admission.load_thresholds(), probe=admission.probe_host(),
+        failures=(admission.LimitFailure("load", "busy"),),
+    )
+    monkeypatch.setattr(host_admission, "evaluate", lambda *_, **_kw: busy)
+    with pytest.raises(host_admission.Refused, match="busy"):
+        host_admission.check("workspace-write", dry_run=False, disk_guard=True, intake=True)
+
+
+def test_worklist_rechecks_racing_writer_and_publishes_companions_in_hold(
+    admission_dispatch, tmp_path, monkeypatch, capsys,  # noqa: F811
+):
+    """The first scan can be stale by reservation. A worktree in preparation already owns its generated files."""
+    from lu_machinery.dispatcher import cli
+    from lu_machinery.fleet import account_watch as aw
+    from tests.helpers import current_sol
+
+    brief = tmp_path / "work.md"
+    brief.write_text("Delivery: full-send\nUpdate the components.\n")
+    item = dict(repo="public", agent="codex", model=current_sol(), job_kind="everyday_code", mode="workspace-write",
+                owned_paths=["site/src/components"], issue_ref=OPEN, max_duration_s=900, brief_path=str(brief),
+                brief_sha256=store.digest(brief.read_bytes()))
+    monkeypatch.setattr(git, "_gh", lambda *_: json.dumps({"state": "open", "body": "## Dependencies\nNone."}))
+    args = aw._build_dispatch_command("codex:a", item, "race", "python")[4:]
+    live = []
+    scans = []
+
+    def competing(*args, **kwargs):
+        scans.append(1)
+        if len(scans) == 2:
+            live.append(dict(task_id="racing", repo="public", mode="workspace-write", status="spawning",
+                             owned_paths=["docs/lesson-schema.yaml"]))
+        return live
+
+    list_records = store.list_tasks
+    monkeypatch.setattr(store, "list_tasks", competing)
+    assert cli.main(args) == 2
+    output = capsys.readouterr()
+    assert "owned_path_overlap_refused" in output.err and "worklist_refused race" in output.out
+    assert not admission_dispatch.spawned and store.read("race", missing_ok=True) is None
+    # A conflict visible at the first scan must leave durable evidence even if stdout is lost.
+    args[args.index("race")] = "early"
+    assert cli.main(args) == 2
+    assert "owned_path_overlap_refused" in capsys.readouterr().err
+    with monkeypatch.context() as real:
+        real.setattr(store, "list_tasks", list_records)
+        assert aw._launch_result({"task_id": "early", "dispatched_at": "2000-01-01"}, None, []) == "refused"
+    live.clear()
+    holds = []
+    monkeypatch.setattr(cli, "_announce", lambda task, nonce: holds.append(store.read(task, nonce)))
+    assert cli.main(args) == 0, capsys.readouterr().err
+    [hold] = holds
+    assert hold["repo"] == "public"
+    assert hold["owned_paths"] == admission_dispatch.spawned[0]["owned_paths"] == [
+        "site/src/components", "docs/lesson-schema.yaml"]

@@ -40,25 +40,38 @@ ordinary ask and inspect its response before claiming the provider works.
 
 ## What a text-only discussion can do, by seat
 
-A text-only ask or discussion gives the asked model no command, no web page and
-no file. A seat that cannot be started that way is refused before the prompt is
-sent. A seat without a row has no proof yet: do not rely on it being tool-free.
+A text-only ask or discussion should give the asked model no command, no web
+page and no file. The ACPX flags (`--deny-all --no-fs --no-terminal`) limit only
+what the client offers; they do not remove the provider's own tools. A seat that
+cannot be started without them is refused before the prompt is sent. A seat
+without a row is not proven: do not rely on it being tool-free.
 
-| Seat | Text-only ask or discussion | Test |
+Without any tool, Claude Code still reads a file named as `@path` in the prompt
+and runs its own commands from a prompt that starts with `/`. The launcher turns
+both off for text-only talk.
+
+| Seat | What the asked model gets | Test |
 | --- | --- | --- |
-| `codex` | Refused (`acp_adapter_incompatible`) | `test_codex_ordinary_ask_or_discussion_never_delivers_prompt_to_toolful_bridge` |
+| `claude` | No tool: the launcher starts Claude Code with an empty tool list and without MCP servers, neither from the user's Claude settings nor from an ACPX config file. Only a sealed review keeps its read tools. | `test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page` |
+| `deepseek`, `gemma`, `glm` | No tool: OpenCode runs the ask as its own agent, which denies every tool and has a new name for each launch, and reads no settings from the working folder. So neither the user's settings nor an MCP server gives a tool back. A fixed first line keeps a prompt that starts with `/` from running as an OpenCode command, which could run shell lines and read files without any tool. | `test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows` |
+| `codex` | Nothing: refused before the prompt is sent. `ask-codex` uses a read-only dispatch instead. | `test_codex_ordinary_ask_or_discussion_never_delivers_prompt_to_toolful_bridge` |
 
-### Codex
+A refusal has the code `acp_adapter_incompatible` in the adapter and in the
+runner's telemetry. Elsewhere it shows as `adapter_refused` on a durable ask
+receipt, as `error` on a discussion leg, and as `eligible: false` with the
+adapter's code in the ACP routing snapshot.
+
+## Codex adapter
 
 **Ordinary Codex ACP is unavailable.** Asks, discussion legs and legacy shadow
-calls are refused before launch. Even with passing CLI help checks, ACP routing
-reports `eligible=false` and `acp_adapter_incompatible`. Do not retry through
-another transport. Native Codex dispatch is unaffected.
+calls are refused before launch, even when the CLI help checks pass. Native
+Codex dispatch is unaffected.
 
 The default discussion pair is Codex and Claude. Claude may still answer,
 but the refused Codex leg prevents a complete discussion. Even if the
 separate native Codex synthesis succeeds, the result is `PARTIAL_COMPLETE`.
-Treat the available replies as partial evidence only.
+Treat the available replies as partial evidence only, or name another pair:
+`discuss --with claude,deepseek`.
 
 ACPX permission and client capability flags cannot remove Codex shell, file
 read or web tools, including tools from inherited configuration. The installed

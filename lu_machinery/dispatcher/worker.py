@@ -2888,6 +2888,27 @@ def _read_own_cgroup_memory_stats() -> dict[str, int | None] | None:
     return dispatch_isolation.read_cgroup_memory_stats(cg_dir)
 
 
+def _read_own_cgroup_task_stats() -> dict[str, int | None] | None:
+    from lu_machinery.orchestration import dispatch_isolation
+
+    cg_dir = dispatch_isolation.own_cgroup_path()
+    return None if cg_dir is None else dispatch_isolation.read_cgroup_task_stats(cg_dir)
+
+
+def _record_tasks(record: dict, tasks: Mapping[str, int | None] | None) -> None:
+    """Record how many tasks (processes and threads) the worker's cgroup held at most, and name the limit it reached.
+
+    A worker at ``admission.worker_tasks_max`` got an error in its own command and went on, so its status stays.
+    """
+    if tasks is None:
+        return
+    record["worker_tasks"] = dict(tasks)
+    if tasks["refused"]:
+        record["worker_tasks_warning"] = (
+            f"worker_tasks_max: the worker reached its limit of {tasks['limit']} processes and threads; "
+            f"the kernel refused {tasks['refused']} new one(s)")
+
+
 def _apply_oom_attribution(
     record: dict,
     status: str,
@@ -2960,8 +2981,9 @@ def _in_boundary(spec: TaskSpec) -> bool:
 # A typed setup refusal code is a single ASCII token (never a path, secret, or multiline message).
 _SETUP_REFUSAL_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # A provider refusal raised as a plain ValueError leads its message with its code, ``<code>: <detail>`` or the bare
-# code (``providers.*.build``). Only that lowercase snake_case token is kept: the detail can carry paths or values.
-_MESSAGE_REFUSAL_CODE = re.compile(r"([a-z][a-z0-9_]{1,63})(?:: |\Z)")
+# code (``providers.*.build``); admission's codes are uppercase (``UKRAINIAN_REVIEW_SEAT_REFUSED``). Only that
+# snake_case token is kept: the detail can carry paths or values.
+_MESSAGE_REFUSAL_CODE = re.compile(r"([a-z][a-z0-9_]{1,63}|[A-Z][A-Z0-9_]{1,63})(?:: |\Z)")
 
 
 def _provider_setup_refused(exc: BaseException) -> str:
@@ -3457,6 +3479,7 @@ def _project_placement(record: dict, outcome: dict) -> None:
                     record["worker_memory_peak_bytes"] = mem["memory_peak_bytes"]
                 if type(mem.get("memory_max_bytes")) is int:
                     record.setdefault("worker_memory_cap_bytes", mem["memory_max_bytes"])
+        _record_tasks(record, launch.get("tasks"))
         if "change_capture" in launch:
             record["audit_peer"] = launch["change_capture"]
         if boundary := launch.get("boundary"):
@@ -4617,6 +4640,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 spec.final_file.chmod(0o600)
                 if record.get("advisory_role") is not None:
                     _seal_advisory_result(record, spec.final_file)
+            if placed_run is None and record.get("launch_mode") == "scope":
+                _record_tasks(record, _read_own_cgroup_task_stats())
             if placed_run is None and start_refusal is None and not cancel_requested:
                 final_mem = _read_own_cgroup_memory_stats()
                 if final_mem is not None:
@@ -4814,68 +4839,35 @@ def _review_pr_ownership_refusal(record: dict, repo_id: str, caller: str, *, not
     return None if owner == caller else not_owner
 
 
-def _orchestrator_review_refusal(record: dict, holder: dict, repo_id: str, branch: str) -> str | None:
-    """Authorize this turn's admitted PR review even when the turn has no PR checkout."""
+def _review_head_refusal(record: dict, repo_id: str, seat: str) -> str | None:
+    """Confirm on the PR itself that it still has the branch and exact commit this review was admitted for."""
     from lu_machinery.orchestration import pr_ownership
 
-    not_owner = "review_not_of_parent_branch"
-    turn, nonce = _text(holder.get("task_id")), _text(holder.get("run_nonce"))
-    number = record.get("pr")
-    if not turn or not nonce or record.get("parent_run_nonce") != nonce or type(number) is not int or number <= 0:
-        return not_owner
-    if holder["status"] != "running" or holder.get("settling_at"):
-        return "parent_not_running"
-
-    try:
-        data = pr_ownership.load(pr_ownership.state_path())
-        handoff = data["handoffs"].get(pr_ownership.pr_key(repo_id, number))
-        if pr_ownership.decision_custody(handoff) or pr_ownership.keeper_custody(handoff):
-            return not_owner
-        if not handoff or handoff["successor"] != turn:
-            records = store.list_tasks(include_archive=True, strict=True)
-            owners = [task for task in records
-                      if task.get("mode") == "workspace-write"
-                      and same_repository(_record_repo_id(task), repo_id)
-                      and (task.get("task_id") == handoff["successor"] if handoff
-                           else (task.get("publish_branch") or task.get("worktree_branch")) == branch)]
-            # A reused branch or task ID cannot prove which run owns this PR.
-            if len(owners) != 1:
-                return not_owner
-            child = owners[0]
-            if (child.get("parent_task_id") != turn or child.get("parent_run_nonce") != nonce
-                    or child.get("status") not in store.ACTIVE | store.TERMINAL):
-                return not_owner
-    except (pr_ownership.OwnershipError, OSError, ValueError, KeyError, TypeError, RecursionError):
-        return "ownership_state_unavailable"
-
-    # Admission pinned this PR's branch and SHA. Confirm them on the PR itself so
-    # settled children need no checkout and fork branches cannot impersonate one.
+    number, head = record.get("pr"), _text(record.get("pinned_head"))
+    if type(number) is not int or number <= 0:
+        return f"review_not_of_{seat}_branch"
     try:
         pr = pr_ownership._gh_pr(repo_id, number, fields="number,headRefName,headRefOid,isCrossRepository")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return "parent_head_unavailable"
-    if pr.get("number") != number or pr.get("headRefName") != branch or pr.get("isCrossRepository") is not False:
-        return not_owner
-    if not (pinned_head := _text(record.get("pinned_head"))) or pr["headRefOid"] != pinned_head:
-        return "head_moved"
-    return None
+        return f"{seat}_head_unavailable"
+    if (pr.get("number") != number or pr.get("headRefName") != record.get("review_branch")
+            or pr.get("isCrossRepository") is not False):
+        return f"review_not_of_{seat}_branch"
+    return None if head and pr["headRefOid"] == head else "head_moved"
 
 
 def _own_child_reply(record: dict, nonce: str | None) -> dict:
-    """Return a sealed reply to its authorized caller. Only PR reviews allow successors (#1075).
+    """Return a sealed reply to its authorized caller (#1075, #3414).
 
     Write workers run outside the write boundary (#619), whose broker no longer hands an author its review's reply,
     and their launch context forbids reading another task's records. So ``wait --reply`` returns the reply (its
-    digest checked by the recorder) to:
-    - the review's running parent task at the reviewed head, either on a recorded publish or worktree branch
-      or with accepted ownership of the PR whose branch and head were verified at review admission, or
-    - the review's running orchestrator parent when the exact PR head belongs to one of this turn's children
-      or the turn holds accepted PR custody, or
-    - when the review's parent task has settled (known terminal status), a running caller that holds the recorded
-      accepted PR ownership for that review's PR and repository, on that PR's head branch at the reviewed head.
-    Both paths require ``--run-nonce``. Bound attempts (#1812) and ordinary read-only children
-    (#3035) use ``_direct_child_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait``
-    output stays an exact copy of the record (task_record_store.is_identical_copy).
+    digest checked by the recorder) to a running task in the review's repository, at the reviewed head:
+    - the task that ordered the review, whatever the PR's branch is called, or
+    - the task that main's ownership ledger names as the PR's owner, whoever ordered the review.
+    A review of the task's recorded branch is compared with its own worktree, any other with the PR's live head.
+    ``--run-nonce`` is required. Bound attempts (#1812) and ordinary read-only children (#3035) use
+    ``_direct_child_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait`` output stays an
+    exact copy of the record (task_record_store.is_identical_copy).
     """
     review_branch = _text(record.get("review_branch"))
     bound = not review_branch and _is_bound_attempt(record)
@@ -4890,82 +4882,38 @@ def _own_child_reply(record: dict, nonce: str | None) -> dict:
         return {"result_unavailable": "caller_not_parent"}
     if bound or ordinary:
         return _direct_child_reply(record, caller, parent_id, nonce, ordinary=ordinary)
-    orchestrator_reply = False
-    if caller == parent_id:
-        if nonce is None:
-            return {"result_unavailable": "run_nonce_required"}
-        holder = _read_status_record(caller)
-        if holder is None:
-            return {"result_unavailable": "parent_record_unavailable"}
-        if holder["status"] not in store.ACTIVE:
-            return {"result_unavailable": "parent_not_running"}
-        branches = {
-            branch for branch in (holder.get("publish_branch"), holder.get("worktree_branch"))
-            if isinstance(branch, str) and branch
-        }
-        holder_repo = _record_repo_id(holder)
-        repo_id = _record_repo_id(record)
-        if repo_id is None or not same_repository(holder_repo, repo_id):
-            return {"result_unavailable": "review_not_of_parent_branch"}
-        if review_branch not in branches:
-            # Read-only --pr admission binds the repository, PR number, branch and pinned commit before
-            # the dispatcher writes the v2 record. The current head must still match that commit.
-            if not review_branch or record.get("schema_version") != 2 or record.get("mode") != "read-only":
-                return {"result_unavailable": "review_not_of_parent_branch"}
-            from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
-
-            try:
-                orchestrator_reply = orchestrator_stream(holder) is not None
-            except ValueError:
-                return {"result_unavailable": "review_not_of_parent_branch"}
-            if orchestrator_reply:
-                refusal = _orchestrator_review_refusal(record, holder, repo_id, review_branch)
-            else:
-                refusal = _review_pr_ownership_refusal(record, repo_id, caller, not_owner="review_not_of_parent_branch")
-            if refusal is not None:
-                return {"result_unavailable": refusal}
-        head_unavailable = "parent_head_unavailable"
+    repo_id = _record_repo_id(record)
+    seat, not_owner = ("parent", "review_not_of_parent_branch") if caller == parent_id else ("successor", "caller_not_parent")
+    if repo_id is None:
+        return {"result_unavailable": not_owner}
+    if seat == "successor" and (refusal := _review_pr_ownership_refusal(record, repo_id, caller, not_owner=not_owner)):
+        return {"result_unavailable": refusal}
+    if nonce is None:
+        return {"result_unavailable": "run_nonce_required"}
+    holder = _read_status_record(caller)
+    if holder is None:
+        return {"result_unavailable": f"{seat}_record_unavailable"}
+    if holder["status"] not in store.ACTIVE or holder.get("settling_at"):
+        return {"result_unavailable": f"{seat}_not_running"}
+    if not same_repository(_record_repo_id(holder), repo_id):
+        return {"result_unavailable": f"review_not_of_{seat}_branch"}
+    recorded = seat == "parent" and review_branch in (holder.get("publish_branch"), holder.get("worktree_branch"))
+    if recorded:
+        head, pinned_head = _worktree_head(holder.get("worktree_path")), _text(record.get("pinned_head"))
+        refusal = "parent_head_unavailable" if head is None else None if head == pinned_head else "head_moved"
     else:
-        repo_id = _record_repo_id(record)
-        if not repo_id:
-            return {"result_unavailable": "caller_not_parent"}
-        refusal = _review_pr_ownership_refusal(record, repo_id, caller, not_owner="caller_not_parent")
-        if refusal is not None:
-            return {"result_unavailable": refusal}
-        if nonce is None:
-            return {"result_unavailable": "run_nonce_required"}
-        parent = _read_status_record(parent_id)
-        if parent is None:
-            return {"result_unavailable": "parent_record_unavailable"}
-        if parent["status"] in store.ACTIVE:
-            return {"result_unavailable": "parent_still_running"}
-        if parent["status"] not in store.TERMINAL:
-            return {"result_unavailable": "parent_record_unavailable"}
-        holder = _read_status_record(caller)
-        if holder is None:
-            return {"result_unavailable": "successor_record_unavailable"}
-        if holder["status"] not in store.ACTIVE:
-            return {"result_unavailable": "successor_not_running"}
-        holder_repo = _record_repo_id(holder)
-        if "publish_branch" in holder and holder["publish_branch"] is not None:
-            holder_branch = _text(holder["publish_branch"])
-        else:
-            holder_branch = _text(holder.get("worktree_branch"))
-        if not same_repository(holder_repo, repo_id) or review_branch != holder_branch:
-            return {"result_unavailable": "review_not_of_successor_branch"}
-        head_unavailable = "successor_head_unavailable"
-    if not orchestrator_reply:
-        head = _worktree_head(holder.get("worktree_path"))
-        if head is None:
-            return {"result_unavailable": head_unavailable}
-        pinned_head = _text(record.get("pinned_head"))
-        if not pinned_head or head != pinned_head:
-            return {"result_unavailable": "head_moved"}
+        # A task ID can be used again: only the run that ordered the review, or the PR's owner, may read it.
+        ordered = seat == "parent" and _text(holder.get("run_nonce")) and record.get("parent_run_nonce") == holder["run_nonce"]
+        refusal = None if ordered or seat == "successor" else _review_pr_ownership_refusal(
+            record, repo_id, caller, not_owner=not_owner)
+        refusal = refusal or _review_head_refusal(record, repo_id, seat)
+    if refusal:
+        return {"result_unavailable": refusal}
     from lu_machinery.review import record_cf_verdict as recorder
 
     try:
         sealed, reply = recorder._task(record["task_id"], store.tasks_dir())
-        if orchestrator_reply:
+        if not recorded:
             digest = sealed.get("result_sha256")
             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
                 return {"result_unavailable": "result_unreadable: no sealed result digest"}

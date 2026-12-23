@@ -568,6 +568,8 @@ class PlacementConfiguration:
 class HelloHands(Hands, Protocol):
     def hello(self) -> Mapping[str, object]: ...
 
+    def test_slots(self, *, timeout: float) -> Mapping[str, int]: ...
+
     def can_run(self, origin_url: str, head: str, mode: str,
                 push_gate: Mapping[str, str] | None = None, branch: str | None = None) -> str | None: ...
 
@@ -579,6 +581,8 @@ class Decision:
     scores: Mapping[str, float] = field(default_factory=dict)
     refused: Mapping[str, str] = field(default_factory=dict)
     overridden: str | None = None  # the chosen peer's load refusal that --force-admission passed
+    load_per_cpu: float | None = None
+    max_load_per_cpu: float | None = None
 
     def to_record(self) -> dict:
         return asdict(self)
@@ -1226,6 +1230,29 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
 def state_directory(tasks: Path) -> Path:
     # Keep sidecars out of the flat active task inventory.
     return tasks / "placement"
+
+
+def refused_before_launch(tasks: Path, task_id: str, nonce: str, server: str) -> bool:
+    """A terminal run cannot send a first start after this check. Lost replies never prove refusal."""
+    try:
+        run = _read_json(PlacementRun.record_path(state_directory(tasks), task_id, nonce))
+    except (OSError, ValueError):
+        return False
+    if (run.get("task_id") != task_id or run.get("nonce") != nonce or run.get("server") != server
+            or run.get("h") != run_hash(task_id, nonce) or run.get("committed") is not False
+            or run.get("status") not in ("failed", "cancelled", "timeout", "crashed")):
+        return False
+    launches = run.get("launches")
+    if launches == {}:
+        return "current_launch" not in run  # start() persists both fields before calling the peer
+    # _start_failed preserves the explicit refusal only after a fenced, quiet check.
+    # A quiet stop after a lost reply can also mean the provider ran to completion.
+    if not isinstance(launches, dict) or len(launches) != 1:
+        return False
+    first = launches.get("1")
+    return (isinstance(first, dict) and run.get("current_launch") == 1
+            and str(run.get("error")).startswith("placement_start_refused:")
+            and first.get("state") == "stopped" and first.get("invocation_id") is None)
 
 
 def check_prepare(report: object, expected: Mapping[str, str]) -> None:
@@ -2054,6 +2081,10 @@ class PlacementRun:
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
             raise PlacementImportRefused("seal_invalid", "exit_status")
         memory = _parse_seal_memory(seal)
+        tasks = seal.get("tasks")  # absent or null: an older peer, or a cgroup that could not be read
+        if tasks is not None and not (isinstance(tasks, dict) and set(tasks) == {"limit", "peak", "refused"} and all(
+                value is None or _number(value, integer=True) for value in tasks.values())):
+            raise PlacementImportRefused("seal_invalid", "tasks")
         for name, entry in sorted(files.items()):
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         capture = (_load_json((staged / AUDIT_BLOB).read_bytes(), "change_audit_invalid")
@@ -2070,7 +2101,7 @@ class PlacementRun:
             os.replace(staged, verified)
             _fsync_dir(self.import_root)
             current["launches"][str(n)].update(
-                state="imported", exit_status=exit_status, boundary=boundary, memory=memory,
+                state="imported", exit_status=exit_status, boundary=boundary, memory=memory, tasks=tasks,
                 change_capture=capture,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
@@ -2584,6 +2615,7 @@ class FakeProvider:
     linger: bool = False  # delivered, then keeps running until stopped
     hold_cgroup: bool = False  # a double-forked child keeps the cgroup until ``release_cgroup``
     memory: Mapping[str, Any] | None = None  # optional seal memory evidence; None simulates an older peer seal
+    tasks: Mapping[str, Any] | None = None  # the same for the seal's task counts
 
 
 @dataclass
@@ -2683,6 +2715,8 @@ class InProcessHands:
         }
         if unit.provider.memory is not None:
             payload["memory"] = dict(unit.provider.memory)
+        if unit.provider.tasks is not None:
+            payload["tasks"] = dict(unit.provider.tasks)
         unit.seal = json.dumps(payload).encode()
 
     def _finish(self, unit: _Unit, service_result: str) -> None:
