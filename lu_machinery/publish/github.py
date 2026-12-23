@@ -1538,7 +1538,7 @@ def _card_text(text):
                 piece = f"`{piece}`"
             elif part.type.startswith("html"):
                 comments += comment.findall(piece)
-                piece = comment.sub("", piece)
+                piece = comment.sub("\0", piece)  # the parser leaves no other NUL
             elif part.type == "image":
                 piece = f"![{piece}]({part.attrs['src']})"
             elif part.type == "link_open":
@@ -1547,10 +1547,12 @@ def _card_text(text):
                 piece = f"]({href})"
             shown.append(piece)
         start, stop = block.map
-        if line := "".join(shown).strip("\n"):
+        # A line that holds only comments separates nothing, inside a block or between two.
+        line = re.sub(r"(?m)^[ \t]*+\0[\0 \t]*+(?:\n|\Z)", "", "".join(shown)).replace("\0", "").strip("\n")
+        if line:
             blocks += ["\n" if start == end else "\n\n", item, line]
             item = ""
-        if line or start == end:  # a line that holds only a comment separates nothing
+        if line or start == end:
             end = stop
     return re.sub(r"[ \t]+", " ", "\n\n".join(["".join(blocks), *comments]))
 

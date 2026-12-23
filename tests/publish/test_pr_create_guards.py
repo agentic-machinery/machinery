@@ -453,6 +453,8 @@ def test_issue_create_does_not_take_an_example_heading_for_the_section(example):
                                   "[a](https://unit.test '<!-- x -->')\n\nDependencies <!-- x -->:\n- #12",
                                   "Depends on [the parser][p].\n\n[p]: https://github.com/unit/public/issues/12",
                                   "Dependencies <!-- a\n\nb -->:\n- #12", "It depends on\n<!-- note -->\n#12.",
+                                  "It depends on\n  <!-- a --> <!-- b --> \n#12.", "It depends on\n    <!-- in a paragraph -->\n#12.",
+                                  "<details>\nIt depends on\n<!-- note -->\n#12.\n</details>",
                                   "```text\nleft open"])
 @pytest.mark.parametrize("section", ["", "\n## Dependencies\n\n## Notes\n"], ids=["no-section", "empty-section"])
 def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, section, tmp_path):
