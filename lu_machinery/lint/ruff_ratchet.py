@@ -15,6 +15,10 @@ shrink relative to ``HEAD``, ``HEAD^``, and ``origin/main``. Before that first
 landing there is no predecessor; the baseline must still equal the live Ruff
 census exactly, so stale or new violations fail.
 
+``lu_machinery/lint/local_rules.py`` adds rules Ruff lacks (``LU...``) for
+``lu_machinery/``. The baseline names the local rules it has frozen, and such a rule
+may add rows only until ``origin/main`` names it.
+
 Examples:
   .venv/bin/python -m lu_machinery.lint.ruff_ratchet
   .venv/bin/python -m lu_machinery.lint.ruff_ratchet --ruff-bin /path/to/ruff
@@ -49,6 +53,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lu_machinery.common import json_depth
+from lu_machinery.lint.local_rules import LOCAL_RULES, unchecked_membership
 
 SCHEMA = "ruff-ratchet-baseline.v1"
 BASELINE_PATH = Path("lu_machinery/lint/ruff_baseline.json")
@@ -133,7 +138,7 @@ def _scope_spans(source: str, filename: str) -> list[tuple[int, int, int, str]]:
                 end = child.end_lineno if child.end_lineno is not None else child.lineno
                 spans.append((start, end, depth, qual))
                 walk(child, [*stack, child.name], depth + 1)
-            else:
+            elif not isinstance(child, ast.expr):  # definitions are statements; expressions hold none
                 walk(child, stack, depth)
 
     walk(tree, [], 1)
@@ -389,6 +394,28 @@ def _parse_ruff_json(
     return raw_rows, fatal
 
 
+def _local_rows(root_resolved: Path, target: str) -> tuple[list[tuple[str, str, str, str, int, int]], list[str]]:
+    """Run the local rules on one production target; rows have the shape of ``_parse_ruff_json``."""
+
+    path = root_resolved / target
+    rows: list[tuple[str, str, str, str, int, int]] = []
+    fatal: list[str] = []
+    for file in sorted(path.rglob("*.py")) if path.is_dir() else [path]:
+        rel = file.relative_to(root_resolved).as_posix()
+        try:
+            source = file.read_text(encoding="utf-8")
+            sites = unchecked_membership(source, rel)
+            spans = _scope_spans(source, rel) if sites else []
+        except (OSError, SyntaxError, ValueError, RecursionError) as exc:
+            fatal.append(f"{rel}: local rules cannot read source: {exc}")
+            continue
+        lines = _LINE_BREAK_RE.split(source)
+        for row, col in sites:
+            fingerprint = _normalize_line_fingerprint(f"LU001 {lines[row - 1]}")  # one bare digest looks like a token
+            rows.append((rel, "LU001", _enclosing_scope(spans, row), fingerprint, row, col))
+    return rows, fatal
+
+
 def _assign_occurrences(
     raw_rows: Sequence[tuple[str, str, str, str, int, int]],
 ) -> list[RuffFinding]:
@@ -443,6 +470,11 @@ def collect(
         if parse_fatal:
             return [], parse_fatal
         all_raw.extend(raw_rows)
+        if profile is PROD_PROFILE:
+            local_rows, local_fatal = _local_rows(root_resolved, target)
+            if local_fatal:
+                return [], local_fatal
+            all_raw.extend(local_rows)
 
     return _assign_occurrences(all_raw), []
 
@@ -504,17 +536,25 @@ def _entries_from_rows(rows: object, where: str) -> list[RuffFinding]:
     return entries
 
 
-def _load_baseline(path: Path) -> tuple[str | None, list[RuffFinding]]:
+def _frozen_local_rules(payload: dict[str, object], where: str) -> frozenset[str]:
+    rules = payload.get("local_rules", [])
+    if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+        raise ValueError(f"{where}: local_rules must be a list of strings")
+    return frozenset(rules)
+
+
+def _load_baseline(path: Path) -> tuple[str | None, list[RuffFinding], frozenset[str]]:
     payload = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=512)
     if not isinstance(payload, dict) or payload.get("schema") != SCHEMA:
         raise ValueError(f"{path}: schema must be {SCHEMA}")
     entries = _entries_from_rows(payload.get("entries"), str(path))
+    frozen = _frozen_local_rules(payload, str(path))
     if "ruff" in payload:
         recorded = payload["ruff"]
         if not isinstance(recorded, str) or not recorded.strip():
             raise ValueError(f"{path}: ruff version must be a non-empty string")
-        return recorded, entries
-    return None, entries
+        return recorded, entries, frozen
+    return None, entries, frozen
 
 
 def load_entries(path: Path) -> list[RuffFinding]:
@@ -530,6 +570,7 @@ def write_baseline(path: Path, entries: Sequence[RuffFinding], *, ruff_version: 
     payload = {
         "schema": SCHEMA,
         "ruff": ruff_version,
+        "local_rules": sorted(LOCAL_RULES),
         "entries": [
             {
                 "path": item.path,
@@ -578,6 +619,7 @@ def compare(current: Iterable[RuffFinding], baseline: Iterable[RuffFinding]) -> 
     baseline_set = set(baseline)
     violations = [
         f"{item.path}: new {item.code} in {item.scope} occurrence {item.occurrence} ({item.line_fingerprint})"
+        + (f": {LOCAL_RULES[item.code]}" if item.code in LOCAL_RULES else "")
         for item in sorted(current_set - baseline_set)
     ]
     violations.extend(_format_stale(item) for item in sorted(baseline_set - current_set))
@@ -595,14 +637,28 @@ def _git_show(root: Path, ref: str, rel: str) -> bytes | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def _baseline_at(root: Path, ref: str, rel: str) -> list[RuffFinding] | None:
+def _baseline_at(root: Path, ref: str, rel: str) -> tuple[list[RuffFinding], frozenset[str]] | None:
+    """The baseline rows at ``ref`` and the local rules it had frozen."""
+
     raw = _git_show(root, ref, rel)
     if raw is None:
         return None
     payload = json_depth.loads(raw, max_depth=512)
     if not isinstance(payload, dict) or payload.get("schema") != SCHEMA:
         raise ValueError(f"{ref}:{rel}: schema must be {SCHEMA}")
-    return _entries_from_rows(payload.get("entries"), f"{ref}:{rel}")
+    where = f"{ref}:{rel}"
+    return _entries_from_rows(payload.get("entries"), where), _frozen_local_rules(payload, where)
+
+
+def _first_freeze(root: Path, baseline: Path, frozen: frozenset[str]) -> set[str]:
+    """Local rules that may still add rows: ``origin/main`` has not frozen them, or without one this baseline."""
+
+    path, base = baseline.resolve(), root.resolve()
+    if (root / ".git").exists() and path.is_relative_to(base):
+        landed = _baseline_at(root, "origin/main", path.relative_to(base).as_posix())
+        if landed is not None:
+            frozen = landed[1]
+    return LOCAL_RULES.keys() - frozen
 
 
 def _counts(entries: Iterable[RuffFinding]) -> Counter[tuple[str, str, str, str, int]]:
@@ -638,7 +694,9 @@ def shrink_violations(root: Path, baseline: Path, entries: Sequence[RuffFinding]
             return [f"{rel}: baseline at {ref} is unreadable: {exc}"]
         if previous is None:
             continue
-        if not _is_subset(entries, previous):
+        rows, frozen = previous
+        first_freeze = LOCAL_RULES.keys() - (frozen & origin_baseline[1])
+        if not _is_subset([entry for entry in entries if entry.code not in first_freeze], rows):
             violations.append(f"{rel}: baseline may only shrink; freeze/growth differs from {ref}")
     return violations
 
@@ -666,7 +724,7 @@ def evaluate(
     version, version_error = check_ruff_version(root, resolved_bin)
     if version_error is not None or version is None:
         return [version_error or "ruff version check failed"]
-    recorded, entries = _load_baseline(baseline)
+    recorded, entries, frozen = _load_baseline(baseline)
     if recorded is not None and recorded != version:
         return [_version_mismatch_message(baseline, recorded, version)]
     resolved_targets, target_fatal = _resolve_targets(root, targets)
@@ -681,6 +739,8 @@ def evaluate(
         return fatal
     baseline_scope = [entry for entry in entries if _in_scope(entry.path, resolved_targets)] if targets else entries
     violations = compare(current, baseline_scope)
+    if unnamed := sorted(LOCAL_RULES.keys() - frozen):
+        violations.append(f"{baseline}: local_rules must name {', '.join(unnamed)}; run {_PRUNE_COMMAND}")
     violations.extend(shrink_violations(root, baseline, entries))
     return violations
 
@@ -713,7 +773,7 @@ def prune_baseline(
         write_baseline(baseline, current, ruff_version=version)
         return len(current), []
 
-    recorded, entries = _load_baseline(baseline)
+    recorded, entries, frozen = _load_baseline(baseline)
     if recorded is not None and recorded != version:
         return 0, [_version_mismatch_message(baseline, recorded, version)]
     missing_targets = _missing_default_targets(root, entries)
@@ -722,7 +782,8 @@ def prune_baseline(
     current, fatal = collect(root, resolved_bin)
     if fatal:
         return 0, fatal
-    new_items = sorted(set(current) - set(entries))
+    first_freeze = _first_freeze(root, baseline, frozen)
+    new_items = sorted(item for item in set(current) - set(entries) if item.code not in first_freeze)
     if new_items:
         return 0, [
             f"{item.path}: new {item.code} in {item.scope} occurrence {item.occurrence} ({item.line_fingerprint})"
@@ -731,8 +792,8 @@ def prune_baseline(
     refused = shrink_violations(root, baseline, current)
     if refused:
         return 0, refused
-    removed = len(entries) - len(current)
-    if removed:
+    removed = len(set(entries) - set(current))
+    if set(entries) != set(current) or first_freeze:
         write_baseline(baseline, current, ruff_version=version)
     return removed, []
 
