@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.agent_runtime import agy_hook_config as config
-from lu_machinery.agent_runtime import guard_runner, secret_print_hook
+from lu_machinery.agent_runtime import guard_runner
 from lu_machinery.common.repo_root import machinery_path
 from tests.host_context.conftest import host_layout as host_layout
 
@@ -358,46 +358,68 @@ def test_a_process_age_only_shortens_the_agy_deadline(monkeypatch, mode, age):
     assert config._agy_seconds_left(mode) == config.AGY_PROVIDER_SECONDS[mode] - 2 - max(age, 0)
 
 
+class Denied(BaseException):
+    """The alarm rang."""
+
+
+class Clock:
+    """A clock and its alarm timer for a process that may lose the processor before any use of either."""
+
+    ITIMER_REAL, SIGALRM = signal.ITIMER_REAL, signal.SIGALRM
+
+    def __init__(self, delays, end):
+        self.now, self.end, self.delays, self.step, self.rings_at_once = 0.0, end, delays, 0, False
+
+    def monotonic(self):
+        self.now += self.delays.get(self.step, 0)
+        self.step += 1
+        if self.end is not None and self.now >= self.end:
+            raise Denied
+        return self.now
+
+    def getitimer(self, _which):
+        now = self.monotonic()
+        return (0 if self.end is None else self.end - now, 0)
+
+    def setitimer(self, _which, seconds):
+        now = self.monotonic()
+        self.end = now + seconds if seconds else None
+        self.rings_at_once = seconds == 0.001  # The deadline has passed already.
+
+    def signal(self, *_):
+        return signal.SIG_DFL
+
+
 @pytest.mark.parametrize("inherited", [None, 5, 9])
 def test_no_delay_moves_the_agy_deadline(monkeypatch, inherited):
-    """Defect class: a timer that is set or checked from an old reading and so ends after the deadline."""
-    class Denied(BaseException):
-        pass
+    """Defect class: a timer that is set, checked or given back from an old reading and ends after the deadline."""
+    ends = []
 
-    def deny(reason):
-        raise Denied
+    def alarm():
+        ends.append(0 if clock.rings_at_once else clock.end)
 
-    def step():  # The process may lose the processor before every reading and every setting of the timer.
-        clock["now"] += next(pauses, 0)
-        if clock["end"] and clock["now"] >= clock["end"]:
-            raise Denied  # The alarm rang.
+    def guards(mode):
+        alarm()
+        with guard_runner.deadline(4, None):  # The secret guard's own shorter limit.
+            alarm()
+        alarm()
 
-    def getitimer(which):
-        step()
-        return (clock["end"] - clock["now"] if clock["end"] else 0, 0)
-
-    def setitimer(which, seconds):
-        if seconds:  # Zero is the end of the hook run.
-            step()
-            clock["end"] = clock["now"] + seconds
-
-    def left(mode):
-        step()
-        return 8 - clock["now"]
-
-    monkeypatch.setattr(secret_print_hook, "end_agy_denied", deny)
-    monkeypatch.setattr(config, "_agy_seconds_left", left)
-    monkeypatch.setattr(config, "_run_native_hook", lambda mode: clock["end"])
-    monkeypatch.setattr(signal, "getitimer", getitimer)
-    monkeypatch.setattr(signal, "setitimer", setitimer)
-    started = 0
-    for delays in itertools.product((0, 1.5, 3), repeat=6):
-        clock, pauses = {"now": 0, "end": inherited}, iter(delays)
-        with contextlib.suppress(Denied):
-            end = config.run_native_hook(config.AGY_BASH_MODE)
-            started += 1
-            assert end <= 8 and (inherited != 5 or end == 5), delays
-    assert started > 10
+    monkeypatch.setattr(config, "_run_native_hook", guards)
+    monkeypatch.setattr(config, "_agy_seconds_left", lambda mode: 8 - clock.monotonic())
+    finished, limit = 0, min(8, inherited or 8)
+    places = [delays for count in range(4) for delays in itertools.combinations(range(24), count)]
+    for place in places:
+        for delays in itertools.product((1.3, 3), repeat=len(place)):
+            clock = Clock(dict(zip(place, delays, strict=True)), inherited)
+            for module in (config, guard_runner):
+                monkeypatch.setattr(module, "signal", clock)
+                monkeypatch.setattr(module, "time", clock)
+            ends.clear()
+            with contextlib.suppress(Denied):
+                config.run_native_hook(config.AGY_BASH_MODE)
+                finished += 1
+            assert all(end is not None and end <= limit + 1e-6 for end in ends), (place, delays, ends)
+    assert finished > 100
 
 
 def test_agy_hook_with_an_unknown_start_denies(monkeypatch, capsys):

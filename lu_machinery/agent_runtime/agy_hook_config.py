@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, run_guard, run_guards
+from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, alarm_by, run_guard, run_guards
 from lu_machinery.common import json_depth
 from lu_machinery.common.acp_runtime_lock import process_start_time
 from lu_machinery.common.repo_root import (
@@ -272,19 +272,10 @@ def run_native_hook(mode: str) -> int:
     overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
     previous = signal.signal(signal.SIGALRM, lambda *_: end_agy_denied(overdue))
     try:
-        while True:
-            # Read the timer first: any delay before the next line only makes this check stricter.
-            armed = signal.getitimer(signal.ITIMER_REAL)[0]
-            seconds = _agy_seconds_left(mode)
-            if seconds is None:
-                return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
-            if seconds <= 0.1:
-                end_agy_denied(overdue)
-            # A timer that ends in time stays, such as the one that a re-entry left running. One that was set
-            # here is checked in the next pass: a delay just before it was set has moved its end.
-            if 0 < armed <= seconds:
-                break
-            signal.setitimer(signal.ITIMER_REAL, seconds - 0.1)
+        now, seconds = time.monotonic(), _agy_seconds_left(mode)
+        if seconds is None:
+            return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
+        alarm_by(now + seconds)  # The alarm that a re-entry left running ends in time and stays.
         return _run_native_hook(mode)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -634,6 +625,11 @@ def _agy_guard_pair(command: Callable[[str], str]) -> dict[str, dict]:
     )}
 
 
+def _same_json(left: object, right: object) -> bool:
+    """Compare as JSON text without regard to key order: unlike ``==``, 10 and 10.0 differ."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
 def fold_agy_guards(settings: object) -> None:
     """Move product settings from two processes for each shell command to the combined pair.
 
@@ -647,7 +643,7 @@ def fold_agy_guards(settings: object) -> None:
         (GUARD_NAME, "run_command", GUARD_MODE),
         (PRIMARY_GUARD_NAME, "write_file|edit_file|run_command", PRIMARY_GUARD_MODE),
     )}
-    if all(settings.get(name) == guard for name, guard in separate.items()):
+    if all(_same_json(settings.get(name), guard) for name, guard in separate.items()):
         settings.update(_agy_guard_pair(lambda mode: f"{NATIVE_HOOK_DECLARATION} {mode}"))
 
 
@@ -725,11 +721,8 @@ def provision_workspace_guard(cwd: Path) -> None:
             raise AgyHookConfigError("invalid_json")
         pair = _agy_guard_pair(native_hook_command)
         separate = {GUARD_NAME: guard_registration(), PRIMARY_GUARD_NAME: primary_guard_registration()}
-        # Preserve edited, explicitly disabled or invalid user wiring. As text, 10 and 10.0 differ.
-        generated = all(
-            json.dumps(data.get(name, guard), sort_keys=True) == json.dumps(guard, sort_keys=True)
-            for name, guard in separate.items()
-        )
+        # Preserve edited, explicitly disabled or invalid user wiring.
+        generated = all(_same_json(data.get(name, guard), guard) for name, guard in separate.items())
         missing = {name: guard for name, guard in (pair if generated else separate).items() if name not in data}
         if generated and separate.keys() & data.keys():
             payload = json.dumps({**data, **pair}, indent=2) + "\n"

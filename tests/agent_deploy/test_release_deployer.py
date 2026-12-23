@@ -1075,9 +1075,10 @@ def test_only_the_documented_agy_pair_is_folded():
     again = json.loads(json.dumps(folded))
     fold_agy_guards(again)
     assert again == folded
-    edited = settings(primary_timeout=11)
-    fold_agy_guards(edited)
-    assert edited == settings(primary_timeout=11)
+    for timeout in (11, 10.0):
+        edited = settings(primary_timeout=timeout)
+        fold_agy_guards(edited)
+        assert edited == settings(primary_timeout=timeout)
 
 
 def gate_verdict(gate, root):

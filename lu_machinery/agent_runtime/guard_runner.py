@@ -92,23 +92,40 @@ def _venv_guard(raw: bytes, seconds: float) -> tuple[int, str, str]:
     return result.returncode, result.stdout.decode("utf-8", "replace"), result.stderr.decode("utf-8", "replace")
 
 
+def alarm_by(ends: float) -> None:
+    """Let the alarm ring no later than the monotonic time ``ends``, and never move a running alarm later.
+
+    The timer takes a duration, so a delay just before it is set moves its end. It is therefore read back,
+    between two readings of the clock: a delay between any of them only makes the check stricter.
+    """
+    while True:
+        before, armed, now = time.monotonic(), signal.getitimer(signal.ITIMER_REAL)[0], time.monotonic()
+        if 0 < armed <= ends - now:
+            return
+        if armed:
+            ends = min(ends, before + armed)
+        signal.setitimer(signal.ITIMER_REAL, max(ends - now - 0.01, 0.001))
+        if ends - now <= 0.01:
+            return  # It rings at once.
+
+
 @contextmanager
 def deadline(seconds: float, overdue: Callable[[int, FrameType | None], NoReturn]) -> Iterator[None]:
     """End the process through ``overdue`` after ``seconds``; an enclosing deadline that ends first stays in force."""
+    now = time.monotonic()
     enclosing = signal.getitimer(signal.ITIMER_REAL)[0]
     if 0 < enclosing <= seconds:
         yield
         return
-    ends = time.monotonic() + enclosing
     previous = signal.signal(signal.SIGALRM, overdue)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
+        alarm_by(now + seconds)
         yield
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
         if enclosing:
-            signal.setitimer(signal.ITIMER_REAL, max(ends - time.monotonic(), 0.001))
+            alarm_by(now + enclosing)
 
 
 @contextmanager
