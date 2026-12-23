@@ -1103,7 +1103,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "fleet.html",
         "/fleet",
         "Fleet: agents at work first (plain-English role, project, model, account, running time, optional open-PR title "
-        "and status, and server reporting distinguishing observer-only, fresh, and missing Infra reports), then "
+        "and status, and server reporting distinguishing fresh, stale, and missing Infra reports), then "
         "recently finished dispatches; folded keep/close decisions, Fleet Comms counters, seats, a link to "
         "/model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only reader "
         "for ACP discussions with best-effort secrets-and-paths redaction.",

@@ -1769,7 +1769,7 @@ def _direct_loopback_peer(request: Request) -> bool:
     try:
         if not _is_loopback_ip(ipaddress.ip_address(client_host)):
             return False
-        return url_host == "localhost" or _is_loopback_ip(ipaddress.ip_address(url_host))
+        return url_host == "localhost" or _is_loopback_ip(ipaddress.ip_address(url_host))  # not-a-parameter: loopback's name
     except ValueError:
         return False
 
