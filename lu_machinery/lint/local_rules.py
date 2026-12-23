@@ -22,7 +22,7 @@ LOCAL_RULES = {
 _CONSTANT_NAME = re.compile(r"_*[A-Z][A-Z0-9_]*")
 # Text that every site contains. Only a scope with both is analysed: walking every tree took 20 s.
 _FIELD_READ_TEXT = re.compile(r"\.get\(")
-_HASHED_TEXT = re.compile(r"\bin\s+(?:\{|(?:\w+\.)*_*[A-Z])|\bin\s*\\?$")
+_HASHED_TEXT = re.compile(r"\bin\b(?:.*(?:\{|\b_*[A-Z])|[\s(]*(?:\\|#.*)?$)")
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _CATCHES_TYPE_ERROR = frozenset({"TypeError", "Exception", "BaseException"})
@@ -105,10 +105,11 @@ def unchecked_membership(source: str, filename: str) -> list[tuple[int, int]]:
         reads: set[int] = set()  # assignment targets that receive a field read
         from_field: set[str] = set()
         checked: set[str] = set()
+        checked_here: set[int] = set()  # isinstance(name := data.get("key"), str) checks the name it binds
         # Source order; the stable sort keeps an assignment ahead of its own target.
         for node, shielded in sorted(_own_nodes(scope), key=lambda item: (item[0].lineno, item[0].col_offset)):
             if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-                if node.value is not None and _is_field_read(node.value):
+                if node.value is not None and _is_field_read(node.value) and id(node) not in checked_here:
                     reads.update(id(item) for item in (node.targets if isinstance(node, ast.Assign) else [node.target]))
             elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 checked.discard(node.id)
@@ -116,6 +117,7 @@ def unchecked_membership(source: str, filename: str) -> list[tuple[int, int]]:
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args:
                 if node.func.id in ("isinstance", "type"):
                     checked.add(ast.unparse(node.args[0]))
+                    checked_here.add(id(node.args[0]))
             elif isinstance(node, ast.Compare) and not shielded and isinstance(node.ops[0], (ast.In, ast.NotIn)):
                 value = node.left.value if isinstance(node.left, ast.NamedExpr) else node.left
                 if (

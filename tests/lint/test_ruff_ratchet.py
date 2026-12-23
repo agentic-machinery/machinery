@@ -538,10 +538,15 @@ def test_relative_ruff_bin_resolves_to_absolute_for_other_root(
         ("state = data.get('state')\n    return state in KNOWN and isinstance(state, str)", [7]),
         ("return (state := data.get('state')) in KNOWN or state", [6]),
         ("try:\n        return data.get('state') in KNOWN\n    except ValueError:\n        return None", [7]),
+        # Every spelling the text prefilter must let through.
+        ("return data.get('state') in store.load().ACTIVE", [6]),
+        ("return data.get('state') in ({'a', 'b'})", [6]),
+        ("return (data.get('state') in  # known\n        KNOWN)", [6]),
         # A rebound name loses its earlier check.
         ("s = data.get('a')\n    assert type(s) is str\n    s = data.get('b')\n    return s in KNOWN", [9]),
         ("return isinstance(data.get('state'), str) and data.get('state') in KNOWN", []),
         ("state = data.get('state')\n    if not isinstance(state, str):\n        return None\n    return state in KNOWN", []),
+        ("return isinstance(state := data.get('state'), str) and state in KNOWN", []),
         ("return data.get('state') in ('a', 'b') or data.get('state') in ORDERED", []),
         ("return os.environ.get('MODE') in KNOWN", []),
         ("state = data.get('state')\n    state = str(state)\n    return state in KNOWN", []),
@@ -592,6 +597,13 @@ def test_local_rule_freezes_existing_sites_once_and_then_only_shrinks(
     capsys.readouterr()
     assert ratchet.main([*args, "--write-baseline"]) == 1
     assert "new LU001 in after_landing" in capsys.readouterr().err
+    # The marker cannot be dropped to reopen the freeze for a later change, nor in the same change that adds rows.
+    landed = baseline.read_text(encoding="utf-8")
+    subprocess.run([*git, "checkout", "-q", "--", "lu_machinery/sample.py"], check=True, timeout=30)
+    baseline.write_text(landed.replace('"LU001"\n  ]', "]"), encoding="utf-8")
+    assert ratchet.main(args) == 1
+    assert "local_rules must name LU001" in capsys.readouterr().err
+    add_site("after_landing")
     # Neither rows written by hand nor a removed marker reopen the freeze.
     current, _fatal = ratchet.collect(root, Path(args[-1]))
     write_baseline(baseline, current, ruff_version="0.15.21")
