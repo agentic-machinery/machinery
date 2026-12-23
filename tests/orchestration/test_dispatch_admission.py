@@ -1627,6 +1627,8 @@ def test_limits_need_no_state_directory(tmp_path):
     """Defect class: a caller without a usable state root loses valid limits with the place to keep them."""
     for environ in ({}, {"LU_STATE_ROOT": str(tmp_path / "missing")}):
         assert adm.config_defaults(environ).max_load_per_cpu == 1.0
+    adm.keep_last_good(tmp_path / "batch_state" / "x.last-good.json", b"{}", lambda: True)
+    assert not (tmp_path / "batch_state").exists()  # nor does keeping them create one
 
 
 def test_a_rejected_settings_alert_survives_a_kill_a_failure_and_a_race(tmp_path, monkeypatch):

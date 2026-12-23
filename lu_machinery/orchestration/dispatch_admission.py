@@ -1201,6 +1201,8 @@ def keep_last_good(last_good: Path, raw: bytes | None, still_current: Callable[[
     """
     marker = last_good.with_suffix(".rejected")
     with contextlib.suppress(OSError, ValueError, AdmissionLockTimeout):
+        if not last_good.parent.is_dir():  # reading settings never creates the state directory
+            return
         if (last_good.read_bytes() if last_good.is_file() else None) == raw and not marker.exists():
             return
         with admission_lock(last_good.parent, name=last_good.with_suffix(".lock").name):
