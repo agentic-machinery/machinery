@@ -383,6 +383,7 @@ class Clock:
 
     def setitimer(self, _which, seconds):
         now = self.monotonic()
+        assert not seconds or self.end is None, "a running alarm was set again"  # A pause here can move it later.
         self.end = now + seconds if seconds else None
 
     def signal(self, *_):
@@ -402,10 +403,11 @@ def test_no_delay_moves_the_agy_deadline(monkeypatch, inherited):
 
     monkeypatch.setattr(config, "_run_native_hook", guards)
     monkeypatch.setattr(config, "_agy_seconds_left", lambda mode: 8 - clock.monotonic())
-    finished, limit = 0, inherited or 8
-    places = [delays for count in range(4) for delays in itertools.combinations(range(24), count)]
+    # A pause while the timer is set may use half of the answer margin: one second.
+    finished, limit = 0, inherited or 8 + config.AGY_ANSWER_MARGIN / 2
+    places = [delays for count in range(5) for delays in itertools.combinations(range(12), count)]
     for place in places:
-        for delays in itertools.product((1.3, 3), repeat=len(place)):
+        for delays in itertools.product((0.5, 1.3, 3), repeat=len(place)):
             clock = Clock(dict(zip(place, delays, strict=True)), inherited)
             monkeypatch.setattr(config, "signal", clock)
             monkeypatch.setattr(config, "time", clock)

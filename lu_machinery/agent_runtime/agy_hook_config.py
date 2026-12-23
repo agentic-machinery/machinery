@@ -264,16 +264,14 @@ def _agy_seconds_left(mode: str) -> float | None:
 
 
 def _set_alarm(ends: float) -> None:
-    """Let the alarm ring no later than the monotonic time ``ends``; when that has passed, it rings here.
+    """Let the alarm ring at the monotonic time ``ends``. It is set once and never set again.
 
-    The timer takes a duration, so a delay just before it is set moves its end. It is therefore read back,
-    before the clock: a delay between the two only makes the check stricter.
+    The timer takes a duration, so a delay just before it is set moves its end. Half of the answer margin
+    may go to that. When the reading back cannot show that the end is within it, the hook denies here.
     """
-    while not 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= ends - time.monotonic():
-        left = ends - time.monotonic() - 0.01
-        if left <= 0:
-            signal.raise_signal(signal.SIGALRM)
-        signal.setitimer(signal.ITIMER_REAL, left)
+    signal.setitimer(signal.ITIMER_REAL, max(ends - time.monotonic(), 0.001))
+    if signal.getitimer(signal.ITIMER_REAL)[0] > ends + AGY_ANSWER_MARGIN / 2 - time.monotonic():
+        signal.raise_signal(signal.SIGALRM)
 
 
 def run_native_hook(mode: str) -> int:
