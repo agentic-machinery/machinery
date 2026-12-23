@@ -1547,6 +1547,13 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode)
         placed = placement_decision.server != placement.MAIN  # main's own capacity is then checked below
         gate_fields.update(server=placement_decision.server, placement=placement_decision.to_record())
+    if args.mode == "workspace-write" and not placed and placement_config.push_gates is not None:
+        with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):
+            push_gate = placement_config.push_gates.get(info["key"])
+            gate_refusal = "push_gate_undeclared" if push_gate is None else git.push_gate_refusal(
+                *((worktree, push_gate) if args.cwd else (repo, push_gate, sha)))
+            if gate_refusal:
+                raise RefusalError(RefusalReason.PUSH_GATE, gate_refusal)
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
     options = {key: str(value) for key, value in vars(args).items()
