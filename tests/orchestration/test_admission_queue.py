@@ -245,11 +245,15 @@ def test_a_start_waits_while_both_servers_are_above_the_load_aim(waiting, monkey
     pinned = _submit("pinned", "--server", "peer", brief=b"other", refusal=busy).ticket
     # A reading that goes missing neither ends that wait nor gives its place away.
     unknown = placement.PlacementError("placement_server_ineligible", "peer: load_unknown")
-    for code in ("load_unknown", "reply_lost", "quarantined"):
+    placement.quarantine(queue.tasks_dir(), "peer")  # as a lost reply does
+    for code in ("load_unknown", "reply_lost", "snapshot_stale", "quarantined"):
         silent = placement.PlacementError("placement_server_ineligible", f"peer: {code}")
         assert isinstance(_retry(monkeypatch, pinned, silent, "--server", "peer", brief=b"other"), queue.Queued)
         held = queue._held(pinned)
         assert (held["limits"], held["waits_for"], held["holds_back"]) == ([code], ["load_above_aim"], True)
+    placement.ChargeIndex(placement.state_directory(queue.tasks_dir())).quarantine("peer", "stray")
+    _retry(monkeypatch, pinned, silent, "--server", "peer", brief=b"other")
+    assert not queue._held(pinned)["holds_back"]  # only an operator clears this one, so it is no such wait
     queue.cancel("pinned")
 
     def no_reading():
@@ -716,6 +720,16 @@ def test_a_start_whose_subscription_closes_while_it_waits_for_its_turn_ends(wait
     kept = queue._held(ticket)  # what the process behind the ticket then writes into the final record
     assert (kept["limits"], kept["refusal_reason"], kept["tries"]) == (
         ["subscription"], "subscription_capacity", 1 + (before is not None))
+
+
+def test_a_start_whose_peer_is_silent_leaves_its_turn_to_the_next(waiting, monkeypatch, tmp_path):
+    """Defect class (#2798): main stands idle, because the first in line for a subscription waits for a silent peer."""
+    pinned = _submit("pinned", "--server", "peer", brief=b"1", refusal=_paced(tmp_path)).ticket
+    silent = placement.PlacementError("placement_server_ineligible", "peer: load_unknown")
+    assert _retry(monkeypatch, pinned, silent, "--server", "peer", brief=b"1").again
+    assert isinstance(_submit("on-main", brief=b"2", meter="codex:b"), queue.Submission)
+    assert _retry(monkeypatch, pinned, _paced(tmp_path), "--server", "peer", brief=b"1").again
+    assert _submit("later", brief=b"3", meter="codex:b").ticket["limits"] == ["subscription_pace"]  # its turn again
 
 
 def test_a_start_that_cannot_use_its_turn_leaves_it_to_the_next(waiting, monkeypatch, tmp_path):

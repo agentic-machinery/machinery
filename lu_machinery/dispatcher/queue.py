@@ -64,8 +64,8 @@ _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_h
 # The peer's own state, not a mismatch with the job: the job can run there once this clears.
 _PEER_FOR_NOW = _PEER_FULL | {"pressure_unknown", "load_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch",
                               "quarantined", "queue_order"}
-# The peer gave no usable answer, or is set aside until one of its answers clears that. A start that waits, waits on.
-_PEER_SILENT = frozenset({"load_unknown", "reply_lost", "quarantined"})
+# The peer gave no usable answer, or it came too late. A start that waits, waits on.
+_PEER_SILENT = frozenset({"load_unknown", "reply_lost", "snapshot_stale"})
 _FREED_BY_JOBS = _HOST_LIMITS | _PEER_FULL
 # Allowance pacing, the last check of all: it runs once the full check admitted the start, and names no limit.
 _PACING = "allowance"
@@ -369,6 +369,14 @@ def _host_full(exc: BaseException) -> bool:
     return limits == [_PACE] or (bool(_HOST_LIMITS.intersection(limits)) and not _HARD_LIMITS.intersection(limits))
 
 
+def _peer_silent(limits: list[str], server: str | None) -> bool:
+    """Whether only the peer's next answer is missing. A lost reply also sets a quarantine, which that answer clears."""
+    if limits == ["quarantined"] and server is not None:  # an operator clears every other kind: no wait for capacity
+        reason = placement.ChargeIndex(placement.state_directory(tasks_dir())).quarantine_reason(server)
+        return reason == "placement_unreachable"
+    return _PEER_SILENT.issuperset(limits)
+
+
 def _bad_settings(exc: BaseException | None) -> bool:
     """Whether a settings file that no last good copy stands in for ended a try. That stops every start and tells nothing about this one."""
     while exc is not None and not isinstance(exc, config_layer.ConfigLayerError):
@@ -611,7 +619,8 @@ class Submission:
         limits = _limits(exc) or [str(reason or bucket)]
         # A start that waits already goes on waiting for its peer's next answer. So does one whose placement found the
         # peer below the aim and whose last look did not; a new one pinned to a silent peer is refused.
-        silent = _PEER_SILENT.issuperset(limits) and (self.ticket is not None or (self.decides and limits == ["load_unknown"]))
+        silent = (_peer_silent(limits, self.ticket["server"]) if self.ticket is not None
+                  else self.decides and limits == ["load_unknown"])
         full = _host_full(exc)
         if self.ticket is None and (self.request is None or self.at_once or not (full or silent)):
             return False
@@ -621,7 +630,7 @@ class Submission:
         turn_lost = bool(before.get("for_turn")) and "subscription" in limits and not full
         if hold is not None:
             known.discard(_PACING)  # the reservation is made, so pacing admitted it
-        seen = set(_limits(exc)) - {"queue_order", "release_pause"} - _PEER_SILENT
+        seen = set(_limits(exc)) - {"queue_order", "release_pause", *(limits if silent else ())}
         if not _limits(exc) and reason is store.RefusalReason.SUBSCRIPTION_CAPACITY:
             seen = {_PACING}
         if seen and (full or self.decides):
@@ -636,7 +645,9 @@ class Submission:
                            or _bad_settings(exc))
         holds_back = (full or (learned_nothing and bool(waits_for))) and _FREED_BY_JOBS.issuperset(waits_for)
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
-        holds_turn = waits_for == [_PACE] and (limits == [_PACE] or (learned_nothing and bool(before.get("holds_turn"))))
+        # Nor could a start whose peer is silent, for as long as that lasts.
+        holds_turn = waits_for == [_PACE] and (
+            limits == [_PACE] or (learned_nothing and not silent and bool(before.get("holds_turn"))))
         if self.ticket is None:
             try:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,

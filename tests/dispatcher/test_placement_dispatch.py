@@ -2017,19 +2017,17 @@ def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(worl
 
 
 def _outlast_the_reading(monkeypatch):
-    """The admission lock, the task-record scan and the slot's own checks take longer than a load reading is valid."""
-    reserve_slot = placement.reserve_slot
+    """The locks, the task-record scan and the write of the hold take longer than a load reading is valid."""
+    write, clock = store._write, time.monotonic
 
     def slow(*args, **kwargs):
-        now = time.monotonic()
-        with monkeypatch.context() as later:
-            later.setattr(host_admission.time, "monotonic", lambda: now + 31.0)
-            return reserve_slot(*args, **kwargs)
+        write(*args, **kwargs)
+        monkeypatch.setattr(host_admission.time, "monotonic", lambda: clock() + 31.0)
 
-    monkeypatch.setattr(placement, "reserve_slot", slow)
+    monkeypatch.setattr(store, "_write", slow)
 
 
-@pytest.mark.parametrize("report", [3.0, None, "lost", "too old"])
+@pytest.mark.parametrize("report", [3.0, None, "lost", "lost, then a stray run", "too old"])
 def test_a_peers_load_is_judged_right_before_the_start_is_reserved(world, monkeypatch, report):
     """Defect class: the checks outlast the load reading, so a start is reserved on an old one or is dropped (#2798)."""
     world.enable(weight="normal")
@@ -2046,7 +2044,7 @@ def test_a_peers_load_is_judged_right_before_the_start_is_reserved(world, monkey
         if report == "too old":
             _outlast_the_reading(monkeypatch)
         else:
-            monkeypatch.setattr(world.hands, "hello", lost_hello if report == "lost" else
+            monkeypatch.setattr(world.hands, "hello", lost_hello if str(report).startswith("lost") else
                                 lambda: {**good_hello(), "load_per_cpu": report})
 
     with monkeypatch.context() as first:
@@ -2056,7 +2054,7 @@ def test_a_peers_load_is_judged_right_before_the_start_is_reserved(world, monkey
     [ticket] = queue.tickets()
     assert ticket["limits"] == ["load_above_aim" if report == 3.0 else "load_unknown"]
     assert store.read(TASK, missing_ok=True) is None and world.index.count(PEER) == 0
-    if report != "lost":
+    if not str(report).startswith("lost"):
         return
 
     def next_try():
@@ -2070,6 +2068,11 @@ def test_a_peers_load_is_judged_right_before_the_start_is_reserved(world, monkey
     assert code == os.EX_TEMPFAIL and queue.tickets()[0]["limits"] == ["reply_lost"], output.err
     assert world.index.quarantined(PEER)
     monkeypatch.setattr(world.hands, "hello", good_hello)
+    if report != "lost":
+        world.index.quarantine(PEER, "stray")
+        code, output = next_try()  # only an operator clears that one, so the wait ends
+        assert code == 2 and f"{PEER}: quarantined" in output.err, output.err
+        return
     code, output = next_try()
     assert code == 0 and store.read(TASK)["run_nonce"] == ticket["run_nonce"], output.err
 

@@ -103,8 +103,9 @@ gets no new start (`load_above_aim`), and neither does one that does not report 
 [waits](#starts-that-wait-for-capacity) for whichever server falls below it first. Main reads
 the peer's load once more right before it reserves the start, and a start that no longer fits
 waits in the queue. A start that waits for one peer goes on waiting while that peer's load is
-unknown, its reply is lost (`reply_lost`) or it is quarantined; a new one pinned to such a peer is
-refused. A peer that cannot be reached ends the wait (`placement_unreachable`). Running work is never stopped.
+unknown or its reply is lost (`reply_lost`, and the quarantine that sets); a new one pinned to such
+a peer is refused. A peer that cannot be reached, or whose quarantine needs an operator, ends the
+wait. Running work is never stopped.
 `--force-admission "<reason>"` lets one start pass the aim on either server; the reason is in
 the task record under `admission.force_reason`, with `admission.forced` true when the start
 needed it (`placement.overridden` names the peer's load refusal). The load counts everything on

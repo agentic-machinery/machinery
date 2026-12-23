@@ -1329,21 +1329,24 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     path = store.record_path(task_id)
 
                     def publish_placed(hold=hold, admission=current) -> None:
-                        """Judge the reading's age here: every lock and scan that could outlast it is behind."""
-                        overridden = placement_decision.overridden
-                        if (peer is not None and overridden is None
-                                and time.monotonic() - peer.taken_at > placement_config.settings.snapshot_max_age_s):
-                            overridden = "load_unknown"
-                            if force_reason is None:
-                                raise placement.PlacementError(
-                                    "placement_server_ineligible", f"{peer.server}: {overridden}")
-                        if overridden is not None:
+                        """Write the hold, then judge the reading's age: nothing that could outlast it comes after."""
+                        def name_override(refusal: str) -> None:
                             # Main's own check admitted it; the override passed the peer's load.
-                            hold["placement"]["overridden"] = overridden
+                            hold["placement"]["overridden"] = refusal
                             hold["admission"].update(
                                 admitted=False, forced=True, limits_hit=[*admission.limits_hit, "load"],
-                                failures=[*admission.failures, f"{placement_decision.server}: {overridden}"])
+                                failures=[*admission.failures, f"{placement_decision.server}: {refusal}"])
+
+                        if placement_decision.overridden is not None:
+                            name_override(placement_decision.overridden)
                         store._write(path, hold, exclusive=True)
+                        if (peer is None or placement_decision.overridden is not None
+                                or time.monotonic() - peer.taken_at <= placement_config.settings.snapshot_max_age_s):
+                            return
+                        if force_reason is None:  # the charge and this unused hold are removed on the way out
+                            raise placement.PlacementError("placement_server_ineligible", f"{peer.server}: load_unknown")
+                        name_override("load_unknown")
+                        store._write(path, hold)
 
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:
