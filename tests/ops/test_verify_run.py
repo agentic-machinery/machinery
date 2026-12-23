@@ -70,6 +70,99 @@ def _contract(pattern: str, match: str) -> RouteContract:
     )
 
 
+@pytest.mark.timeout(600)
+def test_tmp_probe_chrome_cold_start() -> None:
+    """TEMPORARY probe for #3324, removed before review."""
+    import glob
+
+    files = [f for f in glob.glob("/opt/google/chrome/**", recursive=True) if os.path.isfile(f)]
+
+    def resident() -> str:
+        out = subprocess.run(["fincore", "-b", "-n", "-o", "RES,SIZE", "/opt/google/chrome/chrome"], capture_output=True, text=True, check=False)
+        return out.stdout.strip() or out.stderr.strip()
+
+    def evict() -> None:
+        for f in files:
+            fd = os.open(f, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+
+    def pressure() -> dict[str, float]:
+        out = {}
+        for kind in ("io", "cpu"):
+            text = Path(f"/proc/pressure/{kind}").read_text(encoding="utf-8")
+            out[kind] = int(text.splitlines()[0].rsplit("total=", 1)[1]) / 1e6
+        return out
+
+    def stacks(pgid: int) -> list[str]:
+        seen = []
+        for stat in glob.glob("/proc/[0-9]*/task/[0-9]*/stat"):
+            try:
+                head, tail = Path(stat).read_text(encoding="utf-8").rsplit(")", 1)
+                fields = tail.split()
+                if int(fields[2]) == pgid and (fields[0] in "DR" or stat.split("/")[2] == stat.split("/")[4]):
+                    wchan = Path(stat).with_name("wchan").read_text(encoding="utf-8")
+                    seen.append(f"{head.split('(', 1)[1]}:{fields[0]}:{wchan}")
+            except OSError:
+                continue
+        return seen[:25]
+
+    spec, budgets = (lambda m: (m[0][0], m[1]))(verify_pages.parse_manifest(_load_fixture_manifest()))
+    rounds = []
+
+    def one(label: str) -> None:
+        row: dict[str, Any] = {"label": label, "resident": resident()}
+        before = pressure()
+        stop = threading.Event()
+        browser = verify_pages.ChromeCdpAdapter(deadline=time.monotonic() + 60)
+        real_read = browser._read_devtools_url
+        began = time.monotonic()
+        samples: list[Any] = []
+
+        def timed_read(deadline: float) -> str:
+            url = real_read(deadline)
+            row["announce_s"] = round(time.monotonic() - began, 3)
+            return url
+
+        def sample() -> None:
+            while not stop.wait(2.0):
+                proc = browser._proc
+                if proc is not None and len(samples) < 4:
+                    samples.append((round(time.monotonic() - began, 1), stacks(proc.pid)))
+
+        browser._read_devtools_url = timed_read  # type: ignore[method-assign]
+        watcher = threading.Thread(target=sample, daemon=True)
+        watcher.start()
+        try:
+            with _HomeFixtureServer() as server, browser:
+                row["handshake_s"] = round(time.monotonic() - began, 3)
+                assert budgets is not None
+                obs = browser.observe_page(server.base_url, spec, budgets=budgets, deadline=time.monotonic() + 30)
+                row["page_s"] = round(obs.elapsed_s, 3)
+                row["page_error"] = obs.error_code
+                row["settled"] = obs.initial_settled
+        except verify_pages.PageVerifyError as exc:
+            row["error"] = f"{exc.reason_code}: {exc.detail}"
+        stop.set()
+        watcher.join()
+        row["total_s"] = round(time.monotonic() - began, 3)
+        after = pressure()
+        row["pressure_s"] = {k: round(after[k] - before[k], 2) for k in after}
+        row["samples"] = samples
+        rounds.append(row)
+
+    one("natural")
+    one("warm")
+    for n in range(int(os.environ.get("PROBE_EVICT", "4"))):
+        evict()
+        one(f"evicted-{n}")
+    for n in range(6):
+        one(f"warm-{n}")
+    pytest.fail("PROBE " + "\n".join(json.dumps(r) for r in rounds))
+
+
 def test_healthy_slow_route_passes_below_cap_and_above_cap_fails() -> None:
     """Defect class: a healthy route slower than the per-probe budget fails the gate."""
     release = threading.Event()
@@ -656,7 +749,7 @@ def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostic
         assert "verify" in server.probe_headers
 
     stdout_text = capsys.readouterr().out
-    assert code == 0
+    assert code == 0, stdout_text
     receipt = json.loads(stdout_text)
     assert receipt == json.loads(receipt_path.read_text(encoding="utf-8"))
     assert receipt["schema_version"] == "verify-run.v1"
