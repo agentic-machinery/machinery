@@ -28,6 +28,10 @@ defaults. An interrupted read is then retried within its transfer budget. A live
 answers these requests however long a call takes, so a long call is not cut. An upload keeps
 its own timeout as the bound, because its data can delay the answers on a slow link.
 
+A worker on a bound AGY account needs more: no part of the `LU_PLACEMENT_SETTINGS` path,
+parent directories included, may be a symbolic link. Otherwise its launch fails with
+`placement_settings_invalid`. Set the variable to the resolved path.
+
 Main checks each running placed worker again and again, and each check is a new Python process
 on the peer. The peer's Python therefore needs compiled bytecode for its standard library: an
 installation without it, in a directory the worker's user cannot write, compiles the same
