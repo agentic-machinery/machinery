@@ -1984,7 +1984,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
                 on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
-        if "placement" in hold:
+        if placed:
             gate_fields["placement"] = hold["placement"]  # with a load refusal that only the last reading showed
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
