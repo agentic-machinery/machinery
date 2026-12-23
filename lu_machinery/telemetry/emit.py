@@ -375,6 +375,10 @@ def _field_ok(name: str, value: object) -> bool:
     if name in {"delivery_prs", "opened_prs"}:  # a task that opened no PR records an empty ``opened_prs``
         return (isinstance(value, list) and (name == "opened_prs" or bool(value)) and len(value) <= MAX_GROUP_LINKS
                 and len(set(value)) == len(value) and all(_int_in(item, 1, 2**31 - 1) for item in value))
+    if name == "delivery_merges":
+        return (isinstance(value, list) and 1 <= len(value) <= MAX_GROUP_LINKS
+                and all(_link_ok(item, _DELIVERY_MERGE_KEYS) for item in value)
+                and len({item["pr"] for item in value}) == len(value))
     if name in {"timeline_state", "ci_state"}:
         return isinstance(value, str) and value in LANDING_STATES
     if name == "queue_stays":
@@ -475,6 +479,7 @@ ATTRIBUTIONS = frozenset({"pr", "candidate_only"})
 PR_SOURCES = frozenset({"dispatched", "merged_delivery", "opened"})
 RECEIPT_STATES = frozenset({"recorded", "missing", "mismatch", "oversize"})
 _RECEIPT_KEYS = frozenset({"pr", "head_sha"})
+_DELIVERY_MERGE_KEYS = frozenset({"pr", "merged_at"})
 _SPAN_LINK_KEYS = frozenset({"trace_id", "span_id", "pr", "head_sha"})
 # recorded: read in full; missing: not read (a failed or refused read); oversize: more than MAX_GROUP_LINKS items.
 LANDING_STATES = frozenset({"recorded", "missing", "oversize"})
@@ -539,7 +544,7 @@ def _claude_request_fields(record: Mapping[str, Any]) -> dict[str, Any]:
 # ``invalid_fields`` stays last.
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
-                        "delivery_prs", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
+                        "delivery_prs", "delivery_merges", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
                         "settle_cause", "timeout_code", "codex_exec_rejection_reasons", "review_author_span_id",
                         *CLAUDE_REQUEST_FIELDS, *REFUSAL_FIELDS, "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
@@ -623,6 +628,10 @@ def validate_event(event: object) -> str | None:
             return f"bad_{name}"  # null only for this event type's optional members
     if (event.get("binding") == "unbound") != (event.get("binding_reason") is not None):
         return "bad_binding_reason"  # an unbound event says why; a bound one gives no reason
+    if (merges := event.get("delivery_merges")) and not {item["pr"] for item in merges}.issubset(
+        event.get("delivery_prs") or ()
+    ):
+        return "bad_delivery_merges"
     return None
 
 
@@ -717,7 +726,7 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
     redacted = ({"parent_task_id", "parent_run_nonce", *(("trace_id",) if inherited_linkage(record) else ())}
                 if event["visibility"] == PUBLIC else set())
     for name in _OPTIONAL_FIELDS[:-1]:
-        if name in CLAUDE_REQUEST_FIELDS or name in REFUSAL_FIELDS:
+        if name in CLAUDE_REQUEST_FIELDS or name in REFUSAL_FIELDS or name == "delivery_merges":
             continue
         if name in redacted:
             event[name] = None
@@ -755,6 +764,8 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
         event[name] = value
         if name == "pr" and value is None:
             event["pr_source"] = None
+    if event.get("delivery_prs") and (merges := _delivery_merges(record)):
+        event["delivery_merges"] = merges
     if invalid:
         event["invalid_fields"] = invalid
     if (diagnostic := refusal_diagnostic(record)) is not None:
@@ -850,6 +861,21 @@ def _delivery_numbers(value: object, repo: object, repos: Mapping[str, Any] | No
             return value
         numbers.append(int(number))
     return sorted(set(numbers))
+
+
+def _delivery_merges(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Keep verified timestamps for delivery refs already validated against this repository."""
+    times = record.get("delivery_pr_merged_at")
+    if not isinstance(times, Mapping):
+        return []
+    merges = {}
+    for ref in record["delivery_prs"]:
+        if not isinstance(ref, str) or not isinstance(raw := times.get(ref), str):
+            continue
+        at = raw.removesuffix("Z") + "+00:00" if raw.endswith("Z") else raw
+        if _utc_ts(at):
+            merges[int(ref.rpartition("#")[2])] = at
+    return [{"pr": pr, "merged_at": merges[pr]} for pr in sorted(merges)]
 
 
 def _blocks(size: int, limits: EventLogLimits) -> int:
