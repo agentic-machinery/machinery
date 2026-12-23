@@ -1193,13 +1193,38 @@ def test_a_shared_budget_answer_never_reserves_a_slot_while_monitor_is_unreadabl
     spec = SimpleNamespace(
         mode="workspace-write", agent="codex", model="gpt-6.2-sol", claude_account=None, codex_account="sub",
     )
-    first = host_admission.check(spec.mode, dry_run=True, disk_guard=False, spec=spec)
+    first = host_admission.check(spec.mode, dry_run=False, disk_guard=False, spec=spec)
     assert first.admitted
     with (
         pytest.raises(host_admission.Refused, match="credits_unreadable"),
         host_admission.reserve("shared-answer", spec.mode, first, agent="codex", disk_guard=lambda: False, spec=spec),
     ):
         pass
+
+
+@pytest.mark.parametrize("now_closed", [False, True])
+def test_the_first_check_refuses_or_previews_only_on_monitors_current_answer(tmp_path, probe, monkeypatch, now_closed):
+    """Defect class (#3334): a start is refused on a shared closure that Monitor has lifted, or a dry run reports a
+    verdict of the shared answer. Nothing checks either again."""
+    tasks = tmp_path / "tasks"
+    stamp = datetime.now(UTC).isoformat()
+
+    def answer(closed):
+        return {"generated_at": stamp, "pools": {"grok": {"pool": "grok", "conserve": closed, "target_reason": "plan"}}}
+
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: answer(now_closed))
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(adm, "load_thresholds", lambda: _LIMITS)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    spec = SimpleNamespace(mode="read-only", agent="cursor", model=None, claude_account=None, codex_account=None)
+    # A start: the shared answer is a closure. A dry run: it is the opposite of Monitor's.
+    for dry_run, shared_closed in ((False, True), (True, not now_closed)):
+        monkeypatch.setattr(pool_selector, "shared_budget", lambda closed=shared_closed: answer(closed))
+        if now_closed:
+            with pytest.raises(host_admission.Refused, match="subscription_meter_defer=conserve"):
+                host_admission.check(spec.mode, dry_run=dry_run, disk_guard=False, spec=spec)
+        else:
+            assert host_admission.check(spec.mode, dry_run=dry_run, disk_guard=False, spec=spec).admitted
 
 
 def test_spend_down_admission_admits_fresh_positive_credits_and_fails_closed_on_exhausted_unreadable_or_rate_limited(

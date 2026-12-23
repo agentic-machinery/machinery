@@ -278,8 +278,9 @@ def shared_budget() -> dict:
 
     A start that waits for capacity runs dispatch again after each interval. Its account choice, its first check
     and its advisory records use this, so the processes of one server share one answer; the file's time dates it.
-    Never decide a launch by it: Monitor may have failed since. The check that reserves the slot
-    (``host_admission.reserve``) and the usage caps (``model_pause``, ``credit_lane``) ask Monitor themselves.
+    Never let it decide alone: a pool may have closed or opened, or Monitor failed, since. A refusal of the first
+    check, the reservation (``host_admission``), the closure of an AGY account's pool (``admission``) and the
+    usage caps (``model_pause``, ``credit_lane``) ask Monitor themselves.
     """
     from lu_machinery.dispatcher.git import lock_until
 

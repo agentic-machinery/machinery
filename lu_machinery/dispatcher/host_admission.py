@@ -124,7 +124,7 @@ def _monitor_json(read) -> tuple[Mapping | None, str | None]:
 def _meter_budget(spec, *, placed=False, shared=False):
     """Read the routing budget outside the admission lock for a metered worker.
 
-    ``shared`` takes the short-lived answer dispatch processes share: for the first check only, never to reserve.
+    ``shared`` takes the short-lived answer dispatch processes share, for a verdict that is checked again.
 
     A local read-only worker reads it only on a ``READ_ONLY_CONSERVE_METERS`` meter, whose pool's
     drain-plan closure holds it (#2439).
@@ -308,24 +308,28 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
 
 
 def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False):
-    """The first check: it can only refuse early. ``reserve`` decides again, on Monitor's own answer."""
+    """The first check. ``reserve`` decides an admitted start again, on Monitor's own answer.
+
+    Nothing checks a refusal or a dry run again, so neither rests on the answer dispatch processes share.
+    """
+    shared = not dry_run
     try:
-        meter, budget, budget_error = _meter_budget(spec, placed=placed, shared=True)
+        meter, budget, budget_error = _meter_budget(spec, placed=placed, shared=shared)
         resolved_agent = spec.agent if spec is not None else None
         resolved_model = (
             _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None
         )
+        gates = {"disk_guard": disk_guard, "orchestrator": orchestrator is not None, "agent": resolved_agent,
+                 "model": resolved_model, "placed": placed}
         decision = evaluate(
-            mode, sweep=not dry_run, disk_guard=disk_guard,
-            meter=meter, budget=budget, budget_error=budget_error,
-            orchestrator=orchestrator is not None,
-            agent=resolved_agent,
-            model=resolved_model,
-            placed=placed,
+            mode, sweep=not dry_run, meter=meter, budget=budget, budget_error=budget_error,
             # A dry run is report-only: it records no peaks or shadow state (#2311).
-            record_shadow=not dry_run,
-            update_write_limit=not dry_run,
+            record_shadow=not dry_run, update_write_limit=not dry_run, **gates,
         )
+        if shared and decision.meter_refused:
+            meter, budget, budget_error = _meter_budget(spec, placed=placed)
+            decision = evaluate(mode, sweep=False, meter=meter, budget=budget, budget_error=budget_error,
+                                record_shadow=False, **gates)
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
