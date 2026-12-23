@@ -155,11 +155,35 @@ def test_tmp_probe_chrome_cold_start() -> None:
 
     one("natural")
     one("warm")
-    for n in range(int(os.environ.get("PROBE_EVICT", "4"))):
-        evict()
-        one(f"evicted-{n}")
-    for n in range(6):
-        one(f"warm-{n}")
+    if os.environ.get("PROBE_EVICT") != "0":
+        done = threading.Event()
+        scratch = Path(os.environ.get("TMPDIR", "/tmp"))
+
+        def writer(n: int) -> None:
+            block = os.urandom(1 << 20)
+            path = scratch / f"probe-io-{n}"
+            while not done.is_set():
+                with path.open("wb") as handle:
+                    for _ in range(256):
+                        if done.is_set():
+                            break
+                        handle.write(block)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            path.unlink(missing_ok=True)
+
+        writers = [threading.Thread(target=writer, args=(n,), daemon=True) for n in range(6)]
+        for item in writers:
+            item.start()
+        try:
+            for n in range(5):
+                evict()
+                one(f"evicted-busy-disk-{n}")
+                one(f"warm-busy-disk-{n}")
+        finally:
+            done.set()
+            for item in writers:
+                item.join()
     pytest.fail("PROBE " + "\n".join(json.dumps(r) for r in rounds))
 
 
