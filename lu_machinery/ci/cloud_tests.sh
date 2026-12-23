@@ -172,7 +172,7 @@ run_tests() {
     --rootdir="$PWD" -o addopts= "${limits[@]}" -o faulthandler_timeout=0 \
     -W ignore::DeprecationWarning -q --tb=short --junitxml="$work/pytest.xml" "${files[@]}" || code=$?
   "$venv/bin/python" -I - "$commit" "$shard" "$shards" "$code" "$((SECONDS - started))" "$work/files" \
-    "$work/pytest.xml" "$local_bin/bwrap" > "$RUNNER_TEMP/result.json" <<'PY'
+    "$work/pytest.xml" "$local_bin/bwrap" "$@" > "$RUNNER_TEMP/result.json" <<'PY'
 import collections
 import json
 import pathlib
@@ -182,7 +182,7 @@ import sys
 from lu_machinery.ci import pg_skip_guard
 from lu_machinery.ci.junit_results import parse_junit
 
-commit, shard, shards, code, seconds, files, junit, bwrap = sys.argv[1:]
+commit, shard, shards, code, seconds, files, junit, bwrap, *paths = sys.argv[1:]
 results = parse_junit([pathlib.Path(junit)])
 files = pathlib.Path(files).read_text().splitlines()
 bad = [(r.node_id, r.outcome, r.message) for r in results if r.outcome in ("failed", "error")]
@@ -197,7 +197,7 @@ skips = pg_skip_guard.check(results, pg_skip_guard.postgres_test_files(pathlib.P
 bad = [*silent, *(("Postgres tests", "error", problem) for problem in skips), *bad]
 tools = [["git", "--version"], [bwrap, "--version"], ["psql", "--version"], [sys.executable, "--version"]]
 print(json.dumps({
-    "commit": commit, "shard": int(shard), "shards": int(shards), "exit": int(code) or int(bool(bad)), "test_seconds": int(seconds),
+    "commit": commit, "shard": int(shard), "shards": int(shards), "paths": paths, "exit": int(code) or int(bool(bad)), "test_seconds": int(seconds),
     "files": len(files), "counts": collections.Counter(r.outcome for r in results),
     "failures": [{"test": test, "outcome": outcome, "reason": " ".join(reason.split())[:240 if len(bad) > 20 else 1200]}
                  for test, outcome, reason in bad[:150]],

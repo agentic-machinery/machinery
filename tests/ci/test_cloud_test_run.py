@@ -10,6 +10,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +18,7 @@ from lu_machinery.ci import cloud_test_run as run
 from lu_machinery.common.repo_root import machinery_path
 
 COMMIT = "a" * 40
-RESULT = {"commit": COMMIT, "shard": 1, "shards": 1, "exit": 1, "test_seconds": 7, "seconds": 60, "files": 1,
+RESULT = {"commit": COMMIT, "shard": 1, "shards": 1, "paths": ["tests/a.py"], "exit": 1, "test_seconds": 7, "seconds": 60, "files": 1,
           "counts": {"passed": 2, "failed": 1},
           "failures": [{"test": "tests/a.py::test_b", "outcome": "failed", "reason": "assert 0"}]}
 
@@ -116,11 +117,32 @@ def test_damaged_result_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     assert results["good"] == RESULT and "cannot be read" in results["bad"]["error"]
 
 
-def test_wait_ends_at_the_time_limit() -> None:
-    """Defect class: a full minute's sleep carries the run past the limit it was given."""
-    began = time.monotonic()
-    assert "time limit" in run.collect(["s"], deadline=began + 0.1, read=lambda sessions: {})["s"]["error"]
-    assert time.monotonic() - began < 10
+@pytest.mark.parametrize(("reading", "reads"), [(0, [60, 90, 90]), (50, [60, 110])])
+def test_last_read_starts_at_the_time_limit(monkeypatch: pytest.MonkeyPatch, reading: int, reads: list[int]) -> None:
+    """Defect class: a full sleep passes the limit, or a slow read uses up the time and a finished result is missed."""
+    clock, seen = [0], []
+    monkeypatch.setattr(run, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+
+    def read(sessions: list[str]) -> dict[str, str]:
+        seen.append(clock[0])
+        clock[0] += reading
+        return {"s": _log(RESULT)} if len(seen) == len(reads) else {}
+
+    assert run.collect(["s"], deadline=90, read=read) == {"s": RESULT} and seen == reads
+
+
+@pytest.mark.parametrize("ran", [{"commit": "b" * 40}, {"shard": 2}, {"shards": 9}, {"paths": []}])
+def test_result_of_other_tests_is_not_a_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ran: dict) -> None:
+    """Defect class: the session's model mistypes the command and one shard counts twice while another never ran."""
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
+    monkeypatch.setattr(run, "managed_policy", lambda env: None)
+    monkeypatch.setattr(run, "start_session", lambda prompt, name, cwd: "session_x")
+    monkeypatch.setattr(run, "read_logs", lambda sessions: {"session_x": _log({**RESULT, "exit": 0, **ran})})
+    monkeypatch.setattr(run, "POLL_S", 0)
+    out = tmp_path / "result.json"
+    assert run.main(["--branch", "topic", "--out", str(out), "tests/a.py"]) == 3
+    assert "other tests" in json.loads(out.read_text())["shards"][0]["error"]
 
 
 def test_time_limit_is_not_a_pass() -> None:
@@ -154,7 +176,7 @@ def test_only_the_default_login_folder_is_dropped(tmp_path: Path, monkeypatch: p
 def test_local_files_are_never_uploaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: the CLI sends the local repository, with unpublished work, when it cannot clone from GitHub.
 
-    Its settings files replace inherited variables, so the switch must also be on the command line."""
+    Its settings files replace inherited variables, and can choose an environment with secrets, so none is loaded."""
     tool = tmp_path / "bin" / "claude"
     tool.parent.mkdir()
     tool.write_text(f"#!/bin/sh\n{{ env; echo \"$@\"; }} > {tmp_path}/seen\necho https://claude.ai/code/session_1\n")
@@ -166,6 +188,7 @@ def test_local_files_are_never_uploaded(tmp_path: Path, monkeypatch: pytest.Monk
     seen = (tmp_path / "seen").read_text().splitlines()
     assert {"CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1", "DISABLE_GROWTHBOOK=1"} <= set(seen)
     assert "CCR_FORCE_BUNDLE=" in seen
+    assert "--setting-sources  --settings" in seen[-1]
     assert json.loads(seen[-1].partition("--settings ")[2]) == {"env": {
         "CLAUDE_CODE_DISABLE_FEATURE_FLAGS": "1", "DISABLE_GROWTHBOOK": "1", "CCR_FORCE_BUNDLE": ""}}
 
@@ -203,7 +226,7 @@ def test_shards_that_started_are_reported_when_another_did_not(
             raise run.CloudRunError("refused")
         return f"session_{name[-3]}"
 
-    passed = {**RESULT, "exit": 0, "failures": [], "counts": {"passed": 2}}
+    passed = {**RESULT, "paths": [], "shards": 3, "exit": 0, "failures": [], "counts": {"passed": 2}}
     monkeypatch.setattr(run, "FULL_SUITE_SHARDS", 3)
     monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
     monkeypatch.setattr(run, "managed_policy", lambda env: None)

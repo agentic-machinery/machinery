@@ -34,6 +34,8 @@ switch it on again, so the command refuses to start on a machine that has any. T
 reads the branch from GitHub with every credential switched off, and refuses a repository that
 does not answer. Never work around that refusal: a private repository does not go to the cloud.
 A session gets no address, credential or network path to our services, and must not be given one.
+The command ignores a cloud environment chosen with `/remote-env` and uses the account's default
+one. Keep that default as Anthropic creates it: no variables, no secrets, no extra domains.
 
 ## How it works
 

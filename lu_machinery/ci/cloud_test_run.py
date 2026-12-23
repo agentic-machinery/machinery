@@ -114,12 +114,14 @@ def cli_environment(environ: Mapping[str, str]) -> dict[str, str]:
 def start_session(prompt: str, name: str, *, cwd: Path) -> str:
     """Start one cloud session and return its ID. ``claude --cloud`` works only on a terminal, so give it one.
 
-    ``--settings`` carries NO_UPLOAD as well, because the settings files replace inherited variables. Only managed
-    settings rank higher, and ``main`` refuses to start where there are any."""
+    No user, project or local settings file is loaded: one could undo NO_UPLOAD, or choose a cloud environment that
+    holds variables, secrets or routes of ours. Only managed settings would still apply, and ``main`` refuses to
+    start where there are any."""
     controller, terminal = pty.openpty()
     termios.tcsetwinsize(terminal, (50, 200))
     process = subprocess.Popen(
-        ["claude", "--cloud", prompt, "--model", MODEL, "--name", name, "--settings", json.dumps({"env": NO_UPLOAD})],
+        ["claude", "--cloud", prompt, "--model", MODEL, "--name", name,
+         "--setting-sources", "", "--settings", json.dumps({"env": NO_UPLOAD})],
         cwd=cwd, env=cli_environment(os.environ) | NO_UPLOAD, stdin=terminal, stdout=terminal, stderr=terminal, start_new_session=True,
     )
     os.close(terminal)
@@ -183,6 +185,13 @@ def join_parts(parts: Mapping[int, str], total: int) -> dict | None:
     return result
 
 
+def checked(result: dict, asked: Mapping[str, object]) -> dict:
+    """The session's model types the command, so a result counts only for the tests that were asked for."""
+    if "error" in result or all(result.get(key) == value for key, value in asked.items()):
+        return result
+    return {"error": "the session ran other tests than it was asked to"}
+
+
 def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict]:
     """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
     read starts at the deadline."""
@@ -190,15 +199,13 @@ def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict
     totals = dict.fromkeys(sessions, 0)
     results: dict[str, dict] = {}
     while waiting := [session for session in sessions if session not in results]:
-        if time.monotonic() >= deadline:
-            results |= {session: {"error": "no result before the time limit"} for session in waiting}
-            break
+        last = time.monotonic() >= deadline
         time.sleep(max(0, min(POLL_S, deadline - time.monotonic())))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         try:
             logs = read(waiting)
         except (subprocess.TimeoutExpired, ValueError, RecursionError) as exc:
-            print(f"reading the logs failed ({type(exc).__name__}); trying again", file=sys.stderr)
-            continue
+            print(f"reading the logs failed ({type(exc).__name__}))", file=sys.stderr)
+            logs = {}
         for session in waiting:
             log = logs.get(session, "")
             for number, total, text in PART.findall(log):
@@ -209,6 +216,8 @@ def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict
                 print(f"{len(results)}/{len(sessions)} done: {summary(result)}", flush=True)
             elif ENDED.search(log):
                 results[session] = {"error": "the session ended without a complete result"}
+            elif last:
+                results[session] = {"error": "no result before the time limit"}
     return results
 
 
@@ -262,7 +271,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     sessions = [shard["session"] for shard in runs if "session" in shard]
     results = collect(sessions, deadline=started + args.timeout_minutes * 60, read=read_logs)
-    runs = [shard | results.get(shard.get("session", ""), {}) for shard in runs]
+    asked = {"commit": commit, "shards": shards, "paths": paths}
+    runs = [shard | checked(results[shard["session"]], {**asked, "shard": shard["shard"]}) if "session" in shard else shard
+            for shard in runs]
     counts: Counter[str] = Counter()
     for shard in runs:
         counts.update(shard.get("counts", {}))
