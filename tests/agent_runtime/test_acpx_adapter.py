@@ -2975,6 +2975,7 @@ def test_codex_rejects_unapproved_model_before_binary_probe(tmp_path, monkeypatc
 _LEASE = acpx_module._CLAUDE_ACP_LAUNCHER_COPY_LEASE
 _PACKAGED_LAUNCHER = Path(acpx_module.__file__).resolve().parents[1] / "claude_acp_exec.sh"
 _UNIX_CHKPWD = Path("/usr/sbin/unix_chkpwd")
+_OTHER_GIDS = sorted(set(os.getgroups()) - {os.getgid(), os.getegid()})
 
 
 @pytest.fixture
@@ -3121,14 +3122,26 @@ def test_r75_launcher_lease_survives_fork_exec_and_parent_exit(leased_copies, tm
 
 
 @pytest.mark.skipif(
-    not _UNIX_CHKPWD.exists() or not _UNIX_CHKPWD.stat().st_mode & stat.S_ISGID or os.geteuid() == 0,
-    reason="needs the setgid unix_chkpwd helper and a non-root caller",
+    os.geteuid() == 0 or not (_OTHER_GIDS or (_UNIX_CHKPWD.exists() and _UNIX_CHKPWD.stat().st_mode & stat.S_ISGID)),
+    reason="needs a non-root caller and a supplementary group or setgid unix_chkpwd",
 )
 def test_r75_lease_survives_a_credential_transition(leased_copies, tmp_path):
     """Condition 1: Claude execs a setgid helper; the lease stays with the changed credentials."""
     launcher = _leased_copy()
-    user = pwd.getpwuid(os.getuid()).pw_name
-    host = _fake_host(tmp_path / "host", f"exec {_UNIX_CHKPWD} '{user}' nullok\n")
+    if _OTHER_GIDS and not os.statvfs(tmp_path).f_flag & os.ST_NOSUID:
+        # A private copy can change effective GID without PAM or a new group membership.
+        helper = tmp_path / "sleep"
+        helper.write_bytes(Path("/bin/sleep").read_bytes())
+        os.chown(helper, -1, _OTHER_GIDS[0])
+        helper.chmod(stat.S_ISGID | 0o710)
+        command = [str(helper), "300"]
+    else:
+        # Keep exercising the original transition on single-group and nosuid-scratch hosts.
+        helper = _UNIX_CHKPWD
+        command = [str(helper), pwd.getpwuid(os.getuid()).pw_name, "nullok"]
+    target_gid = helper.stat().st_gid
+    assert target_gid != os.getegid()
+    host = _fake_host(tmp_path / "host", f"exec {shlex.join(command)}\n")
     child = subprocess.Popen(
         [str(launcher)], env=_launch_env(host), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
     )
@@ -3137,16 +3150,18 @@ def test_r75_lease_survives_a_credential_transition(leased_copies, tmp_path):
     def transitioned() -> bool:
         assert child.poll() is None, child.stderr.read().decode()
         gids = Path(f"/proc/{child.pid}/status").read_text(encoding="ascii").split("\nGid:\t", 1)[1].split()[:4]
-        return int(gids[1]) != os.getgid()
+        return int(gids[1]) == target_gid
 
     wait_until(transitioned, timeout=30, message="the setgid helper to run")
     # Non-dumpable after the transition: the old /proc scan could not read it.
     with pytest.raises(PermissionError):
         os.listdir(f"/proc/{child.pid}/fd")
     assert _release(launcher) == "busy"
+    assert launcher.exists()
     child.kill()
     child.wait(timeout=30)
     assert acpx_module._remove_claude_acp_copy_dir(launcher.parents[1].name, adapter_label="X") == "removed"
+    assert not launcher.parents[1].exists()
 
 
 _NON_DUMPABLE_SLEEPER = (

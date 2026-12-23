@@ -3325,10 +3325,9 @@ class AcpxAdapter:
         ``ValueError`` subclass), matching the approved Stage 0/1 contract's
         "reject before spawn" list:
 
-        - the legacy shadow marker lacks ``LU_ACPX_TRANSPORT=shadow``, or the
-          normal marker lacks active runner-sealed ACP provenance.
-        - ``tool_config`` is missing an explicit ``acpx_shadow=True`` legacy
-          marker or ``acpx_transport=True`` normal marker.
+        - the call is an ordinary ask, discussion leg or legacy shadow.
+          Only ``acpx_transport=True`` with active runner-sealed provenance
+          and a validated sealed review MCP configuration is admitted.
         - ``tool_config["target_agent"]`` names anything other than
           ``"codex"``.
         - ``tool_config`` carries any key outside ``_ALLOWED_TOOL_CONFIG_KEYS``.

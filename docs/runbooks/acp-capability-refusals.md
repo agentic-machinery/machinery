@@ -43,6 +43,11 @@ calls are refused before launch. Even with passing CLI help checks, ACP routing
 reports `eligible=false` and `acp_adapter_incompatible`. Do not retry through
 another transport. Native Codex dispatch is unaffected.
 
+The default discussion pair is Codex and Claude. Claude may still answer,
+but the refused Codex leg prevents a complete discussion. Even if the
+separate native Codex synthesis succeeds, the result is `PARTIAL_COMPLETE`.
+Treat the available replies as partial evidence only.
+
 ACPX permission and client capability flags cannot remove Codex shell, file
 read or web tools, including tools from inherited configuration. The installed
 CLI's experimental `ThreadStartParams` schema defines `isolatedDynamicTools`
