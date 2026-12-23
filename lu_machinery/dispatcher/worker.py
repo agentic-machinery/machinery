@@ -2960,8 +2960,9 @@ def _in_boundary(spec: TaskSpec) -> bool:
 # A typed setup refusal code is a single ASCII token (never a path, secret, or multiline message).
 _SETUP_REFUSAL_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # A provider refusal raised as a plain ValueError leads its message with its code, ``<code>: <detail>`` or the bare
-# code (``providers.*.build``). Only that lowercase snake_case token is kept: the detail can carry paths or values.
-_MESSAGE_REFUSAL_CODE = re.compile(r"([a-z][a-z0-9_]{1,63})(?:: |\Z)")
+# code (``providers.*.build``); admission's codes are uppercase (``UKRAINIAN_REVIEW_SEAT_REFUSED``). Only that
+# snake_case token is kept: the detail can carry paths or values.
+_MESSAGE_REFUSAL_CODE = re.compile(r"([a-z][a-z0-9_]{1,63}|[A-Z][A-Z0-9_]{1,63})(?:: |\Z)")
 
 
 def _provider_setup_refused(exc: BaseException) -> str:

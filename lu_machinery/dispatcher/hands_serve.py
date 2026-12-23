@@ -374,6 +374,19 @@ def _no_constant(name: str) -> object:
 # ----------------------------------------------------------------------------------------------- the host
 
 
+def _refusing_function(exc: BaseException) -> str:
+    """The innermost function of this package that ``exc`` passed through, as ``module.function``: names from the
+    code only, never a file path or a value."""
+    name, trace = "unknown", exc.__traceback__
+    while trace is not None:
+        # The spec keeps the module's own name when ``python -m`` runs it as ``__main__``.
+        module = str(getattr(trace.tb_frame.f_globals.get("__spec__"), "name", ""))
+        if module.startswith("lu_machinery."):
+            name = f"{module.removeprefix('lu_machinery.')}.{trace.tb_frame.f_code.co_name}"
+        trace = trace.tb_next
+    return name
+
+
 class Host:
     """The peer server's state: ``<state_root>/runs/<h>/`` per run, ``tombstones/<h>`` per released run, and one
     lock that makes prepare, put, start, check, stop, get, release and list one step each. A run directory enters
@@ -1245,10 +1258,12 @@ class Host:
             self._exec_failed(h, n, f"hands_serve: exec_failed: {type(exc).__name__} reason={reason} "
                                     f"path={self._path_category(h, exc.filename)}")
         except ValueError as exc:
-            # Only the leading typed code of the message (worker's provider-setup rule); its detail can name paths.
+            # Only the leading typed code of the message (worker's provider-setup rule), or without one the function
+            # that refused; the message's detail can name paths.
             message = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else ""
             code = worker._MESSAGE_REFUSAL_CODE.match(message)
-            suffix = f" code={code.group(1)}" if code is not None and "_" in code.group(1) else ""
+            suffix = (f" code={code.group(1)}" if code is not None and "_" in code.group(1)
+                      else f" check={_refusing_function(exc)}")
             # claude_launch wraps a value-free refusal. A label verified on main still needs its own peer binding.
             if message.startswith("CLAUDE_ACCOUNT_REFUSED: "):
                 from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_REFUSAL_CODES

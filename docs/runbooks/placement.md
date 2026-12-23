@@ -140,6 +140,11 @@ that does not answer within its `systemd_timeout_s` counts as `can_run_unknown`.
 back to the peer, fix the named cause there: refresh the checkout and its `node_modules`, or
 create the repository's `.venv`.
 
+A placed run that ends with `hands_serve: exec_failed: ValueError` names the check that refused it:
+`code=` is the check's own code, and `check=` is the function when it has none. For example,
+`code=UKRAINIAN_REVIEW_SEAT_REFUSED` means that the peer's `model_catalog.yaml` override lists the
+model's `roles` without `ukrainian_review`. An override replaces that whole list, so add the role there.
+
 The machinery test environment needs the uv version that `pyproject.toml` requires. The
 launcher tries the user's and the system's uv, then any uv on the unit's `PATH` whose file and
 parent directories only root can write. A user copy of another version therefore does not hide a pinned one.
