@@ -731,10 +731,17 @@ models:
     family: anthropic
     tier: frontier_authority
     lifecycle: active
+    efforts: [low, medium, high, xhigh, max]
     roles:
       - orchestration
       - architecture
       - agentic_coding
+      - implementation
+      - bounded_implementation
+      - english_prose
+      - routine_mechanical
+      - mechanical_classification
+      - readonly_recon
       - standard_review
       - critical_review
       - security_review
