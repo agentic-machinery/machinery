@@ -116,13 +116,18 @@ def test_session_that_stops_early_is_not_a_pass(log: str, monkeypatch: pytest.Mo
     assert "without a complete result" in results["s"]["error"]
 
 
-def test_damaged_result_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: one unreadable shard ends the command and loses the results of the others."""
+@pytest.mark.parametrize(("text", "error"), [
+    ("AAAA", "cannot be read"),
+    *((base64.b64encode(zlib.compress(json.dumps(other).encode())).decode(), "does not know") for other in (
+        ["passed"], {"commit": COMMIT, "exit": 0}, {"error": None}))])
+def test_damaged_or_unknown_result_is_not_a_pass(monkeypatch: pytest.MonkeyPatch, text: str, error: str) -> None:
+    """Defect class: one shard that is unreadable, or from another version of the script, ends the command and loses the
+    results of the others."""
     monkeypatch.setattr(run, "POLL_S", 0)
-    logs = {"good": _log(RESULT), "bad": f"{RUN}\n[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS {RUN} part 1/1 AAAA\n"
+    logs = {"good": _log(RESULT), "bad": f"{RUN}\n[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS {RUN} part 1/1 {text}\n"
             "[2026-01-01T00:00:00Z] result: success"}
     results = run.collect(["good", "bad"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: logs)
-    assert results["good"] == RESULT and "cannot be read" in results["bad"]["error"]
+    assert results["good"] == RESULT and error in results["bad"]["error"]
 
 
 @pytest.mark.parametrize(("reading", "reads"), [(0, [60, 90]), (50, [60, 110])])
@@ -309,6 +314,7 @@ def test_any_branch_is_tested_with_the_script_of_main(tmp_path: Path, monkeypatc
 
 
 def test_help_runs() -> None:
+    """Defect class: an option's help text or an import breaks the command at the module path the runbook names."""
     done = subprocess.run([sys.executable, "-m", "lu_machinery.ci.cloud_test_run", "--help"],
                           capture_output=True, text=True, timeout=30, check=False)
     assert done.returncode == 0 and "--branch" in done.stdout

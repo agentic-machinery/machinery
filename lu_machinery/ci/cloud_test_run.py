@@ -50,6 +50,7 @@ JSON_DEPTH = 100  # not-a-parameter: far above what the CLI and cloud_tests.sh w
 SESSION_URL = "https://claude.ai/code/"  # not-a-parameter: printed for the reader
 SESSION = re.compile(rb"claude\.ai/code/(session_\w+)\W")  # with the character after it: an ID can arrive in pieces
 PART = r"tool_result: CLOUD-TESTS {} part (\d+)/(\d+) ([A-Za-z0-9+/=]+)"
+RESULT_KEYS = {"commit", "shard", "shards", "paths", "exit", "counts", "test_seconds", "seconds"}  # what this tool reads
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
 
 
@@ -191,6 +192,9 @@ def join_parts(parts: Mapping[int, str], total: int) -> dict | None:
         result: dict = json_depth.loads(zlib.decompress(base64.b64decode(text)), max_depth=JSON_DEPTH)
     except (ValueError, RecursionError, zlib.error) as exc:
         return {"error": f"the result cannot be read ({type(exc).__name__})"}
+    # The script comes from another branch than this tool, so it can be of another version.
+    if not isinstance(result, dict) or not (isinstance(result.get("error"), str) or result.keys() >= RESULT_KEYS):
+        return {"error": "the result has a form this tool does not know"}
     return result
 
 
