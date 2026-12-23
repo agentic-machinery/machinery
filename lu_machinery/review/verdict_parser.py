@@ -163,13 +163,8 @@ def _code_fence_spans(lines: list[str]) -> Iterator[tuple[int, int, bool]]:
         yield start, len(lines), False
 
 
-def _without_code_fences(text: str, *, keep_unclosed: bool) -> str:
-    """Remove fenced spans, retaining unterminated bodies when requested.
-
-    Keep non-fenced text verbatim and leave a paragraph boundary for LF/CRLF
-    input where a block was removed. Dispatch/DoR remove only closed top-level
-    CommonMark tokens: a container can end a fence without a lexical closer.
-    """
+def code_fence_spans(text: str, *, keep_unclosed: bool) -> tuple[list[str], list[tuple[int, int]]]:
+    """The raw lines of ``text`` and the half-open line spans ``_without_code_fences`` removes from it."""
     raw_lines = _commonmark_lines(text, keepends=True)
     lines = _commonmark_lines(text)
     spans: list[tuple[int, int]] = []
@@ -204,9 +199,20 @@ def _without_code_fences(text: str, *, keep_unclosed: bool) -> str:
         # Verdict examples include EOF/container-terminated fences and quotes.
         if not keep_unclosed or (end - 1 > start and _closes_code_fence(lines[end - 1], token.markup)):
             spans.append((start, end))
+    return raw_lines, sorted(spans)
+
+
+def _without_code_fences(text: str, *, keep_unclosed: bool) -> str:
+    """Remove fenced spans, retaining unterminated bodies when requested.
+
+    Keep non-fenced text verbatim and leave a paragraph boundary for LF/CRLF
+    input where a block was removed. Dispatch/DoR remove only closed top-level
+    CommonMark tokens: a container can end a fence without a lexical closer.
+    """
+    raw_lines, spans = code_fence_spans(text, keep_unclosed=keep_unclosed)
     parts: list[str] = []
     cursor = 0
-    for start, end in sorted(spans):
+    for start, end in spans:
         if end <= cursor:
             continue
         parts.extend(raw_lines[cursor:start])
