@@ -33,6 +33,7 @@ import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
 from datetime import UTC
 from functools import partial
@@ -446,6 +447,7 @@ class _AnalyticsBatch:
     keys: tuple[str, ...]
     proof: VisibilityProof | None
     readings: telemetry_router.MonitorReadings | None
+    landed_sizes: dict[str, str] = dataclass_field(default_factory=dict)  # what earlier children of this scope measured
 
     def check(self, reader: SnapshotStoreReader) -> None:
         for key in self.keys:
@@ -508,6 +510,7 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
             batch.check(reader)
             started = time.time()
             prep = "prep:model-stats:public" if proof else "prep:model-stats"
+            model_stats_router.landed_size_by_sha.update(batch.landed_sizes)
             with telemetry_reader.public_visibility(proof.confirmed) if proof else nullcontext():
                 try:
                     compute = model_stats_router._compute(ctx, public_only=proof is not None)
@@ -517,6 +520,7 @@ async def _render_analytics(batch: _AnalyticsBatch, output: Connection) -> None:
                     cache_set(cache_key, stats)
                     field = "metrics" if proof else "worker_allowance"
                     output.send((prep, started, {field: stats[field]}))
+                    output.send(("landed-sizes", started, model_stats_router.landed_size_by_sha))
                 except Exception as exc:
                     output.send((prep, started, type(exc).__name__))
                     for key in models:
@@ -635,6 +639,7 @@ class SnapshotCollector:
         self._last_write_error: str | None = None
         self._last_heartbeat_at = 0.0
         self._proc = psutil.Process()
+        self._landed_sizes: dict[bool, dict[str, str]] = {True: {}, False: {}}  # by public scope, never mixed
         self._task_index = CollectorTaskIndex(ctx.roots.batch_state_dir / "tasks", _project_task)
 
     def _ensure_app(self) -> ASGIApp:
@@ -1412,7 +1417,8 @@ class SnapshotCollector:
                     readings = await asyncio.wait_for(
                         asyncio.to_thread(telemetry_router.monitor_readings, self.ctx, public), 15.0,
                     )
-            batch = _AnalyticsBatch(roots, self.ctx.root, self.db_path, tuple(pending), proof, readings)
+            batch = _AnalyticsBatch(roots, self.ctx.root, self.db_path, tuple(pending), proof, readings,
+                                    self._landed_sizes[public])
             async with _analytics_pipe(batch) as incoming:
                 while True:
                     key, observed, value = await asyncio.to_thread(incoming.recv)
@@ -1427,6 +1433,9 @@ class SnapshotCollector:
                     if proof is not None and (not proof.matches(self._visibility())
                                               or not visibility_epoch_is_current(proof.observed_at, time.time())):
                         raise VisibilityUnconfirmed
+                    if key == "landed-sizes":
+                        self._landed_sizes[public] = value
+                        continue
                     failed = isinstance(value, str)
                     if key.startswith("prep:") or failed:
                         self._record_status_safe(

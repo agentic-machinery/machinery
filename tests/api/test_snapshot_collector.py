@@ -1777,6 +1777,47 @@ def _reading(ctx: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     return payload
 
 
+def test_githubs_limit_on_merge_states_withholds_no_public_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: one costly PR field exceeds GitHub's query limit, voids the visibility proof and 503s every view."""
+    ctx = fixture_context(tmp_path)
+    keys = [row["key"] for row in _reading(ctx, monkeypatch)["repositories"]]
+
+    def pull(number: int) -> dict[str, Any]:
+        return {"number": number, "title": "t", "isDraft": False, "createdAt": "2030-01-01T00:00:00Z", "headRefName": "b",
+                "isCrossRepository": True, "mergeStateStatus": "CLEAN", "mergeQueueEntry": None, "commits": {"nodes": []}}
+
+    def github_run(args: list[str], **_kwargs: Any) -> Any:
+        data = {f"r{index}": {"nameWithOwner": f"org/{key}", "isPrivate": False,
+                              "pullRequests": {"totalCount": 2, "nodes": [pull(1), pull(2)]}}
+                for index, key in enumerate(keys)}
+        if "mergeStateStatus" not in args[-1]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}))
+        errors = []
+        for alias, repo in data.items():  # as GitHub answers past the limit: the later nodes come back empty
+            repo["pullRequests"]["nodes"][1]["number"] = None
+            errors.append({"type": "RESOURCE_LIMITS_EXCEEDED", "message": "Resource limits for this query exceeded.",
+                           "path": [alias, "pullRequests", "nodes", 1, "number"]})
+        return SimpleNamespace(returncode=1, stdout=json.dumps({"data": data, "errors": errors}))
+
+    async def render(_spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
+        return 200, {"content-type": "application/json"}, b"{}"
+
+    monkeypatch.setattr(git_hygiene_router.github_client, "run", github_run)
+    specs = tuple(s for s in SNAPSHOT_SPECS_BY_KEY.values() if s.visibility_gated)
+    collector = SnapshotCollector(ctx, specs=specs, job_runner=render, include_metrics=False)
+    app = create_app(fixture_context(tmp_path), snapshot_mode="snapshot", collector_mode="external")
+    try:
+        collector._prep_pull_requests()
+        asyncio.run(collector.run_once())
+        with TestClient(app, client=("198.51.100.1", 50000)) as client:
+            assert {spec.key: client.get(spec.request_target).status_code for spec in specs} == {s.key: 200 for s in specs}
+        payload: Any = state_helpers.cache_get_stored(git_hygiene_router._pull_requests_cache_key(ctx))
+        assert [[pr["merge_state"] for pr in repo["pull_requests"]] for repo in payload[0]["repositories"]] == [
+            ["clean", "unknown"]] * len(keys)
+    finally:
+        collector.close()
+
+
 def test_new_private_reading_revokes_every_stored_public_view_before_rebuild(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2275,6 +2316,35 @@ def test_public_wave_classifies_once_including_tasks_report_and_failures_and_rej
         assert fresh is not public and [e["repo"] for e in fresh.events] == ["open"]
     assert telemetry_router._public_wave.get() is None
     assert opened[query.PUBLIC_CALLER.name] == 2
+
+
+def test_landed_sizes_reach_the_next_child_of_the_same_scope_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch each child measuring every merged commit again, or a public child receiving private commits."""
+    from contextlib import asynccontextmanager
+
+    ctx = fixture_context(tmp_path)
+    _reading(ctx, monkeypatch)
+    specs = {scope: SNAPSHOT_SPECS_BY_KEY[key] for scope, key in (
+        ("trusted", "model-stats:7d:page"), ("public", "model-stats:7d:page:public"))}
+    collector = SnapshotCollector(ctx, specs=list(specs.values()), include_metrics=False)
+    given: list[dict[str, str]] = []
+
+    @asynccontextmanager
+    async def pipe(batch: Any) -> Any:
+        given.append(batch.landed_sizes)
+        messages = iter([("landed-sizes", 0.0, {f"commit-{len(given)}": "small"}), ("finished", 0, (0.0, 0))])
+        yield SimpleNamespace(recv=lambda: next(messages))
+
+    monkeypatch.setattr(snapshot_collector, "_analytics_pipe", pipe)
+    collector.writer.open()
+    try:
+        for scope in ("trusted", "public", "trusted", "public"):
+            asyncio.run(collector._run_analytics([specs[scope]]))
+    finally:
+        collector.close()
+    assert given == [{}, {}, {"commit-1": "small"}, {"commit-2": "small"}]
 
 
 def _blocked_child(pipe: Any) -> None:

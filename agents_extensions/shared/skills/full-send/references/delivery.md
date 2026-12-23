@@ -103,15 +103,11 @@ Every item holds on the **current** head; a moved head voids the verdict and the
    Trivial-tier PR needs none, but a recorded rejection or unreadable review evidence blocks any
    tier. An inherited blocker needs exact-head evidence and the reviewer's confirmation.
 3. Same-head PR CI is green: no blocking check pending, red or cancelled, the `CI Gate` included
-   where the repository runs one. If later CI evidence undermines the verdict, the reviewer
-   dispositions it first.
+   where the repository runs one.
 4. Each [carried finding](../../review-loop/references/policy.md#recording-the-verdict) is marked
    `carried, ticket pending (claude-cto)` in the PR ledger.
 5. The PR is open, not a draft, mergeable, and neither BEHIND nor DIRTY.
 6. With a ledger, each criterion's test evidence is recorded on this head, with job and step names.
-
-PR CI runs only the affected tests. With a merge queue, landing also needs the merge-group
-`CI Gate`, which runs the full suite on the real candidate.
 
 ## Hold a PR
 

@@ -307,6 +307,10 @@ verdict. What the CTO adds:
 When you approve a plan step that writes outside the worker's owned paths, run `lu_machinery.dispatch grant-paths`
 before you send the approval.
 
+Once a day run `lu_machinery.dispatch path-grants --days 1`. It counts the grants you made and the automatic ones, and
+lists every automatic path with its rule and reason. Look for scope drift. A path class you keep granting by hand is a
+candidate for `lu_machinery/config/path_grants.yaml`, whose changes need designated approval.
+
 ## Disposition of a residual for a worker
 
 Before you record "not reachable" for a worker, show what that worker can reach: its worktree, branch and remote,

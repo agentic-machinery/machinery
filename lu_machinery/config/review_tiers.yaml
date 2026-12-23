@@ -111,6 +111,7 @@ tiers:
     - scripts/config/*audit-ignore.yaml
     - 'lu_machinery/config/model_catalog.yaml'
     - 'scripts/config/model_catalog.yaml'
+    - 'lu_machinery/config/path_grants.yaml'
     - 'lu_machinery/config/agent_runtime*.yaml'
     - 'scripts/config/agent_runtime*.yaml'
     - 'lu_machinery/config/agent_fallback_substitutions.yaml'

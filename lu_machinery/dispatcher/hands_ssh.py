@@ -241,9 +241,13 @@ class SshHands:
         hello["available_cpu"] = float(cpu)
         return hello
 
-    def can_run(self, origin_url: str, head: str, mode: str) -> str | None:
-        """Why the peer could not prepare this commit for a worker, or ``None`` when it can."""
-        reply, _ = self._call("can_run", {"origin_url": origin_url, "head": head, "mode": mode})
+    def can_run(self, origin_url: str, head: str, mode: str, push_gate: Mapping[str, str] | None = None,
+                branch: str | None = None) -> str | None:
+        """Why the peer could not prepare this commit for a worker, or ``None`` when it can.
+
+        ``push_gate`` is what a write on ``branch`` needs there (``git.push_gate_refusal``); ``None`` checks none."""
+        reply, _ = self._call("can_run", {"origin_url": origin_url, "head": head, "mode": mode,
+                                        "push_gate": push_gate, "branch": branch})
         reason = reply.get("reason")
         if set(reply) != {"ok", "reason"} or not (
                 reason is None or (isinstance(reason, str) and _REASON.fullmatch(reason))):

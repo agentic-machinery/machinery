@@ -337,7 +337,7 @@ def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
     requires_sources: bool = False, origin: Callable[[], str] | None = None, model: str | None = None,
-    account: str | None = None,
+    account: str | None = None, awaited: frozenset[str] = frozenset(),
 ) -> tuple[placement.Decision | None, tuple[int, frozenset[str]]]:
     """Resolve placement before admission. An explicit peer request cannot become a main run.
 
@@ -411,7 +411,7 @@ def plan_placement(
     decision = placement.place(
         config.settings, task_class=task_class, snapshots=lambda: snapshots,
         quarantined=index.quarantined, now=time.monotonic(), server=server, requires_sources=requires_sources,
-        origin=repository, model=model, account=account,
+        origin=repository, model=model, account=account, awaited=awaited,
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
@@ -425,7 +425,7 @@ def plan_placement(
 
 def confirm_placement(
     decision: placement.Decision, *, config: placement.PlacementConfiguration, server: str | None, origin: str,
-    head: str, mode: str,
+    head: str, mode: str, push_gate: Mapping[str, str] | None = None, branch: str | None = None,
 ) -> placement.Decision:
     """Ask the chosen peer to check this exact commit with its own import code, before anything is reserved (#3162).
 
@@ -433,7 +433,7 @@ def confirm_placement(
     that refuses, or does not answer, leaves automatic work on main with the reason; an explicit peer is refused.
     """
     try:
-        reason = config.hands(decision.server).can_run(origin, head, mode)
+        reason = config.hands(decision.server).can_run(origin, head, mode, push_gate, branch)
     except placement.HandsRefused as exc:
         reason = exc.code
     except (placement.HandsUnreachable, placement.HandsReplyLost):
@@ -1212,7 +1212,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
             placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
-            gate=None):
+            gate=None, on_published=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -1226,7 +1226,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     refused before any of its processes started (``launch["refused_before_start"]``) when this run's record reads
     back as that failed, pid-less launch holding this lease (C-6991). Otherwise only the turn's settlement does. ``linkage`` (the parent fields of a task dispatched from inside another run) is in the hold
     before anything spawns. ``gate`` (``queue.Submission.publishing``) is held, outermost, only while the hold is
-    decided and published.
+    decided and published. ``on_published`` gets the hold right after that, before anything else can wait (#3320).
     """
     from lu_machinery.orchestration import task_record_store
 
@@ -1324,6 +1324,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                 != (decision.admitted, decision.meter_telemetry, decision.meter_effective_cap,
                     decision.thresholds.max_live_write_workers if decision.thresholds is not None else None)):
             report(locked, force_reason=force_reason)
+        if on_published is not None:
+            on_published(hold)
         # The host slot is published. Never wait for Monitor or the ledger under the capacity lock.
         if spec is not None and hold is not None:
             pace = pace_decision(spec, hold, budget=budget, budget_error=budget_error, review=review,
