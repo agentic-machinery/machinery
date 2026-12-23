@@ -2213,8 +2213,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gh_metrics.add_argument(
         "--repo",
-        default="learn-ukrainian/learn-ukrainian.github.io",
-        help="owner/repo",
+        default=None,
+        help="owner/repo (default: the default row of fleet_repos.yaml)",
     )
     gh_metrics.add_argument(
         "--search",

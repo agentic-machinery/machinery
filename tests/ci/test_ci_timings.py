@@ -21,7 +21,6 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from lu_machinery.ci.ci_timings import (
-    DEFAULT_REPO,
     analyze_timings,
     extract_pr_number,
     fetch_run_jobs_from_api,
@@ -30,7 +29,10 @@ from lu_machinery.ci.ci_timings import (
     load_runs_and_jobs_from_fixture,
     main,
 )
+from lu_machinery.orchestration.fleet_repos import registered_repo
 from tests.helpers.product_tree import configured_roots as configured_roots
+
+REPO = "invented-org/site"
 
 _FIXTURE_PATH = Path(__file__).parents[1] / "fixtures" / "ci_timings" / "sample_ci_runs.json"
 
@@ -58,7 +60,7 @@ def test_analyze_timings_on_recorded_fixture() -> None:
         runs=runs,
         jobs_fetcher=jobs_by_run,
         workflow_name="CI",
-        repo_name=DEFAULT_REPO,
+        repo_name=REPO,
         event_filter="all",
     )
 
@@ -114,7 +116,7 @@ def test_run_jobs_fetch_error_is_not_dropped() -> None:
         raise RuntimeError("job fetch failed")
 
     with pytest.raises(RuntimeError, match="job fetch failed"):
-        analyze_timings(runs, fail_jobs, event_filter="all", max_workers=8)
+        analyze_timings(runs, fail_jobs, repo_name=REPO, event_filter="all", max_workers=8)
 
 
 def test_fetch_workflow_runs_passes_query_params(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,7 +175,7 @@ def test_fetch_workflow_runs_out_of_order_page_does_not_stop_pagination(
         return {"total_count": 101, "workflow_runs": pages[int(query["page"][0])]}
 
     monkeypatch.setattr("lu_machinery.ci.ci_timings.gh_api_get", fake_gh_api_get)
-    runs = fetch_workflow_runs_from_api(DEFAULT_REPO, "ci.yml", since_dt=cutoff, event="all")
+    runs = fetch_workflow_runs_from_api(REPO, "ci.yml", since_dt=cutoff, event="all")
 
     assert [run["id"] for run in runs] == list(range(1, 101))
     assert len(paths) == 2
@@ -195,7 +197,7 @@ def test_fetch_workflow_runs_stops_when_page_ends_before_since(monkeypatch: pyte
         }
 
     monkeypatch.setattr("lu_machinery.ci.ci_timings.gh_api_get", fake_gh_api_get)
-    runs = fetch_workflow_runs_from_api(DEFAULT_REPO, "ci.yml", since_dt=cutoff, event="all")
+    runs = fetch_workflow_runs_from_api(REPO, "ci.yml", since_dt=cutoff, event="all")
     assert len(runs) == 50
     assert len(paths) == 1
 
@@ -208,7 +210,7 @@ def test_fetch_workflow_runs_stops_at_total_count_on_full_page(monkeypatch: pyte
         return {"total_count": 100, "workflow_runs": [{"id": i} for i in range(100)]}
 
     monkeypatch.setattr("lu_machinery.ci.ci_timings.gh_api_get", fake_gh_api_get)
-    assert len(fetch_workflow_runs_from_api(DEFAULT_REPO, "ci.yml")) == 100
+    assert len(fetch_workflow_runs_from_api(REPO, "ci.yml")) == 100
     assert len(paths) == 1
 
 
@@ -342,7 +344,7 @@ def test_empty_workflow_page_retries_then_fails(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr("lu_machinery.ci.ci_timings.gh_api_get", empty_page)
     with pytest.raises(RuntimeError, match="stayed empty after 3 attempts despite total_count=80"):
-        fetch_workflow_runs_from_api(DEFAULT_REPO, "ci.yml")
+        fetch_workflow_runs_from_api(REPO, "ci.yml")
     assert calls == 3
 
     assert main(["--since", "2026-09-27T11:00", "--event", "merge_group"]) == 1
@@ -357,7 +359,7 @@ def test_empty_workflow_page_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
         ]
     )
     monkeypatch.setattr("lu_machinery.ci.ci_timings.gh_api_get", lambda *_a, **_kw: next(pages))
-    runs = fetch_workflow_runs_from_api(DEFAULT_REPO, "ci.yml")
+    runs = fetch_workflow_runs_from_api(REPO, "ci.yml")
     assert [run["id"] for run in runs] == [1]
 
 
@@ -417,7 +419,7 @@ def test_ci_timings_and_merge_queue_status_refuse_non_ascii_digits_and_repos(mon
         ci_timings.resolve_repository("\u00a0learn-ukrainian/machinery")
     monkeypatch.setenv("GITHUB_REPOSITORY", "learn-u\u212arainian/machinery")
     monkeypatch.setattr(ci_timings.subprocess, "run", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no git")))
-    assert ci_timings.resolve_repository(None) == ci_timings.DEFAULT_REPO
+    assert ci_timings.resolve_repository(None) == registered_repo().github
 
     assert gh_merge_queue_status.parse_pr_identifier("#42") == 42
     with pytest.raises(ValueError, match="ASCII"):

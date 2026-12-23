@@ -12,11 +12,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from lu_machinery.orchestration.fleet_repos import learn_ukrainian_slug
+
 FLEET_REVIEW_PAGE = 100
 FLEET_REVIEW_HARD_CAP = 2000
-# Sole public repository identity. Closed identity: not overridable
-# by environment, config, or free-form caller input (privacy boundary).
-DEFAULT_PUBLIC_REPOSITORY = "learn-ukrainian/learn-ukrainian.github.io"
 
 
 def _utc_now() -> datetime:
@@ -28,13 +27,13 @@ def _iso_now() -> str:
 
 
 def public_repository_id() -> str:
-    """Return the sole public repository identity.
+    """Return the sole public repository identity, as the installed fleet registry pins it.
 
-    Closed and non-overridable in production. Environment variables (including
-    any historical ``WORK_PUBLIC_REPOSITORY``) and free-form configuration must
-    never repoint callers at another repository.
+    Closed and non-overridable in production (privacy boundary). Environment
+    variables (including any historical ``WORK_PUBLIC_REPOSITORY``), a consumer
+    profile and settings overrides must never repoint callers at another repository.
     """
-    return DEFAULT_PUBLIC_REPOSITORY
+    return learn_ukrainian_slug()
 
 
 def admit_public_repository_id(repository_id: str | None = None) -> str:

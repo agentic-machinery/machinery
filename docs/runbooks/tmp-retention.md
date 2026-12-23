@@ -564,8 +564,11 @@ equal to its recorded manifest with no change time after the `quarantined`
 record. The system's own temp cleaner also ages files out of the quarantine:
 it deletes them and puts their directory's mtime back. So a missing node, and
 a later change time on an unchanged directory that lost a child, do not count
-as a write. The manifest records no extended attributes, so such a directory
-that has any is kept. Only then is
+as a write. Nor does a later change time on a file whose bytes still hash to
+its record: `uv` links its cache files into environments, and each link added
+or removed elsewhere moves the change time of the shared file. The manifest
+records no extended attributes, so such a directory or file that has any is
+kept, and so is a changed file without a recorded hash. Only then is
 a `purge` record written, the common reaper deletes it, and a `purged`
 record follows. Anything else keeps it with a typed reason
 (`purge_live_process`, `purge_liveness_unknown`, `purge_task_reference`,

@@ -89,6 +89,51 @@ def test_placed_status_sees_grant_after_launch_and_rejects_stale_run(placed, mon
     assert grant["grant_id"] not in capsys.readouterr().out
 
 
+def test_grant_of_a_path_only_main_leaves_out_reaches_the_peer_hook(placed, monkeypatch, capsys, tmp_path):
+    """Defect class: main's sparse rules refuse a grant for a file the placed checkout has, or the peer's
+    owned-path hook does not see the grant (or lets an ungranted sibling through)."""
+    run_git(placed.root, "sparse-checkout", "set", "--no-cone", "/*", "!/data/")
+    checkout = tmp_path / "peer-checkout"
+    run_git(tmp_path, "init", "--template=", "-b", "main", str(checkout))
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(checkout))
+    (checkout / "data").mkdir()
+
+    def staged(name):
+        (checkout / name).write_text("edited on the peer\n")
+        run_git(checkout, "add", name)
+        code = ownership.main(["--worktree", str(checkout), "staged"])
+        return code, capsys.readouterr().err
+
+    def grant(path):
+        with monkeypatch.context() as coordinator:
+            coordinator.delenv(ownership.TASK_ID_ENV)
+            coordinator.setenv("LU_TASKS_DIR", str(placed.tasks))
+            return store.grant_paths(TASK, NONCE, [path], "test reason", "test approval")
+
+    assert staged("data/new.json")[0] == 1
+    assert grant("data/new.json")["effective_scope"] == ["original.py", "data/new.json"]
+    assert staged("data/new.json") == (0, "")
+    code, refusal = staged("data/other.json")
+    assert code == 1 and "  - data/other.json\n" in refusal and "  - data/new.json\n" not in refusal
+    # A task on main keeps its own checkout's sparse refusal, whatever its placement record looks like.
+    record = json.loads(placed.path.read_text())
+    for own in ({"server": placement.MAIN}, None, {}):
+        placed.path.write_text(json.dumps({**record, "placement": own}))
+        with pytest.raises(ValueError, match="sparse-excluded"):
+            grant("data/late.json")
+
+
+@pytest.mark.parametrize("bad", ["../escape", "tests/../escape", "/absolute", "tests/line\nfeed", "tests/zero\u200bwidth"])
+def test_placed_task_keeps_every_literal_path_refusal(placed, monkeypatch, bad):
+    """Defect class: accepting a placed task's paths without main's sparse rules also drops the path checks."""
+    before = placed.path.read_bytes()
+    monkeypatch.delenv(ownership.TASK_ID_ENV)
+    monkeypatch.setenv("LU_TASKS_DIR", str(placed.tasks))
+    with pytest.raises(ValueError, match="literal repository-relative"):
+        store.grant_paths(TASK, NONCE, ["valid.py", bad], "test reason", "test approval")
+    assert placed.path.read_bytes() == before
+
+
 @pytest.mark.parametrize("defect", [None, "moved", "wrong-branch", "no-binding", "dead", "other-owner", "fork"])
 def test_takeover_checks_the_live_successor_and_persists_only_on_authority(placed, monkeypatch, capsys, defect):
     """Peer-local liveness loses a valid successor, while trusting the peer could displace a live owner."""

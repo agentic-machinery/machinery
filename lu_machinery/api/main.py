@@ -60,7 +60,7 @@ except ImportError:
     from ..path_safety import _clean_parts  # scripts.api package import (production)
 
 from lu_machinery.orchestration import issue_stream_audit as isa
-from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_active_fleet_repo
+from lu_machinery.orchestration.fleet_repos import FleetRepoError, learn_ukrainian_slug, resolve_active_fleet_repo
 
 from . import config, orient_steering, subscriptions
 from . import delegate_router as delegate_api
@@ -69,6 +69,7 @@ from . import state_router as state_api
 from ._signal_log import install_signal_logging
 from .ai_accounts import router as ai_accounts_router
 from .ai_accounts import warm_ai_accounts
+from .api_index import app_index
 from .cluster_router import router as cluster_router
 from .codexbar_usage import scheduler_status, start_periodic_refresh, stop_periodic_refresh
 from .comms_prometheus import CommsCollector
@@ -473,7 +474,6 @@ IDLE_PR_THRESHOLD_S = 60 * 60
 # read per open PR takes several seconds (7-8 s for 11 PRs), so a 4 s bound
 # failed every attempt and retried the whole fan-out every 30 s.
 IDLE_PR_FETCH_TIMEOUT_S = 60.0
-IDLE_PR_REPOSITORY = "learn-ukrainian/learn-ukrainian.github.io"
 IDLE_PR_CACHE_KEY = "orient_idle_prs"
 IDLE_PR_SUCCESSFUL_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 IDLE_PR_ADVISORY_MARKER = "advisory"
@@ -677,7 +677,7 @@ def _collect_issues_orient_data(ctx: MonitorContext | None = None) -> dict:
     """
     issue_limit = 10
     try:
-        payload = github_rest.list_open_issues(IDLE_PR_REPOSITORY, limit=issue_limit, timeout=5.0)
+        payload = github_rest.list_open_issues(learn_ukrainian_slug(), limit=issue_limit, timeout=5.0)
     except github_rest.GitHubRestTimeout as exc:
         raise RuntimeError(str(exc)) from exc
     except github_rest.GitHubRestError as exc:
@@ -821,7 +821,7 @@ def _collect_idle_prs_orient_data(ctx: MonitorContext | None = None) -> dict[str
     """
     try:
         payload = github_rest.list_open_prs(
-            IDLE_PR_REPOSITORY,
+            learn_ukrainian_slug(),
             limit=1000,
             timeout=IDLE_PR_FETCH_TIMEOUT_S,
             include_comments=True,
@@ -1589,10 +1589,10 @@ async def favicon() -> Response:
     return Response(status_code=204)
 
 
-@core_router.get("/api", status_code=307)
-async def api_index():
-    """API root — redirect humans to the interactive docs explorer (#7090)."""
-    return RedirectResponse(url="/docs", status_code=307)
+@core_router.get("/api")
+async def api_index(request: Request) -> dict[str, Any]:
+    """Index of every active Monitor API route, grouped by purpose, from the live OpenAPI schema."""
+    return app_index(request.app)
 
 
 def _snapshot_health_summary(request: Request, ctx: MonitorContext) -> dict[str, Any]:
@@ -2071,7 +2071,7 @@ def _attach_cold_start_research(response: dict[str, Any], role: str | None) -> N
     orient as a whole. POINTERS ONLY: it calls the role-only cold-start selector
     (``cold_start_roles``, never the AND matcher), never ``select_bodies``; record
     bodies are fetched on demand from the documented, well-known
-    ``GET /api/knowledge/record/{id}`` (see ``docs/MONITOR-API.md``) — omitted here
+    ``GET /api/knowledge/record/{id}`` (listed by ``GET /api``) — omitted here
     rather than repeated per response so the envelope stays inside the same
     ``MAX_FILTERED_BYTES`` (1536 B) budget the selector already caps pointers to.
     Computed inline, never cached at the orient layer, so role-specific pointers
@@ -2703,7 +2703,7 @@ def create_app(
             "Stream key remains `monitor`; historic Monitor docs paths are progressive rename. "
             f"Versioning layers: app {app_version} · URL namespaces `/api/*/v1/*` · "
             "payload `response_schema_version` / `schema_version` on contracts. "
-            "Agent onboard: GET /api/rules, GET /api/orient?lean=true. "
+            "Agent onboard: GET /api/rules, GET /api/orient?lean=true; every route by purpose: GET /api. "
             "Developer tools, not linked from Monitor pages: /docs (Swagger) and /redoc. "
             "Powers ops dashboards (root /), cold-start, state, comms, delegate, "
             "build events, and operational tooling."

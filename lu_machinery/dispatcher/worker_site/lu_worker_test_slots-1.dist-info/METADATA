@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: lu-worker-test-slots
+Version: 1
+Summary: Registers lu_machinery.ci.pytest_dispatch_cap in a dispatched worker's pytest runs.

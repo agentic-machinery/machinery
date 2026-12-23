@@ -7340,7 +7340,7 @@ def _parse_args(argv):
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
             sub.epilog = (
                 "Example:\n"
-                f"  .venv/bin/python -m {_PUBLISHER} repo-fork --repo kube-dojo/kubedojo-labs\n"
+                f"  .venv/bin/python -m {_PUBLISHER} repo-fork --repo owner/name\n"
                 "Outputs: the fork URL after GitHub accepts the default-branch fork request.\n"
                 "GitHub creates the fork asynchronously. Wait for it to be available before pushing.\n"
                 "Exit codes: 0 accepted, 1 GitHub failure, 2 invalid input or publishing refusal, 75 rate limit.\n"
@@ -7549,7 +7549,7 @@ def _parse_args(argv):
                 "Examples:\n"
                 f"  .venv/bin/python -m {_PUBLISHER} issue-transfer --repo public --number 123 "
                 "--destination infra-private --dry-run\n"
-                f"  .venv/bin/python -m {_PUBLISHER} issue-transfer --repo learn-ukrainian/learn-ukrainian.github.io "
+                f"  .venv/bin/python -m {_PUBLISHER} issue-transfer --repo owner/name "
                 "--number 123 --destination infra-private --receipt-dir /abs/private/dir\n"
                 "Checks, in order, before any mutation: both endpoints registered (alias or owner/name), same owner,\n"
                 "  different repositories, never a private- role to a public- role; then fresh reads: each\n"
@@ -7723,7 +7723,7 @@ def _parse_args(argv):
                 }[key]
             if verb == "repo-fork":
                 kwargs["action"] = StoreOnce
-                kwargs["help"] = "Required GitHub owner/name, such as kube-dojo/kubedojo-labs. No default."
+                kwargs["help"] = "Required GitHub owner/name. No default."
             if verb == "issue-create" and key == "parent":
                 kwargs["help"] = (
                     "Open registered epic number, such as 123. Use a local epic when the repository has roots. "

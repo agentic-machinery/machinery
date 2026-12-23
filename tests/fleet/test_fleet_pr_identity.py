@@ -18,6 +18,7 @@ import pytest
 
 from lu_machinery.fleet import hramatka_hygiene_check as hygiene
 from lu_machinery.fleet import pr_identity
+from lu_machinery.orchestration.fleet_repos import registered_repo
 
 BRANCH = "kimi/some-task"
 REPO = "octo/fleet"
@@ -274,5 +275,5 @@ def test_gate_binds_the_public_repository(monkeypatch) -> None:
 
     hygiene._branch_has_open_pr(Path("/nonexistent"), BRANCH)
 
-    assert [call["repo"] for call in seen] == [hygiene.PUBLIC_REPOSITORY]
+    assert [call["repo"] for call in seen] == [registered_repo("public").github]
     assert all(call["branch"] == BRANCH for call in seen)

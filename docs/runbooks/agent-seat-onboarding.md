@@ -332,20 +332,10 @@ to Sol at `high` or the accountable orchestrator before making a consequential d
 - Plane / retention-apply / `formal_review_eligible` flips belong to the
   infra/harness lane after parity + present-tense operator/advisor GO.
 
-### Native Grok dispatch
+### Grok
 
-Run Grok 4.7 through xAI's Grok CLI (#2133). This example opens a read-only
-worktree. Replace the bracketed values with the task ID and path to the brief.
-
-```bash
-.venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model grok-4.7 --effort high \
-  --mode read-only --worktree --task-id <task-id> --prompt-file <brief>
-```
-
-For coding that writes files, use `--mode workspace-write` and pass the owned
-paths and task card. The CLI reports the executed model. The receipt binds the
-requested effort. Formal Grok review stays off while `review_scheduler.endpoints.grok.formal_review_eligible`
-is false. Use the reviewer resolver's eligible pick for review of record.
+Grok is closed for the fleet: never dispatch it, in any role ([model assignment](../../agents_extensions/shared/rules/model-assignment.md)). The Grok
+adapter sections below describe the code, not an open route.
 Use `cursor-agent` only on the designated primary host.
 
 ### ACPX — structured transport boundary
@@ -723,8 +713,7 @@ counts and outcomes.
 1. Disable the ACPX feature flag (default-off posture).
 2. Continue on native agent runtime transport
    (`lu_machinery/agent_runtime/` via `runner.invoke`, bridge, `dispatch.py`) —
-   native Codex and Grok remain available. For Grok 4.7, run
-   `dispatch --agent grok --model grok-4.7 --effort high`.
+   native Codex remains available.
 3. Leave fleet-comms plane mode and formal-review eligibility unchanged.
 4. Preserve the read-only legacy projections; resume legacy writes only as part
    of an explicitly approved rollback to `dual_write`.

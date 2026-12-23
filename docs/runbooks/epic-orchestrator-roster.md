@@ -27,11 +27,11 @@ The routing table below lists the recommended seat per epic.
 | --- | --- | --- |
 | **harness / infra** | Codex / gpt-6.2-sol @ high | `./start-codex-driver.sh --epic infra` |
 | **devops** | Codex / gpt-6.2-sol @ high | `./start-codex-driver.sh --epic devops` |
-| **ops-api** (Operator API + UI; stream key `monitor`) | Opus 5.5 @ high (default Anthropic) | `./start-claude-driver.sh --epic ops-api` |
-| **corpus** (acquisition & ingestion) | Opus 5.5 @ high (default Anthropic) | `./start-claude-driver.sh --epic corpus` |
+| **ops-api** (Operator API + UI; stream key `monitor`) | Opus 5.6 @ high (default Anthropic) | `./start-claude-driver.sh --epic ops-api` |
+| **corpus** (acquisition & ingestion) | Opus 5.6 @ high (default Anthropic) | `./start-claude-driver.sh --epic corpus` |
 | **a1-upgrade** (#7995 closed 2026-09-24) | Retired selector; no driver launch | — |
 | **eval-harness** (#4913 closed 2026-09-24) | Retired selector; route new infra work through `infra` | — |
-| **any epic** — incident · architecture cutover · contested review | Opus 5.5 @ high (default Anthropic) | `./start-claude-driver.sh --epic <epic>` |
+| **any epic** — incident · architecture cutover · contested review | Opus 5.6 @ high (default Anthropic) | `./start-claude-driver.sh --epic <epic>` |
 
 **Driver launcher convention:** `./start-codex-driver.sh --epic <epic>` or
 `./start-claude-driver.sh --epic <epic>`. The core owns all launcher flags; provider
@@ -82,11 +82,11 @@ already enforces today:
 Driver stream leases remain separate from worker dispatch. Full charter:
 `docs/runbooks/cursor-driver.md`.
 
-**Opus 5.5 @ high is the DEFAULT Anthropic driver seat** (operator decision 2026-09-22,
-superseding the 2026-08-03 Opus 5 @ xhigh pin). `./start-claude-driver.sh --epic <epic>`
-pins `claude-opus-5-5[1m]` with `--effort high` by default; pass
-`--effort …` to override effort. Sonnet is retired and refused (#2643). Fable 5.1 is parked: not routed by default, explicit pin only; reintroduction or a successor model is an operator decision.
-(Opus 5.5's API default is `medium`; `xhigh` thinks much longer than it did on Opus 5). Keep the SUMMONED cadence —
+**Claude driver model.** `lu_machinery/config/driver_lanes.json` names each lane's model and effort,
+today `claude-opus-5-6` @ `high` for every Claude lane (#3160, replacing Opus 5.5).
+`./start-claude-driver.sh --epic <epic>` launches it; pass `--model …` or `--effort …` to override.
+Sonnet 5.6 takes bounded worker briefs, never a driver lane; Sonnet 5.5 and older are refused (#2643). Fable is not routed.
+(Opus 5.6's API default is `medium`). Keep the SUMMONED cadence —
 1-2 short scheduled sessions/day, dispatch-heavy, never a resident polling loop
 (see model-assignment.md § Orchestration operating pattern). Both Anthropic wrappers
 resolve to the same `claude-<lane>` handoff slot, so the stream lease still allows only one
@@ -107,9 +107,9 @@ values are also refused because they can replace the admitted startup model.
 Folk content **review** uses the review-loop Ukrainian seats (no DeepSeek, and Grok is never a judge seat).
 
 **Recommended against as a driver seat (least-bite — the live `model_catalog.orchestrator_seats` policy is authoritative):**
-- **Fable 5.1** — parked: not routed by default, explicit pin only (`--model claude-fable-5-1`); reintroduction or a successor model is an operator decision. **Opus 5.5 is the orchestrator and complex-coding/deep-review dispatch seat**
-  (`claude-opus-5-5`). Designated approval is given by the operator, or by
-  the council of `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon-high` (`operator-expectations.md` item 12).
+- **Fable** is not routed. **Opus 5.6 is the orchestrator and complex-coding/deep-review dispatch seat**
+  (`claude-opus-5-6`). Designated approval is given by the operator, or by
+  the council of `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12).
 - **Kimi** — retired (OO-58, #11327). Do not dispatch K2.7, `k3-256k` or K3. **Codex** was
   dropped on 2026-07-22 for its 272K window, then **re-added on 2026-07-23** as the named
   harness / infra / devops alternate: HydrationCapsuleV1's score-from-memory and small capsule
@@ -165,7 +165,7 @@ Every strong long-context model is load-bearing somewhere, so every orchestrator
 "bites a hand." This routing bites the **least** — it keeps the scarce authority +
 language + review lanes free and puts the loop on the most replaceable capacity:
 
-- **Codex / Sol 6.2** → infra and devops only: drives those streams as the named alternate (Opus 5.5 is the other
+- **Codex / Sol 6.2** → infra and devops only: drives those streams as the named alternate (Opus 5.6 is the other
   driver and advisor seat, and drives corpus and every other stream outside infra/devops). **Gemini (AGY, Flash) is not a planning, design or driver seat**
   (operator decision 2026-10-03, #9584): it takes bounded, fully specified work and Ukrainian
   content review, never a stream.
@@ -229,8 +229,8 @@ teaches the message-plane and cross-family review loop.
 A driver escalates instead of deciding solo when it hits: (1) an architecture/layout/process
 change, (2) a contested cross-family verdict, (3) a fragile fix whose right layer is unclear,
 (4) a high-risk route that would trip the `model_catalog.yaml` risk floor, or (5) a repo-wide
-safety interruption of another lane. Advisors for those calls: **Opus 5.5 @ high, Sol 6.2 @ high**; designated approval is
-the council of `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon-high` (`operator-expectations.md` item 12).
+safety interruption of another lane. Advisors for those calls: **Opus 5.6 @ high, Sol 6.2 @ high**; designated approval is
+the council of `claude-opus-5-6`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12).
 
 Everything else the driver runs to completion and reports past-tense — no "should I?" menus.
 

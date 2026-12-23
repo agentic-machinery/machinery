@@ -20,6 +20,7 @@ is never moved: a failed pre-release is marked withdrawn and the next version re
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import fcntl
 import hashlib
@@ -3517,7 +3518,7 @@ class Cut:
             summary = f"no wheel file changed since v{self.baseline}"
             self.say(f"product tests the release changes: {summary}")
             return summary
-        selected, imports, reads = _select_product_tests(product, targets, shipped)
+        selected, imports, reads = _runnable_product_tests(product, targets, shipped)
         self.say(f"product tests the release changes: {len(selected)} file(s) import ({imports}) or read "
                  f"({reads}) {len(targets)} changed wheel file(s) since v{self.baseline}")
         if not selected:
@@ -5513,12 +5514,38 @@ def _product_test_marker() -> str:
     return f"({ADMISSION_MARKER}) and not repo_wide"
 
 
+def _only_repo_wide(source: bytes) -> bool:
+    """Whether every test of a file carries ``repo_wide``, so :func:`_product_test_marker` leaves none to run.
+
+    A file with any other test function, wherever it is defined, is kept.
+    """
+    def marked(nodes: Iterable[ast.expr]) -> bool:
+        return any(isinstance(node, ast.Attribute) and node.attr == "repo_wide" for node in nodes)
+
+    tree = ast.parse(source)
+    marks = [node.value for node in tree.body if isinstance(node, ast.Assign)
+             and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)]
+    if any(marked(value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]) for value in marks):
+        return True
+    tests = [marked(node.decorator_list) for node in ast.walk(tree)
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")]
+    return bool(tests) and all(tests)
+
+
+def _runnable_product_tests(
+    product: Path, targets: set[str], shipped: dict[str, bytes],
+) -> tuple[list[str], int, int]:
+    """:func:`_select_product_tests` without files whose every test the run deselects: pytest exits 5 on those alone."""
+    selected, imports, reads = _select_product_tests(product, targets, shipped)
+    return [path for path in selected if not _only_repo_wide((product / path).read_bytes())], imports, reads
+
+
 def _consumer_selection(args: argparse.Namespace) -> int:
     try:
         if not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (args.base, args.head)):
             raise CutError("expected full machinery commit SHAs")
         targets, shipped = _wheel_targets(args.machinery, args.base, args.head, args.wheel)
-        selected, imports, reads = _select_product_tests(args.product, targets, shipped)
+        selected, imports, reads = _runnable_product_tests(args.product, targets, shipped)
         history = bool(selected) and _needs_product_history(args.product, selected)
     except (CutError, OSError, subprocess.SubprocessError, ValueError, zipfile.BadZipFile) as exc:
         print(f"consumer selection failed: {exc}", file=sys.stderr)

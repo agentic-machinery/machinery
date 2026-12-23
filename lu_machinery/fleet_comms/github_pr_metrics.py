@@ -14,6 +14,7 @@ from typing import Any
 from lu_machinery.api.model_stats_rows import REPOSITORY_SLUG, timestamp
 from lu_machinery.ci import pr_size_warning
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.orchestration.fleet_repos import registered_repo
 from lu_machinery.orchestration.integration_sweep import TRUSTED_ASSOCIATIONS, GitHubAdapter, SweepError
 from lu_machinery.review.record_cf_verdict import isolated_object_store, publication_of
 
@@ -32,12 +33,14 @@ def _parse_ts(value: str | None) -> datetime | None:
 
 def collect_github_pr_metrics(
     *,
-    repo: str = "learn-ukrainian/learn-ukrainian.github.io",
+    repo: str | None = None,
     search: str = "fleet-comms",
     limit: int = 30,
     gh_bin: str = "gh",
 ) -> dict[str, Any]:
-    """Return open→merge latency stats for matching PRs (metadata only)."""
+    """Return open→merge latency stats for matching PRs (metadata only); *repo* defaults to the registry's default row."""
+    if repo is None:
+        repo = registered_repo().github
     cmd = [
         gh_bin,
         "pr",
