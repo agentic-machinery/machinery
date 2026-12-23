@@ -433,7 +433,6 @@ def test_machinery_readers_refuse_overlong_digit_captures_without_unbounded_int(
     import sys
 
     from lu_machinery import gh_merge_queue_status, release_cut
-    from lu_machinery.api import issues_router
     from lu_machinery.ci import check_agent_attribution, ci_timings, queue_review_gate
     from lu_machinery.hygiene import branch_sweep
     from lu_machinery.orchestration import merge_queue_keeper, postmerge_criteria
@@ -443,12 +442,6 @@ def test_machinery_readers_refuse_overlong_digit_captures_without_unbounded_int(
     prev_limit = sys.get_int_max_str_digits()
     sys.set_int_max_str_digits(0)
     try:
-        assert issues_router._extract_supersede_hint(f"superseded-by: #{huge}\nmerged-in: PR #{huge}") == {}
-        assert issues_router._extract_supersede_hint("superseded-by: #42\nmerged-in: PR #43") == {
-            "superseded_by": 42,
-            "merged_in_pr": 43,
-        }
-
         assert ci_timings.extract_pr_number(f"gh-readonly-queue/main/pr-{huge}-abcdef") is None
         assert ci_timings.extract_pr_number(f"pr-{huge}") is None
         with pytest.raises(ValueError, match="Invalid --since format"):

@@ -536,7 +536,7 @@ the parameters and `/docs` is the interactive explorer. The primary routes:
 | Message plane, Fleet Comms metrics, dead letters | `GET /api/comms/v1/plane-status`, `GET /api/comms/v1/metrics`, `GET /api/comms/v1/dead-letters` |
 | Queued deliveries per seat; my inbox count | `GET /api/fleet/seats`, `GET /api/comms/inbox?agent=<seat>` |
 | Open PRs with CI, review and queue state | `GET /api/git/pull-requests` |
-| Issues by category, stream hygiene, daily upkeep | `GET /api/issues/map`, `GET /api/issues/streams`, `GET /api/issues/upkeep` |
+| Issue stream hygiene, daily upkeep | `GET /api/issues/streams`, `GET /api/issues/upkeep` |
 | Which worktrees exist and which branches are they on? | `GET /api/worktrees` |
 | Subscription usage, pace and limits | `GET /api/runtime/subscriptions`, `GET /api/state/pace/v1`, `GET /api/ai-accounts/v1` |
 | Routing budget and recent routing decisions | `GET /api/state/routing-budget`, `GET /api/runtime/routing` |
@@ -592,10 +592,10 @@ through Fleet Comms; the CTO opens, folds or drops them.
 - **Cold start**: your queue = YOUR stream's epic checklist/sub-issues, not the global
   issue list. Check `/api/issues/streams` (from `lu_machinery.orchestration.issue_stream_audit`) for drift.
 - **Before the CTO or eggbot files (#10665)**: search open issues for duplicates by symptom AND by
-  affected file, starting from `/api/issues/upkeep` (check `generated_at`) and
-  `/api/issues/map`. When an open parent issue has the same outcome, add the finding there as
-  a checklist item. Open a new linked issue only when the work needs its own PR or has a
-  different outcome, and give it an owner and acceptance criteria. Security work and
+  affected file, starting from `/api/issues/upkeep` (check `generated_at`). When an open parent
+  issue has the same outcome, add the finding there as a checklist item. Open a new linked issue
+  only when the work needs its own PR or has a different outcome, and give it an owner and
+  acceptance criteria. Security work and
   evidence-backed preventive reliability work may keep their own issue.
 - **Creating an issue (CTO or eggbot)**: link it to its stream epic AT CREATION — native sub-issue
   (preferred) or a `#N` checklist line in the epic body. An unlinked issue is an ORPHAN
