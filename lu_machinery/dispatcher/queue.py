@@ -64,6 +64,8 @@ _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_h
 # The peer's own state, not a mismatch with the job: the job can run there once this clears.
 _PEER_FOR_NOW = _PEER_FULL | {"pressure_unknown", "load_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch",
                               "quarantined", "queue_order"}
+# The peer gave no usable answer, or is set aside until one of its answers clears that. A start that waits, waits on.
+_PEER_SILENT = frozenset({"load_unknown", "reply_lost", "quarantined"})
 _FREED_BY_JOBS = _HOST_LIMITS | _PEER_FULL
 # Allowance pacing, the last check of all: it runs once the full check admitted the start, and names no limit.
 _PACING = "allowance"
@@ -607,11 +609,11 @@ class Submission:
                 (_own_record(self.ticket) or {}).get("worktree_path")):
             return False  # it left a tree: the ordinary refusal ends that record, which then answers for the start
         limits = _limits(exc) or [str(reason or bucket)]
-        # Its peer no longer says its load. A start that waits already, or whose placement found that peer below the
-        # aim, waits for the next reading; a new one pinned to such a peer is refused.
-        load_unknown = limits == ["load_unknown"] and (self.ticket is not None or self.decides)
+        # A start that waits already goes on waiting for its peer's next answer. So does one whose placement found the
+        # peer below the aim and whose last look did not; a new one pinned to a silent peer is refused.
+        silent = _PEER_SILENT.issuperset(limits) and (self.ticket is not None or (self.decides and limits == ["load_unknown"]))
         full = _host_full(exc)
-        if self.ticket is None and (self.request is None or self.at_once or not (full or load_unknown)):
+        if self.ticket is None and (self.request is None or self.at_once or not (full or silent)):
             return False
         before = cast("Ticket", self.ticket or self.request)
         known = set(before["waits_for"])
@@ -619,7 +621,7 @@ class Submission:
         turn_lost = bool(before.get("for_turn")) and "subscription" in limits and not full
         if hold is not None:
             known.discard(_PACING)  # the reservation is made, so pacing admitted it
-        seen = set(_limits(exc)) - {"queue_order", "release_pause", "load_unknown"}
+        seen = set(_limits(exc)) - {"queue_order", "release_pause"} - _PEER_SILENT
         if not _limits(exc) and reason is store.RefusalReason.SUBSCRIPTION_CAPACITY:
             seen = {_PACING}
         if seen and (full or self.decides):
@@ -629,8 +631,8 @@ class Submission:
         if _PACE in limits:
             meter = (getattr(exc, "admission_record", None) or {}).get("meter")
         # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
-        # A release pause, a busy admission lock, an unknown load or malformed settings end a try before it learns anything.
-        learned_nothing = (load_unknown or reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
+        # A release pause, a busy admission lock, a silent peer or malformed settings end a try before it learns anything.
+        learned_nothing = (silent or reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
                            or _bad_settings(exc))
         holds_back = (full or (learned_nothing and bool(waits_for))) and _FREED_BY_JOBS.issuperset(waits_for)
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
@@ -653,7 +655,7 @@ class Submission:
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
-        if full or load_unknown or (reason is not None and reason.retryable and "host_reading" not in limits and not turn_lost):
+        if full or silent or (reason is not None and reason.retryable and "host_reading" not in limits and not turn_lost):
             raise Queued(self.ticket, again=True) from None
         return True
 

@@ -1,6 +1,5 @@
 """Read-only placement through the dispatch command and its supervisor."""
 
-import contextlib
 import io
 import ipaddress
 import json
@@ -2017,55 +2016,78 @@ def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(worl
     assert runtime_router._routing_admission(record, write=False, refusal=None)["state"] == "forced"
 
 
-@pytest.mark.parametrize("report", [3.0, None, "lost", "slow lock"])
+def _outlast_the_reading(monkeypatch):
+    """The admission lock, the task-record scan and the slot's own checks take longer than a load reading is valid."""
+    reserve_slot = placement.reserve_slot
+
+    def slow(*args, **kwargs):
+        now = time.monotonic()
+        with monkeypatch.context() as later:
+            later.setattr(host_admission.time, "monotonic", lambda: now + 31.0)
+            return reserve_slot(*args, **kwargs)
+
+    monkeypatch.setattr(placement, "reserve_slot", slow)
+
+
+@pytest.mark.parametrize("report", [3.0, None, "lost", "too old"])
 def test_a_peers_load_is_judged_right_before_the_start_is_reserved(world, monkeypatch, report):
     """Defect class: the checks outlast the load reading, so a start is reserved on an old one or is dropped (#2798)."""
     world.enable(weight="normal")
-    monkeypatch.setattr(worker, "reconcile_placement", lambda *_: None)
     monkeypatch.setattr(queue, "enabled", lambda: True)
     monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
                         lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
     monkeypatch.setenv(dispatch_admission.ENV_MAX_LOAD_PER_CPU, "1.0")
-    hello, lock = world.hands.hello, host_admission._capacity_lock
+    good_hello, no_check = world.hands.hello, headroom.check_runtime
 
-    def last_hello():
-        if report == "lost":
-            raise placement.HandsReplyLost("hello")
-        return {**hello(), "load_per_cpu": 0.1 if report == "slow lock" else report}
-
-    @contextlib.contextmanager
-    def slow_lock(placed):
-        with lock(placed) as pool, monkeypatch.context() as later:
-            now = time.monotonic()
-            later.setattr(host_admission.time, "monotonic", lambda: now + 31.0)
-            yield pool
+    def lost_hello():
+        raise placement.HandsReplyLost("hello")
 
     def last_check(*_args, **_kwargs):  # the last check before the start is reserved
-        monkeypatch.setattr(world.hands, "hello", last_hello)
-        if report == "slow lock":
-            monkeypatch.setattr(host_admission, "_capacity_lock", slow_lock)
+        if report == "too old":
+            _outlast_the_reading(monkeypatch)
+        else:
+            monkeypatch.setattr(world.hands, "hello", lost_hello if report == "lost" else
+                                lambda: {**good_hello(), "load_per_cpu": report})
 
-    monkeypatch.setattr(headroom, "check_runtime", last_check)
-    code, output = world.dispatch("--server", PEER, initialize_process=True)
+    with monkeypatch.context() as first:
+        first.setattr(headroom, "check_runtime", last_check)
+        code, output = world.dispatch("--server", PEER, initialize_process=True)
     assert code == 0 and "queued at position 1" in output.err, output.err
-    assert queue.tickets()[0]["limits"] == ["load_above_aim" if report == 3.0 else "load_unknown"]
+    [ticket] = queue.tickets()
+    assert ticket["limits"] == ["load_above_aim" if report == 3.0 else "load_unknown"]
     assert store.read(TASK, missing_ok=True) is None and world.index.count(PEER) == 0
+    if report != "lost":
+        return
+
+    def next_try():
+        with monkeypatch.context() as again:
+            again.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+            again.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"Review this public checkout.")))
+            return world.dispatch("--server", PEER, initialize_process=True)
+
+    monkeypatch.setattr(headroom, "check_runtime", no_check)
+    code, output = next_try()  # the reply its placement asks for is lost too, which sets the peer aside
+    assert code == os.EX_TEMPFAIL and queue.tickets()[0]["limits"] == ["reply_lost"], output.err
+    assert world.index.quarantined(PEER)
+    monkeypatch.setattr(world.hands, "hello", good_hello)
+    code, output = next_try()
+    assert code == 0 and store.read(TASK)["run_nonce"] == ticket["run_nonce"], output.err
 
 
-@pytest.mark.parametrize(("planned", "last"), [(3.0, 0.1), (0.1, 3.0)])
-def test_an_override_used_at_either_reading_is_recorded(world, monkeypatch, planned, last):
-    """Defect class: the peer's load changes between the readings, and the record forgets the override (#2798)."""
+@pytest.mark.parametrize(("planned", "last", "refusal"), [
+    (3.0, 0.1, "load_above_aim"), (0.1, 3.0, "load_above_aim"), (0.1, "too old", "load_unknown")])
+def test_an_override_used_at_any_look_is_recorded(world, monkeypatch, planned, last, refusal):
+    """Defect class: the peer's load changes, or its reading expires, and the record forgets the override (#2798)."""
     world.enable(weight="normal")
     monkeypatch.setattr(worker, "reconcile_placement", lambda *_: None)
     monkeypatch.setenv(dispatch_admission.ENV_MAX_LOAD_PER_CPU, "1.0")
     world.hands.capabilities = {"load_per_cpu": planned}
-    monkeypatch.setattr(headroom, "check_runtime",
-                        lambda *_a, **_k: world.hands.capabilities.update(load_per_cpu=last))
+    monkeypatch.setattr(headroom, "check_runtime", lambda *_a, **_k: (
+        _outlast_the_reading(monkeypatch) if last == "too old" else world.hands.capabilities.update(load_per_cpu=last)))
     code, output = world.dispatch("--force-admission", "urgent repair")
     assert code == 0, output.err
     record = store.read(TASK)
-    assert (record["server"], record["placement"]["overridden"], record["admission"]["forced"]) == (
-        PEER, "load_above_aim", True)
+    assert (record["server"], record["placement"]["overridden"], record["admission"]["forced"]) == (PEER, refusal, True)
 
 
 def test_dispatches_that_read_the_same_free_memory_cannot_all_take_it(world, monkeypatch):

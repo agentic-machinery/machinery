@@ -401,10 +401,12 @@ def plan_placement(
         covered[name] = index.names(name)
         try:
             snapshot = config.snapshot(hands)
-        except (placement.HandsUnreachable, placement.HandsReplyLost):
+        except (placement.HandsUnreachable, placement.HandsReplyLost) as exc:
             if not dry_run:
                 placement.quarantine(tasks, name)
             if server == name:
+                if isinstance(exc, placement.HandsReplyLost):  # it was reached, so a start that waits for it waits on
+                    raise placement.PlacementError("placement_server_ineligible", f"{name}: reply_lost") from None
                 raise placement.PlacementError("placement_unreachable") from None
             snapshots[name] = None
             continue
@@ -1278,10 +1280,6 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         locked_eval = None
         try:
             with gate or contextlib.nullcontext(), _capacity_lock(placed) as capacity_pool:
-                if (peer is not None and force_reason is None
-                        and time.monotonic() - peer.taken_at > placement_config.settings.snapshot_max_age_s):
-                    # The lock was busy for longer than the reading is valid.
-                    raise placement.PlacementError("placement_server_ineligible", f"{peer.server}: load_unknown")
                 sampled_ns = time.monotonic_ns()
                 is_review = bool(review) and mode == "read-only" and orchestrator is None
                 check_turn_child_cap(
@@ -1326,21 +1324,34 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         if getattr(spec, "agy_account", None) is not None:
                             hold["agy_account"] = spec.agy_account
                     hold["admission"] = current.to_record(force_reason=force_reason)
-                    if placement_decision is not None and placement_decision.overridden is not None:
-                        # Main's own check admitted it; the override passed the peer's load.
-                        hold["admission"].update(
-                            admitted=False, forced=True, limits_hit=[*current.limits_hit, "load"],
-                            failures=[*current.failures, f"{placement_decision.server}: {placement_decision.overridden}"])
                     if placement_decision is not None:
                         hold["placement"] = placement_decision.to_record()
                     path = store.record_path(task_id)
+
+                    def publish_placed(hold=hold, admission=current) -> None:
+                        """Judge the reading's age here: every lock and scan that could outlast it is behind."""
+                        overridden = placement_decision.overridden
+                        if (peer is not None and overridden is None
+                                and time.monotonic() - peer.taken_at > placement_config.settings.snapshot_max_age_s):
+                            overridden = "load_unknown"
+                            if force_reason is None:
+                                raise placement.PlacementError(
+                                    "placement_server_ineligible", f"{peer.server}: {overridden}")
+                        if overridden is not None:
+                            # Main's own check admitted it; the override passed the peer's load.
+                            hold["placement"]["overridden"] = overridden
+                            hold["admission"].update(
+                                admitted=False, forced=True, limits_hit=[*admission.limits_hit, "load"],
+                                failures=[*admission.failures, f"{placement_decision.server}: {overridden}"])
+                        store._write(path, hold, exclusive=True)
+
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:
                             raise ValueError(taken)
                         if placed:
                             room, covered = peer_room
                             placement.reserve_slot(path.parent, placement_decision.server, room, task_id, nonce,
-                                                   lambda: store._write(path, hold, exclusive=True), covered)
+                                                   publish_placed, covered)
                         else:
                             store._write(path, hold, exclusive=True)
                 else:

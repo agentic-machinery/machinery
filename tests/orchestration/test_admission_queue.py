@@ -245,9 +245,11 @@ def test_a_start_waits_while_both_servers_are_above_the_load_aim(waiting, monkey
     pinned = _submit("pinned", "--server", "peer", brief=b"other", refusal=busy).ticket
     # A reading that goes missing neither ends that wait nor gives its place away.
     unknown = placement.PlacementError("placement_server_ineligible", "peer: load_unknown")
-    assert isinstance(_retry(monkeypatch, pinned, unknown, "--server", "peer", brief=b"other"), queue.Queued)
-    held = queue._held(pinned)
-    assert (held["limits"], held["waits_for"], held["holds_back"]) == (["load_unknown"], ["load_above_aim"], True)
+    for code in ("load_unknown", "reply_lost", "quarantined"):
+        silent = placement.PlacementError("placement_server_ineligible", f"peer: {code}")
+        assert isinstance(_retry(monkeypatch, pinned, silent, "--server", "peer", brief=b"other"), queue.Queued)
+        held = queue._held(pinned)
+        assert (held["limits"], held["waits_for"], held["holds_back"]) == ([code], ["load_above_aim"], True)
     queue.cancel("pinned")
 
     def no_reading():
