@@ -951,6 +951,8 @@ def test_peer_refuses_invalid_settings_without_fallback(world, monkeypatch, miss
 
 
 def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
+    from lu_machinery.fleet import account_watch
+
     world.enable()
     world.hands.fail_prepare = True
     code, output = world.dispatch("--server", PEER)
@@ -961,6 +963,33 @@ def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
     assert record["provider_pgid"] is None and world.hands.provider_execs == 0 and not world.messages
     assert world.index.quarantine_reason(PEER) == "placement_unreachable"
     assert world.index.count(PEER) == 1
+    assert account_watch._launch_result({"task_id": TASK, "run_nonce": record["run_nonce"]}, None, []) == "refused"
+
+
+@pytest.mark.parametrize("stage, expected", [("prepare", "refused"), ("start", "refused"), ("lost", "pending")])
+def test_watch_distinguishes_peer_refusal_from_a_lost_start_reply(world, monkeypatch, stage, expected):
+    """Only proven pre-launch failures may release a writer, even after a quiet stop."""
+    from lu_machinery.fleet import account_watch
+
+    world.enable()
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+
+    def refuse(*_args):
+        raise placement.HandsRefused("busy")
+
+    if stage == "lost":
+        world.hands.lose_start_reply = True
+    else:
+        monkeypatch.setattr(world.hands, stage, refuse)
+    record = world.supervise()
+    assert record["status"] == "failed" and record.get("provider_started_at") is None
+    attempt = {"task_id": TASK, "run_nonce": record["run_nonce"]}
+    assert account_watch._launch_result(attempt, None, []) == expected
+    sidecar = placement.PlacementRun.record_path(placement.state_directory(world.tasks), TASK, record["run_nonce"])
+    data = json.loads(sidecar.read_text())
+    sidecar.write_text(json.dumps({**data, "nonce": "0" * 32, "launches": {}}))
+    assert account_watch._launch_result(attempt, None, []) == "pending"
 
 
 @pytest.mark.parametrize("verification_brief", [False, True])

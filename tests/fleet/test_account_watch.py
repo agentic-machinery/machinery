@@ -1327,6 +1327,8 @@ def test_lost_pre_admission_refusal_does_not_wedge_the_next_tick(tmp_path):
     ({"provider_pgid": None, "status": "crashed"}, "later"),
     ({"provider_pgid": None, "status": "crashed", "server": "peer"}, None),
     ({"status": "cancelled"}, None),
+    ({"status": "crashed", "returncode_reason": "spawn_process_missing", "pid": None}, "later"),
+    ({"status": "crashed", "returncode_reason": "spawn_process_missing"}, None),
     ({}, None),
     ({"provider_pgid": 42}, None),
     ({"provider_pgid": None, "first_output_at": "seen"}, None),
@@ -1346,7 +1348,7 @@ def test_late_supervisor_refusal_needs_positive_proof_before_releasing_scope(tmp
 
     _cycle(tmp_path, pools, spawning, now)
     refusal = {} if "status" in evidence else {"status": "failed", "never_started_reason": "headroom"}
-    _record(calls[0], now, pid=11, provider_started_at=None, **refusal, **evidence)
+    _record(calls[0], now, provider_started_at=None, **{"pid": 11, **refusal, **evidence})
     report = _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
     assert [row["item_id"] for row in report["dispatches"]] == ([expected] if expected else [])
     assert aw.load_queue(state) == ([first] if expected else [first, later])

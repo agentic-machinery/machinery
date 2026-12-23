@@ -594,8 +594,10 @@ def _conflicts(item: Mapping[str, Any], paths: list[str], holds: list[dict]) -> 
 
 
 def _unspawned(record: dict) -> bool:
+    from lu_machinery.dispatcher import placement
     from lu_machinery.dispatcher.types import StartRefusal
     from lu_machinery.orchestration.dispatch_admission import (
+        NEVER_STARTED_LAUNCH_FIELDS,
         classify_never_started_refusal,
         is_unspawned_terminal_record,
     )
@@ -611,6 +613,15 @@ def _unspawned(record: dict) -> bool:
         return True
     if record.get("usage") is not None:
         return False
+    if (record.get("status") == "crashed" and record.get("returncode_reason") == "spawn_process_missing"
+            and all(record.get(key) is None for key in NEVER_STARTED_LAUNCH_FIELDS)):
+        return True
+    server = record.get("server")
+    if (no_child and isinstance(server, str) and server != placement.MAIN
+            and record.get("status") in ("failed", "cancelled", "crashed", "timeout")
+            and not record.get("never_started_reason")):
+        task = record["task_id"]
+        return placement.refused_before_launch(store.record_path(task).parent, task, record["run_nonce"], server)
     # A supervisor can refuse before Popen. The worker explicitly records a null
     # provider group in that case. Its absence on an ambiguous launch proves nothing.
     return (is_unspawned_terminal_record(record) or classify_never_started_refusal(record)[0]

@@ -1232,6 +1232,29 @@ def state_directory(tasks: Path) -> Path:
     return tasks / "placement"
 
 
+def refused_before_launch(tasks: Path, task_id: str, nonce: str, server: str) -> bool:
+    """A terminal run cannot send a first start after this check. Lost replies never prove refusal."""
+    try:
+        run = _read_json(PlacementRun.record_path(state_directory(tasks), task_id, nonce))
+    except (OSError, ValueError):
+        return False
+    if (run.get("task_id") != task_id or run.get("nonce") != nonce or run.get("server") != server
+            or run.get("h") != run_hash(task_id, nonce) or run.get("committed") is not False
+            or run.get("status") not in ("failed", "cancelled", "timeout", "crashed")):
+        return False
+    launches = run.get("launches")
+    if launches == {}:
+        return "current_launch" not in run  # start() persists both fields before calling the peer
+    # _start_failed preserves the explicit refusal only after a fenced, quiet check.
+    # A quiet stop after a lost reply can also mean the provider ran to completion.
+    if not isinstance(launches, dict) or len(launches) != 1:
+        return False
+    first = launches.get("1")
+    return (isinstance(first, dict) and run.get("current_launch") == 1
+            and str(run.get("error")).startswith("placement_start_refused:")
+            and first.get("state") == "stopped" and first.get("invocation_id") is None)
+
+
 def check_prepare(report: object, expected: Mapping[str, str]) -> None:
     """Refuse a checkout the read-only boundary would refuse (linked worktree, branch, registered origin, pins)."""
     if not isinstance(report, Mapping):
