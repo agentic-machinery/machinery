@@ -586,18 +586,27 @@ def test_orchestrator_settle_records_delegated_children(batch_state: Path) -> No
      "review_test_environment_stale"),
     ("placement_import_refused:seal_invalid: no receipt; hands_serve: exec_failed: ValueError", "exec_failed"),
     ("codex: exited with status 2: hands_serve: placed_site_deps_invalid", "placed_site_deps_invalid"),
-    ("codex: exited with status 2: hands_serve: Refused", None),
+    ("codex: exited with status 2: hands_serve: my_private_word", None),
     ("claude: exited with status 1: my_private_word: text", None),
-    ("review_setup_failed: my_private_word: text", "review_setup_failed"),
+    ("my_private_word: text", None),
+    ("placement_import_refused:seal_invalid: no receipt; my_private_word: text", None),
     ("plain words", None),
     (None, None),
 ])
 def test_failed_run_records_the_dispatchers_own_code(error: str | None, cause: str | None) -> None:
     """Defect class: a failed run settles without a cause although its record names one, so failures cannot be
     grouped; or text a provider wrote is published as a cause."""
-    event = emit_mod.settlement_event({**_record(), "status": "failed", "error": error}, repos=REPOS)
+    record = {**_record(), "status": "failed", "error": error, "placement": {"server": "peer"}}
+    event = emit_mod.settlement_event(record, repos=REPOS)
     assert event["settle_cause"] == cause
     assert "invalid_fields" not in event
+
+
+def test_a_run_on_main_takes_no_code_from_its_providers_output() -> None:
+    """Defect class: a provider on main prints the second server's start refusal and names the run's cause."""
+    error = "codex: exited with status 2: hands_serve: placed_site_deps_invalid"
+    event = emit_mod.settlement_event({**_record(), "status": "failed", "error": error}, repos=REPOS)
+    assert event["settle_cause"] is None
 
 
 @pytest.mark.parametrize("extra", [{"status": "done"}, {"status": "cancelled"},

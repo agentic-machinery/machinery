@@ -231,9 +231,15 @@ _LABEL_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}\Z")
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _TICKET_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/(?!\.{1,2}#)[A-Za-z0-9_.-]+#[1-9][0-9]{0,18}")
 _SETTLE_CAUSE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-# A code of the dispatcher's own in a record's error: lowercase words joined by "_".
-_ERROR_CODE = re.compile(r"(?=[a-z0-9_]{1,64}\Z)[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
-_PLACED_START_REFUSED = re.compile(r"[a-z]+: exited with status \d+: hands_serve: ")
+# The dispatcher's own codes in a record's error. A closed list: other text there can come from a provider.
+_ERROR_CODES = frozenset({
+    "changes_report_missing_or_invalid", "commit_missing", "exec_failed", "not_descendant", "orphaned_child_tasks",
+    "outside_owned_paths", "paths_unverifiable", "placed_site_deps_invalid", "placement_commits_missing",
+    "placement_landing_refused", "placement_sources_binding_invalid", "placement_sources_protocol_unproven",
+    "placement_sources_read_transport", "placement_sources_read_unproven", "placement_start_unknown",
+    "publication_unverifiable", "review_test_environment_stale", "review_test_environment_unavailable",
+    "worker_memory_cap_oom",
+})
 ORCHESTRATOR_ORPHANED_CHILDREN = "orchestrator_orphaned_children"
 _WATCHDOG_TIMEOUT_CODES = frozenset({"initial_response_timeout", "stdout_silence_timeout", "scope_runtime_max_timeout"})
 _TIMEOUT_CODES = _WATCHDOG_TIMEOUT_CODES | {
@@ -807,28 +813,22 @@ def _settle_cause(record: Mapping[str, Any]) -> object:
     reason = record.get("no_deliverable_reason")
     if reason is None:
         started = record.get("never_started_reason") is None
-        return _error_code(record.get("error")) if started and record.get("status") in _UNDELIVERED else None
+        return _error_code(record) if started and record.get("status") in _UNDELIVERED else None
     return reason.partition(":")[0] if isinstance(reason, str) else reason
 
 
 _UNDELIVERED = ("failed", "crashed", "no_deliverable", "rate_limited")
 
 
-def _error_code(error: object) -> str | None:
-    """The code the dispatcher wrote at the start of ``error``, or None. A placed run's error is a chain of codes and
-    its last one says what went wrong. Any other text can come from a provider and is never read."""
+def _error_code(record: Mapping[str, Any]) -> str | None:
+    """The listed code at the start of the record's error, or None. The error of a run on a placement server is a
+    chain of codes, whose last one says what went wrong."""
+    error = record.get("error")
     if not isinstance(error, str):
         return None
-    text = _PLACED_START_REFUSED.sub("placement_start: ", error, count=1) if _PLACED_START_REFUSED.match(error) else error
-    text = text.replace(":receipt: ", ":", 1).replace(": no receipt; hands_serve: ", ":", 1)
-    codes: list[str] = []
-    for part in text.split(":"):
-        if not _ERROR_CODE.fullmatch(part.strip()):
-            break
-        codes.append(part.strip())
-        if not codes[0].startswith("placement_"):
-            break
-    return codes[-1] if codes and codes != ["placement_start"] else None
+    parts = [part.strip() for part in error.split(":")]
+    chain = run_host_id(record) is not None and (parts[0].startswith("placement_") or parts[2:3] == ["hands_serve"])
+    return next((part for part in (reversed(parts) if chain else parts[:1]) if part in _ERROR_CODES), None)
 
 
 def _settlement_timeout_code(record: Mapping[str, Any]) -> str | None:
