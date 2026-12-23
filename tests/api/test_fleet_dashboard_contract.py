@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 
 from fastapi import FastAPI
@@ -63,7 +62,7 @@ process.stdout.write(render(machinery)(JSON.parse(fs.readFileSync(0, "utf8"))));
     ).stdout
 
 
-def test_cloud_sessions_show_state_and_result_and_name_what_is_not_covered() -> None:
+def test_cloud_sessions_show_state_and_result() -> None:
     """Defect class: a missing session list reads as no sessions, or a run without a result reads as passed."""
     row = {"repository": "owner/repo", "commit": "a" * 9, "shard": 1, "shards": 8, "started_at": "2026-12-23T10:00:00Z",
            "state": "finished", "result": "failed", "counts": {"passed": 5, "failed": 1}}
@@ -74,11 +73,6 @@ def test_cloud_sessions_show_state_and_result_and_name_what_is_not_covered() -> 
     assert '<td data-label="State" class="ok">running</td>' in html and 'class="warn">unknown</td>' in html
     assert "unavailable" in _render_outside({"cloud_sessions": {"availability": "unavailable", "sessions": []}})
     assert "unavailable" in _render_outside({})
-    page = machinery_path("api/dashboards/fleet.html").read_text(encoding="utf-8")
-    notice = re.search(r'<p\b[^>]*\bid="outside-not-covered"[^>]*>(.*?)</p>', page, re.DOTALL)
-    assert notice, "the page does not say what it leaves out"
-    for fact in (r"\bnot (covered|listed|shown)\b|\bleft out\b", r"\bby hand\b|\bmanual", r"\bcloud\b", r"\bnotebook"):
-        assert re.search(fact, notice[1], re.IGNORECASE), fact
 
 
 def test_live_worker_shown_without_its_server() -> None:

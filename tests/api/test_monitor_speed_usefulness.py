@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import re
 import subprocess
+from html.parser import HTMLParser
 
 import pytest
 from fastapi.testclient import TestClient
@@ -357,8 +358,14 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     assert index_page.count('aria-live="polite"') == 8
 
     def live_regions(page: str) -> dict[str | None, str | None]:
-        tags = [dict(re.findall(r'([\w-]+)="([^"]*)"', tag)) for tag in re.findall(r"<p\b[^>]*>", page)]
-        return {attributes.get("id"): attributes.get("aria-live") for attributes in tags}
+        found: dict[str | None, str | None] = {}
+
+        class Reader(HTMLParser):
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                found[dict(attrs).get("id")] = dict(attrs).get("aria-live")
+
+        Reader().feed(page)
+        return found
 
     live = live_regions(index_page)
     for panel in ("brief-blocked", "brief-limits", "brief-pace", "brief-delivered", "alerts", "coordinators", "disk", "tools"):

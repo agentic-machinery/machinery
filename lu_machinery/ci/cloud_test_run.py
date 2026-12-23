@@ -205,15 +205,18 @@ def remember(slot: IO[str], session: str) -> None:
     slot.flush()
 
 
+def replace_file(target: Path, text: str) -> None:
+    new = target.with_suffix(".new")
+    new.write_text(text, encoding="utf-8")
+    new.replace(target)
+
+
 def note(slot: IO[str], session: str, record: Mapping[str, object]) -> None:
     """Keep the session's newest run for the fleet page, in a file beside the slots. A failure here never stops a run.
 
     The file is named after the session, not the slot: a slot can get a new session while its old one still works."""
-    target = Path(slot.name).with_name(f"{session}.json")
     try:
-        new = target.with_suffix(".new")
-        new.write_text(json.dumps(record), encoding="utf-8")
-        new.replace(target)
+        replace_file(Path(slot.name).with_name(f"{session}.json"), json.dumps(record))
     except OSError as exc:
         with contextlib.suppress(OSError):  # the log can be on the same full disk
             print(f"the fleet page will not show this session ({type(exc).__name__})", file=sys.stderr)
@@ -266,7 +269,7 @@ def note_sending(slot: IO[str], session: str, record: Mapping[str, object]) -> C
             if earlier is None:
                 target.unlink()
             else:
-                target.write_text(earlier, encoding="utf-8")
+                replace_file(target, earlier)
     return undo
 
 
