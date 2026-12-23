@@ -743,7 +743,7 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> tupl
 
 
 # What a refusal's text starts with: its bucket, the program, then the code itself. The rest is free text.
-_REFUSAL_LEAD = re.compile(r"(?:[a-z_]+: )?(?:dispatcher: )?([a-z]+(?:_[a-z0-9]+)+): ")
+_REFUSAL_LEAD = re.compile(r"(?:[a-z_]+: )?(?:dispatcher: )?([a-z]+_[a-z0-9_]+): ")
 
 
 def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any] | None:
