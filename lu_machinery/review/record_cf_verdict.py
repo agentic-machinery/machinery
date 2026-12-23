@@ -2055,6 +2055,21 @@ def refuse_excluded_only_range(facts: BranchReviewFacts, *, repo_root: Path, exc
         )
 
 
+def _import_commit(repo_root: Path, sha: str) -> None:
+    """Fetch a commit GitHub named when this checkout lacks it; no ref changes."""
+    deadline = time.monotonic() + BRANCH_FACTS_TIMEOUT_S
+    try:
+        _facts_git(repo_root, ["cat-file", "-e", f"{sha}^{{commit}}"], deadline=deadline, code=FACTS_TARGET_UNKNOWN)
+    except BranchFactsError as exc:
+        if exc.timed_out:
+            raise
+        _facts_git(
+            repo_root, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                        "--no-prune", "--refmap=", "origin", sha],
+            deadline=deadline, code=FACTS_TARGET_UNKNOWN,
+        )
+
+
 def pr_review_facts(
     repository: str,
     pr_number: int,
@@ -2099,17 +2114,7 @@ def pr_review_facts(
         # leaving tracking refs and FETCH_HEAD untouched even if the configured remote has a refmap.
         if not current_head or not SHA.fullmatch(head_sha) or head_sha not in github_shas:
             raise RecordError("PR head missing from the verified commit listing")
-        deadline = time.monotonic() + BRANCH_FACTS_TIMEOUT_S
-        try:
-            _facts_git(repo_root, ["cat-file", "-e", f"{head_sha}^{{commit}}"], deadline=deadline, code=FACTS_TARGET_UNKNOWN)
-        except BranchFactsError as exc:
-            if exc.timed_out:
-                raise
-            _facts_git(
-                repo_root, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                            "--no-prune", "--refmap=", "origin", head_sha],
-                deadline=deadline, code=FACTS_TARGET_UNKNOWN,
-            )
+        _import_commit(repo_root, head_sha)
     exclude, base = default_branch_review_base(repo_root, head_sha, fetch=fetch)
     facts = collect_branch_review_facts(
         repository=repository,
@@ -3159,7 +3164,9 @@ def _trusted_verdict_shas(comments: Sequence[Mapping[str, Any]], login: str) -> 
     return {marker["sha"] for _, marker in _trusted_markers(comments, login)}
 
 
-def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_tip: str) -> list[str] | None:
+def clean_base_merge_descent(
+    repo_root: Path, *, approved: str, head: str, base_tip: str, strict: bool = False,
+) -> list[str] | None:
     """The base commits ``head`` merges after ``approved``, when that is all it adds; else None.
 
     The head must be one two-parent merge directly after ``approved``, with
@@ -3167,7 +3174,8 @@ def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_
     conflict, and the head's tree must be exactly Git's merge result (an empty
     remerge diff). This budget-only proof does not change the stricter merge
     proof used for author attribution. Missing objects, conflicts, any edit in
-    the merge and proof errors grant no exemption.
+    the merge and proof errors grant no exemption. With ``strict`` a proof
+    that could not be made (a missing object, a Git error) refuses instead.
     """
     deadline = time.monotonic() + BRANCH_FACTS_TIMEOUT_S
     try:
@@ -3180,6 +3188,8 @@ def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_
                 ["git", "merge-base", "--is-ancestor", parents[1], base_tip],
                 env=env, capture_output=True, check=False, timeout=30,
             )
+            if ancestry.returncode not in (0, 1):
+                raise OSError("git merge-base failed")
             if ancestry.returncode != 0:
                 return None
             # Binary-ours and modify/delete conflicts can have no remerge-diff
@@ -3188,7 +3198,9 @@ def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_
                 ["git", "merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", *parents],
                 env=env, capture_output=True, check=False, timeout=30,
             )
-            if merge.returncode != 0:  # 1 is a conflict; anything else is an error
+            if merge.returncode not in (0, 1):
+                raise OSError("git merge-tree failed")
+            if merge.returncode != 0:  # a conflict
                 return None
             fields = merge.stdout.decode("utf-8").split("\0")
             if len(fields) != 2 or fields[1] != "" or not SHA.fullmatch(fields[0]):
@@ -3200,7 +3212,9 @@ def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_
             )
             if set(diff.stdout.decode("utf-8").split("\0")) - {""}:
                 return None
-    except (RecordError, OSError, subprocess.SubprocessError, UnicodeError):
+    except (RecordError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        if strict:
+            raise RecordError(f"clean merge {head[:12]} cannot be checked: {exc}") from exc
         return None
     return [parents[1]]
 
@@ -3609,19 +3623,41 @@ def _charging(
     reply refuses: those heads cannot be counted.
     """
     # The lineage reader builds on this module, so it is imported only when a new head is counted.
-    from lu_machinery.review.capability_failure import run_started
-    from lu_machinery.review.review_lineage import (
-        capability_exemption,
-        dispatched_rounds,
-        lineage_runs,
-        provider_crash_recovery,
-    )
+    from lu_machinery.review.review_lineage import capability_exemption, lineage_runs
 
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
         runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records,
                             pr_view=pr_view)
-    key = capability_exemption(runs=runs, comments=comments, login=login)
+    return _charging_with(capability_exemption(runs=runs, comments=comments, login=login), runs, comments, login, sha)
+
+
+def settled_chargings(
+    *, task_root: Path, repository: str, number: int, branch: str, comments: Sequence[Mapping[str, Any]], login: str,
+) -> list[_Charging]:
+    """:func:`_charging` for each way the PR's reviews can still settle; a round is spent if all of them charge it.
+
+    An unfinished run may end without a reply, so it charges nothing here. The finished runs differ only in
+    which of them becomes the uncharged capability failure (``review_lineage.exemption_outcomes``).
+    """
+    from lu_machinery.review.review_lineage import TERMINAL_TASK_STATUSES, exemption_outcomes, lineage_runs
+
+    with task_archive_lock(task_root):
+        records = _budget_review_records(task_root, repository)
+        runs = [run for run in lineage_runs(task_root, repository=repository, number=number, branch=branch,
+                                            records=records)
+                if str(run.record.get("status")) in TERMINAL_TASK_STATUSES]
+    return [_charging_with(key, runs, comments, login, "")
+            for key in exemption_outcomes(runs=runs, comments=comments, login=login)]
+
+
+def _charging_with(
+    key: tuple[str, str] | None, runs: Sequence[ReviewRun], comments: Sequence[Mapping[str, Any]], login: str, sha: str,
+) -> _Charging:
+    """What ``runs`` charge when ``key``, a run's task and start, is the uncharged capability failure."""
+    from lu_machinery.review.capability_failure import run_started
+    from lu_machinery.review.review_lineage import dispatched_rounds, provider_crash_recovery
+
     exemption = None
     if key is not None:
         run = next(run for run in runs if (run.task_id, run_started(run.record)) == key)
@@ -3637,7 +3673,7 @@ def _charging(
             # model's failed run keeps its seat for the replacement.
             "second_review": is_second_review_only(run.record.get("model")),
         }
-    rounds = dispatched_rounds(runs=runs, comments=comments, login=login, exclude_head=sha)
+    rounds = dispatched_rounds(runs=runs, comments=comments, login=login, exclude_head=sha, exempt=key)
     return _Charging(rounds, exemption, provider_crash_recovery(runs, comments, login))
 
 
@@ -3727,17 +3763,17 @@ def budget_admission(
     prove = _clean_merge_descent_prover(review_root, sha, fetch=fetch)
     approval_context = cache(partial(head_approval_context, review_root, repository=repository, fetch=fetch))
     from lu_machinery.review.repair_round import repair_heads
-    from lu_machinery.review.round_extension import read_extension
+    from lu_machinery.review.round_extension import read_extensions
 
     try:
-        extension = read_extension(comments, login, repository=repository, pr=number)
+        extensions = read_extensions(comments, login, repository=repository, pr=number)
     except ValueError as exc:
         raise RecordError(str(exc)) from None
     if budget == CONTENT_REVIEW_ROUNDS:
         # Still validate historical grants, but never apply or advertise a seventh round.
-        extension = None
-    if extension is not None:
-        budget += extension.additional_rounds
+        extensions = ()
+    if extensions:
+        budget = min(budget + sum(extension.additional_rounds for extension in extensions), CONTENT_REVIEW_ROUNDS)
     recovery = None
 
     @cache
@@ -3806,8 +3842,8 @@ def budget_admission(
         counted = {head: tasks for head, tasks in charged.items() if head in exc.counted}
         roles = _budget_roles(task_root, repository, number=number, branch=branch, charged=counted)
         raise ReviewBudgetExhausted(f"{exc}; {roles}", counted=exc.counted) from None
-    if extension is not None:
-        receipt["review_round_extension"] = extension.receipt()
+    if extensions:
+        receipt["review_round_extension"] = extensions[-1].receipt()
     if recovery is not None:
         receipt["provider_crash_recovery"] = recovery
     if report_usage:

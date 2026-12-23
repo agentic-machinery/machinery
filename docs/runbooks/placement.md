@@ -295,16 +295,22 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
 ```
 
 - **What waits:** a refusal for load, host memory, memory pressure, the worker memory pool, the write-worker cap or
-  test slots, also when a subscription limit is hit at the same time, and a pinned peer without room.
-- **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), and a subscription
-  limit or release hold alone. Dry runs, orchestrator turns, relayed or in-process calls and starts with
+  test slots, also when a subscription limit is hit at the same time, and a pinned peer without room. Also a start that
+  only waits for its turn on a subscription (`limit hit: subscription_pace`): the launch interval, or the cap on that
+  subscription's live writers.
+- **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
+  subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
+  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, relayed or in-process calls and starts with
   `--expected-head` never wait; their callers retry by their own rules.
-- **Same job twice:** the key is the brief's SHA-256 with the agent, model, mode, repository, PR, branch and pinned
-  head, as resolved. A second submission joins the queued one and prints the same task id and nonce.
+- **Same job twice:** the key is the brief's SHA-256 with every option that says what runs: agent, model, effort, mode,
+  repository, PR, branch, pinned head, pinned account, server, owned paths, time limits and the rest. A second submission
+  joins the queued one and prints the same task id and nonce. Task id, initiator, the reasons for a pin, `--no-queue`
+  and `--force-admission` do not count.
 - **Order:** reviews first, then the oldest, among starts that wait for the same capacity on the same server. Load,
   memory and a peer's room are shared by readers and writers; the write cap and test slots concern writers only. A new
-  start that would pass an earlier one waits too (`limit hit: queue_order`). A start that is
-  held only by a subscription limit at a later try keeps its place and holds back nobody.
+  start that would pass an earlier one waits too (`limit hit: queue_order`). Starts that
+  wait only for their turn go in the same order on each subscription and hold back no other subscription. A start that
+  another limit stops at a later try keeps its place and leaves its turn to the next.
 - **Where it runs:** placement runs again on every try, so a queued start goes to any server that has room by then. It
   passes over a peer that an earlier start waits for.
 - **Following it:** `dispatch status`, `wait` and `cancel` accept the task id while it is queued. The Monitor's Fleet

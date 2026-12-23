@@ -710,8 +710,28 @@ def capability_exemption(
         # Unreadable events classify no run here, so more heads count; check_lineage refuses them.
         events = set()
     known = {(run.task_id, started) for run in runs if (started := _started(run.record)) is not None}
-    candidates = sorted(events & known, key=lambda key: (key[1], key[0]))
-    return candidates[0] if candidates else None
+    return min(events & known, key=lambda key: (key[1], key[0]), default=None)
+
+
+def exemption_outcomes(
+    *, runs: Sequence[ReviewRun], comments: Sequence[Mapping[str, Any]], login: str
+) -> list[tuple[str, str] | None]:
+    """Each way the lineage's one exemption can still end: as it is on record, or moved to a run not settled yet.
+
+    An unpublished run that can be classified (:func:`capability_failure.classifiable`) takes the exemption when
+    it started before the exempt run, or when there is none. A round is spent only if it is charged in every one
+    of these outcomes. Every other finished run has spent its round.
+    """
+    current = capability_exemption(runs=runs, comments=comments, login=login)
+    published = {(marker["task"], marker["started"]) for _, marker in _trusted_markers(comments, login)}
+    pending = {
+        (run.task_id, started) for run in runs
+        if (started := _started(run.record)) is not None
+        and capability_failure.classifiable(run.task_id, run.record, run.reply)
+    } - published
+    return [current, *sorted(
+        key for key in pending if current is None or (key[1], key[0]) < (current[1], current[0])
+    )]
 
 
 def _charges_round(run: ReviewRun) -> bool:
@@ -763,7 +783,7 @@ def _charges_round(run: ReviewRun) -> bool:
 
 
 def capability_candidates_only(runs: Sequence[ReviewRun], head: str) -> bool:
-    """Whether every review run at ``head`` is a finished zero-finding BLOCKED, which an exemption may uncharge.
+    """Whether an exemption may uncharge every review run at ``head`` (:func:`capability_failure.classifiable`).
 
     The dispatcher reads no PR comments, so such a head may be uncharged. Runs that do not
     charge or reserve a round cannot change that decision.
@@ -771,7 +791,7 @@ def capability_candidates_only(runs: Sequence[ReviewRun], head: str) -> bool:
     at_head = [run for run in runs if run.record.get("worktree_base_sha") == head
                and _charges_round(run)]
     return bool(at_head) and all(
-        (evidence := _finished_verdict(run)) is not None and evidence[1:3] == ("BLOCKED", 0) for run in at_head
+        capability_failure.classifiable(run.task_id, run.record, run.reply) for run in at_head
     )
 
 
@@ -781,6 +801,7 @@ def dispatched_rounds(
     comments: Sequence[Mapping[str, Any]],
     login: str,
     exclude_head: str | None = None,
+    exempt: tuple[str, str] | None = None,
 ) -> dict[str, list[str]]:
     """Each head charged or reserved by a review run, with the task ids that make it count.
 
@@ -789,9 +810,10 @@ def dispatched_rounds(
     attempt whose record proves no reply releases it when the run is not
     ``done`` (:func:`_charges_round` states every release and reservation).
     The lineage's one uncharged capability failure opens no round.
+    ``exempt`` names that run instead, for another of its :func:`exemption_outcomes`.
     ``exclude_head`` drops the round being decided.
     """
-    exempt = capability_exemption(runs=runs, comments=comments, login=login)
+    exempt = exempt or capability_exemption(runs=runs, comments=comments, login=login)
     rounds: dict[str, list[str]] = {}
     for run in runs:
         head = run.record.get("worktree_base_sha")

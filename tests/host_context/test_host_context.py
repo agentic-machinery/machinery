@@ -280,8 +280,9 @@ def _check_delegators(consumer, worker, python, release, *, legacy):
     marker.unlink()
     nested = [str(consumer / ".git/hooks/post-checkout")]
     changed = Path(worker["HOME"]) / "changed.json"
+    # Another state root holds no record of this admission.
     changed.write_text(json.dumps({**json.loads(Path(worker["LU_HOST_CONTEXT"]).read_bytes()),
-                                   "monitor_url": "http://127.0.0.1:9"}))
+                                   "state_root": worker["HOME"]}))
     for override, reason in [
         ({"LU_CODEX_HOOK_CONTEXT_SHA256": "0" * 64}, "untrusted_context"),
         ({"LU_WORKER_HOOK_ORIGINAL_CONTEXT": child["LU_HOST_CONTEXT"]}, "untrusted_context"),
@@ -449,10 +450,26 @@ def test_worker_hooks_do_not_mix_releases_during_pointer_switch(
         else:
             assert result.returncode == 2 and not result.stdout
 
+    # Host settings may change while the worker runs, also ones its environment names (#3370).
     source = Path(before["LU_HOST_CONTEXT"])
     original = source.read_bytes()
-    source.write_text(json.dumps({**json.loads(original), "monitor_url": "http://127.0.0.1:9"}))
+    settings = json.loads(original)
+    tools = {"example": {"path": "/renamed-by-an-install", "sha256": "d" * 64}}
+    running = {**before, "MONITOR_API_URL": settings["monitor_url"]}
+    source.write_text(json.dumps({**settings, "private_tools": tools, "monitor_url": "http://127.0.0.1:9"}))
+    allowed(running, old)
+    # Without its admission record only the live binding can vouch for a worker, except for the tools.
+    record = host_context._admission_record(Path(settings["state_root"]), before["LU_CODEX_HOOK_CONTEXT_SHA256"])
+    recorded = record.read_bytes()
+    record.unlink()
     refused(before, "interpreter_binding_mismatch")
+    source.write_text(json.dumps({**settings, "private_tools": tools}))
+    allowed(before, old)
+    source.write_text(json.dumps({**settings, "monitor_url": "http://127.0.0.1:9"}))
+    record.write_bytes(recorded + b" ")
+    refused(before, "interpreter_binding_mismatch")
+    record.write_bytes(recorded)
+    allowed(before, old)
     source.write_bytes(original)
     refused({**before, "LU_PYTHON": "python"}, "legacy_conflict")
     refused({**before, "LU_TASK_SCRATCH": str(tmp_path)}, "untrusted_context")
@@ -467,6 +484,8 @@ def test_worker_hooks_do_not_mix_releases_during_pointer_switch(
     admitted = projection.read_bytes()
     projection.write_text(json.dumps({**json.loads(admitted), "monitor_url": "http://127.0.0.1:9"}))
     refused(before, "untrusted_context")
+    digest = hashlib.sha256(projection.read_bytes()).hexdigest()
+    refused({**before, "LU_CODEX_HOOK_CONTEXT_SHA256": digest}, "interpreter_binding_mismatch")
     shell = subprocess.run(
         [child["LU_PYTHON"], "-I", "-B", "-m", "lu_machinery.host_context", "shell"],
         cwd=consumer, env=child, capture_output=True, text=True, timeout=30, check=False,
