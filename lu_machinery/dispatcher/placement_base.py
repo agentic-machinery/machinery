@@ -22,8 +22,15 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _NONCE = re.compile(r"[a-f0-9]{8,64}")
 _BLOB = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
+_HOOK = re.compile(r"[a-z][a-z-]{0,31}")
 _JSON_MAX_DEPTH = 64  # not-a-parameter: a parser bound far deeper than any document the protocol writes
 PLACED_MODES = ("read-only", "workspace-write")
+
+
+def is_push_gate(value: object) -> bool:
+    """A repository's required push gate: Git hook name -> SHA-256 of its file (#2883)."""
+    return isinstance(value, dict) and all(
+        _HOOK.fullmatch(hook) and isinstance(digest, str) and _SHA256.fullmatch(digest) for hook, digest in value.items())
 
 
 class PlacementError(ValueError):

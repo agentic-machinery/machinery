@@ -171,8 +171,9 @@ class Hands(placement.InProcessHands):
             **self.capabilities,
         }
 
-    def can_run(self, origin_url, head, mode):
+    def can_run(self, origin_url, head, mode, push_gate=None):
         self.asked.append((origin_url, head, mode))
+        self.push_gate = push_gate
         if isinstance(self.cannot_run, Exception):
             raise self.cannot_run
         return self.cannot_run
@@ -1176,7 +1177,7 @@ GATE = {"pre-push": store.digest(HOOK)}
 
 
 def declare_push_gate(world, gates):
-    config = world.enable(("codex:workspace-write",), weight="normal")
+    config = world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
     config.write_text(json.dumps({**json.loads(config.read_text()), "push_gates": gates}))
 
 
@@ -1210,6 +1211,27 @@ def test_a_write_starts_on_main_only_with_its_declared_push_gate(world, local_or
         assert (record["requested_task_id"], record["refusal_reason"], record["never_started_reason"]) == (
             TASK, "push_gate", "boundary_refusal")
     assert world.dispatch("--server", "main", "--dry-run", task="reader")[0] == 0  # a read-only task never pushes
+
+
+def test_a_write_skips_a_peer_without_the_push_gate(world, local_origin):
+    """Defect class: a write is placed on a server whose clone lacks the gate, or an explicit choice of that server
+    silently runs elsewhere (#2883)."""
+    declare_push_gate(world, {"machinery": GATE})
+    write = ("--mode", "workspace-write", "--base", "origin/main", "--dry-run")
+    code, output = world.dispatch(*write)  # main has no gate either, and is not asked
+    assert code == 0 and json.loads(output.out)["server"] == PEER and world.hands.push_gate == GATE, output.err
+    world.hands.cannot_run = missing = "push_gate_missing: pre-push"
+    code, output = world.dispatch(*write, "--server", PEER)
+    assert code == 2 and f"placement_server_ineligible: {PEER}: {missing}" in output.err
+    code, output = world.dispatch(*write)
+    assert code == 2 and missing in output.err  # no server qualifies
+    install_hook(world.repo / ".git/hooks")
+    code, output = world.dispatch(*write)
+    plan = json.loads(output.out)
+    assert plan["server"] == placement.MAIN and plan["placement"]["refused"] == {PEER: missing}
+    world.hands.cannot_run = None
+    code, output = world.dispatch("--dry-run")  # a read-only task asks for no gate
+    assert code == 0 and json.loads(output.out)["server"] == PEER and world.hands.push_gate is None, output.err
 
 
 @pytest.mark.parametrize(("hooks_path", "installed", "reason"), [

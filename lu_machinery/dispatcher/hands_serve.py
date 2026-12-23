@@ -295,6 +295,10 @@ def _is_mode(value: object) -> bool:
     return isinstance(value, str) and value in placement_base.PLACED_MODES
 
 
+def _is_push_gate(value: object) -> bool:
+    return value is None or placement_base.is_push_gate(value)
+
+
 def _is_launch(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_LAUNCH
 
@@ -318,11 +322,11 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "launch_digest": _matches(placement_base._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
     "origin_url": _matches(_URL), "head": _matches(_COMMIT),
-    "mode": _is_mode,
+    "mode": _is_mode, "push_gate": _is_push_gate,
 }
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
-    "can_run": frozenset({"origin_url", "head", "mode"}),
+    "can_run": frozenset({"origin_url", "head", "mode", "push_gate"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
     "start": frozenset({"h", "n", "launch_digest"}),
@@ -517,7 +521,8 @@ class Host:
         except FileNotFoundError:
             return None
 
-    def can_run(self, origin_url: str, head: str, mode: str) -> dict[str, Any]:
+    def can_run(self, origin_url: str, head: str, mode: str,
+                push_gate: Mapping[str, str] | None = None) -> dict[str, Any]:
         """Whether a worker here could prepare commit ``head`` of ``origin_url``: ``reason`` is ``None`` or the
         refusal ``exec`` would end with (#3162).
 
@@ -534,7 +539,7 @@ class Host:
             done = self._systemd(
                 "systemd-run", "--collect", "--quiet", "--wait", "--pipe", f"--property=RuntimeMaxSec={limit}",
                 "--", python, "-I", "-m", _UNIT_SELF, "--settings", str(self.settings_path), "can_run",
-                stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode}))
+                stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode, "push_gate": push_gate}))
         except NoAnswer:  # systemd took longer to stop the unit than this call may wait
             return {"reason": "can_run_timeout"}
         try:
@@ -873,9 +878,11 @@ class Host:
 
     # -- inside the unit
 
-    def check_can_run(self, origin_url: str, head: str, mode: str) -> str | None:
-        """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``."""
-        from lu_machinery.dispatcher import agy_sandbox, site_deps
+    def check_can_run(self, origin_url: str, head: str, mode: str,
+                      push_gate: Mapping[str, str] | None = None) -> str | None:
+        """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``, and
+        look for the push gate a write needs in the clone its checkout will share hooks with (#2883)."""
+        from lu_machinery.dispatcher import agy_sandbox, git, site_deps
 
         # The downloads share this time. What is left of the unit's limit is for the local checks between them.
         deadline = time.monotonic() + self.settings.systemd_timeout_s * 5 / 6
@@ -884,6 +891,8 @@ class Host:
             result = _fetch_commits(primary, origin_url, [head], min(timeout, deadline - time.monotonic()))
             if result != "fetched":
                 return result
+        if push_gate is not None and (refusal := git.push_gate_refusal(primary, push_gate, head)):
+            return refusal
         probes = self.root / "probes"
         probes.mkdir(mode=0o700, exist_ok=True)
         for name in _names(probes):  # a probe systemd stopped at its time limit leaves its directory
@@ -1553,7 +1562,7 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         if verb == "hello":
             header = host.hello()
         elif verb == "can_run":
-            header = host.can_run(request["origin_url"], request["head"], request["mode"])
+            header = host.can_run(request["origin_url"], request["head"], request["mode"], request["push_gate"])
         elif verb == "prepare":
             header = host.prepare(request["h"], request["task_id"], request["nonce"], request["spec"])
         elif verb == "put":

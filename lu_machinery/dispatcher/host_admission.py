@@ -425,7 +425,7 @@ def plan_placement(
 
 def confirm_placement(
     decision: placement.Decision, *, config: placement.PlacementConfiguration, server: str | None, origin: str,
-    head: str, mode: str,
+    head: str, mode: str, push_gate: Mapping[str, str] | None = None,
 ) -> placement.Decision:
     """Ask the chosen peer to check this exact commit with its own import code, before anything is reserved (#3162).
 
@@ -433,7 +433,7 @@ def confirm_placement(
     that refuses, or does not answer, leaves automatic work on main with the reason; an explicit peer is refused.
     """
     try:
-        reason = config.hands(decision.server).can_run(origin, head, mode)
+        reason = config.hands(decision.server).can_run(origin, head, mode, push_gate)
     except placement.HandsRefused as exc:
         reason = exc.code
     except (placement.HandsUnreachable, placement.HandsReplyLost):

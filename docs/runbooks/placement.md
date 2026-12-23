@@ -211,3 +211,37 @@ own message. When main refuses a relayed review dispatch, the reply carries the 
 registered reason (and `defer` / `retry_after_s` in whole seconds for deferrals such as meter
 cadence or release holds) without unchecked text, host paths or account labels. Every other answer
 is the ordinary command's output and exit status.
+
+## Push gates
+
+The optional key `push_gates` in the settings file names, for each repository, the Git hooks
+a push there must run. With it, a write task starts only where these hooks are installed:
+
+```json
+"push_gates": {
+  "machinery": {"pre-push": "<SHA-256 of the hook file>"},
+  "ukrainian-llm-eval": {}
+}
+```
+
+The keys are those of `fleet_repos.yaml`. The digest is that of the file Git runs, which
+`sha256sum "$(git rev-parse --git-path hooks)/pre-push"` prints in a prepared checkout. `{}`
+declares that a repository needs no hook. Every server is judged by the same digests.
+
+| Refusal | Meaning |
+| --- | --- |
+| `push_gate_undeclared` | The key exists and the repository has no entry. |
+| `push_gate_missing: <hook>` | Git would run no such hook there. `hooks path` in place of a hook: `core.hooksPath` is empty. |
+| `push_gate_not_executable: <hook>` | Git would skip the file. |
+| `push_gate_differs: <hook>` | The file is not the declared one. |
+| `push_gate_unreadable: <hook>` | The state cannot be read. |
+
+Automatic placement leaves a peer with such a refusal for main, and main is then checked too.
+An explicit `--server` is refused with the reason. Read-only tasks are not checked. A hook's
+own tools, such as Git LFS or a scanner, are not checked either: the hook refuses the push
+without them.
+
+Without the key nothing is checked. Install a release that knows the key on every server
+first, because an older one refuses the whole settings file. Then install the hooks, and add
+an entry for every repository that takes write tasks. Verify each with a write
+`dispatch --dry-run`, once with `--server main` and once with `--server <peer>`.

@@ -64,6 +64,7 @@ from lu_machinery.dispatcher.placement_base import (
     _unlink_durable,
     _write_json,
     inputs_digest,
+    is_push_gate,
     launch_digest,
     run_hash,
     unit_name,
@@ -81,7 +82,6 @@ DELIVERY_BLOB = "final-delivery"
 ARTIFACT_MANIFEST = "artifact-manifest"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
-_HOOK = re.compile(r"[a-z][a-z-]{0,31}")
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
@@ -468,11 +468,7 @@ class PlacementConfiguration:
         if isinstance(raw, dict) and "push_gates" in raw:
             raw = dict(raw)
             push_gates = raw.pop("push_gates")
-            if not isinstance(push_gates, dict) or not all(
-                    isinstance(gate, dict) and all(
-                        _HOOK.fullmatch(hook) and isinstance(digest, str) and _SHA256.fullmatch(digest)
-                        for hook, digest in gate.items())
-                    for gate in push_gates.values()):
+            if not isinstance(push_gates, dict) or not all(is_push_gate(gate) for gate in push_gates.values()):
                 raise PlacementError("placement_settings_invalid", "push_gates maps a repository to hook digests")
         row = _fields(raw, "settings protocol_version wheel_sha256 bind_address private_network_subnet_cidr servers classes")
         settings = PlacementSettings.from_mapping(row["settings"])
@@ -561,7 +557,8 @@ class PlacementConfiguration:
 class HelloHands(Hands, Protocol):
     def hello(self) -> Mapping[str, object]: ...
 
-    def can_run(self, origin_url: str, head: str, mode: str) -> str | None: ...
+    def can_run(self, origin_url: str, head: str, mode: str,
+                push_gate: Mapping[str, str] | None = None) -> str | None: ...
 
 
 @dataclass(frozen=True)

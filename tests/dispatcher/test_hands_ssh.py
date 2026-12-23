@@ -282,7 +282,7 @@ def test_placed_site_packages_at_provider_start(peer, monkeypatch, case, capsys)
         (peer.primary / "node_modules/@scope/ui").unlink()
         (peer.primary / "node_modules/@scope/ui").symlink_to(peer.primary / "packages/ui")
 
-    answer, _ = peer.call("can_run", origin_url=ORIGIN, head=peer.head, mode=mode)
+    answer, _ = peer.call("can_run", origin_url=ORIGIN, head=peer.head, mode=mode, push_gate=None)
     refused = case in {"missing", "stale", "wrong_version", "bad_link"}
     assert answer == {"ok": True, "reason": "placed_site_deps_invalid" if refused else None}
     assert not list((peer.root / "state/probes").iterdir())
@@ -364,7 +364,7 @@ def test_site_packages_follow_mains_lock_when_the_registered_clone_is_behind(pee
     subprocess.run([*git, "reset", "-q", "--hard", "HEAD~2"], check=True, timeout=60)
 
     def can_run(head: str) -> object:
-        return peer.call("can_run", origin_url=ORIGIN, head=head, mode="workspace-write")[0]["reason"]
+        return peer.call("can_run", origin_url=ORIGIN, head=head, mode="workspace-write", push_gate=None)[0]["reason"]
 
     assert can_run(unreviewed) == "placed_site_deps_invalid"
     assert can_run(main) is None
@@ -552,7 +552,7 @@ def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_pa
     subprocess.run([*git, "reset", "-q", "--hard", "HEAD~1"], check=True, timeout=60)
 
     def reason(commit: str, mode: str) -> str | None:
-        reply, _ = peer.call("can_run", origin_url=ORIGIN, head=commit, mode=mode)
+        reply, _ = peer.call("can_run", origin_url=ORIGIN, head=commit, mode=mode, push_gate=None)
         assert reply.pop("ok") is True
         return reply["reason"]
 
@@ -571,8 +571,30 @@ def test_peer_reports_a_missing_review_environment_before_placement(peer, tmp_pa
     assert reason(head, "read-only") == "review_test_environment_unavailable"
     monkeypatch.setattr(hs, "_fetch_commits", lambda *_: "commit_missing")
     assert peer.host.check_can_run(ORIGIN, "0" * 40, "read-only") == "commit_missing"
-    assert peer.call("can_run", origin_url="https://example.invalid/other.git", head=head, mode="read-only")[0] == {
+    assert peer.call("can_run", origin_url="https://example.invalid/other.git", head=head, mode="read-only",
+                     push_gate=None)[0] == {
         "ok": False, "code": "origin_unknown"}
+
+
+def test_the_peer_names_the_push_gate_its_clone_lacks(peer):
+    """Defect class: a clone prepared without the repository's push gate accepts a write task (#2883)."""
+    body = b"#!/bin/sh\nexit 0\n"
+    gate = {"pre-push": hashlib.sha256(body).hexdigest()}
+
+    def reason(push_gate):
+        reply, _ = peer.call("can_run", origin_url=ORIGIN, head=peer.head, mode="workspace-write", push_gate=push_gate)
+        return reply["reason"]
+
+    missing = "push_gate_missing: pre-push"
+    assert reason(gate) == missing and hands_ssh._REASON.fullmatch(missing)
+    assert reason(None) is reason({}) is None
+    hook = peer.primary / ".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(body)
+    hook.chmod(0o755)
+    assert reason(gate) is None
+    assert peer.call("can_run", origin_url=ORIGIN, head=peer.head, mode="workspace-write",
+                     push_gate={"pre-push": "short"})[0] == {"ok": False, "code": "request_invalid"}
 
 
 def test_the_peer_check_runs_no_filter_an_unreviewed_commit_names(peer, tmp_path):

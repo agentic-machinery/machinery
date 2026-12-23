@@ -1525,6 +1525,12 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         raise ValueError("pinned head must be a full commit SHA")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
+    push_gate = None
+    if args.mode == "workspace-write" and placement_config.push_gates is not None:
+        with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):
+            push_gate = placement_config.push_gates.get(info["key"])
+            if push_gate is None:
+                raise RefusalError(RefusalReason.PUSH_GATE, "push_gate_undeclared")
     takeover_base = None
     if placed and placement_decision is not None:
         from lu_machinery.dispatcher import agy_sandbox
@@ -1544,15 +1550,14 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                     raise placement.PlacementError("placement_takeover_base_ambiguous")
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
             placement_decision = host_admission.confirm_placement(
-                placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode)
+                placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode,
+                push_gate=push_gate)
         placed = placement_decision.server != placement.MAIN  # main's own capacity is then checked below
         gate_fields.update(server=placement_decision.server, placement=placement_decision.to_record())
-    if args.mode == "workspace-write" and not placed and placement_config.push_gates is not None:
+    if push_gate is not None and not placed:
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):
-            push_gate = placement_config.push_gates.get(info["key"])
-            gate_refusal = "push_gate_undeclared" if push_gate is None else git.push_gate_refusal(
-                *((worktree, push_gate) if args.cwd else (repo, push_gate, sha)))
-            if gate_refusal:
+            if gate_refusal := git.push_gate_refusal(
+                    *((worktree, push_gate) if args.cwd else (repo, push_gate, sha))):
                 raise RefusalError(RefusalReason.PUSH_GATE, gate_refusal)
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
