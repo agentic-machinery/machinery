@@ -155,6 +155,7 @@ class Hands(placement.InProcessHands):
         self.cannot_run = None
         self.asked = []
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
+        self.commits = True  # whether that write run ends with commits of its own to bundle
 
     def hello(self):
         self.hello_calls += 1
@@ -317,6 +318,8 @@ class Hands(placement.InProcessHands):
             if self.artifacts:
                 expected.add(placement.ARTIFACT_MANIFEST)
                 expected.update(f"artifact-{i}" for i in range(len(self.artifacts)))
+            if not self.commits:
+                expected.remove(placement.COMMITS_BLOB)
             assert files.keys() == expected | {placement.AUDIT_BLOB}
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, exit_status)
@@ -1631,19 +1634,23 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "advanced_ambiguous", "advanced_merge_edit", "advanced_wrong_default",
                                   "advanced_unregistered", "advanced_wrong_merge", "advanced_live_merge",
                                   "stacked_unpublished", "stacked_live", "stacked_retargeted", "fast_forward_outside",
-                                  "opsec_refused", "artifact_directory_refused", "report_missing"])
+                                  "opsec_refused", "artifact_directory_refused", "report_missing",
+                                  "merged_then_new_main", "unmerged_on_new_main", "merged_then_start"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
     the run's current grants), and never overwrite or recreate other work. A worker that published its tip itself
     (its branch, or its merged pull request after the branch was deleted) gets no second push from main.
     Main advancing after dispatch must neither count as outside work nor hide edits already merged into main.
-    A reply without its changes line lands like any other: refusing it threw the run's finished commits away."""
+    A reply without its changes line lands like any other: refusing it threw the run's finished commits away.
+    A worker whose pull request merged and who then moved to new main, or back to its start, has nothing left to land: it is done with the
+    merge SHA, while the same tip without a merged pull request of the task stays refused."""
     remote = local_origin
     merged = case in {"worker_merged", "advanced_squash", "advanced_merge", "advanced_merged_outside",
                       "advanced_wrong_head", "advanced_wrong_base", "advanced_missing_pr", "advanced_lookup_error",
                       "advanced_stale_pr", "advanced_wrong_merge", "advanced_live_merge",
-                      "stacked_retargeted", "fast_forward_outside"}
+                      "stacked_retargeted", "fast_forward_outside", "merged_then_new_main", "unmerged_on_new_main",
+                      "merged_then_start"}
     identity = ("-c", "user.name=Other", "-c", "user.email=other@example.invalid")
     # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
     # this test reads no host binding and restores whatever the process had.
@@ -1755,7 +1762,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
             if merged:  # GitHub keeps the PR head even when closeout deletes the branch.
                 tip = published[0][1]
-                parents = [] if case in {"worker_merged", "advanced_squash", "stacked_retargeted"} else ["-p", tip]
+                parents = [] if case in {"worker_merged", "advanced_squash", "stacked_retargeted", "merged_then_new_main",
+                                         "unmerged_on_new_main"} else ["-p", tip]
                 commit = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", *parents, "-m", "Land")
                 run_git(remote, "update-ref", "refs/heads/main", tip if case == "fast_forward_outside" else commit)
                 if case == "stacked_retargeted":
@@ -1763,12 +1771,18 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 run_git(remote, "update-ref", "refs/pull/8/head", tip)
                 if case != "advanced_live_merge":
                     run_git(remote, "update-ref", "-d", f"refs/heads/{branch}")
+                if case.endswith("_new_main"):
+                    run_git(cwd, "fetch", "-q", str(remote), "main")
+                    run_git(cwd, "reset", "-q", "--hard", "FETCH_HEAD")
+                if case == "merged_then_start":
+                    run_git(cwd, "reset", "-q", "--hard", start)
         Path(argv[1]).write_text('Placed write complete.' + (
             "" if case == "report_missing" else '\nchanges: {"files":["placed.txt"],"outside":[]}'))
         stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
         return SimpleNamespace(returncode=0)
 
     world.hands.write = provider
+    world.hands.commits = case != "merged_then_start"
     published = []
     if merged:
         slug = "agentic-machinery/machinery"
@@ -1781,6 +1795,9 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 raise ValueError("unavailable")
             if case == "advanced_missing_pr":
                 return "[[]]"
+            if case == "unmerged_on_new_main" and args[:3] == ("pr", "view", "8"):
+                return json.dumps(dict(state="CLOSED", baseRefName="main", headRefOid=tip, headRefName=branch,
+                                       mergedAt=None, mergeCommit=None, isCrossRepository=False))
             base = "other" if case == "advanced_wrong_base" else "main"
             head = start if case == "advanced_wrong_head" else tip
             commit = "f" * 40 if case == "advanced_wrong_merge" else run_git(remote, "rev-parse", "main")
@@ -1788,6 +1805,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             if missing_commit:
                 assert args[-1] == f"repos/{slug}/commits/{tip}/pulls"
                 return "[[]]"
+            if args[-1].startswith(f"repos/{slug}/pulls/8/commits"):
+                return json.dumps([[{"commit": {"message": run_git(remote, "log", "-1", "--format=%B", head)}}]])
             if args[:3] == ("pr", "view", "8"):
                 return json.dumps(dict(state="MERGED", baseRefName=base, headRefOid=head, headRefName=branch,
                                        mergedAt=when, mergeCommit={"oid": commit}, isCrossRepository=False))
@@ -1893,6 +1912,18 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             assert record["delivery_pr"] == "agentic-machinery/machinery#8"
             assert record["delivery_merge_sha"] == run_git(remote, "rev-parse", "main")
             assert run_git(remote, "rev-parse", "main^{tree}") == run_git(remote, "rev-parse", tip + "^{tree}")
+        return
+    if case.endswith("_new_main") or case == "merged_then_start":
+        assert not gated and not pushes and not advertised
+        assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
+        if case == "unmerged_on_new_main":
+            assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:publication_unverifiable")
+            assert "delivery_merge_sha" not in record
+            return
+        assert (record["status"], record["error"]) == ("done", None)
+        assert record["delivery_merge_sha"] == run_git(remote, "rev-parse", "main")
+        assert Path(record["result_file"]).read_text() == "Placed write complete."
+        assert record["change_audit"]["actual"]["files"] == ["placed.txt"] and not record["change_audit"]["unreported"]
         return
     landed = case in {"lands", "granted_during_run", "cancel_during_landing", "advanced_unpublished", "stacked_unpublished",
                       "report_missing"}
