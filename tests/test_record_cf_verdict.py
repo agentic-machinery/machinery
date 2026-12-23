@@ -1258,11 +1258,13 @@ def _capped_pr(monkeypatch, tmp_path, repository, rounds):
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
 @pytest.mark.parametrize("spent", [2, 3], ids=["first-grant", "next-grant"])
-def test_running_review_has_not_spent_its_round(monkeypatch, tmp_path, capsys, spent):
-    """Defect class: a grant given for a running round, which can still end without a reply and stay available."""
-    from tests.review.record_support import REPOSITORY
+@pytest.mark.parametrize("published", ["CHANGES_REQUESTED", "BLOCKED"])
+def test_unsettled_review_has_not_spent_its_round(monkeypatch, tmp_path, capsys, spent, published):
+    """Defect class: a grant for a round that its review can still give back, so that the PR holds two."""
+    from tests.review.record_support import REPOSITORY, recorded_verdict
+    from tests.review.test_capability_charge import blocked_reply
 
-    tasks, _, calls = _capped_pr(monkeypatch, tmp_path, REPOSITORY, spent)
+    tasks, comments, calls = _capped_pr(monkeypatch, tmp_path, REPOSITORY, spent)
     if spent == 3:
         assert recorder.main(EXTENSION_ARGS) == 0
         capsys.readouterr()
@@ -1273,14 +1275,18 @@ def test_running_review_has_not_spent_its_round(monkeypatch, tmp_path, capsys, s
     for run in (
         {"status": "running", "reply": ""},
         {"status": "cancelled", "reply": "", "result_sha256": None},
+        {"reply": blocked_reply()},  # still free to become the PR's one uncharged capability failure
     ):
         write_task(tasks, **last, **run)
-        if run["status"] == "cancelled":
+        if run.get("status") == "cancelled":
             (tasks / "last.result").unlink()
         assert recorder.main(grant) == 1
         assert "REVIEW_EXTENSION_BELOW_CAP" in json.loads(capsys.readouterr().out)["refusal"]
     assert calls["posts"] == posts
-    write_task(tasks, **last, reply="VERDICT: REQUEST_CHANGES")
+    if published == "BLOCKED":
+        comments.append(recorded_verdict("f" * 40, "BLOCKED", task_id="last"))
+    else:
+        write_task(tasks, **last, reply="VERDICT: REQUEST_CHANGES")
     assert recorder.main(grant) == 0
     assert json.loads(capsys.readouterr().out)["number"] == spent - 1
 
@@ -1295,7 +1301,12 @@ def test_grant_must_add_a_round_the_reviews_can_use(monkeypatch, tmp_path, capsy
 
     _, _, calls = _capped_pr(monkeypatch, tmp_path, PRODUCT, 4)
     facts = replace(facts_for({"google"}, changed_paths=(path,)), repository=PRODUCT)
-    monkeypatch.setattr(recorder, "pr_review_facts", lambda *a, **kw: facts)
+
+    def pr_facts(*_args, fetch_missing_head, **_kwargs):
+        assert fetch_missing_head  # the author's newest head may not be in this checkout yet
+        return facts
+
+    monkeypatch.setattr(recorder, "pr_review_facts", pr_facts)
     monkeypatch.setattr(recorder, "admitted_unknown_history", lambda **kw: ())
     args = ["extend-budget", "--repository", PRODUCT, "--pr", "42", "--reason", EXTENSION_REASON]
     assert recorder.main(args) == (0 if granted else 1)

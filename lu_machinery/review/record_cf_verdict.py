@@ -3561,11 +3561,13 @@ def _charging(
     login: str,
     sha: str,
     pr_view: Mapping[str, Any] | None = None,
-    finished_only: bool = False,
+    settled_only: bool = False,
 ) -> _Charging:
     """Heads other than ``sha`` charged or reserved by review runs on record, with their task ids.
 
-    ``finished_only`` leaves out unfinished runs, whose reservation a run without a reply gives back.
+    ``settled_only`` leaves out runs that can still give their round back: an unfinished run, which may end
+    without a reply, and a ``BLOCKED`` without findings, which may still become the uncharged capability failure.
+    A published verdict counts through its comment.
 
     ``exemption`` is the lineage's one uncharged capability failure (``review_lineage.capability_exemption``)
     with its head and seat, read from the PR's capability-failure events. An unreadable task ledger or
@@ -3575,6 +3577,7 @@ def _charging(
     from lu_machinery.review.capability_failure import run_started
     from lu_machinery.review.review_lineage import (
         TERMINAL_TASK_STATUSES,
+        capability_candidates_only,
         capability_exemption,
         dispatched_rounds,
         lineage_runs,
@@ -3585,7 +3588,7 @@ def _charging(
         records = _budget_review_records(task_root, repository)
         runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records,
                             pr_view=pr_view)
-    if finished_only:
+    if settled_only:
         runs = [run for run in runs if str(run.record.get("status")) in TERMINAL_TASK_STATUSES]
     key = capability_exemption(runs=runs, comments=comments, login=login)
     exemption = None
@@ -3603,6 +3606,8 @@ def _charging(
             # model's failed run keeps its seat for the replacement.
             "second_review": is_second_review_only(run.record.get("model")),
         }
+    if settled_only and key is None:
+        runs = [run for run in runs if not capability_candidates_only([run], str(run.record.get("worktree_base_sha")))]
     rounds = dispatched_rounds(runs=runs, comments=comments, login=login, exclude_head=sha)
     return _Charging(rounds, exemption, provider_crash_recovery(runs, comments, login))
 

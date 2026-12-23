@@ -110,7 +110,7 @@ def _require_cap(
         # Learner content has six rounds without a grant, so a grant on such a PR would add none.
         facts = recorder.pr_review_facts(
             repository, pr, head_sha=sha, task_root=task_root, repo_root=review_root, fetch=False,
-            github_repository=active, unknown_history=recorder.admitted_unknown_history(
+            fetch_missing_head=True, github_repository=active, unknown_history=recorder.admitted_unknown_history(
                 repository=repository, branch=branch, head_sha=sha, task_root=task_root, repo_root=review_root),
         )
         budget = recorder._pr_review_rounds(repository, sha, facts, "ukrainian")
@@ -121,10 +121,10 @@ def _require_cap(
         )
     # Decide whether a new head could open a charged round. Include the current head in
     # the history so the CTO can extend the cap as soon as the last round has been spent.
-    # A running review has not spent its round: it can still end without a reply and give it back.
+    # A review that can still give its round back has not spent it.
     history = recorder._charging(
         task_root=task_root, repository=repository, number=pr, branch=branch, comments=comments, login=login, sha="",
-        finished_only=True,
+        settled_only=True,
     )
     prove = recorder._clean_merge_descent_prover(review_root, sha, fetch=False)
     try:
