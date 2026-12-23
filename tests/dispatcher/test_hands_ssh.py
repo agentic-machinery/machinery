@@ -850,6 +850,52 @@ def test_placed_claude_write_requires_peer_binding_and_keeps_refusal_reason(
     assert (out / "stderr").read_text() == "hands_serve: exec_failed: ValueError code=claude_account_binding_missing\n"
 
 
+
+@pytest.mark.parametrize(("options", "refusal"), [
+    ({"require_review_verdict": "True", "review_profile": "ukrainian", "risk": "medium"},
+     "code=UKRAINIAN_REVIEW_SEAT_REFUSED"),
+    ({"data_class": "public-code"}, "check=dispatcher.checks.check_model_admission"),  # its message has no code
+])
+def test_placed_claude_review_names_the_admission_check_that_refused_it(
+    peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, str], refusal: str,
+) -> None:
+    """Defect class: the peer's own admission refuses a run main admitted, and main reads only ``ValueError`` (#3162).
+
+    The peer's catalog override predates the Ukrainian review seat of the model, as on the second server."""
+    config = tmp_path / "config"
+    config.mkdir(mode=0o700)
+    override = config / "model_catalog.yaml"
+    override.write_text("models:\n  claude-opus-5-6:\n    roles: [orchestration, architecture, agentic_coding,"
+                        " standard_review, critical_review, security_review]\n",
+                        encoding="utf-8")
+    override.chmod(0o600)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(config.resolve()))
+    binding = build_host_layout(tmp_path / "host")
+    for name in HOST_BINDING_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding.file))
+    monkeypatch.setenv("LU_PYTHON", str(binding.python))
+    for name in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, ownership.TASK_ID_ENV, "LU_RUNTIME_TMP_BASE_ROOT",
+                 hs.MONITOR_HOST_ID_ENV):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setattr(hs, "sources_available", lambda: True)
+    monkeypatch.setattr(worker, "_placed_sources_product", lambda: None)
+    request = {"version": 1, "task_id": TASK, "run_nonce": NONCE, "mode": "read-only", "agent": "claude",
+               "model": "claude-opus-5-6", "effort": "high", "provider": None, "claude_account": "a",
+               "codex_account": None, "recipient": None,
+               "options": {"placement_github_networks": "192.0.2.0/24", **options},
+               "hard_timeout": 600, "silence_timeout": 300, "initial_response_timeout": 300}
+    started = peer.launch(1, inputs={"spec": json.dumps(request).encode(), "prompt": b"Review this."})
+    monkeypatch.setenv("INVOCATION_ID", started["invocation_id"])
+    umask = os.umask(0o077)
+    try:
+        assert peer.host.exec(H, 1) == 2
+    finally:
+        os.umask(umask)
+    stderr = (peer.host.launch_dir(H, 1) / "out" / "stderr").read_text()
+    assert stderr == f"hands_serve: exec_failed: ValueError {refusal}\n"
+
+
 def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
     """Prepare refused pins absent from the peer before giving the registered origin a chance to supply them."""
     origin = peer.root / "origin"
