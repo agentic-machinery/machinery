@@ -499,6 +499,7 @@
   "tests/intake/test_cli_kubedojo_drift.py": 0.208,
   "tests/intake/test_http_safe.py": 0.296,
   "tests/intake/test_secnews_and_advisories.py": 1.36,
+  "tests/intake/test_site_updates.py": 0.6,
   "tests/intake/test_stack_coverage.py": 0.28,
   "tests/intake/test_triage_and_alerts.py": 0.365,
   "tests/lib/test_claude_cap_guard.py": 696.342,
