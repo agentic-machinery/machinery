@@ -149,13 +149,16 @@ def start_session(prompt: str, name: str, *, cwd: Path) -> str:
 
 def read_logs(sessions: Sequence[str]) -> dict[str, str]:
     """The newest log page of each session. The CLI's RemoteTrigger tool holds the login; its raw results are used,
-    not the model's words."""
+    not the model's words.
+
+    A log holds output of the tested branch, so it must not steer a model with this login: one turn ends before the
+    model could see it, and without an allow rule the CLI refuses every action of the tool that changes something."""
     prompt = (f"Call RemoteTrigger with action get_run_log once for each of these session_id values, all in one step: "
               f"{', '.join(sessions)}. Then reply: done")
     with tempfile.TemporaryDirectory() as empty:
         done = subprocess.run(
-            ["claude", "-p", prompt, "--model", MODEL, "--tools", "RemoteTrigger", "--allowedTools", "RemoteTrigger",
-             "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
+            ["claude", "-p", prompt, "--model", MODEL, "--tools", "RemoteTrigger", "--max-turns", "1",
+             "--permission-mode", "dontAsk", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
              "--output-format", "stream-json", "--verbose"],
             cwd=empty, env=cli_environment(os.environ), stdin=subprocess.DEVNULL, capture_output=True, text=True,
             timeout=READ_TIMEOUT_S, check=False,
@@ -199,8 +202,8 @@ def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict
     totals = dict.fromkeys(sessions, 0)
     results: dict[str, dict] = {}
     while waiting := [session for session in sessions if session not in results]:
-        last = time.monotonic() >= deadline
         time.sleep(max(0, min(POLL_S, deadline - time.monotonic())))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+        last = time.monotonic() >= deadline
         try:
             logs = read(waiting)
         except (subprocess.TimeoutExpired, ValueError, RecursionError) as exc:

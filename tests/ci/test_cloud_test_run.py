@@ -117,7 +117,7 @@ def test_damaged_result_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     assert results["good"] == RESULT and "cannot be read" in results["bad"]["error"]
 
 
-@pytest.mark.parametrize(("reading", "reads"), [(0, [60, 90, 90]), (50, [60, 110])])
+@pytest.mark.parametrize(("reading", "reads"), [(0, [60, 90]), (50, [60, 110])])
 def test_last_read_starts_at_the_time_limit(monkeypatch: pytest.MonkeyPatch, reading: int, reads: list[int]) -> None:
     """Defect class: a full sleep passes the limit, or a slow read uses up the time and a finished result is missed."""
     clock, seen = [0], []
@@ -130,6 +130,29 @@ def test_last_read_starts_at_the_time_limit(monkeypatch: pytest.MonkeyPatch, rea
         return {"s": _log(RESULT)} if len(seen) == len(reads) else {}
 
     assert run.collect(["s"], deadline=90, read=read) == {"s": RESULT} and seen == reads
+
+
+def test_only_one_read_starts_at_the_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock, seen = [0], []
+    monkeypatch.setattr(run, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    results = run.collect(["s"], deadline=90, read=lambda sessions: seen.append(clock[0]) or {})
+    assert "time limit" in results["s"]["error"] and seen == [60, 90]
+
+
+def test_log_text_cannot_steer_a_model_with_our_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: output of the tested branch makes the log reader create or start a scheduled cloud task."""
+    log = {"type": "user", "message": {"content": [{"content": '{"session_id":"session_1"} the log'}]}}
+    tool = tmp_path / "bin" / "claude"
+    tool.parent.mkdir()
+    tool.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {tmp_path}/seen\necho '{json.dumps(log)}'\nexit 1\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    assert run.read_logs(["session_1"]) == {"session_1": '{"session_id":"session_1"} the log'}
+    options = (tmp_path / "seen").read_text().splitlines()
+    assert options[options.index("--max-turns") + 1] == "1"  # the turn ends before the model reads a result
+    assert options[options.index("--permission-mode") + 1] == "dontAsk" and options[options.index("--tools") + 1] == "RemoteTrigger"
+    assert not {"--allowedTools", "--allowed-tools", "--dangerously-skip-permissions"} & set(options)
 
 
 @pytest.mark.parametrize("ran", [{"commit": "b" * 40}, {"shard": 2}, {"shards": 9}, {"paths": []}])
