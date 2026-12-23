@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 HARNESSES = frozenset({"claude", "codex", "grok", "kimi", "cursor", "agy", "opencode"})
 DEFAULT_TIMEOUT = 5.0
@@ -114,6 +115,13 @@ def _verdict(code: int, stdout: str, stderr: str) -> tuple[bool, str]:
     return False, BLOCK_PREFIX + "shared guard failed.\n"
 
 
+def end_agy_denied(reason: str) -> NoReturn:
+    """Write AGY's denial past any redirected stream and end the process, from a deadline's signal handler."""
+    os.write(1, (json.dumps({"decision": "deny", "reason": reason}) + "\n").encode())
+    os.write(2, (reason.rstrip() + "\n").encode())
+    os._exit(0)
+
+
 def decide_agy(raw: bytes) -> tuple[bool, str]:
     """Judge one AGY event with the shared guard in this process; any problem denies."""
     from lu_machinery.agent_runtime import guard_runner
@@ -126,7 +134,9 @@ def decide_agy(raw: bytes) -> tuple[bool, str]:
         if command is None:
             return True, ""
         payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
-        return _verdict(*guard_runner.run_guard("guard-secret-print", payload.encode(), DEFAULT_TIMEOUT))
+        overdue = BLOCK_PREFIX + "shared guard deadline exceeded.\n"
+        with guard_runner.deadline(DEFAULT_TIMEOUT, lambda *_: end_agy_denied(overdue)):
+            return _verdict(*guard_runner.run_guard("guard-secret-print", payload.encode(), DEFAULT_TIMEOUT))
     except guard_runner.GuardFailure:
         return False, BLOCK_PREFIX + "shared guard failed.\n"
     except (ValueError, RecursionError):

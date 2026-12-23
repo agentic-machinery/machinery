@@ -215,6 +215,8 @@ def test_matchers_cover_native_tool(tmp_path, matcher):
         ("disabled_group", "disabled"),
         ("non_string_matcher", "invalid_matcher"),
         ("empty_hooks", "invalid_command"),
+        ("list_command", "invalid_command"),
+        ("object_command", "invalid_command"),
     ],
 )
 def test_bad_registration_refuses(tmp_path, failure, reason):
@@ -249,6 +251,8 @@ def test_bad_registration_refuses(tmp_path, failure, reason):
             group["hooks"] = []
         elif failure == "shell_command":
             hook["command"] += " ; true"
+        elif failure in {"list_command", "object_command"}:
+            hook["command"] = [hook["command"]] if failure == "list_command" else {"command": hook["command"]}
         else:
             args = shlex.split(hook["command"])
             args[1 if failure == "script" else 0] = "../absent.py" if failure == "script" else "../.venv/bin/python"
@@ -459,7 +463,7 @@ def test_dispatch_requires_the_primary_guard_on_shell_commands(tmp_path, shell, 
     pair = config._agy_guard_pair(config.native_hook_command)
     data = {config.GUARD_NAME: config.guard_registration() if shell == "separate" else pair[config.GUARD_NAME]}
     if shell == "short":
-        data[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = config.AGY_BASH_TIMEOUT - 1
+        data[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = config.GUARD_TIMEOUT_FLOOR - 1
     if primary != "absent":  # A missing entry is provisioned with the wide matcher.
         data[config.PRIMARY_GUARD_NAME] = (
             pair[config.PRIMARY_GUARD_NAME] if primary == "narrow" else config.primary_guard_registration())

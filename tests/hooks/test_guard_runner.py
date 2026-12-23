@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -231,6 +232,70 @@ def test_agy_guard_that_crashes_denies(host_layout, monkeypatch, capsys, failing
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
     assert config._run_agy_guards(config.AGY_BASH_MODE, None) == 0
     assert json.loads(capsys.readouterr().out)["decision"] == "deny"
+
+
+SECRET_OVERDUE = "BLOCKED by guard-secret-print (#M-5): shared guard deadline exceeded.\n"
+HOOK_OVERDUE = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
+
+
+@pytest.mark.parametrize(("mode", "hanging", "reason"), [
+    (config.AGY_BASH_MODE, "stdin", HOOK_OVERDUE),
+    (config.GUARD_MODE, "stdin", HOOK_OVERDUE),
+    (config.PRIMARY_GUARD_MODE, "stdin", HOOK_OVERDUE),
+    (config.AGY_BASH_MODE, "guard-secret-print", SECRET_OVERDUE),
+    (config.GUARD_MODE, "guard-secret-print", SECRET_OVERDUE),
+    (config.GUARD_MODE, "guard-secret-print", HOOK_OVERDUE),
+    (config.AGY_BASH_MODE, "guard-primary-checkout-write", HOOK_OVERDUE),
+    (config.PRIMARY_GUARD_MODE, "guard-primary-checkout-write", HOOK_OVERDUE),
+])
+def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, hanging, reason):
+    """Defect class: a stalled event or a hung guard leaving no decision, or one that names a wrong cause."""
+    seconds = (60, 0.5) if reason == SECRET_OVERDUE else (1, 60)
+    entry = tmp_path / "entry.py"  # The real entry with shorter deadlines and one guard that never ends.
+    entry.write_text(
+        "import runpy, sys, threading\n"
+        "from lu_machinery.agent_runtime import agy_hook_config as config, secret_print_hook\n"
+        f"config.AGY_GUARD_SECONDS, secret_print_hook.DEFAULT_TIMEOUT = {seconds}\n"
+        "real = runpy.run_module\n"
+        "def run(module, **options):\n"
+        f"    while module.endswith({hanging!r}):\n"
+        "        try:\n            threading.Event().wait(60)\n"
+        "        except BaseException:\n            pass\n"
+        "    return real(module, **options)\n"
+        "runpy.run_module = run\n"
+        "raise SystemExit(config.main(sys.argv[-2:]))\n")
+    python = tmp_path / "python"
+    python.write_text(f'#!/bin/bash\nexec {shlex.quote(str(host_layout.python))} -I {shlex.quote(str(entry))} "$@"\n')
+    python.chmod(0o700)
+    event = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}).encode()
+    process = subprocess.Popen(
+        ["/bin/bash", "-c", config.native_hook_command(mode, python=python)], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=host_layout.data["repos"]["public"],
+        env={**host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PYTHON": str(host_layout.python)})
+    try:
+        process.stdin.write(event)
+        process.stdin.flush()
+        if hanging != "stdin":
+            process.stdin.close()
+        assert process.wait(timeout=60) == 0
+        assert json.loads(process.stdout.read()) == {"decision": "deny", "reason": reason}, process.stderr.read()
+    finally:
+        process.kill()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            stream.close()
+
+
+def test_an_inner_deadline_gives_the_enclosing_one_back():
+    """Defect class: the first guard's own deadline switching off the deadline of the whole event."""
+    def enclosing(*_):
+        raise AssertionError
+
+    with guard_runner.deadline(30, enclosing):
+        with guard_runner.deadline(5, lambda *_: None):
+            assert signal.getitimer(signal.ITIMER_REAL)[0] <= 5
+        assert 5 < signal.getitimer(signal.ITIMER_REAL)[0] <= 30 and signal.getsignal(signal.SIGALRM) is enclosing
+        with guard_runner.deadline(60, lambda *_: None):
+            assert signal.getsignal(signal.SIGALRM) is enclosing
 
 
 @pytest.mark.parametrize(("arguments", "command", "expected"), [

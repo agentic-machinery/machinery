@@ -26,9 +26,11 @@ import runpy
 import signal
 import subprocess
 import sys
+import time
 import traceback
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from types import FrameType
 from typing import NoReturn
 
 GUARD_PACKAGE = "agents_extensions.shared.hooks"
@@ -91,6 +93,25 @@ def _venv_guard(raw: bytes, seconds: float) -> tuple[int, str, str]:
 
 
 @contextmanager
+def deadline(seconds: float, overdue: Callable[[int, FrameType | None], NoReturn]) -> Iterator[None]:
+    """End the process through ``overdue`` after ``seconds``; an enclosing deadline that ends first stays in force."""
+    enclosing = signal.getitimer(signal.ITIMER_REAL)[0]
+    if 0 < enclosing <= seconds:
+        yield
+        return
+    ends = time.monotonic() + enclosing
+    previous = signal.signal(signal.SIGALRM, overdue)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if enclosing:
+            signal.setitimer(signal.ITIMER_REAL, max(ends - time.monotonic(), 0.001))
+
+
+@contextmanager
 def _isolated(name: str, raw: bytes, seconds: float) -> Iterator[None]:
     """Give one guard its own stdin and deadline, and undo its process-wide changes."""
     env, path, argv, cwd, stdin = dict(os.environ), sys.path[:], sys.argv[:], os.getcwd(), sys.stdin
@@ -99,14 +120,11 @@ def _isolated(name: str, raw: bytes, seconds: float) -> Iterator[None]:
         os.write(2, _refuse(name, f"exceeded {seconds:g}s").encode())
         os._exit(2)
 
-    previous = signal.signal(signal.SIGALRM, overdue)
     sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding=stdin.encoding, errors=stdin.errors)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
-        yield
+        with deadline(seconds, overdue):
+            yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
         sys.stdin, sys.path[:], sys.argv[:] = stdin, path, argv
         if dict(os.environ) != env:
             os.environ.clear()

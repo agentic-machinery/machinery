@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, run_guard, run_guards
+from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, deadline, run_guard, run_guards
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import (
     configured_interpreter,
@@ -67,11 +67,11 @@ PRIMARY_GUARD_NAME = "primary-checkout-write-guard"
 PRIMARY_GUARD_ENTRY = "agents_extensions/shared/hooks/guard-primary-checkout-write.py"
 GUARD_MODE = "agy-secret-print"
 PRIMARY_GUARD_MODE = "agy-primary-write"
-PRIMARY_GUARD_SECONDS = GUARD_TIMEOUT_FLOOR - 1
+# For one AGY event: reading it and every guard that its entry runs.
+AGY_GUARD_SECONDS = GUARD_TIMEOUT_FLOOR - 1
 # One process that runs both guards for a ``run_command`` event. The primary guard's own entry
 # then covers only the file tools.
 AGY_BASH_MODE = "agy-bash-guards"
-AGY_BASH_TIMEOUT = 5 + PRIMARY_GUARD_SECONDS + 10
 # Claude's Python guard delegators, by mode: ``claude-<stem>`` runs the installed
 # ``agents_extensions.shared.hooks.<stem>`` under the resolved interpreter.
 CLAUDE_GUARD_MODES = (
@@ -166,10 +166,7 @@ def _refuse_hook(mode: str, code: str, message: str) -> int:
 
 
 def _run_agy_guards(mode: str, context: HostContext) -> int:
-    """Run this event's AGY guards here and write AGY's one decision.
-
-    An overdue guard ends the process with exit 2, which the registered command turns into a denial.
-    """
+    """Run this event's AGY guards here and write AGY's one decision."""
     from lu_machinery.agent_runtime import secret_print_hook
 
     os.environ.update(hook_environment(context))
@@ -182,7 +179,7 @@ def _run_agy_guards(mode: str, context: HostContext) -> int:
             return secret_print_hook.emit_decision("agy", False, message)
     if mode != GUARD_MODE:
         try:
-            code, answer, notes = run_guard("guard-primary-checkout-write", raw, PRIMARY_GUARD_SECONDS)
+            code, answer, notes = run_guard("guard-primary-checkout-write", raw, AGY_GUARD_SECONDS)
         except GuardFailure as exc:
             code, answer, notes = 2, "", str(exc)
         sys.stderr.write(notes)
@@ -255,8 +252,12 @@ def run_native_hook(mode: str) -> int:
     env = {**os.environ, **hook_environment(context)}
     python = os.fspath(context.runtime.python)
     if mode in {GUARD_MODE, PRIMARY_GUARD_MODE, AGY_BASH_MODE}:
+        from lu_machinery.agent_runtime.secret_print_hook import end_agy_denied
+
+        overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
         try:
-            return _run_agy_guards(mode, context)
+            with deadline(AGY_GUARD_SECONDS, lambda *_: end_agy_denied(overdue)):
+                return _run_agy_guards(mode, context)
         except OSError:
             return _refuse_hook(mode, "hook_exec_failed", "installed guards could not be started")
     if mode == CLAUDE_BASH_MODE:
@@ -455,8 +456,7 @@ def native_hook_command(mode: str, *, python: Path | None = None) -> str:
     return f"({command}) || {report}"
 
 
-def _check_file(path: Path, floors: dict[str, int]) -> None:
-    """Refuse unless ``path`` registers one of the commands in ``floors`` with at least its timeout."""
+def _check_file(path: Path, commands: tuple[str, ...]) -> None:
     guard = _read_config(path).get(GUARD_NAME)
     if not isinstance(guard, dict):
         raise AgyHookConfigError("missing_guard")
@@ -482,12 +482,12 @@ def _check_file(path: Path, floors: dict[str, int]) -> None:
         raise AgyHookConfigError("invalid_command")
     hook = hooks[0]
     timeout = hook.get("timeout")
-    if type(timeout) is not int or timeout < floors.get(str(hook.get("command")), GUARD_TIMEOUT_FLOOR):
+    if type(timeout) is not int or timeout < GUARD_TIMEOUT_FLOOR:
         raise AgyHookConfigError("invalid_timeout")
     if any(item.get("enabled", True) is not True or item.get("disabled", False) is not False for item in (group, hook)):
         raise AgyHookConfigError("disabled")
     # Byte equality: a differently quoted equivalent could expand before argv forms.
-    if hook.get("type") != "command" or hook.get("command") not in floors:
+    if hook.get("type") != "command" or hook.get("command") not in commands:
         raise AgyHookConfigError("invalid_command")
 
 
@@ -508,14 +508,14 @@ def check_hook_config(locations: tuple[Path, ...]) -> HookConfigResult:
     UNKNOWN. It can only fire on ``run_command``, which the settings deny.
     """
     try:
-        floors = {native_hook_command(GUARD_MODE): GUARD_TIMEOUT_FLOOR, native_hook_command(AGY_BASH_MODE): AGY_BASH_TIMEOUT}
+        commands = (native_hook_command(GUARD_MODE), native_hook_command(AGY_BASH_MODE))
         checked = 0
         for path in locations:
             try:
                 path.lstat()
             except FileNotFoundError:
                 continue
-            _check_file(path, floors)
+            _check_file(path, commands)
             checked += 1
         if not checked:
             raise AgyHookConfigError("missing_file")
@@ -549,10 +549,10 @@ def primary_guard_registration() -> dict:
 def _agy_guard_pair(command: Callable[[str], str]) -> dict[str, dict]:
     """Both guards with one process for each event, spelled by ``command``."""
     return {name: {"PreToolUse": [{"matcher": matcher, "hooks": [
-        {"type": "command", "command": command(mode), "timeout": timeout}
-    ]}]} for name, matcher, mode, timeout in (
-        (GUARD_NAME, "run_command", AGY_BASH_MODE, AGY_BASH_TIMEOUT),
-        (PRIMARY_GUARD_NAME, "write_file|edit_file", PRIMARY_GUARD_MODE, GUARD_TIMEOUT_FLOOR),
+        {"type": "command", "command": command(mode), "timeout": GUARD_TIMEOUT_FLOOR}
+    ]}]} for name, matcher, mode in (
+        (GUARD_NAME, "run_command", AGY_BASH_MODE),
+        (PRIMARY_GUARD_NAME, "write_file|edit_file", PRIMARY_GUARD_MODE),
     )}
 
 
