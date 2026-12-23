@@ -71,65 +71,6 @@ def _contract(pattern: str, match: str) -> RouteContract:
     )
 
 
-@pytest.mark.timeout(900)
-def test_tmp_probe_limits_under_disk_load(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """TEMPORARY probe for #3324, removed before review."""
-    monkeypatch.setattr(tempfile, "tempdir", "/dev/shm")
-    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
-    done = threading.Event()
-
-    def writer(n: int) -> None:
-        block = os.urandom(1 << 20)
-        path = tmp_path / f"io-{n}"
-        while not done.is_set():
-            with path.open("wb") as handle:
-                for _ in range(200):
-                    if done.is_set():
-                        break
-                    handle.write(block)
-                handle.flush()
-                os.fsync(handle.fileno())
-
-    old = verify_pages.PageBudgets(total_s=30.0, per_page_s=10.0, settle_s=3.0, max_redirects=3, max_response_bytes=1_048_576)
-    writers = [threading.Thread(target=writer, args=(n,), daemon=True) for n in range(10)]
-    for item in writers:
-        item.start()
-    rows = []
-    began = time.monotonic()
-    try:
-        while time.monotonic() - began < 300 and len(rows) < 40:
-            label = ("old", "new", "old-cold", "new-cold")[len(rows) % 4]
-            if label.endswith("cold"):
-                for name in ("chrome", "icudtl.dat", "resources.pak", "v8_context_snapshot.bin"):
-                    fd = os.open(f"/opt/google/chrome/{name}", os.O_RDONLY)
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                    os.close(fd)
-            started = time.monotonic()
-            with _HomeFixtureServer() as server:
-                area = verify_run.run(
-                    ["pages"],
-                    base_url=server.base_url,
-                    pages_manifest=_FIXTURES / "manifest.json",
-                    **({"pages_budgets": old} if label.startswith("old") else {}),
-                )["areas"][0]
-            rows.append(
-                {
-                    "limits": label,
-                    "ok": area["ok"],
-                    "took_s": round(time.monotonic() - started, 1),
-                    "budgets": [area["budgets"][k] for k in ("total_s", "per_page_s", "settle_s")],
-                    "pages": [p["elapsed_s"] for p in area["pages"]],
-                    "reasons": sorted({f"{c['page']} {c['reason_code']}: {c['detail']}" for c in area["checks"] if not c["ok"]}),
-                    "probe_header_seen": "verify" in server.probe_headers,
-                }
-            )
-    finally:
-        done.set()
-        for item in writers:
-            item.join()
-    pytest.fail("PROBE " + "\n".join(json.dumps(r) for r in rows))
-
-
 def test_healthy_slow_route_passes_below_cap_and_above_cap_fails() -> None:
     """Defect class: a healthy route slower than the per-probe budget fails the gate."""
     release = threading.Event()
