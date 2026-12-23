@@ -17,11 +17,13 @@ readings and date-only expiries are display evidence, never selectable capacity.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
 import re
+import time
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
@@ -30,6 +32,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Literal, TypeGuard
 
+from lu_machinery import config
 from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.jsonl import jsonl_lines
 
@@ -239,13 +242,71 @@ def read_policy(path: Path | None = None) -> Policy:
     return Policy(version, tuple(pools), age, active)
 
 
-def read_budget() -> dict:
-    """Reuse Monitor's cache-only reading. No provider probe or refresh is started."""
-    base = os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765").rstrip("/")
-    with urllib.request.urlopen(base + "/api/state/routing-budget", timeout=2) as response:
-        data = json_depth.load(response, max_depth=512)
+def _monitor() -> str:
+    return os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765").rstrip("/")
+
+
+def _shared_budget(base: str) -> Path | None:
+    """Where the dispatch processes of this server share the last answer of the Monitor at ``base``."""
+    from lu_machinery import state_paths
+    from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
+
+    try:
+        root = configured_state_root(os.environ)
+    except MachineryConfigError:  # no state directory: every process asks Monitor itself
+        return None
+    name = f"routing-budget-{hashlib.sha256(base.encode()).hexdigest()[:12]}.shared.json"
+    return root and state_paths.batch_state_path(name, root=root)
+
+
+def _budget(raw: bytes) -> dict:
+    data = json_depth.loads(raw, max_depth=512)
     if not isinstance(data, dict):
         raise ValueError("invalid budget snapshot")
+    return data
+
+
+def read_budget() -> dict:
+    """Reuse Monitor's cache-only reading. No provider probe or refresh is started."""
+    base = _monitor()
+    with urllib.request.urlopen(base + "/api/state/routing-budget", timeout=2) as response:
+        return _budget(response.read())
+
+
+def shared_budget() -> dict:
+    """:func:`read_budget`, or the answer another dispatch process got within the last launch interval (#3334).
+
+    A start that waits for capacity runs dispatch again after each interval. Its account choice, its first check
+    and its advisory records use this, so the processes of one server share one answer; the file's time dates it.
+    Never let it decide alone: a pool may have closed or opened, or Monitor failed, since. A refusal of the first
+    check, the reservation (``host_admission``), the closure of an AGY account's pool (``admission``) and the
+    usage caps (``model_pause``, ``credit_lane``) ask Monitor themselves.
+    """
+    from lu_machinery.dispatcher.git import lock_until
+
+    shared = _shared_budget(_monitor())
+    if shared is None:
+        return read_budget()
+
+    def recent() -> dict | None:
+        with contextlib.suppress(OSError, ValueError, RecursionError):  # none yet, or damaged: ask
+            if 0 <= time.time() - shared.stat().st_mtime < config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S:
+                return _budget(shared.read_bytes())
+        return None
+
+    if (data := recent()) is not None:
+        return data
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(OSError):  # best effort: a sandboxed reader cannot write here and asks for itself
+            lock = stack.enter_context(open(shared.with_name(f"{shared.name}.lock"), "ab"))
+            # One process asks for all that wait. Past Monitor's own time limit each asks for itself.
+            if lock_until(lock, time.monotonic() + 2) and (data := recent()) is not None:
+                return data
+        data = read_budget()
+        with contextlib.suppress(OSError):
+            staged = shared.with_name(f".{shared.name}.{os.getpid()}")
+            staged.write_text(json.dumps(data), encoding="utf-8")
+            staged.replace(shared)
     return data
 
 
@@ -476,7 +537,7 @@ def shadow_decision(record: dict) -> dict:
         from lu_machinery.dispatcher.store import list_tasks
 
         policy = read_policy()
-        sources = budget_sources(read_budget(), now)
+        sources = budget_sources(shared_budget(), now)
         meters = pool_meters(policy, sources)
         candidates = list_tasks(
             include_archive=True,
