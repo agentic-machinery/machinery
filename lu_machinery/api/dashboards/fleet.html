@@ -520,12 +520,36 @@ function cloudResultCell(row) {
   return text([row.result, counts.join(", ")].filter(Boolean).join(" · "), CLOUD_RESULT_TONE[row.result] || "warn");
 }
 
+// Without the gateway's contact time the last acknowledged message is all we know, and the row says so.
+function contactCells(row, hours) {
+  const at = typeof row.last_activity_at === "string" ? row.last_activity_at : null;
+  const acked = row.last_activity_source === "ack";
+  const last = at ? text(`${relative(at)}${acked ? " · last acknowledged message" : ""}`) : text("No contact recorded", "warn");
+  if (typeof row.silent !== "boolean") return [last, text("Unknown", "warn")];
+  if (!row.silent) return [last, text(`Heard in the last ${hours} h`, "ok")];
+  return [last, text(at ? `Silent for more than ${hours} h` : "Never heard", "bad")];
+}
+
+function renderCoordinators(payload) {
+  if (!rosterReady(payload)) return notice("Coordinator list unavailable", "outside", "Outside our servers");
+  const rows = payload.seats.filter(row => row?.kind === "external").map(row => {
+    const [last, state] = contactCells(row, payload.external_silence_hours);
+    return [text(row.seat), state, last, queuedCell(row)];
+  });
+  return "<h3>External coordinators</h3>" + (rows.length
+    ? table(["Coordinator", "State", "Last contact", "Messages waiting"], rows, true)
+    : '<p class="muted">No external coordinator is configured.</p>');
+}
+
 function renderOutside(payload) {
-  const cloud = payload?.cloud_sessions;
+  if (rosterReady(payload) && payload.cloud_sessions?.availability === "available") recoverNotice("outside", "Outside our servers");
+  return renderCoordinators(payload) + renderCloudSessions(payload?.cloud_sessions);
+}
+
+function renderCloudSessions(cloud) {
   if (cloud?.availability !== "available" || !Array.isArray(cloud.sessions)) {
     return notice("Cloud session list unavailable", "outside", "Outside our servers");
   }
-  recoverNotice("outside", "Outside our servers");
   const rows = cloud.sessions.map(row => [
     text(`${row.repository} · ${row.commit} · part ${row.shard}/${row.shards}`),
     text(row.state, {running: "ok", unknown: "warn"}[row.state]),

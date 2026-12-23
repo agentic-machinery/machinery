@@ -66,8 +66,8 @@ _ERROR_LINE = re.compile(r"error|denied|forbidden|refused|not found|no module|no
 # Treat every slash as a possible root. Never guess which characters a path can contain or where it ends.
 _HOST_PATH = re.compile(r"""['"`]?(?:file:)?/.*""")
 # Only these public reason codes can be copied out of a placement diagnostic.
-_PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (memory_pressure_high|pressure_unknown"
-                        r"|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing)\b")
+_PEER_FULL = re.compile(r"placement_server_ineligible: [^:]+: (memory_pressure_high|pressure_unknown|load_above_aim"
+                        r"|load_unknown|below_memory_floor|does_not_fit|snapshot_stale|snapshot_missing)\b")
 # A finished task had its chance to call every tool. Any other end leaves an uncalled tool unmeasured.
 _FINISHED = frozenset({"done", "no_deliverable"})
 

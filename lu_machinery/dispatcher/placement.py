@@ -281,6 +281,7 @@ class Snapshot:
     memory_psi_some_avg300: float | None = None
     memory_psi_some_total: int | None = None
     memory_psi_age_s: float | None = None
+    load_per_cpu: float | None = None  # None: it did not say
 
 
 def _hello_names(value: object) -> frozenset[str] | None:
@@ -350,6 +351,15 @@ def _snapshot_pressure_refusal(
     if avg10_f > max_avg10 or avg60_f > max_avg60:
         return "memory_pressure_high"
     return None
+
+
+def load_refusal(snap: Snapshot, max_load_per_cpu: float | None) -> str | None:
+    """Why the peer's load holds a new start back (#2798): ``load_unknown`` or ``load_above_aim``. No aim: no check."""
+    if max_load_per_cpu is None:
+        return None
+    if snap.load_per_cpu is None:
+        return "load_unknown"
+    return "load_above_aim" if snap.load_per_cpu > max_load_per_cpu else None
 
 
 @dataclass(frozen=True)
@@ -550,6 +560,7 @@ class PlacementConfiguration:
                 memory_psi_some_avg300=psi_avg300,
                 memory_psi_some_total=psi_total,
                 memory_psi_age_s=psi_age,
+                load_per_cpu=cast("float | None", hello.get("load_per_cpu")),
             )
         return Snapshot(hands.server, taken_at, False, 0, entry.weight, frozenset(entry.classes))
 
@@ -567,6 +578,7 @@ class Decision:
     reason: str
     scores: Mapping[str, float] = field(default_factory=dict)
     refused: Mapping[str, str] = field(default_factory=dict)
+    overridden: str | None = None  # the chosen peer's load refusal that --force-admission passed
 
     def to_record(self) -> dict:
         return asdict(self)
@@ -758,14 +770,16 @@ def place(
     memory_psi_max_avg60: float | None = None,
     memory_psi_max_age_s: float | None = None,
     min_mem_available_bytes: int = 0,
+    max_load_per_cpu: float | None = None,
     awaited: frozenset[str] = frozenset(),
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
     A missing, stale or unhealthy snapshot makes that server ineligible with its reason; unknown state is never
     read as spare capacity. Capacity is measured memory: the headroom above the floor must hold the class's memory
-    reserve, and memory pressure must be healthy. Load average and the number of workers refuse and rank nothing,
-    since agent workers mostly wait on model APIs (#2960). Weights order eligible servers and never change what a
+    reserve, and memory pressure must be healthy. A peer whose one-minute load per processor is above
+    ``max_load_per_cpu`` gets no new start (#2798); ``None`` checks no load. The number of workers refuses and ranks
+    nothing, since agent workers mostly wait on model APIs (#2960). Weights order eligible servers and never change what a
     task needs. A server that lacks a checkout of ``origin``, the task's ``model`` or its ``account``
     (``<agent>:<label>``) is refused with what is missing. An explicit ``server`` (main included) is honoured or
     refused, never replaced. When no explicit ``server`` is requested, eligible peers with admission headroom
@@ -839,6 +853,8 @@ def place(
             refused[name] = "below_memory_floor"
         elif fit(snap) < 1.0:
             refused[name] = "does_not_fit"
+        elif (over_aim := load_refusal(snap, max_load_per_cpu)) is not None:
+            refused[name] = over_aim
         elif snap.weight == "manual_only":
             scores[name] = fit(snap)
         else:

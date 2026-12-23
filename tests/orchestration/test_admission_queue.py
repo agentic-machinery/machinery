@@ -239,6 +239,22 @@ def test_a_full_peer_queues_the_start_it_was_pinned_to(waiting):
                     refusal=placement.PlacementError("placement_server_ineligible", f"peer: {code}"))
 
 
+def test_a_start_waits_while_both_servers_are_above_the_load_aim(waiting, monkeypatch):
+    """Defect class: a start is dropped, or waits for main only, when main and the peer are both too busy (#2798)."""
+    busy = placement.PlacementError("placement_server_ineligible", "peer: load_above_aim")
+    pinned = _submit("pinned", "--server", "peer", brief=b"other", refusal=busy).ticket
+    assert (pinned["limits"], pinned["holds_back"]) == (["load_above_aim"], True)
+    queue.cancel("pinned")
+    unknown = placement.PlacementError("placement_server_ineligible", "peer: load_unknown")
+    with pytest.raises(placement.PlacementError):  # nothing says that it could ever run there
+        _submit("silent", "--server", "peer", brief=b"other", refusal=unknown)
+    for reason in ("load_above_aim", "load_unknown"):
+        ticket = _submit(reason, brief=reason.encode(), refusal=_refusal("load"), decision=_placed("main", peer=reason)).ticket
+        assert ticket["servers"] == ["main", "peer"]
+        assert isinstance(_retry(monkeypatch, ticket, brief=reason.encode(), decision=_placed("peer")), queue.Submission)
+        assert store.read(reason)["run_nonce"] == ticket["run_nonce"]
+
+
 def test_a_refusal_waiting_cannot_fix_is_not_queued(waiting):
     """Defect class: a full disk or a subscription limit is queued as if a finished worker could free it."""
     for index, limits in enumerate((["disk", "load"], ["subscription"], ["release_hold"], ["release_pause", "load"],

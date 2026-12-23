@@ -16,6 +16,7 @@ import time
 import urllib.error
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -346,12 +347,13 @@ def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
     requires_sources: bool = False, origin: Callable[[], str] | None = None, model: str | None = None,
-    account: str | None = None, awaited: frozenset[str] = frozenset(),
+    account: str | None = None, awaited: frozenset[str] = frozenset(), forced: bool = False,
 ) -> tuple[placement.Decision | None, tuple[int, frozenset[str]]]:
     """Resolve placement before admission. An explicit peer request cannot become a main run.
 
     The second value is for ``placement.reserve_slot``: how many workers of this class the chosen peer's memory
-    reading has room for, and the charges that were open before that reading.
+    reading has room for, and the charges that were open before that reading. ``forced`` (``--force-admission``)
+    passes a peer's load aim, as it passes main's.
     """
     no_room: tuple[int, frozenset[str]] = (0, frozenset())
     if config.missing_default is not None and server not in (None, placement.MAIN):
@@ -424,11 +426,13 @@ def plan_placement(
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
-        min_mem_available_bytes=floor_bytes,
+        min_mem_available_bytes=floor_bytes, max_load_per_cpu=None if forced else limits.max_load_per_cpu,
     )
     chosen = snapshots.get(decision.server)
     if chosen is None:
         return decision, no_room
+    if forced:
+        decision = replace(decision, overridden=placement.load_refusal(chosen, limits.max_load_per_cpu))
     return decision, (int(placement.memory_fit(chosen, task_class, floor_bytes)), covered[decision.server])
 
 
@@ -1302,6 +1306,10 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     hold["admission"] = current.to_record(force_reason=force_reason)
                     if placement_decision is not None:
                         hold["placement"] = placement_decision.to_record()
+                        if placement_decision.overridden is not None:  # main admitted it; the reason passed the peer's load
+                            hold["admission"].update(
+                                admitted=False, forced=True, limits_hit=[*current.limits_hit, "load"],
+                                failures=[*current.failures, f"{placement_decision.server}: {placement_decision.overridden}"])
                     path = store.record_path(task_id)
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:

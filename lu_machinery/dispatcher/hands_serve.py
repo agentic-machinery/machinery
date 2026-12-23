@@ -500,8 +500,8 @@ class Host:
     def hello(self) -> dict[str, Any]:
         """The C3 contract's ``hello`` (``hands_ssh.HELLO_FIELDS``) and this server's name.
 
-        ``available_cpu`` is the CPUs this process may run on less the one-minute load average, never below 0. It is
-        informational: the protocol requires the field, and placement decides from memory (#2960).
+        ``load_per_cpu`` is the one-minute load average per processor, which main holds against its load aim (#2798).
+        ``available_cpu`` is informational: the protocol requires the field, and placement does not read it.
         ``models``, ``accounts`` and ``repositories`` (the origins with a checkout here) name what a worker here can
         run, so main never places a task this server lacks the model, account binding or checkout for (#3162).
         ``runner_slice`` is read at its nested cgroup path (``slice_cgroup``). A slice with no cgroup is inactive
@@ -515,6 +515,7 @@ class Host:
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
             "available_memory_bytes": _meminfo("MemAvailable"),
             "available_cpu": max(0.0, len(os.sched_getaffinity(0)) - os.getloadavg()[0]),
+            "load_per_cpu": os.getloadavg()[0] / (os.cpu_count() or 1),
             "ops_slice_memory_bytes": ops_slice,
             "runner_slice_memory_bytes": self._memory_current(slice_cgroup(self.settings.runner_slice)) or 0,
             "sources_available": sources_available(),

@@ -1404,6 +1404,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             origin=lambda: git.verification_origin(repo), model=args.model,
             account=getattr(args, f"{agent}_account", None),
             awaited=frozenset() if submission is None or server is not None else submission.awaited(),
+            forced=args.force_admission is not None,
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.

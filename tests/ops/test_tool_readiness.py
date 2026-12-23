@@ -414,14 +414,16 @@ def test_peer_refusal_shapes_cannot_expose_the_placement_name_in_history(tmp_pat
         assert row["error"]
 
 
-def test_a_full_peer_is_waited_for_like_a_full_server(tmp_path: Path) -> None:
-    """Defect class: a peer without memory headroom is refused with another exit status, so its cells lose the whole day."""
-    full = "dispatcher: placement_server_ineligible: elsewhere: does_not_fit"
+@pytest.mark.parametrize("code", ["does_not_fit", "load_above_aim"])
+def test_a_full_peer_is_waited_for_like_a_full_server(tmp_path: Path, code: str) -> None:
+    """Defect class: a peer without memory headroom, or above its load aim, is refused with another exit status, so its
+    cells lose the whole day."""
+    full = f"dispatcher: placement_server_ineligible: elsewhere: {code}"
     tools, slept, asked = _check(tmp_path, {"dry": [2]}, [], full)
     assert slept == [10] and asked == ["dry", "dry", "launch", "wait"]
     # A peer's placement name must not undo the public label on an unmeasured cell.
     tools, _, _ = _check(tmp_path, {"dry": [2] * 5}, [], full)
-    assert {row["error"] for row in tools.values()} == {"dispatcher: placement_server_ineligible: <server>: does_not_fit"}
+    assert {row["error"] for row in tools.values()} == {f"dispatcher: placement_server_ineligible: <server>: {code}"}
     tools, slept, _ = _check(tmp_path, {"dry": [2]}, [], "dispatcher: placement_server_ineligible: elsewhere: hello_mismatch")
     assert slept == [] and {row["reason"] for row in tools.values()} == {"launch_refused"}
     assert all("elsewhere" not in row["error"] for row in tools.values())
