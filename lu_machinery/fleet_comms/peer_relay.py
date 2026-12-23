@@ -641,13 +641,18 @@ def _scope(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _request_paths(request: Mapping[str, Any], record: Mapping[str, Any]) -> int:
-    """Apply the automatic path-grant rule to the placed task's own request."""
+    """Apply the automatic path-grant rule to the placed task's own request.
+
+    Diagnostics stay on main: a warning of the task scan names main's paths and other tasks.
+    """
     from lu_machinery.dispatcher import path_grants, store
 
     if request["nonce"] != record.get("run_nonce"):
         raise Refused("relay_task_run_mismatch")
+    _configure_authority_host_context("relay_path_host_context_unavailable")
     try:
-        receipt = store.auto_grant_paths(request["task"], request["nonce"], request["paths"], request["reason"])
+        with redirect_stderr(io.StringIO()):
+            receipt = store.auto_grant_paths(request["task"], request["nonce"], request["paths"], request["reason"])
     except path_grants.Refused as exc:
         raise Refused("path_grant_needs_coordinator", reason=exc.reason) from None
     except (OSError, ValueError, subprocess.SubprocessError):

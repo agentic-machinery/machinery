@@ -3,9 +3,15 @@
 import hashlib
 import io
 import json
+import logging
+import os
 import subprocess
+import sys
 from contextlib import redirect_stderr, redirect_stdout
+from importlib.metadata import version
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -14,6 +20,7 @@ from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
 from lu_machinery.review import record_cf_verdict as recorder
 from tests.dispatcher.conftest import run_git
+from tests.host_context.conftest import build_host_layout
 
 TASK = "placed-successor"
 NONCE = "a" * 32
@@ -155,6 +162,36 @@ def test_placed_task_gets_a_listed_path_from_main_and_nothing_else(placed, monke
     assert ownership.effective_scope(json.loads(capsys.readouterr().out)) == ["original.py", listed]
     placed.path.write_text(json.dumps({**json.loads(before), "orchestrator": {"stream": "epic:1"}}))
     assert json.loads(ask(listed)[1])["error"] == "relay_turn_writer_refused"
+
+
+def test_path_request_works_from_a_bare_ssh_command_and_tells_the_peer_nothing_else(tmp_path):
+    """Defect class: main's roots are unset under sshd, or a scan warning sends its paths and task names (#3322)."""
+    layout = build_host_layout(tmp_path)
+    layout.data["runtime"].update(python=sys.executable, lu_machinery=version("lu-machinery"))
+    layout.data["products"]["public"]["python"] = sys.executable
+    layout.write()
+    root, listed = Path(layout.data["repos"]["public"]), "site/tests/unit/plural.test.ts"
+    for name in (listed, "scripts/ci/pr-affected-guards.txt"):
+        (root / name).parent.mkdir(parents=True)
+        (root / name).write_text("")
+    run_git(root, "add", "-A")
+    run_git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-m", "base")
+    run_git(root, "update-ref", "refs/remotes/origin/HEAD", "HEAD")
+    tasks = Path(layout.data["state_root"]) / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / "other-task.review-state.json").write_text("{}")
+    (tasks / f"{TASK}.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": TASK, "run_nonce": NONCE, "status": "running", "mode": "workspace-write",
+        "placement": {"server": "peer"}, "repo": "public", "worktree_path": str(root), "owned_paths": ["a.py"],
+    }))
+    request = {"verb": "request-paths", "task": TASK, "nonce": NONCE, "paths": [listed], "reason": "Pins it"}
+    bare = {"PATH": os.defpath, "HOME": str(tmp_path), **layout.env}
+    with (patch.dict(os.environ, bare, clear=True), patch.object(logging.getLogger(), "handlers", []),
+          redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+        code = peer_relay.serve("peer", json.dumps(request), io.BytesIO())
+    assert (code, err.getvalue()) == (0, ""), out.getvalue()
+    assert json.loads(out.getvalue())["grant"]["rules"] == {listed: "site-unit-tests"}
+    assert str(tmp_path) not in out.getvalue() and "other-task" not in out.getvalue()
 
 
 @pytest.mark.parametrize("bad", ["../escape", "tests/../escape", "/absolute", "tests/line\nfeed", "tests/zero\u200bwidth"])
