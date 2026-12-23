@@ -10,13 +10,7 @@ from lu_machinery.common import json_depth
 
 EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "max")
 
-NATIVE_ASK_TOOL_CONTRACT = (
-    "shell commands are unavailable in this mode; answer from attached material and file reads."
-)
 
-# Documented bound for total automatic re-fires of a single ask across all hardening
-# mechanisms (retry-once watchdog + cancel-and-retell).
-MAX_TOTAL_ASK_RETRIES = 2
 
 
 def resolve_model_selection(
@@ -66,14 +60,6 @@ def requested_effort(message: Mapping[str, Any]) -> str | None:
     return str(value) if value else None
 
 
-def unsupported_effort_note(*, lane: str, effort: str | None, reason: str) -> tuple[None, str | None]:
-    """Make an unavailable provider control visible and serializable."""
-    if effort:
-        print(f"NOTE: {lane} cannot apply requested effort={effort}; {reason}")
-        return None, reason
-    return None, None
-
-
 def response_provenance(
     message: Mapping[str, Any],
     *,
@@ -98,19 +84,3 @@ def response_provenance(
     if effort_reason:
         metadata["effort_reason"] = effort_reason
     return json.dumps(metadata, sort_keys=True), actual_model
-
-
-def failed_response_provenance(
-    message: Mapping[str, Any],
-    *,
-    bridge_model: str,
-    harness: str,
-) -> tuple[str, str]:
-    """Stamp a terminal bridge error without inventing an applied effort."""
-    return response_provenance(
-        message,
-        actual_model=bridge_model,
-        harness=harness,
-        effort_applied=None,
-        effort_reason="bridge execution failed before the requested effort could be applied",
-    )

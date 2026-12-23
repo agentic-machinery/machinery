@@ -401,11 +401,6 @@ def validate_entry_body(body: str) -> None:
             raise ContentRejectedError(f"entry body rejected by {rule} rule")
 
 
-def rollover_bundle_identity_is_safe(value: str) -> bool:
-    """The check an uploaded bundle's agent, lineage_id and rollover_id must pass to be stored."""
-    return bool(value) and len(value) <= 256 and all(char.isalnum() or char in "._:/-" for char in value)
-
-
 def _validate_remote_epic_stream(stream_id: str) -> str:
     stream_id = validate_stream_id(stream_id)
     if not stream_id.startswith("epic:"):
@@ -1890,7 +1885,6 @@ class SessionStreamStore:
                 raise SessionStreamError("entry insert did not produce a readable row")
             return AppendResult(entry=self._entry_from_row(connection, row), is_replay=False)
 
-
     def list_rollover_bundles(
         self,
         stream_id: str,
@@ -1923,7 +1917,6 @@ class SessionStreamStore:
                 tuple(values),
             ).fetchall()
             return [self._rollover_bundle_payload(row, include_blob=False) for row in rows]
-
 
     def latest_rollover_bundle(
         self,
@@ -1976,10 +1969,6 @@ class SessionStreamStore:
             if row is None:
                 raise NotFoundError("rollover bundle not found")
             return self._rollover_bundle_payload(row, include_blob=True)
-
-    @staticmethod
-    def _identity_is_safe(value: str) -> bool:
-        return rollover_bundle_identity_is_safe(value)
 
     @staticmethod
     def _rollover_bundle_payload(row: sqlite3.Row, *, include_blob: bool) -> dict[str, Any]:

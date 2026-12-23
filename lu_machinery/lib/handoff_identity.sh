@@ -185,13 +185,25 @@ _launcher_infra_stream_id() {
 # single selector table shared by handoff identities and session supervision.
 # Unknown selectors return 1 and print nothing on stdout, so callers can fail closed.
 # Retired selectors also explain the rejection on stderr.
+#
+# One launch asks for the same selector many times, and each bound lookup starts two
+# interpreters. A call in the launcher's own shell keeps its answer there, and the
+# later command substitutions inherit it. Failures are never kept.
+_LAUNCHER_RESOLVED_FOR=''
+_LAUNCHER_RESOLVED=''
 launcher_selector_resolve() {
   local selector="${1:-}"
+  local asked="$selector"$'\t'"${HANDOFF_ISSUE_STREAMS_YAML:-}"$'\t'"${LU_PYTHON:-}"$'\t'"${LU_CONFIG_DIR:-}"$'\t'"${LU_HOST_CONTEXT:-}"$'\t'"${LC_DURABLE_HELPER_ROOT:-}"
   local key=""
   local lane=""
   local epic=""
   local mapped=""
   local alias_rc=0
+
+  if [ "$asked" = "$_LAUNCHER_RESOLVED_FOR" ]; then
+    printf '%s\n' "$_LAUNCHER_RESOLVED"
+    return 0
+  fi
 
   # Retired selectors fail before alias and generic registry resolution.
   case "$selector" in
@@ -224,7 +236,9 @@ launcher_selector_resolve() {
     [1-9][0-9]*) ;;
     *) return 1 ;;
   esac
-  printf '%s\tepic:%s\n' "$lane" "$epic"
+  _LAUNCHER_RESOLVED="$lane"$'\t'"epic:$epic"
+  _LAUNCHER_RESOLVED_FOR="$asked"
+  printf '%s\n' "$_LAUNCHER_RESOLVED"
 }
 
 # launcher_selector_lane "<selector>"

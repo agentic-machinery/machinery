@@ -57,10 +57,6 @@ class FormalReviewJob:
     def unique_key(self) -> tuple[str, int, str, str]:
         return (self.repository, self.pr_number, self.head_sha, self.gate_kind)
 
-    @property
-    def has_sealed_verdict(self) -> bool:
-        return self.sealed_verdict_artifact_id is not None
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "review_id": self.review_id,

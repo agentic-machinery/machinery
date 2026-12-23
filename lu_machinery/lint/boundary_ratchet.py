@@ -101,14 +101,6 @@ class Classified:
     files: Mapping[str, str] = field(default_factory=dict)
 
 
-@dataclass(frozen=True, order=True)
-class ImportSite:
-    """One machinery import of one product module. Line number is absent."""
-
-    path: str
-    module: str
-
-
 class _UniqueLoader(yaml.SafeLoader):
     """Safe loader that rejects a repeated mapping key."""
 
