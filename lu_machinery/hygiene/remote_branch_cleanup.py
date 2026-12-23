@@ -366,14 +366,14 @@ def main(argv: list[str] | None = None) -> int:
         description="Delete eligible public GitHub branches at least 48 hours old.\n"
         "Use only in the default-branch scheduled/manual workflow; never for local worktree cleanup.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Example: python -m {_mod('hygiene', 'remote_branch_cleanup')} --repo learn-ukrainian/learn-ukrainian.github.io\n"
+        epilog=f"Example: python -m {_mod('hygiene', 'remote_branch_cleanup')} --repo owner/name\n"
         "Outputs: JSON stdout and GITHUB_STEP_SUMMARY; conditional remote branch deletes.\n"
         "Exit codes: 0 completed (possibly no eligible branches); 1 unknown evidence or deletion failure.\n"
         "Related: docs/runbooks/remote-branch-cleanup.md, #10945.\n"
         "Requires GH_TOKEN and GitHub Actions event/ref/SHA environment; no local apply mode.",
     )
     parser.add_argument(
-        "--repo", required=True, help="Exact owner/repository identity, e.g. learn-ukrainian/learn-ukrainian.github.io"
+        "--repo", required=True, help="Exact owner/repository identity, e.g. owner/name"
     )
     args = parser.parse_args(argv)
     try:
