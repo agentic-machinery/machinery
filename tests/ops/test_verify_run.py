@@ -70,123 +70,6 @@ def _contract(pattern: str, match: str) -> RouteContract:
     )
 
 
-@pytest.mark.timeout(600)
-def test_tmp_probe_chrome_cold_start() -> None:
-    """TEMPORARY probe for #3324, removed before review."""
-    import glob
-
-    files = [f for f in glob.glob("/opt/google/chrome/**", recursive=True) if os.path.isfile(f)]
-
-    def resident() -> str:
-        out = subprocess.run(["fincore", "-b", "-n", "-o", "RES,SIZE", "/opt/google/chrome/chrome"], capture_output=True, text=True, check=False)
-        return out.stdout.strip() or out.stderr.strip()
-
-    def evict() -> None:
-        for f in files:
-            fd = os.open(f, os.O_RDONLY)
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            finally:
-                os.close(fd)
-
-    def pressure() -> dict[str, float]:
-        out = {}
-        for kind in ("io", "cpu"):
-            text = Path(f"/proc/pressure/{kind}").read_text(encoding="utf-8")
-            out[kind] = int(text.splitlines()[0].rsplit("total=", 1)[1]) / 1e6
-        return out
-
-    def stacks(pgid: int) -> list[str]:
-        seen = []
-        for stat in glob.glob("/proc/[0-9]*/task/[0-9]*/stat"):
-            try:
-                head, tail = Path(stat).read_text(encoding="utf-8").rsplit(")", 1)
-                fields = tail.split()
-                if int(fields[2]) == pgid and (fields[0] in "DR" or stat.split("/")[2] == stat.split("/")[4]):
-                    wchan = Path(stat).with_name("wchan").read_text(encoding="utf-8")
-                    seen.append(f"{head.split('(', 1)[1]}:{fields[0]}:{wchan}")
-            except OSError:
-                continue
-        return seen[:25]
-
-    spec, budgets = (lambda m: (m[0][0], m[1]))(verify_pages.parse_manifest(_load_fixture_manifest()))
-    rounds = []
-
-    def one(label: str) -> None:
-        row: dict[str, Any] = {"label": label, "resident": resident()}
-        before = pressure()
-        stop = threading.Event()
-        browser = verify_pages.ChromeCdpAdapter(deadline=time.monotonic() + 60)
-        real_read = browser._read_devtools_url
-        began = time.monotonic()
-        samples: list[Any] = []
-
-        def timed_read(deadline: float) -> str:
-            url = real_read(deadline)
-            row["announce_s"] = round(time.monotonic() - began, 3)
-            return url
-
-        def sample() -> None:
-            while not stop.wait(2.0):
-                proc = browser._proc
-                if proc is not None and len(samples) < 4:
-                    samples.append((round(time.monotonic() - began, 1), stacks(proc.pid)))
-
-        browser._read_devtools_url = timed_read  # type: ignore[method-assign]
-        watcher = threading.Thread(target=sample, daemon=True)
-        watcher.start()
-        try:
-            with _HomeFixtureServer() as server, browser:
-                row["handshake_s"] = round(time.monotonic() - began, 3)
-                assert budgets is not None
-                obs = browser.observe_page(server.base_url, spec, budgets=budgets, deadline=time.monotonic() + 30)
-                row["page_s"] = round(obs.elapsed_s, 3)
-                row["page_error"] = obs.error_code
-                row["settled"] = obs.initial_settled
-        except verify_pages.PageVerifyError as exc:
-            row["error"] = f"{exc.reason_code}: {exc.detail}"
-        stop.set()
-        watcher.join()
-        row["total_s"] = round(time.monotonic() - began, 3)
-        after = pressure()
-        row["pressure_s"] = {k: round(after[k] - before[k], 2) for k in after}
-        row["samples"] = samples
-        rounds.append(row)
-
-    one("natural")
-    one("warm")
-    if os.environ.get("PROBE_EVICT") != "0":
-        done = threading.Event()
-        scratch = Path(os.environ.get("TMPDIR", "/tmp"))
-
-        def writer(n: int) -> None:
-            block = os.urandom(1 << 20)
-            path = scratch / f"probe-io-{n}"
-            while not done.is_set():
-                with path.open("wb") as handle:
-                    for _ in range(256):
-                        if done.is_set():
-                            break
-                        handle.write(block)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            path.unlink(missing_ok=True)
-
-        writers = [threading.Thread(target=writer, args=(n,), daemon=True) for n in range(6)]
-        for item in writers:
-            item.start()
-        try:
-            for n in range(5):
-                evict()
-                one(f"evicted-busy-disk-{n}")
-                one(f"warm-busy-disk-{n}")
-        finally:
-            done.set()
-            for item in writers:
-                item.join()
-    pytest.fail("PROBE " + "\n".join(json.dumps(r) for r in rounds))
-
-
 def test_healthy_slow_route_passes_below_cap_and_above_cap_fails() -> None:
     """Defect class: a healthy route slower than the per-probe budget fails the gate."""
     release = threading.Event()
@@ -717,6 +600,24 @@ class _HomeFixtureServer:
             self._thread.join(timeout=5)
 
 
+@pytest.fixture(scope="module")
+def chrome_in_memory() -> None:
+    """Load Chrome from disk before a test starts a page budget.
+
+    On a fresh CI runner none of Chrome's 300 MB is in memory, so its first start waits for the
+    disk. That is the runner's cost, not the verifier's: it once used up the fixture manifest's
+    whole 30 s budget (#3324). A browser that cannot start at all still fails here, with the reason.
+    """
+    spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    budgets = verify_pages.PageBudgets(
+        total_s=90.0, per_page_s=90.0, settle_s=90.0, max_redirects=2, max_response_bytes=1_048_576
+    )
+    deadline = time.monotonic() + budgets.total_s
+    with _HomeFixtureServer() as server, verify_pages.ChromeCdpAdapter(deadline=deadline) as browser:
+        seen = browser.observe_page(server.base_url, spec, budgets=budgets, deadline=deadline)
+    assert seen.initial_settled and not seen.error_code, (seen.error_code, seen.error_detail, seen.elapsed_s)
+
+
 @pytest.mark.parametrize("stream", ["announcement", "websocket"])
 def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None:
     """A crowded process must still read both the startup pipe and the DevTools socket."""
@@ -747,6 +648,7 @@ def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
+@pytest.mark.usefixtures("chrome_in_memory")
 def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostics(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -802,8 +704,9 @@ def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostic
                 "/",
             ]
         )
-    bad_prod_receipt = json.loads(capsys.readouterr().out)
-    assert bad_code == 1
+    bad_prod_text = capsys.readouterr().out
+    assert bad_code == 1, bad_prod_text
+    bad_prod_receipt = json.loads(bad_prod_text)
     assert bad_prod_receipt["ok"] is False
     prod_zero = next(
         c
@@ -1169,6 +1072,7 @@ def test_pages_redirect_cap_fails_the_request_with_an_error_reason_chrome_accept
     assert (nav["outcome"], nav["reason_code"]) == ("failed", "redirect_limit_exceeded")
 
 
+@pytest.mark.usefixtures("chrome_in_memory")
 @pytest.mark.parametrize(
     ("fault", "expected_reason", "expected_row", "expected_fact", "expect_unobserved"),
     [
@@ -1265,6 +1169,7 @@ def test_pages_detects_each_dom_and_source_defect_with_exact_coordinates(
     assert matching[0]["outcome"] == ("unobserved" if expect_unobserved else "failed")
 
 
+@pytest.mark.usefixtures("chrome_in_memory")
 def test_pages_detects_unexpected_404_and_source_fixture_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: an unexpected 404 or a server payload diverging from its source fixture passes."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
@@ -1340,6 +1245,7 @@ def test_pages_detects_unexpected_404_and_source_fixture_mismatch(monkeypatch: p
     assert missing_title["outcome"] == "unobserved"
 
 
+@pytest.mark.usefixtures("chrome_in_memory")
 def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1553,6 +1459,7 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     assert overwrite_check["reason_code"] == "stale_response_overwrite"
 
 
+@pytest.mark.usefixtures("chrome_in_memory")
 def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: browser follows a non-loopback redirect or unbounded redirect loop."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/old-home", "/loop"], [], False))
@@ -1642,6 +1549,7 @@ def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pyte
     assert nested_nav["reason_code"] == "redirect_limit_exceeded"
 
 
+@pytest.mark.usefixtures("chrome_in_memory")
 def test_pages_contract_failures_and_full_coverage_activation_interface(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
