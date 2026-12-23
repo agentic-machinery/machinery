@@ -264,8 +264,9 @@ class HostBrowser:
         """End every process in the namespace. Its init takes the browser with it."""
         init, holder, browser = self.init, self.holder, self.browser
         self.init = self.holder = self.browser = None
+        with contextlib.suppress(OSError):  # a read-only worker may have put a directory there
+            (self.exchange / _DEVTOOLS_SOCKET).unlink()
         with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
-            steps.callback((self.exchange / _DEVTOOLS_SOCKET).unlink, missing_ok=True)
             steps.callback(_end, browser, _STOP_GRACE_S)
             steps.callback(_end, holder, _STOP_GRACE_S)
             if init is not None:

@@ -3029,6 +3029,15 @@ def test_read_only_worker_checks_a_built_page_at_both_widths_in_the_sandboxed_br
     assert [(entry["verb"], entry["returncode"]) for entry in receipt["broker"]] == [("page-browser", 0)] * 2
 
 
+def test_page_browser_verb_survives_a_name_the_worker_took(broker, tmp_path):
+    """Defect class: what a worker leaves in its writable directory breaks the broker's own cleanup."""
+    (tmp_path / "devtools.sock").mkdir()
+    broker.page_exchange = tmp_path
+    reply = broker._page_browser({"action": "start", "port": 4321})
+    assert (reply["returncode"], json.loads(reply["stdout"])["reason_code"]) == (1, "browser_sandbox_unavailable")
+    assert broker.page_browser is None
+
+
 @pytest.mark.parametrize("payload", [{}, {"action": "start"}, {"action": "start", "port": 80}, {"action": "start", "port": True},
                                      {"action": "start", "port": 4321, "binary": "/bin/sh"}, {"action": "stop", "port": 4321}])
 def test_page_browser_verb_takes_only_a_port(broker, payload):
