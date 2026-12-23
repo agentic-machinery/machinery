@@ -536,7 +536,8 @@ class Submission:
         ``meter``: the subscription whose pace the full check applied to it. None for a start that has no such limit.
         """
         request = cast("Ticket", self.request)
-        request["waits_for"] = sorted((_FREED_BY_JOBS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
+        if request["waits_for"] != [_PACE]:  # which is a start's place on its subscription until it has started
+            request["waits_for"] = sorted((_FREED_BY_JOBS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
         with _locked():
             if self.ticket is None:
                 self._join(request)
@@ -580,7 +581,7 @@ class Submission:
         # A release pause, a busy admission lock or malformed settings end a try before it learns anything.
         learned_nothing = (reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
                            or _bad_settings(exc))
-        holds_back = (full or learned_nothing) and _FREED_BY_JOBS.issuperset(waits_for)
+        holds_back = (full or (learned_nothing and bool(waits_for))) and _FREED_BY_JOBS.issuperset(waits_for)
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
         holds_turn = waits_for == [_PACE] and (limits == [_PACE] or (learned_nothing and bool(before.get("holds_turn"))))
         if self.ticket is None:

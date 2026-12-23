@@ -642,6 +642,39 @@ def test_a_start_that_cannot_use_its_turn_leaves_it_to_the_next(waiting, monkeyp
     assert _submit("later", brief=b"3", meter="codex:b").ticket["limits"] == ["subscription_pace"]
 
 
+@pytest.mark.parametrize("stop", ["order lock", "reservation lock", "pause after the reservation"])
+@pytest.mark.parametrize("waits_for", [["subscription_pace"], ["subscription"], ["load", "subscription"]])
+def test_a_try_that_stops_after_the_full_check_keeps_only_the_place_it_had(waiting, monkeypatch, tmp_path, stop, waits_for):
+    """Defect class (#3325): a busy lock turns a start's place on its subscription into a place on the whole host."""
+    ticket = _submit("job", brief=b"1", refusal=_paced(tmp_path)).ticket
+    pace, load = waits_for == ["subscription_pace"], "load" in waits_for
+    queue._save({**queue._held(ticket), "waits_for": waits_for, "holds_turn": pace, "for_turn": pace})
+    busy = _refusal(reason=store.RefusalReason.ADMISSION_LOCK)
+    busy.admission_record["limits_hit"] = []
+
+    def lock_is_busy(*_args):
+        raise busy
+
+    with monkeypatch.context() as patch:
+        if stop == "pause after the reservation":
+            ending = {"stopped": _refusal("release_pause", reason=store.RefusalReason.RELEASE_PAUSED)}
+        else:
+            ending = {}
+            if stop == "order lock":
+                patch.setattr(queue.Submission, "_in_order", lock_is_busy)
+            else:
+                patch.setitem(globals(), "_hold", lock_is_busy)
+        assert _retry(patch, ticket, meter="codex:b", **ending).again
+    store.record_path("job").unlink(missing_ok=True)
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    held = queue._held(ticket)
+    assert (held["holds_turn"], held["holds_back"]) == (pace, load)
+    same = _submit("same", brief=b"2", meter="codex:b", decision=_placed("peer"))  # the subscription, on another server
+    assert (same.ticket["limits"] == ["subscription_pace"]) if pace else isinstance(same, queue.Submission)
+    other = _submit("other", brief=b"3", meter="claude:a")  # another subscription, on the same server
+    assert (other.ticket["limits"] == ["queue_order"]) if load else isinstance(other, queue.Submission)
+
+
 def test_a_waiting_review_takes_the_next_turn_on_its_subscription(waiting, tmp_path):
     """Defect class (#3325): on one subscription a writer that came first starts before a review."""
     _submit("writer", brief=b"1", refusal=_paced(tmp_path))
