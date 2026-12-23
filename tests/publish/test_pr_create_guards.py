@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from lu_machinery.common import github_client
+from lu_machinery.dispatcher import checks
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.orchestration import issue_stream_audit, task_closeout, task_lifecycle
 from lu_machinery.publish import github as pub
@@ -384,6 +385,84 @@ def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tm
     with pytest.raises(gate.PublishBlocked, match="ACCEPTANCE_CRITERIA_REFUSED"):
         pub.publish("issue-create", repo="unit/public", title="Track work", parent=42, milestone="v1",
                     body="## Outcome\n\nDeliver the outcome.\n" + criteria, cwd=tmp_path, runner=runner)
+    assert not sent
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+@pytest.mark.parametrize("body,entries,kept", [
+    ("Body", [], "Body\n\n"),
+    ("", [], ""),
+    ("Body\n\n## Dependencies\n\n## Notes\nText\n", [], "## Notes\nText\n"),
+    ("Body\n\n## Dependencies", [], "Body\n\n"),
+    ("Body\r\n\r\n## Dependencies\r\n\r\n- #12\r\n", ["#12"], "- #12\r\n"),
+    ("## Dependencies\nNone. A new file only.\n", [], "None. A new file only.\n"),
+    ("Dependencies are pinned in the lock file.", [], "Dependencies are pinned in the lock file.\n\n"),
+    ("```text\nDepends on #12\n```", [], "Depends on #12\n```\n\n"),
+    ("**No dependencies.** Build on merged #12.", [], "merged #12.\n\n"),
+    ("It has no dependencies\n\n#12 is background.", [], "background.\n\n"),
+    ("Dependencies are pinned in the lock file. See #12 for background.", [], "See #12 for background.\n\n"),
+    ("Body\n\n<!--\nDepends on #12\n-->\n\n## Dependencies\nNone. An example only.\n", [], "Depends on #12\n-->"),
+    ("Fix #12: the page lists its dependencies twice.", [], "twice.\n\n"),
+    ("Depends on #12\n\n## Dependencies\nNone. It can start now.\n", [], "Depends on #12\n\n"),
+    ("Lockfile dependencies follow `<!--`.\n\nThey end at `-->`, see #12.", [], "see #12.\n\n"),
+    ("Cards list dependencies after `<!--`. Close with `-->` as in #12.", [], "as in #12.\n\n"),
+    ("Dependencies are pinned. <!-- note --> See #12.", [], "See #12.\n\n"),
+    ("Dependencies follow <!--\n\n--> as in #12.\n\n<!-- -->", [], "<!-- -->\n\n"),
+    ("- [Dependencies](docs/pins.md)\n- #12 is background", [], "background\n\n"),
+    ("## Dependencies\n- #12\n---\n```sh\n# note\n```\n## Notes", ["#12", "---", "sh", "# note"], "## Notes"),
+])
+def test_issue_create_always_writes_the_dependencies_section_dispatch_reads(body, entries, kept, tmp_path, monkeypatch):
+    """Defect: a new card has no section, so its first dispatch is refused, or the added section hides a dependency."""
+    created = []
+
+    def runner(argv, **_kwargs):
+        created.append(Path(argv[argv.index("--body-file") + 1]).read_bytes().decode())
+        return subprocess.CompletedProcess(argv, 0, "https://github.com/unit/public/issues/23\n", "")
+
+    monkeypatch.setattr(pub, "_parent_epic_node", lambda *_args, **_kwargs: None)
+    pub.publish("issue-create", repo="unit/public", title="Track work", milestone="v1", body=body, cwd=tmp_path, runner=runner)
+    card, = created
+    assert checks.card_dependencies(card) == entries and card.count("## Dependencies") == 1 and kept in card
+    assert ("\n\nNone.\n" in card) is (not entries and "None. " not in body)
+    assert checks.with_dependencies(card) == card
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+@pytest.mark.parametrize("example", ["```md\n## Dependencies\n- #12\n```", "~~~\n## Dependencies\n~~~", "<!--\n## Dependencies\n- #12\n-->"])
+def test_issue_create_does_not_take_an_example_heading_for_the_section(example):
+    """Defect: a heading in a fence or comment counts as the section, so none is written and dispatch reads the example."""
+    assert checks.card_dependencies(example) is None
+    card = checks.with_dependencies(example)
+    assert card == example + "\n\n## Dependencies\n\nNone.\n" and checks.card_dependencies(card) == []
+    filled = f"{example}\n\n## Dependencies\n- #13\n"
+    assert checks.card_dependencies(filled) == ["#13"] and checks.with_dependencies(filled) == filled
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+@pytest.mark.parametrize("line", ["### Dependencies\n- #12", "**Dependencies:** #12", "- Depends on #12", "Blocked by unit/public#12",
+                                  "Dependencies:\n- #12", "Depends on https://github.com/unit/public/issues/12",
+                                  "- [ ] Depends on #12", "- [x] **Blocked by** #12", "1. Depends on #12", "| Depends on | #12 |",
+                                  "This card depends on the parser work in #12.", "The page is blocked by\n#12.",
+                                  "Dependencies are #12 and #13", "Dependencies include #12.",
+                                  "Its dependencies, e.g. #12, come first.", "Dependencies include the parser and\n#12.",
+                                  "It depends on the parser work\r\nfrom #12.", "Depends on the parser. Tracked in #12.",
+                                  "Between `<!--` it depends on #12 and `-->` the text shows.", "<!--\nDepends on #12\n-->",
+                                  "Dependencies <!-- keep current -->:\n- #12", "It depends <!-- a\nb --> on #12",
+                                  "Write `<!-- x -->`.\n\nDependencies <!-- x -->:\n- #12",
+                                  "Write \\<!-- x -->.\n\nDependencies <!-- x -->:\n- #12",
+                                  "[a](https://unit.test '<!-- x -->')\n\nDependencies <!-- x -->:\n- #12",
+                                  "Depends on [the parser][p].\n\n[p]: https://github.com/unit/public/issues/12",
+                                  "Dependencies <!-- a\n\nb -->:\n- #12", "It depends on\n<!-- note -->\n#12.",
+                                  "It depends on\n  <!-- a --> <!-- b --> \n#12.", "It depends on\n    <!-- in a paragraph -->\n#12.",
+                                  "<details>\nIt depends on\n<!-- note -->\n#12.\n</details>",
+                                  "```text\nleft open"])
+@pytest.mark.parametrize("section", ["", "\n## Dependencies\n\n## Notes\n"], ids=["no-section", "empty-section"])
+def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, section, tmp_path):
+    """Defect: the added section says None while the body names an open dependency, and dispatch starts the work early."""
+    runner, sent = _make_runner()
+    with pytest.raises(gate.PublishBlocked, match="DEPENDENCIES_REFUSED"):
+        pub.publish("issue-create", repo="unit/public", title="Track work", parent=42, milestone="v1",
+                    body=f"Body\n\n{line}\n{section}", cwd=tmp_path, runner=runner)
     assert not sent
 
 
