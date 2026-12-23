@@ -816,7 +816,6 @@ those.
 ```bash
   # Inspect (read-only Monitor API): conversation metadata, then the local-only transcript
 curl -s http://127.0.0.1:8765/api/fleet/acp/conversations
-curl -s http://127.0.0.1:8765/api/fleet/acp/conversations/CONVERSATION_ID
 curl -s http://127.0.0.1:8765/api/runtime/acp/conversations/CONVERSATION_ID/transcript
 
   # Post (one recipient per --recipient; threading with --in-reply-to / --correlation-id)
@@ -834,8 +833,7 @@ short-circuits when all agents end their response with `[AGREE]`,
 and caps at 4 rounds. Default: 2 rounds, 1 agent. The discussion is a
 Fleet Comms job; read its transcript with
 `GET /api/runtime/acp/conversations/<conversation-id>/transcript` (loopback
-only). `GET /api/fleet/acp/conversations/<conversation-id>` is its body-free
-metadata.
+only).
 
 **Full docs**: `docs/best-practices/agent-bridge.md`.
 
