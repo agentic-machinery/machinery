@@ -1909,7 +1909,7 @@ class _Broker:
             return {"returncode": 0, "stdout": '{"status":"deferred"}\n', "stderr": ""}
         argv = [str(project_interpreter()), "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish",
                 channel, "-", "--sender", task_id, "--source", "read-only-worker", "--recipient", recipient,
-                "--idempotency-key", key]
+                *(("--kind", "question") if question else ()), "--idempotency-key", key]
         reply = self._run(argv, "fleet-publish", stdin=encoded)
         if reply["returncode"] != 0:
             return {"returncode": reply["returncode"], "stdout": "",

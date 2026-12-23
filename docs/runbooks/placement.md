@@ -229,7 +229,7 @@ provider's `PATH` is not the agent git shim (`lu_machinery/agent_runtime/shims/g
 the pre-push privacy scan. The launch passes the alias to the worker, so these Fleet Comms
 commands on the peer go to main instead of the peer's own store:
 
-- `channel publish`, as a plain message (no `--kind` other than `message`, no `--deadline-at`)
+- `channel publish`, as a message or a question (`--kind question`, read before other mail; no `--deadline-at`)
   to `claude-cto` or the task's own dispatcher;
 - `deliveries receive`, with `--recipient` and `--worker-id` both the task id and the default
   lease and attempts;

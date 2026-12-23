@@ -181,6 +181,7 @@ The dispatcher binds that recipient from the parent task ID or, for a top-level 
 `dispatch --initiator`. A launch may send that recipient one question and then one final result, each a
 valid plain message of up to 64 KiB of UTF-8 text with one host publication attempt. A body that
 starts with `question:` (after leading whitespace) is the question; any other body is the final result.
+The broker publishes the question with the kind `question`, so its reader gets it before other mail.
 The broker refuses a second question, any publication after the final result, and a question from a
 placed run, whose deferred delivery carries only the final result. Fleet uses `dispatch-question:` and
 `dispatch-final:` keys bound to the run across format corrections, regardless of the CLI caller's

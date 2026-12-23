@@ -357,7 +357,7 @@ def start_block(task_id: str, mode: str, options: dict[str, str]) -> str:
     if sender:
         help_text = (f'{who}. Where Fleet questions are available, ask with `printf "%s\\n" "question: ..." | "$LU_PYTHON" -I -m '
                      f'lu_machinery.fleet_comms channel publish cto - --sender {task_id} --source cto '
-                     f'--recipient {sender} --idempotency-key ask-{task_id}-1`. Otherwise ask in your reply')
+                     f'--recipient {sender} --kind question --idempotency-key ask-{task_id}-1`. Otherwise ask in your reply')
     return rules_core.page_block(page, welcome={
         "role": "read-only researcher" if role == "research" else role,
         "project": project,

@@ -117,6 +117,20 @@ def test_placed_worker_publishes_receives_and_acks_on_mains_authority(plane, tas
     assert len(ssh) == 3
 
 
+def test_placed_workers_question_keeps_its_mark(plane, tasks, ssh, capsys, monkeypatch):
+    """Defect class: the relay refuses or drops the question mark, so a blocked placed worker waits behind reports."""
+    tasks(TASK)
+    with AuthorityService(root=plane) as service:
+        service.create_channel("cto")
+    monkeypatch.setattr("sys.stdin", io.StringIO("which option?"))
+    assert main(["channel", "publish", "cto", "-", "--sender", TASK, "--source", "cto", "--kind", "question",
+                 "--recipient", "claude-cto", "--idempotency-key", f"ask-{TASK}-1"]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["kind"] == "question"
+    with AuthorityService(root=plane) as service:
+        lease = service.claim_next_delivery("claude-cto", "cto-session")
+        assert service.get_message(lease.delivery.message_id).kind == "question"
+
+
 def test_read_only_question_reaches_coordinator_before_final_delivery(plane, tasks, ssh, tmp_path, monkeypatch):
     """Placement-dependent artifact loss. A blocked worker must be able to ask for help before settlement."""
     from contextlib import redirect_stderr, redirect_stdout
@@ -155,6 +169,7 @@ def test_read_only_question_reaches_coordinator_before_final_delivery(plane, tas
         lease = service.claim_next_delivery("claude-cto", "cto-session")
         assert service.read_delivery_body(lease.delivery.delivery_id, worker_id="cto-session",
                                           fence_token=lease.fence_token) == question["body"]
+        assert service.get_message(lease.delivery.message_id).kind == "question"
         service.publish_message(sender="claude-cto", body="answer", channel="cto", recipients=(TASK,),
                                 idempotency_key="reply-1")
     reply = broker._fleet_deliveries({"verb": "receive", "task": TASK})
