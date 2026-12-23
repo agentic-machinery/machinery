@@ -139,7 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
         "Outputs: task ID and nonce; task JSON, prompt, result, logs and dispatch worktree.\n"
         "  Muse supports read-only work only; other modes are refused with muse_worker_mode_refused.\n"
         "  Muse task JSON records the effective contributor_mode. --dry-run runs every start check, the target\n"
-        "  server's included, then prints the plan. It creates nothing and holds no slot, so a later start can still be refused.\n"
+        "  server's included, then prints the plan. It creates no task, worktree, branch or hold (it may fetch the base),\n"
+        "  so a later start can still be refused.\n"
         "Exit codes: 0 task started or plan printed, 1 hold publication failed, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full.\n"
         "Write briefs: use Card: and name Delivery: PR, Full-send, Full-stop or --branch.\n"
@@ -1810,13 +1811,14 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     charges_round = args.mode == "read-only" and (args.pr or args.branch) and not args.advisory_role and (
         admission.review_typed(vars(args)) or args.risk or args.review_mode
     ) and not _seat_only_review(args)
-    if charges_round and args.pr is not None:
-        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_CI_UNVERIFIABLE):
-            checks.check_review_required_checks(github, args.pr, sha)
     if args.dry_run:
         with record_refusal(args, agent, StartRefusal.SETUP):
             check_borrowed_tree()
+            if not args.cwd and not placed:
+                git.require_unused_tree(repo, worktree, branch, previous)
         if charges_round:
+            if args.pr is not None:
+                checks.check_review_required_checks(github, args.pr, sha)
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
@@ -1892,6 +1894,10 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))
         if charges_round:
             # Keep the budget read and worker.start's attempt publication together across concurrent reviews.
+            if args.pr is not None:
+                with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
+                                    refusal_reason=RefusalReason.REVIEW_CI_UNVERIFIABLE):
+                    checks.check_review_required_checks(github, args.pr, sha)
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_BUDGET_LOCK):
                 stack.enter_context(git.review_budget_lock(info["github"], tasks_root=store.tasks_dir()))
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,

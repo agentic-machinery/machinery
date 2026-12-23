@@ -87,7 +87,7 @@ def test_attempt_cannot_write_or_reuse_a_worktree(attempt, monkeypatch, capsys, 
 def test_dry_run_reports_binding_without_spending_attempt(attempt, tmp_path, monkeypatch, capsys):
     """Defect class: a dry run spends the attempt id or plans an unbound review."""
     monkeypatch.setattr(git, "resolve_repo", lambda *_: (tmp_path, dict(key="public", github="example/public")))
-    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "codex/review", "a" * 40))
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "checkout", "codex/review", "a" * 40))
     monkeypatch.setattr(checks, "check_resources", lambda _: None)
     # The synthetic head has no Git history to read branch authorship from.
     monkeypatch.setattr(checks, "check_branch_author_families", lambda *a: None)
@@ -247,6 +247,27 @@ def test_dry_run_refuses_a_review_the_start_would_refuse(exhausted_branch, tmp_p
     red.assert_called_once()
     exhausted_branch.launch.assert_not_called()
     assert sorted((tmp_path / "tasks").iterdir()) == before
+
+
+def test_a_relaunch_reads_required_checks_after_it_settles_the_earlier_run(exhausted_branch, monkeypatch, capsys):
+    """Defect class (#3171): the start reads CI, then spends time on the earlier run and launches on the stale result."""
+    from lu_machinery.dispatcher import queue
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    store.record_path("again").write_text(json.dumps(dict(
+        task_id="again", requested_task_id="again", schema_version=2, status="failed", run_nonce="f" * 32, pid=None,
+        never_started_reason="setup_refusal", mode="read-only")))
+    pr = {"number": 42, "headRefName": "review/target", "headRefOid": "a" * 40, "state": "OPEN"}
+    monkeypatch.setattr(recorder, "_pr", lambda *_: dict(pr))
+    monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows", lambda *_: [])
+    steps = []
+    monkeypatch.setattr(queue, "retire", lambda _: steps.append("retire"))
+    monkeypatch.setattr(checks, "check_review_required_checks", lambda *_: steps.append("checks"))
+    monkeypatch.setattr(checks, "check_review_budget", Mock(side_effect=ValueError("stop at the budget")))
+    assert invoke([], "--task-id", "again", "--repo", "public", "--pr", "42", "--branch", "review/target",
+                  "--review-profile", "infra", *AUTHOR_MODEL) == 2
+    assert "stop at the budget" in capsys.readouterr().err
+    assert steps == ["retire", "checks"]
 
 
 @pytest.mark.parametrize(("flags", "seat_only"), [
@@ -470,6 +491,12 @@ def test_lexical_render_admission_rejects_tampering(tmp_path, monkeypatch, pages
     binding = dict(review_id="review", attempt_id="attempt")
 
     contract = review_attempt.admit(args, prompt.encode(), binding, inputs, sha)
+    with monkeypatch.context() as reading:
+        # Defect class (#3171): a dry run writes a snapshot of the manifest.
+        reading.setattr(review_attempt.tempfile, "TemporaryDirectory", Mock(side_effect=AssertionError("a dry run wrote")))
+        args.dry_run = True
+        assert review_attempt.admit(args, prompt.encode(), binding, inputs, sha) == contract
+        args.dry_run = False
     assert contract["templates"] == ["lexical-review.md.j2"]
     with monkeypatch.context() as rollback:
         rollback.setattr(rules_core, "start_pages_enabled", lambda: not pages)

@@ -485,6 +485,20 @@ def worktree_plan(repo: Path, agent: str, task_id: str, base: str, cwd=None, wor
     return path, branch, sha
 
 
+def require_unused_tree(repo: Path, path: Path, branch: str, previous: dict | None) -> None:
+    """Refuse in a dry run the path or branch ``create_worktree`` could not create.
+
+    A relaunch settles its earlier run first, so what that run left is not judged here.
+    """
+    if previous is not None and previous.get("worktree_path") == str(path):
+        return
+    if os.path.lexists(path):
+        raise ValueError(f"worktree path already exists: {path}")
+    with suppress(subprocess.SubprocessError):  # a repository that cannot be listed fails on its own in the start
+        if f"refs/heads/{branch}" in _git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").splitlines():
+            raise ValueError(f"branch already exists: {branch}")
+
+
 _HELD_WORKTREE_LOCKS: contextvars.ContextVar[frozenset[tuple[int, str]]] = contextvars.ContextVar(
     "held_dispatch_worktree_locks", default=frozenset()
 )

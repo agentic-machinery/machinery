@@ -18,6 +18,7 @@ Sources socket; there is no fallback to an ordinary launch. The recorder
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -82,9 +83,13 @@ def admit(
                            "attempt_manifest_hash_mismatch: the manifest changed after admission")
     text = prompt.decode("utf-8")
     ids = dict(review_id=binding["review_id"], attempt_id=binding["attempt_id"])
-    with tempfile.TemporaryDirectory(prefix="lu-review-manifest-") as snapshot_dir:
-        snapshot_path = Path(snapshot_dir) / (Path(args.review_attempt).name or "manifest.yaml")
-        snapshot_path.write_bytes(raw_manifest)
+    # A dry run starts nothing that could outlive a change of the manifest, so it reads the file in place.
+    dry_run = getattr(args, "dry_run", False)
+    with contextlib.nullcontext() if dry_run else tempfile.TemporaryDirectory(prefix="lu-review-manifest-") as snapshot_dir:
+        snapshot_path = Path(args.review_attempt)
+        if snapshot_dir is not None:
+            snapshot_path = Path(snapshot_dir) / (snapshot_path.name or "manifest.yaml")
+            snapshot_path.write_bytes(raw_manifest)
         try:
             contract = check_review_contract(Path(args.prompt_file), text, **ids)
             checked = attempt_hooks().check_prompt(

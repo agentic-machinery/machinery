@@ -2482,7 +2482,7 @@ def test_optional_model_reason_is_accepted_recorded_and_keeps_advisory_binding_u
     monkeypatch.setattr(
         git, "resolve_repo", lambda _: (roots.product, dict(key="public", github="example/public")),
     )
-    monkeypatch.setattr(git, "worktree_plan", lambda *a: (tmp_path, "codex/worker", "a" * 40))
+    monkeypatch.setattr(git, "worktree_plan", lambda *a: (tmp_path / "planned", "codex/worker", "a" * 40))
     monkeypatch.setattr(git, "create_worktree", lambda *a, **k: None)
     monkeypatch.setattr(checks, "check_resources", lambda _: None)
     monkeypatch.setattr(credit_lane, "dispatch_refusal", lambda *_a, **_k: None)

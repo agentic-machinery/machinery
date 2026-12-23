@@ -633,6 +633,8 @@ def test_a_write_based_on_an_open_prs_head_needs_the_branch_it_publishes(admissi
     ("origin", 2, "origin must match the registered canonical repository URL"),
     ("turn_tree", 2, "orchestrator_turn_writer_refused"),
     ("budget", 2, "REVIEW_BUDGET_EXHAUSTED: fixture"),
+    ("path", 2, "worktree path already exists"),
+    ("branch", 2, "branch already exists: codex/adm-worker"),
 ])
 def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkeypatch, capsys, gate, status, message):
     """Defect class (#3171): a dry run prints a plan for a start that is then refused."""
@@ -652,6 +654,10 @@ def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkey
         run_git(repo, "worktree", "add", "-q", "-b", "borrowed", str(borrowed), head)
         monkeypatch.setattr(host_admission, "turn_tree_refusal", lambda _: message)
         flags += ["--cwd", str(borrowed)]
+    elif gate == "path":
+        (repo / ".worktrees/dispatch/codex/adm-worker").mkdir(parents=True)
+    elif gate == "branch":
+        run_git(repo, "branch", "codex/adm-worker", head)
     else:
         def spent(*_args, **asked):
             assert asked["next_round"] and asked["branch"] == "topic" and asked["head"] == head
@@ -664,5 +670,6 @@ def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkey
     planned = capsys.readouterr()
     assert message in planned.err and not planned.out
     assert not list(admission_dispatch.tasks.glob("*.json"))
-    assert admission_dispatch.dispatch(*flags) == status
-    assert message in capsys.readouterr().err and not admission_dispatch.spawned
+    assert admission_dispatch.dispatch(*flags) == status and not admission_dispatch.spawned
+    # Git itself refuses a taken path or branch in the start, in its own words.
+    assert gate in ("path", "branch") or message in capsys.readouterr().err

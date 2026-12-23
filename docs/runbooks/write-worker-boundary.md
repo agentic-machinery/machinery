@@ -21,10 +21,11 @@ project environment.
 
 Run the intended `dispatch` command with `--dry-run`. Exit 2 lists the brief defects together.
 On success the plan shows the start commit, account choice and `brief_gate.appended_clauses`.
-Neither result starts a worker or creates a task. Remove the flag to launch the same request.
-A dry run also runs the start checks: account and rate limits, the origin, a borrowed tree, the
-review budget and required checks, and the target server's models and accounts. It holds no
-slot, so a server that fills up afterwards can still refuse the start.
+Neither result starts a worker or creates a task, worktree or branch; the base may be fetched.
+Remove the flag to launch the same request.
+A dry run also runs the start checks: account and rate limits, the origin, a taken path or branch,
+a borrowed tree, the review budget and required checks, and the target server's models and accounts.
+It holds no slot, so a server that fills up afterwards can still refuse the start.
 
 Use a separate line for each field. Keep instructions outside fenced examples and
 leave a blank line after a blockquote so Markdown ends the quote before the next field.

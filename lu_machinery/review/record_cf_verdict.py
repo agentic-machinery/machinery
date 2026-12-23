@@ -3644,6 +3644,10 @@ def _repair_receipts(task_root: Path) -> Path:
     return task_root.parent / RECEIPT_DIR
 
 
+# Stands for a head that does not exist yet.
+_NEXT_HEAD = "0" * 40
+
+
 def budget_admission(
     *,
     repository: str,
@@ -3660,14 +3664,16 @@ def budget_admission(
     report_usage: bool = False,
     recording_run: tuple[str, str] | None = None,
     recording_seat: tuple[str, str] | None = None,
+    next_round: bool = False,
 ) -> dict[str, Any]:
     """The round decision for a verdict at ``sha``, shared by the recorder and ``budget-check``.
 
     It writes nothing; ``fetch=False`` also leaves the default-branch ref as it is.
     ``report_usage`` includes the count from the same ledger and effective cap as admission.
     ``recording_seat`` is the recorded reviewer's family and review profile, None at dispatch.
+    ``next_round`` also refuses when ``sha`` is charged, not approved, and a head pushed on it would find no round.
     """
-    rounds = cache(partial(
+    charging = partial(
         _charging,
         pr_view=pr_view,
         task_root=task_root,
@@ -3676,8 +3682,10 @@ def budget_admission(
         branch=branch,
         comments=comments,
         login=login,
-        sha=sha,
-    ))
+    )
+    rounds = cache(partial(charging, sha=sha))
+    prove = _clean_merge_descent_prover(review_root, sha, fetch=fetch)
+    approval_context = cache(partial(head_approval_context, review_root, repository=repository, fetch=fetch))
     from lu_machinery.review.repair_round import repair_heads
     from lu_machinery.review.round_extension import read_extension
 
@@ -3703,6 +3711,7 @@ def budget_admission(
         # A live recovery blocks a duplicate dispatch even at an already reviewed head.
         charged_heads()
     receipts = _repair_receipts(task_root)
+    repaired = repair_heads(receipts, repository=repository, number=number, branch=branch)
     try:
         receipt = require_review_round_within_budget(
             comments,
@@ -3710,8 +3719,8 @@ def budget_admission(
             login,
             budget=budget,
             pr=number,
-            prove_merge_only=_clean_merge_descent_prover(review_root, sha, fetch=fetch),
-            approval_context=cache(partial(head_approval_context, review_root, repository=repository, fetch=fetch)),
+            prove_merge_only=prove,
+            approval_context=approval_context,
             repair=partial(
                 _repair_round,
                 repository=repository,
@@ -3725,12 +3734,24 @@ def budget_admission(
                 receipt_root=receipts,
                 fetch=fetch,
             ),
-            repair_heads=repair_heads(receipts, repository=repository, number=number, branch=branch),
+            repair_heads=repaired,
             dispatched_heads=charged_heads,
             exemption=lambda: rounds().exemption,
             recording_seat=recording_seat,
             recording_run=recording_run,
         )
+        if next_round:
+            verdicts = [marker["verdict"] for _, marker in _trusted_markers(comments, login) if marker["sha"] == sha]
+            rounds = cache(partial(charging, sha=_NEXT_HEAD))
+            # An approved head may still land, take a clean base merge or use the repair round.
+            if verdicts[-1:] != ["APPROVED"] and (verdicts or sha in rounds().rounds):
+                require_review_round_within_budget(
+                    comments, _NEXT_HEAD, login, budget=budget, pr=number, approval_context=approval_context,
+                    # The next head is unknown, so it proves no merge itself; an earlier clean merge keeps its exemption.
+                    prove_merge_only=lambda approved, head: None if head == _NEXT_HEAD else prove(approved, head),
+                    repair_heads=repaired, dispatched_heads=lambda: frozenset(rounds().rounds),
+                    exemption=lambda: rounds().exemption,
+                )
     except ReviewBudgetExhausted as exc:
         # The counted heads, each with the review-of-record runs or verdicts that charge it (#2493, AC-03).
         exempt = rounds().exemption
@@ -3750,9 +3771,8 @@ def budget_admission(
         history = rounds()
         uncharged = history.exemption
         exempt_key = (uncharged["task"], uncharged["started"]) if uncharged is not None else None
-        charging = [marker for _, marker in _trusted_markers(comments, login)
-                    if (marker["task"], marker["started"]) != exempt_key]
-        heads = {marker["sha"] for marker in charging}
+        heads = {marker["sha"] for _, marker in _trusted_markers(comments, login)
+                 if (marker["task"], marker["started"]) != exempt_key}
         unrecorded = {head: tasks for head, tasks in history.rounds.items() if head not in heads}
         reviewed = heads | set(unrecorded)
         used = len(reviewed - {sha})
@@ -3760,7 +3780,6 @@ def budget_admission(
             budget=budget, rounds_used=used,
             final_round=used + 1 >= budget or "repair_round" in receipt or "budget_exemption" in receipt,
             reviewed_heads=len(reviewed), head_already_reviewed=sha in heads,
-            head_verdict=next((marker["verdict"] for marker in reversed(charging) if marker["sha"] == sha), None),
             unrecorded_rounds=[{"head": head, "tasks": tasks} for head, tasks in sorted(unrecorded.items())],
         )
         if uncharged is not None:
@@ -5844,12 +5863,12 @@ def record(
 
 def budget_check(
     repository: str, number: int, *, task_root: Path | None = None, head: str | None = None,
-    review_profile: str | None = None, review_mode: str | None = None,
+    review_profile: str | None = None, review_mode: str | None = None, next_round: bool = False,
 ) -> dict[str, Any]:
     """The recorder's round decision for a verdict at the PR's current head, before any review runs.
 
     ``unrecorded_rounds`` names charged or reserved heads without a published verdict.
-    ``head``, when given, must be the PR's current head.
+    ``head``, when given, must be the PR's current head. ``next_round`` asks for a write that will push onto it.
     """
     root = _repo_root()
     from lu_machinery.common.task_store_paths import tasks_dir
@@ -5899,10 +5918,12 @@ def budget_check(
         fetch=False,
         pr_view=pr,
         report_usage=True,
+        next_round=next_round,
     )
-    _require_prior_outcomes(
-        task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
-    )
+    if not next_round:  # a write may start before the author labels the findings it fixes
+        _require_prior_outcomes(
+            task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
+        )
     return {"pr": number, "head": sha, "admitted": True, **receipt}
 
 
@@ -5943,28 +5964,8 @@ def dispatch_budget_check(
     Other repositories defer to it when a prior head has an outcome requirement or charged
     heads reach the default or repository cap.
     A branch with no open PR uses the repository's standard budget.
-    ``next_round`` asks for work that will push a new head on top of ``head``: an already counted
-    head then gets the full check, and refuses when its verdict is a rejection and no round is left.
+    ``next_round`` asks for a write whose push needs a round after ``head``; its new PR would start with a full budget.
     """
-    receipt = _dispatch_budget(
-        repository, number=number, branch=branch, head=head, task_root=task_root, review_profile=review_profile,
-        review_mode=review_mode, next_round=next_round,
-    )
-    # An approved head may still land, take a clean base merge or use the one uncharged repair round.
-    if (next_round and receipt is not None and receipt["head_verdict"] not in (None, "APPROVED")
-            and receipt["reviewed_heads"] >= receipt["budget"]):
-        raise ReviewBudgetExhausted(
-            f"REVIEW_BUDGET_EXHAUSTED: PR #{receipt['pr']} has verdicts at {receipt['reviewed_heads']} heads, its budget is "
-            f"{receipt['budget']} rounds and its head {head[:12]} is {receipt['head_verdict']}, so a fix could get no review"
-        )
-    return receipt
-
-
-def _dispatch_budget(
-    repository: str, *, number: int | None, branch: str | None, head: str, task_root: Path,
-    review_profile: str | None, review_mode: str | None, next_round: bool,
-) -> dict[str, Any] | None:
-    """:func:`dispatch_budget_check`'s receipt at ``head``, None when the local ledger already admits the round."""
     from lu_machinery.api import model_stats_rows
     from lu_machinery.review.review_lineage import (
         capability_candidates_only,
@@ -5982,7 +5983,7 @@ def _dispatch_budget(
             number = _open_pr_number(repository, branch)
         if number is not None:
             return budget_check(repository, number, task_root=task_root, head=head,
-                                review_profile=review_profile, review_mode=review_mode)
+                                review_profile=review_profile, review_mode=review_mode, next_round=next_round)
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
         pr_view = None
@@ -6001,23 +6002,23 @@ def _dispatch_budget(
             raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
         if any(repo_id == repo and pr == number and reviewed != head
                for _, repo_id, pr, reviewed, _ in requirements):
-            return budget_check(repository, number, task_root=task_root, head=head)
+            return budget_check(repository, number, task_root=task_root, head=head, next_round=next_round)
     if not records:
         # With no recorded or reserved review rounds, the first round fits every declared budget.
         return None
     # The full check must see a recovery even when the head is unchanged or the normal budget has room.
     if number is not None and provider_crash_recovery(runs, (), "") is not None:
-        return budget_check(repository, number, task_root=task_root, head=head)
+        return budget_check(repository, number, task_root=task_root, head=head, next_round=next_round)
     budget = repository_review_rounds(repository)
     heads = dispatched_rounds(runs=runs, comments=(), login="")
     # Only the full check reads the CTO extension when the default or repository cap is reached.
     if len(heads) < budget:
         return None
-    if next_round and number is not None:
-        return budget_check(repository, number, task_root=task_root, head=head)
     # A head already counted opens no round, unless only zero-finding BLOCKEDs count there: those may be
     # the lineage's uncharged capability failure, which only the PR's comments and rulings decide (#12717).
-    if head in heads and (number is None or not capability_candidates_only(runs, head)):
+    if head in heads and not next_round and (number is None or not capability_candidates_only(runs, head)):
+        return None
+    if next_round and number is None:
         return None
     if number is None:
         roles = _budget_roles(task_root, repository, number=None, branch=branch, charged=heads)
@@ -6025,7 +6026,7 @@ def _dispatch_budget(
             f"REVIEW_BUDGET_EXHAUSTED: branch {branch} has {len(heads)} charged or reserved heads and no open PR; "
             f"its budget is {budget} rounds; {roles}; budget end is never approval, escalate instead"
         )
-    return budget_check(repository, number, task_root=task_root, head=head)
+    return budget_check(repository, number, task_root=task_root, head=head, next_round=next_round)
 
 
 RECORDER_COMMAND = '"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict'

@@ -1482,16 +1482,20 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
 @pytest.mark.parametrize(("rounds", "last", "live", "extended", "refused"), [
     (3, "CHANGES_REQUESTED", "reviewed", False, True),
     (3, "CHANGES_REQUESTED", "pushed", False, True),
+    (3, None, "reviewed", False, True),
+    (4, "CHANGES_REQUESTED", "reviewed", "merge", True),
+    (3, "CHANGES_REQUESTED", "reviewed", "merge", False),
     (3, "APPROVED", "reviewed", False, False),
     (3, "CHANGES_REQUESTED", "reviewed", True, False),
     (2, "CHANGES_REQUESTED", "reviewed", False, False),
     (0, None, "pushed", False, False),
-], ids=["rejected-at-cap", "unreviewed-past-cap", "approved-at-cap", "cto-extension", "round-left", "first-round"])
+], ids=["rejected-at-cap", "unreviewed-past-cap", "verdict-unpublished", "merge-rejected-at-cap", "merge-rejected-round-left",
+        "approved-at-cap", "cto-extension", "round-left", "first-round"])
 def test_write_start_is_refused_only_when_its_push_could_get_no_review(
     monkeypatch, tmp_path, rounds, last, live, extended, refused,
 ):
     """Defect class (#3171): a worker is started to fix a PR whose spent budget leaves the fix without a review;
-    or a PR that can still land, or still has a round, is refused."""
+    or a PR that can still land, or still has a round (a clean base merge spends none), is refused."""
     from types import SimpleNamespace
 
     from lu_machinery.dispatcher import checks
@@ -1506,8 +1510,15 @@ def test_write_start_is_refused_only_when_its_push_could_get_no_review(
         final = index == rounds - 1
         head = SHA if final and live == "reviewed" else f"{index + 1:040x}"
         write_task(tasks, task_id=f"round-{index}", pr=42, worktree_base_sha=head)
-        comments.append(recorded_verdict(head, last if final else "CHANGES_REQUESTED", task_id=f"round-{index}"))
-    if extended:
+        verdict = last if final else "APPROVED" if extended == "merge" and index == rounds - 2 else "CHANGES_REQUESTED"
+        if verdict is not None:
+            comments.append(recorded_verdict(head, verdict, task_id=f"round-{index}"))
+    if extended == "merge":  # the reviewed head is a clean merge of main into the approved head before it
+        merged = (f"{rounds - 1:040x}", SHA)
+        monkeypatch.setattr(recorder, "head_approval_context", lambda *_a, **_kw: {})
+        monkeypatch.setattr(recorder, "_clean_merge_descent_prover",
+                            lambda *_a, **_kw: lambda *pair: ["b" * 40] if pair == merged else None)
+    elif extended:
         comments.append({**comments[-1], "id": 123, "body": round_extension._body(REPOSITORY, 42, EXTENSION_REASON)})
 
     for number, branch in ((42, BRANCH), (None, BRANCH)):
