@@ -310,18 +310,23 @@ def _coordinator(site: Site) -> str:
     return slot
 
 
+def _read_api(path: str, *fields: str) -> Any:
+    result = github_client.run(
+        ["gh", "api", "-X", "GET", path, "-F", "per_page=100", *fields], capture_output=True, text=True, check=True,
+    )
+    return loads_strict_json(result.stdout)
+
+
 def _find_issues(slug: str, subject: Subject) -> list[dict[str, Any]]:
     """Return the issues, open and closed, whose body carries the update key."""
-    result = github_client.run(
-        ["gh", "api", "-X", "GET", "search/issues", "-F", "per_page=100",
-         "-f", f'q=repo:{slug} is:issue in:body "site-update:{subject.key}"'],
-        capture_output=True, text=True, check=True,
-    )
-    found = loads_strict_json(result.stdout)
+    found = _read_api("search/issues", "-f", f'q=repo:{slug} is:issue in:body "site-update:{subject.key}"')
     if found["incomplete_results"]:
         raise ValueError("issue search is incomplete")
+    # The search index lags, so an immediate second run also needs the newest issues.
+    newest = _read_api(f"repos/{slug}/issues", "-f", "state=all")
+    rows = {issue["number"]: issue for issue in (*found["items"], *newest) if "pull_request" not in issue}
     # The search ignores punctuation, so confirm the exact key.
-    return [issue for issue in found["items"] if _key_line(subject) in (issue["body"] or "")]
+    return [issue for issue in rows.values() if _key_line(subject) in (issue["body"] or "")]
 
 
 def _publish(verb: str, **fields: Any) -> str:

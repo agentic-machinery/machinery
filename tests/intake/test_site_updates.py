@@ -63,19 +63,26 @@ SECURITY = _item("secnews:thn:CVE-2026-1", "Kubernetes 1.38 flaw is exploited", 
 
 
 class FakeGitHub:
-    """Issues in memory, behind the three calls that the module makes."""
+    """Issues in memory, behind the calls that the module makes."""
 
     def __init__(self) -> None:
         self.issues: list[dict[str, Any]] = []
         self.writes: list[tuple[str, dict[str, Any]]] = []
         self.fail_link = False
+        self.index_lags = False
 
     def run(self, argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        query = next(arg for arg in argv if arg.startswith("q="))
-        repo = query.split("repo:")[1].split()[0]
-        # GitHub's search is loose, so it returns every issue of the repository here.
-        found = [issue for issue in self.issues if issue["repo"] == repo]
-        return subprocess.CompletedProcess(argv, 0, json.dumps({"incomplete_results": False, "items": found}), "")
+        reply: Any
+        if "search/issues" in argv:
+            query = next(arg for arg in argv if arg.startswith("q="))
+            repo = query.split("repo:")[1].split()[0]
+            # GitHub's search is loose, so it returns every issue of the repository here.
+            found = [] if self.index_lags else [issue for issue in self.issues if issue["repo"] == repo]
+            reply = {"incomplete_results": False, "items": found}
+        else:
+            repo = next(arg for arg in argv if arg.startswith("repos/")).removeprefix("repos/").removesuffix("/issues")
+            reply = [issue for issue in self.issues if issue["repo"] == repo][-1:]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(reply), "")
 
     def read(self, _operation: str, *, repo: str, number: int, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess([], 0, json.dumps({"node_id": f"{repo}#{number}"}), "")
@@ -216,6 +223,16 @@ def test_failed_link_is_reported_and_repaired_by_the_next_run(github: FakeGitHub
     report, sent = _run([RELEASE, CKNE], checkouts)
     assert report["errors"] == [] and github.verbs() == ["issue-link", "issue-link"]
     assert len(sent) == 2
+
+
+def test_immediate_second_run_finds_the_issue_before_the_search_index_does(
+    github: FakeGitHub, checkouts: dict[str, Path],
+) -> None:
+    """Defect class: a rerun right after a failure files the same issue twice."""
+    github.index_lags = True
+    _run([RELEASE], checkouts)
+    _run([RELEASE], checkouts)
+    assert github.verbs().count("issue-create") == 1
 
 
 def test_dry_run_and_missing_checkout_write_nothing(github: FakeGitHub, checkouts: dict[str, Path]) -> None:
