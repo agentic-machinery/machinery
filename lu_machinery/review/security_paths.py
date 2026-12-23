@@ -66,6 +66,8 @@ SECURITY_SENSITIVE_PATHS = (
     f"{_MACHINERY}/config/admission_limits.json",
     f"{_MACHINERY}/config/agent_defaults.yaml",
     f"{_MACHINERY}/config/model_catalog.yaml",
+    # Which owned paths a worker gets without the coordinator.
+    f"{_MACHINERY}/config/path_grants.yaml",
     f"{_MACHINERY}/config/agent_runtime*.yaml",
     f"{_MACHINERY}/config/agent_fallback_substitutions.yaml",
     # The judge inputs the review closeout reads from the merge-base: an edit changes how later PRs are judged.

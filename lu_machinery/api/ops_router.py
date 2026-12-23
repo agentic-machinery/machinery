@@ -1,10 +1,9 @@
-"""Read-only ops surfaces: retention plans, test slots, high-load samples, firing alerts, the disk census,
+"""Read-only ops surfaces: test slots, high-load samples, firing alerts, the disk census,
 open journal incidents and the daily tool readiness check."""
 
 from __future__ import annotations
 
 import http.client
-import json
 import logging
 import math
 import re
@@ -30,46 +29,6 @@ from .subscriptions import POOL_IDS
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["ops"])
-
-
-def _plan_dir(ctx: MonitorContext) -> Path:
-    return ctx.roots.batch_state_dir / "fleet-comms" / "retention"
-
-
-@router.get("/v1/retention/latest")
-def retention_latest(ctx: MonitorContext = Depends(get_ctx)) -> dict:
-    """Return the latest retention plan JSON if present (no mutations)."""
-    plan_dir = _plan_dir(ctx)
-    latest = plan_dir / "latest.json"
-    if not latest.is_file():
-        return {
-            "schema": "fleet-comms.retention.plan.v1",
-            "missing": True,
-            "plan_dir": str(plan_dir),
-            "hint": (
-                ".venv/bin/python "
-                f"{Path(__file__).parents[1].name}/hygiene/retention_engine.py plan"
-            ),
-        }
-    try:
-        payload = json_depth.loads(latest.read_text(encoding="utf-8"), max_depth=512)
-    except (OSError, json.JSONDecodeError):
-        # Do not return exception text to HTTP clients (CodeQL py/stack-trace-exposure).
-        logger.exception("retention plan unreadable: %s", latest)
-        return {
-            "schema": "fleet-comms.retention.plan.v1",
-            "error": "unreadable_plan",
-            "plan_path": str(latest),
-        }
-    if isinstance(payload, dict):
-        payload.setdefault("plan_path", str(latest))
-        payload["missing"] = False
-        return payload
-    return {
-        "schema": "fleet-comms.retention.plan.v1",
-        "error": "invalid_plan",
-        "plan_path": str(latest),
-    }
 
 
 @router.get("/v1/test-slots")

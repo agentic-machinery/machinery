@@ -26,6 +26,9 @@ REPOS = {
 UNSAFE = f"ORIGINAL PRIVATE PROMPT /home/fixture/private.txt Authorization: Bearer {TOKEN}"
 _REAL_AUTHOR_CHECK = checks.check_branch_author_families
 pytestmark = pytest.mark.usefixtures("configured_roots")
+# AGY copies ``providers.read_only_refusal`` at import. Imported first inside a test that replaces it, AGY kept the
+# replacement for every later test of the process.
+providers.load("agy")
 
 
 @pytest.fixture
