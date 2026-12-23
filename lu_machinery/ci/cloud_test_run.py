@@ -31,12 +31,13 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-MODEL = "claude-haiku-5-5"  # it only repeats one command
+MODEL = "haiku"  # the CLI's name for its smallest model, which only repeats one command
 FULL_SUITE_SHARDS = 6  # as in tests.yml
-START_TIMEOUT_S = 90
-READ_TIMEOUT_S = 120
-POLL_S = 60
+START_TIMEOUT_S = 90  # not-a-parameter: a session starts in about four seconds
+READ_TIMEOUT_S = 120  # not-a-parameter: a log is read in about three seconds
+POLL_S = 60  # not-a-parameter: small against a run of ten minutes
 REMOTE = re.compile(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?\Z")
+COMMAND_TIMEOUT_S = 60  # not-a-parameter: one Git command, or the CLI's exit
 SESSION = re.compile(rb"claude\.ai/code/(session_\w+)")
 PART = re.compile(r"tool_result: CLOUD-TESTS part (\d+)/(\d+) ([A-Za-z0-9+/=]+)")
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
@@ -59,7 +60,7 @@ def public_head(remote: str, branch: str) -> tuple[str, str]:
     with tempfile.TemporaryDirectory() as empty:  # outside the checkout, whose config may hold a credential
         done = subprocess.run(
             ["git", "ls-remote", f"https://github.com/{match[1]}.git", f"refs/heads/{branch}"],
-            cwd=empty, env=env, capture_output=True, text=True, timeout=60, check=False,
+            cwd=empty, env=env, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_S, check=False,
         )
     if done.returncode:
         raise CloudRunError(f"{match[1]} cannot be read without credentials: only public repositories run in the cloud")
@@ -69,7 +70,7 @@ def public_head(remote: str, branch: str) -> tuple[str, str]:
 
 
 def session_prompt(commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
-    script = "/tmp/cloud_tests.sh"
+    script = "/tmp/cloud_tests.sh"  # not-a-parameter: on the throwaway session machine
     run = shlex.join(["bash", script, commit, str(shard), str(shards), *paths])
     return (
         "Run a test suite with one shell command, repeated. Change no files, install nothing, push nothing and do not "
@@ -110,7 +111,7 @@ def start_session(prompt: str, name: str, *, cwd: Path) -> str:
                     break
                 output += chunk
                 if match := SESSION.search(output):
-                    process.wait(timeout=30)
+                    process.wait(timeout=COMMAND_TIMEOUT_S)
                     return match[1].decode()
                 if b"trust" in output.lower():
                     raise CloudRunError("the CLI asks whether to trust this repository; its owner must answer that once")
@@ -118,7 +119,7 @@ def start_session(prompt: str, name: str, *, cwd: Path) -> str:
     finally:
         if process.poll() is None:
             process.kill()
-            process.wait(timeout=30)
+            process.wait(timeout=COMMAND_TIMEOUT_S)
         os.close(controller)
 
 
@@ -196,11 +197,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("paths", nargs="*", help="test files or folders (default: the full suite)")
     parser.add_argument("--branch", help="a pushed branch (default: the current one)")
     parser.add_argument("--out", type=Path, required=True, help="result file (JSON)")
-    parser.add_argument("--timeout-minutes", type=int, default=60)
+    parser.add_argument("--timeout-minutes", type=int, default=60)  # not-a-parameter: the full suite takes a quarter
     args = parser.parse_args(argv)
 
     def git(*command: str) -> str:
-        return subprocess.run(["git", *command], capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+        return subprocess.run(["git", *command], capture_output=True, text=True, timeout=COMMAND_TIMEOUT_S, check=True).stdout.strip()
 
     started = time.monotonic()
     try:

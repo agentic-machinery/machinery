@@ -19,15 +19,20 @@
 # wheel and with an empty environment.
 set -euo pipefail
 
-readonly state=/tmp/cloud-tests
+readonly state=/tmp/cloud-tests                       # not-a-parameter: a folder of the throwaway session machine
+readonly ca_bundle=/etc/ssl/certs/ca-certificates.crt # not-a-parameter: Ubuntu's own path
+readonly local_bin=/usr/local/bin                     # not-a-parameter: setup_bubblewrap.sh installs there
 readonly image=ubuntu:26.04
+readonly node_url=https://nodejs.org/dist # not-a-parameter: the publisher of the pinned archive
+readonly call_seconds=540 # not-a-parameter: a session stops a command after ten minutes
+readonly run_seconds=3300 # not-a-parameter: ends before the caller's hour does
 self="$(readlink -f -- "${BASH_SOURCE[0]}")"
 readonly self
 
 pin() { sed -n "s/^$1=//p" "$state/repo/.github/workflows/pins.txt"; }
 
 fetch_archive() { # URL SHA256 DESTINATION
-  curl -fsSL --retry 3 --max-time 120 -o "$3" "$1"
+  curl -fsSL --retry 3 --max-time 120 -o "$3" "$1" # not-a-parameter: one small download
   printf '%s  %s\n' "$2" "$3" | sha256sum --check --quiet
 }
 
@@ -43,9 +48,9 @@ run_host() {
   [ "$(git -C "$state/repo" rev-parse HEAD)" = "$commit" ]
 
   docker info > /dev/null 2>&1 || (dockerd > "$state/dockerd.log" 2>&1 &)
-  timeout 60 bash -c 'until docker info > /dev/null 2>&1; do sleep 1; done'
+  timeout 60 bash -c 'until docker info > /dev/null 2>&1; do sleep 1; done' # not-a-parameter: a local daemon's start
 
-  ca="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+  ca="${SSL_CERT_FILE:-$ca_bundle}"
   for variable in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
     [ -z "${!variable:-}" ] || passed+=(--env "$variable")
   done
@@ -60,10 +65,10 @@ run_container() {
   export LEARN_UKRAINIAN_CP_PG_DSN=postgresql://postgres:postgres@localhost:5432/lu
   mkdir -p "$RUNNER_TEMP"
   apt-get update -qq
-  apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file git jq lsof make \
+  apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file git jq libatomic1 lsof make \
     openssh-client postgresql procps python3 rsync shellcheck strace sudo unzip xz-utils zip > /dev/null
-  cat /session-ca.crt >> /etc/ssl/certs/ca-certificates.crt
-  export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt NODE_EXTRA_CA_CERTS=/session-ca.crt
+  cat /session-ca.crt >> "$ca_bundle"
+  export SSL_CERT_FILE="$ca_bundle" NODE_EXTRA_CA_CERTS=/session-ca.crt
 
   # start_postgres.sh starts the cluster through systemd, which a container does not have.
   mkdir "$RUNNER_TEMP/shim"
@@ -75,17 +80,17 @@ run_container() {
   rm "$state/repo/lu_machinery/ci/.start_postgres.sh"
 
   fetch_archive "https://github.com/astral-sh/uv/releases/download/$(pin UV_VERSION)/uv-x86_64-unknown-linux-gnu.tar.gz" \
-    "$(pin UV_LINUX_X86_64_SHA256)" /tmp/uv.tar.gz
-  tar -xzf /tmp/uv.tar.gz -C /usr/local/bin --strip-components=1
-  fetch_archive "https://nodejs.org/dist/v$(pin NODE_VERSION)/node-v$(pin NODE_VERSION)-linux-x64.tar.xz" \
-    "$(pin NODE_LINUX_X64_SHA256)" /tmp/node.tar.xz
-  mkdir /opt/node
-  tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1
+    "$(pin UV_LINUX_X86_64_SHA256)" "$RUNNER_TEMP/uv.tar.gz"
+  tar -xzf "$RUNNER_TEMP/uv.tar.gz" -C "$local_bin" --strip-components=1
+  fetch_archive "$node_url/v$(pin NODE_VERSION)/node-v$(pin NODE_VERSION)-linux-x64.tar.xz" \
+    "$(pin NODE_LINUX_X64_SHA256)" "$RUNNER_TEMP/node.tar.xz"
+  mkdir "$RUNNER_TEMP/node"
+  tar -xJf "$RUNNER_TEMP/node.tar.xz" -C "$RUNNER_TEMP/node" --strip-components=1
 
   useradd --create-home --uid 1001 --shell /bin/bash runner
   chown -R runner: "$state/repo" "$RUNNER_TEMP"
-  runuser --user runner -- env HOME=/home/runner PATH="/opt/node/bin:/usr/local/bin:/usr/bin:/bin" \
-    bash /cloud_tests.sh as-runner "$@"
+  runuser --user runner -- env HOME="$(getent passwd runner | cut -d: -f6)" \
+    PATH="$RUNNER_TEMP/node/bin:$local_bin:/usr/bin:/bin" bash /cloud_tests.sh as-runner "$@"
 }
 
 # In the container, as the ordinary user: tests.yml's install steps and its pytest command.
@@ -119,17 +124,18 @@ run_tests() {
   mapfile -t files < "$work/files"
   [ "${#files[@]}" -gt 0 ]
 
-  ln -s /opt/node/bin/node /opt/node/bin/npm /usr/local/bin/bwrap "$work/toolchain/"
+  ln -s "$RUNNER_TEMP/node/bin/node" "$RUNNER_TEMP/node/bin/npm" "$local_bin/bwrap" "$work/toolchain/"
   rm -rf lu_machinery "$RUNNER_TEMP/src"
   started=$SECONDS
+  local -a limits=(-o timeout=120 -o timeout_method=thread) # not-a-parameter: the values of tests.yml
   env -i PATH="$work/toolchain:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
     LU_TEST_WHEEL="$(echo "$dist"/*.whl)" LEARN_UKRAINIAN_CP_PG_DSN="$LEARN_UKRAINIAN_CP_PG_DSN" \
     LEARN_UKRAINIAN_PYTHON="$venv/bin/python" \
     "$venv/bin/python" -I -B -m pytest -n logical --dist=worksteal --max-worker-restart=0 -p no:cacheprovider \
-    --rootdir="$PWD" -o addopts= -o timeout=120 -o timeout_method=thread -o faulthandler_timeout=0 \
+    --rootdir="$PWD" -o addopts= "${limits[@]}" -o faulthandler_timeout=0 \
     -W ignore::DeprecationWarning -q --tb=short --junitxml="$work/pytest.xml" "${files[@]}" || code=$?
   "$venv/bin/python" -I - "$commit" "$shard" "$shards" "$code" "$((SECONDS - started))" "${#files[@]}" \
-    "$work/pytest.xml" > "$state/result.json" <<'PY'
+    "$work/pytest.xml" "$local_bin/bwrap" > "$state/result.json" <<'PY'
 import collections
 import json
 import pathlib
@@ -138,16 +144,16 @@ import sys
 
 from lu_machinery.ci.junit_results import parse_junit
 
-commit, shard, shards, code, seconds, files, junit = sys.argv[1:]
+commit, shard, shards, code, seconds, files, junit, bwrap = sys.argv[1:]
 results = parse_junit([pathlib.Path(junit)])
 bad = [r for r in results if r.outcome in ("failed", "error")]
-tools = [["git", "--version"], ["/usr/local/bin/bwrap", "--version"], ["psql", "--version"], [sys.executable, "--version"]]
+tools = [["git", "--version"], [bwrap, "--version"], ["psql", "--version"], [sys.executable, "--version"]]
 print(json.dumps({
     "commit": commit, "shard": int(shard), "shards": int(shards), "exit": int(code), "test_seconds": int(seconds),
     "files": int(files), "counts": collections.Counter(r.outcome for r in results),
     "failures": [{"test": r.node_id, "outcome": r.outcome, "reason": " ".join(r.message.split())[:240]} for r in bad[:150]],
     "failures_omitted": max(0, len(bad) - 150),
-    "tools": [subprocess.run(t, capture_output=True, text=True, timeout=20).stdout.strip() for t in tools],
+    "tools": [subprocess.run(t, capture_output=True, text=True, check=True).stdout.strip() for t in tools],
 }))
 PY
 }
@@ -155,7 +161,7 @@ PY
 # The detached run: whatever happens, leave a result to report.
 run_detached() {
   local began=$SECONDS
-  timeout --kill-after=10 3300 bash "$self" on-host "$@" > "$state/log" 2>&1 || true
+  timeout --kill-after=10 "$run_seconds" bash "$self" on-host "$@" > "$state/log" 2>&1 || true
   python3 - "$state" "$((SECONDS - began))" "$@" <<'PY'
 import base64
 import json
@@ -195,8 +201,8 @@ case "${1:-}" in
     if mkdir "$state" 2> /dev/null; then
       setsid nohup bash "$self" detached "$@" > /dev/null 2>&1 < /dev/null &
     fi
-    deadline=$((SECONDS + 540))
-    until [ -f "$state/parts" ] || [ "$SECONDS" -ge "$deadline" ]; do sleep 2; done
+    deadline=$((SECONDS + call_seconds))
+    until [ -f "$state/parts" ] || [ "$SECONDS" -ge "$deadline" ]; do sleep 1; done
     if [ ! -f "$state/parts" ]; then
       echo "CLOUD-TESTS running $(($(date +%s) - $(stat -c %Y "$self")))s"
       exit 0
