@@ -805,7 +805,7 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     child = None
     if verb == "review-wait" and (queued := _queued_review(request, record)) is not None:
         if queued["status"] == "queued" and request.get("timeout"):
-            worker.wait(queued["task_id"], queued["run_nonce"], min(request["timeout"], 15))
+            worker.wait(queued["task_id"], queued["run_nonce"], min(request["timeout"], TURN_WAIT_MAX_TIMEOUT_S))
             queued = _queued_review(request, record)
         if queued is not None:
             print(json.dumps({key: queued.get(key) for key in (
@@ -835,7 +835,7 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     # A reply is authorized against the forge head after the wait, so a
     # worker finishing during a push cannot expose a stale result.
     if child is not None and verb == "review-wait" and child["status"] in store.ACTIVE and request.get("timeout"):
-        child, _ = worker.wait(child["task_id"], child["run_nonce"], min(request["timeout"], 15))
+        child, _ = worker.wait(child["task_id"], child["run_nonce"], min(request["timeout"], TURN_WAIT_MAX_TIMEOUT_S))
     try:
         fields = "number,state,headRefOid,headRefName,isCrossRepository"
         if verb == "pr-accept":
