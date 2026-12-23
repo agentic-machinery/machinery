@@ -27,7 +27,7 @@ RESULT = {"commit": COMMIT, "shard": 1, "shards": 1, "paths": ["tests/a.py"], "e
 def _log(result: dict, *, size: int = 40, only: slice = slice(None), ended: bool = True) -> str:
     text = base64.b64encode(zlib.compress(json.dumps(result).encode())).decode()
     chunks = [text[i:i + size] for i in range(0, len(text), size)]
-    lines = [f"[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS part {n}/{len(chunks)} {c}" for n, c in enumerate(chunks, 1)]
+    lines = [f"[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS {RUN} part {n}/{len(chunks)} {c}" for n, c in enumerate(chunks, 1)]
     end = ["[2026-01-01T00:00:00Z] result: success is_error=false"] if ended else []
     return "\n".join([f"[2026-01-01T00:00:00Z] user: {RUN}: run a test suite", *lines[only], *end])
 
@@ -113,16 +113,17 @@ def test_result_is_joined_across_log_pages_and_failures_reach_the_file(
 ])
 def test_session_that_stops_early_is_not_a_pass(log: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "POLL_S", 0)
-    results = run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: {"s": log})
+    results, free = run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: {"s": log})
+    assert not free  # its tests may still run
     assert "without a complete result" in results["s"]["error"]
 
 
 def test_damaged_result_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: one unreadable shard ends the command and loses the results of the others."""
     monkeypatch.setattr(run, "POLL_S", 0)
-    logs = {"good": _log(RESULT), "bad": f"{RUN}\n[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS part 1/1 AAAA\n"
+    logs = {"good": _log(RESULT), "bad": f"{RUN}\n[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS {RUN} part 1/1 AAAA\n"
             "[2026-01-01T00:00:00Z] result: success"}
-    results = run.collect(["good", "bad"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: logs)
+    results, _ = run.collect(["good", "bad"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: logs)
     assert results["good"] == RESULT and "cannot be read" in results["bad"]["error"]
 
 
@@ -138,14 +139,14 @@ def test_last_read_starts_at_the_time_limit(monkeypatch: pytest.MonkeyPatch, rea
         clock[0] += reading
         return {"s": _log(RESULT)} if len(seen) == len(reads) else {}
 
-    assert run.collect(["s"], RUN, deadline=90, read=read) == {"s": RESULT} and seen == reads
+    assert run.collect(["s"], RUN, deadline=90, read=read) == ({"s": RESULT}, {"s"}) and seen == reads
 
 
 def test_only_one_read_starts_at_the_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     clock, seen = [0], []
     monkeypatch.setattr(run, "time", SimpleNamespace(
         monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
-    results = run.collect(["s"], RUN, deadline=90, read=lambda sessions: seen.append(clock[0]) or {})
+    results, _ = run.collect(["s"], RUN, deadline=90, read=lambda sessions: seen.append(clock[0]) or {})
     assert "time limit" in results["s"]["error"] and seen == [60, 90]
 
 
@@ -178,7 +179,8 @@ def test_result_of_other_tests_is_not_a_pass(tmp_path: Path, monkeypatch: pytest
 
 
 def test_time_limit_is_not_a_pass() -> None:
-    assert "time limit" in run.collect(["s"], RUN, deadline=0, read=lambda sessions: {})["s"]["error"]
+    results, free = run.collect(["s"], RUN, deadline=0, read=lambda sessions: {})
+    assert "time limit" in results["s"]["error"] and not free
 
 
 def test_session_is_started_on_a_terminal_and_never_answers_the_trust_question(
@@ -275,13 +277,44 @@ def test_shards_that_started_are_reported_when_another_did_not(
     assert [slot.read_text() for slot in slots] == ["session_1", "", "session_3"]  # for the next run
 
 
-def test_result_of_an_earlier_run_in_the_same_session_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: a session used again hands out its earlier, passing result for the new commit."""
+def test_only_lines_of_this_run_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a session used again hands out its earlier, passing result for the new request."""
     monkeypatch.setattr(run, "POLL_S", 0)
     old = _log({**RESULT, "exit": 0}).replace(RUN, "run-old")
-    echoed = f"\n[2026-01-01T00:00:00Z] assistant: {RUN} is done"  # the model may repeat the ID
-    pages = iter([{"s": old}, {"s": old + "\n" + _log(RESULT) + echoed}])
-    assert run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: next(pages)) == {"s": RESULT}
+    repeated = f"{old}\n[2026-01-01T00:00:00Z] user: {RUN}\n" + old.splitlines()[-2]  # the old part handed out once more
+    pages = iter([{"s": old}, {"s": repeated}, {"s": f"{old}\n{_log(RESULT)}"}])
+    results, _ = run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: next(pages))
+    assert results == {"s": RESULT}
+
+
+def test_long_result_survives_a_log_that_dropped_its_beginning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a shard with many failures is reported as timed out, because the log kept only its newest lines."""
+    monkeypatch.setattr(run, "POLL_S", 0)
+    lines = _log(RESULT, size=8).splitlines()
+    pages = iter([{"s": "\n".join(lines[:12])}, {"s": "\n".join(lines[10:])}])
+    results, free = run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: next(pages))
+    assert results == {"s": RESULT} and free == {"s"}
+
+
+def test_session_whose_setup_failed_is_free_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: every retry during an outage leaves one more finished session behind."""
+    monkeypatch.setattr(run, "POLL_S", 0)
+    failed = {"commit": COMMIT, "error": "no network"}
+    assert run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: {"s": _log(failed)}) == (
+        {"s": failed}, {"s"})
+
+
+def test_any_branch_is_tested_with_the_script_of_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a branch cut before the last change of the script gives results this tool cannot read."""
+    prompts: list[str] = []
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", "c" * 40 if branch == "main" else COMMIT))
+    monkeypatch.setattr(run, "managed_policy", lambda env: None)
+    monkeypatch.setattr(run, "start_session", lambda prompt, name, cwd: prompts.append(prompt) or "session_x")
+    monkeypatch.setattr(run, "read_logs", lambda sessions: {"session_x": _log(RESULT)})
+    monkeypatch.setattr(run, "POLL_S", 0)
+    assert run.main(["--branch", "old", "--out", str(tmp_path / "result.json"), "tests/a.py"]) == 1
+    assert f"git show {'c' * 40}:lu_machinery/ci/cloud_tests.sh" in prompts[0]
+    assert f"bash ../cloud_tests.sh {RUN} {COMMIT} 1 1 tests/a.py" in prompts[0]
 
 
 def test_session_is_done_only_when_its_turn_has_ended(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -293,7 +326,7 @@ def test_session_is_done_only_when_its_turn_has_ended(monkeypatch: pytest.Monkey
         reads.append(len(reads) == 2)
         return {"s": _log(RESULT, ended=reads[-1])}
 
-    assert run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=read) == {"s": RESULT}
+    assert run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=read)[0] == {"s": RESULT}
     assert reads == [False, False, True]
 
 
@@ -375,15 +408,40 @@ def _script(*arguments: str, remote: str | None) -> subprocess.CompletedProcess[
 
 def test_script_refuses_to_run_outside_a_cloud_session() -> None:
     """Defect class: a worker starts the container setup on one of our own machines."""
-    done = _script(COMMIT, "1", "1", remote=None)
+    done = _script(RUN, COMMIT, "1", "1", remote=None)
     assert done.returncode == 2 and "only in a Claude cloud session" in done.stderr
 
 
-@pytest.mark.parametrize("arguments", [(), ("main", "1", "1"), (COMMIT, "1"), (COMMIT, "one", "1"), (COMMIT, "0", "2"), (COMMIT, "3", "2")])
+@pytest.mark.parametrize("arguments", [
+    (), (COMMIT, "1", "1"), (RUN, "main", "1", "1"), (RUN, COMMIT, "1"), (RUN, COMMIT, "one", "1"), (RUN, COMMIT, "0", "2"),
+    (RUN, COMMIT, "3", "2")])
 def test_script_refuses_an_inexact_target(arguments: tuple[str, ...]) -> None:
     """Defect class: a run is reported for a branch name that moved, or for no shard."""
     done = _script(*arguments, remote="true")
     assert done.returncode == 2 and "usage:" in done.stderr
+
+
+def test_script_never_hands_out_the_result_of_another_run(tmp_path: Path) -> None:
+    """Defect class: the same request in a used session returns the kept result without running a test."""
+    state, script = tmp_path / "state", tmp_path / "cloud_tests.sh"
+    text = machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8")
+    start = 'setsid nohup bash "$self" detached "$@"'
+    assert text.count("state=/tmp/cloud-tests ") == 1 and text.count(start) == 1
+    script.write_text(text.replace("state=/tmp/cloud-tests ", f"state={state} ").replace(
+        start, f"bash -c 'echo part 1/1 $* >> {state}/parts' -- \"$@\""))
+
+    def call(run_id: str) -> str:
+        return subprocess.run(["bash", str(script), run_id, COMMIT, "1", "1"], env={**os.environ, "CLAUDE_CODE_REMOTE": "true"},
+                              capture_output=True, text=True, timeout=30, check=True).stdout
+
+    def parts() -> int:
+        return len((state / "parts").read_text().splitlines())
+
+    other = "run-ba9876543210"
+    assert call(RUN) == f"CLOUD-TESTS {RUN} part 1/1 {COMMIT} 1 1\n"
+    (state / "parts").write_text("part 1/1 kept\n")
+    assert call(RUN) == f"CLOUD-TESTS {RUN} part 1/1 kept\n"
+    assert call(other) == f"CLOUD-TESTS {other} part 1/1 {COMMIT} 1 1\n" and parts() == 1
 
 
 @pytest.mark.parametrize(("case", "code"), [

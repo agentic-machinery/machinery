@@ -10,7 +10,8 @@ cloud machines instead (#3283):
 ```
 
 Push the branch first; a push without a pull request starts no CI. The command tests the pushed
-head of the current branch, or of `--branch`. With test files or folders it uses one cloud
+head of the current branch, or of `--branch`. The script that runs there comes from `main`, so
+any branch can be tested; to try a change of the script itself, add `--script-branch`. With test files or folders it uses one cloud
 session. Without them it runs every `[run]` file of `tests/machinery_tests.txt` in eight
 sessions. It waits, prints one line per finished session and writes one file:
 
@@ -54,9 +55,9 @@ output. The script therefore prints it compressed in short parts, and the tool j
 claude.ai offers no command to archive a cloud session, so the command does not leave a new one
 behind each time. It remembers the sessions it started, one small file each below
 `cloud-test-sessions/` in the scratch root, and sends the next run into them. It never touches any
-other session. A run takes only sessions that no other run is using. A session that failed or ran
-out of time is not used again, and neither is one whose file the scratch cleanup removed; archive
-those by hand at claude.ai/code (their names begin with `tests`).
+other session. A run takes only sessions that no other run is using. A session that gave no whole
+result is not used again, because its tests may still run, and neither is one whose file the
+scratch cleanup removed; archive those by hand at claude.ai/code (their names begin with `tests`).
 
 ## When it does not start
 

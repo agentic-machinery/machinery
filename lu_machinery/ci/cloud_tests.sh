@@ -228,7 +228,7 @@ except (OSError, ValueError):
 result["seconds"] = int(seconds)
 text = base64.b64encode(zlib.compress(json.dumps(result).encode(), 9)).decode()
 parts = [text[i:i + 300] for i in range(0, len(text), 300)]
-(state / "parts.new").write_text("".join(f"CLOUD-TESTS part {n}/{len(parts)} {p}\n" for n, p in enumerate(parts, 1)))
+(state / "parts.new").write_text("".join(f"part {n}/{len(parts)} {p}\n" for n, p in enumerate(parts, 1)))
 (state / "parts.new").rename(state / "parts")
 PY
 }
@@ -243,18 +243,25 @@ case "${1:-}" in
       echo "cloud_tests.sh runs only in a Claude cloud session" >&2
       exit 2
     fi
-    if ! [[ "$#" -ge 3 && "$1" =~ ^[0-9a-f]{40}$ && "$2" =~ ^[1-9][0-9]?$ && "$3" =~ ^[1-9][0-9]?$ && "$2" -le "$3" ]]; then
-      echo "usage: cloud_tests.sh COMMIT SHARD SHARDS [TEST_PATH...]" >&2
+    if ! [[ "$#" -ge 4 && "$1" =~ ^run-[0-9a-f]{12}$ && "$2" =~ ^[0-9a-f]{40}$ &&
+      "$3" =~ ^[1-9][0-9]?$ && "$4" =~ ^[1-9][0-9]?$ && "$3" -le "$4" ]]; then
+      echo "usage: cloud_tests.sh RUN COMMIT SHARD SHARDS [TEST_PATH...]" >&2
       exit 2
     fi
-    if mkdir "$state" 2> /dev/null; then
+    # A new run ID starts a new run; the same one asks for the next part of its result.
+    run="$1"
+    shift
+    if [ "$(cat "$state/run" 2> /dev/null)" != "$run" ]; then
+      rm -rf "$state"
+      mkdir "$state"
+      echo "$run" > "$state/run"
       date +%s > "$state/started"
       setsid nohup bash "$self" detached "$@" > /dev/null 2>&1 < /dev/null &
     fi
     deadline=$((SECONDS + call_seconds))
     until [ -f "$state/parts" ] || [ "$SECONDS" -ge "$deadline" ]; do sleep 1; done
     if [ ! -f "$state/parts" ]; then
-      echo "CLOUD-TESTS running $(($(date +%s) - $(cat "$state/started")))s"
+      echo "CLOUD-TESTS $run running $(($(date +%s) - $(cat "$state/started")))s"
       exit 0
     fi
     # Hand out the next part, and the last one again on any further call.
@@ -262,6 +269,6 @@ case "${1:-}" in
     total="$(wc -l < "$state/parts")"
     [ "$next" -le "$total" ] || next=$total
     echo "$next" > "$state/next"
-    sed -n "${next}p" "$state/parts"
+    echo "CLOUD-TESTS $run $(sed -n "${next}p" "$state/parts")"
     ;;
 esac

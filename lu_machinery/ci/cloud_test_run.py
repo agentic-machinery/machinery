@@ -54,7 +54,7 @@ COMMAND_TIMEOUT_S = 60  # not-a-parameter: one Git command, or the CLI's exit
 JSON_DEPTH = 100  # not-a-parameter: far above what the CLI and cloud_tests.sh write
 SESSION_URL = "https://claude.ai/code/"  # not-a-parameter: printed for the reader
 SESSION = re.compile(rb"claude\.ai/code/(session_\w+)")
-PART = re.compile(r"tool_result: CLOUD-TESTS part (\d+)/(\d+) ([A-Za-z0-9+/=]+)")
+PART = r"tool_result: CLOUD-TESTS {} part (\d+)/(\d+) ([A-Za-z0-9+/=]+)"
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
 
 
@@ -94,13 +94,13 @@ def manifest_paths(paths: Sequence[str], *, root: Path) -> list[str]:
     return names
 
 
-def session_prompt(run_id: str, commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
+def session_prompt(run_id: str, runner: str, commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
     script = "../cloud_tests.sh"  # not-a-parameter: beside the session's own checkout
-    run = shlex.join(["bash", script, commit, str(shard), str(shards), *paths])
+    run = shlex.join(["bash", script, run_id, commit, str(shard), str(shards), *paths])
     return (
         f"{run_id}: run a test suite with one shell command, repeated. Change no files, install nothing, push nothing and do not "
         "investigate failures.\n"
-        f"1. Run: rm -rf /tmp/cloud-tests && git fetch -q origin {commit} && git show {commit}:lu_machinery/ci/cloud_tests.sh > {script}\n"
+        f"1. Run: git fetch -q origin {runner} && git show {runner}:lu_machinery/ci/cloud_tests.sh > {script}\n"
         f"2. Run in the foreground with a timeout of 600000 ms: {run}\n"
         "3. The command prints one line. If it says running, or part I/N with I smaller than N, run the command of step 2 "
         "again, unchanged. Stop when it prints part N/N. Reply only: done"
@@ -247,9 +247,13 @@ def checked(result: dict, asked: Mapping[str, object]) -> dict:
     return {"error": "the session ran other tests than it was asked to"}
 
 
-def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> dict[str, dict]:
+def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> tuple[dict[str, dict], set[str]]:
     """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
-    read starts at the deadline."""
+    read starts at the deadline.
+
+    Also returns the sessions that are free for the next run: their tests handed out a whole result, be it an error,
+    and their turn has ended. Each line of the script names its run, so an earlier result in the log never counts."""
+    part, free = re.compile(PART.format(run_id)), set()
     parts: dict[str, dict[int, str]] = {session: {} for session in sessions}
     totals = dict.fromkeys(sessions, 0)
     results: dict[str, dict] = {}
@@ -262,17 +266,20 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> d
             print(f"reading the logs failed ({type(exc).__name__})", file=sys.stderr)
             logs = {}
         for session in waiting:
-            log = logs.get(session, "").partition(run_id)[2]  # from this run's prompt on; nothing of an earlier run
-            for number, total, text in PART.findall(log):
+            log = logs.get(session, "")
+            for number, total, text in part.findall(log):
                 parts[session][int(number)] = text
                 totals[session] = int(total)
-            if ENDED.search(log):  # only then can the next run use the session
+            _, seen, rest = log.rpartition(run_id)  # the prompt and every command name the run
+            if seen and ENDED.search(rest):
                 result = join_parts(parts[session], totals[session])
+                if result:
+                    free.add(session)
                 results[session] = result or {"error": "the session ended without a complete result"}
                 print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
             elif last:
                 results[session] = {"error": "no result before the time limit"}
-    return results
+    return results, free
 
 
 def summary(result: Mapping) -> str:
@@ -286,6 +293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="*", help="test files or folders (default: the full suite)")
     parser.add_argument("--branch", help="a pushed branch (default: the current one)")
+    parser.add_argument("--script-branch", default="main", help="the pushed branch whose cloud_tests.sh is used (default: main)")
     parser.add_argument("--out", type=Path, required=True, help="result file (JSON)")
     parser.add_argument("--timeout-minutes", type=int, default=60, help="when to read the logs for the last time")  # not-a-parameter: the full suite took at most 21
     args = parser.parse_args(argv)
@@ -300,7 +308,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         root = Path(git("rev-parse", "--show-toplevel"))
         paths = manifest_paths(args.paths, root=root)
         branch = args.branch or git("branch", "--show-current")
-        repository, commit = public_head(git("remote", "get-url", "origin"), branch)
+        remote = git("remote", "get-url", "origin")
+        repository, commit = public_head(remote, branch)
+        runner = public_head(remote, args.script_branch)[1]
         if policy := managed_policy(cli_environment(os.environ)):
             raise CloudRunError(f"cannot rule out an upload of local files: {policy}")
         shards = 1 if paths else FULL_SUITE_SHARDS
@@ -309,7 +319,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         def start(shard: int) -> dict:
             try:
-                prompt = session_prompt(run_id, commit, shard, shards, paths)
+                prompt = session_prompt(run_id, runner, commit, shard, shards, paths)
                 session = session_for(slots[shard - 1], prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
             except (CloudRunError, OSError, subprocess.SubprocessError) as exc:
                 return {"shard": shard, "error": f"not started: {exc}"}
@@ -326,13 +336,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"cloud_test_run: {exc}", file=sys.stderr)
         return 2
     sessions = [shard["session"] for shard in runs if "session" in shard]
-    results = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs)
+    results, free = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs)
     asked = {"commit": commit, "shards": shards, "paths": paths}
     runs = [shard | checked(results[shard["session"]], {**asked, "shard": shard["shard"]}) if "session" in shard else shard
             for shard in runs]
     counts: Counter[str] = Counter()
     for slot, shard in zip(slots, runs, strict=True):
-        if "error" not in shard:
+        if shard.get("session") in free:
             remember(slot, shard["session"])
     for shard in runs:
         counts.update(shard.get("counts", {}))
