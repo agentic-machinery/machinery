@@ -9,6 +9,96 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.145"></a>
+## [0.1.145] - 2026-12-23
+
+### Added
+
+- Show KubeDojo's accepted lessons per track ([#3105](https://github.com/agentic-machinery/machinery/pull/3105))
+- Alarm when work stops between two owners (#3195) ([#3210](https://github.com/agentic-machinery/machinery/pull/3210))
+- Give every task an owner and a deputy, and hand its item on ([#3213](https://github.com/agentic-machinery/machinery/pull/3213))
+- Tell oversized pull requests to split, from a configured budget ([#3216](https://github.com/agentic-machinery/machinery/pull/3216))
+- Take seat models and efforts from driver_lanes.json ([#3214](https://github.com/agentic-machinery/machinery/pull/3214))
+- Warn when a brief owns far more files than a small PR changes ([#3231](https://github.com/agentic-machinery/machinery/pull/3231))
+- Run every Claude Bash guard in one process ([#3232](https://github.com/agentic-machinery/machinery/pull/3232))
+- Let a start refused for host capacity wait, off by default ([#3218](https://github.com/agentic-machinery/machinery/pull/3218))
+- Start Claude workers on Opus 5.6 and recommend it per job ([#3237](https://github.com/agentic-machinery/machinery/pull/3237))
+- --no-queue for callers that collect no later start ([#3266](https://github.com/agentic-machinery/machinery/pull/3266))
+- Deploy one Claude Bash guard process for sessions and workers ([#3258](https://github.com/agentic-machinery/machinery/pull/3258))
+- Admit Sonnet 5.6 for bounded code and English prose ([#3272](https://github.com/agentic-machinery/machinery/pull/3272))
+- Every pytest run of a write worker takes host test slots ([#3260](https://github.com/agentic-machinery/machinery/pull/3260))
+- Serve a route index at /api and publish the URL map in the rules ([#3274](https://github.com/agentic-machinery/machinery/pull/3274))
+- Link an issue under a full epic to its overflow epic ([#3281](https://github.com/agentic-machinery/machinery/pull/3281))
+- Accept "None." with a plain sentence after it under Dependencies ([#3294](https://github.com/agentic-machinery/machinery/pull/3294))
+- Run the guards and the interpreter check in the hook's process ([#3286](https://github.com/agentic-machinery/machinery/pull/3286))
+- Start a write task on main only where its push gate is installed ([#3298](https://github.com/agentic-machinery/machinery/pull/3298))
+- Catch unchecked JSON values in set membership tests ([#3301](https://github.com/agentic-machinery/machinery/pull/3301))
+- Run machinery tests inside a Claude cloud session ([#3308](https://github.com/agentic-machinery/machinery/pull/3308))
+- Waiting starts keep an order, reviews first ([#3265](https://github.com/agentic-machinery/machinery/pull/3265))
+
+### Changed
+
+- One refresh schedule in monitor_schedule.yaml (S14) ([#3211](https://github.com/agentic-machinery/machinery/pull/3211))
+- Give every open pull request an owner and a next step ([#3209](https://github.com/agentic-machinery/machinery/pull/3209))
+- Name Opus 5.6 and Sonnet 5.6, and close Grok in the core and CTO skill ([#3223](https://github.com/agentic-machinery/machinery/pull/3223))
+- Halve local-code-review and say each review rule once (#3221) ([#3226](https://github.com/agentic-machinery/machinery/pull/3226))
+- Make an oversized diff a `split` finding ([#3224](https://github.com/agentic-machinery/machinery/pull/3224))
+- One self-contained change per PR, with the size limits in config ([#3225](https://github.com/agentic-machinery/machinery/pull/3225))
+- Re-record the frozen routing baseline from today's catalog ([#3241](https://github.com/agentic-machinery/machinery/pull/3241))
+- Merge the moonshot skills and shorten test-prune and caveman (#3221) ([#3247](https://github.com/agentic-machinery/machinery/pull/3247))
+- Shorten the rules core without losing a rule ([#3242](https://github.com/agentic-machinery/machinery/pull/3242))
+- Bump the npm group and hono, and require Claude Code 2.1.328 for ACP Claude ([#3254](https://github.com/agentic-machinery/machinery/pull/3254))
+- Let the peer answer a check without loading the dispatcher ([#3245](https://github.com/agentic-machinery/machinery/pull/3245))
+- State each routing, review and cleanup rule once for drivers (#3221) ([#3275](https://github.com/agentic-machinery/machinery/pull/3275))
+- Take the default GitHub slug from fleet_repos.yaml (S10) ([#3248](https://github.com/agentic-machinery/machinery/pull/3248))
+- Shorten the CTO cycle, decision and harness pages ([#3278](https://github.com/agentic-machinery/machinery/pull/3278))
+- Shorten the CTO recipes, start, handoff and learning pages ([#3256](https://github.com/agentic-machinery/machinery/pull/3256))
+- Route Claude work to Opus 5.6, admit bounded Sonnet 5.6, close Grok ([#3262](https://github.com/agentic-machinery/machinery/pull/3262))
+- The coordinator shift report reads the collector's task inventory ([#3271](https://github.com/agentic-machinery/machinery/pull/3271))
+- Take repositories and tracker issues from fleet_repos.yaml (S10) ([#3212](https://github.com/agentic-machinery/machinery/pull/3212))
+- Accept a reset that arrives while curl is still connecting ([#3285](https://github.com/agentic-machinery/machinery/pull/3285))
+- Shorten the rollover, verify and delivery entry pages (#3221) ([#3270](https://github.com/agentic-machinery/machinery/pull/3270))
+- Shorten the drive-epic loop and its driver references (#3221) ([#3269](https://github.com/agentic-machinery/machinery/pull/3269))
+- Read pull request details only for reviewed pull requests ([#3300](https://github.com/agentic-machinery/machinery/pull/3300))
+- Give every open learn-ukrainian and kube-dojo issue a verdict ([#3302](https://github.com/agentic-machinery/machinery/pull/3302))
+- Give every open machinery issue a verdict with evidence ([#3303](https://github.com/agentic-machinery/machinery/pull/3303))
+- Start no interpreter for calls without pytest in the stamp hook ([#3312](https://github.com/agentic-machinery/machinery/pull/3312))
+
+### Fixed
+
+- Let the deliverable decide a task's status, not its closing changes line ([#3202](https://github.com/agentic-machinery/machinery/pull/3202))
+- Let a verified successor adopt live children, and never lose a coordinator's context ([#3204](https://github.com/agentic-machinery/machinery/pull/3204))
+- Name the change to split off when PR tests exceed the shards ([#3217](https://github.com/agentic-machinery/machinery/pull/3217))
+- Let the second server create the runtime state its clones lack ([#3215](https://github.com/agentic-machinery/machinery/pull/3215))
+- Let placed workers use every slot of their server's pool ([#3240](https://github.com/agentic-machinery/machinery/pull/3240))
+- Check a running placed worker every 15 seconds, not every second ([#3238](https://github.com/agentic-machinery/machinery/pull/3238))
+- Stop the HTTPS test server ending slow clients and name every failed fetch ([#3107](https://github.com/agentic-machinery/machinery/pull/3107))
+- Run affected consumer tests with the checkout's own interpreter ([#3239](https://github.com/agentic-machinery/machinery/pull/3239))
+- Allow the KubeDojo design preview workflow ([#3268](https://github.com/agentic-machinery/machinery/pull/3268))
+- Let a placed worker have each of its open PRs reviewed ([#3267](https://github.com/agentic-machinery/machinery/pull/3267))
+- Record which Claude models answered when a run switches model ([#3252](https://github.com/agentic-machinery/machinery/pull/3252))
+- Purge quarantined scratch whose files are linked elsewhere ([#3290](https://github.com/agentic-machinery/machinery/pull/3290))
+- Accept grants a placed worker's checkout can hold ([#3293](https://github.com/agentic-machinery/machinery/pull/3293))
+- Accept the changes report in every form its instruction allows ([#3291](https://github.com/agentic-machinery/machinery/pull/3291))
+- Stop reporting a clean fast-forward to origin/main as drift ([#3261](https://github.com/agentic-machinery/machinery/pull/3261))
+- Do not report a merged PR as ejected ([#3292](https://github.com/agentic-machinery/machinery/pull/3292))
+- Decide PR ownership from the host inside the AGY sandbox ([#3277](https://github.com/agentic-machinery/machinery/pull/3277))
+- Let the batch_state sweep use the whole-host holder scan ([#3297](https://github.com/agentic-machinery/machinery/pull/3297))
+- Settle a placed worker whose pull requests merged as done ([#3299](https://github.com/agentic-machinery/machinery/pull/3299))
+- Show the load verdict admission recorded ([#3304](https://github.com/agentic-machinery/machinery/pull/3304))
+- Put the consumer venv in the product checkout, not a link to it ([#3310](https://github.com/agentic-machinery/machinery/pull/3310))
+- Keep the public views when GitHub refuses the merge states ([#3311](https://github.com/agentic-machinery/machinery/pull/3311))
+- Repair a dropped rule marker and ignore a logged type ([#3316](https://github.com/agentic-machinery/machinery/pull/3316))
+
+### Removed
+
+- Delete four files that nothing runs or imports ([#3236](https://github.com/agentic-machinery/machinery/pull/3236))
+- Delete coordination code that nothing references ([#3250](https://github.com/agentic-machinery/machinery/pull/3250))
+- Delete review, admission and API helpers nothing calls ([#3276](https://github.com/agentic-machinery/machinery/pull/3276))
+- Delete the finished B1 writer-trial scorer ([#3263](https://github.com/agentic-machinery/machinery/pull/3263))
+- Delete the prompt builders nothing calls ([#3264](https://github.com/agentic-machinery/machinery/pull/3264))
+- Drop the parameter allowances of deleted code ([#3287](https://github.com/agentic-machinery/machinery/pull/3287))
+
 <a id="v0.1.144"></a>
 ## [0.1.144] - 2026-12-22
 
@@ -3402,7 +3492,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.144...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.145...HEAD
+[0.1.145]: https://github.com/agentic-machinery/machinery/compare/v0.1.144...v0.1.145
 [0.1.144]: https://github.com/agentic-machinery/machinery/compare/v0.1.143...v0.1.144
 [0.1.143]: https://github.com/agentic-machinery/machinery/compare/v0.1.141...v0.1.143
 [0.1.142]: https://github.com/agentic-machinery/machinery/compare/v0.1.141...v0.1.142
