@@ -50,11 +50,13 @@ that a running write task on main gets at once. Ask for literal files, never dir
 
 ```bash
 "$LU_PYTHON" -m lu_machinery.dispatch request-paths "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --run-nonce "$NONCE" \
-  --owned-path tests/api/test_news_router.py --reason "Pins the renamed field"
+  --owned-path tests/api/test_ops_incidents_route.py --reason "Pins the renamed field"
 ```
 
 - All paths of a request are granted or none, at most six per task over its life. The path must be free: a live
   write task that owns it, or a directory above it, refuses the request.
+- A guard, security or review word in the file name refuses. So does an existing test that names a High file or
+  computes what it loads (`__file__`, `importlib`, a relative import).
 - `path_grant_needs_coordinator: <reason>` means ask the coordinator as before. So does a placed task. Never rename
   a file or split a request to fit the rule.
 - Sealed, bounded, short-rules, read-only and orchestrator tasks and external repositories get nothing this way.

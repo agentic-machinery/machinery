@@ -6,16 +6,17 @@
 # Never add conftest.py, fixtures, helpers, quarantine or shard files, test manifests, executable proof files,
 # registries, agent-facing docs, learner pages, or a tree that tests a guard, hook, review, dispatch, publish or
 # security path. The check refuses those again by review tier, by `security_paths.py`, by the repository's own
-# guard list, by `protected_words` in the file name, and by what an existing test imports or names.
+# guard list, by `protected_words` in the file name, and by what an existing test imports, names or computes.
 schema_version: path-grants.v1
 
 # Paths one task can get this way over its whole life.
 max_paths_per_task: 6
 
-# A test whose file name holds one of these words needs the coordinator, even in a listed directory.
-protected_words: [admission, auth, ci, confinement, contract, contracts, credential, csp, delegate, dispatch,
-                  gate, guard, hook, isolation, lock, locks, ownership, permission, policy, provenance, publish,
-                  purity, redaction, registry, release, review, routing, rules, safe, safety, sandbox, sanitize,
+# A test whose file name holds one of these words needs the coordinator, even in a listed directory. A word of
+# four letters or more counts anywhere in the name (`hook` also stops `test_webhooks.py`); a shorter one alone.
+protected_words: [admission, auth, ci, confinement, contract, credential, csp, delegate, dispatch,
+                  gate, guard, hook, isolation, lock, ownership, permission, policy, preflight, provenance, publish,
+                  purity, redaction, registry, release, review, routing, rules, safe, sandbox, sanitize,
                   secret, security, token, withholding, xss]
 
 repositories:

@@ -2577,8 +2577,8 @@ def main(
         if args.command == "request-paths":
             from lu_machinery.dispatcher.ownership import TASK_ID_ENV
 
-            if placed:
-                raise ValueError("path_grant_needs_coordinator: a placed task cannot use this command yet")
+            if placed or agy_broker:
+                raise ValueError("path_grant_needs_coordinator: this task cannot reach the task store yet")
             if os.environ.get(TASK_ID_ENV) != args.task_id:
                 raise ValueError("request-paths serves only the running task itself; a coordinator uses grant-paths")
             try:

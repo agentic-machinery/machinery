@@ -7,7 +7,6 @@ decision. The rule guards an honest but mistaken worker; review, CI and the merg
 """
 
 import ast
-import posixpath
 import re
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -15,9 +14,10 @@ from pathlib import Path, PurePosixPath
 
 RULE = "lu_machinery/config/path_grants.yaml"
 _LITERAL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
-_REFERENCE = re.compile(r"[\w.@-]+(?:/[\w.@-]+)+")
-_MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 _QUOTED = re.compile(r"""(['"`])([^'"`\n]+)\1""")
+# Source that computes what it loads or reads, so its text does not have to name the file.
+_COMPUTED = re.compile(r"""repo_wide|importlib|__import__|runpy|__file__|__dirname|__filename|import\.meta|cwd\("""
+                       r"""|sys\.path|syspath|\b(?:import|require)\((?!\s*['"])|\b(?:from|import)\s*\(?\s*['"][./]*['"]""")
 
 
 class Refused(ValueError):
@@ -45,7 +45,8 @@ def _rule(path: str, repository: dict, words: list[str]) -> str:
         and len(name) > len(rule["prefix"]) + len(rule["suffix"]))]
     if len(matched) != 1:
         raise Refused("not_on_the_allowlist", path)
-    if folder and set(words).intersection(re.split(r"[^a-z0-9]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name).lower())):
+    tokens = re.split(r"[^a-z0-9]+", re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])", " ", name).lower())
+    if folder and any(word in tokens or (len(word) > 3 and word in token) for word in words for token in tokens):
         raise Refused("protected_test_name", path)
     return matched[0]
 
@@ -60,27 +61,35 @@ def _tier(path: str, slug: str) -> str:
     return classify_pr_files([{"filename": path, "status": "modified"}], repository=slug)
 
 
-def _targets(path: str, source: str) -> set[str]:
-    """Repository files an existing test imports or names in a string."""
-    names: set[str] = set()
+def _may_cover(path: str, source: str, files: list[str], slug: str) -> bool:
+    """Whether an existing test names a High file of the default branch, or computes what it loads.
+
+    It compares names, not resolved paths, so every spelling of a path counts and a shared name refuses too.
+    """
+    if _COMPUTED.search(source):
+        return True
+    words = {word.rstrip(".") for word in re.findall(r"[\w@.-]+", source)}
+    modules = {".".join(word.split(".")[:end]) for word in words for end in range(2, word.count(".") + 2)}
+    stems: set[str] = set()
     if path.endswith(".py"):
         for node in ast.walk(ast.parse(source)):
-            if isinstance(node, ast.Import):
-                names.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                names.update({node.module, *(f"{node.module}.{alias.name}" for alias in node.names)})
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                names.add(node.value)
-    else:
-        quoted = {match[2] for match in _QUOTED.finditer(source)}
-        names = quoted | {posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
-                          for name in quoted if name.startswith(".")}
-    targets = {name for name in names if _REFERENCE.fullmatch(name) and not {".", ".."}.intersection(name.split("/"))}
-    for name in names:
-        if _MODULE.fullmatch(name):
-            module = name.replace(".", "/")
-            targets.update({f"{module}.py", f"{module}/__init__.py"})
-    return targets
+            if isinstance(node, ast.ImportFrom):
+                if node.level:
+                    return True
+                modules.update(f"{node.module}.{alias.name}" for alias in node.names)
+    else:  # an import leaves the extension and `index` out
+        stems = {PurePosixPath(match[2]).name.split(".")[0] for match in _QUOTED.finditer(source) if "/" in match[2]}
+
+    def named(file: str) -> bool:
+        folder, _, name = file.rpartition("/")
+        stem = name.split(".")[0]
+        if stem == "index":
+            stem = PurePosixPath(folder).name
+        return ((name in words if "." in name else f"{PurePosixPath(folder).name}/{name}".lstrip("/") in source)
+                or (stem != "" and stem in stems)
+                or (name.endswith(".py") and file[:-3].replace("/", ".").removesuffix(".__init__") in modules))
+
+    return any(named(file) and _tier(file, slug) == "high" for file in files if file != path)
 
 
 def _check_default_branch(root: Path, paths: list[str], guard_list: str, slug: str) -> None:
@@ -90,15 +99,15 @@ def _check_default_branch(root: Path, paths: list[str], guard_list: str, slug: s
     def run(*args: str) -> str:
         return git._verification_git(root, *args, strip=False)
 
-    probes = {str(parent) for path in paths for parent in PurePosixPath(path).parents if parent.parts}
     try:
         tip = run("rev-parse", "--verify", "--end-of-options", "refs/remotes/origin/HEAD^{commit}").strip()
-        rows = run("--literal-pathspecs", "ls-tree", "-zt", "--full-tree", tip, "--", *sorted(probes | set(paths)))
+        rows = run("ls-tree", "-rtz", "--full-tree", tip)
         guards = {line.strip().split("::", 1)[0] for line in run("show", f"{tip}:{guard_list}").splitlines()}
         modes = {row.split("\t", 1)[1]: row.split(" ", 1)[0] for row in rows.split("\0") if row}
         sources = {path: run("show", f"{tip}:{path}") for path in paths if modes.get(path) == "100644"}
     except (OSError, ValueError, subprocess.SubprocessError):
         raise Refused("default_branch_unreadable") from None
+    files = [name for name, mode in modes.items() if mode != "040000"]
     for path in paths:
         if (modes.get(path) not in {None, "100644"}
                 or any(modes.get(str(parent)) != "040000" for parent in PurePosixPath(path).parents if parent.parts)
@@ -108,8 +117,7 @@ def _check_default_branch(root: Path, paths: list[str], guard_list: str, slug: s
             raise Refused("guard_test", path)
         if "/" in path and path in sources:
             try:
-                covered = "repo_wide" in sources[path] or any(
-                    _tier(target, slug) == "high" for target in _targets(path, sources[path]))
+                covered = _may_cover(path, sources[path], files, slug)
             except (SyntaxError, ValueError, RecursionError):
                 covered = True
             if covered:

@@ -28,7 +28,10 @@ def task(tmp_path, monkeypatch):
         "tests/api/test_names.py": "TARGET = 'lu_machinery/config/fleet_repos.yaml'\n",
         "tests/api/test_wide.py": "import pytest\npytestmark = pytest.mark.repo_wide\n",
         "tests/api/test_broken.py": "def (\n",
+        "tests/api/test_joined.py": "SCRIPT = ROOT / 'services.sh'\n",
         "lu_machinery/ci/pr-affected-guards.txt": "tests/api/test_listed.py::test_one\n",
+        "lu_machinery/dispatcher/store.py": "", "lu_machinery/dispatcher/__init__.py": "",
+        "lu_machinery/config/fleet_repos.yaml": "", "services.sh": "", "pyproject.toml": "",
     }
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +91,62 @@ def test_every_other_path_refuses_the_whole_request(task, path, reason):
     with pytest.raises(ValueError, match=reason):
         ask(NEW, path)
     assert store.record_path("worker").read_bytes() == before
+
+
+@pytest.mark.parametrize("name", [
+    "test_CIHook.py", "test_XSSGuard.py", "test_APIAuth.py", "test_ciStatus.py", "test_guards.py", "test_hooks.py",
+    "test_secrets.py", "test_dispatcher.py", "test_reviewer.py", "test_publisher.py", "test_guardrails.py",
+    "test_authorization.py", "test_pathguard.py", "test_contracts.py", "test_preflight.py",
+])
+def test_every_form_of_a_protected_word_refuses(task, name):
+    """Defect class: a plural, derived, joined or mixed-case guard word gets a guard test past the name check."""
+    with pytest.raises(path_grants.Refused, match="protected_test_name"):
+        ask(f"tests/api/{name}")
+
+
+STORE = "lu_machinery/dispatcher/store.py"
+SITE = ["site/package.json", "scripts/ci/check_x.ts", "scripts/ci/gates/index.ts", "site/src/lib/plain.ts"]
+
+
+@pytest.mark.parametrize(("source", "covers"), [
+    ("from ..dispatcher import store", True), ("from . import conftest", True),
+    ("import lu_machinery.dispatcher.store as s", True), ("from lu_machinery import dispatcher", True),
+    ("from lu_machinery.dispatcher.store import (\n    read,\n)", True), ("T = 'lu_machinery.dispatcher.store.read'", True),
+    ("import importlib\nimportlib.import_module('lu_machinery.' + 'dispatcher')", True),
+    ("__import__('lu_machinery.' + name)", True), ("P = ROOT / 'lu_machinery' / 'dispatcher' / 'store.py'", True),
+    ("P = os.path.join(ROOT, 'dispatcher', 'store.py')", True), ("P = f'{pkg}/dispatcher/store.py'", True),
+    (f"P = './{STORE}'", True), (f"P = '{STORE}:12'", True), ("P = ROOT / 'services.sh'", True),
+    ("P = 'pyproject.toml'", True), ("ROOT = Path(__file__).parents[2]", True), ("R = Path.cwd()", True),
+    ("import sys\nsys.path.insert(0, 'x')", True),
+    ("from lu_machinery.api import news_router\nstore = news_router.store('a/b', 'x.json')", False),
+])
+def test_an_existing_python_test_that_reaches_a_protected_file_refuses(source, covers):
+    """Defect class: a spelling of an import or path hides the protected file an existing test covers."""
+    files = [STORE, "lu_machinery/dispatcher/__init__.py", "lu_machinery/api/news_router.py", "services.sh",
+             "pyproject.toml", ".gitattributes"]
+    assert path_grants._may_cover(PLAIN, source, files, "agentic-machinery/machinery") is covers
+
+
+@pytest.mark.parametrize(("source", "covers"), [
+    ("import pkg from '../../package.json'", True), ("import { x } from '../../../scripts/ci/check_x'", True),
+    ("import { x } from '@ci/check_x.js'", True), ("import { x } from '../../../scripts/ci/gates'", True),
+    ("const m = await import(`../${name}`)", True), ("const m = require(name)", True), ("import x from '..'", True),
+    ("const root = join(__dirname, '..')", True), ("const root = process.cwd()", True),
+    ("import { x } from '../../src/lib/plain'\nconst m = await import('../../src/lib/plain')", False),
+])
+def test_an_existing_site_test_that_reaches_a_protected_file_refuses(monkeypatch, source, covers):
+    """Defect class: an import without extension, by alias or by a computed name hides the protected file."""
+    monkeypatch.setattr(path_grants, "_tier", lambda path, slug: "medium" if "src/lib" in path else "high")
+    assert path_grants._may_cover("site/tests/unit/a.test.ts", source, SITE, "org/site") is covers
+
+
+def test_the_tasks_own_commit_does_not_clear_a_protected_test(task):
+    """Defect class: the source is read from the task's branch, so a commit removes the protected reference."""
+    root, path = Path(task["worktree_path"]), "tests/api/test_joined.py"
+    (root / path).write_text("")
+    run_git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-am", "looks harmless")
+    with pytest.raises(path_grants.Refused, match="covers_a_protected_path"):
+        ask(path)
 
 
 def test_an_uncommitted_link_and_an_unfetched_default_branch_refuse(task):
@@ -186,6 +245,9 @@ def test_command_serves_only_the_task_itself(task, monkeypatch, capsys):
     monkeypatch.setenv(ownership.TASK_ID_ENV, "worker")
     with monkeypatch.context() as placed:
         placed.setenv(ownership.PLACED_WORKTREE_ENV, task["worktree_path"])
+        assert cli.main(args) == 2 and "needs_coordinator" in capsys.readouterr().err
+    with monkeypatch.context() as brokered:
+        brokered.setenv("LU_AGY_REVIEW_BROKER", "broker.sock")
         assert cli.main(args) == 2 and "needs_coordinator" in capsys.readouterr().err
     assert "owned_path_grants" not in store.read("worker")
     assert cli.main([*args[:-1], "two\nlines"]) == 2
