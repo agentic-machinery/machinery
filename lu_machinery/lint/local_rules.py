@@ -49,6 +49,14 @@ def _handles_type_error(node: ast.Try | ast.TryStar) -> bool:
     )
 
 
+def _checked_value(node: ast.AST) -> ast.expr | None:
+    """The value whose type ``isinstance(value, ...)`` or a comparison of ``type(value)`` checks; logging it does not."""
+    call, name = (node.left, "type") if isinstance(node, ast.Compare) else (node, "isinstance")
+    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == name and call.args:
+        return call.args[0]
+    return None
+
+
 def _functions(owner: ast.AST) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
     """Yield every function below ``owner``; definitions are statements, so expressions are not entered."""
     for child in ast.iter_child_nodes(owner):
@@ -108,16 +116,15 @@ def unchecked_membership(source: str, filename: str) -> list[tuple[int, int]]:
         checked_here: set[int] = set()  # isinstance(name := data.get("key"), str) checks the name it binds
         # Source order; the stable sort keeps an assignment ahead of its own target.
         for node, shielded in sorted(_own_nodes(scope), key=lambda item: (item[0].lineno, item[0].col_offset)):
-            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            if value_checked := _checked_value(node):
+                checked.add(ast.unparse(value_checked))
+                checked_here.add(id(value_checked))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
                 if node.value is not None and _is_field_read(node.value) and id(node) not in checked_here:
                     reads.update(id(item) for item in (node.targets if isinstance(node, ast.Assign) else [node.target]))
             elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 checked.discard(node.id)
                 (from_field.add if id(node) in reads else from_field.discard)(node.id)
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args:
-                if node.func.id in ("isinstance", "type"):
-                    checked.add(ast.unparse(node.args[0]))
-                    checked_here.add(id(node.args[0]))
             elif isinstance(node, ast.Compare) and not shielded and isinstance(node.ops[0], (ast.In, ast.NotIn)):
                 value = node.left.value if isinstance(node.left, ast.NamedExpr) else node.left
                 if (
