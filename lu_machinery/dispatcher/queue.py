@@ -129,9 +129,9 @@ def _order(ticket: Ticket) -> tuple[bool, bool, str]:
     return not ticket["review"], queued_at is None, queued_at or ""
 
 
-def tickets() -> list[Ticket]:
-    """Every ticket, first in line first."""
-    found = [_load(path) for path in directory().glob("*.json")]
+def tickets(tasks: Path | None = None) -> list[Ticket]:
+    """Every ticket, first in line first; of another task store than this process's own with ``tasks``."""
+    found = [_load(path) for path in ((tasks or tasks_dir()) / DIRECTORY).glob("*.json")]
     return sorted((ticket for ticket in found if ticket is not None), key=_order)
 
 
@@ -144,8 +144,8 @@ def _alive(ticket: Ticket) -> bool:
     return ticket["process_start"] is not None and worker_liveness(seen) is not False
 
 
-def _own_record(ticket: Ticket) -> dict[str, Any] | None:
-    record = store.read(ticket["task_id"], missing_ok=True)
+def _own_record(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any] | None:
+    record = store.read(ticket["task_id"], missing_ok=True, tasks_root=tasks)
     return record if record is not None and record.get("run_nonce") == ticket["run_nonce"] else None
 
 
@@ -154,7 +154,7 @@ def _answered(record: Mapping[str, Any] | None) -> bool:
     return record is not None and (record.get("pid") is not None or record["status"] not in store.ACTIVE)
 
 
-def _ahead(ticket: Ticket, servers: Iterable[str]) -> list[Ticket]:
+def _ahead(ticket: Ticket, servers: Iterable[str], tasks: Path | None = None) -> list[Ticket]:
     """The earlier tickets that wait for capacity this one would take on one of ``servers``."""
     def same_capacity(other: Ticket) -> bool:
         both = wanted.intersection(other["servers"])
@@ -163,10 +163,10 @@ def _ahead(ticket: Ticket, servers: Iterable[str]) -> list[Ticket]:
         return bool(both)
 
     wanted = set(servers)
-    return [other for other in tickets()
+    return [other for other in tickets(tasks)
             if other["file"] != ticket["file"] and _order(other) < _order(ticket) and other["holds_back"]
             and same_capacity(other)
-            and _own_record(other) is None and _alive(other)]  # with a record it has its capacity, or is over
+            and _own_record(other, tasks) is None and _alive(other)]  # with a record it has its capacity, or is over
 
 
 def _needs_later_checks(ticket: Ticket) -> bool:
@@ -174,19 +174,19 @@ def _needs_later_checks(ticket: Ticket) -> bool:
     return not _FREED_BY_JOBS.issuperset(ticket["waits_for"]) or (bool(ticket["unfit"]) and ticket["pinned_head"] is None)
 
 
-def view(ticket: Ticket) -> dict[str, Any]:
+def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
     """The ticket as ``status`` and ``wait`` show it."""
     return {
         **{name: ticket[name] for name in ("task_id", "run_nonce", "agent", "model", "mode", "repo", "server", "submitter",
                                            "brief_sha256", "queued_at", "limits", "tries", "cancelling")},
         "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
-        "position": len(_ahead(ticket, ticket["servers"])) + 1,
+        "position": len(_ahead(ticket, ticket["servers"], tasks)) + 1,
     }
 
 
-def rows() -> list[dict[str, Any]]:
+def rows(tasks: Path) -> list[dict[str, Any]]:
     """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
-    return [view(ticket) for ticket in tickets() if not _answered(_own_record(ticket))]
+    return [view(ticket, tasks) for ticket in tickets(tasks) if not _answered(_own_record(ticket, tasks))]
 
 
 def _settle(ticket: Ticket, error: str) -> bool:
@@ -336,7 +336,7 @@ def _host_full(exc: BaseException) -> bool:
 def _bad_settings(exc: BaseException | None) -> bool:
     """Whether a settings file that no last good copy stands in for ended a try. That stops every start and tells nothing about this one."""
     while exc is not None and not isinstance(exc, config_layer.ConfigLayerError):
-        exc = exc.__cause__
+        exc = exc.__cause__ or exc.__context__  # a check that names its own refusal drops the cause, not the context
     return exc is not None
 
 

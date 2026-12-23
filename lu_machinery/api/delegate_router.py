@@ -1556,7 +1556,7 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
     return result
 
 
-def _panel_queue() -> list[dict[str, Any]]:
+def _panel_queue(ctx: MonitorContext) -> list[dict[str, Any]]:
     """The starts that wait for host capacity, first in line first."""
     return [{
         "task_id": panel_values.task_reference(row["task_id"]),
@@ -1566,7 +1566,7 @@ def _panel_queue() -> list[dict[str, Any]]:
         **panel_values.scalars(row, numbers=("position", "tries"), flags=("waiter_alive", "cancelling"), times=("queued_at",)),
         "age_s": panel_values.observation_age_s(row["queued_at"]),
         "limits": [limit for limit in row["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)],  # codes, never free text
-    } for row in queue.rows()]
+    } for row in queue.rows(_tasks_dir(ctx))]
 
 
 # Sync handlers run in the thread pool: a read that wakes a dormant snapshot
@@ -1592,7 +1592,7 @@ def _active_response(ctx: MonitorContext, view: str | None):
             {field: task[field] for field in fields if field in task} for task in panel["tasks"]
         ]}
     # Local reads only: there is no proof here that a queued start's repository is public.
-    elif allowed is None and (queued := _panel_queue()):
+    elif allowed is None and (queued := _panel_queue(ctx)):
         panel["queued"] = queued
     return JSONResponse(content=panel, headers=panel_values.snapshot_headers(age, 60.0))
 

@@ -400,7 +400,8 @@ def test_starts_waiting_for_capacity_are_listed_for_local_reads_only(tmp_path, m
 
     tasks = tmp_path / "tasks"
     ctx = _pin_tasks_dir(monkeypatch, tasks)
-    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    elsewhere = tmp_path / "elsewhere"  # the serving process's own store, which is not the one this Monitor shows
+    monkeypatch.setenv("LU_TASKS_DIR", str(elsewhere))
     (tasks / "admission-queue").mkdir()
     ticket = {
         "file": "a.json", "task_id": "private-waiting", "run_nonce": "n", "agent": "codex", "model": "gpt-6.2-sol",
@@ -410,6 +411,9 @@ def test_starts_waiting_for_capacity_are_listed_for_local_reads_only(tmp_path, m
         "review": False, "host_full": True, "limits": ["write_workers", "load", "/private/path"], "pid": 0, "process_start": None,
     }
     (tasks / "admission-queue" / "a.json").write_text(json.dumps(ticket), encoding="utf-8")
+    (elsewhere / "admission-queue").mkdir(parents=True)
+    (elsewhere / "admission-queue" / "c.json").write_text(
+        json.dumps({**ticket, "file": "c.json", "task_id": "other-store", "queued_at": "2026-01-01T00:00:00+00:00"}), encoding="utf-8")
     # One that already runs is a task, not a waiting start.
     (tasks / "admission-queue" / "b.json").write_text(json.dumps({**ticket, "file": "b.json", "task_id": "started"}), encoding="utf-8")
     (tasks / "started.json").write_text(json.dumps({"task_id": "started", "run_nonce": "n", "status": "running", "pid": 1}),

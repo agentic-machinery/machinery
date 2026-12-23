@@ -637,6 +637,32 @@ def test_a_malformed_limits_file_does_not_end_a_wait(waiting, tmp_path, monkeypa
     assert "its own answer" in store.read("job")["error"]
 
 
+def test_a_settings_error_behind_a_check_s_own_refusal_goes_on_waiting(waiting, tmp_path, monkeypatch):
+    """Defect class: a check that reports a broken settings file as its own refusal ends the waiting start."""
+    from lu_machinery.review import record_cf_verdict
+
+    job = _submit("job", refusal=_refusal()).ticket
+    monkeypatch.setenv(queue.TICKET_ENV, _own(job))
+    submission = queue.Submission(["dispatch"])
+    config = tmp_path / "config"
+    config.mkdir(mode=0o700)
+    (config / "review_budget_policy.yaml").write_text("{")
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
+
+    @submission.trying()
+    def check():
+        try:
+            record_cf_verdict._load_budget_policy_document(record_cf_verdict._PACKAGED_REVIEW_BUDGET_POLICY)
+        except record_cf_verdict.RecordError as exc:  # as checks.check_review_budget does
+            raise store.RefusalError(store.RefusalReason.REVIEW_BUDGET_UNAVAILABLE, str(exc)) from None
+
+    with pytest.raises(queue.Queued) as waits:
+        check()
+    assert waits.value.report() == os.EX_TEMPFAIL
+    with pytest.raises(ValueError, match="other"), submission.trying():
+        raise ValueError("other")
+
+
 def test_only_a_start_that_can_still_take_the_capacity_holds_others_back(waiting, monkeypatch):
     """Defect class: a dead entry, or a job that has its capacity and prepares its tree, keeps the next one waiting."""
     ahead, behind = (_submit(name, brief=name.encode(), refusal=_refusal()).ticket for name in ("ahead", "behind"))

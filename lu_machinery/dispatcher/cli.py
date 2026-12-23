@@ -1841,8 +1841,11 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
                 else submission.publishing(str(gate_fields["server"])))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
+        launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:
             queued["run_nonce"] = submission.run_nonce
+            # Read before anything is reserved: malformed limits then end this try, and after it they end the start.
+            launch_limits["memory_limits"] = admission.worker_scope_memory_limits(args.mode)
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
         # A turn's run nonce exists before its lease is claimed, which names it; the hold, record and scope keep it.
         turn = {} if orchestrator is None else {"run_nonce": turn_run_nonce, "turn_ttl_s": turn_ttl_s}
@@ -2002,7 +2005,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 # Only a turn's lease release reads the launch progress (host_admission.reserve).
                 try:
                     if orchestrator is None:
-                        worker.start(spec, record, prompt, args.hard_timeout)
+                        worker.start(spec, record, prompt, args.hard_timeout, **launch_limits)
                     else:
                         start_by = host_admission.turn_start_deadline(record[host_admission.TURN_LEASE_KEY], turn_runtime_s)
                         worker.start(spec, record, prompt, args.hard_timeout, progress=launch, scope_limits=(
