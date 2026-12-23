@@ -273,16 +273,18 @@ def run_native_hook(mode: str) -> int:
     previous = signal.signal(signal.SIGALRM, lambda *_: end_agy_denied(overdue))
     try:
         while True:
+            # Read the timer first: any delay before the next line only makes this check stricter.
+            armed = signal.getitimer(signal.ITIMER_REAL)[0]
             seconds = _agy_seconds_left(mode)
             if seconds is None:
                 return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
-            if seconds <= 0:
+            if seconds <= 0.1:
                 end_agy_denied(overdue)
             # A timer that ends in time stays, such as the one that a re-entry left running. One that was set
-            # here is read back: a delay just before it was set has moved its end.
-            if 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= seconds + 0.1:
+            # here is checked in the next pass: a delay just before it was set has moved its end.
+            if 0 < armed <= seconds:
                 break
-            signal.setitimer(signal.ITIMER_REAL, seconds)
+            signal.setitimer(signal.ITIMER_REAL, seconds - 0.1)
         return _run_native_hook(mode)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)

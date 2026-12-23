@@ -181,6 +181,7 @@
    "provider_account": 11
   },
   "lu_machinery/agent_runtime/agy_hook_config.py": {
+   "interval_timeout": 1,
    "limit": 3,
    "threshold": 1
   },
