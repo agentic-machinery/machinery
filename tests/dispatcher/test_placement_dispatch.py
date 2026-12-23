@@ -1207,25 +1207,40 @@ def test_a_write_starts_on_main_only_with_its_declared_push_gate(world, local_or
     assert world.dispatch("--server", "main", "--dry-run", task="reader")[0] == 0  # a read-only task never pushes
 
 
-@pytest.mark.parametrize(("contract", "reason"), [
-    ("tracked", None), ("tracked-only-in-the-checkout", "push_gate_missing: pre-push"), ("absolute", None), ("none", None),
+@pytest.mark.parametrize(("hooks_path", "installed", "reason"), [
+    (None, ".git/hooks", None), (".githooks", "commit", None), ("ABSOLUTE", ".githooks", None),
+    (".githooks", ".githooks", "push_gate_missing: pre-push"), (".git/hooks", ".git/hooks", "push_gate_missing: pre-push"),
+    ("./.git/hooks", ".git/hooks", "push_gate_missing: pre-push"), ("", ".git/hooks", "push_gate_missing: hooks path"),
 ])
-def test_a_repository_is_judged_by_its_own_push_gate(world, tmp_path, contract, reason):
-    """Defect class: a repository whose correct gate is not the usual delegator is blocked, or its hook is read
-    from a place its new worktree will not use (#2883)."""
-    repo, hooks = world.repo, world.repo / ".githooks"
-    start = run_git(repo, "rev-parse", "HEAD").strip()
-    if contract != "none":
-        install_hook(hooks)
-        run_git(repo, "config", "core.hooksPath", str(hooks) if contract == "absolute" else ".githooks")
-    if contract == "tracked":
+def test_the_push_gate_check_agrees_with_what_git_runs(world, tmp_path, hooks_path, installed, reason):
+    """Defect class: the check looks at a hook that a push from the new worktree does not run, or blocks a repository
+    whose correct gate is not the usual one (#2883). A real push from a real worktree decides."""
+    repo, tracked = world.repo, installed == "commit"
+    body = f"#!/bin/sh\ntouch {tmp_path}/ran\n".encode()
+    gate = {"pre-push": store.digest(body)}
+    directory = repo / (".githooks" if tracked else installed)
+    install_hook(directory, body)
+    if tracked:
         run_git(repo, "add", ".githooks")
         run_git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qnm", "Add hook")
-        start = run_git(repo, "rev-parse", "HEAD").strip()
-        install_hook(hooks, b"changed after the commit")
-    assert git.push_gate_refusal(repo, {} if contract == "none" else GATE, start) == reason
-    if contract == "tracked":  # an existing worktree runs the file it has
-        assert git.push_gate_refusal(repo, GATE) == "push_gate_differs: pre-push"
+        install_hook(directory, b"changed after the commit")
+    if hooks_path is not None:
+        run_git(repo, "config", "core.hooksPath", str(directory) if hooks_path == "ABSOLUTE" else hooks_path)
+    start = run_git(repo, "rev-parse", "HEAD").strip()
+    assert git.push_gate_refusal(repo, gate, start) == reason
+
+    worktree, remote = tmp_path / "worktree", tmp_path / "remote.git"
+    run_git(tmp_path, "init", "-q", "--bare", str(remote))
+    run_git(repo, "worktree", "add", "-q", "--detach", str(worktree), start)
+    subprocess.run([git.GIT_BINARY, "-C", str(worktree), "push", "-q", str(remote), "HEAD:refs/heads/x"], check=True)
+    assert (tmp_path / "ran").exists() is (reason is None)
+    assert (git.push_gate_refusal(worktree, gate) is None) is (reason is None)  # the same answer for that worktree
+
+
+def test_a_repository_that_declares_no_hook_starts_without_one(world):
+    """Defect class: a repository with a genuinely different gate is held to the usual one (#2883)."""
+    assert git.push_gate_refusal(world.repo, {}, "HEAD") is None
+    assert git.push_gate_refusal(world.repo / "gone", GATE, "HEAD") == "push_gate_unreadable: hooks path"
 
 
 @pytest.mark.parametrize("gates", [None, [], {"machinery": None}, {"machinery": {"pre-push": "short"}},

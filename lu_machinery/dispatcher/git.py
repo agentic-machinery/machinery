@@ -907,22 +907,31 @@ def refresh_worktree(registry: Path, path: Path, pr: int | None = None) -> bool:
 
 
 REFRESH_LOCK_WAIT = 10.0  # seconds; a refresh never stalls a commit or settlement behind a held registry lock
+
+
 def push_gate_refusal(checkout: Path, gate: Mapping[str, str], commit: str | None = None) -> str | None:
     """Why a push from ``checkout`` would not run the hooks its repository requires, or ``None`` (#2883).
 
     ``gate`` maps each required hook to the SHA-256 of its file; an empty one requires none. The file is the one Git
-    itself would run there, whatever ``core.hooksPath`` says. ``commit`` is the start of a worktree that does not
-    exist yet: under a relative ``core.hooksPath`` that worktree gets its hooks from this commit, so they are read
-    there and not from ``checkout``'s own files.
+    itself would run there. ``commit`` is the start of a worktree that does not exist yet. Git resolves a relative
+    ``core.hooksPath`` against that worktree, so its hooks are read from this commit, not from ``checkout``'s files.
     """
     def read(directory: Path, *args: str, strip: bool = True) -> str:
         return _git(directory, "--no-replace-objects", *args, isolate=True, strip=strip)
 
+    if not gate:
+        return None
     try:
         top = Path(read(checkout, "rev-parse", "--show-toplevel"))
-        hooks = Path(read(top, "rev-parse", "--git-path", "hooks"))
-        tracked = (commit is not None and not hooks.is_absolute()
-                   and not (top / hooks).is_relative_to(top / read(top, "rev-parse", "--git-common-dir")))
+        try:
+            configured = read(top, "config", "--type=path", "--get", "core.hooksPath")
+            if not configured:
+                return "push_gate_missing: hooks path"  # an empty value turns every hook off
+            hooks, tracked = Path(configured), commit is not None and not Path(configured).is_absolute()
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 1:  # 1: the key is not set, so all worktrees share the repository's own directory
+                raise
+            hooks, tracked = Path(read(top, "rev-parse", "--git-common-dir"), "hooks"), False
     except (OSError, ValueError, subprocess.SubprocessError):
         return "push_gate_unreadable: hooks path"
     for hook, expected in sorted(gate.items()):
