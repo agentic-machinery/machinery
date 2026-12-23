@@ -3819,11 +3819,12 @@ def budget_admission(
         if next_round:
             rounds = cache(partial(charging, sha=_NEXT_HEAD))
             # A fully approved head may still land, take a clean base merge or use the repair round. So may a head whose
-            # own review is free (``receipt``): a clean base merge of an approved head, or its repair.
+            # own review (``receipt``: a clean base merge, a repair, a replacement after a capability failure) is still
+            # to come. Once that review is dispatched, only a round for the next head helps.
             approved = any(marker["sha"] == sha and marker["verdict"] == "APPROVED"
                            for _, marker in _trusted_markers(comments, login)
                            ) and _fully_approved(comments, sha, login, **approval_context(sha))
-            if not approved and not receipt:
+            if not approved and (not receipt or sha in rounds().rounds):
                 require_review_round_within_budget(
                     comments, _NEXT_HEAD, login, budget=budget, pr=number, approval_context=approval_context,
                     # The next head is unknown, so it proves no merge itself; an earlier clean merge keeps its exemption.

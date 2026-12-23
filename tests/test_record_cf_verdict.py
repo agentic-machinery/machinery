@@ -1713,10 +1713,14 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
     (2, "CHANGES_REQUESTED", "reviewed", False, False),
     (0, None, "pushed", False, False),
     (3, "CHANGES_REQUESTED", "pruned", False, True),
-    (4, None, "merged", "merge", False),
+    (4, None, "waiting", "merge", False),
+    (4, None, "reviewed", "merge", True),
+    (4, None, "waiting", "capability", False),
+    (4, None, "reviewed", "capability", True),
 ], ids=["rejected-at-cap", "unreviewed-past-cap", "verdict-unpublished", "merge-rejected-at-cap", "merge-rejected-round-left",
         "approved-at-cap", "half-approved-pair-at-cap", "half-approved-pair-round-left", "cto-extension", "round-left",
-        "first-round", "local-records-pruned", "unreviewed-clean-merge-at-cap"])
+        "first-round", "local-records-pruned", "unreviewed-clean-merge-at-cap",
+        "clean-merge-verdict-unpublished", "capability-replacement-to-come", "capability-replacement-unpublished"])
 def test_write_start_is_refused_only_when_its_push_could_get_no_review(
     monkeypatch, tmp_path, rounds, last, live, extended, refused,
 ):
@@ -1727,6 +1731,8 @@ def test_write_start_is_refused_only_when_its_push_could_get_no_review(
     from lu_machinery.dispatcher import checks
     from lu_machinery.review import round_extension
     from tests.review.record_support import BRANCH, REPOSITORY, recorded_verdict
+    from tests.review.test_capability_charge import event
+    from tests.review.test_capability_charge import run as capability_run
 
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
@@ -1735,8 +1741,14 @@ def test_write_start_is_refused_only_when_its_push_could_get_no_review(
     for index in range(rounds):
         final = index == rounds - 1
         head = SHA if final and live != "pushed" else f"{index + 1:040x}"
-        if live == "merged" and final:  # nobody dispatched its free review yet
+        if live == "waiting" and final:  # nobody dispatched its review yet
             break
+        if extended == "capability" and index == rounds - 2:  # this run charges nothing: its reviewer lacked a tool
+            failed = capability_run(f"round-{index}", head, "2026-09-23T10:00:00.000001+00:00")
+            (tasks / f"{failed.task_id}.json").write_text(json.dumps(failed.record | {"review_branch": BRANCH}))
+            (tasks / f"{failed.task_id}.result").write_text(failed.reply)
+            comments.append(event(failed))
+            continue
         if live != "pruned":
             write_task(tasks, task_id=f"round-{index}", pr=42, worktree_base_sha=head)
         verdict = last if final else "APPROVED" if extended == "merge" and index == rounds - 2 else "CHANGES_REQUESTED"
@@ -1752,7 +1764,7 @@ def test_write_start_is_refused_only_when_its_push_could_get_no_review(
         merged = (f"{rounds - 1:040x}", SHA)
         monkeypatch.setattr(recorder, "_clean_merge_descent_prover",
                             lambda *_a, **_kw: lambda *pair: ["b" * 40] if pair == merged else None)
-    elif extended:
+    elif extended is True:
         comments.append({**comments[-1], "id": 123, "body": round_extension._body(REPOSITORY, 42, EXTENSION_REASON)})
 
     for number, branch in ((42, BRANCH), (None, BRANCH)):
