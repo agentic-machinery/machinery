@@ -1522,6 +1522,7 @@ def _comments_apart(text):
     from lu_machinery.review.verdict_parser import _commonmark_lines
 
     text = "\n".join(_commonmark_lines(text))
+    comment = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)  # left open, it runs to the end of its HTML block
     shown, comments, cursor = [], [], 0
     for block in MarkdownIt("commonmark").parse(text):
         for part in (block, *(block.children or ())):
@@ -1531,12 +1532,12 @@ def _comments_apart(text):
             if found := re.compile(r"\s+".join(map(re.escape, part.content.split()))).search(text, cursor):
                 source = found[0]
                 if part.type.startswith("html"):
-                    comments += _HTML_COMMENT_RE.findall(source)
-                    source = _HTML_COMMENT_RE.sub("\0", source)
+                    comments += comment.findall(source)
+                    source = comment.sub("\0", source)
                 shown.append(text[cursor:found.start()] + source)
                 cursor = found.end()
-    visible = re.sub(r"(?m)^[ \t]*(?:\0[ \t]*)+(?:\n|\Z)", "", "".join(shown) + text[cursor:])
-    return "\n\n".join([re.sub(r"[ \t]*(?:\0[ \t]*)+", " ", visible), *comments])
+    visible = re.sub(r"(?m)^[ \t]*+\0[\0 \t]*+(?:\n|\Z)", "", "".join(shown) + text[cursor:])
+    return "\n\n".join([re.sub(r"(?:(?<![ \t])[ \t]++)?\0[\0 \t]*+", " ", visible), *comments])
 
 
 def _with_dependencies(body):
