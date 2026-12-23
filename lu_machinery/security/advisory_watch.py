@@ -163,6 +163,19 @@ def scan_main(client: Any, slug: str, key: str, fetcher: advisory_match.HttpFetc
     return findings
 
 
+def _keep_names(old: Mapping[str, Mapping[str, Any]], new: Mapping[str, dict[str, Any]], assigned: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """``new`` under the names its findings already have: an ID that OSV adds later must not make a finding new."""
+    def same(name: str, before: str) -> bool:
+        ids = (set(row["advisory"].split(", ")) for row in (new[name], old[before]))
+        return name.split("|", 1)[1] == before.split("|", 1)[1] and not set.isdisjoint(*ids)
+
+    known = sorted(old, key=lambda before: before not in assigned)
+    kept: dict[str, dict[str, Any]] = {}
+    for name in sorted(new, key=lambda name: name not in old):
+        kept[name if name in old else next((b for b in known if b not in kept and same(name, b)), name)] = new[name]
+    return kept
+
+
 def _table(findings: Mapping[str, Mapping[str, Any]]) -> str:
     lines = []
     for row in findings.values():
@@ -209,6 +222,16 @@ def _open_issue(client: Any, run: Runner, slug: str, target: Mapping[str, Any]) 
     return int(number)
 
 
+def _name_pull(client: Any, run: Runner, slug: str, issue: int, pull: int | None) -> None:
+    """Make the issue name the pull request to wait for, or say that none is open."""
+    body = str(_get(client, f"repos/{slug}/issues/{issue}").get("body") or "")
+    named = re.sub(r"(?m)^Wait for: .*$", f"Wait for: #{pull}" if pull else WAIT_LINE, body)
+    if named != body:
+        code, output = run(_module("publish", "issue-edit", "--repo", slug, "--number", str(issue), "--body-file", "-"), named)
+        if code:
+            raise WatchError(f"issue-edit failed: {output[-200:]}")
+
+
 def _brief(slug: str, issue: int, findings: Mapping[str, Mapping[str, Any]]) -> str:
     return f"""# Clear the high security findings on main
 
@@ -251,8 +274,6 @@ def _start_task(run: Runner, key: str, slug: str, repo: dict[str, Any], state_di
     if not findings:  # fixed before the task could start
         repo["task"] = None
         return
-    _notify(run, OWNER, f"{slug}: new high findings on main:\n{_table(findings)}\n"
-            f"Issue #{repo['issue']}, fix task {task['id']}.", f"{task['id']}-new")
     locks = {Path(name) for row in findings.values() for name in row["files"]}
     owned = sorted({str(path) for lock in locks for path in (lock, lock.with_name(_MANIFESTS.get(lock.name, lock.name)))})
     brief = state_dir / f"{task['id']}.md"
@@ -262,9 +283,11 @@ def _start_task(run: Runner, key: str, slug: str, repo: dict[str, Any], state_di
     )
     code, output = run([*argv, "--initiator", OWNER, "--hard-timeout", str(settings()["task_hard_timeout_s"])], None)
     if code and "task id already" not in output:
-        _notify(run, OWNER, f"{slug}: the security fix task {task['id']} could not start. Every tick retries it; "
-                "the reason is in the journal of the reconcile service.", f"{task['id']}-start")
-        raise WatchError(f"fix task not started: {output[-300:]}")
+        if "refusal" not in task:  # the reason can quote the brief, so it goes to the owner and not into the journal
+            _notify(run, OWNER, f"{slug}: the security fix task {task['id']} could not start. Every tick retries it. "
+                    f"Reason: {output[-300:]}", f"{task['id']}-start")
+        task["refusal"] = output[-300:]
+        raise WatchError("fix task not started; the reason is in the state file")
     task["started_at"] = now.isoformat()
 
 
@@ -286,21 +309,29 @@ def _assign(client: Any, run: Runner, key: str, slug: str, target: Mapping[str, 
     if not uncovered:
         return
     if task and not ended:
-        for recipient in (OWNER, task["id"]):
-            _notify(run, recipient, f"{slug}: new high findings on main:\n{_table(uncovered)}\n"
-                    f"The running task {task['id']} fixes these too; the check needs both.", f"{task['id']}-more")
+        if _task_ended(task, now):  # it ended during this tick; the next one reads main again
+            return
+        _notify(run, OWNER, f"{slug}: new high findings on main:\n{_table(uncovered)}\n"
+                f"The check of the running task {task['id']} needs these fixed too. It will ask you for them.", f"{task['id']}-more")
+        _notify(run, task["id"], f"{len(uncovered)} more high findings are on main of {slug}. Your check needs them fixed too. "
+                f"Ask {OWNER} for the details.", f"{task['id']}-more")
         return
+    number = repo.get("tasks_started", 0) + 1
+    _notify(run, OWNER, f"{slug}: new high findings on main:\n{_table(uncovered)}\nAn issue and the fix task advisory-fix-{key}-<issue>-{number} "
+            "follow. If they do not, the journal of the reconcile service says why.", f"advisory-fix-{key}-{number}-new")
     repo["issue"] = repo["pull"] = None  # a refused issue must not leave an earlier one named
-    repo["issue"] = _open_issue(client, run, slug, target)
-    repo["tasks_started"] = repo.get("tasks_started", 0) + 1
-    repo["task"] = {"id": f"advisory-fix-{key}-{repo['issue']}-{repo['tasks_started']}", "findings": sorted(uncovered)}
+    issue = _open_issue(client, run, slug, target)
+    _name_pull(client, run, slug, issue, None)  # an adopted issue can name the pull request of an earlier task
+    repo["issue"] = issue
+    repo["tasks_started"] = number
+    repo["task"] = {"id": f"advisory-fix-{key}-{issue}-{number}", "findings": sorted(uncovered)}
     repo["assigned"] = sorted({*assigned, *uncovered})
     save()
     _start_task(run, key, slug, repo, state_dir, now)
     save()
 
 
-def _mark_pulls(client: Any, run: Runner, slug: str, repo: dict[str, Any], save: Callable[[], None]) -> None:
+def _mark_pulls(client: Any, run: Runner, slug: str, repo: dict[str, Any], save: Callable[[], None], now: datetime) -> None:
     """Name the issue and the fix pull request on every open pull request, and say when the fix is on main."""
     marked: dict[str, list[str]] = repo.setdefault("marked", {})
     if not repo.get("issue") or not (repo["findings"] or marked):
@@ -309,15 +340,12 @@ def _mark_pulls(client: Any, run: Runner, slug: str, repo: dict[str, Any], save:
     task_id = (repo.get("task") or {}).get("id")
     fix = next((row["number"] for row in pulls if task_id and str(row["head"]["ref"]).endswith(f"/{task_id}")
                 and (row["head"].get("repo") or {}).get("full_name") == row["base"]["repo"]["full_name"]), None)
-    if fix and fix != repo.get("pull"):
-        body = str(_get(client, f"repos/{slug}/issues/{repo['issue']}").get("body") or "")
-        named = re.sub(r"(?m)^Wait for: .*$", f"Wait for: #{fix}", body)  # also replaces an earlier task's pull request
-        if named != body:
-            code, output = run(_module("publish", "issue-edit", "--repo", slug, "--number", str(repo["issue"]), "--body-file", "-"),
-                               named)
-            if code:
-                raise WatchError(f"issue-edit failed: {output[-200:]}")
-        repo["pull"] = fix
+    if repo["findings"] and fix != repo.get("pull"):
+        if not fix:  # merged or closed: read main at once, and name it until a scan shows that the finding is still there
+            repo["due_at"] = now.isoformat()
+        if fix or repo["scanned_at"] == now.isoformat():
+            _name_pull(client, run, slug, repo["issue"], fix)
+            repo["pull"] = fix
         save()
     if repo["findings"]:
         wait = f", wait for PR #{repo['pull']}" if repo.get("pull") else ""
@@ -364,11 +392,12 @@ def tick(
             slug = resolve_active_fleet_repo(key).active_github
             task = repo.get("task") or {}
             just_ended = bool(task.get("started_at") and not task.get("ended") and _task_ended(task, now))
-            # An ended task is judged by main as it is now, not by findings read before its fix was merged.
-            if just_ended or datetime.fromisoformat(repo["due_at"]) <= now:
-                repo["findings"] = scan_main(client, slug, key, fetcher)
-                repo["scanned_at"] = now.isoformat()
-                repo["due_at"] = (now + timedelta(minutes=settings()["scan_every_minutes"])).isoformat()
+            # Only a tick that has just read main starts a task or tells anyone. A tick that fails or stops before that
+            # is done leaves due_at in the past, so the next one reads main again.
+            scan = just_ended or datetime.fromisoformat(repo["due_at"]) <= now
+            if scan:
+                repo["findings"] = _keep_names(repo["findings"], scan_main(client, slug, key, fetcher), repo.get("assigned", ()))
+                repo["scanned_at"] = repo["due_at"] = now.isoformat()
                 if just_ended:
                     task["ended"] = True
                 if not repo["findings"]:
@@ -378,12 +407,15 @@ def tick(
                 save()
             refused = ""
             try:
-                if repo["findings"]:
-                    _assign(client, run, key, slug, target, repo, save, state_dir, now)
+                if scan:
+                    if repo["findings"]:
+                        _assign(client, run, key, slug, target, repo, save, state_dir, now)
+                    repo["due_at"] = (now + timedelta(minutes=settings()["scan_every_minutes"])).isoformat()
+                    save()
             except (WatchError, alerts.SecurityAlertsError) as exc:
                 refused = str(exc)  # a task that waits for capacity must not leave the pull requests without their owner
             try:
-                _mark_pulls(client, run, slug, repo, save)
+                _mark_pulls(client, run, slug, repo, save, now)
             except WatchError as exc:
                 refused = "; ".join(filter(None, (refused, str(exc))))
             if refused:

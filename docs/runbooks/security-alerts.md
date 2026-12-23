@@ -90,12 +90,14 @@ What to expect:
 - **Public CI still prints counts only** (#1428). The names are in the message to `claude-cto`. `--dry-run` prints
   them too, so do not paste its output into a public place.
 - **A finding gets one task while it stays on `main`.** When the task ends, the watch reads `main` again
-  at once. If the finding is still there, `claude-cto` gets one message and decides. A finding that appears while
-  a task runs is sent to that task. If the task ends without fixing it, it gets its own task.
+  at once. If the finding is still there, `claude-cto` gets one message and decides. When a finding appears while a
+  task runs, `claude-cto` gets the details and the task is told to ask for them. If the task ends without fixing it,
+  the finding gets its own task. An ID that OSV adds later does not make a finding new.
 - **A finding that left `main` and comes back** counts as new.
 - **The watch runs only after the reconcile sweep of the same service succeeded.** If the sweep fails, fix it first.
 - **Accepted advisories** in `.trivyignore`, `pip-audit-ignore.yaml` or `npm-audit-ignore.yaml` on `main` open nothing.
-- **A refused start** (no capacity) is retried every tick under the same task ID.
+- **A refused start** (no capacity) is retried every tick under the same task ID. `claude-cto` gets the first reason.
+- **A fix pull request that closes without a merge** is no longer named on the issue and the waiting pull requests.
 - **An unreadable repository or feed** is an error in the journal, never a clean result. After an hour `claude-cto`
   gets a message.
 

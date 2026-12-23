@@ -40,7 +40,7 @@ class World:
         self.lock(domutils="3.2.2", pypdf="7.4.0")
         self.pulls = [self.pull(7, "claude/lesson")]
         self.issues, self.calls, self.osv_up, self.dispatch_reply = [], [], True, (0, "started")
-        self.refused_sha, self.issue_refused = "", False
+        self.refused_sha, self.issue_refused, self.during_scan = "", False, None
         self.state_dir, self.tasks = tmp_path / "watch", tmp_path / "tasks"
         self.state_dir.mkdir()
         self.tasks.mkdir()
@@ -73,6 +73,8 @@ class World:
     def fetch(self, url, body, _timeout):
         if not self.osv_up:
             raise advisory_match.FeedReadError("timeout")
+        if self.during_scan:
+            self.during_scan = self.during_scan()
         if url == advisory_match.OSV_QUERYBATCH_URL:
             found = [RECORDED[q["package"]["ecosystem"], q["package"]["name"]] for q in json.loads(body)["queries"]]
             return json.dumps({"results": [{"vulns": [{"id": row["id"]}]} for row in found]}).encode()
@@ -153,7 +155,11 @@ def test_finding_during_a_running_task_goes_to_that_task_and_is_not_lost(world):
     world.lock(domutils="3.2.2", pypdf="6.21.4")
     late = world.tick(31)
     assert "dispatch" not in late
-    assert [argv[argv.index("--recipient") + 1] for argv, _ in late["channel"]] == ["claude-cto", "advisory-fix-kube-dojo-12-1"]
+    (to_owner, details), (to_task, pointer) = late["channel"]
+    assert (to_owner[to_owner.index("--recipient") + 1], to_task[to_task.index("--recipient") + 1]) == (
+        "claude-cto", "advisory-fix-kube-dojo-12-1")
+    assert "pypdf 6.21.4 (fixed in 7.2.0)" in details
+    assert "pypdf" not in pointer and "GHSA" not in pointer and "Ask claude-cto" in pointer
     world.end_task("advisory-fix-kube-dojo-12-1")
     started = world.tick(62)["dispatch"]
     assert len(started) == 1
@@ -174,6 +180,66 @@ def test_fix_merged_between_two_scans_alerts_nobody_and_starts_nothing(world):
     assert world.result == "findings=0"
 
 
+def test_task_that_ends_during_a_scan_is_judged_by_the_next_one(world):
+    """Defect class: a message or task for a finding that was fixed while main was being read."""
+    world.tick(0)
+    world.lock(domutils="3.2.2", pypdf="6.21.4")
+
+    def merge_and_end():
+        world.lock(domutils="4.1.2", pypdf="7.4.0")
+        world.end_task("advisory-fix-kube-dojo-12-1")
+
+    world.during_scan = merge_and_end
+    assert world.tick(31) == {}
+    assert set(world.tick(36)) == {"commit-status"}
+    assert world.result == "findings=0"
+
+
+def test_tick_stopped_after_the_start_reads_main_before_it_retries(world, monkeypatch):
+    """Defect class: an interrupted start is retried with findings that the task has fixed since."""
+    run = world.run
+
+    def stop_after_start(argv, stdin):
+        result = run(argv, stdin)
+        if "--task-id" in argv:
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(world, "run", stop_after_start)
+    with pytest.raises(KeyboardInterrupt):
+        world.tick(0)
+    monkeypatch.setattr(world, "run", run)
+    world.lock(domutils="4.1.2", pypdf="7.4.0")
+    assert world.tick(5) == {}
+    assert world.result == "findings=0"
+
+
+def test_alias_added_later_does_not_make_the_finding_new(world, monkeypatch):
+    """Defect class: OSV adds a CVE to a published advisory and the same finding gets a second task."""
+    row = RECORDED["npm", "domutils"]
+    monkeypatch.setitem(RECORDED, ("npm", "domutils"), {**row, "aliases": []})
+    world.tick(0)
+    world.end_task("advisory-fix-kube-dojo-12-1")
+    world.tick(5)
+    monkeypatch.setitem(RECORDED, ("npm", "domutils"), row)
+    renamed = world.tick(36)
+    assert set(renamed) == {"channel"}  # only claude-cto, with the CVE
+    assert "CVE-2026-145165" in renamed["channel"][0][1]
+    assert world.result == "findings=1"
+
+
+def test_closed_fix_pull_request_is_no_longer_named(world):
+    """Defect class: workers wait for a pull request that was closed without a merge."""
+    world.tick(0)
+    world.pulls.append(world.pull(15, "codex/advisory-fix-kube-dojo-12-1"))
+    assert "wait for PR #15" in world.tick(5)["commit-status"][0][0][-1]
+    world.pulls.pop()
+    assert world.tick(10) == {}  # it may be merged: the next tick reads main
+    after = world.tick(15)
+    assert advisory_watch.WAIT_LINE in after["issue-edit"][0][1]
+    assert after["commit-status"][0][0][-1] == "Security fix for main: issue #12. Do not analyse it here."
+
+
 def test_later_finding_never_points_to_the_issue_of_an_earlier_one(world):
     """Defect class: the numbers of a finished fix reach pull requests that wait for the next one."""
     world.tick(0)
@@ -182,7 +248,9 @@ def test_later_finding_never_points_to_the_issue_of_an_earlier_one(world):
     world.issues.clear()
     world.lock(domutils="4.1.2", pypdf="6.21.4")
     world.issue_refused = True
-    assert set(world.tick(62)) == {"issue-create"}
+    refused = world.tick(62)
+    assert set(refused) == {"channel", "issue-create"}  # claude-cto knows of it even while no issue can be opened
+    assert "pypdf 6.21.4" in refused["channel"][0][1]
     assert world.result.startswith("error: issue-create failed")
 
 
