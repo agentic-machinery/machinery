@@ -1496,10 +1496,16 @@ def test_a_reply_that_names_a_field_twice_is_no_answer(monkeypatch):
     hands = SshHands.__new__(SshHands)
     hands.server, hands.timeout_s, hands.reply_max_bytes, hands.alive_count_max = SERVER, 1.0, 4096, 1
     monkeypatch.setattr(hands, "argv", lambda *_a, **_k: [])
-    monkeypatch.setattr("lu_machinery.dispatcher.hands_ssh._run", lambda *_: (
-        0, b'{"ok": true, "load_per_cpu": 9.0, "load_per_cpu": 0.1}\n', True))
-    with pytest.raises(pl.HandsReplyLost):
-        hands.hello()
+    reply = json.dumps(dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
+                            boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
+                            ops_slice_memory_bytes=0, runner_slice_memory_bytes=0, load_per_cpu=0.1))
+    for line in (reply, reply.replace('"load_per_cpu"', '"load_per_cpu": 9.0, "load_per_cpu"')):
+        monkeypatch.setattr("lu_machinery.dispatcher.hands_ssh._run", lambda *_, line=line: (0, f"{line}\n".encode(), True))
+        if line == reply:
+            assert hands.hello()["load_per_cpu"] == 0.1
+        else:
+            with pytest.raises(pl.HandsReplyLost):
+                hands.hello()
 
 
 def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

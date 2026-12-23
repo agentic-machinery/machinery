@@ -1,5 +1,6 @@
 """Read-only placement through the dispatch command and its supervisor."""
 
+import contextlib
 import io
 import ipaddress
 import json
@@ -25,7 +26,19 @@ from lu_machinery.agent_runtime import codex_accounts
 from lu_machinery.common.task_scratch import TaskScratchError
 from lu_machinery.config_layer.loader import CONFIG_DIR_ENV, clear_runtime_cache
 from lu_machinery.dispatcher import admission as dispatcher_admission
-from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, queue, store, worker, write_boundary
+from lu_machinery.dispatcher import (
+    cli,
+    environment,
+    git,
+    hands_serve,
+    headroom,
+    host_admission,
+    placement,
+    queue,
+    store,
+    worker,
+    write_boundary,
+)
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.ops import verify_run
@@ -821,7 +834,7 @@ def test_peer_dry_run_resolves_settings_from_the_selected_source(world, source):
 
     assert code == 0, output.err
     assert json.loads(output.out)["placement"]["server"] == PEER
-    assert world.hands.hello_calls == 2 and not world.hands.audit  # planned on one reading, confirmed on another
+    assert world.hands.hello_calls == 1 and not world.hands.audit
     assert store.read(TASK, missing_ok=True) is None
 
 
@@ -1993,25 +2006,55 @@ def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(worl
     assert runtime_router._routing_admission(record, write=False, refusal=None)["state"] == "forced"
 
 
-def test_a_peer_that_gets_busy_during_its_commit_check_gets_no_start(world, monkeypatch):
-    """Defect class: the commit check outlasts the load reading, so a start is reserved on an old one (#2798)."""
+@pytest.mark.parametrize("report", [3.0, None, "lost", "slow lock"])
+def test_a_peers_load_is_judged_right_before_the_start_is_reserved(world, monkeypatch, report):
+    """Defect class: the checks outlast the load reading, so a start is reserved on an old one or is dropped (#2798)."""
+    world.enable(weight="normal")
+    monkeypatch.setattr(worker, "reconcile_placement", lambda *_: None)
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    monkeypatch.setenv(dispatch_admission.ENV_MAX_LOAD_PER_CPU, "1.0")
+    hello, lock = world.hands.hello, host_admission._capacity_lock
+
+    def last_hello():
+        if report == "lost":
+            raise placement.HandsReplyLost("hello")
+        return {**hello(), "load_per_cpu": 0.1 if report == "slow lock" else report}
+
+    @contextlib.contextmanager
+    def slow_lock(placed):
+        with lock(placed) as pool, monkeypatch.context() as later:
+            now = time.monotonic()
+            later.setattr(host_admission.time, "monotonic", lambda: now + 31.0)
+            yield pool
+
+    def last_check(*_args, **_kwargs):  # the last check before the start is reserved
+        monkeypatch.setattr(world.hands, "hello", last_hello)
+        if report == "slow lock":
+            monkeypatch.setattr(host_admission, "_capacity_lock", slow_lock)
+
+    monkeypatch.setattr(headroom, "check_runtime", last_check)
+    code, output = world.dispatch("--server", PEER, initialize_process=True)
+    assert code == 0 and "queued at position 1" in output.err, output.err
+    assert queue.tickets()[0]["limits"] == ["load_above_aim" if report == 3.0 else "load_unknown"]
+    assert store.read(TASK, missing_ok=True) is None and world.index.count(PEER) == 0
+
+
+@pytest.mark.parametrize(("planned", "last"), [(3.0, 0.1), (0.1, 3.0)])
+def test_an_override_used_at_either_reading_is_recorded(world, monkeypatch, planned, last):
+    """Defect class: the peer's load changes between the readings, and the record forgets the override (#2798)."""
     world.enable(weight="normal")
     monkeypatch.setattr(worker, "reconcile_placement", lambda *_: None)
     monkeypatch.setenv(dispatch_admission.ENV_MAX_LOAD_PER_CPU, "1.0")
-    for load, refused in ((3.0, "load_above_aim"), (None, "load_unknown")):
-        def slow_check(*_args, load=load):
-            world.hands.capabilities = {"load_per_cpu": load}
-
-        monkeypatch.setattr(world.hands, "can_run", slow_check)
-        world.hands.capabilities = {}
-        plan = json.loads(world.dispatch("--dry-run")[1].out)["placement"]
-        assert (plan["server"], plan["refused"]) == (placement.MAIN, {PEER: refused})
-        world.hands.capabilities = {}
-        code, output = world.dispatch("--server", PEER, "--no-queue")
-        assert code == 2 and f"{PEER}: {refused}" in output.err
-        world.hands.capabilities = {}
-        plan = json.loads(world.dispatch("--dry-run", "--force-admission", "urgent repair")[1].out)["placement"]
-        assert (plan["server"], plan["overridden"]) == (PEER, refused)
+    world.hands.capabilities = {"load_per_cpu": planned}
+    monkeypatch.setattr(headroom, "check_runtime",
+                        lambda *_a, **_k: world.hands.capabilities.update(load_per_cpu=last))
+    code, output = world.dispatch("--force-admission", "urgent repair")
+    assert code == 0, output.err
+    record = store.read(TASK)
+    assert (record["server"], record["placement"]["overridden"], record["admission"]["forced"]) == (
+        PEER, "load_above_aim", True)
 
 
 def test_dispatches_that_read_the_same_free_memory_cannot_all_take_it(world, monkeypatch):
@@ -2023,7 +2066,7 @@ def test_dispatches_that_read_the_same_free_memory_cannot_all_take_it(world, mon
 
     def racing_hello():
         reply = read()
-        if not world.index.count(PEER):  # the reading this start plans on, not the one after its commit check
+        if not world.index.count(PEER):  # the reading this start plans on, not its last one
             open_charge(world, "racing-task")
         return reply
 

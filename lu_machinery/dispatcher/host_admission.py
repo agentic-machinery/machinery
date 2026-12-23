@@ -438,21 +438,15 @@ def plan_placement(
 
 def confirm_placement(
     decision: placement.Decision, *, config: placement.PlacementConfiguration, server: str | None, origin: str,
-    head: str, mode: str, push_gate: Mapping[str, str] | None = None, branch: str | None = None, forced: bool = False,
+    head: str, mode: str, push_gate: Mapping[str, str] | None = None, branch: str | None = None,
 ) -> placement.Decision:
     """Ask the chosen peer to check this exact commit with its own import code, before anything is reserved (#3162).
 
     ``hello`` cannot answer this: the review environment and the site packages depend on the start commit. A peer
     that refuses, or does not answer, leaves automatic work on main with the reason; an explicit peer is refused.
-    The check can take longer than a snapshot is valid, so the peer's load is read again after it (#2798).
     """
-    hands = config.hands(decision.server)
     try:
-        reason = hands.can_run(origin, head, mode, push_gate, branch)
-        if reason is None:
-            reason = placement.load_refusal(config.snapshot(hands), legacy.load_thresholds().max_load_per_cpu)
-            if forced:
-                return replace(decision, overridden=reason)
+        reason = config.hands(decision.server).can_run(origin, head, mode, push_gate, branch)
     except placement.HandsRefused as exc:
         reason = exc.code
     except (placement.HandsUnreachable, placement.HandsReplyLost):
@@ -464,6 +458,15 @@ def confirm_placement(
     return placement.Decision(
         placement.MAIN, "main fallback", {name: score for name, score in decision.scores.items() if name != decision.server},
         {**decision.refused, decision.server: reason})
+
+
+def _peer_now(config: placement.PlacementConfiguration, server: str) -> placement.Snapshot:
+    """The peer's own report right before a start is reserved. One that cannot be read says nothing about its load."""
+    asked_at = time.monotonic()
+    try:
+        return config.snapshot(config.hands(server))
+    except (placement.PlacementError, placement.HandsRefused, placement.HandsUnreachable, placement.HandsReplyLost):
+        return placement.Snapshot(server, asked_at, False, 0)
 
 
 def _runs_on(agent: str, model: str | None, account: str | None) -> tuple[str, str | None]:
@@ -1230,7 +1233,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 @contextlib.contextmanager
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
-            placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
+            placement_decision=None, placement_config=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
             gate=None, on_published=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
@@ -1246,6 +1249,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     back as that failed, pid-less launch holding this lease (C-6991). Otherwise only the turn's settlement does. ``linkage`` (the parent fields of a task dispatched from inside another run) is in the hold
     before anything spawns. ``gate`` (``queue.Submission.publishing``) is held, outermost, only while the hold is
     decided and published. ``on_published`` gets the hold right after that, before anything else can wait (#3320).
+    With ``placement_config`` the chosen peer's load is read again here (#2798): the checks since the placement can take
+    longer than its reading is valid. A peer above the aim, or without a usable reading, gets no start without a reason.
     """
     from lu_machinery.orchestration import task_record_store
 
@@ -1261,11 +1266,22 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         if orchestrator is not None:
             turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s,
                                     prompt=spec.prompt_file.read_bytes() if spec is not None else b"")
+        peer = None
+        if placed and placement_config is not None:  # outside the lock: this asks another server
+            peer = _peer_now(placement_config, placement_decision.server)
+            over_aim = placement.load_refusal(peer, legacy.load_thresholds().max_load_per_cpu)
+            if over_aim is not None and force_reason is None:
+                raise placement.PlacementError("placement_server_ineligible", f"{placement_decision.server}: {over_aim}")
+            placement_decision = replace(placement_decision, overridden=placement_decision.overridden or over_aim)
         refusal = None
         locked = None
         locked_eval = None
         try:
             with gate or contextlib.nullcontext(), _capacity_lock(placed) as capacity_pool:
+                if (peer is not None and force_reason is None
+                        and time.monotonic() - peer.taken_at > placement_config.settings.snapshot_max_age_s):
+                    # The lock was busy for longer than the reading is valid.
+                    raise placement.PlacementError("placement_server_ineligible", f"{peer.server}: load_unknown")
                 sampled_ns = time.monotonic_ns()
                 is_review = bool(review) and mode == "read-only" and orchestrator is None
                 check_turn_child_cap(

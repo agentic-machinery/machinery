@@ -233,7 +233,7 @@ def test_a_full_peer_queues_the_start_it_was_pinned_to(waiting):
     """Defect class: only main's own refusals wait, so a start pinned to a full server is still dropped."""
     full = placement.PlacementError("placement_server_ineligible", "peer: does_not_fit")
     assert isinstance(_submit("pinned", "--server", "peer", refusal=full), queue.Queued)
-    for code in ("hello_mismatch", "pressure_unknown", "load_unknown"):  # its state is unknown, which is not full
+    for code in ("hello_mismatch", "pressure_unknown"):  # its state is unknown, which is not full
         with pytest.raises(placement.PlacementError):
             _submit("broken", "--server", "peer", brief=b"other",
                     refusal=placement.PlacementError("placement_server_ineligible", f"peer: {code}"))
@@ -249,10 +249,16 @@ def test_a_start_waits_while_both_servers_are_above_the_load_aim(waiting, monkey
     held = queue._held(pinned)
     assert (held["limits"], held["waits_for"], held["holds_back"]) == (["load_unknown"], ["load_above_aim"], True)
     queue.cancel("pinned")
-    # Also when the peer passed the aim only while it checked the commit: that says nothing against the commit.
-    ticket = _submit("job", refusal=_refusal("load"), decision=_placed("peer"),
-                     confirmed=_placed("main", peer="load_above_aim")).ticket
-    assert (ticket["servers"], ticket["unfit"]) == (["main", "peer"], {})
+
+    def no_reading():
+        raise unknown
+
+    with pytest.raises(placement.PlacementError):  # the placement of a new start: nothing says that it could ever run
+        _submit("pinned", "--server", "peer", brief=b"other", early=no_reading)
+    assert _submit("late", brief=b"late", refusal=unknown, decision=_placed("peer")).ticket["limits"] == ["load_unknown"]
+    queue.cancel("late")
+    ticket = _submit("job", refusal=_refusal("load"), decision=_placed("main", peer="load_above_aim")).ticket
+    assert ticket["servers"] == ["main", "peer"]
     assert isinstance(_retry(monkeypatch, ticket, decision=_placed("peer")), queue.Submission)
     assert store.read("job")["run_nonce"] == ticket["run_nonce"]
 

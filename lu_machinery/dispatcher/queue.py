@@ -535,7 +535,7 @@ class Submission:
         if decision is not None and self.asked != placement.MAIN and (
                 code := decision.refused.get(self.asked)) not in _NO_ANSWER:
             unfit.pop(self.asked, None)
-            if code is not None and code not in _PEER_FOR_NOW:  # its load says nothing about the commit
+            if code is not None:
                 unfit[self.asked] = head
         self.request["unfit"] = unfit
         self._can_use(decision)
@@ -600,10 +600,13 @@ class Submission:
         if self.ticket is not None and hold is not None and store.worktree_may_exist(
                 (_own_record(self.ticket) or {}).get("worktree_path")):
             return False  # it left a tree: the ordinary refusal ends that record, which then answers for the start
-        full = _host_full(exc)
-        if self.ticket is None and (self.request is None or self.at_once or not full):
-            return False
         limits = _limits(exc) or [str(reason or bucket)]
+        # Its peer no longer says its load. A start that waits already, or whose placement found that peer below the
+        # aim, waits for the next reading; a new one pinned to such a peer is refused.
+        load_unknown = limits == ["load_unknown"] and (self.ticket is not None or self.decides)
+        full = _host_full(exc)
+        if self.ticket is None and (self.request is None or self.at_once or not (full or load_unknown)):
+            return False
         before = cast("Ticket", self.ticket or self.request)
         known = set(before["waits_for"])
         # Only its turn put it in the queue, and now the subscription is closed or used up: refused, as a new start is.
@@ -620,9 +623,7 @@ class Submission:
         if _PACE in limits:
             meter = (getattr(exc, "admission_record", None) or {}).get("meter")
         # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
-        # A release pause, a busy admission lock or malformed settings end a try before it learns anything.
-        # So does a pinned peer that no longer says its load: the start waits on for the next reading.
-        load_unknown = limits == ["load_unknown"]
+        # A release pause, a busy admission lock, an unknown load or malformed settings end a try before it learns anything.
         learned_nothing = (load_unknown or reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
                            or _bad_settings(exc))
         holds_back = (full or (learned_nothing and bool(waits_for))) and _FREED_BY_JOBS.issuperset(waits_for)

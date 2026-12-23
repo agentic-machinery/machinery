@@ -99,13 +99,14 @@ dispatch that no longer fits is refused with `does_not_fit`.
 server: the one-minute load average per processor (packaged value `1.0`, one per processor
 thread). Main reads it for itself and for each peer, so set it on main only. A peer above it
 gets no new start (`load_above_aim`), and neither does one that does not report its load
-(`load_unknown`). Main reads the peer's load again after the peer checked the commit, just
-before it reserves the start. A start that already waits for one peer goes on waiting while that
-peer's load is unknown; a new one is refused. Automatic work then goes to main when main is below the aim, and otherwise
-[waits](#starts-that-wait-for-capacity) for whichever server falls below it first. Running work
-is never stopped. `--force-admission "<reason>"` lets one start pass the aim on either server;
-the reason is in the task record under `admission.force_reason`, with `admission.forced` true when
-the start needed it (`placement.overridden` names the peer's load refusal). The load counts everything on
+(`load_unknown`). Automatic work then goes to main when main is below the aim, and otherwise
+[waits](#starts-that-wait-for-capacity) for whichever server falls below it first. Main reads
+the peer's load once more right before it reserves the start, and a start that no longer fits
+waits in the queue. A start that waits for one peer goes on waiting while that peer's load is
+unknown; a new one pinned to such a peer is refused. Running work is never stopped.
+`--force-admission "<reason>"` lets one start pass the aim on either server; the reason is in
+the task record under `admission.force_reason`, with `admission.forced` true when the start
+needed it (`placement.overridden` names the peer's load refusal). The load counts everything on
 the server, CI jobs included. It follows a start with a delay, so several starts within a minute
 can still lift it above the aim.
 
