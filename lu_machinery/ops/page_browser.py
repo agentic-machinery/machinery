@@ -33,17 +33,19 @@ from lu_machinery.common.repo_root import machinery_path
 BROWSER_BIN_ENV = "LU_VERIFY_BROWSER_BIN"
 _SITE_SOCKET = "site.sock"
 _DEVTOOLS_SOCKET = "devtools.sock"
-_INSIDE = "/run/page"
-_HOME_INSIDE = "/run/browser-home"
-_RELAY_INSIDE = "/run/page-relay.py"
+_INSIDE = "/run/page"  # not-a-parameter: a mount point inside the namespace
+_HOME_INSIDE = "/run/browser-home"  # not-a-parameter: a mount point inside the namespace
+_RELAY_INSIDE = "/run/page-relay.py"  # not-a-parameter: a mount point inside the namespace
+_LOOPBACK = "127.0.0.1"  # not-a-parameter: the only interface the browser has
+_DEVTOOLS_PORTS = (9222, 9223)  # not-a-parameter: private to the namespace; the second if the site has the first
 _NAMESPACES = ("user", "net", "mnt", "pid", "ipc")
-_STOP_GRACE_S = 5.0
+_STOP_GRACE_S = 5.0  # not-a-parameter: bounds a wait for processes already killed
 _ANNOUNCEMENT = re.compile(rb"DevTools listening on ws://127\.0\.0\.1:\d+(/devtools/browser/\S+)")
 # Second layer only. The namespace is what keeps the browser on the site's port.
 _EGRESS_FLAGS = (
-    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1",
-    "--proxy-server=http://127.0.0.1:0",
-    "--proxy-bypass-list=127.0.0.1;localhost;[::1]",
+    f"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE {_LOOPBACK} , EXCLUDE localhost , EXCLUDE ::1",  # not-a-parameter: loopback names
+    f"--proxy-server=http://{_LOOPBACK}:0",
+    f"--proxy-bypass-list={_LOOPBACK};localhost;[::1]",  # not-a-parameter: loopback names
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-quic",
 )
@@ -63,7 +65,7 @@ def _refused(detail: str) -> PageBrowserError:
 
 def _browser_binary() -> Path:
     configured = os.environ.get(BROWSER_BIN_ENV, "").strip()
-    names = (configured,) if configured else ("google-chrome", "chromium", "chromium-browser", "/opt/google/chrome/chrome")
+    names = (configured,) if configured else ("google-chrome", "chromium", "chromium-browser")
     for name in names:
         if found := shutil.which(name):
             return Path(found).resolve()
@@ -116,7 +118,7 @@ def _ports(relay: subprocess.Popen[bytes], deadline: float, detail: str) -> list
         raise PageBrowserError("browser_startup_timeout", f"{detail} in time") from None
     if match is None:
         raise _refused(detail)
-    ports: list[int | None] = json_depth.loads(line, max_depth=4)
+    ports: list[int | None] = json_depth.loads(line, max_depth=4)  # not-a-parameter: our own relay's flat list
     return ports
 
 
@@ -141,7 +143,7 @@ class HostBrowser:
 
     def __init__(self, exchange: Path, port: int) -> None:
         self.exchange, self.port = exchange, port
-        self.devtools_port = 9222 if port != 9222 else 9223
+        self.devtools_port = next(own for own in _DEVTOOLS_PORTS if own != port)
         self.holder: subprocess.Popen[bytes] | None = None
         self.browser: subprocess.Popen[bytes] | None = None
         self.init: int | None = None
@@ -168,7 +170,8 @@ class HostBrowser:
                 argv += ["--symlink", os.readlink(path), str(path)]
             elif path.is_dir():
                 argv += ["--ro-bind", str(path), str(path)]
-        argv += ["--ro-bind-try", "/etc/fonts", "/etc/fonts", "--proc", "/proc", "--tmpfs", _HOME_INSIDE]
+        argv += ["--ro-bind-try", "/etc/fonts", "/etc/fonts"]  # not-a-parameter: fontconfig's own path
+        argv += ["--proc", "/proc", "--tmpfs", _HOME_INSIDE]
         # Not ``--dev``: its devpts adds a second user namespace, and nobody outside can then join the others.
         for name in ("null", "zero", "full", "random", "urandom"):
             argv += ["--dev-bind", f"/dev/{name}", f"/dev/{name}"]
@@ -189,13 +192,13 @@ class HostBrowser:
                 devtools.listen(16)
                 site = f"unix:{_INSIDE}/{_SITE_SOCKET}"
                 self.holder = _relay(
-                    [f"tcp:127.0.0.1:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:127.0.0.1:{self.devtools_port}"],
+                    [f"tcp:{_LOOPBACK}:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:{_LOOPBACK}:{self.devtools_port}"],
                     [*argv, "--info-fd", str(info_write), "--"], _RELAY_INSIDE,
                     pass_fds=(info_write, devtools.fileno()), cwd="/")
             finally:
                 os.close(info_write)
             _ports(self.holder, deadline, "bubblewrap did not start the browser's namespace")
-            pid: int = json_depth.loads(info.read(), max_depth=4)["child-pid"]
+            pid: int = json_depth.loads(info.read(), max_depth=4)["child-pid"]  # not-a-parameter: bubblewrap's flat report
         self.init = os.pidfd_open(pid)
         # Checked after the pidfd is open, so a reused number is refused.
         if int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]) != self.holder.pid:
@@ -262,14 +265,14 @@ class PageBrowser:
     def start(self, deadline: float) -> str:
         """Start the browser and return its DevTools WebSocket URL on this side's loopback."""
         try:
-            self._scratch = tempfile.TemporaryDirectory(dir="/tmp", prefix="lu_vp_")
+            self._scratch = tempfile.TemporaryDirectory(dir="/tmp", prefix="lu_vp_")  # not-a-parameter: short, for the socket path limit
             exchange = Path(self._scratch.name)
             self._relay = _relay(
-                [f"unix:{exchange / _SITE_SOCKET}={self.site}", f"tcp:127.0.0.1:0=unix:{exchange / _DEVTOOLS_SOCKET}"],
+                [f"unix:{exchange / _SITE_SOCKET}={self.site}", f"tcp:{_LOOPBACK}:0=unix:{exchange / _DEVTOOLS_SOCKET}"],
                 [], str(machinery_path("ops/page_relay.py")))
             port = _ports(self._relay, deadline, "the page relay did not start")[1]
             self._host = HostBrowser(exchange, self.port)
-            return f"ws://127.0.0.1:{port}{self._host.start(deadline)}"
+            return f"ws://{_LOOPBACK}:{port}{self._host.start(deadline)}"
         except BaseException:
             self.stop()
             raise
