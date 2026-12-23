@@ -236,6 +236,17 @@ def classify(
     return CapabilityFailure(task_id, started, run, sha, digest, capability, model, family, authority)
 
 
+def classifiable(task_id: str, record: Mapping[str, Any], reply: str | None) -> bool:
+    """Whether the recording authority could classify this run, for some capability (:func:`classify`)."""
+    for capability in CAPABILITIES if reply is not None else ():
+        try:
+            classify(task_id, record, reply or "", capability=capability, authority=min(AUTHORITIES))
+        except CapabilityFailureRefused:
+            continue
+        return True
+    return False
+
+
 def build_comment(failure: CapabilityFailure) -> str:
     """The event's PR comment: a readable account, then the marker on its last line.
 

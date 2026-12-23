@@ -1275,7 +1275,9 @@ def test_unsettled_review_has_not_spent_its_round(monkeypatch, tmp_path, capsys,
     for run in (
         {"status": "running", "reply": ""},
         {"status": "cancelled", "reply": "", "result_sha256": None},
-        {"reply": blocked_reply()},  # still free to become the PR's one uncharged capability failure
+        # Still free to become the PR's one uncharged capability failure.
+        {"reply": blocked_reply(), "run_nonce": "last-run",
+         "result_sha256": hashlib.sha256(blocked_reply().encode()).hexdigest()},
     ):
         write_task(tasks, **last, **run)
         if run.get("status") == "cancelled":
@@ -1289,6 +1291,48 @@ def test_unsettled_review_has_not_spent_its_round(monkeypatch, tmp_path, capsys,
         write_task(tasks, **last, reply="VERDICT: REQUEST_CHANGES")
     assert recorder.main(grant) == 0
     assert json.loads(capsys.readouterr().out)["number"] == spent - 1
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+def test_a_blocked_review_that_names_no_missing_capability_has_spent_its_round(monkeypatch, tmp_path, capsys):
+    """Defect class: dispatch counts a reply that waits for CI, the grant does not, and the PR can get no round."""
+    from tests.review.record_support import BRANCH, REPOSITORY
+    from tests.review.test_capability_charge import blocked_reply
+
+    tasks, _, _ = _capped_pr(monkeypatch, tmp_path, REPOSITORY, 2)
+    reply = blocked_reply(missing=None, explanation="CI Gate is still pending.")
+    write_task(tasks, task_id="last", pr=42, worktree_base_sha="f" * 40, reply=reply, run_nonce="last-run",
+               result_sha256=hashlib.sha256(reply.encode()).hexdigest())
+    with pytest.raises(recorder.RecordError, match="REVIEW_BUDGET_EXHAUSTED"):
+        recorder.dispatch_budget_check(REPOSITORY, number=42, branch=BRANCH, head=SHA, task_root=tasks)
+    assert recorder.main(EXTENSION_ARGS) == 0
+    assert json.loads(capsys.readouterr().out)["comment"] == "posted"
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize(("minute", "granted"), [(0, False), (30, True)], ids=["before-exempt", "after-exempt"])
+def test_a_capability_failure_that_can_still_take_the_exemption_holds_the_grant(
+    monkeypatch, tmp_path, capsys, minute, granted,
+):
+    """Defect class: a grant beside a review that started before the exempt one; its report later frees a round."""
+    from tests.review.record_support import BRANCH, REPOSITORY
+    from tests.review.test_capability_charge import event, run
+
+    tasks, comments, _ = _capped_pr(monkeypatch, tmp_path, REPOSITORY, 1)
+    # The exempt run's head is charged by its rerun, so three heads are charged beside the exemption.
+    pending = run("pending", "c" * 40, f"2026-09-23T10:{minute:02}:00.000001+00:00")
+    exempt = run("exempt", "d" * 40, "2026-09-23T10:10:00.000001+00:00")
+    rerun = run("rerun", "d" * 40, "2026-09-23T10:20:00.000001+00:00", "VERDICT: REQUEST_CHANGES")
+    for item in (pending, exempt, rerun):
+        (tasks / f"{item.task_id}.json").write_text(json.dumps(item.record | {"review_branch": BRANCH}))
+        (tasks / f"{item.task_id}.result").write_text(item.reply)
+    comments.append(event(exempt))
+    assert recorder.main(EXTENSION_ARGS) == (0 if granted else 1)
+    assert ("REVIEW_EXTENSION_BELOW_CAP" in capsys.readouterr().out) is not granted
+    if not granted:  # its report does free a round
+        comments.append(event(pending))
+        assert recorder.dispatch_budget_check(
+            REPOSITORY, number=42, branch=BRANCH, head=SHA, task_root=tasks)["rounds_used"] == 2
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")

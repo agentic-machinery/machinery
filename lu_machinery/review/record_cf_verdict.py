@@ -3601,36 +3601,49 @@ def _charging(
     login: str,
     sha: str,
     pr_view: Mapping[str, Any] | None = None,
-    settled_only: bool = False,
 ) -> _Charging:
     """Heads other than ``sha`` charged or reserved by review runs on record, with their task ids.
-
-    ``settled_only`` leaves out runs that can still give their round back: an unfinished run, which may end
-    without a reply, and a ``BLOCKED`` without findings, which may still become the uncharged capability failure.
-    A published verdict counts through its comment.
 
     ``exemption`` is the lineage's one uncharged capability failure (``review_lineage.capability_exemption``)
     with its head and seat, read from the PR's capability-failure events. An unreadable task ledger or
     reply refuses: those heads cannot be counted.
     """
     # The lineage reader builds on this module, so it is imported only when a new head is counted.
-    from lu_machinery.review.capability_failure import run_started
-    from lu_machinery.review.review_lineage import (
-        TERMINAL_TASK_STATUSES,
-        capability_candidates_only,
-        capability_exemption,
-        dispatched_rounds,
-        lineage_runs,
-        provider_crash_recovery,
-    )
+    from lu_machinery.review.review_lineage import capability_exemption, lineage_runs
 
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
         runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records,
                             pr_view=pr_view)
-    if settled_only:
-        runs = [run for run in runs if str(run.record.get("status")) in TERMINAL_TASK_STATUSES]
-    key = capability_exemption(runs=runs, comments=comments, login=login)
+    return _charging_with(capability_exemption(runs=runs, comments=comments, login=login), runs, comments, login, sha)
+
+
+def settled_chargings(
+    *, task_root: Path, repository: str, number: int, branch: str, comments: Sequence[Mapping[str, Any]], login: str,
+) -> list[_Charging]:
+    """:func:`_charging` for each way the PR's reviews can still settle; a round is spent if all of them charge it.
+
+    An unfinished run may end without a reply, so it charges nothing here. The finished runs differ only in
+    which of them becomes the uncharged capability failure (``review_lineage.exemption_outcomes``).
+    """
+    from lu_machinery.review.review_lineage import TERMINAL_TASK_STATUSES, exemption_outcomes, lineage_runs
+
+    with task_archive_lock(task_root):
+        records = _budget_review_records(task_root, repository)
+        runs = [run for run in lineage_runs(task_root, repository=repository, number=number, branch=branch,
+                                            records=records)
+                if str(run.record.get("status")) in TERMINAL_TASK_STATUSES]
+    return [_charging_with(key, runs, comments, login, "")
+            for key in exemption_outcomes(runs=runs, comments=comments, login=login)]
+
+
+def _charging_with(
+    key: tuple[str, str] | None, runs: Sequence[ReviewRun], comments: Sequence[Mapping[str, Any]], login: str, sha: str,
+) -> _Charging:
+    """What ``runs`` charge when ``key``, a run's task and start, is the uncharged capability failure."""
+    from lu_machinery.review.capability_failure import run_started
+    from lu_machinery.review.review_lineage import dispatched_rounds, provider_crash_recovery
+
     exemption = None
     if key is not None:
         run = next(run for run in runs if (run.task_id, run_started(run.record)) == key)
@@ -3646,9 +3659,7 @@ def _charging(
             # model's failed run keeps its seat for the replacement.
             "second_review": is_second_review_only(run.record.get("model")),
         }
-    if settled_only and key is None:
-        runs = [run for run in runs if not capability_candidates_only([run], str(run.record.get("worktree_base_sha")))]
-    rounds = dispatched_rounds(runs=runs, comments=comments, login=login, exclude_head=sha)
+    rounds = dispatched_rounds(runs=runs, comments=comments, login=login, exclude_head=sha, exempt=key)
     return _Charging(rounds, exemption, provider_crash_recovery(runs, comments, login))
 
 

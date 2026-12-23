@@ -121,24 +121,25 @@ def _require_cap(
         )
     # Decide whether a new head could open a charged round. Include the current head in
     # the history so the CTO can extend the cap as soon as the last round has been spent.
-    # A review that can still give its round back has not spent it.
-    history = recorder._charging(
-        task_root=task_root, repository=repository, number=pr, branch=branch, comments=comments, login=login, sha="",
-        settled_only=True,
-    )
+    # A review that can still give its round back has not spent it, so every way they can settle must reach the cap.
     prove = recorder._clean_merge_descent_prover(review_root, sha, fetch=False)
-    try:
-        recorder.require_review_round_within_budget(
-            comments, "", login, budget=budget, pr=pr,
-            prove_merge_only=lambda anchor, candidate: prove(anchor, candidate) if candidate else None,
-            approval_context=partial(recorder.head_approval_context, review_root, repository=repository, fetch=False),
-            repair_heads=repair_heads(recorder._repair_receipts(task_root), repository=repository, number=pr, branch=branch),
-            dispatched_heads=lambda: frozenset(history.rounds),
-            exemption=lambda: history.exemption,
-        )
-    except recorder.ReviewBudgetExhausted:
-        return
-    raise recorder.RecordError(f"REVIEW_EXTENSION_BELOW_CAP: PR #{pr} has an unspent or unfinished round in its {budget}-round budget")
+    for history in recorder.settled_chargings(
+        task_root=task_root, repository=repository, number=pr, branch=branch, comments=comments, login=login,
+    ):
+        try:
+            recorder.require_review_round_within_budget(
+                comments, "", login, budget=budget, pr=pr,
+                prove_merge_only=lambda anchor, candidate: prove(anchor, candidate) if candidate else None,
+                approval_context=partial(recorder.head_approval_context, review_root, repository=repository, fetch=False),
+                repair_heads=repair_heads(
+                    recorder._repair_receipts(task_root), repository=repository, number=pr, branch=branch),
+                dispatched_heads=partial(frozenset, history.rounds),
+                exemption=lambda history=history: history.exemption,
+            )
+        except recorder.ReviewBudgetExhausted:
+            continue
+        raise recorder.RecordError(
+            f"REVIEW_EXTENSION_BELOW_CAP: PR #{pr} has an unspent or unfinished round in its {budget}-round budget")
 
 
 @publication_boundary(recorder.RecordError)
