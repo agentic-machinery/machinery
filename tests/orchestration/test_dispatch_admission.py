@@ -6,6 +6,7 @@ probe, never from allocating memory or generating load.
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import math
@@ -1587,7 +1588,7 @@ def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monke
         path = folder / "admission_limits.json"
         path.write_text(text, encoding="utf-8")
         path.chmod(0o644)
-        return path, {"LU_CONFIG_DIR": str(folder)}
+        return path, {"LU_CONFIG_DIR": str(folder), "LU_STATE_ROOT": os.environ["LU_STATE_ROOT"]}
 
     path, env = override("settings", '{"admission": {"max_load_per_cpu": 0.5}}')
     assert adm.config_defaults(env).max_load_per_cpu == 0.5
@@ -1606,16 +1607,37 @@ def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monke
         adm.config_defaults(other_env)
 
 
-def test_limits_need_no_state_directory(monkeypatch):
+def test_limits_need_no_state_directory(tmp_path):
     """Defect class: a caller without a usable state root loses valid limits with the place to keep them."""
-    from lu_machinery import state_paths
-    from lu_machinery.common.repo_root import StateRootError
+    for environ in ({}, {"LU_STATE_ROOT": str(tmp_path / "missing")}):
+        assert adm.config_defaults(environ).max_load_per_cpu == 1.0
 
-    def refuse(*_parts: str) -> Path:
-        raise StateRootError("no state root")
 
-    monkeypatch.setattr(state_paths, "batch_state_path", refuse)
-    assert adm.config_defaults({}).max_load_per_cpu == 1.0
+def test_a_rejected_settings_alert_survives_a_kill_a_failure_and_a_race(tmp_path, monkeypatch):
+    """Defect class: an interrupted post silences the alert for good, or a failing one delays every admission."""
+    marker, posts, errors = tmp_path / "limits.rejected", [], [KeyboardInterrupt(), RuntimeError("down")]
+
+    def post(body: str, _key: str) -> None:
+        posts.append(body)
+        if errors:
+            raise errors.pop(0)
+
+    monkeypatch.setattr(adm, "post_disk_alert", post)
+    with pytest.raises(KeyboardInterrupt):
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    with marker.open("rb") as other:  # another admission is alerting
+        fcntl.flock(other, fcntl.LOCK_EX)
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    assert len(posts) == 1
+    for _ in range(2):
+        adm.alert_rejected_settings(marker, b"bad", "one")  # fails once, then waits for the retry time
+    assert len(posts) == 2
+    monkeypatch.setattr(adm, "DISK_ALERT_RETRY_S", 0.0)
+    for _ in range(2):
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    assert len(posts) == 3
+    adm.alert_rejected_settings(marker, b"worse", "two")  # another rejected version
+    assert len(posts) == 4
 
 
 @pytest.mark.parametrize("mode", ["read-only", "research"])
