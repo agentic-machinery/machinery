@@ -2038,6 +2038,10 @@ class PlacementRun:
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
             raise PlacementImportRefused("seal_invalid", "exit_status")
         memory = _parse_seal_memory(seal)
+        tasks = seal.get("tasks")  # absent or null: an older peer, or a cgroup that could not be read
+        if tasks is not None and not (isinstance(tasks, dict) and set(tasks) == {"limit", "peak", "refused"} and all(
+                value is None or _number(value, integer=True) for value in tasks.values())):
+            raise PlacementImportRefused("seal_invalid", "tasks")
         for name, entry in sorted(files.items()):
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         capture = (_load_json((staged / AUDIT_BLOB).read_bytes(), "change_audit_invalid")
@@ -2054,7 +2058,7 @@ class PlacementRun:
             os.replace(staged, verified)
             _fsync_dir(self.import_root)
             current["launches"][str(n)].update(
-                state="imported", exit_status=exit_status, boundary=boundary, memory=memory,
+                state="imported", exit_status=exit_status, boundary=boundary, memory=memory, tasks=tasks,
                 change_capture=capture,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items()
@@ -2568,6 +2572,7 @@ class FakeProvider:
     linger: bool = False  # delivered, then keeps running until stopped
     hold_cgroup: bool = False  # a double-forked child keeps the cgroup until ``release_cgroup``
     memory: Mapping[str, Any] | None = None  # optional seal memory evidence; None simulates an older peer seal
+    tasks: Mapping[str, Any] | None = None  # the same for the seal's task counts
 
 
 @dataclass
@@ -2667,6 +2672,8 @@ class InProcessHands:
         }
         if unit.provider.memory is not None:
             payload["memory"] = dict(unit.provider.memory)
+        if unit.provider.tasks is not None:
+            payload["tasks"] = dict(unit.provider.tasks)
         unit.seal = json.dumps(payload).encode()
 
     def _finish(self, unit: _Unit, service_result: str) -> None:

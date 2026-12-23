@@ -2888,6 +2888,27 @@ def _read_own_cgroup_memory_stats() -> dict[str, int | None] | None:
     return dispatch_isolation.read_cgroup_memory_stats(cg_dir)
 
 
+def _read_own_cgroup_task_stats() -> dict[str, int | None] | None:
+    from lu_machinery.orchestration import dispatch_isolation
+
+    cg_dir = dispatch_isolation.own_cgroup_path()
+    return None if cg_dir is None else dispatch_isolation.read_cgroup_task_stats(cg_dir)
+
+
+def _record_tasks(record: dict, tasks: Mapping[str, int | None] | None) -> None:
+    """Record how many tasks (processes and threads) the worker's cgroup held at most, and name the limit it reached.
+
+    A worker at ``admission.worker_tasks_max`` got an error in its own command and went on, so its status stays.
+    """
+    if tasks is None:
+        return
+    record["worker_tasks"] = dict(tasks)
+    if tasks["refused"]:
+        record["worker_tasks_warning"] = (
+            f"worker_tasks_max: the worker reached its limit of {tasks['limit']} processes and threads; "
+            f"the kernel refused {tasks['refused']} new one(s)")
+
+
 def _apply_oom_attribution(
     record: dict,
     status: str,
@@ -3457,6 +3478,7 @@ def _project_placement(record: dict, outcome: dict) -> None:
                     record["worker_memory_peak_bytes"] = mem["memory_peak_bytes"]
                 if type(mem.get("memory_max_bytes")) is int:
                     record.setdefault("worker_memory_cap_bytes", mem["memory_max_bytes"])
+        _record_tasks(record, launch.get("tasks"))
         if "change_capture" in launch:
             record["audit_peer"] = launch["change_capture"]
         if boundary := launch.get("boundary"):
@@ -4617,6 +4639,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 spec.final_file.chmod(0o600)
                 if record.get("advisory_role") is not None:
                     _seal_advisory_result(record, spec.final_file)
+            if placed_run is None and record.get("launch_mode") == "scope":
+                _record_tasks(record, _read_own_cgroup_task_stats())
             if placed_run is None and start_refusal is None and not cancel_requested:
                 final_mem = _read_own_cgroup_memory_stats()
                 if final_mem is not None:

@@ -2652,6 +2652,33 @@ def test_peer_seal_without_memory_fields_imports_as_unknown_and_with_memory_impo
             finish(bad_world)
 
 
+@pytest.mark.parametrize(("tasks", "imported"), [
+    (None, True), ({"limit": 4096, "peak": 4096, "refused": 12}, True), ({"limit": 4096, "peak": None, "refused": 0}, True),
+    ({"limit": 4096, "peak": 90, "refused": -1}, False), ({"limit": 4096, "peak": 90}, False),
+])
+def test_a_peers_task_counts_are_imported_exactly_or_refused(tmp_path: Path, clock: FakeClock,
+                                                             settings: pl.PlacementSettings, tasks, imported) -> None:
+    """Defect class: a peer worker's reached task limit is lost on import, or a malformed count enters the record (#2798)."""
+    world = World(tmp_path, clock, settings, pl.FakeProvider(outputs(), tasks=tasks))
+    if not imported:
+        with pytest.raises(pl.PlacementImportRefused, match="seal_invalid"):
+            finish(world)
+        return
+    assert finish(world) == 0
+    assert world.record()["launches"]["1"]["tasks"] == tasks
+
+
+def test_the_task_record_names_the_task_limit_only_when_it_was_reached() -> None:
+    """Defect class: a worker whose own test ran into the limit shows no cause, or every worker shows a warning (#2798)."""
+    from lu_machinery.dispatcher import worker
+
+    record: dict = {}
+    worker._record_tasks(record, {"limit": 4096, "peak": 90, "refused": 0})
+    assert record == {"worker_tasks": {"limit": 4096, "peak": 90, "refused": 0}}
+    worker._record_tasks(record, {"limit": 4096, "peak": 4096, "refused": 12})
+    assert "limit of 4096" in record["worker_tasks_warning"] and "refused 12" in record["worker_tasks_warning"]
+
+
 def test_peer_memory_psi_unknown_stale_and_threshold_boundaries_keep_main_usable(
     settings: pl.PlacementSettings,
 ) -> None:
