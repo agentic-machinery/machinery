@@ -46,6 +46,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
+from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC
@@ -1610,6 +1611,19 @@ def _exchange(child, input, kept, deadline, timeout):
     return b"".join(errors)
 
 
+_REQUESTS_END: contextvars.ContextVar[float | None] = contextvars.ContextVar("github_requests_end", default=None)
+
+
+@contextmanager
+def time_limit(seconds: float) -> Iterator[None]:
+    """No GitHub request made inside outlives ``seconds`` from now; a later one times out unsent (#3379)."""
+    token = _REQUESTS_END.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _REQUESTS_END.reset(token)
+
+
 def _transport_process(command, *, input, env, cwd, timeout, limit=None, framed=False, **_kwargs):
     """Bound one CLI process and its descendants without polling or retrying.
 
@@ -1621,6 +1635,11 @@ def _transport_process(command, *, input, env, cwd, timeout, limit=None, framed=
     import signal
     import threading
 
+    if (ends := _REQUESTS_END.get()) is not None:
+        left = ends - time.monotonic()
+        timeout = left if timeout is None else min(timeout, left)
+        if timeout <= 0:
+            raise subprocess.TimeoutExpired("gh", 0)
     deadline = None if timeout is None else time.monotonic() + timeout
     with (
         _spool() as output,

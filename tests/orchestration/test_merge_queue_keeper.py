@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -286,6 +288,133 @@ def test_drafts_and_held_prs_cost_no_read_beyond_the_snapshot(tmp_path: Path) ->
     read.clear()
     keeper.run(fake, path, apply=True)
     assert set(read) == {42}  # reported once, then as cheap as the others
+
+
+class SlowGitHub(FakeGitHub):
+    """Many approved, green pull requests on a GitHub that takes ``seconds`` for each answer."""
+
+    def __init__(self, numbers: range, *, seconds: float = 0.0, drafts: range = range(0)) -> None:
+        super().__init__()
+        self.now, self.seconds, self.read = 0.0, seconds, []
+        self.ends = float("inf")
+        self.rows = {n: pr(number=n, id=f"PR_{n}", headRefOid=f"{n:040x}") for n in reversed(numbers)}
+        self.rows |= {n: pr(number=n, id=f"PR_{n}", isDraft=True) for n in reversed(drafts)}
+
+    def _answer(self, value: Any) -> Any:
+        self.now = min(self.now + self.seconds, self.ends)
+        if self.now == self.ends:
+            raise keeper.KeeperError("GitHub request timed out")
+        return value
+
+    @contextlib.contextmanager
+    def time_limit(self, seconds: float) -> Iterator[None]:
+        self.ends = self.now + seconds
+        try:
+            yield
+        finally:
+            self.ends = float("inf")
+
+    def snapshot(self, branches: set[str]) -> dict[str, Any]:
+        rows = [dict(row) for row in self.rows.values()]
+        return self._answer({"prs": rows, "queues": {"main": True}, "remaining": 5000, "cost": 1})
+
+    def comments(self, number: int) -> list[dict[str, Any]]:
+        if number not in self.read:
+            self.read.append(number)
+        return self._answer([recorded("APPROVED", "2026-09-23T12:00:00.000001+00:00", f"{number:040x}")])
+
+    def pr_file_rows(self, number: int) -> list[dict[str, Any]]:
+        return self._answer(super().pr_file_rows(number))
+
+    def checks(self, head: str) -> list[dict[str, Any]]:
+        return self._answer(checks(head))
+
+    def timeline(self, number: int) -> list[dict[str, Any]]:
+        return self._answer([])
+
+    def current(self, number: int) -> dict[str, Any]:
+        return self._answer({**self.rows[number], "state": "OPEN", "labels": []})
+
+    def enqueue(self, number: int, head: str) -> None:
+        self.rows[number]["isInMergeQueue"] = self._answer(True)
+
+    def pass_(self, path: Path) -> tuple[list[int], float]:
+        """The pull requests one ``--apply`` pass read, and how long it took."""
+        self.read, started = [], self.now
+        keeper.run(self, path, apply=True, clock=lambda: self.now)
+        return self.read, self.now - started
+
+
+def test_slow_github_ends_the_pass_in_time_and_the_next_one_goes_on(tmp_path: Path) -> None:
+    """Defect class: with many open PRs or slow answers a pass outlives its time limit and starts over (#3379)."""
+    fake = SlowGitHub(range(1, 41), seconds=2.0, drafts=range(41, 101))
+    path = tmp_path / "state.json"
+    # Since the last pass 1 left the queue and 3 came back into it. This pass has no time for 2 and 3.
+    old, left, back = "b" * 40, fake.rows[1]["headRefOid"], fake.rows[3]["headRefOid"]
+    fake.rows[3]["isInMergeQueue"] = True
+    path.write_text(json.dumps({
+        "queued": {"1": left, "3": old}, "observed": "2026-09-23T12:00:00+00:00", "approved": {"2": old},
+        "ejection_alerts": {f"3:{back}": "2026-09-23T11:00:00+00:00"},
+    }))
+
+    read, seconds = fake.pass_(path)
+    state = json.loads(path.read_text())
+    assert read.pop() == 1 and list(state["ejection_alerts"]) == [f"1:{left}"]  # an exit is reported at once
+    assert seconds <= 180 and read == list(range(40, 40 - len(read), -1)) and 3 < len(read) < 38
+    assert state["resume_at"] == read[-1] - 1 and set(state["queued"]) == {"3", *map(str, read)}
+    assert state["queued"]["3"] == back and state["approved"]["2"] == old
+
+    seen = list(read)
+    while len(seen) < 40:
+        read, seconds = fake.pass_(path)
+        assert seconds <= 180 and read[0] == seen[-1] - 1
+        seen += [number for number in read if number not in seen]
+    assert seen == list(range(40, 0, -1)) and all(fake.rows[n]["isInMergeQueue"] for n in range(2, 41))
+    fake.seconds = 0.0
+    assert len(fake.pass_(path)[0]) == 40 and "resume_at" not in json.loads(path.read_text())
+
+
+def test_partial_pass_prints_every_change_of_a_pull_request_it_read(tmp_path: Path) -> None:
+    """Defect class: the journal keeps an old line of a PR, so its return to that state is never printed (#3379)."""
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"queued": {}}))
+    held, ready, other = "#1 held: hold", "#1 remains queued", "#2 held: hold"
+    printed = [
+        keeper.quiet_for_journal(path, lines, full_pass=False)
+        for lines in ([held, other], [ready], [ready], [held], [other])
+    ]
+    assert printed == [[held, other], [ready], [], [held], []]
+
+
+@pytest.mark.parametrize("seconds", [2.0, 25.0])
+def test_apply_run_ends_within_three_minutes_and_keeps_its_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: float
+) -> None:
+    """Defect class: one PR with several slow answers, or the ownership check, outlives the run's time limit (#3379)."""
+    fake = SlowGitHub(range(1, 102), seconds=seconds)
+    pass_ = keeper.run
+    monkeypatch.setattr(keeper, "run", lambda *args, **kwargs: pass_(*args, **kwargs, clock=lambda: fake.now))
+    monkeypatch.setattr(keeper, "GitHub", lambda *_args: fake)
+    monkeypatch.setattr(keeper, "time_limit", fake.time_limit)
+    monkeypatch.setattr(keeper.pr_ownership, "keeper_tick", lambda: fake._answer(([], False)))
+    argv = ["--apply", "--repo", PRIVATE_REPO, "--repo-root", str(tmp_path), "--state-file", str(tmp_path / "state.json"),
+            "--lock-file", str(tmp_path / "lock")]
+
+    read: list[int] = []
+    for _ in range(3):
+        started, fake.read = fake.now, []
+        keeper.main(argv)
+        assert fake.now - started <= 180
+        read += fake.read
+    assert read == list(range(101, 101 - len(read), -1)) and len(read) >= 3  # each run went on where the last one ended
+
+
+def test_every_pull_request_is_read_when_a_pass_has_time_for_one(tmp_path: Path) -> None:
+    """Defect class: the next pass starts at another PR than the saved one when the list is not in order (#3379)."""
+    fake = SlowGitHub(range(1, 5), seconds=float(keeper.READ_SECONDS))
+    fake.rows = {number: fake.rows[number] for number in (3, 4, 2, 1)}
+    path = tmp_path / "state.json"
+    assert [fake.pass_(path)[0] for _ in range(5)] == [[3], [4], [3], [2], [1]]
 
 
 def test_queued_without_cf_at_head_is_revoked(tmp_path: Path) -> None:

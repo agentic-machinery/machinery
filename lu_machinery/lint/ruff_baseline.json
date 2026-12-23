@@ -7245,13 +7245,6 @@
     },
     {
       "path": "lu_machinery/orchestration/pr_ownership.py",
-      "code": "PLW2901",
-      "scope": "_with_head_commits",
-      "line_fingerprint": "58bd4fde870f915253449dc7d05a705b97d61031cc0436cc56096f45f8e5b530",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/pr_ownership.py",
       "code": "S101",
       "scope": "mark_keeper_repair",
       "line_fingerprint": "407130d031a6084d3be8dac8f5623b8c0abffc55c8c875e65e45cca91458ffcb",

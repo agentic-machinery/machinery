@@ -1944,6 +1944,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     with contextlib.ExitStack() as stack:
         if takeover_grant is not None:
             stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))
+        if submission is not None:
+            with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
+                stack.enter_context(submission.writer_held())
         if charges_round:
             # Keep the budget read and worker.start's attempt publication together across concurrent reviews.
             if args.pr is not None:
@@ -2295,6 +2298,9 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     if hasattr(args, "job_kind"):
         fields["job_kind"] = args.job_kind
         allowed.add("job_kind")
+    if getattr(args, "no_queue", False):  # absent unless given
+        fields["no_queue"] = True
+        allowed.add("no_queue")
     defaults = vars(build_parser().parse_args(["dispatch", "--agent", args.agent, "--model", args.model]))
     if (args.mode != "read-only" or not args.require_review_verdict or args.worktree not in (None, "")
             or args.review_mode not in (None, "cross_family") or not all((args.pr, args.repo, args.branch, args.pinned_head))
@@ -2366,7 +2372,11 @@ _MODEL_PAUSE_CODES = frozenset({
 _EXACT_VALUE_ERROR_CODES = frozenset({
     "REVIEW_BUDGET_EXHAUSTED",
     "UKRAINIAN_REVIEW_SEAT_REFUSED",
+    "start_already_queued",
+    "task_id_queued",
+    "task_id_relaunch_refused",
 })
+_ID_EXISTS = "task id already exists; choose a new task id"
 _HOLD_WAIT_RE = re.compile(r"\bfor ([0-9]+(?:\.[0-9]+)?)s more\b")
 _CADENCE_RETRY_RE = re.compile(r"\(retry in ([0-9]+(?:\.[0-9]+)?)s\)")
 _RATE_LIMIT_AGE_RE = re.compile(r"\brate_limited ([0-9]+)s ago\b")
@@ -2523,13 +2533,19 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
         lead = first_line.partition(":")[0].strip()
         if lead in _EXACT_VALUE_ERROR_CODES:
             return DispatchRefusal(lead)
+        if first_line == _ID_EXISTS:
+            return DispatchRefusal("task_id_exists")
     return None
 
 
 def main(
     argv=None, *, initialize_process: bool = False, refusal_out: list[DispatchRefusal] | None = None,
+    writer_run: str | None = None,
 ) -> int:
-    """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``)."""
+    """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``).
+
+    ``writer_run``: the relay names the run of the writer that asked for this review, which may wait for capacity.
+    """
     parser = build_parser()
     words = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(words)
@@ -2599,9 +2615,8 @@ def main(
             return _status_or_fail(args)
         if args.command == "dispatch":
             own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)
-            if turn_nonce or own_review:
-                vars(args).pop("no_queue", None)  # the host never queues a relayed start, so no relay carries the flag
             if turn_nonce:
+                vars(args).pop("no_queue", None)  # the host never queues a turn's relayed start: nothing to opt out of
                 return peer_relay.turn_dispatch(args, agy_broker)
             if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
@@ -2611,8 +2626,9 @@ def main(
 
             # Before admission: every later reader of the AGY binding gets this process's absolute path.
             pin_accounts_override(os.environ)
-            # A relayed or in-process caller gets the refusal at once and retries by its own rules.
-            submission = queue.submission(words) if refusal_out is None and initialize_process else None
+            # Any other in-process caller gets the refusal at once and retries by its own rules.
+            submission = (queue.submission(words, writer_run)
+                          if (refusal_out is None or writer_run is not None) and initialize_process else None)
             if submission is None:
                 return _dispatch(args)
             with submission.trying():
