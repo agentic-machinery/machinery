@@ -22,6 +22,7 @@ from lu_machinery.ci.deploy_paths import POLICY_REL
 from lu_machinery.ci.junit_results import parse_junit
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import machinery_path, product_root
+from lu_machinery.orchestration.fleet_repos import registered_repo
 
 SCHEMA = "component-shadow.v1"
 BASELINE = "2026-10-03T00:00:00Z..2026-10-06T11:14:28Z"
@@ -502,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--minimum-narrowed-cases", type=int, default=1,
                              help="positive minimum of narrowed red/injected cases, frozen before results (default: 1)")
         if command == "inventory":
-            sub.add_argument("--repository", default="learn-ukrainian/learn-ukrainian.github.io", help="GitHub owner/repo (default: project repository)")
+            sub.add_argument("--repository", default=registered_repo().github, help="GitHub owner/repo (default: %(default)s)")
             sub.add_argument("--created", default=BASELINE, help="inclusive API created range (default: plan baseline window)")
             sub.add_argument("--first-attempts", action="store_true", help="read attempt-1 run/jobs even after reruns (default: latest attempt; required for live census)")
         if command == "check":

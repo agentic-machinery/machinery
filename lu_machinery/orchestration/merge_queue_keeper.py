@@ -47,7 +47,13 @@ from lu_machinery.opsec.prepublish import (
     catalog as prepublish_catalog,
 )
 from lu_machinery.orchestration import pr_ownership
-from lu_machinery.orchestration.fleet_repos import ascii_repo_slug, parse_ascii_positive_int, same_repository
+from lu_machinery.orchestration.fleet_repos import (
+    ascii_repo_slug,
+    learn_ukrainian_slug,
+    parse_ascii_positive_int,
+    registered_repo,
+    same_repository,
+)
 from lu_machinery.orchestration.integration_sweep import (
     COMMENTS_UNAVAILABLE,
     NEEDS_COVERAGE,
@@ -4414,8 +4420,8 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--apply", action="store_true", help="Enqueue, revoke, comment, and persist state.")
     parser.add_argument(
         "--repo",
-        default=_DEFAULT_REPO,
-        help="GitHub owner/repository (default: project repository).",
+        default=registered_repo().github,
+        help="GitHub owner/repository (default: %(default)s).",
     )
     parser.add_argument(
         "--repo-root", type=Path, default=Path.cwd(), help="Checkout root (default: current directory)."
@@ -4495,13 +4501,16 @@ def _direct_config_from_args(args: argparse.Namespace) -> DirectLandingConfig | 
     )
 
 
-_DEFAULT_REPO = "learn-ukrainian/learn-ukrainian.github.io"
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 
 def _is_default_repo(repo: str) -> bool:
+    """Whether *repo* keeps the unsuffixed state and lock, which hold its queue history.
+
+    That is Learn Ukrainian and the configured product. A registry default does not claim them.
+    """
     norm = normalize_repository(repo)
-    if norm == normalize_repository(_DEFAULT_REPO):
+    if norm == normalize_repository(learn_ukrainian_slug()):
         return True
     try:
         configured_slug = configured_github_slug()
@@ -4510,10 +4519,10 @@ def _is_default_repo(repo: str) -> bool:
     return configured_slug is not None and norm == normalize_repository(configured_slug)
 
 
-def default_keeper_paths(repo_root: Path, repo: str = _DEFAULT_REPO) -> tuple[Path, Path]:
+def default_keeper_paths(repo_root: Path, repo: str | None = None) -> tuple[Path, Path]:
     """Keep repository-specific queue locks and state under the durable root."""
     resolved_state = state_root().resolve()
-    if _is_default_repo(repo):
+    if repo is None or _is_default_repo(repo):
         return state_paths.merge_queue_keeper_paths(resolved_state)
     norm = normalize_repository(repo)
     repo_part = norm.removeprefix("github.com/")

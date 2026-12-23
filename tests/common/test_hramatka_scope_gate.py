@@ -10,7 +10,7 @@ from lu_machinery.common import git_credentials
 from lu_machinery.fleet import hramatka_scope_gate as gate
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError
 
-PUBLIC = gate.PUBLIC_REPOSITORY
+PUBLIC = "public-owner/site"
 PRIVATE = "new-owner/private-infra"
 REGISTRY = {
     "hramatka": [4542],
@@ -19,10 +19,17 @@ REGISTRY = {
 }
 
 
+def _repos(**private: object) -> dict[str, FleetRepo]:
+    return {
+        "public": FleetRepo("public", PUBLIC, "site", "public-monorepo", trackers={"hramatka_epic": 4542}),
+        "infra-private": FleetRepo("infra-private", PRIVATE, "private-infra", "private-infra",
+                                   trackers={"hramatka_board": 349}, **private),
+    }
+
+
 @pytest.fixture(autouse=True)
 def _fleet_repos(monkeypatch: pytest.MonkeyPatch) -> None:
-    repos = {"infra-private": FleetRepo("infra-private", PRIVATE, "private-infra", "private-infra")}
-    monkeypatch.setattr(gate, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(gate, "load_fleet_repos", _repos)
 
 
 def _issue(repository: str, number: int) -> gate.IssueRef:
@@ -64,8 +71,7 @@ def test_constants_pin_the_approved_hramatka_scope() -> None:
 def test_default_scope_gate_uses_the_active_private_slug(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: reader acts on the baked slug after the selector flips to the alternate."""
     moved = "moved-owner/private-infra"
-    repos = {"infra-private": FleetRepo("infra-private", PRIVATE, "private-infra", "private-infra",
-                                        repository_id=1, visibility="private", alternate_github=moved)}
+    repos = _repos(repository_id=1, visibility="private", alternate_github=moved)
     monkeypatch.setattr(gate, "load_fleet_repos", lambda: repos)
     monkeypatch.setattr(git_credentials, "load_selector", lambda **_kwargs: git_credentials.SelectorState(
         {"infra-private": moved}, "d" * 64))
@@ -84,8 +90,7 @@ def test_default_scope_gate_uses_the_active_private_slug(monkeypatch: pytest.Mon
 
 def test_deeply_nested_selector_is_a_typed_refusal(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a parser-depth error on the host selector escapes the resolver untyped (RecursionError)."""
-    repos = {"infra-private": FleetRepo("infra-private", PRIVATE, "private-infra", "private-infra",
-                                        repository_id=1, visibility="private", alternate_github="moved-owner/x")}
+    repos = _repos(repository_id=1, visibility="private", alternate_github="moved-owner/x")
     monkeypatch.setattr(gate, "load_fleet_repos", lambda: repos)
     monkeypatch.setattr(git_credentials, "_is_readonly_mount", lambda _fd: True)
     selector_dir = tmp_path / "host-selector"
@@ -115,6 +120,17 @@ def test_configured_public_epic_allows_without_api_lookup() -> None:
 
     assert decision.outcome is gate.Outcome.ALLOW
     assert decision.destination is None
+
+
+def test_configured_epic_outside_the_stream_registry_is_refused() -> None:
+    """Defect class: a moved tracker approves new work on an epic that the stream registry does not list."""
+    with pytest.raises(ValueError, match="stream registry does not match"):
+        gate.decide_scope(
+            action="new_dispatch",
+            issue=_issue(PUBLIC, 4542),
+            stream_registry={**REGISTRY, "hramatka": [4543]},
+            reader=lambda _issue_ref: pytest.fail("a mismatch needs no lookup"),
+        )
 
 
 def test_public_native_child_of_hramatka_epic_allows() -> None:

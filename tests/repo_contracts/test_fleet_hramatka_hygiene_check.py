@@ -19,10 +19,10 @@ from lu_machinery.fleet import hramatka_hygiene_check as hygiene
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
-PUBLIC = hygiene.PUBLIC_REPOSITORY
+PUBLIC = "public-owner/site"
 PRIVATE = "new-owner/private-infra"
-EPIC = hygiene.PUBLIC_EPIC
-BOARD = hygiene.PRIVATE_BOARD
+EPIC = 71
+BOARD = 72
 
 CLEAN_BODY = (
     "Tracking epic for Hramatka.\n\n"
@@ -33,10 +33,17 @@ CLEAN_BODY = (
 
 pytestmark = pytest.mark.usefixtures("github_command_boundary", "configured_roots")
 
+def _repos(private: str = PRIVATE, **fields: Any) -> dict[str, FleetRepo]:
+    return {
+        "public": FleetRepo("public", PUBLIC, "site", "public-monorepo", trackers={"hramatka_epic": EPIC}),
+        "infra-private": FleetRepo("infra-private", private, "private-infra", "private-infra",
+                                   trackers={"hramatka_board": BOARD}, **fields),
+    }
+
+
 @pytest.fixture(autouse=True)
 def _fleet_repos(monkeypatch: pytest.MonkeyPatch) -> None:
-    repos = {"infra-private": FleetRepo("infra-private", PRIVATE, "private-infra", "private-infra")}
-    monkeypatch.setattr(hygiene, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(hygiene, "load_fleet_repos", _repos)
 
 
 def _run(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -143,8 +150,7 @@ def test_private_board_is_read_at_the_active_slug(hermetic_repo, monkeypatch) ->
     """Defect class: reader acts on the baked slug after the selector flips to the alternate."""
     repo_root, tasks_dir = hermetic_repo
     moved = "moved-owner/private-infra"
-    repos = {"infra-private": FleetRepo("infra-private", PRIVATE, "private-infra", "private-infra",
-                                        repository_id=1, visibility="private", alternate_github=moved)}
+    repos = _repos(repository_id=1, visibility="private", alternate_github=moved)
     monkeypatch.setattr(hygiene, "load_fleet_repos", lambda: repos)
     monkeypatch.setattr(git_credentials, "load_selector", lambda **_kwargs: git_credentials.SelectorState(
         {"infra-private": moved}, "d" * 64))
@@ -167,11 +173,8 @@ def test_private_board_is_read_at_the_active_slug(hermetic_repo, monkeypatch) ->
     assert (kept["status"], kept["queue_pointer_ok"]) == ("verified", True)
     assert reads == [(PUBLIC, EPIC), (moved, BOARD)]
     with monkeypatch.context() as swapped:
-        swapped.setattr(hygiene, "load_fleet_repos", lambda: {
-            "infra-private": FleetRepo("infra-private", moved, "private-infra", "private-infra",
-                                      repository_id=1, visibility="private", alternate_github=PRIVATE,
-                                      transfer_complete=True),
-        })
+        swapped.setattr(hygiene, "load_fleet_repos", lambda: _repos(
+            moved, repository_id=1, visibility="private", alternate_github=PRIVATE, transfer_complete=True))
         reads.clear()
         kept = hygiene.hygiene_check(reader=reader, **_base_kwargs(repo_root, tasks_dir))
         assert (kept["status"], kept["queue_pointer_ok"]) == ("verified", True)
@@ -525,7 +528,7 @@ def test_probe_queries_an_explicit_repository(monkeypatch) -> None:
 
     cmd = seen["cmd"]
     assert "--repo" in cmd
-    assert cmd[cmd.index("--repo") + 1] == hygiene.PUBLIC_REPOSITORY
+    assert cmd[cmd.index("--repo") + 1] == PUBLIC
     assert cmd[cmd.index("--head") + 1] == "kimi/some-task"
 
 
