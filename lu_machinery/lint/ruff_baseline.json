@@ -1211,13 +1211,6 @@
     },
     {
       "path": "lu_machinery/api/fleet_router.py",
-      "code": "LU001",
-      "scope": "fleet_requests",
-      "line_fingerprint": "13666dcb0fd6471095ce2714b40c6a3fae6a78837e236f2d03e081e6b5108e46",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
       "code": "PLW2901",
       "scope": "fleet_deliveries",
       "line_fingerprint": "4730af7c6df761c2b4f284a67631a59f98acd17fc3ea2ee43fdf92f85dc5fd7f",
@@ -1292,20 +1285,6 @@
       "scope": "fleet_deliveries",
       "line_fingerprint": "462e077624404ddcd9d72a0b43fbeb91540f79cf7ae37b250fbb1ae037539d52",
       "occurrence": 1
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "S608",
-      "scope": "fleet_requests",
-      "line_fingerprint": "f944ff6e8af613fd83ac5a5836ebb53e931a66c32a0e52fd882410a36185e19f",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "S608",
-      "scope": "fleet_requests",
-      "line_fingerprint": "fea9fb15e54c25f79e156198b7265203b299f213e5af2492dcb782beed66d514",
-      "occurrence": 0
     },
     {
       "path": "lu_machinery/api/fleet_workers_collect.py",

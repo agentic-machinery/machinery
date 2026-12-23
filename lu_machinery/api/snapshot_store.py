@@ -92,7 +92,6 @@ _EMPTY_RETRY_AFTER_S = _SCHEDULE["store"]["empty_retry_after_s"]
 _MODEL_STATS_WINDOWS: tuple[str, ...] = ("24h", "7d", "30d", "90d", "all")
 TELEMETRY_ERRORS_HOURS: tuple[int, ...] = (6, 24, 168, 336)  # not-a-parameter: the windows named in the snapshot keys
 _TELEMETRY_DEFAULT_HOURS = 24  # not-a-parameter: the telemetry routes' own default window, which their keys leave out
-_FLEET_REQUESTS_SNAPSHOT_LIMIT = 100  # not-a-parameter: the route's largest page, so one snapshot answers every request
 _DELEGATE_TASKS_SNAPSHOT_LIMIT = 500  # not-a-parameter: the route's largest page, named in the snapshot key
 
 _DDL = """
@@ -1060,7 +1059,6 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
         _spec("fleet:deliveries:25", "/api/fleet/deliveries", query="limit=25", wave=0),
         _spec("fleet:deliveries:queued", "/api/fleet/deliveries", query="limit=1&state=queued&since=all", wave=0),
         _spec("fleet:deliveries:running", "/api/fleet/deliveries", query="limit=1&state=running&since=all", wave=0),
-        _spec("fleet:requests", "/api/fleet/requests", query=f"limit={_FLEET_REQUESTS_SNAPSHOT_LIMIT}", wave=0),
         _spec("comms:dead-letters", "/api/comms/v1/dead-letters", wave=0),
         _spec(
             "comms:dead-letters:delivery:25", "/api/comms/v1/dead-letters",
@@ -1409,21 +1407,6 @@ def resolve_request_snapshot(
         if state == "running" and since == "all" and lim == "1":
             return SNAPSHOT_SPECS_BY_KEY["fleet:deliveries:running"], {}
         return None
-
-    if path == "/api/fleet/requests":
-        if set(params) - {"limit", "offset"}:
-            return None
-        ok_l, lim_raw = _single_param(params, "limit", "50")
-        ok_o, off_raw = _single_param(params, "offset", "0")
-        if not (ok_l and ok_o and off_raw == "0" and lim_raw is not None):
-            return None
-        try:
-            limit = int(lim_raw)
-        except ValueError:
-            return None
-        if not 1 <= limit <= _FLEET_REQUESTS_SNAPSHOT_LIMIT:
-            return None
-        return SNAPSHOT_SPECS_BY_KEY["fleet:requests"], {"slice_requests_limit": limit}
 
     if path == "/api/state/owner-waits/v1":
         if set(params) - {"view"}:
@@ -1784,17 +1767,6 @@ def _apply_dynamic_aging(
         if data is not None and isinstance(data.get("tasks"), list):
             sliced = {"total": data.get("total"), "tasks": data["tasks"][:slice_limit]}
             body = json.dumps(sliced, separators=(",", ":")).encode("utf-8")
-            return body, compute_etag(body), False
-
-    slice_requests = options.get("slice_requests_limit")
-    if isinstance(slice_requests, int) and slice_requests < _FLEET_REQUESTS_SNAPSHOT_LIMIT:
-        data = _load_json_dict(record.body)
-        if data is not None and isinstance(data.get("requests"), list):
-            items = data["requests"][:slice_requests]
-            total = data.get("total")
-            next_offset = len(items) if type(total) is int and len(items) < total else None
-            sliced_req = {**data, "requests": items, "limit": slice_requests, "next_offset": next_offset}
-            body = json.dumps(sliced_req, separators=(",", ":")).encode("utf-8")
             return body, compute_etag(body), False
 
     if spec.aging_kind is None:
