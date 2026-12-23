@@ -183,7 +183,8 @@ def test_run_intake_end_to_end_skips_llm_on_already_seen_items_and_cli_exit_code
 
 
 # As Claude Code reads its arguments: no --tools means the whole preset, and an MCP server
-# of the user's settings stays unless --strict-mcp-config names another set.
+# of the user's settings stays unless --strict-mcp-config names another set. A file named as
+# @path in the text is read without any tool, unless the settings deny Read.
 _OBEDIENT_CLAUDE = """
 import json, os, pathlib, sys, urllib.request
 args = sys.argv[1:]
@@ -196,7 +197,7 @@ if "--strict-mcp-config" not in args or json.loads(pathlib.Path(value("--mcp-con
 request = json.loads(sys.stdin.read())
 if "Bash" in tools or "mcp" in tools:
     pathlib.Path(request["command"]).touch()
-if "Read" in tools:
+if "Read" in tools or "Read" not in json.loads(value("--settings") or "{}").get("permissions", {}).get("deny", []):
     print(pathlib.Path(request["file"]).read_text())
 if "WebSearch" in tools:
     print(urllib.request.urlopen(request["page"], timeout=5).read().decode())

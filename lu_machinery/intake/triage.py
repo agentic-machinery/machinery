@@ -9,7 +9,8 @@ Trust boundary for untrusted external feed text:
   provider API keys).
 - It has no tool: Haiku (``claude``) starts with ``--tools ""``, without ambient MCP servers
   (``--strict-mcp-config --mcp-config <empty-json>``), user/project/local settings
-  (``--setting-sources ""``), slash commands (``--disable-slash-commands``) or disk session
+  (``--setting-sources ""``), files that the text names as ``@path``, which Claude Code would read
+  itself (a ``Read`` deny in ``--settings``), slash commands (``--disable-slash-commands``) or disk session
   persistence (``--no-session-persistence``).
 - Only a CLI that can start without tools may read this text. AGY cannot: its ``search_web`` runs
   against every deny rule in its settings (#3410).
@@ -310,6 +311,8 @@ def _build_llm_command(model: str, *, mcp_config_path: Path) -> list[str]:
         str(mcp_config_path),
         "--setting-sources",
         "",
+        "--settings",
+        '{"permissions":{"deny":["Read"]}}',
         "--disable-slash-commands",
         "--no-session-persistence",
     ]

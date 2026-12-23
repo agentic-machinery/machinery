@@ -101,6 +101,7 @@ enforces this guard automatically in CI on `machinery`.
   `CLAUDE_CONFIG_DIR` for Claude login when set; no repository cwd or ambient secrets) and
   has no tool: no built-in tools (`--tools ""`), ambient MCP servers
   (`--strict-mcp-config --mcp-config <empty-json>`), settings (`--setting-sources ""`),
+  files that the text names as `@path` (a `Read` deny in `--settings`),
   slash commands (`--disable-slash-commands`) or session persistence
   (`--no-session-persistence`). When it fails, the rules (`rules-v1`) score the item. AGY
   must not read this text: its web search runs against every deny rule in its settings.
