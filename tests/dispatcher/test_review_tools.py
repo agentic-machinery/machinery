@@ -447,10 +447,11 @@ version = "2.0"
     (_LOCK, _ADDED + '[[package]]\nname = "new-parser"\nversion = "1"\n' * 90, ["new-parser (reviewed: 3.15.0 and 1 and 1; installed: none)"]),
     (_LOCK, "package = [1]", []),
     (_LOCK, "package = [{ name = [2] }]", []),
+    (_LOCK, _ADDED.replace('"new-parser"', "1"), []),
     (_LOCK, "not toml", []),
     (_LOCK, "a = " + "[" * 5000, []),
 ], ids=["own-version", "added", "version", "hash", "group", "settings", "name-text", "version-text", "long-number", "many-versions",
-        "no-entries", "name-type", "no-toml", "deep"])
+        "no-entries", "name-type", "number-name", "no-toml", "deep"])
 def test_reviewer_prompt_names_the_packages_that_the_environment_lacks(tmp_path, monkeypatch, main, lock, told):
     """Defect class: the reviewer trusts tests that ran without the change's packages, or the lock's text or size
     reaches the prompt or stops the launch."""

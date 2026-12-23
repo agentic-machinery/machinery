@@ -2254,10 +2254,6 @@ def _lock_difference(worktree: Path, lock: bytes) -> str:
     candidate = worktree / "uv.lock"
     if candidate.stat().st_size > 4 * len(lock) + 4096:
         return "unknown, because the reviewed uv.lock is too large"
-    try:
-        new, old = _test_packages(candidate.read_bytes()), _test_packages(lock)
-    except (ValueError, LookupError, TypeError, AttributeError, RecursionError):
-        return "unknown, because the reviewed uv.lock cannot be read"
 
     def plain(value: object) -> str:
         return value if isinstance(value, str) and re.fullmatch(r"[\w.+!-]{1,60}", value, re.ASCII) else "?"
@@ -2265,9 +2261,13 @@ def _lock_difference(worktree: Path, lock: bytes) -> str:
     def versions(found: list[dict]) -> str:
         return " and ".join(plain(entry.get("version")) for entry in found[:3]) or "none"
 
-    names = [name for name in sorted(new.keys() | old.keys()) if new.get(name) != old.get(name)]
-    shown = [f"{plain(name)} (reviewed: {versions(new.get(name, []))}; installed: {versions(old.get(name, []))})"
-             for name in names[:20]]
+    try:  # everything that reads the reviewed data: no value in it may stop the launch
+        new, old = _test_packages(candidate.read_bytes()), _test_packages(lock)
+        names = [name for name in sorted(new.keys() | old.keys()) if new.get(name) != old.get(name)]
+        shown = [f"{plain(name)} (reviewed: {versions(new.get(name, []))}; installed: {versions(old.get(name, []))})"
+                 for name in names[:20]]
+    except (ValueError, LookupError, TypeError, AttributeError, RecursionError):
+        return "unknown, because the reviewed uv.lock cannot be read"
     more = [f"and {len(names) - 20} more"] if len(names) > 20 else []
     return ", ".join(shown + more) or "none, but other settings of the lock differ"
 
@@ -2317,7 +2317,7 @@ def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path, deadli
     from lu_machinery.dispatcher.git import _verification_git
 
     head, lock = _main_lock(repository, told_main)
-    if not _lock_matches(worktree, lock) and told_main is None:
+    if not _lock_matches(worktree, lock) and not told_main:
         raise Refused("review_test_environment_stale: uv.lock differs from origin/main")
     project = scratch.resolve(strict=True) / "review-test-project"
     project.mkdir(mode=0o700)
