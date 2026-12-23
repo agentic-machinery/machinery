@@ -659,10 +659,9 @@ def _external_contacts(ctx: MonitorContext) -> dict[str, datetime] | None:
         data = json_depth.loads(text, max_depth=5)
         if data["schema"] != "external-contacts.v1":
             return None
-        contacts = {name: _panel_datetime(value) for name, value in data["contacts"].items()}
+        return {name: parse_timestamp(value) for name, value in data["contacts"].items()}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, PlaneRootAnchorError):
         return None
-    return None if None in contacts.values() else contacts
 
 
 def _cloud_sessions(now: datetime) -> dict[str, Any]:
