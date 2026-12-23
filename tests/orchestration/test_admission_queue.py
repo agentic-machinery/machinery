@@ -67,7 +67,8 @@ def _refusal(*limits, reason=FULL):
 
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
-            decision=None, confirmed=None, head="a", meanwhile=None, early=None):
+            decision=None, confirmed=None, head="a", meanwhile=None, early=None, paced=False,
+            stopped=None):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -89,6 +90,14 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
                 raise refusal
             with submission.publishing("main" if decision is None else decision.server):
                 _hold(task_id, submission.run_nonce or "own")
+            if paced:  # as ``host_admission.reserve`` does, which then drops its hold
+                store.record_path(task_id).unlink()
+                raise host_admission.Refused("allowance pacing: full", 3, admission_record={"limits_hit": []},
+                                             refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
+            if stopped is not None:  # after the reservation, whose hold then goes
+                with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
+                                              hold=store.read(task_id), refusal_reason=stopped.refusal_reason):
+                    raise stopped
     except queue.Queued as queued:
         return queued
     return submission
@@ -620,6 +629,48 @@ def test_a_start_that_freed_capacity_would_not_start_holds_nobody_back(waiting, 
     _retry(monkeypatch, ticket, _refusal("load"))  # only the host is full now
     _retry(monkeypatch, ticket, paused)  # which a pause does not change
     assert _submit("behind", brief=b"4").ticket["limits"] == ["queue_order"]
+
+
+def test_a_start_that_waits_for_its_allowance_holds_nobody_back(waiting, monkeypatch):
+    """Defect class (F20): the allowance refusal names no limit, so the next full host hides it and capacity stays unused."""
+    ticket = _submit("job", brief=b"1", refusal=_refusal()).ticket
+
+    def a_review_queues():  # after the full check, so the try ends at the order check
+        _submit("review", "--review-profile", "code", brief=b"2", mode="read-only", refusal=_refusal())
+
+    for name, again in (("a", {"paced": True}), ("b", {"refusal": _refusal()}), ("c", {"early": _full}),
+                        ("d", {"meanwhile": a_review_queues})):
+        assert _retry(monkeypatch, ticket, **again).again
+        queue.cancel("review")
+        assert isinstance(_submit(name, brief=name.encode()), queue.Submission)
+    # The allowance has room, and a release pause stops the start after that.
+    paused = _refusal("release_pause", reason=store.RefusalReason.RELEASE_PAUSED)
+    assert _retry(monkeypatch, ticket, stopped=paused).again
+    store.record_path("job").unlink()
+    assert _submit("behind", brief=b"3").ticket["limits"] == ["queue_order"]
+
+
+@pytest.mark.parametrize("stale", [{"waits_for": ["load", "subscription"]}, {"waits_for": ["allowance", "load"]},
+                                   {"unfit": {"peer": "a"}}])
+def test_a_start_is_tried_in_full_while_only_that_renews_what_it_remembers(waiting, monkeypatch, stale):
+    """Defect class (F19, F20): a try ends early at a full host or its place, so an old refusal costs the start its turn."""
+    _submit("first", brief=b"1", refusal=_refusal())
+    job = _submit("job", "--server", "main", brief=b"2", refusal=_refusal()).ticket
+    reached = []
+
+    def tries(**changes):
+        queue._save({**queue._held(job), "waits_for": ["load"], "unfit": {}, **changes})
+        reached.clear()
+        assert _retry(monkeypatch, queue._held(job), refusal=_refusal(), meanwhile=lambda: reached.append(True)).again
+        return bool(reached)
+
+    assert not tries() and tries(**stale)
+    assert tries(**stale, pinned_head="a") is ("waits_for" in stale)  # a pinned commit cannot move
+    queue._save({**queue._held(job), "waits_for": ["load"], "unfit": {}, "pinned_head": None, **stale})
+    tried = []
+    monkeypatch.setattr(queue, "_attempt", lambda *a: tried.append(a) or subprocess.CompletedProcess([], 2, b"", b"x"))
+    _wait_on(monkeypatch, waiting, 1, job)  # its waiting process does not wait for its turn either
+    assert len(tried) == 1
 
 
 def test_a_start_that_only_its_place_stops_no_longer_waits_for_a_subscription(waiting, monkeypatch):

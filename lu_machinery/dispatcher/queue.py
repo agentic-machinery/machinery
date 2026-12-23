@@ -15,6 +15,7 @@ and the publication of the start are one step under the queue lock.
 
 A try can end at any check, so it replaces only what it learned. ``limits`` is where the last try ended. The order uses
 ``waits_for``, the limits last seen at the checks a try did reach, and ``unfit``, the commit each peer refused to run.
+A start with something there that only the later checks can renew skips the early ones.
 
 One rule decides who speaks for a start. Its run is *answered* once the task record with its nonce has a supervisor
 PID or a final status. Until then the ticket stays, whatever else exists: a creation hold can still be discarded.
@@ -59,6 +60,8 @@ _PEER_FULL = frozenset({"does_not_fit", "below_memory_floor", "memory_pressure_h
 _PEER_FOR_NOW = _PEER_FULL | {"pressure_unknown", "snapshot_missing", "snapshot_stale", "hello_mismatch", "quarantined",
                               "queue_order"}
 _FREED_BY_JOBS = _HOST_LIMITS | _PEER_FULL
+# Allowance pacing, the last check of all: it runs once the full check admitted the start, and names no limit.
+_PACING = "allowance"
 # A peer that did not answer in time said nothing about the commit it was asked to run.
 _NO_ANSWER = frozenset({"can_run_unknown", "can_run_timeout"})
 # What writers and readers both need on main; a peer has no other room. A writer that waits only for a writer's slot
@@ -164,6 +167,11 @@ def _ahead(ticket: Ticket, servers: Iterable[str]) -> list[Ticket]:
             if other["file"] != ticket["file"] and _order(other) < _order(ticket) and other["holds_back"]
             and same_capacity(other)
             and _own_record(other) is None and _alive(other)]  # with a record it has its capacity, or is over
+
+
+def _needs_later_checks(ticket: Ticket) -> bool:
+    """Whether only the later checks can renew what it remembers: a subscription, or a refused commit that may have moved."""
+    return not _FREED_BY_JOBS.issuperset(ticket["waits_for"]) or (bool(ticket["unfit"]) and ticket["pinned_head"] is None)
 
 
 def view(ticket: Ticket) -> dict[str, Any]:
@@ -417,15 +425,19 @@ class Submission:
             return
         self._can_use(decision)
         self.asked = target = placement.MAIN if decision is None else decision.server
+        if self.skips_early_checks:
+            return
         self._in_order(target)
         # The early check that follows looks at the host for writers only; a waiting reader comes back every pause.
-        # One that also waits for a subscription goes on: only the full check can tell that it has room again.
-        if (self.ticket is not None and target == placement.MAIN and not self.request["write"]
-                and _HOST_LIMITS.issuperset(self.request["waits_for"])):
+        if self.ticket is not None and target == placement.MAIN and not self.request["write"]:
             now = host_admission.evaluate(args.mode, sweep=False, disk_guard=False, agent=agent, model=args.model,
                                           record_shadow=False)
             if not now.admitted:
                 host_admission.report(now)
+
+    @property
+    def skips_early_checks(self) -> bool:
+        return self.ticket is not None and _needs_later_checks(self.ticket)
 
     def confirmed(self, decision: placement.Decision | None, head: str | None) -> None:
         """Before the first check that reads the subscription; by now the chosen peer has checked the exact commit."""
@@ -462,7 +474,7 @@ class Submission:
     def publishing(self, target: str) -> Iterator[None]:
         """Around the publication of the start: no job may queue, join or be cancelled between check and start."""
         request = cast("Ticket", self.request)
-        request["waits_for"] = sorted(_FREED_BY_JOBS.intersection(request["waits_for"]))  # the full check admitted the rest
+        request["waits_for"] = sorted((_FREED_BY_JOBS | {_PACING}).intersection(request["waits_for"]))  # the rest was admitted
         with _locked():
             if self.ticket is None:
                 self._join(request)
@@ -486,9 +498,15 @@ class Submission:
         if self.ticket is None and (self.request is None or self.at_once or not full):
             return False
         limits = _limits(exc) or [str(reason or bucket)]
-        waits_for = cast("Ticket", self.ticket or self.request)["waits_for"]
-        if (seen := set(_limits(exc)) - {"queue_order", "release_pause"}) and (full or self.decides):
-            waits_for = sorted(seen if self.decides else seen.union(waits_for))
+        known = set(cast("Ticket", self.ticket or self.request)["waits_for"])
+        if hold is not None:
+            known.discard(_PACING)  # the reservation is made, so pacing admitted it
+        seen = set(_limits(exc)) - {"queue_order", "release_pause"}
+        if not _limits(exc) and reason is store.RefusalReason.SUBSCRIPTION_CAPACITY:
+            seen = {_PACING}
+        if seen and (full or self.decides):
+            known = seen | (known & {_PACING} if self.decides else known)
+        waits_for = sorted(known)
         # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
         # A release pause or a busy admission lock ends a try before it learns anything.
         learned_nothing = reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
@@ -576,7 +594,8 @@ def main(argv: Sequence[str]) -> int:
         if ticket["cancelling"]:
             break
         # Only for a start pinned to one server: for another, placement may find one that its last try could not use.
-        if ticket["server"] is not None and enabled() and _ahead(ticket, [ticket["server"]]):
+        if (ticket["server"] is not None and enabled() and not _needs_later_checks(ticket)
+                and _ahead(ticket, [ticket["server"]])):
             continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
         if tried.returncode != os.EX_TEMPFAIL:

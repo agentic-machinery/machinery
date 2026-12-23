@@ -1385,9 +1385,10 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
         if submission is not None:
             submission.arrive(args, agent, placement_decision)
-        host_admission.precheck(
-            args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
-        )
+        if submission is None or not submission.skips_early_checks:
+            host_admission.precheck(
+                args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
+            )
     role_record = {**vars(args), **account_fields, "prompt_sha256": store.digest(prompt),
                    "repository_id": info.get("github")}
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):

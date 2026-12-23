@@ -562,6 +562,37 @@ def test_a_waiting_start_does_not_hold_a_peer_that_refused_its_commit(world, mon
     assert code == 0 and store.read("on-peer")["server"] == PEER, output.err
 
 
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_a_waiting_start_claims_the_peer_again_once_its_commit_moved(world, local_origin, monkeypatch, mode):
+    """Defect class (F19): each try ends at the full host before it reads the new commit, so an old refusal stays (#2996)."""
+    world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    flags = ("--mode", mode, "--base", "origin/main", *(("--worktree",) if mode == "workspace-write" else ()))
+    world.hands.cannot_run = "placed_site_deps_invalid"
+    code, output = world.dispatch(*flags, task="waits", initialize_process=True)
+    assert code == 0 and "queued at position 1" in output.err, output.err
+    hello = world.hands.hello()
+    monkeypatch.setattr(world.hands, "hello", lambda: {**hello, "available_memory_bytes": 5 * 1024**3})  # now it is full
+
+    def servers_after_a_try():
+        [ticket] = queue.tickets()
+        with monkeypatch.context() as again:
+            again.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+            again.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"Review this public checkout.")))
+            code, output = world.dispatch(*flags, task="waits", initialize_process=True)
+        assert code == os.EX_TEMPFAIL, output.err
+        return queue.tickets()[0]["servers"]
+
+    assert servers_after_a_try() == ["main"]
+    run_git(world.repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-m", "Moved")
+    run_git(local_origin, "fetch", "-q", str(world.repo), "+main:main")
+    assert servers_after_a_try() == ["main", PEER]
+
+
 @pytest.mark.parametrize("case", ["branch", "pr", "fifo", "write-inputs", "symlink", "not-directory", "link", "hardlink", "unreadable",
                                 "traversal", "count", "budget", "control"])
 def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
