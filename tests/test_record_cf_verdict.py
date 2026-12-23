@@ -1146,6 +1146,8 @@ def test_each_cto_extension_admits_one_more_round(monkeypatch, tmp_path, capsys)
         (tasks / filename).unlink()
     monkeypatch.setattr(task_store_paths, "tasks_dir", lambda: tasks)
     monkeypatch.setattr(round_extension, "tasks_dir", lambda: tasks)
+    # These heads are no real commits; test_a_grant_needs_proof_... reads the proof from Git.
+    monkeypatch.setattr(round_extension, "_clean_merge_proof", lambda *_a: (lambda *_b: None, lambda _head: {}))
     run_json = recorder._run_json
     live_head = EXTENSION_ROUNDS[-1]
 
