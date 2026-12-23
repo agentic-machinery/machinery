@@ -48,6 +48,7 @@ without a row is not proven: do not rely on it being tool-free.
 | Seat | What the asked model gets | Test |
 | --- | --- | --- |
 | `claude` | No tool: the launcher starts Claude Code with an empty tool list and without MCP servers, neither from the user's Claude settings nor from an ACPX config file. Only a sealed review keeps its read tools. | `test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page` |
+| `deepseek`, `gemma`, `glm` | No tool: OpenCode runs the ask as its own agent, which denies every tool, so a user setting for another agent or an MCP server gives none back. | `test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows` |
 
 ## Codex adapter
 

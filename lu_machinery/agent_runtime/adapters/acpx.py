@@ -239,8 +239,16 @@ _CLAUDE_ACP_MANIFEST_LIMIT_BYTES = 64 * 1024
 _STRICT_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _TEXT_AGENT_PATH = machinery_path("agent_runtime/acp_text_agent.mjs")
 _TEXT_AGENT_SHA256 = "df357d04e33a15efce1c436ac6a9655586073c48f77677109f34bb249d797116"
+# The rules of the active agent come after the top-level ones, so a user setting
+# such as agent.build.permission.bash=allow gives a tool back. Text-only talk
+# therefore runs as its own agent, selected here, with its own deny (#3410).
 _OPENCODE_DENY_ALL_CONFIG = json.dumps(
-    {"permission": {"*": "deny"}, "tools": {"*": False}},
+    {
+        "permission": {"*": "deny"},
+        "tools": {"*": False},
+        "agent": {"acp-text-only": {"mode": "primary", "permission": {"*": "deny"}}},
+        "default_agent": "acp-text-only",
+    },
     separators=(",", ":"),
     sort_keys=True,
 )
