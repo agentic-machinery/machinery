@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import html
 import http.server
 import os
 import re
@@ -40,11 +41,13 @@ _DEVTOOLS_SOCKET = "devtools.sock"
 _INSIDE = "/run/page"  # not-a-parameter: a mount point inside the namespace
 _HOME_INSIDE = "/run/browser-home"  # not-a-parameter: a mount point inside the namespace
 _RELAY_INSIDE = "/run/page-relay.py"  # not-a-parameter: a mount point inside the namespace
+_SHARED_PREFIXES = (Path("/usr"), Path("/usr/local"))  # not-a-parameter: installation roots, never shown whole
 _LOOPBACK = "127.0.0.1"  # not-a-parameter: the only interface the browser has
 _SITE_HOSTS = f"{_LOOPBACK},::1"  # not-a-parameter: a page's address may name either loopback
 _DEVTOOLS_PORTS = (9222, 9223)  # not-a-parameter: private to the namespace; the second if the site has the first
 _NAMESPACES = ("user", "net", "mnt", "pid", "ipc")
 _STOP_GRACE_S = 5.0  # not-a-parameter: bounds a wait for processes already killed
+_CANCEL_POLL_S = 0.1  # not-a-parameter: how soon a waiting start notices that it was stopped
 _START_S = 60.0  # not-a-parameter: longer than the broker's own bound, so its reason arrives
 _ANNOUNCEMENT = re.compile(rb"DevTools listening on ws://127\.0\.0\.1:\d+(/devtools/browser/\S+)")
 # Second layer only. The namespace is what keeps the browser on the site's port.
@@ -87,7 +90,25 @@ def _system(name: str) -> Path:
         raise _refused(f"{name} is not installed") from None
 
 
-def _read_until(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: float) -> tuple[bytes, re.Match[bytes] | None]:
+def _system_reads() -> list[Path]:
+    """The system files every review sandbox may read. A worker reads through this browser, so it shows no more."""
+    from lu_machinery.review.isolation import _SYSTEM_READ_SUBPATHS
+
+    return [Path(path) for path in _SYSTEM_READ_SUBPATHS if path.startswith("/usr/")]
+
+
+def _font_rules() -> str:
+    """The host's packaged font rules, by name and in its order, without anything written on the host itself."""
+    packaged = Path("/usr/share/fontconfig")  # not-a-parameter: fontconfig's own path
+    host = sorted(Path("/etc/fonts/conf.d").glob("*.conf"))  # not-a-parameter: fontconfig's own path
+    rules = [rule for path in host if (rule := path.resolve()).is_relative_to(packaged)]
+    return ('<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig>'
+            f"<dir>/usr/share/fonts</dir><cachedir>{_HOME_INSIDE}/fonts</cachedir>"
+            + "".join(f"<include>{html.escape(str(rule))}</include>" for rule in rules) + "</fontconfig>")
+
+
+def _read_until(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: float,
+                cancelled: threading.Event | None = None) -> tuple[bytes, re.Match[bytes] | None]:
     """What the stream sent up to the first match. No match means it ended; ``TimeoutError`` means it did not."""
     if stream is None:
         raise _refused("the browser's output is not piped")
@@ -95,9 +116,12 @@ def _read_until(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: flo
     with selectors.DefaultSelector() as selector:
         selector.register(stream, selectors.EVENT_READ)
         while (match := done.search(buffer)) is None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
+            if cancelled is not None and cancelled.is_set():
+                raise _refused("the browser was stopped while it started")
+            if (remaining := deadline - time.monotonic()) <= 0:
                 raise TimeoutError
+            if not selector.select(min(remaining, _CANCEL_POLL_S)):
+                continue
             if not (chunk := os.read(stream.fileno(), 4096)):
                 break
             buffer += chunk
@@ -123,9 +147,10 @@ def _relay(routes: list[str], prefix: list[str], script: str, **options) -> subp
         stderr=subprocess.DEVNULL, start_new_session=True, **options)
 
 
-def _answer(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: float, detail: str) -> bytes:
+def _answer(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: float, detail: str,
+            cancelled: threading.Event | None = None) -> bytes:
     try:
-        output, match = _read_until(stream, done, deadline)
+        output, match = _read_until(stream, done, deadline, cancelled)
     except TimeoutError:
         raise PageBrowserError("browser_startup_timeout", f"{detail} in time") from None
     if match is None:
@@ -133,8 +158,9 @@ def _answer(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: float, 
     return output
 
 
-def _ports(relay: subprocess.Popen[bytes], deadline: float, detail: str) -> list[int | None]:
-    line = _answer(relay.stdout, re.compile(rb"\n"), deadline, detail)
+def _ports(relay: subprocess.Popen[bytes], deadline: float, detail: str,
+           cancelled: threading.Event | None = None) -> list[int | None]:
+    line = _answer(relay.stdout, re.compile(rb"\n"), deadline, detail, cancelled)
     ports: list[int | None] = json_depth.loads(line, max_depth=4)  # not-a-parameter: our own relay's flat list
     return ports
 
@@ -156,7 +182,11 @@ def _end(process: subprocess.Popen[bytes] | None, grace: float) -> None:
 
 
 class HostBrowser:
-    """Chrome and its namespaces, on the side of the boundary that may create them."""
+    """Chrome and its namespaces, on the side of the boundary that may create them. One object is one start.
+
+    ``stop`` may come from another thread while ``start`` still waits. The start then gives up, and ``stop``
+    returns once nothing of it runs.
+    """
 
     def __init__(self, exchange: Path, port: int) -> None:
         self.exchange, self.port = exchange, port
@@ -164,43 +194,53 @@ class HostBrowser:
         self.holder: subprocess.Popen[bytes] | None = None
         self.browser: subprocess.Popen[bytes] | None = None
         self.init: int | None = None
+        self.cancelled, self.turn = threading.Event(), threading.RLock()
 
     def start(self, deadline: float) -> str:
         """Start the browser and return its DevTools path once it answers there."""
-        try:
-            binary, nsenter = _browser_binary(), _system("nsenter")
-            pid = self._hold(binary, deadline)
-            return self._launch(binary, nsenter, pid, deadline)
-        except OSError as exc:
-            self.stop()
-            raise _refused(f"the browser namespaces failed: {type(exc).__name__}") from exc
-        except BaseException:
-            self.stop()
-            raise
+        with self.turn:
+            try:
+                if self.cancelled.is_set():
+                    raise _refused("the browser was stopped before it started")
+                binary, nsenter = _browser_binary(), _system("nsenter")
+                pid = self._hold(binary, deadline)
+                return self._launch(binary, nsenter, pid, deadline)
+            except OSError as exc:
+                self.stop()
+                raise _refused(f"the browser namespaces failed: {type(exc).__name__}") from exc
+            except BaseException:
+                self.stop()
+                raise
 
     def _hold(self, binary: Path, deadline: float) -> int:
         """Start bubblewrap around the inner relay and return the pid of the namespaces' init."""
         argv = [str(_system("bwrap")), "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
-                "--unshare-uts", "--new-session", "--clearenv", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr"]
-        for name in ("bin", "sbin", "lib", "lib32", "lib64"):
+                "--unshare-uts", "--new-session", "--clearenv", "--cap-drop", "ALL"]
+        system = [path for path in _system_reads() if path.is_dir()]
+        for path in system:
+            argv += ["--ro-bind", str(path), str(path)]
+        for name in ("bin", "sbin", "lib", "lib64"):
             if (path := Path("/", name)).is_symlink():
                 argv += ["--symlink", os.readlink(path), str(path)]
             elif path.is_dir():
                 argv += ["--ro-bind", str(path), str(path)]
-        argv += ["--ro-bind-try", "/etc/fonts", "/etc/fonts"]  # not-a-parameter: fontconfig's own path
         argv += ["--proc", "/proc", "--tmpfs", _HOME_INSIDE]
         # Not ``--dev``: its devpts adds a second user namespace, and nobody outside can then join the others.
         for name in ("null", "zero", "full", "random", "urandom"):
             argv += ["--dev-bind", f"/dev/{name}", f"/dev/{name}"]
         argv += ["--symlink", "/proc/self/fd", "/dev/fd"]
         for path in (binary.parent, Path(sys.base_prefix).resolve()):
-            if not path.is_relative_to("/usr"):
+            # An installation directly in /usr or /usr/local has no directory of its own to show.
+            if path not in _SHARED_PREFIXES and not any(path.is_relative_to(root) for root in system):
                 argv += ["--ro-bind", str(path), str(path)]
         argv += ["--ro-bind", str(machinery_path("ops/page_relay.py")), _RELAY_INSIDE,
                  "--ro-bind", str(self.exchange), _INSIDE]
         info_read, info_write = os.pipe()
-        with os.fdopen(info_read, "rb") as info, socket.socket(socket.AF_UNIX) as devtools:
+        with os.fdopen(info_read, "rb") as info, socket.socket(socket.AF_UNIX) as devtools, \
+                tempfile.TemporaryFile() as fonts:
             try:
+                fonts.write(_font_rules().encode())
+                fonts.seek(0)
                 directory = os.open(self.exchange, os.O_RDONLY | os.O_DIRECTORY)
                 try:  # the descriptor path avoids the sockaddr_un length limit
                     devtools.bind(f"/proc/self/fd/{directory}/{_DEVTOOLS_SOCKET}")
@@ -210,12 +250,13 @@ class HostBrowser:
                 site = f"unix:{_INSIDE}/{_SITE_SOCKET}"
                 self.holder = _relay(
                     [f"tcp:{_SITE_HOSTS}:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:{_LOOPBACK}:{self.devtools_port}"],
-                    [*argv, "--info-fd", str(info_write), "--"], _RELAY_INSIDE,
-                    pass_fds=(info_write, devtools.fileno()), cwd="/")
+                    [*argv, "--ro-bind-data", str(fonts.fileno()), "/etc/fonts/fonts.conf",  # not-a-parameter: fontconfig's own path
+                     "--info-fd", str(info_write), "--"], _RELAY_INSIDE,
+                    pass_fds=(info_write, devtools.fileno(), fonts.fileno()), cwd="/")
             finally:
                 os.close(info_write)
             detail = "bubblewrap did not start the browser's namespace"
-            report = _answer(info, re.compile(rb"\}"), deadline, detail)
+            report = _answer(info, re.compile(rb"\}"), deadline, detail, self.cancelled)
         pid: int = json_depth.loads(report, max_depth=4)["child-pid"]  # not-a-parameter: bubblewrap's flat report
         self.init = os.pidfd_open(pid)  # before anything else can fail: stop() ends the namespace through it
         # Checked after the pidfd is open, so a reused number is refused.
@@ -223,7 +264,7 @@ class HostBrowser:
             os.close(self.init)
             self.init = None
             raise _refused("the browser's namespace is not bubblewrap's child")
-        _ports(self.holder, deadline, detail)
+        _ports(self.holder, deadline, detail, self.cancelled)
         return pid
 
     def _launch(self, binary: Path, nsenter: Path, pid: int, deadline: float) -> str:
@@ -251,7 +292,7 @@ class HostBrowser:
             for descriptor in joined:
                 os.close(descriptor)
         try:
-            _output, match = _read_until(self.browser.stderr, _ANNOUNCEMENT, deadline)
+            _output, match = _read_until(self.browser.stderr, _ANNOUNCEMENT, deadline, self.cancelled)
         except TimeoutError:
             raise PageBrowserError(
                 "browser_startup_timeout", "total budget expired waiting for the browser DevTools announcement") from None
@@ -262,17 +303,19 @@ class HostBrowser:
 
     def stop(self) -> None:
         """End every process in the namespace. Its init takes the browser with it."""
-        init, holder, browser = self.init, self.holder, self.browser
-        self.init = self.holder = self.browser = None
-        with contextlib.suppress(OSError):  # a read-only worker may have put a directory there
-            (self.exchange / _DEVTOOLS_SOCKET).unlink()
-        with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
-            steps.callback(_end, browser, _STOP_GRACE_S)
-            steps.callback(_end, holder, _STOP_GRACE_S)
-            if init is not None:
-                steps.callback(os.close, init)
-                with contextlib.suppress(OSError):
-                    signal.pidfd_send_signal(init, signal.SIGKILL)
+        self.cancelled.set()
+        with self.turn:
+            init, holder, browser = self.init, self.holder, self.browser
+            self.init = self.holder = self.browser = None
+            with contextlib.suppress(OSError):  # a read-only worker may have put a directory there
+                (self.exchange / _DEVTOOLS_SOCKET).unlink()
+            with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
+                steps.callback(_end, browser, _STOP_GRACE_S)
+                steps.callback(_end, holder, _STOP_GRACE_S)
+                if init is not None:
+                    steps.callback(os.close, init)
+                    with contextlib.suppress(OSError):
+                        signal.pidfd_send_signal(init, signal.SIGKILL)
 
 
 class _BrokerBrowser:
@@ -281,10 +324,10 @@ class _BrokerBrowser:
     def __init__(self, port: int) -> None:
         self.port = port
 
-    def _call(self, payload: dict[str, object]) -> dict[str, str]:
+    def _call(self, payload: dict[str, object], timeout: float) -> dict[str, str]:
         from lu_machinery.dispatcher.write_boundary import broker_call
 
-        reply = broker_call("page-browser", payload)
+        reply = broker_call("page-browser", payload, timeout=timeout)
         try:
             answer: dict[str, str] = json_depth.loads(reply["stdout"], max_depth=4)  # not-a-parameter: the broker's flat answer
         except ValueError:
@@ -294,11 +337,17 @@ class _BrokerBrowser:
         return answer
 
     def start(self, deadline: float) -> str:
-        return self._call({"action": "start", "port": self.port})["devtools"]
+        # The monotonic clock is the host's, so the broker keeps the same deadline, time in its queue included.
+        try:
+            if (remaining := deadline - time.monotonic()) <= 0:
+                raise TimeoutError
+            return self._call({"action": "start", "port": self.port, "deadline": deadline}, remaining)["devtools"]
+        except TimeoutError:
+            raise PageBrowserError("browser_startup_timeout", "the launcher did not start the browser in time") from None
 
     def stop(self) -> None:
-        with contextlib.suppress(OSError, PageBrowserError):
-            self._call({"action": "stop"})
+        with contextlib.suppress(OSError, PageBrowserError):  # the broker runs it even if nobody waits for the answer
+            self._call({"action": "stop"}, _STOP_GRACE_S)
 
 
 class PageBrowser:

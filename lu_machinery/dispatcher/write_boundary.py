@@ -1618,13 +1618,14 @@ class _Broker:
     def _page_browser(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Start this run's page-check browser on the host side, or stop it (``ops/page_browser``, #3154).
 
-        The caller names only the port of its own site. The browser has its own namespaces and an empty home: it
-        reaches this run's exchange directory and nothing else of the host, so it shows the run no hidden file.
+        The caller names only the port of its own site and when to give up. The browser has its own namespaces and an
+        empty home: it reaches this run's exchange directory and the system files every review sandbox shows.
         """
-        port = payload.get("port")
+        port, deadline = payload.get("port"), payload.get("deadline")
         if payload != {"action": "stop"} and (
-                payload != {"action": "start", "port": port} or type(port) is not int or not 1024 <= port <= 65535):  # not-a-parameter: unprivileged ports
-            raise _BrokerRefusal("page-browser takes start with a port from 1024 to 65535, or stop")
+                payload != {"action": "start", "port": port, "deadline": deadline} or type(deadline) is not float
+                or type(port) is not int or not 1024 <= port <= 65535):  # not-a-parameter: unprivileged ports
+            raise _BrokerRefusal("page-browser takes start with a port from 1024 to 65535 and a deadline, or stop")
         if self.page_browser is not None:
             self.page_browser.stop()
             self.page_browser = None
@@ -1633,17 +1634,17 @@ class _Broker:
         if self.page_exchange is None:
             raise _BrokerRefusal("this run has no page browser")
         browser = HostBrowser(self.page_exchange, port)
+        with self.state:  # known to cleanup before anything of it runs
+            if self.closed:
+                raise _BrokerRefusal("the read-only boundary is closing")
+            self.page_browser = browser
         try:
-            devtools = browser.start(time.monotonic() + _PAGE_BROWSER_START_S)
+            devtools = browser.start(min(time.monotonic() + _PAGE_BROWSER_START_S, payload["deadline"]))
         except PageBrowserError as exc:
+            self.page_browser = None
             return {"returncode": 1, "stdout": json.dumps({"reason_code": exc.reason_code, "detail": exc.detail}),
                     "stderr": f"{exc.reason_code}: {exc.detail}\n"}
-        with self.state:
-            if not self.closed:
-                self.page_browser = browser
-                return {"returncode": 0, "stdout": json.dumps({"devtools": devtools}), "stderr": ""}
-        browser.stop()
-        raise _BrokerRefusal("the read-only boundary is closing")
+        return {"returncode": 0, "stdout": json.dumps({"devtools": devtools}), "stderr": ""}
 
     def _supervisor_liveness(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Whether one exact run's supervisor lives, read from the host's own record and /proc (``null``: unknown).
@@ -1979,7 +1980,7 @@ class _Broker:
         with self.state:
             browser, self.page_browser = self.page_browser, None
         if browser is not None:
-            browser.stop()
+            browser.stop()  # a start that still waits gives up first
         # Within one 5 s budget, so the receipt keeps the record of every request whose step was just killed.
         deadline = time.monotonic() + 5
         self.thread.join(timeout=5)

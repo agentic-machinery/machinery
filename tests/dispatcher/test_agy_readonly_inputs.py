@@ -18,7 +18,7 @@ from lu_machinery.dispatcher import agy_sandbox, cli, git, store, worker
 from lu_machinery.dispatcher.providers import agy as agy_provider
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from tests.dispatcher.test_providers_b import _bind_agy_test_host, _github_meta_path
-from tests.dispatcher.test_write_boundary import _PAGE_CHECK
+from tests.dispatcher.test_write_boundary import _HIDDEN_SYSTEM, _PAGE_CHECK
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import host_layout as host_layout
 
@@ -834,11 +834,11 @@ def test_read_only_agy_checks_a_built_page_in_the_sandboxed_browser(
     root = str(machinery_root().parent)
     start = f"import sys; sys.path.insert(0, {root!r}); from lu_machinery.ops.page_browser import main; raise SystemExit(main())"
     argv, env = _launch(tmp_path, worktree, task_id, [
-        "/bin/sh", "-c", 'exec "$LU_PYTHON" -c "$0" --directory "$1" -- "$LU_PYTHON" "$2" "$3" "$4"',
-        start, str(site), str(check), root, str(tmp_path / "agy-home/antigravity-oauth-token")], [])
+        "/bin/bash", "-c", 'exec "$LU_PYTHON" -c "$0" --directory "$1" -- "$LU_PYTHON" "$2" "${@:3}"',
+        start, str(site), str(check), root, str(tmp_path / "agy-home/antigravity-oauth-token"), *_HIDDEN_SYSTEM], [])
     argv.insert(argv.index("--"), "--task-artifacts")
     run = subprocess.run(argv, env=env, cwd=worktree, capture_output=True, text=True, timeout=90, check=False)
     assert run.returncode == 0, run.stderr[-2000:]
     pages = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("PAGES")).removeprefix("PAGES "))
     assert pages["titles"] == ["built-390", "built-1440"]
-    assert "ERR_FILE_NOT_FOUND" in pages["private"]
+    assert ["ERR_FILE_NOT_FOUND" in text for text in pages["private"]] == [True] * (1 + len(_HIDDEN_SYSTEM)), pages["private"]

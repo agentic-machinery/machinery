@@ -18,14 +18,18 @@ command gets two variables:
 A 390 and 1440 check, run from the directory that has Playwright installed:
 
 ```js
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { chromium } from "playwright";
+const shots = mkdtempSync(`${tmpdir()}/page-`);
 const browser = await chromium.connectOverCDP(process.env.LU_PAGE_BROWSER_CDP);
 for (const width of [390, 1440]) {
   const page = await browser.newPage({ viewport: { width, height: 900 } });
   await page.goto(process.env.LU_PAGE_BROWSER_URL);
-  await page.screenshot({ path: `${process.env.LU_TASK_SCRATCH}/page-${width}.png`, fullPage: true });
+  await page.screenshot({ path: `${shots}/${width}.png`, fullPage: true });
 }
 await browser.close();
+console.log(shots);
 ```
 
 `verify_run --area pages` uses the same browser and needs no wrapper.
@@ -37,14 +41,16 @@ Never launch Chrome yourself in a read-only worker, and never pass `--no-sandbox
 
 - **Network:** its namespace has a loopback interface and nothing else. A relay brings in the one port of the site
   under test. Other local services, name lookups, UDP and the internet do not exist there.
-- **Files:** system files and Chrome read-only, and an empty private home. It sees no checkout, login or user file,
-  so a worker cannot use it to read what its own view hides.
+- **Files:** Chrome, the interpreter and the system directories that every review sandbox shows, read-only, and an
+  empty private home. No checkout, login, user file, `/usr/local` or host `/etc`, so a worker cannot use it to read
+  what its own view hides. Fonts follow the rules in `/usr/share/fontconfig` that the host enables. A rule kept in
+  `/etc` is left out, so `monospace` can differ from the host's own choice.
 - **Chrome's sandbox:** complete, with its own namespaces and seccomp filter. Bubblewrap only holds the outer
   namespaces open and Chrome joins them from outside, because AppArmor takes the capabilities Chrome's sandbox needs
   from every process bubblewrap starts.
 - **In a read-only worker:** the sandbox cannot create namespaces (`--disable-userns`). The worker asks its launcher's
-  broker with the `page-browser` verb, which takes only `start` with a port, or `stop`. The boundary receipt lists each
-  request. A worker has one browser at a time, and it ends with the worker.
+  broker with the `page-browser` verb, which takes only `start` with a port and a deadline, or `stop`. The boundary
+  receipt lists each request. A worker has one browser at a time, and it ends with the worker.
 
 ## When it does not start
 
