@@ -30,9 +30,10 @@ _OLD, _NEW = ("1.0.0", "a" * 64), ("2.0.0", "b" * 64)
 # entry in the host binding.
 WORKERS = {"machinery": False, "public": True, "kube-dojo": True}
 _WRITE_MODE = "claude-guard-primary-checkout-write"
+_STEP_SECONDS = 60  # not-a-parameter: bounds one hook of this check
 _GIT_ENV = {"PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             **{f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
-               for key, value in (("NAME", "check"), ("EMAIL", "check@example.invalid"))}}
+               for key, value in (("NAME", "check"), ("EMAIL", "check.invalid"))}}
 
 
 class SwitchError(Exception):
@@ -42,7 +43,8 @@ class SwitchError(Exception):
 def _run(argv: Sequence[str | Path], *, env: dict[str, str], cwd: Path, stdin: str = "") -> subprocess.CompletedProcess[str]:
     # Callers pass this module's constant commands with paths below its own scratch directory, without a shell.
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-    return subprocess.run(list(argv), env=env, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=60, check=False)
+    return subprocess.run(list(argv), env=env, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=_STEP_SECONDS,
+                          check=False)
 
 
 def _release(root: Path, version: str, digest: str) -> Path:
@@ -80,7 +82,7 @@ class _Host:
             "products": {"public": {"repo": "public", "python": str(self.python)}}, "default_product": "public",
             "private_tools": {"check": {"path": str(root / "tool-a"), "sha256": "a" * 64}},
             "cto": {"workspace": str(root), "starter": str(root / "start"), "config_dir": str(root)},
-            "selector_file": str(root / "selector.yaml"), "monitor_url": "http://127.0.0.1:1",
+            "selector_file": str(root / "selector.yaml"), "monitor_url": "http://admitted.invalid",
         }
         self.write()
 
@@ -121,7 +123,7 @@ class _Host:
         replacement.replace(self.pointer)
         self.data["runtime"].update(lu_machinery=_NEW[0], wheel_sha256=_NEW[1])
         self.data.update(private_tools={"check": {"path": str(self.root / "tool-b"), "sha256": "b" * 64}},
-                         selector_file=str(self.root / "selector-2.yaml"), monitor_url="http://127.0.0.1:2")
+                         selector_file=str(self.root / "selector-2.yaml"), monitor_url="http://installed.invalid")
         self.write()
 
     def tools(self, key: str, env: dict[str, str]) -> dict[str, subprocess.CompletedProcess[str]]:
@@ -167,8 +169,8 @@ def check(root: Path) -> list[str]:
     for key, env in running.items():
         # A projection rewritten after admission is refused, also when its digest was replaced to match.
         projection = Path(env["LU_CODEX_HOOK_CONTEXT"])
-        changed = {**json.loads(projection.read_bytes()), "monitor_url": "http://127.0.0.1:3"}
-        projection.write_text(json.dumps(changed), encoding="utf-8")
+        changed = projection.read_text(encoding="utf-8").replace("admitted.invalid", "changed.invalid")
+        projection.write_text(changed, encoding="utf-8")
         digest = hashlib.sha256(projection.read_bytes()).hexdigest()
         for forged in (env, {**env, "LU_CODEX_HOOK_CONTEXT_SHA256": digest}):
             for name, done in host.tools(key, forged).items():

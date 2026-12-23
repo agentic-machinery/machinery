@@ -3469,7 +3469,7 @@ class Cut:
         self.run([*deploy, "--check"], env=deploy_env)
         self.say("every module imports from the installed wheel; deployer apply and check pass on a scratch consumer")
         self.step = "release switch"
-        self.run([python, "-I", "-B", "-m", "lu_machinery.release_switch_check"], env=self.scratch_env(), timeout=600)
+        self.run([python, "-I", "-B", "-m", "lu_machinery.release_switch_check"], env=self.scratch_env())
         self.say("a release switch stops no running machinery, product or KubeDojo worker")
 
     def _consumer_interpreter(self, python: Path, product: Path, *, overlay: Path | None = None) -> Path:
