@@ -171,8 +171,10 @@ def test_the_browser_keeps_its_own_sandbox_and_is_gone_after_stop(site: int) -> 
         wait_until(rendering, timeout=30, message="Chrome starts a renderer")  # after it announces DevTools
         renderers = [process for process, command in commands.items() if b"--type=renderer" in command]
         assert not [command for command in commands.values() if b"--no-sandbox" in command]
+        # A renderer has its command line first and turns its system call filter on a moment later.
+        wait_until(lambda: all("Seccomp:\t2" in (renderer / "status").read_text() for renderer in renderers),
+                   timeout=30, message="every renderer filters its system calls")
         for renderer in renderers:
-            assert "Seccomp:\t2" in (renderer / "status").read_text()
             # Chrome's own namespaces, below the ones the browser itself runs in.
             for name in ("user", "net", "pid"):
                 assert (renderer / "ns" / name).stat().st_ino != (holders[0] / "ns" / name).stat().st_ino
