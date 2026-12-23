@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import subprocess
@@ -323,6 +324,34 @@ def test_fleet_page_record_follows_each_session(tmp_path: Path, monkeypatch: pyt
     assert states() == [("finished", "passed"), *[running] * 3, ("unknown", "no result"), ("unknown", "passed")]
 
 
+@pytest.mark.parametrize(("sent", "rows"), [
+    (subprocess.TimeoutExpired("claude", 90), {("b" * 9, "unknown", "no result")}),
+    (KeyboardInterrupt(), {("b" * 9, "unknown", "no result")}),
+    (False, {(COMMIT[:9], "finished", "passed"), ("b" * 9, "unknown", "no result")}),  # gone: a new session gets the run
+])
+def test_fleet_page_drops_the_old_result_of_a_session_that_may_have_new_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sent: bool | BaseException, rows: set[tuple[str, str, str]],
+) -> None:
+    """Defect class: after an unclear or interrupted follow-up the page shows the pass of another commit, or a clear refusal erases it."""
+    def follow_up(prompt: str, session: str) -> bool:
+        if isinstance(sent, BaseException):
+            raise sent
+        return sent
+
+    _sessions(monkeypatch)
+    commits = iter([COMMIT, COMMIT, "b" * 40, "b" * 40])
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", next(commits)))
+    monkeypatch.setattr(run, "managed_policy", lambda env: None)
+    monkeypatch.setattr(run, "read_logs", lambda sessions: {"session_1": _log({**RESULT, "exit": 0})})
+    monkeypatch.setattr(run, "POLL_S", 0)
+    command = ["--branch", "topic", "--out", str(tmp_path / "result.json"), "tests/a.py", "--timeout-minutes"]
+    assert run.main([*command, "60"]) == 0
+    monkeypatch.setattr(run, "continue_session", follow_up)
+    with contextlib.suppress(KeyboardInterrupt):
+        run.main([*command, "0"])
+    assert {(row["commit"], row["state"], row["result"]) for row in run.recorded_sessions(datetime.now(UTC))[0]} == rows
+
+
 def test_failed_record_for_the_fleet_page_never_stops_a_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a full disk under the page's record and the log costs the run its result file."""
     class Full:
@@ -458,7 +487,7 @@ def _sessions(monkeypatch: pytest.MonkeyPatch, *, gone: bool = False) -> tuple[l
 def _use(tmp_path: Path, *, finish: bool) -> str:
     [slot] = run.take_slots("owner/repo", 1)
     with slot:
-        session = run.session_for(slot, RUN, "prompt", "name", cwd=tmp_path)
+        session = run.session_for(slot, RUN, "prompt", "name", cwd=tmp_path, record={})
         if finish:
             run.remember(slot, session)
     return session

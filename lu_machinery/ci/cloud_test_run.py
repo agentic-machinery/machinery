@@ -251,7 +251,27 @@ def recorded_sessions(now: datetime) -> tuple[list[dict[str, object]], int]:
     return sorted(rows, key=lambda row: str(row["started_at"]), reverse=True), unreadable
 
 
-def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path) -> str:
+def note_sending(slot: IO[str], session: str, record: Mapping[str, object]) -> Callable[[], None]:
+    """Note a run whose message is about to go to a used session: from then on its earlier result says nothing. Returns
+    the way back, for a session that is gone and so keeps that result."""
+    target = Path(slot.name).with_name(f"{session}.json")
+    try:
+        earlier = target.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        earlier = None
+    note(slot, session, record)
+
+    def undo() -> None:
+        with contextlib.suppress(OSError):
+            if earlier is None:
+                target.unlink()
+            else:
+                target.write_text(earlier, encoding="utf-8")
+    return undo
+
+
+def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path,
+                record: Mapping[str, object]) -> str:
     """The slot's session, or a new one. The slot stays empty until the run has its result: a session that failed or
     may still be busy is never used again. While a message is on its way the slot also names its run, so that after an
     unclear answer the next run can look whether that message arrived."""
@@ -265,7 +285,9 @@ def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path
             session = ""
     if session:
         remember(slot, f"{session} {run_id}")
+        undo = note_sending(slot, session, record)
         if not continue_session(prompt, session):
+            undo()
             session = ""
     remember(slot, "")
     return session or start_session(prompt, name, cwd=cwd)
@@ -380,6 +402,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return subprocess.run(["git", *command], capture_output=True, text=True, timeout=COMMAND_TIMEOUT_S, check=True).stdout.strip()
 
     started = time.monotonic()
+    read_until = datetime.now(UTC) + timedelta(minutes=args.timeout_minutes)
     try:
         if not args.out.parent.is_dir():
             raise CloudRunError("the folder of --out does not exist")
@@ -394,14 +417,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         shards = 1 if paths else FULL_SUITE_SHARDS
         run_id = f"run-{uuid4().hex[:12]}"
         slots = take_slots(repository, shards)
-        now = datetime.now(UTC).replace(microsecond=0)
-        record = {"repository": repository, "commit": commit, "shards": shards, "started_at": now.isoformat(),
-                  "read_until": (now + timedelta(minutes=args.timeout_minutes)).isoformat()}
+        record = {"repository": repository, "commit": commit, "shards": shards, "read_until": read_until.isoformat(),
+                  "started_at": datetime.now(UTC).replace(microsecond=0).isoformat()}
 
         def start(shard: int) -> dict:
             try:
                 prompt = session_prompt(run_id, runner, commit, shard, shards, paths)
-                session = session_for(slots[shard - 1], run_id, prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
+                session = session_for(slots[shard - 1], run_id, prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root,
+                                      record=record | {"shard": shard})
             except (CloudRunError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return {"shard": shard, "error": f"not started: {exc}"}
             note(slots[shard - 1], session, record | {"shard": shard})
