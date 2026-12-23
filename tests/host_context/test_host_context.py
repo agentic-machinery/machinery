@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from lu_machinery import host_context
+from lu_machinery import host_context, release_switch_check
 from lu_machinery.agent_runtime.agy_hook_config import native_hook_command
 from lu_machinery.dispatcher import agy_sandbox, runtime_context
 from lu_machinery.dispatcher import worker as dispatcher_worker
@@ -670,3 +671,40 @@ def test_forward_compatibility_does_not_authorize_invalid_bindings(host_layout, 
     with pytest.raises(host_context.HostContextError) as error:
         host_context.load_host_context(role="state", env=host_layout.env)
     assert error.value.code == "invalid_schema"
+
+
+def test_a_release_switch_stops_no_running_worker(tmp_path):
+    """Defect class (#3370): an install takes the tools of a running machinery, product or KubeDojo worker."""
+    passed = release_switch_check.check(tmp_path)
+    assert {line for line in passed if line.endswith("after the switch")} == {
+        "machinery: Git hooks after the switch",
+        *(f"{key}: {tool} after the switch" for key in ("public", "kube-dojo")
+          for tool in ("shell", "file tools", "Git hooks")),
+    }
+
+
+@pytest.mark.parametrize("defect", ["stopped", "forged"])
+def test_the_release_switch_check_fails_on_a_release_with_the_defect(monkeypatch, capsys, defect):
+    """Defect class: a check that certifies a wheel which stops workers or accepts a changed projection."""
+    if defect == "stopped":
+        monkeypatch.setattr(host_context, "_record_admission", lambda *_: None)
+    else:
+        # Every hook allows everything, as it would if a hook trusted the projection's own digest.
+        allowed = subprocess.CompletedProcess([], 0, "", "")
+        monkeypatch.setattr(release_switch_check._Host, "tools", lambda *_: {"shell": allowed})
+    assert release_switch_check.main([]) == 1
+    captured = capsys.readouterr()
+    assert "RELEASE_SWITCH_OK" not in captured.out
+    assert ("worker lost its" if defect == "stopped" else "with a changed projection") in captured.err
+
+
+def test_a_failed_admission_record_leaves_nothing_behind(tmp_path, monkeypatch):
+    """Defect class: a full disk leaves half-written admission records in the state root."""
+    def full(*_):
+        raise OSError(errno.ENOSPC, "no space left")
+
+    monkeypatch.setattr(Path, "write_bytes", full)
+    with pytest.raises(host_context.HostContextError) as error:
+        host_context._record_admission(tmp_path, "a" * 64, b"{}")
+    assert error.value.code == "admission_unrecorded"
+    assert not list((tmp_path / "batch_state/worker-hook-bindings").iterdir())

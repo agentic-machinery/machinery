@@ -545,6 +545,13 @@ does these steps in order:
      script at `$SHA` runs against the installed wheel. Then the agent deployer
      applies to a scratch consumer, and `--check` must verify it. Import alone
      is not acceptance.
+   - **Release switch:** `python -I -m lu_machinery.release_switch_check` runs on the
+     installed wheel. It admits a machinery, a product and a KubeDojo worker, then
+     moves the release pointer and changes the host binding as an install does. Each
+     worker must keep its shell, file tools and Git hooks on its admitted release, and
+     a projection changed after admission must be refused. A failure stops the cut
+     before the tag. It needs Git and no network, so a rehearsal on another host
+     can run the same command.
    - **Review-contract canary** once on `$SHA`, regardless of which paths
      changed. This replaces the per-PR canary gate; independent PR review and
      CI remain required. It is the candidate's own orchestration (the

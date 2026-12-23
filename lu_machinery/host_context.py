@@ -741,9 +741,12 @@ def _record_admission(state_root: Path, digest: str, content: bytes) -> None:
     record = _admission_record(state_root, digest)
     try:
         record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=record.parent, prefix=".admission-", delete=False) as staged:
-            staged.write(content)
-        os.replace(staged.name, record)
+        # A private directory takes a half-written copy with it when the write fails.
+        with tempfile.TemporaryDirectory(dir=record.parent, prefix=".admission-") as staging:
+            staged = Path(staging, record.name)
+            staged.touch(mode=0o600)
+            staged.write_bytes(content)
+            staged.replace(record)
     except OSError:
         raise HostContextError("admission_unrecorded", "cannot record the worker's admitted host binding") from None
 
