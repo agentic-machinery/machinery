@@ -253,10 +253,10 @@ def test_acp_discuss_cli_scopes_active_transport_and_restores_environment(
 ) -> None:
     from lu_machinery.agent_runtime import acpx_discuss
 
-    observed: list[str | None] = []
+    observed: list[object] = []
 
-    def fake_run_discussion(**_kwargs):
-        observed.append(os.environ.get("LU_ACPX_TRANSPORT"))
+    def fake_run_discussion(**kwargs):
+        observed.extend((os.environ.get("LU_ACPX_TRANSPORT"), kwargs["participants"]))
         return {"state": "COMPLETE"}
 
     monkeypatch.setenv("LU_ACPX_TRANSPORT", "shadow")
@@ -274,6 +274,8 @@ def test_acp_discuss_cli_scopes_active_transport_and_restores_environment(
             "corr-6094",
             "--idempotency-key",
             "idem-6094",
+            "--with",
+            "claude,deepseek",
             "--rounds",
             "2",
             "--json",
@@ -281,7 +283,7 @@ def test_acp_discuss_cli_scopes_active_transport_and_restores_environment(
     )
 
     assert rc == EXIT_OK
-    assert observed == ["active"]
+    assert observed == ["active", ("claude", "deepseek")]
     assert os.environ["LU_ACPX_TRANSPORT"] == "shadow"
     assert json.loads(capsys.readouterr().out) == {"state": "COMPLETE"}
 

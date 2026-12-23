@@ -435,10 +435,10 @@ not permanent routing weights and do not override current Monitor pool verdicts.
   memory, web, MCP, and LSP tools inside the Grok ACP server. This is required
   in addition to ACPX `--deny-all --no-fs --no-terminal --allowed-tools ""`:
   ACPX client flags alone do not remove native Grok tools.
-- AGY uses the project-owned text ACP server. It accepts one text
-  prompt, runs source-blind in a fresh temporary directory, and removes that
-  directory after the turn. AGY runs `plan` + sandbox without permission
-  bypasses. DeepSeek's standing route is first-party via
+- AGY is refused for text-only talk: its CLI runs web search even when the
+  settings deny every tool. `ask-agy` runs as a read-only dispatch
+  ([seat table](acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat)).
+  DeepSeek's standing route is first-party via
   `opencode acp --pure`, with deny-all tool confinement; see
   [the DeepSeek route contract](#deepseek-acp--historical-hermes-route-retired).
 - GLM uses native `opencode acp --pure`, pinned to
@@ -483,8 +483,8 @@ in argv:
 
 ```bash
 printf '%s\n' 'Compare the two bounded options and name risks.' |
-  ACPX_AUTH_CHAT_GPT=1 \
   .venv/bin/python -m lu_machinery.fleet_comms acp-discuss --cwd . \
+  --with claude,deepseek \
   --task-id acp-6078 --correlation-id acp-6078-v1 \
   --idempotency-key acp-6078-v1 --rounds 2 --json
 ```
@@ -746,19 +746,20 @@ See also: [`docs/SCRIPTS.md`](../SCRIPTS.md) (launcher flags).
 On some machines `ab` is ApacheBench. Always use the explicit project entrypoints:
 
 ```bash
-# Direct operator surface for the default Codex/Grok panel.
-printf '%s\n' 'Bounded read-only task.' | ACPX_AUTH_CHAT_GPT=1 \
-  .venv/bin/python -m lu_machinery.fleet_comms acp-discuss --cwd . \
+# Direct operator surface.
+printf '%s\n' 'Bounded read-only task.' | \
+  .venv/bin/python -m lu_machinery.fleet_comms acp-discuss --cwd . --with claude,deepseek \
   --task-id acp-task --correlation-id acp-task-v1 --idempotency-key acp-task-v1
 
 # Normal fleet-TUI surface: automatically ACP-backed for an enabled pair.
 .venv/bin/python -m lu_machinery.ai_agent_bridge discuss <channel> "..." \
-  --with claude,grok
+  --with claude,deepseek
 
-# More or fewer than two participants reject loudly before provider or
-# authority work; there is no bridge/provider-execution fallback.
+# A seat that cannot start without tools, one seat alone, or more than four
+# reject loudly before provider or authority work; there is no
+# bridge/provider-execution fallback.
 .venv/bin/python -m lu_machinery.ai_agent_bridge discuss <channel> "..." \
-  --with agy,codex,cursor
+  --with agy,codex
 
 # Direct toolful CF: choose a qualified lane outside the author family.
 # Request verdict + findings at the exact PR head, then post them on the PR.

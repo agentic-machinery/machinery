@@ -1483,6 +1483,7 @@ def cmd_acp_discuss(args: argparse.Namespace) -> int:
                 correlation_id=args.correlation_id,
                 idempotency_key=args.idempotency_key,
                 rounds=args.rounds,
+                **({"participants": tuple(args.with_agents.split(","))} if args.with_agents else {}),
                 root=Path(args.root).expanduser() if args.root else None,
             )
     except AcpxDiscussionBusyError:
@@ -2226,9 +2227,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     acp = sub.add_parser(
         "acp-discuss",
-        help="Bounded active ACPX discussion between one enabled pair; prompt is accepted only on stdin",
+        help="Bounded active ACPX discussion between two to four seats; prompt is accepted only on stdin",
     )
     acp.add_argument("--cwd", required=True, help="Registered worktree for the enabled participant pair")
+    acp.add_argument("--with", dest="with_agents", help="Two to four seats, e.g. claude,deepseek (the default codex,claude is refused)")
     acp.add_argument("--task-id", required=True)
     acp.add_argument("--correlation-id", required=True)
     acp.add_argument("--idempotency-key", required=True)

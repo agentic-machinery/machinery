@@ -57,14 +57,14 @@ def test_discuss_round_four_prompt_preserves_root_and_all_thread_replies(
     args = SimpleNamespace(
         channel="architecture",
         body=root_body,
-        with_agents="codex,claude",
+        with_agents="deepseek,claude",
         max_rounds=4,
         review=False,
     )
 
     assert _discuss.handle_discuss(args) == 0
     assert observed["rounds"] == 3
-    assert observed["participants"] == ("codex", "claude")
+    assert observed["participants"] == ("deepseek", "claude")
     assert root_body in str(observed["prompt"])
     assert pinned_context in str(observed["prompt"])
     assert "prior message 204" not in str(observed["prompt"])

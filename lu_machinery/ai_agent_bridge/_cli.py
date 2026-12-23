@@ -1594,7 +1594,7 @@ def _kimi_request_error(args) -> str | None:
     command line is checked against the static route registry before any
     store or provider is touched.
     """
-    from lu_machinery.agent_runtime.acpx_discuss import AcpxDiscussionError, refuse_kimi_discussion
+    from lu_machinery.agent_runtime.acpx_discuss import AcpxDiscussionError, require_discussion_seats
 
     from ._acp_compat import refuse_kimi_compat
     from ._discuss import _parse_agent_models, _parse_csv
@@ -1612,7 +1612,7 @@ def _kimi_request_error(args) -> str | None:
                 models = _parse_agent_models(args.models) if getattr(args, "models", None) else {}
             except ValueError:  # the handler reports a malformed --models; the seats are still checked
                 models = {}
-            refuse_kimi_discussion(_parse_csv(args.with_agents), models)
+            require_discussion_seats(_parse_csv(args.with_agents), models)
     except (KimiAdmissionRefused, AcpxDiscussionError) as exc:
         return f"❌ {exc}"
     return None

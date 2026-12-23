@@ -66,7 +66,7 @@ def test_acp_provider_contract_failure_is_scoped_and_recovers(monkeypatch, tmp_p
     assert acp_health.probe_acp_health(tmp_path)["deepseek"]["eligible"] is True
 
 
-@pytest.mark.parametrize("lane", ["codex", "cursor", "claude"])
+@pytest.mark.parametrize("lane", ["cursor", "claude"])
 def test_acp_missing_builtin_exec_excludes_only_that_lane(monkeypatch, tmp_path, lane):
     _healthy_probes(monkeypatch)
 
@@ -88,15 +88,6 @@ def test_acp_unavailable_probe_is_unknown_and_ineligible(monkeypatch):
     health = acp_health.probe_acp_health(Path("."))
     assert all(row["healthy"] is None and row["eligible"] is False for row in health.values())
     assert all(row["failure_code"] == "probe_unavailable" for row in health.values())
-
-
-def test_codex_acp_never_advertises_toolful_bridge_as_ordinary_ask_lane(monkeypatch, tmp_path):
-    _healthy_probes(monkeypatch)
-    health = acp_health.probe_acp_health(tmp_path)
-    assert health["codex"]["eligible"] is False
-    assert health["codex"]["healthy"] is False
-    assert health["codex"]["failure_code"] == "acp_adapter_incompatible"
-    assert health["claude"]["eligible"] is True
 
 
 def test_acp_missing_generic_exec_does_not_exclude_builtin_routes(monkeypatch, tmp_path):

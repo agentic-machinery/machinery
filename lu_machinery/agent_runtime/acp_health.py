@@ -68,14 +68,14 @@ def probe_acp_health(cwd: Path) -> dict[str, dict[str, Any]]:
         # Kimi: web, UI and backend coding only; every ACP call is refused.
         if is_kimi_seat(lane) or is_kimi_seat(participants[lane].get("agent"), model=participants[lane].get("model")):
             return lane, result(code="policy_refused", unknown=True)
+        if lane in acpx.ACPX_TEXT_ONLY_REFUSALS:
+            return lane, result(code="acp_adapter_incompatible")
         try:
             executable = acpx._PARTICIPANT_PROVIDER_BINARIES.get(lane)
             if (executable or lane == "grok") and not custom_exec_healthy:
                 unknown = custom_exec_healthy is None
                 return lane, result(code="probe_unavailable" if unknown else "cli_incompatible", unknown=unknown)
             if executable:
-                if lane == "agy":
-                    acpx._require_text_agent(adapter_label="ACP routing")
                 return lane, dict(providers[executable])
             if lane == "grok":
                 grok = acpx._resolve_grok_binary()
@@ -85,9 +85,6 @@ def probe_acp_health(cwd: Path) -> dict[str, dict[str, Any]]:
                 target = participants[lane]["agent"]
                 help_text = acpx._probe_cli_help(binary, target, "exec")
                 missing = not (f"{target} " in root_help and "--file" in help_text)
-                if lane == "codex" and not missing:
-                    # The pinned bridge cannot request a tool-free thread (AcpxAdapter).
-                    return lane, result(code="acp_adapter_incompatible")
                 if lane == "claude":
                     acpx._require_local_claude_acp_adapter(binary, adapter_label="ACP routing")
                     # The seat launches the host Claude Code; per-model floors apply per ask.

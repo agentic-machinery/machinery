@@ -266,12 +266,13 @@ def handle_discuss(args) -> int:
         except ValueError as exc:
             print(f"❌ {exc}", file=sys.stderr)
             return 1
-    # Kimi seats never join discussions: one gate on the effective seats and
-    # models (--models overrides included) before any channel write.
-    from lu_machinery.agent_runtime.acpx_discuss import AcpxDiscussionError, refuse_kimi_discussion
+    # Kimi seats and seats that cannot start without tools never join discussions:
+    # one gate on the effective seats and models (--models overrides included)
+    # before any channel write.
+    from lu_machinery.agent_runtime.acpx_discuss import AcpxDiscussionError, require_discussion_seats
 
     try:
-        refuse_kimi_discussion(with_agents, agent_models)
+        require_discussion_seats(with_agents, agent_models)
     except AcpxDiscussionError as exc:
         print(f"❌ {exc}", file=sys.stderr)
         return 2
