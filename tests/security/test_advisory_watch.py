@@ -104,8 +104,8 @@ class World:
                 assert not any(word in f"{argv} {stdin}" for word in ("domutils", "pypdf", "GHSA", "CVE", "3.2.2", "2.8.0", "4.1.0"))
         return {verb: [(a, s) for v, a, s in self.calls if v == verb] for verb in {v for v, _, _ in self.calls}}
 
-    def end_task(self, task_id):
-        (self.tasks / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": "done"}), encoding="utf-8")
+    def record(self, task_id, status="done"):
+        (self.tasks / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": status}), encoding="utf-8")
 
 
 @pytest.fixture
@@ -134,7 +134,7 @@ def test_new_advisory_gets_one_issue_and_one_task_and_waiting_pulls_name_them(wo
     assert "issue #12, wait for PR #15" in second["commit-status"][0][0][-1]
     assert world.tick(36) == {}
 
-    world.end_task("advisory-fix-kube-dojo-12-1")
+    world.record("advisory-fix-kube-dojo-12-1")
     assert set(world.tick(62)) == {"channel"}  # still on main: claude-cto hears it, no second task
 
     world.lock(domutils="4.1.2", pypdf="7.4.0")
@@ -160,13 +160,15 @@ def test_finding_during_a_running_task_goes_to_that_task_and_is_not_lost(world):
         "claude-cto", "advisory-fix-kube-dojo-12-1")
     assert "pypdf 6.21.4 (fixed in 7.2.0)" in details
     assert "pypdf" not in pointer and "GHSA" not in pointer and "Ask claude-cto" in pointer
-    world.end_task("advisory-fix-kube-dojo-12-1")
-    started = world.tick(62)["dispatch"]
+    world.record("advisory-fix-kube-dojo-12-1", "running")
+    assert "dispatch" not in world.tick(451)  # it waited for capacity and still runs after more than six hours
+    world.record("advisory-fix-kube-dojo-12-1")
+    started = world.tick(482)["dispatch"]
     assert len(started) == 1
     brief = (world.state_dir / "advisory-fix-kube-dojo-12-2.md").read_text(encoding="utf-8")
     assert "pypdf 6.21.4" in brief
     assert "domutils" not in brief
-    assert "dispatch" not in world.tick(93)
+    assert "dispatch" not in world.tick(513)
 
 
 def test_fix_merged_between_two_scans_alerts_nobody_and_starts_nothing(world):
@@ -175,7 +177,7 @@ def test_fix_merged_between_two_scans_alerts_nobody_and_starts_nothing(world):
     world.lock(domutils="3.2.2", pypdf="6.21.4")
     world.tick(31)  # the running task hears of the second finding
     world.lock(domutils="4.1.2", pypdf="7.4.0")
-    world.end_task("advisory-fix-kube-dojo-12-1")
+    world.record("advisory-fix-kube-dojo-12-1")
     assert set(world.tick(36)) == {"commit-status"}  # the next scan is due at 61
     assert world.result == "findings=0"
 
@@ -187,7 +189,7 @@ def test_task_that_ends_during_a_scan_is_judged_by_the_next_one(world):
 
     def merge_and_end():
         world.lock(domutils="4.1.2", pypdf="7.4.0")
-        world.end_task("advisory-fix-kube-dojo-12-1")
+        world.record("advisory-fix-kube-dojo-12-1")
 
     world.during_scan = merge_and_end
     assert world.tick(31) == {}
@@ -219,7 +221,7 @@ def test_alias_added_later_does_not_make_the_finding_new(world, monkeypatch):
     row = RECORDED["npm", "domutils"]
     monkeypatch.setitem(RECORDED, ("npm", "domutils"), {**row, "aliases": []})
     world.tick(0)
-    world.end_task("advisory-fix-kube-dojo-12-1")
+    world.record("advisory-fix-kube-dojo-12-1")
     world.tick(5)
     monkeypatch.setitem(RECORDED, ("npm", "domutils"), row)
     renamed = world.tick(36)

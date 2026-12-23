@@ -262,8 +262,8 @@ def _task_ended(task: Mapping[str, Any], now: datetime) -> bool:
         record = read_task_record(tasks_dir() / f"{task['id']}.json")
     except (OSError, ValueError):
         record = None
-    if isinstance(record, dict) and record.get("status") in tuple(TERMINAL):
-        return True
+    if isinstance(record, dict):  # it can wait in the dispatch queue and then run for longer than the limit below
+        return record.get("status") in tuple(TERMINAL)
     return now - datetime.fromisoformat(task["started_at"]) > timedelta(hours=settings()["task_ended_after_hours"])
 
 

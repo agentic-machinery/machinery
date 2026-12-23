@@ -4,7 +4,7 @@ owner: claude-cto  # gets the private findings and starts the fix tasks
 scan_every_minutes: 30
 stale_after_minutes: 60  # tell the owner when a repository was not read for this long
 task_hard_timeout_s: 10800
-task_ended_after_hours: 6  # a fix task without a readable final status counts as ended after this
+task_ended_after_hours: 6  # a fix task without a readable task record counts as ended after this
 command_timeout_s: 180
 github_timeout_s: 30
 # Watched repositories by their fleet_repos.yaml key; remove a row to stop watching it.
