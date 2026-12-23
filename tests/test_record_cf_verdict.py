@@ -32,6 +32,7 @@ from tests.review.conftest import (
 from tests.review.record_support import SHA as SHA
 from tests.review.record_support import setup_record as _setup_record
 from tests.review.record_support import write_task as write_task
+from tests.review.test_capability_charge import budget_merge_repo as budget_merge_repo
 
 CURRENT_SOL = current_sol()
 
@@ -1333,6 +1334,47 @@ def test_a_capability_failure_that_can_still_take_the_exemption_holds_the_grant(
         comments.append(event(pending))
         assert recorder.dispatch_budget_check(
             REPOSITORY, number=42, branch=BRANCH, head=SHA, task_root=tasks)["rounds_used"] == 2
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize(("lacks", "refusal"), [
+    ("newest main", "REVIEW_EXTENSION_BELOW_CAP"),
+    ("PR head", "REVIEW_EXTENSION_BELOW_CAP"),
+    ("every PR commit", "REVIEW_EXTENSION_BELOW_CAP"),
+    ("a commit nobody has", "git fetch"),
+    ("nothing, an ordinary commit", None),
+])
+def test_a_grant_needs_proof_that_no_reviewed_head_was_a_free_clean_merge(
+    monkeypatch, tmp_path, capsys, budget_merge_repo, lacks, refusal,
+):
+    """Defect class: a checkout behind GitHub cannot prove a free clean merge, and the grant counts it as spent."""
+    from lu_machinery.review import round_extension
+    from tests.review.record_support import BRANCH, REPOSITORY, recorded_verdict
+
+    origin, git, commit, files, root, approved, base, merge = budget_merge_repo
+    if lacks == "nothing, an ordinary commit":
+        merge = commit(files(1, 1), approved)
+    head = commit(files(2, 1), merge)
+    git("symbolic-ref", "HEAD", "refs/heads/main")
+    git("config", "uploadpack.allowAnySHA1InWant", "true")  # as GitHub does
+    git("update-ref", "refs/heads/main", root if lacks == "newest main" else base)
+    local_pr = {"PR head": merge, "every PR commit": root}.get(lacks, head)
+    git("update-ref", "refs/heads/pr", local_pr)
+    checkout = tmp_path / "checkout"
+    git("clone", "-q", "--no-local", str(origin), str(checkout))
+    git("update-ref", "refs/heads/main", base)
+    git("update-ref", "refs/heads/pr", head)
+
+    _, comments, _ = _capped_pr(monkeypatch, tmp_path, REPOSITORY, 1)
+    monkeypatch.setattr(recorder, "_review_repository_root", lambda *_a: checkout)
+    monkeypatch.setattr(recorder, "_learner_content", lambda *_a, **_k: False)
+    monkeypatch.setattr(round_extension, "_open_pr", lambda *_a: (head, BRANCH))
+    comments += [
+        recorded_verdict(approved, "APPROVED", task_id="approval"),
+        recorded_verdict("e" * 40 if lacks == "a commit nobody has" else merge, "CHANGES_REQUESTED", task_id="update"),
+    ]
+    assert recorder.main(EXTENSION_ARGS) == (1 if refusal else 0)
+    assert (refusal or '"comment": "posted"') in capsys.readouterr().out
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")

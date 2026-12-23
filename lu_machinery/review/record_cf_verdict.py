@@ -2055,6 +2055,21 @@ def refuse_excluded_only_range(facts: BranchReviewFacts, *, repo_root: Path, exc
         )
 
 
+def _import_commit(repo_root: Path, sha: str) -> None:
+    """Fetch a commit GitHub named when this checkout lacks it; no ref changes."""
+    deadline = time.monotonic() + BRANCH_FACTS_TIMEOUT_S
+    try:
+        _facts_git(repo_root, ["cat-file", "-e", f"{sha}^{{commit}}"], deadline=deadline, code=FACTS_TARGET_UNKNOWN)
+    except BranchFactsError as exc:
+        if exc.timed_out:
+            raise
+        _facts_git(
+            repo_root, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                        "--no-prune", "--refmap=", "origin", sha],
+            deadline=deadline, code=FACTS_TARGET_UNKNOWN,
+        )
+
+
 def pr_review_facts(
     repository: str,
     pr_number: int,
@@ -2099,17 +2114,7 @@ def pr_review_facts(
         # leaving tracking refs and FETCH_HEAD untouched even if the configured remote has a refmap.
         if not current_head or not SHA.fullmatch(head_sha) or head_sha not in github_shas:
             raise RecordError("PR head missing from the verified commit listing")
-        deadline = time.monotonic() + BRANCH_FACTS_TIMEOUT_S
-        try:
-            _facts_git(repo_root, ["cat-file", "-e", f"{head_sha}^{{commit}}"], deadline=deadline, code=FACTS_TARGET_UNKNOWN)
-        except BranchFactsError as exc:
-            if exc.timed_out:
-                raise
-            _facts_git(
-                repo_root, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                            "--no-prune", "--refmap=", "origin", head_sha],
-                deadline=deadline, code=FACTS_TARGET_UNKNOWN,
-            )
+        _import_commit(repo_root, head_sha)
     exclude, base = default_branch_review_base(repo_root, head_sha, fetch=fetch)
     facts = collect_branch_review_facts(
         repository=repository,
@@ -3159,7 +3164,9 @@ def _trusted_verdict_shas(comments: Sequence[Mapping[str, Any]], login: str) -> 
     return {marker["sha"] for _, marker in _trusted_markers(comments, login)}
 
 
-def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_tip: str) -> list[str] | None:
+def clean_base_merge_descent(
+    repo_root: Path, *, approved: str, head: str, base_tip: str, strict: bool = False,
+) -> list[str] | None:
     """The base commits ``head`` merges after ``approved``, when that is all it adds; else None.
 
     The head must be one two-parent merge directly after ``approved``, with
@@ -3167,7 +3174,8 @@ def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_
     conflict, and the head's tree must be exactly Git's merge result (an empty
     remerge diff). This budget-only proof does not change the stricter merge
     proof used for author attribution. Missing objects, conflicts, any edit in
-    the merge and proof errors grant no exemption.
+    the merge and proof errors grant no exemption. With ``strict`` a proof
+    that could not be made (a missing object, a Git error) refuses instead.
     """
     deadline = time.monotonic() + BRANCH_FACTS_TIMEOUT_S
     try:
@@ -3180,6 +3188,8 @@ def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_
                 ["git", "merge-base", "--is-ancestor", parents[1], base_tip],
                 env=env, capture_output=True, check=False, timeout=30,
             )
+            if ancestry.returncode not in (0, 1):
+                raise OSError("git merge-base failed")
             if ancestry.returncode != 0:
                 return None
             # Binary-ours and modify/delete conflicts can have no remerge-diff
@@ -3188,7 +3198,9 @@ def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_
                 ["git", "merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", *parents],
                 env=env, capture_output=True, check=False, timeout=30,
             )
-            if merge.returncode != 0:  # 1 is a conflict; anything else is an error
+            if merge.returncode not in (0, 1):
+                raise OSError("git merge-tree failed")
+            if merge.returncode != 0:  # a conflict
                 return None
             fields = merge.stdout.decode("utf-8").split("\0")
             if len(fields) != 2 or fields[1] != "" or not SHA.fullmatch(fields[0]):
@@ -3200,7 +3212,9 @@ def clean_base_merge_descent(repo_root: Path, *, approved: str, head: str, base_
             )
             if set(diff.stdout.decode("utf-8").split("\0")) - {""}:
                 return None
-    except (RecordError, OSError, subprocess.SubprocessError, UnicodeError):
+    except (RecordError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        if strict:
+            raise RecordError(f"clean merge {head[:12]} cannot be checked: {exc}") from exc
         return None
     return [parents[1]]
 

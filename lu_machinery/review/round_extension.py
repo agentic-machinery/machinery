@@ -6,10 +6,10 @@ import argparse
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from functools import partial
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -100,6 +100,32 @@ def read_extensions(
     return tuple(extensions)
 
 
+def _clean_merge_proof(
+    review_root: Path, repository: str, sha: str, approved: set[str],
+) -> tuple[Callable[[str, str], list[str] | None], Callable[[str], dict[str, Any]]]:
+    """The proof that a clean merge onto one of the ``approved`` heads spent no round, and those heads' own facts.
+
+    Admission counts a merge it cannot prove as a spent round. A grant must not: it reads the newest default branch,
+    fetches what is missing, and refuses when a proof cannot be made.
+    """
+    tip = ""
+    contexts: dict[str, dict[str, Any]] = {}
+    if approved:  # without an approval no merge is free
+        for head in (sha, *approved):
+            recorder._import_commit(review_root, head)
+        tip, _ = recorder.default_branch_review_base(review_root, sha)
+        contexts = {head: recorder.head_approval_context(review_root, head, repository=repository, fetch=False)
+                    for head in approved}
+
+    def prove(anchor: str, head: str) -> list[str] | None:
+        if not head:
+            return None
+        recorder._import_commit(review_root, head)
+        return recorder.clean_base_merge_descent(review_root, approved=anchor, head=head, base_tip=tip, strict=True)
+
+    return cache(prove), contexts.__getitem__
+
+
 def _require_cap(
     repository: str, active: str, pr: int, branch: str, sha: str, *, granted: int,
     comments: Sequence[Mapping[str, Any]], login: str, task_root: Path, review_root: Path,
@@ -122,14 +148,15 @@ def _require_cap(
     # Decide whether a new head could open a charged round. Include the current head in
     # the history so the CTO can extend the cap as soon as the last round has been spent.
     # A review that can still give its round back has not spent it, so every way they can settle must reach the cap.
-    prove = recorder._clean_merge_descent_prover(review_root, sha, fetch=False)
+    prove, approval_context = _clean_merge_proof(review_root, repository, sha, {
+        marker["sha"] for _, marker in recorder._trusted_markers(comments, login) if marker["verdict"] == "APPROVED"
+    })
 
     def reaches_cap(history: recorder._Charging) -> bool:
         try:
             recorder.require_review_round_within_budget(
                 comments, "", login, budget=budget, pr=pr,
-                prove_merge_only=lambda anchor, candidate: prove(anchor, candidate) if candidate else None,
-                approval_context=partial(recorder.head_approval_context, review_root, repository=repository, fetch=False),
+                prove_merge_only=prove, approval_context=approval_context,
                 repair_heads=repair_heads(
                     recorder._repair_receipts(task_root), repository=repository, number=pr, branch=branch),
                 dispatched_heads=lambda: frozenset(history.rounds),
