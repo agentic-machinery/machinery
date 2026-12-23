@@ -8,8 +8,9 @@ argument-hint: "[local | commit <sha> | branch <branch> <base> | pr <number>]"
 
 Take the target from `$ARGUMENTS`. A clean working tree never stands in for a commit or PR that was asked for.
 Only the `code` and `infra` profiles are reviewed here. Learner content goes to `$curriculum-lifecycle`, or
-`$track-completion` for one module, whose `$post-build-review` is the one semantic gate; `resolve-reviewer`
-refuses it here. `freeze` may store `ukrainian` only to carry behavior proof.
+`$track-completion` for one module, whose `$post-build-review` is the one semantic gate; its Ukrainian reviewers come
+from the [`ukrainian` profile](../review-loop/references/ukrainian.md#seats). `freeze` may store `ukrainian` only to
+carry behavior proof.
 
 - **The author or coordinator** follows the [checklist](local-code-review-checklist.md): target, frozen scope,
   static checks, independent reviewer, findings and behavior proof.
@@ -27,8 +28,8 @@ identity proves no independence. The reviewer must be cross-family, or any quali
 
 For code review only, and only when no eligible outside-family reviewer exists (`workflow.md` § Merge policy):
 
-1. Resolve with `closeout_cli resolve-reviewer --review-mode red_team`, with the `--claude-account` of checklist
-   Step 4.
+1. Resolve as in [review-loop step 2](../review-loop/SKILL.md#steps), `--claude-account` included, and add
+   `--review-mode red_team`.
 2. Dispatch a separate, fresh-session review task with `--review-mode red_team --prompt-file <file>`. The
    prompt text must name a red team and stay unchanged after admission.
 3. Add `--review-mode red_team --red-team-prompt <file>` to the recorder command.

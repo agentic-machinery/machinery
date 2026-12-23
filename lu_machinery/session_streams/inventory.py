@@ -387,26 +387,3 @@ def epic_handoff_map(
         rec.stream_id: rec.handoff_candidates
         for rec in load_stream_epic_inventory(repo_root, streams_yaml=streams_yaml)
     }
-
-
-def inventory_covers_issue_streams(
-    repo_root: Path,
-    *,
-    streams_yaml: Path | None = None,
-) -> tuple[bool, list[str]]:
-    """Return (ok, missing_stream_ids) vs issue_streams.yaml epic numbers."""
-    records = load_stream_epic_inventory(repo_root, streams_yaml=streams_yaml)
-    present = {r.epic_number for r in records}
-    path = resolve_streams_yaml(repo_root, streams_yaml)
-    streams = _load_streams_doc(path)
-    expected: set[int] = set()
-    for body in streams.values():
-        if not isinstance(body, dict):
-            continue
-        for raw in body.get("epics") or []:
-            try:
-                expected.add(int(raw))
-            except (TypeError, ValueError):
-                continue
-    missing = sorted(f"epic:{n}" for n in expected - present)
-    return (not missing, missing)

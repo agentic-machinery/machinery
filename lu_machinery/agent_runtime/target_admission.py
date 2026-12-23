@@ -948,22 +948,11 @@ def stored_kimi_request(recipients: Iterable[object], *, attachments: Iterable[A
     return False
 
 
-def resolve_sender(agent: str, *, static_agents: Collection[str], warnings: list[str]) -> str:
-    """The live holder of a sending slot, for self-fanout checks only; never a delivery target.
-
-    An unheld sender is not a delivery concern, so it adds no warning; a
-    failed lookup does.
-    """
-    return _slot_holder(agent, static_agents=static_agents, warnings=warnings, warn_if_unheld=False)
-
-
 def describe_slot_holder(slot: str) -> Any:
     """The read-only lease facts for ``slot`` (``SlotHolderResult``), for display; never a delivery target."""
     from lu_machinery.orchestration import slot_routing
 
     return slot_routing.resolve_slot_holder(slot)
-
-
 
 
 def _retired_successor(seat: str | None) -> str | None:

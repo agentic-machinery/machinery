@@ -365,12 +365,6 @@ def unneeded_env_var_names(env: Mapping[str, str], provider: str, *, harness: st
     return drop
 
 
-def without_unneeded_secrets(env: Mapping[str, str], provider: str, *, harness: str | None = None) -> dict[str, str]:
-    """Copy ``env`` using the shared CLI child credential policy."""
-    dropped = set(unneeded_env_var_names(env, provider, harness=harness))
-    return {name: value for name, value in env.items() if name not in dropped}
-
-
 def dispatcher_provider_auth(agent: str, *, provider: str | None = None) -> frozenset[str]:
     """Authorized auth/login env var names for one minimal-dispatcher child start."""
     if agent not in DISPATCHER_PROVIDER_AUTH:
