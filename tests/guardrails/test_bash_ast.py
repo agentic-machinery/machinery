@@ -170,14 +170,14 @@ def test_directory_is_the_one_bash_changes_to(tmp_path: Path):
     (root / "link").symlink_to("a/b")
     steps = ("cd link", "cd link; cd ..", "cd -P link; cd ..", "pushd -n a", "pushd a", "cd a; cd -", "C=cd; f() { $C a; }; f", "eval cd a", "trap 'cd a' USR1; kill -USR1 $$; :", "cd a | :", "cd -- a", "read CDPATH <<< $PWD/a; cd b",
         "mkdir -p b; CDPATH=$PWD/a cd b", "case x in x) cd a;& y) :;; esac", "shopt -s lastpipe; : | cd a", "cd a -- || :", "E=; C=echo; [ -d a ] && C=cd; $E $C a",
-        "command $(echo) cd a", "cd() { :; }; cd a", "cd a >/missing/x || :", "eval -- cd a", "mapfile -c 1 -C 'cd a #' <<< x")
+        "command $(echo) cd a", "cd() { :; }; cd a", "cd a >/missing/x || :", "eval -- cd a", "command -pv cd a", "mapfile -c 1 -C 'cd a #' <<< x")
     known = 0
     for step in steps:
         done = subprocess.run(["bash", "-c", f"{{ {step}; }} >/dev/null; pwd -P"], cwd=root, check=True, capture_output=True, text=True, timeout=20)
         reported = bash_ast.commands(f"{step}; p", cwd=str(root), inherited={}, environment=())[-1].cwd
         assert reported is None or os.path.realpath(reported) == done.stdout.strip(), step
         known += reported is not None
-    assert known == 6  # ``cd link``, ``pushd a``, ``eval cd a``, ``cd a | :``, ``cd -- a`` and ``eval -- cd a``
+    assert known == 7  # ``cd link``, ``pushd a``, ``eval cd a``, ``cd a | :``, ``cd -- a``, ``eval -- cd a`` and ``command -pv``
     # ``CDPATH`` may be set when the caller does not say which variables exist.
     assert bash_ast.commands("cd a; p", cwd=str(root), inherited={})[-1].cwd is None
     # A function runs in the directory of its call.

@@ -13,7 +13,7 @@ follow therefore costs knowledge and does not give a wrong value.
 Five forms are not seen, because only a command written to deceive needs them: an unknown program
 that is ``eval``, ``source`` or ``cd``, a function or ``trap`` from a sourced file that changes a variable of the
 command, a name built inside arithmetic (``A="$B=5"; ((A))``), ``set -k``, and a line that Bash gives up half
-way after an arithmetic error.
+way after an error in arithmetic or for a ``readonly`` variable.
 """
 
 from __future__ import annotations
@@ -308,7 +308,7 @@ def _bare(words: list[str | None]) -> list[str | None]:
     """The words after any ``command`` or ``builtin``; none for ``command -v``, which runs nothing."""
     while words and words[0] in ("command", "builtin"):
         options = list(itertools.takewhile(lambda word: word and word.startswith("-"), words[1:]))
-        words = [] if {"-v", "-V"}.intersection(options) else words[1 + len(options) :]
+        words = [] if any("v" in str(option).lower() for option in options) else words[1 + len(options) :]
     return words
 
 
