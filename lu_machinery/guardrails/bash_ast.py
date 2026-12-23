@@ -17,10 +17,10 @@ from dataclasses import dataclass, replace
 
 from lu_machinery.common import json_depth
 
-_TIMEOUT_SECONDS = 2.0
-_MAX_BYTES = 1_000_000
+_TIMEOUT_SECONDS = 2.0  # not-a-parameter: a hung parser must not hang the hook
+_MAX_BYTES = 1_000_000  # not-a-parameter: more than any command line can hold
 _MAX_DEPTH = json_depth.MAX_DEPTH_CEILING  # tree levels; each ``&&`` or ``|`` adds two
-_MAX_VALUES = 64  # a word with more possible values than this is a hole
+_MAX_VALUES = 64  # not-a-parameter: a word with more possible values is a hole
 
 # The text of a word with its unknown pieces as ``None``.
 Value = tuple[str | None, ...]
