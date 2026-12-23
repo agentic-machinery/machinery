@@ -40,6 +40,7 @@ BROWSER_BIN_ENV = "LU_VERIFY_BROWSER_BIN"
 # Suffixes of a start's own ID: checks of one worker share the directory, and none may take another's socket.
 _SITE_SOCKET = ".site"
 _DEVTOOLS_SOCKET = ".devtools"
+_CALLER_SOCKET = ".caller"
 _INSIDE = "/run/page"  # not-a-parameter: a mount point inside the namespace
 _HOME_INSIDE = "/run/browser-home"  # not-a-parameter: a mount point inside the namespace
 _RELAY_INSIDE = "/run/page-relay.py"  # not-a-parameter: a mount point inside the namespace
@@ -216,7 +217,8 @@ class HostBrowser:
 
     def _hold(self, binary: Path, deadline: float) -> int:
         """Start bubblewrap around the inner relay and return the pid of the namespaces' init."""
-        argv = [str(_system("bwrap")), "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+        # The relay is process 1, so the kernel ends everything else with it. Bubblewrap's own would wait for orphans.
+        argv = [str(_system("bwrap")), "--as-pid-1", "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
                 "--unshare-uts", "--new-session", "--clearenv", "--cap-drop", "ALL"]
         system = [path for path in _system_reads() if path.is_dir()]
         for path in system:
@@ -251,7 +253,8 @@ class HostBrowser:
                 devtools.listen(16)
                 site = f"unix:{_INSIDE}/{self.name}{_SITE_SOCKET}"
                 self.holder = _relay(
-                    [f"tcp:{_SITE_HOSTS}:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:{_LOOPBACK}:{self.devtools_port}"],
+                    [f"tcp:{_SITE_HOSTS}:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:{_LOOPBACK}:{self.devtools_port}",
+                     f"until=unix:{_INSIDE}/{self.name}{_CALLER_SOCKET}"],  # the namespace ends with its caller
                     [*argv, "--ro-bind-data", str(fonts.fileno()), "/etc/fonts/fonts.conf",  # not-a-parameter: fontconfig's own path
                      "--info-fd", str(info_write), "--"], _RELAY_INSIDE,
                     pass_fds=(info_write, devtools.fileno(), fonts.fileno()), cwd="/")
@@ -374,7 +377,8 @@ class PageBrowser:
             exchange = PAGE_BROWSER_INSIDE if self._scratch is None else Path(self._scratch.name)
             self._relay = _relay(
                 [f"unix:{exchange / self.name}{_SITE_SOCKET}={self.site}",
-                 f"tcp:{_LOOPBACK}:0=unix:{exchange / self.name}{_DEVTOOLS_SOCKET}"],
+                 f"tcp:{_LOOPBACK}:0=unix:{exchange / self.name}{_DEVTOOLS_SOCKET}",
+                 f"unix:{exchange / self.name}{_CALLER_SOCKET}=hold"],
                 [], str(machinery_path("ops/page_relay.py")))
             port = _ports(self._relay, deadline, "the page relay did not start")[1]
             self._host = (_BrokerBrowser(self.port, self.name) if self._scratch is None

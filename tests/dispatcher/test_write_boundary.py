@@ -28,6 +28,7 @@ from lu_machinery.ops import page_browser
 from tests.dispatcher.test_placement_dispatch import protocol_server as protocol_server
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import host_layout as host_layout
+from tests.ops.test_page_browser import calling
 from tests.opsec.test_git_push_scan import push_sandbox  # noqa: F401
 from tests.wait_helpers import wait_until
 
@@ -3105,7 +3106,7 @@ def test_a_page_check_that_is_never_admitted_leaves_the_running_one_its_site(tmp
             with pytest.raises(page_browser.PageBrowserError):  # the broker does not answer this one
                 late.start(time.monotonic() + 30)
             with socket.socket(socket.AF_UNIX) as browser:
-                browser.connect(str(next(tmp_path.glob(f"{running.name}*")).relative_to(tmp_path)))
+                browser.connect(str(next(tmp_path.glob(f"{running.name}.site")).relative_to(tmp_path)))
                 site.accept()[0].close()
             with pytest.raises(TimeoutError):
                 other.accept()
@@ -3128,8 +3129,9 @@ def test_page_browser_start_ends_with_the_callers_time(tmp_path, monkeypatch):
     assert failure.value.reason_code == "browser_startup_timeout"
 
 
-def test_cleanup_ends_a_page_browser_that_is_still_starting(broker, tmp_path, monkeypatch):
-    """Defect class: a cancelled run leaves the browser that was starting on the host."""
+@pytest.mark.parametrize("cancelled", ["run", "page check"])
+def test_a_page_browser_that_is_still_starting_ends_with_whoever_asked(broker, tmp_path, monkeypatch, cancelled):
+    """Defect class: a cancelled run or page check leaves the browser that was starting on the host."""
     fake = tmp_path / "bin" / "browser"
     fake.parent.mkdir()
     fake.write_text("#!/bin/sh\nexec sleep 60\n")
@@ -3138,13 +3140,19 @@ def test_cleanup_ends_a_page_browser_that_is_still_starting(broker, tmp_path, mo
     broker.page_exchange = tmp_path / "exchange"
     broker.page_exchange.mkdir()
     replies = []
-    request = threading.Thread(target=lambda: replies.append(
-        broker._page_browser(_start(wait=40))))
-    request.start()
-    wait_until(lambda: broker.page_browser is not None and broker.page_browser.browser is not None, timeout=30,
-               message="the browser waits for its announcement")
-    started = [broker.page_browser.browser, broker.page_browser.holder]
-    broker.server, broker.thread, broker.connections = socket.socket(), request, {request}
-    broker.cleanup()
+    request = threading.Thread(target=lambda: replies.append(broker._page_browser(_start(wait=40))))
+    with calling(broker.page_exchange, "a" * 32) as end_check:
+        request.start()
+        wait_until(lambda: broker.page_browser is not None and broker.page_browser.browser is not None, timeout=30,
+                   message="the browser waits for its announcement")
+        started = [broker.page_browser.browser, broker.page_browser.holder]
+        broker.server, broker.thread, broker.connections = socket.socket(), request, {request}
+        if cancelled == "run":
+            broker.cleanup()
+        else:
+            end_check()
+        request.join(timeout=15)
     assert [process.returncode is not None for process in started] == [True, True]
-    assert not request.is_alive() and json.loads(replies[0]["stdout"])["reason_code"] == "browser_sandbox_unavailable"
+    assert not request.is_alive() and broker.page_browser is None
+    assert replies[0]["returncode"] == 1 and json.loads(replies[0]["stdout"])["reason_code"].startswith("browser_")
+    broker.server.close()
