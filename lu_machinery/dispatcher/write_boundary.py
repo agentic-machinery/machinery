@@ -2293,7 +2293,8 @@ class _Boundary:
         if link_interpreter:
             try:
                 if self.args.mode == "read-only":
-                    review_venv = agy_sandbox._review_venv(repository, self.worktree, boundary)
+                    review_venv = agy_sandbox._review_venv(repository, self.worktree, boundary,
+                                                            told_main=os.environ.get(agy_sandbox.REVIEW_MAIN_ENV))
                 self.created_interpreter = agy_sandbox._link_interpreter(self.worktree, review_venv)
             except Refused:
                 raise
@@ -3627,6 +3628,7 @@ def main(argv: list[str]) -> int:
         return REFUSED
     args.provider_env = dict(os.environ)  # the provider's own environment, before the host context is applied
     args.provider_env.pop(PLACEMENT_HOST_CONTEXT_ENV, None)
+    args.provider_env.pop(agy_sandbox.REVIEW_MAIN_ENV, None)
     for name in _PLACED_FLEET_ENV:
         # Only the placed unit's host options may select the relay. The sandbox never gets these settings.
         args.provider_env.pop(name, None)
