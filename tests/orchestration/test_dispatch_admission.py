@@ -3850,6 +3850,22 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
     assert amb_exc.value.code == "policy_ambiguous"
 
 
+def test_a_v2_policy_written_for_opus_55_still_loads_and_names_the_current_seat():
+    """Defect class: moving the Claude seat makes a product's valid v2 file unreadable, which stops all its dispatches."""
+    from lu_machinery.orchestration import product_policy
+
+    seats = _v2_policy_doc()["seats"]["ukrainian_review_seats"]
+    earlier = [{**seat, "model": "claude-opus-5-5"} if seat["route"] == "claude" else seat for seat in seats]
+    policy = product_policy.parse_policy(_v2_policy_doc(seats=earlier), file_name="admission_policy.v2.json")
+    admitted = {
+        model: policy.is_ukrainian_review_seat(
+            "claude", "anthropic", model=model, transport="native_claude", sources_available=True
+        )
+        for model in ("claude-opus-5-6", "claude-opus-5-5")
+    }
+    assert admitted == {"claude-opus-5-6": True, "claude-opus-5-5": False}
+
+
 def test_a_v2_policy_with_any_other_new_seat_is_refused():
     """Defect class: schema v2 widens the safety envelope beyond the single operator-ordered Opus seat."""
     from lu_machinery.orchestration import product_policy

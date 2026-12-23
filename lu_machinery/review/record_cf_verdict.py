@@ -595,9 +595,10 @@ def _signed_off(reply: str, signals: _SecuritySignals) -> bool:
     return isinstance(explanation, str) and explanation.split("\n", 1)[0] == SECURITY_ATTESTATION
 
 
-def _critical_review_seat(task: Mapping[str, Any], model: str) -> bool:
+def _critical_review_seat(task: Mapping[str, Any], model: str, *, published: bool = False) -> bool:
     """Whether the reviewer's catalog seat holds the ``critical_review`` role (critical and security sign-off)."""
-    return any("critical_review" in candidate.model_roles for candidate in _review_candidates(task, model))
+    candidates = _review_candidates(task, model, published=published)
+    return any("critical_review" in candidate.model_roles for candidate in candidates)
 
 
 def _inherited_security_reviews(
@@ -732,10 +733,11 @@ def _require_independent_signoff(
         _require_qualified_reviewer(
             replace(facts, subject_seats=facts.subject_seats | subject.seats,
                     subject_families=facts.subject_families | subject.families),
-            task={**task, "review_risk": "critical"}, model=review.model, family=review.family,
+            task={**task, "review_risk": "critical"}, model=review.model, family=review.family, published=True,
         )
         _require_security_approval(
-            sealed, critical=True, critical_seat=_critical_review_seat(record, review.model), inherited=(),
+            sealed, critical=True, critical_seat=_critical_review_seat(record, review.model, published=True),
+            inherited=(),
         )
         return
     raise RecordError("SECURITY_APPROVAL_REFUSED: no independent exact-head security sign-off after all findings")
@@ -2261,8 +2263,30 @@ def _task_flag_values(task: dict[str, Any], key: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _review_candidates(task: Mapping[str, Any], model: str) -> list[Any]:
-    """The catalog review candidates of the reviewer's route and model."""
+def _superseded_seat(agent: str, model: str | None) -> list[Any]:
+    """The family's current seat, standing in for the model it replaced on the route that model ran on (#3160).
+
+    Only while the catalog still gives the earlier model that transport and ``critical_review``.
+    """
+    catalog = load_model_catalog()
+    row = catalog["models"].get(model) or {}
+    endpoint = catalog["review_scheduler"]["endpoints"].get(agent) or {}
+    transport = str(endpoint.get("catalog_transport", ""))
+    if transport not in row.get("transports", ()) or "critical_review" not in row["roles"]:
+        return []
+    identity = {key: endpoint[key] for key in ("participant", "adapter_transport", "catalog_transport", "sealed_executable")}
+    return [
+        replace(candidate, route=agent, endpoint=agent, transport=transport, **identity)
+        for candidate in REVIEW_CANDIDATES.values()
+        if candidate.family == row["family"] and "critical_review" in candidate.model_roles
+    ]
+
+
+def _review_candidates(task: Mapping[str, Any], model: str, *, published: bool = False) -> list[Any]:
+    """The catalog review candidates of the reviewer's route and model.
+
+    ``published`` is only for replaying a trusted, sealed verdict: its model may have left the seat since.
+    """
     # Seat aliases (``grok-build``) name the canonical route the catalog lists.
     agent = normalize_seat(str(task.get("agent") or "")) or ""
     canonical = resolve_catalog_model_id(model)
@@ -2271,6 +2295,8 @@ def _review_candidates(task: Mapping[str, Any], model: str) -> list[Any]:
         for candidate in REVIEW_CANDIDATES.values()
         if candidate.route == agent and resolve_catalog_model_id(candidate.concrete_model) == canonical
     ]
+    if published and not candidates:
+        return _superseded_seat(agent, canonical)
     if agent != "agy":
         return candidates
     # #2356 AC-04: a seat pinned to an AGY account qualifies only a review that ran on that account, so an
@@ -2308,7 +2334,7 @@ def _requires_code_profile(facts: BranchReviewFacts) -> bool:
 
 def _require_qualified_reviewer(
     facts: BranchReviewFacts, *, task: dict[str, Any], model: str, family: str, review_mode: str = "cross_family",
-    low_tier: bool = False,
+    low_tier: bool = False, published: bool = False,
 ) -> None:
     """Evaluate the actual reviewer against the resolver's rules on the branch facts (AC-01).
 
@@ -2334,7 +2360,7 @@ def _require_qualified_reviewer(
         agent, family, resolve_catalog_model_id(model) or model
     ):
         raise RecordError("reviewer not qualified: Ukrainian review needs an eligible Sources-enabled seat")
-    candidates = _review_candidates(task, model)
+    candidates = _review_candidates(task, model, published=published)
     if not candidates:
         raise RecordError(f"reviewer not qualified: {agent}/{model} is not a catalog review candidate")
     if profile == "ukrainian":

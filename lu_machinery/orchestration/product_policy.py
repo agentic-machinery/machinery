@@ -66,7 +66,8 @@ policy may tighten within its version's envelope, never loosen it:
     lowercase transport id, and ``requires_sources`` is a strict JSON boolean;
   - review-seat ceiling adds exactly one new seat to the v1 seats:
     ``route="claude"``, ``family="anthropic"``, ``model="claude-opus-5-6"``,
-    ``transport="native_claude"``, ``requires_sources=true``; the existing v1 seats
+    ``transport="native_claude"``, ``requires_sources=true`` (a file that names the
+    earlier ``claude-opus-5-5`` is read as this seat); the existing v1 seats
     are ``("agy", "google", null, "agy", true)`` and
     ``("codex", "openai", null, "native_codex", true)``; every admitted v2 seat
     requires ``requires_sources: true``; no other new seat, model, or transport is
@@ -98,7 +99,7 @@ import stat
 import sys
 import unicodedata
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import MappingProxyType
@@ -198,6 +199,11 @@ _V2_ANTHROPIC_REVIEW_SEAT = ReviewSeat(
     model="claude-opus-5-6",
     transport="native_claude",
     requires_sources=True,
+)
+# A v2 file written while the seat ran Opus 5.5 (#3160) stays readable; it names the current seat.
+_V2_EARLIER_ANTHROPIC_REVIEW_SEAT = replace(
+    _V2_ANTHROPIC_REVIEW_SEAT,
+    model="claude-opus-5-5",  # not-a-parameter: a value that written policy files hold
 )
 _V2_REVIEW_SEAT_CEILING = frozenset({
     ReviewSeat(route="agy", family="google", model=None, transport="agy", requires_sources=True),
@@ -620,15 +626,14 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
             requires_sources = entry["requires_sources"]
             if type(requires_sources) is not bool:
                 raise ProductPolicyError("policy_field_invalid", f"{where}.requires_sources must be a boolean")
-            review_seats.append(
-                ReviewSeat(
-                    route=route,
-                    family=family,
-                    model=model,
-                    transport=transport,
-                    requires_sources=requires_sources,
-                )
+            seat = ReviewSeat(
+                route=route,
+                family=family,
+                model=model,
+                transport=transport,
+                requires_sources=requires_sources,
             )
+            review_seats.append(_V2_ANTHROPIC_REVIEW_SEAT if seat == _V2_EARLIER_ANTHROPIC_REVIEW_SEAT else seat)
     _unique_skeletons([seat.route for seat in review_seats], "seats.ukrainian_review_seats routes")
     _unique_skeletons([seat.family for seat in review_seats], "seats.ukrainian_review_seats families")
     _unique_skeletons(

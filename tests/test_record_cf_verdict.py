@@ -2980,6 +2980,27 @@ def test_inherited_signal_does_not_force_ukrainian_reviewer_to_repeat_security_s
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("governed", [False, True], ids=["independent", "governs-its-harness"])
+@pytest.mark.parametrize("agent", ["claude", "agy"])
+def test_signoff_published_by_the_model_that_left_the_seat_still_counts(monkeypatch, tmp_path, agent, governed):
+    """Defect class: moving the Claude seat voids a sign-off Opus 5.5 published, which blocks every later approval."""
+    tasks, comments, calls, _ = _security_rounds(monkeypatch, tmp_path)
+    comments[-1]["body"] = comments[-1]["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    path = tasks / "critical-review.json"
+    task = {**json.loads(path.read_text()), "agent": agent, "model": "claude-opus-5-5"}
+    if governed:
+        task["review_subject_seats"] = [agent]
+    path.write_text(json.dumps(task))
+    if governed:
+        with pytest.raises(recorder.RecordError, match=rf"subject exclusion: .*\(subject seat {agent}\)"):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls["posts"] == 1
+        return
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == "APPROVED" and calls["posts"] == 2
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 def test_critical_signoff_does_not_fill_a_missing_ukrainian_seat(monkeypatch, tmp_path):
     tasks, comments, _, statuses = _security_rounds(monkeypatch, tmp_path, author="xai")
     recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")

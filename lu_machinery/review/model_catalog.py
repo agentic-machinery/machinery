@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
@@ -28,6 +29,7 @@ if __name__ == "__main__":
 if TYPE_CHECKING:
     from lu_machinery.review.role_resolution import RoleResolution
 
+_LOG = logging.getLogger(__name__)
 CATALOG_PATH = Path(__file__).resolve().parents[1] / "config" / "model_catalog.yaml"
 PROJECT_ROOT = CATALOG_PATH.parents[2]
 CATALOG_SCHEMA_VERSIONS = {"legacy": "model-catalog.v1", "routing": "model-catalog.v1.1"}
@@ -770,6 +772,37 @@ def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
         )
 
 
+def _without_roleless_ukrainian_routes(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Take ``ukrainian`` off a seat route whose model does not hold ``ukrainian_review``.
+
+    A host override replaces the whole ``roles`` list. One written before the seat moved to its model lacks the
+    role, and that may cost the host this one review route, not every dispatch (#3160). Other checks still refuse.
+    """
+    seats, models = catalog.get("seats"), catalog.get("models")
+    if not isinstance(seats, dict) or not isinstance(models, dict):
+        return catalog
+    narrowed = dict(seats)
+    for seat_name, seat in seats.items():
+        model_id = seat.get("model_id") if isinstance(seat, dict) else None
+        model = models.get(model_id) if isinstance(model_id, str) else None
+        roles = model.get("roles") if isinstance(model, dict) else None
+        routes = seat.get("routes") if isinstance(seat, dict) else None
+        if not isinstance(roles, list) or "ukrainian_review" in roles or not isinstance(routes, dict):
+            continue
+        for route_name, route in routes.items():
+            profiles = route.get("review_profiles") if isinstance(route, dict) else None
+            if not isinstance(profiles, list) or "ukrainian" not in profiles:
+                continue
+            routes = {**routes, route_name: {**route, "review_profiles": [p for p in profiles if p != "ukrainian"]}}
+            _LOG.warning(
+                "model_catalog.yaml: models.%s.roles has no ukrainian_review, so seats.%s.%s takes no Ukrainian review. "
+                "Remove the models.%s block from the host override, or add ukrainian_review to its roles.",
+                model_id, seat_name, route_name, model_id,
+            )
+        narrowed[seat_name] = {**seat, "routes": routes}
+    return {**catalog, "seats": narrowed}
+
+
 def validate_catalog(data: Any) -> dict[str, Any]:
     """Validate the catalog structure without enforcing wall-clock freshness."""
     # Normalize the top-level date without mutating the caller's object. This
@@ -783,7 +816,7 @@ def validate_catalog(data: Any) -> dict[str, Any]:
 
     from lu_machinery.review.role_resolution import expand_routing_references
 
-    catalog = expand_routing_references(catalog)
+    catalog = expand_routing_references(_without_roleless_ukrainian_routes(catalog))
     reviewed_on = catalog.get("reviewed_on")
     if isinstance(reviewed_on, date):
         reviewed_date = reviewed_on

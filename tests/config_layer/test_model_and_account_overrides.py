@@ -106,6 +106,24 @@ def test_model_catalog_override_updates_resolve_reviewer_and_restores_on_removal
     assert restored.selected is not None and restored.selected.name == baseline.selected.name
 
 
+def test_catalog_override_with_the_roles_from_before_the_seat_move_keeps_dispatch_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Defect class: a host override written before Opus 5.6 took the Ukrainian seat stops every dispatch."""
+    override_dir = _make_override_dir(tmp_path)
+    _write_override(override_dir, "model_catalog.yaml", """
+models:
+  claude-opus-5-6:
+    roles: [orchestration, architecture, agentic_coding, standard_review, critical_review, security_review]
+""")
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    candidate = REVIEW_CANDIDATES["claude-opus-5-6"]
+    assert candidate.review_profiles == {"code", "infra"}
+    assert "Remove the models.claude-opus-5-6 block from the host override" in caplog.text
+    code = resolve_reviewer(ResolverInputs(author_model="gemini-4-neon-high", risk="critical", claude_account=ClaudeAccount("a", "builtin")))
+    assert "claude-opus-5-6" in {row.name for row in code.trace if row.status != "excluded"}
+
+
 def test_model_catalog_override_updates_agy_wire_model_and_model_families(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
