@@ -146,8 +146,8 @@ def test_only_one_read_starts_at_the_time_limit(monkeypatch: pytest.MonkeyPatch)
     clock, seen = [0], []
     monkeypatch.setattr(run, "time", SimpleNamespace(
         monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
-    results, _ = run.collect(["s"], RUN, deadline=90, read=lambda sessions: seen.append(clock[0]) or {})
-    assert "time limit" in results["s"]["error"] and seen == [60, 90]
+    results, free = run.collect(["s"], RUN, deadline=90, read=lambda sessions: seen.append(clock[0]) or {})
+    assert "time limit" in results["s"]["error"] and not free and seen == [60, 90]
 
 
 def test_log_text_cannot_steer_a_model_with_our_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -178,21 +178,17 @@ def test_result_of_other_tests_is_not_a_pass(tmp_path: Path, monkeypatch: pytest
     assert "other tests" in json.loads(out.read_text())["shards"][0]["error"]
 
 
-def test_time_limit_is_not_a_pass() -> None:
-    results, free = run.collect(["s"], RUN, deadline=0, read=lambda sessions: {})
-    assert "time limit" in results["s"]["error"] and not free
-
-
 def test_session_is_started_on_a_terminal_and_never_answers_the_trust_question(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: the CLI gets no terminal, or the tool accepts trust for the owner."""
+    """Defect class: the CLI gets no terminal, a session ID that arrives in pieces is cut, or trust is accepted for the owner."""
     tool = tmp_path / "bin" / "claude"
     tool.parent.mkdir()
     monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
-    tool.write_text('#!/bin/sh\n[ -t 0 ] && [ -t 1 ] && echo "View: https://claude.ai/code/session_01Ab?from=cli"\n')
-    tool.chmod(0o755)
-    assert run.start_session("prompt", "name", cwd=tmp_path) == "session_01Ab"
+    for rest in ("Ab?from=cli", "Ab"):  # the second one ends with the output
+        tool.write_text(f'#!/bin/sh\n[ -t 0 ] && [ -t 1 ] && printf "View: https://claude.ai/code/session_01"; sleep 0.5; printf "{rest}"\n')
+        tool.chmod(0o755)
+        assert run.start_session("prompt", "name", cwd=tmp_path) == "session_01Ab"
     tool.write_text(f'#!/bin/sh\necho "Trust this repository?"\nread answer && echo "$answer" > {tmp_path}/answered\n')
     with pytest.raises(run.CloudRunError, match="owner must answer"):
         run.start_session("prompt", "name", cwd=tmp_path)
@@ -405,12 +401,14 @@ def test_parallel_runs_and_other_logins_take_different_sessions(monkeypatch: pyt
     """Defect class: two runs share one session machine, or a run uses the session of another account."""
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     first, second = run.take_slots("owner/repo", 2), run.take_slots("owner/repo", 1)
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/logins/account-b")
-    other = run.take_slots("owner/repo", 1)
-    names = [slot.name for slot in (*first, *second, *other)]
-    for slot in (*first, *second, *other):
+    others = []
+    for login in ("/one/account", "/two/account"):  # two accounts, one folder name
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", login)
+        others += run.take_slots("owner/repo", 1)
+    slots = [*first, *second, *others]
+    for slot in slots:
         slot.close()
-    assert len(set(names)) == 4 and Path(names[0]).parent != Path(names[3]).parent
+    assert len({slot.name for slot in slots}) == 5 and len({Path(slot.name).parent for slot in slots}) == 3
 
 
 @pytest.mark.parametrize(("answer", "code", "sent"), [

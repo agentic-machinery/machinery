@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
+import hashlib
 import itertools
 import json
 import os
@@ -53,7 +54,7 @@ REMOTE = re.compile(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?
 COMMAND_TIMEOUT_S = 60  # not-a-parameter: one Git command, or the CLI's exit
 JSON_DEPTH = 100  # not-a-parameter: far above what the CLI and cloud_tests.sh write
 SESSION_URL = "https://claude.ai/code/"  # not-a-parameter: printed for the reader
-SESSION = re.compile(rb"claude\.ai/code/(session_\w+)")
+SESSION = re.compile(rb"claude\.ai/code/(session_\w+)\W")  # with the character after it: an ID can arrive in pieces
 PART = r"tool_result: CLOUD-TESTS {} part (\d+)/(\d+) ([A-Za-z0-9+/=]+)"
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
 
@@ -141,13 +142,15 @@ def start_session(prompt: str, name: str, *, cwd: Path) -> str:
                 try:
                     chunk = os.read(controller, 65536)
                 except OSError:  # the CLI exited and closed the terminal
-                    break
-                output += chunk
+                    chunk = b""
+                output += chunk or b"\n"
                 if match := SESSION.search(output):
                     process.wait(timeout=COMMAND_TIMEOUT_S)
                     return match[1].decode()
                 if b"trust" in output.lower():
                     raise CloudRunError("the CLI asks whether to trust this repository; its owner must answer that once")
+                if not chunk:
+                    break
         raise CloudRunError("the CLI started no cloud session: check `claude auth status` and the Claude GitHub App")
     finally:
         if process.poll() is None:
@@ -168,8 +171,9 @@ def continue_session(prompt: str, session: str) -> bool:
 def take_slots(repository: str, count: int) -> list[IO[str]]:
     """Lock ``count`` slots. A slot is a file that names one session of ours which finished its last run. Parallel
     runs take different slots, and another login has its own. The locks end with this process."""
-    login = Path(os.environ.get("CLAUDE_CONFIG_DIR") or ".claude").name
-    folder = ensure_scratch_root() / "cloud-test-sessions" / f"{repository.replace('/', '--')}{login}"
+    login = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
+    account = hashlib.sha256(os.fsencode(login)).hexdigest()[:16]
+    folder = ensure_scratch_root() / "cloud-test-sessions" / f"{repository.replace('/', '--')}--{account}"
     folder.mkdir(parents=True, exist_ok=True)
     slots: list[IO[str]] = []
     for number in itertools.count(1):
