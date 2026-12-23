@@ -688,7 +688,9 @@ def test_dry_run_reads_branches_from_the_repository_the_start_uses(tree, tmp_pat
 @pytest.mark.usefixtures("fixed_pool")
 @pytest.mark.parametrize(("left", "refusal"), [
     ("clean", None),
+    ("moved", None),
     ("nothing", None),
+    ("locked", "reason='worktree_remove_failed'"),
     ("dirty", "reason='dirty'"),
     ("reservation", "reason='unknown'"),
     ("branch", "still exists and is not proven to be this run's"),
@@ -726,11 +728,17 @@ def test_dry_run_of_a_relaunch_judges_what_the_earlier_run_left(admission_dispat
         run_git(repo, "worktree", "add", "-q", "-b", branch, str(path), head)
         if left == "dirty":
             (path / "src/parser.py").write_text("edited")
+        elif left == "locked":
+            run_git(repo, "worktree", "lock", str(path))
+        elif left == "moved":
+            flags += ["--worktree", str(path.with_name("elsewhere"))]
+        os.utime(path / "src/parser.py", (1, 1))  # a stale index entry, which a plain git status rewrites
+    index = repo / ".git/worktrees/adm-worker/index"
     capsys.readouterr()
 
     def state():
         return (store.read("adm-worker"), sorted(admission_dispatch.tasks.glob("adm-worker*")), path.exists(),
-                run_git(repo, "for-each-ref"))
+                run_git(repo, "for-each-ref"), index.read_bytes() if index.exists() else None)
 
     before = state()
     for extra in (["--dry-run"], []):

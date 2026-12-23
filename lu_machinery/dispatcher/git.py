@@ -605,13 +605,15 @@ def _worktree_config_enabled(repo: Path) -> bool:
 
 def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_checkout=False, sparse_include=(),
                     exact=False, registration: dict | None = None, creator_actor: str | None = None,
-                    on_reserved=None, deploy_agents: bool = False, preview: bool = False) -> None:
+                    on_reserved=None, deploy_agents: bool = False, preview: bool = False,
+                    branch_goes: bool = False) -> None:
     """Create a task worktree; ``registration`` (see register_worktree) also keeps its registry entry true.
 
     ``deploy_agents`` (write tasks) applies the checkout's agent deployment (``deploy_agent_extensions``) under
     the per-worktree lock, so an attachment waits for it without blocking other worktrees. A deployment that
     refuses raises, so the task never launches; the tree it leaves stays attributed like any other failed
-    creation's. ``preview`` (a dry run) only refuses a taken path or branch, and creates nothing.
+    creation's. ``preview`` (a dry run) only refuses a taken path or branch, and creates nothing;
+    ``branch_goes`` says the start first removes that branch with an earlier run's tree.
 
     The entry is written before the tree exists and confirmed after, all under the per-worktree lock that
     settlement removes (and archives) under, so a later dispatch to the same path cannot interleave.
@@ -624,6 +626,8 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
     if preview:
         if os.path.lexists(path):
             raise ValueError(f"worktree path already exists: {path}")
+        if branch_goes:
+            return
         with suppress(subprocess.SubprocessError):  # a repository that cannot be listed fails on its own in the start
             if f"refs/heads/{branch}" in _git(
                     repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}", isolate=True).splitlines():
@@ -1803,7 +1807,8 @@ def _tree_changes(tree: Path) -> tuple[list[str], list[str]]:
         ["git", "-C", str(tree), *_REVEALING, "status", "--porcelain", "-z", "--untracked-files=all",
          "--ignore-submodules=none"],
         capture_output=True, check=True, timeout=30,
-        env={**sanitized_git_env(strip_config_injection=True), "GIT_TERMINAL_PROMPT": "0"},
+        # A dry run reads the tree too, so status never saves the index it refreshed.
+        env={**sanitized_git_env(strip_config_injection=True), "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
     ).stdout)
     if _hidden_tracked_changes(tree):
         changed.append("hidden tracked changes")
@@ -2453,6 +2458,9 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
             return disposition("retained", "removal_refused", refusal)
         if preview:
             with suppress(OSError, subprocess.SubprocessError):
+                # Git removes no worktree that someone holds with ``git worktree lock``.
+                if (Path(_git(tree, "rev-parse", "--absolute-git-dir", isolate=True)) / "locked").exists():
+                    return disposition("error", "worktree_remove_failed", "locked with git worktree lock")
                 if not branch_stays():
                     return disposition("removed", "clean")
             return disposition("removed", "branch_kept_unmerged")

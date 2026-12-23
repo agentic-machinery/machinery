@@ -1853,7 +1853,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 worker.check_unspawned_run(previous)
             # A relaunch settles its earlier run first: past the check above, that run's own tree and branch are gone.
             if not args.cwd and (previous is None or previous.get("worktree_path") != str(worktree)):
-                git.create_worktree(repo, worktree, branch, sha, preview=True)
+                branch_goes = (previous is not None and previous.get("worktree_branch") == branch
+                               and git.resolve_repo(previous.get("repo"))[0] == repo)
+                git.create_worktree(repo, worktree, branch, sha, preview=True, branch_goes=branch_goes)
         if charges_round:
             if args.pr is not None:
                 checks.check_review_required_checks(github, args.pr, sha)
