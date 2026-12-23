@@ -613,6 +613,7 @@ def _operating_readers():
         launcher_aliases,
     )
     from lu_machinery.review import contract_canary, model_catalog
+    from lu_machinery.security import advisory_watch
     from lu_machinery.signals import registry as signals_registry
 
     def cooldown() -> int | None:
@@ -625,6 +626,7 @@ def _operating_readers():
         return roster["7994"]["name"]
 
     return {
+        "advisory_watch.yaml": lambda: advisory_watch.settings()["scan_every_minutes"],
         "admission_limits.json": lambda: dispatch_admission.config_defaults().max_live_write_workers,
         "agent_defaults.yaml": lambda: default_account_setting("claude")[0],
         "agent_fallback_substitutions.yaml": lambda: target_admission._load_fallbacks(
@@ -663,6 +665,7 @@ def _operating_readers():
 @pytest.mark.parametrize(
     ("name", "valid", "expected", "invalid", "field"),
     [
+        ("advisory_watch.yaml", "scan_every_minutes: 20", 20, "scan_every_minutes: 90", "scan_every_minutes"),
         ("admission_limits.json", '{"admission":{"max_live_write_workers":7}}', 7,
          '{"admission":{"max_live_write_workers":-1}}', "admission.max_live_write_workers"),
         ("agent_defaults.yaml", "accounts: {claude: {default: b}}", "b",

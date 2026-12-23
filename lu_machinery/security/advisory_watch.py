@@ -29,15 +29,20 @@ from lu_machinery import state_paths
 from lu_machinery.ci.audit_dependencies import load_pip_audit_ignores
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher.store import TERMINAL
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_active_fleet_repo
 from lu_machinery.orchestration.task_record_store import read_task_record
 from lu_machinery.security import advisory_match, alerts
 
-CONFIG: dict[str, Any] = yaml.safe_load(
-    (Path(__file__).resolve().parents[1] / "config" / "advisory_watch.yaml").read_text(encoding="utf-8")
-)
-OWNER: str = CONFIG["owner"]
+
+def settings() -> Mapping[str, Any]:
+    """The packaged ``advisory_watch.yaml`` with this host's override."""
+    data: Mapping[str, Any] = load_config_data("advisory_watch.yaml")
+    return data
+
+
+OWNER: str = settings()["owner"]
 STATUS_CONTEXT = "security-fix"
 ISSUE_TITLE = "Security fix for main: wait for its pull request"
 WAIT_LINE = "Wait for: the pull request of the fix task. It is not open yet; this line will name it."
@@ -63,7 +68,7 @@ class WatchError(RuntimeError):
 def _run(argv: Sequence[str], stdin: str | None) -> tuple[int, str]:
     try:
         proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            list(argv), input=stdin, capture_output=True, text=True, timeout=CONFIG["command_timeout_s"], check=False,
+            list(argv), input=stdin, capture_output=True, text=True, timeout=settings()["command_timeout_s"], check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, type(exc).__name__
@@ -76,7 +81,7 @@ def _module(name: str, *args: str) -> list[str]:
 
 def _pages(client: Any, endpoint: str) -> list[dict[str, Any]]:
     try:
-        pages = github_client._pages(client, endpoint, timeout=CONFIG["github_timeout_s"], fresh=True, paginate=True)
+        pages = github_client._pages(client, endpoint, timeout=settings()["github_timeout_s"], fresh=True, paginate=True)
     except github_client.GitHubRateLimited:
         raise WatchError("github_rate_limited") from None
     if isinstance(pages, github_client.Result):
@@ -91,7 +96,7 @@ def _pages(client: Any, endpoint: str) -> list[dict[str, Any]]:
 
 def _get(client: Any, endpoint: str) -> dict[str, Any]:
     try:
-        result = client.request("GET", endpoint, timeout=CONFIG["github_timeout_s"], fresh=True)
+        result = client.request("GET", endpoint, timeout=settings()["github_timeout_s"], fresh=True)
     except github_client.GitHubRateLimited:
         raise WatchError("github_rate_limited") from None
     if result.error or result.stale or not isinstance(result.value, dict):
@@ -178,7 +183,7 @@ def _notify(run: Runner, recipient: str, body: str, topic: str) -> None:
         raise WatchError(f"message to {recipient} failed: {detail[-200:]}")
 
 
-def _open_issue(client: Any, run: Runner, slug: str, settings: Mapping[str, Any]) -> int:
+def _open_issue(client: Any, run: Runner, slug: str, target: Mapping[str, Any]) -> int:
     """The repository's one open watch issue: adopt it when a previous tick was stopped after creating it."""
     for row in _pages(client, f"repos/{slug}/issues?state=open&per_page=100"):
         if (row.get("title") == ISSUE_TITLE and "pull_request" not in row
@@ -193,10 +198,10 @@ def _open_issue(client: Any, run: Runner, slug: str, settings: Mapping[str, Any]
         "- [ ] AC-01 The security check passes on `main`.\n\n"
         f"Opened by the advisory watch. Owner: {OWNER}.\n"
     )
-    argv = _module("publish", "issue-create", "--repo", slug, "--title", ISSUE_TITLE, "--milestone", settings["milestone"],
+    argv = _module("publish", "issue-create", "--repo", slug, "--title", ISSUE_TITLE, "--milestone", target["milestone"],
                    "--body-file", "-")
-    if settings.get("parent"):
-        argv += ["--parent", str(settings["parent"])]
+    if target.get("parent"):
+        argv += ["--parent", str(target["parent"])]
     code, output = run(argv, body)
     number = output.rstrip("/").rsplit("/", 1)[-1]
     if code or not number.isdigit():
@@ -236,7 +241,7 @@ def _task_ended(task: Mapping[str, Any], now: datetime) -> bool:
         record = None
     if isinstance(record, dict) and record.get("status") in tuple(TERMINAL):
         return True
-    return now - datetime.fromisoformat(task["started_at"]) > timedelta(hours=CONFIG["task_ended_after_hours"])
+    return now - datetime.fromisoformat(task["started_at"]) > timedelta(hours=settings()["task_ended_after_hours"])
 
 
 def _start_task(run: Runner, key: str, slug: str, repo: dict[str, Any], state_dir: Path, now: datetime) -> None:
@@ -255,7 +260,7 @@ def _start_task(run: Runner, key: str, slug: str, repo: dict[str, Any], state_di
     argv = alerts._build_dispatch_argv(
         alerts.select_security_worker(), repo_key=key, task_id=task["id"], prompt_file=str(brief), owned_paths=owned,
     )
-    code, output = run([*argv, "--initiator", OWNER, "--hard-timeout", str(CONFIG["task_hard_timeout_s"])], None)
+    code, output = run([*argv, "--initiator", OWNER, "--hard-timeout", str(settings()["task_hard_timeout_s"])], None)
     if code and "task id already" not in output:
         _notify(run, OWNER, f"{slug}: the security fix task {task['id']} could not start. Every tick retries it; "
                 "the reason is in the journal of the reconcile service.", f"{task['id']}-start")
@@ -263,7 +268,7 @@ def _start_task(run: Runner, key: str, slug: str, repo: dict[str, Any], state_di
     task["started_at"] = now.isoformat()
 
 
-def _assign(client: Any, run: Runner, key: str, slug: str, settings: Mapping[str, Any], repo: dict[str, Any],
+def _assign(client: Any, run: Runner, key: str, slug: str, target: Mapping[str, Any], repo: dict[str, Any],
             save: Callable[[], None], state_dir: Path, now: datetime) -> None:
     """Give findings without a task one issue and one task. While a task runs, tell it instead of starting another."""
     task = repo.get("task")
@@ -274,7 +279,7 @@ def _assign(client: Any, run: Runner, key: str, slug: str, settings: Mapping[str
     # A finding that ever got a task never gets a second one while it stays on main.
     assigned = {name: row for name, row in repo["findings"].items() if name in repo.get("assigned", ())}
     uncovered = {name: row for name, row in repo["findings"].items() if name not in assigned}
-    ended = _task_ended(task, now) if task else True
+    ended = task.get("ended", False) if task else True
     if task and ended and assigned:
         _notify(run, OWNER, f"{slug}: the security fix task {task['id']} ended, but main still has:\n{_table(assigned)}",
                 f"{task['id']}-ended")
@@ -285,11 +290,11 @@ def _assign(client: Any, run: Runner, key: str, slug: str, settings: Mapping[str
             _notify(run, recipient, f"{slug}: new high findings on main:\n{_table(uncovered)}\n"
                     f"The running task {task['id']} fixes these too; the check needs both.", f"{task['id']}-more")
         return
-    repo["issue"] = _open_issue(client, run, slug, settings)
+    repo["issue"] = repo["pull"] = None  # a refused issue must not leave an earlier one named
+    repo["issue"] = _open_issue(client, run, slug, target)
     repo["tasks_started"] = repo.get("tasks_started", 0) + 1
     repo["task"] = {"id": f"advisory-fix-{key}-{repo['issue']}-{repo['tasks_started']}", "findings": sorted(uncovered)}
     repo["assigned"] = sorted({*assigned, *uncovered})
-    repo["pull"] = None
     save()
     _start_task(run, key, slug, repo, state_dir, now)
     save()
@@ -353,14 +358,19 @@ def tick(
         os.replace(temporary, path)
 
     results: dict[str, str] = {}
-    for key, settings in repos.items():
+    for key, target in repos.items():
         repo = state.setdefault(key, {"findings": {}, "scanned_at": now.isoformat(), "due_at": now.isoformat()})
         try:
             slug = resolve_active_fleet_repo(key).active_github
-            if datetime.fromisoformat(repo["due_at"]) <= now:
+            task = repo.get("task") or {}
+            just_ended = bool(task.get("started_at") and not task.get("ended") and _task_ended(task, now))
+            # An ended task is judged by main as it is now, not by findings read before its fix was merged.
+            if just_ended or datetime.fromisoformat(repo["due_at"]) <= now:
                 repo["findings"] = scan_main(client, slug, key, fetcher)
                 repo["scanned_at"] = now.isoformat()
-                repo["due_at"] = (now + timedelta(minutes=CONFIG["scan_every_minutes"])).isoformat()
+                repo["due_at"] = (now + timedelta(minutes=settings()["scan_every_minutes"])).isoformat()
+                if just_ended:
+                    task["ended"] = True
                 if not repo["findings"]:
                     repo["task"] = None
                 # A finding that left main and comes back is new again.
@@ -369,7 +379,7 @@ def tick(
             refused = ""
             try:
                 if repo["findings"]:
-                    _assign(client, run, key, slug, settings, repo, save, state_dir, now)
+                    _assign(client, run, key, slug, target, repo, save, state_dir, now)
             except (WatchError, alerts.SecurityAlertsError) as exc:
                 refused = str(exc)  # a task that waits for capacity must not leave the pull requests without their owner
             try:
@@ -382,7 +392,7 @@ def tick(
         except (WatchError, FleetRepoError, alerts.SecurityAlertsError) as exc:
             results[key] = f"error: {exc}"
             save()
-            if now - datetime.fromisoformat(repo["scanned_at"]) > timedelta(minutes=CONFIG["stale_after_minutes"]):
+            if now - datetime.fromisoformat(repo["scanned_at"]) > timedelta(minutes=settings()["stale_after_minutes"]):
                 try:
                     _notify(run, OWNER, f"The advisory watch has not read main of {key} since {repo['scanned_at']}.",
                             f"advisory-watch-stale-{key}")
@@ -411,7 +421,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     client = github_client.GitHubClient()
     if args.dry_run:
         failed = False
-        for key in CONFIG["repos"]:
+        for key in settings()["repos"]:
             try:
                 findings = scan_main(client, resolve_active_fleet_repo(key).active_github, key)
                 print(f"{key}: findings={len(findings)}" + (f"\n{_table(findings)}" if findings else ""))
@@ -430,7 +440,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except BlockingIOError:
             print("advisory-watch: another tick is running")
             return 0
-        results = tick(repos=CONFIG["repos"], state_dir=state_dir, client=client)
+        results = tick(repos=settings()["repos"], state_dir=state_dir, client=client)
     for key, result in results.items():
         print(f"advisory-watch: {key} {result}")
     return int(any(result.startswith("error") for result in results.values()))

@@ -89,9 +89,9 @@ What to expect:
 - **Red security check with a `security-fix` status:** do not analyse it. Wait for the pull request it names.
 - **Public CI still prints counts only** (#1428). The names are in the message to `claude-cto`. `--dry-run` prints
   them too, so do not paste its output into a public place.
-- **A finding gets one task while it stays on `main`.** If the task ends and the finding is still there,
-  `claude-cto` gets one message and decides. A finding that appears while a task runs is sent to that task.
-  If the task ends without fixing it, it gets its own task.
+- **A finding gets one task while it stays on `main`.** When the task ends, the watch reads `main` again
+  at once. If the finding is still there, `claude-cto` gets one message and decides. A finding that appears while
+  a task runs is sent to that task. If the task ends without fixing it, it gets its own task.
 - **A finding that left `main` and comes back** counts as new.
 - **The watch runs only after the reconcile sweep of the same service succeeded.** If the sweep fails, fix it first.
 - **Accepted advisories** in `.trivyignore`, `pip-audit-ignore.yaml` or `npm-audit-ignore.yaml` on `main` open nothing.

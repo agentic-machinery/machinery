@@ -40,7 +40,7 @@ class World:
         self.lock(domutils="3.2.2", pypdf="7.4.0")
         self.pulls = [self.pull(7, "claude/lesson")]
         self.issues, self.calls, self.osv_up, self.dispatch_reply = [], [], True, (0, "started")
-        self.refused_sha = ""
+        self.refused_sha, self.issue_refused = "", False
         self.state_dir, self.tasks = tmp_path / "watch", tmp_path / "tasks"
         self.state_dir.mkdir()
         self.tasks.mkdir()
@@ -81,6 +81,8 @@ class World:
     def run(self, argv, stdin):
         verb = next(word for word in ("issue-create", "issue-edit", "commit-status", "channel", "dispatch") if word in argv)
         self.calls.append((verb, list(argv), stdin or ""))
+        if verb == "issue-create" and self.issue_refused:
+            return 1, "github_unavailable"
         if verb == "issue-create":
             self.issues.append({"number": 12, "title": advisory_watch.ISSUE_TITLE, "body": stdin, "author_association": "MEMBER"})
             return 0, f"https://github.com/{SLUG}/issues/12"
@@ -159,6 +161,29 @@ def test_finding_during_a_running_task_goes_to_that_task_and_is_not_lost(world):
     assert "pypdf 6.21.4" in brief
     assert "domutils" not in brief
     assert "dispatch" not in world.tick(93)
+
+
+def test_fix_merged_between_two_scans_alerts_nobody_and_starts_nothing(world):
+    """Defect class: an ended task is judged by findings read before its fix was merged."""
+    world.tick(0)
+    world.lock(domutils="3.2.2", pypdf="6.21.4")
+    world.tick(31)  # the running task hears of the second finding
+    world.lock(domutils="4.1.2", pypdf="7.4.0")
+    world.end_task("advisory-fix-kube-dojo-12-1")
+    assert set(world.tick(36)) == {"commit-status"}  # the next scan is due at 61
+    assert world.result == "findings=0"
+
+
+def test_later_finding_never_points_to_the_issue_of_an_earlier_one(world):
+    """Defect class: the numbers of a finished fix reach pull requests that wait for the next one."""
+    world.tick(0)
+    world.lock(domutils="4.1.2", pypdf="7.4.0")
+    world.tick(31)
+    world.issues.clear()
+    world.lock(domutils="4.1.2", pypdf="6.21.4")
+    world.issue_refused = True
+    assert set(world.tick(62)) == {"issue-create"}
+    assert world.result.startswith("error: issue-create failed")
 
 
 def test_refused_start_is_retried_under_the_same_task_id(world):
