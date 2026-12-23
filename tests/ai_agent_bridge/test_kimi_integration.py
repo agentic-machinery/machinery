@@ -70,7 +70,14 @@ WRITERS: dict[str, Writer] = {
     f"{_AUTH}::AuthorityService.claim_job": Writer(SKIP, "named job; refused when Kimi, then the generic reclaim"),
     f"{_AUTH}::AuthorityService._requeue_terminal_job": Writer(SKIP, "retry/redrive by id; a Kimi job is refused"),
     f"{_AUTH}::AuthorityService._reclaim_expired_jobs_tx": Writer(SKIP, "deadline expiry and stale-lease requeue"),
-    f"{_AUTH}::AuthorityService.claim_next_delivery": Writer(SKIP, "admitted recipient; Kimi-model request passed over"),
+    f"{_AUTH}::AuthorityService._lease_delivery_tx": Writer(
+        HELPER,
+        "leases one queued delivery; both callers admit the recipient and pass over a Kimi-model request",
+        {
+            f"{_AUTH}::AuthorityService.claim_next_delivery": SKIP,
+            f"{_AUTH}::AuthorityService.claim_deliveries": SKIP,
+        },
+    ),
     f"{_AUTH}::AuthorityService._reclaim_expired_deliveries_tx": Writer(SKIP, "delivery expiry and requeue"),
     f"{_AUTH}::AuthorityService.expire_unreadable": Writer(
         RETIRE, "#594 hygiene: expires unread rows to unregistered names, retired Kimi rows included"
@@ -120,7 +127,7 @@ WRITERS: dict[str, Writer] = {
         HELPER,
         "wake receipt",
         {
-            f"{_AUTH}::AuthorityService.claim_next_delivery": SKIP,
+            f"{_AUTH}::AuthorityService._lease_delivery_tx": HELPER,
             f"{_AUTH}::AuthorityService.record_supervisory_consumption": KEYED,
             f"{_AUTH}::AuthorityService.finish_delivery": KEYED,
             f"{_AUTH}::AuthorityService.record_wake_receipt": KEYED,
