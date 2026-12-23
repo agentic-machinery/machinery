@@ -37,17 +37,14 @@ closeout freeze --issue "<reference>" --intended-behavior "<what it should do>" 
 Show the printed baseline verbatim. It counts every changed path, shell, YAML, config, schemas and docs
 included. `target` and `freeze` run once per state file; a new target or scope needs a new `$STATE_FILE`.
 
-**The round-1 brief freezes three things**, and later rounds reuse them:
-
-1. the outcome: intended behavior, acceptance criteria, non-goals;
-2. the input contract: what executes, on which data, who controls the input, and the input classes in scope
-   (classes, never lists of spellings to try);
-3. the Step 5 dispositions. A brief without a heading for them gets the warning `review_brief_no_dispositions`.
+**The round-1 brief freezes** sections 2 to 4 of the
+[template](../drive-epic/references/review-merge-cleanup.md#review-brief-template-10665), and later rounds reuse them.
+Name input classes, never lists of spellings to try. A brief without a heading for the dispositions gets the warning
+`review_brief_no_dispositions`.
 
 The author ships one reproducer per class, the residuals left on purpose and the checks already run, with CI run
-IDs. Changing any of the three after round 1 is a contract change (Step 6). Use the
-[brief template](../drive-epic/references/review-merge-cleanup.md#review-brief-template-10665); round 2 onwards
-follows [delta rounds](../review-loop/references/brief.md#delta-rounds-round-2-and-later).
+IDs. Changing any of the three after round 1 is a contract change (Step 6); round 2
+onwards follows [delta rounds](../review-loop/references/brief.md#delta-rounds-round-2-and-later).
 
 ## Step 3: Static checks that change nothing
 
@@ -58,9 +55,8 @@ follows [delta rounds](../review-loop/references/brief.md#delta-rounds-round-2-a
   `package-lock.json`. A missing binary means the check was not run: never guess a package name, pass `-y`, `--yes`
   or `--package`, or fetch a tool.
 - Credential, identity, transport or hook changes: confirm that the author ran
-  `scripts/audit/secret_scan_local.py tree` (product checkout, offline) or run it. Quote only totals and
-  per-detector counts. Read the report only through `show-keys` and `count`, never `jq`, `cat` or `grep`, and
-  never quote a value, path, commit or line (`docs/runbooks/secret-scanning.md`).
+  `scripts/audit/secret_scan_local.py tree` (product checkout, offline) or run it. Its runbook,
+  `docs/runbooks/secret-scanning.md`, says how to read the report; quote only totals and per-detector counts.
 - The author reads the trusted charter, `git show <base>:agents_extensions/shared/rules/design-charter.md`, and
   runs the installed reliability checklist on the exact diff. The brief carries the proof for each triggered
   check. A failed check or unreadable checklist goes to the CTO.

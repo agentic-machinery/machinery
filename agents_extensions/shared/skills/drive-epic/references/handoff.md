@@ -46,13 +46,8 @@ needs an operator reference in its reason. Cite item IDs in reports.
      --idempotency-key "handoff-<epic>-<date>"
    ```
 
-Residual and next work goes on GitHub issues, which the CTO or eggbot files.
-
 ## Fleet-comms state
 
-Fleet Comms is the durable authority for messages and jobs (plane mode `authority`; query the live mode at orient); legacy
-broker and channel stores are read-only. Diagnose with
+Rules core (Unconditional invariants) sets the authority of Fleet Comms, the lease and its remote recovery. Diagnose with
 `.venv/bin/python -m lu_machinery.session_streams handoff-status --stream <stream-id>` (for example `epic:4542`). A live driver
-never runs `handoff-claim`: the launcher claimed the lease, and remote recovery uses Monitor TTL/CAS or an attributed operator
-release, never local PID observations or `--local`. Never flip the plane, enable retention apply or invent a competing comms
-design; those are the infra lane's gated actions.
+never runs `handoff-claim`, flips the plane, enables retention apply or invents a competing comms design.

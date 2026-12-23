@@ -7,13 +7,9 @@ budget and ledger. This file keeps what a driver needs and no other skill states
 ## §6. Review of record
 
 The tier and the branch's author families set how many reviews a PR needs: the resolver returns them for code and
-infra, and the [Ukrainian seats](../../review-loop/references/ukrainian.md#seats) for learner-facing Ukrainian. Each
-is independent, outside the author's family (any qualified non-author at the
-[Low tier](../../review-loop/references/policy.md#2-risk-tier-is-set-by-the-change)), toolful and **exact-head**: an
-attested `resolved_model`, a verdict, and an attested SHA equal to the PR head. A moved head makes it stale. Thread
-discussion, ACP asks and council panels are not review. Never record an APPROVE over a pipeline
-`CHANGES_REQUESTED`. An oversized diff is a finding, `split`
-([policy §3](../../review-loop/references/policy.md#3-findings)).
+infra, and the [Ukrainian seats](../../review-loop/references/ukrainian.md#seats) for learner-facing Ukrainian. Rules
+core P1 says who may review and what does not count as review. Never record an APPROVE over a pipeline
+`CHANGES_REQUESTED`.
 
 Resolve, dispatch, settle and record with `review-loop` steps 2 to 7. Dispatch v2 resolves the local branch or the
 `--pinned-head` SHA and does not fetch or freeze the remote branch: verify the pushed tip before launch and before you
@@ -105,18 +101,16 @@ Retrieve any artifact you need before the reviewer settles; dispatch v2 does not
 
 ## §7. Landing
 
-`workflow.md` § Merge policy holds the gates and every exception, and the briefed worker enqueues its own PR. You land
-only a PR no brief owns, and flag another lane's PR with `needs=merge`. Drain the inbox right before an enqueue and
-reconcile it with the approved head.
+When you may land a PR yourself is in [SKILL.md](../SKILL.md#delivery-and-done). Flag another lane's PR with
+`needs=merge`. Drain the inbox right before an enqueue and reconcile it with the approved head.
 
 - **Queue kicks, failing CI and a moved base** follow [pr-watch](../../full-send/references/pr-watch.md). Your part is
   timing: a queue kick is same-hour work, never left overnight, and a second failure or an uncertain cause goes to the
   CTO.
-- **Diagnose pytest failures from JUnit first.** Ask
-  `/api/telemetry/v1/tests?repo=<key>&run_id=<run>&run_attempt=<failed attempt>`; without the attempt it answers for the
-  newest recorded one. Only `exact_attempt_junit` for that attempt is evidence. On a 404, `missing_junit` or
-  `unbound_attempt`, never read zero failures: download that attempt's artifacts to scratch and parse `<failure>`. A failed test there is never infrastructure. GitHub
-  lists artifacts of all attempts under the same names, so take only those created while the failed attempt ran. The live
+- **Diagnose pytest failures from JUnit first**, with the telemetry query of
+  [pr-watch](../../full-send/references/pr-watch.md#failing-ci). Only `exact_attempt_junit` for the failed attempt is
+  evidence. On a 404, `missing_junit` or `unbound_attempt`, download that attempt's artifacts to scratch and parse
+  `<failure>`. GitHub lists artifacts of all attempts under the same names, so take only those created while the failed attempt ran. The live
   log truncates; use `gh run view <run> --attempt <failed attempt> --log-failed` only for jobs without that artifact. If
   neither covers the job, the cause is unknown.
 
@@ -139,22 +133,14 @@ reconcile it with the approved head.
 | --- | --- |
 | **Local or service proof** after a change (restart the Monitor API, smoke a route, check the UI) | **Yes**, part of verifying the artifact |
 | **Routine host maintenance**: pull merged `main`; restart an updated or broken service once no active dispatch depends on it; install or enable a reviewed systemd user unit or timer; clean agent-made caches, logs and worktrees; install OS packages a reviewed change needs, with sudo where the host needs it | **Yes**: do it, then report. Never ask the operator |
-| **Production, Pages or public cutover** | **Only on a present-tense operator GO**. An issue or PR text is scope, never a green light |
-| **HA or a new server** | **Operator only**, with a present-tense GO; drive the checklist, never change it alone |
+| **Production, Pages or public cutover; HA or a new server** | **Only on a present-tense operator GO**. An issue or PR text is scope, never a green light. Drive an HA checklist, never change it alone |
 | **Host access and security configuration** (sshd, sudoers, accounts, SSH keys, other credentials, firewall changes that could cut off the operator) | **Operator only** (lock-out risk) |
-
-A user-visible API or UI change without local proof is not closed out.
 
 ## §7a. Closeout
 
-`workflow.md` § Post-merge cleanup is the single recipe, and `full-send` runs it. Queue success proves no cleanup. Before
-the next large dispatch you need the worker's exit, `MERGED` with the merge SHA, and `merge_closeout` exit 0 with a
-residue-free receipt. Anything else blocks closeout, and nothing is forced. Remove a retained worktree only after its
-content is published ([SKILL.md](../SKILL.md#delivery-and-done)). Stream leases are launcher-owned: never open, resume,
-claim, renew, release or replace one.
+`workflow.md` § Post-merge cleanup is the single recipe, `full-send` runs it, and rules core P4 says what must be true
+before the next large dispatch.
 
-**After a suspected secret leak** (`docs/runbooks/secret-scanning.md`): from the product checkout, run
-`.venv/bin/python scripts/audit/secret_scan_local.py --repo <checkout> tree` and `history` (offline). Triage only through
-its `show-keys` and `count` subcommands, never `jq`, `cat` or `grep` over the report. Tell the operator privately that a
-report needs inspection and where it is, with counts only. Delete the report directory when triage ends. Never rotate,
+**After a suspected secret leak**, follow `docs/runbooks/secret-scanning.md` from the product checkout, with
+`--repo <checkout>` before `tree`, then `history`. Tell the operator privately that a report needs inspection and where it is, with counts only. Never rotate,
 revoke or rewrite history yourself.

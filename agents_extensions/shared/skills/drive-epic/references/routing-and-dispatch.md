@@ -5,9 +5,7 @@ Read before every implement dispatch and while a worker runs. The inbox drains a
 
 ## §3. Route by model × harness fit
 
-Decide the lane from `/api/rules` and `model_catalog.yaml`, **never** from the provider name. Respect the
-in-flight caps, the language lanes for Ukrainian work, the folk carve-outs (cross-family only) and the
-judge-seat rules. At a limit, record the substitution and reroute by the fallback table.
+Rules core P2 and `model_catalog.yaml` decide the lane, **never** the provider name. Folk work is cross-family only.
 
 Every agent that commits to a branch adds its family to the branch's authors
 (`check_branch_author_families`, `lu_machinery/dispatcher/checks.py`). The resolver then decides which reviewers
@@ -22,13 +20,10 @@ curl -sS --max-time 3 "http://127.0.0.1:8765/api/state/pace/v1"   # pace per acc
 .venv/bin/python -m lu_machinery.fleet.capacity_pick
 ```
 
-- Prefer the cooler seat with more headroom. A **deficit** lane (projected to run out before its reset, more than 2
-  points ahead of pace) is not a target while a cool lane has reserve. In routing-budget `pools`,
-  `pace_deficit_pct_per_hour` above 0 is behind target and `extra_workers` is how many more workers the pool can take
-  (`lu_machinery/config/pool_pace.yaml`). `credit_pools` lists prepaid credits; API credits there never take agents.
-- A `credit_balance_present` lane comes after the plan-backed seats, only with the models in its `credit` row,
-  and only while no `rate_limited` outcome of the last 60 minutes contradicts it (`credit_use_unconfirmed`).
-  Dispatch admission is a separate gate and may still refuse other models there.
+- `fleet-driver-routing.md` §1b says when a deficit, near-cap or `credit_balance_present` lane may be used. In
+  routing-budget `pools`, `pace_deficit_pct_per_hour` above 0 is behind target and `extra_workers` is how many more
+  workers the pool can take (`lu_machinery/config/pool_pace.yaml`). `credit_pools` lists prepaid credits; API credits
+  there never take agents.
 - If both sources are empty or stale, probe, record `NOTE: routing_budget_empty` on the card and use the
   `/api/rules` fallback tables. Never give burn percentages from memory.
 
@@ -36,34 +31,22 @@ curl -sS --max-time 3 "http://127.0.0.1:8765/api/state/pace/v1"   # pace per acc
 
 Binding text: `agents_extensions/shared/rules/fleet-driver-routing.md`.
 
-1. **No card, no dispatch.** Before every implement dispatch, write a **ROUTING_CARD_V1** in the handoff, issue
-   or a `batch_state/` receipt: `tier` (authority|practical|heap), `model_x_harness`, `why_this_tier`,
-   `advisor_packet` (if heap), `owned_paths`, `acceptance_cmd`, at least two `alternatives_considered`,
-   `parallel_free_seats`, and `routing_budget_primary` and `capacity_pick_order` quoted from tools. Dispatch does
-   not check the card; you do.
-2. Worker, advisory, Luna and Flash admission and the Cursor and Gemini overflow follow rules core P2,
-   `fleet-driver-routing.md` §2 and `model-assignment.md`.
-3. After three implement dispatches in a session, use at least two agents and two tiers, or write
-   `NOTE: fleet_breadth` with tool-backed blockers.
-4. Before handoff, run and attach (`--enforce` makes it a hard check):
-
-   ```bash
-   .venv/bin/python -m lu_machinery.fleet.driver_breadth_report --initiator "$SESSION_HANDOFF_AGENT" --since-hours 24
-   ```
+1. **No card, no dispatch.** Before every implement dispatch, record its §3 **ROUTING_CARD_V1**, with
+   `routing_budget_primary` and `capacity_pick_order` quoted from tools. Dispatch does not check the card; you do.
+2. Worker, advisory, Luna and Flash admission and the Cursor and Gemini overflow follow rules core P2, §2 of that
+   page and `model-assignment.md`.
+3. Its §4 sets the breadth floor after three implement dispatches. Attach its report before handoff, with
+   `--initiator "$SESSION_HANDOFF_AGENT"`.
 
 ## §3a. Pre-dispatch outcome adequacy (before substantive phase or epic kickoff)
 
-Freeze the exact prompt before you present or route it, with what the rules core (`r2-prompts`) lists: SHA-256,
-outcome, denominator, non-goals, roles, held-out evaluation, stop and residual policy, completion terms. A
-non-goal that shrinks the mission needs designated approval (P6). Discovery, seeds, prototypes, schemas,
-transport checks and self-authored canaries prove readiness, never product completion. For normative language
-evidence, establish the source's role before you use an occurrence.
+Before you present or route the prompt, pass `workflow.md` § Pre-dispatch outcome adequacy gate. A non-goal that
+shrinks the mission needs designated approval (P6).
 
 ## §4. Dispatch
 
 Dispatch only when the task card and the preflight are both green (`docs/best-practices/task-quality.md`,
-`operator-expectations.md` §3b); chat "ready" is not DoR. One outcome lands as one small self-contained PR
-or a sequence of them (`workflow.md` § Merge policy, Small PRs).
+`operator-expectations.md` §3b).
 
 - **Command.** The recipe is `fleet-driver-routing.md` §1b. A write dispatch adds `--mode workspace-write`,
   `--task-id`, `--branch`, repeatable `--owned-path` and the research flags (`--research-role`,
@@ -92,16 +75,14 @@ author ships the entry-point matrix, one concrete case per class and the unteste
 brief freezes ([template](review-merge-cleanup.md#review-brief-template-10665)). Where the code must match real
 Bash or a real CLI, the evidence for each class uses that tool, version pinned, as the oracle. Reviewers keep
 their own adversarial cases. After a rejected review round the author continues only within the
-[review policy](../../review-loop/references/policy.md#4-convergence); a contested decision or a fragile or
-high-risk fix escalates (rules core P6).
+[review policy](../../review-loop/references/policy.md#4-convergence).
 
 Write every brief so pytest basetemp, probe copies and report copies go to the managed scratch directory
 (`$TMPDIR`), outside the worktree. A write round ends with an empty `git status --porcelain`; pre-push refuses
 untracked or ignored Python and config files (`untracked_inputs`) and tracked dirt (`dirty_tree`).
 
 The test step names only the existing test files that cover the changed files, tests of code that imports a changed
-shared helper included. A new test names the defect class it can fail for. Together they
-take under 10 minutes. Never collect the whole `tests/` tree or all importers, never use `-n auto` or more than `-n 2`,
+shared helper included. Together they take under 10 minutes. Never collect the whole `tests/` tree or all importers, never use `-n auto` or more than `-n 2`,
 and run in the foreground. PR and merge-group CI are the proof; start an extra
 `publish workflow-run` only when the brief asks for it.
 
@@ -131,10 +112,10 @@ The owner's rules for the CTO seat. Lanes follow them where they apply.
 
 ### What the brief says
 
-- The reader-facing outcome, the expected changed code lines and files, and the split into small PRs when it is above the
-  limits in `lu_machinery/config/review_size_budget.yaml`. A size justification is only for one self-contained change.
-- The open issue card. The publisher refuses any other PR (`PR_ISSUE_LINK_REQUIRED`), unless it is Trivial tier, or
-  Low tier with a top-level `## Card` section whose visible prose states the outcome and acceptance criteria.
+- The reader-facing outcome, the expected changed code lines and files, and the split into small PRs above the limits
+  in `lu_machinery/config/review_size_budget.yaml`.
+- The open issue card. The publisher refuses a PR without one, unless it is Trivial tier, or Low tier with a top-level
+  `## Card` section (`workflow.md` § Merge policy, Issue link).
 - A MAIN-PROBE line: the output of the authoritative check for the claimed defect, on current main or the live
   host. For config drift that is `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.agent_deploy --check --project-root
   <affected root>` (plus `--workspace` for the CTO workspace), for a stale card the merged-PR search, for a runtime
@@ -197,15 +178,10 @@ The full nonce lets the next session re-arm the wait. Use `next_action` for work
 
 ## §5. Settle loop (never poll by hand)
 
-- **Arm the wait in the turn that dispatched**:
-  `.venv/bin/python -m lu_machinery.dispatch wait <task-id> --run-nonce <nonce>`, or watch the record's `status` with
-  the Monitor tool. A live worker without a wait is a driver defect. The wait is a §2c fill window.
-- Only **`done`** is success; the other terminal statuses are in rules core P0. The task file is truth:
-  `/api/delegate/active` can omit live tasks.
-- **Before you call a dispatch dead**, look for its PR (`gh pr list --state all --head <branch>`; the cached
-  `/api/git/pull-requests` names no branch), then for finished but unpushed work in its worktree.
-- After a terminal status, read `worktree_disposition` and its reason, and resolve a `retained` or `error` tree as
-  [SKILL.md](../SKILL.md#delivery-and-done) says.
+- **Arm the wait** in the dispatch turn ([SKILL.md](../SKILL.md#the-loop--run-it-every-cycle) §5). A live worker without
+  one is a driver defect. The wait is a §2c fill window.
+- Rules core P0 says what counts as success, and what to check before you call a dispatch dead. Find its PR with
+  `gh pr list --state all --head <branch>`; the cached `/api/git/pull-requests` names no branch.
 - Timers, keeper nudges and reminders are wakeups. Continue until the terminal goal, a real blocker, an operator pause
   or your seat's handoff signal.
 - Before you wait on a tool's output, find the exact string in its source or a real output; a loop on text that never
