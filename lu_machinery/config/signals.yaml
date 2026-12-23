@@ -522,7 +522,6 @@ signals:
     review_by: 2027-03-12
     surfaces:
       - {kind: route, ref: /api/session-streams/v1/coordinators}
-      - {kind: route, ref: /api/fleet/operations}
       - {kind: route, ref: /api/fleet/deliveries}
       - {kind: route, ref: /api/ops/v1/tool-readiness}
       - {kind: ui_predicate, ref: "index.html:renderTools"}
