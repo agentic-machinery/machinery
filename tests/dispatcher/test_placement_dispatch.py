@@ -575,6 +575,9 @@ def test_automatic_placement_leaves_a_peer_to_the_start_that_waits_for_it(world,
         full.setattr(world.hands, "hello", lambda: {**hello, "available_memory_bytes": 5 * 1024**3})
         code, output = world.dispatch("--server", PEER, task="big", initialize_process=True)
     assert code == 0 and "queued at position 1 (limit hit: does_not_fit)" in output.err, output.err
+    code, output = world.dispatch("--no-queue", "--server", PEER, "--prompt", "Watch job.", task="watch", initialize_process=True)
+    assert code == 3 and "queue_order" in output.err
+    assert [ticket["task_id"] for ticket in queue.tickets()] == ["big"]
     code, output = world.dispatch("--prompt", "Another job.", task="small", initialize_process=True)
     assert code == 0, output.err
     assert (store.read("small")["server"], store.read("small")["placement"]["refused"]) == ("main", {PEER: "queue_order"})
@@ -1993,11 +1996,13 @@ def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(worl
     assert json.loads(world.dispatch("--dry-run")[1].out)["server"] == PEER
     plan = json.loads(world.dispatch("--dry-run", "--force-admission", "not needed")[1].out)["placement"]
     assert (plan["server"], plan["overridden"]) == (PEER, None)
+    assert (plan["load_per_cpu"], plan["max_load_per_cpu"]) == (1.0, 1.0)
     world.hands.capabilities = {"load_per_cpu": 3.0}
     code, output = world.dispatch("--force-admission", "urgent repair", task="urgent")
     assert code == 0, output.err
     record = store.read("urgent")
     assert (record["server"], record["admission"]["force_reason"]) == (PEER, "urgent repair")
+    assert (record["placement"]["load_per_cpu"], record["placement"]["max_load_per_cpu"]) == (3.0, 1.0)
     assert (record["placement"]["overridden"], record["admission"]["forced"]) == ("load_above_aim", True)
     from lu_machinery.api import runtime_router
 

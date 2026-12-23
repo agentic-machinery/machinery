@@ -581,6 +581,8 @@ class Decision:
     scores: Mapping[str, float] = field(default_factory=dict)
     refused: Mapping[str, str] = field(default_factory=dict)
     overridden: str | None = None  # the chosen peer's load refusal that --force-admission passed
+    load_per_cpu: float | None = None
+    max_load_per_cpu: float | None = None
 
     def to_record(self) -> dict:
         return asdict(self)

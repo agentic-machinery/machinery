@@ -1,9 +1,9 @@
-"""Watch expiring subscription allowance and start prepared read-only work (#2906).
+"""Watch subscription allowance and start prepared work (#2906, #3408).
 
 Runs every ten minutes from the existing quota-history timer using only cached Monitor
 readings and observed ``quota_history`` samples. Never probes a provider, never touches
 paid API credits without an explicit opt-in rule in ``pool_pace.yaml``, never invents
-busywork, and never launches write tasks.
+busywork. Dispatch owns admission and placement.
 
 It also tells ``claude-cto`` when a pool burns faster than it can sustain to its refill, or sits idle with
 allowance it will lose at the refill, and names the tasks behind it (#2955).
@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -37,11 +38,13 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import configured_state_root
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
+from lu_machinery.dispatcher import pool_pace, scope, store
 from lu_machinery.dispatcher.pool_pace import FINAL_DAY_HOURS, TARGET_LEFT_PCT
 from lu_machinery.fleet import credit_lane, quota_history
 
 QUEUE_SCHEMA, STATE_SCHEMA = "account-watch-queue.v1", "account-watch-state.v1"
 STATE_DIR_ENV, ROUTING_BUDGET_PATH = "LU_ACCOUNT_WATCH_STATE_DIR", "/api/state/routing-budget"
+TICK_BUDGET_S, DISPATCH_TIMEOUT_S, NOTICE_TIMEOUT_S = 300, 120, 30
 MAX_RESPONSE_BYTES, _JSON_MAX_DEPTH = 4 * 1024 * 1024, 64
 WARN_HOURS, WARN_PROJECTED_LEFT_PCT = 48.0, 5.0
 # Owner order 2026-12-20: in the last day before a reset, start prepared work until about TARGET_LEFT_PCT of the
@@ -164,6 +167,7 @@ def _write_json(state_dir: Path, filename: str, payload: Mapping[str, Any]) -> N
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
     except UnsafeEntryError:
         raise AccountWatchError("unsafe_state_file") from None
     finally:
@@ -262,7 +266,11 @@ def enqueue_item(state_dir: Path, raw: Mapping[str, Any], *, now: dt.datetime | 
         raise AccountWatchError("intake_receipt_invalid")
     with _state_lock(state_dir):
         items = load_queue(state_dir)
-        if any(existing.get("item_id") == item["item_id"] for existing in items):
+        state = _read_json(state_dir, "account_watch_state.json", {}, strict=True)
+        reservations = state.get("dispatches", {}).values()
+        if (any(existing.get("item_id") == item["item_id"] for existing in items)
+                or any(d["item_id"] == item["item_id"] and (d.get("queue_pending") or d["status"] != "dispatched")
+                       for d in reservations)):
             raise AccountWatchError("duplicate_item_id")
         if sha256_file(Path(item["brief_path"])) != item["brief_sha256"]:
             raise AccountWatchError("brief_sha256_mismatch")
@@ -474,13 +482,14 @@ def top_consumers_text(row: object) -> str:
 def _default_dispatch(cmd: list[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            cmd, capture_output=True, text=True, timeout=120, check=False,
+            cmd, capture_output=True, text=True, timeout=DISPATCH_TIMEOUT_S, check=False, errors="replace",
         )
-        return proc.returncode, (proc.stdout or proc.stderr or "").strip()[:500]
-    except subprocess.TimeoutExpired:
-        return 124, "dispatch_timeout"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return 1, f"dispatch_failed: {exc.__class__.__name__}"
+        return proc.returncode, proc.stdout.strip()[:4096]
+    except subprocess.TimeoutExpired as exc:
+        # The dispatcher announces its admission hold before preparing the checkout.
+        return 124, (exc.stdout or b"").decode(errors="replace").strip()[:4096]
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
 
 
 def _default_notify(recipient: str, body: str, idempotency_key: str) -> bool:
@@ -488,7 +497,7 @@ def _default_notify(recipient: str, body: str, idempotency_key: str) -> bool:
            "--sender", "account-watch", "--source", "account-watch", "--recipient", recipient, "--idempotency-key", idempotency_key]
     try:
         proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            cmd, input=body + "\n", capture_output=True, text=True, timeout=30, check=False,
+            cmd, input=body + "\n", capture_output=True, text=True, timeout=NOTICE_TIMEOUT_S, check=False,
         )
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -503,16 +512,21 @@ def _build_dispatch_command(pool: str | None, item: Mapping[str, Any], task_id: 
            "--task-id", task_id, "--prompt-file", str(item["brief_path"]), "--brief-sha256", item["brief_sha256"], "--no-queue"]
     if "job_kind" in item:
         cmd.extend(["--task-card", item["issue_ref"], "--job-kind", item["job_kind"]])
-        cmd.extend(f"--owned-path={path}" for path in item["owned_paths"])
+        paths, _ = scope.with_generated_outputs(item["owned_paths"], item["repo"])
+        cmd.extend(f"--owned-path={path}" for path in paths)
+        if pool is not None:
+            cmd.append("--worklist-start")
+            if paths:
+                cmd.append("--refuse-on-overlap")
     if pool is None:
         cmd.extend(["--dry-run", "--worklist-intake"])
     else:
-        if mode != "read-only" or not pool_matches_item(pool, item):
+        if not pool_matches_item(pool, item) or (mode != "read-only" and "job_kind" not in item):
             raise AccountWatchError("ineligible_standby_job")
         flag_pair = POOL_ACCOUNT_FLAGS[pool]
         if flag_pair[1] in _API_KEY_LABELS:
             raise AccountWatchError("api_key_label_refused")
-        cmd.extend([flag_pair[0], flag_pair[1], "--account-reason", f"account-watch expiring {pool}"])
+        cmd.extend([flag_pair[0], flag_pair[1], "--account-reason", f"account-watch {pool}"])
     return cmd
 
 
@@ -523,22 +537,18 @@ def _same_reset_window(stored_iso: object, current: dt.datetime | None) -> bool:
     return abs((stored - current).total_seconds()) <= RESET_MATCH_TOLERANCE_S
 
 
-def _prior_start_may_run(prior: object, reset_key: str, reset: dt.datetime | None, now: dt.datetime) -> bool:
-    """Whether this window's last automatic start can still be running: its hard timeout plus a margin has not passed.
-
-    A launch that was never confirmed, or a record without a readable start or duration, counts as running for the
-    rest of its window.
-    """
-    if not isinstance(prior, Mapping) or not (
-        prior.get("window_resets_at") == reset_key or _same_reset_window(prior.get("window_resets_at"), reset)
-    ):
-        return False
+def _prior_start_may_run(prior: dict, now: dt.datetime) -> bool:
+    """A reset alone cannot resolve an uncertain launch."""
+    if prior.get("status") != "dispatched":
+        return True
     started, duration = _moment(prior.get("dispatched_at")), _number(prior.get("max_duration_s"))
-    return prior.get("status") != "dispatched" or started is None or duration is None or now < started + dt.timedelta(seconds=duration, minutes=STOP_MINUTES)
+    if started is None or duration is None:  # pre-duration receipts held their reset window
+        return now < (_moment(prior.get("window_resets_at")) or dt.datetime.max.replace(tzinfo=dt.UTC))
+    return now < started + dt.timedelta(seconds=duration, minutes=STOP_MINUTES)
 
 
 def _reset_order(pool: str, row: object) -> tuple[float, str]:
-    """Earliest reset first, so a standby job that fits two accounts goes to the one that ends first."""
+    """Stable order for forecasts and existing alerts."""
     reset = _moment(row.get("weekly_resets_at") or row.get("resets_at")) if isinstance(row, Mapping) else None
     return (reset.timestamp() if reset is not None else float("inf"), pool)
 
@@ -570,20 +580,103 @@ def _send_once(state: dict[str, Any], key: str, rcpts: list[str], body: str, not
     return sent
 
 
-def _select_standby(pool: str, queue: list[dict[str, Any]], *, now: dt.datetime, available_s: float, short_only: bool) -> tuple[int | None, dict[str, Any] | None]:
-    for idx, item in enumerate(queue):
-        if item.get("mode", "read-only") != "read-only":
-            continue
-        exp, dur = _moment(item.get("expires_at")), item.get("max_duration_s")
-        if not pool_matches_item(pool, item) or exp is None or exp <= now or not isinstance(dur, int) or dur >= available_s:
-            continue
-        if short_only and dur > FINAL_MAX_DURATION_S:
-            continue
-        try:
-            return idx, validate_queue_item(item, legacy=True)
-        except AccountWatchError:
-            continue
-    return None, None
+def _entry_key(row: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
+def _conflicts(item: Mapping[str, Any], paths: list[str], holds: list[dict]) -> bool:
+    from lu_machinery.dispatcher.checks import _paths_overlap
+
+    return any(prior["item_id"] == item["item_id"] or (
+        prior.get("repo") == item["repo"] and any(
+            _paths_overlap(path, other) for path in paths for other in prior.get("owned_paths", ())
+        )) for prior in holds)
+
+
+def _unspawned(record: dict) -> bool:
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration.dispatch_admission import (
+        classify_never_started_refusal,
+        is_unspawned_terminal_record,
+    )
+
+    if any(record.get(field) is not None for field in (
+        "provider_started_at", "provider_exited_at", "first_output_at", "last_output_at", "usage",
+    )):
+        return False
+    # A supervisor can refuse before Popen. The worker explicitly records a null
+    # provider group in that case. Its absence on an ambiguous launch proves nothing.
+    return (is_unspawned_terminal_record(record) or classify_never_started_refusal(record)[0]
+            or (record.get("status") in ("failed", "rate_limited")
+                and record.get("never_started_reason") in tuple(StartRefusal)
+                and "provider_pgid" in record and record["provider_pgid"] is None))
+
+
+def _launch_result(attempt: dict, reply: tuple[int, str] | None) -> str:
+    """Only the dispatcher can prove launch or refusal. A CLI exit or a missing file cannot."""
+    task = attempt["task_id"]
+    code, output = reply or (None, "")
+    lines = output.splitlines()
+    if len(lines) >= 2 and lines[0] == task and re.fullmatch(r"[a-f0-9]{32}", lines[1]):
+        attempt["run_nonce"] = lines[1]
+    try:
+        record = store.read(task, attempt.get("run_nonce"), missing_ok=True)
+        if record is None:
+            if code and f"worklist_refused {task}" in lines:
+                return "refused"
+            # A pre-hold refusal is filed under its own ID. Recover a lost reply only from
+            # positive evidence for this unique request, never from time elapsed or absence.
+            if (reply is None or code) and "run_nonce" not in attempt and store.list_tasks(
+                statuses=frozenset({"failed"}), include_archive=True,
+                match_metadata=lambda *fields: fields[-1] >= attempt["dispatched_at"][:10],
+                match_record=lambda r: r.get("requested_task_id") == task and _unspawned(r),
+            ):
+                return "refused"
+            return "pending"
+    except (OSError, ValueError):
+        return "pending"
+    nonce = record.get("run_nonce")
+    if (record.get("task_id") != task or not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce)
+            or attempt.get("run_nonce", nonce) != nonce):
+        return "pending"
+    attempt["run_nonce"] = nonce
+    if _unspawned(record):
+        return "refused"
+    started = _moment(record.get("provider_started_at"))
+    if started is None:
+        return "pending"
+    server = record.get("server")
+    proof = record.get("admission" if server == "main" else "placement")
+    proof = proof if isinstance(proof, dict) else {}
+    attempt.update(server=server, dispatched_at=_utc(started), load_per_cpu=proof.get("load_per_cpu"),
+                   max_load_per_cpu=proof.get("max_load_per_cpu"))
+    return "dispatched"
+
+
+def _settle(state_dir: Path, state: dict, pool: str, queue: list[dict], reply: tuple[int, str] | None = None) -> str:
+    """Commit the count and a removal intent together, then replay removal by exact queue row."""
+    attempt = state["dispatches"][pool]
+    if attempt["status"] != "dispatched":
+        result = _launch_result(attempt, reply)
+        if result == "refused":
+            del state["dispatches"][pool]
+        elif result == "dispatched":
+            attempt.update(status="dispatched", queue_pending=True)
+            totals = state.setdefault("totals", {})
+            totals[pool] = totals.get(pool, 0) + 1
+        elif reply and reply[0] == 124:
+            attempt["status"] = "timeout_uncertain"
+        _write_json(state_dir, "account_watch_state.json", state)
+        if result != "dispatched":
+            return result
+    if attempt.get("queue_pending"):
+        kept = [row for row in queue if _entry_key(row) != attempt["entry_key"]]
+        if len(kept) != len(queue):
+            _write_json(state_dir, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": kept})
+            queue[:] = kept
+        del attempt["queue_pending"]
+        _write_json(state_dir, "account_watch_state.json", state)
+    return "dispatched"
 
 
 def tick(
@@ -596,7 +689,12 @@ def tick(
     """Run one account-watch evaluation cycle on cached readings."""
     began = time.monotonic()
     now, resolved_state = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC), state_dir or default_state_dir()
-    dispatch, notify, py = dispatch_fn or _default_dispatch, notify_fn or _default_notify, python_bin or sys.executable
+    dispatch, py = dispatch_fn or _default_dispatch, python_bin or sys.executable
+
+    def notify(recipient: str, body: str, key: str) -> bool:
+        return (time.monotonic() - began <= TICK_BUDGET_S - NOTICE_TIMEOUT_S
+                and (notify_fn or _default_notify)(recipient, body, key))
+
     env_coords = [c.strip() for c in os.environ.get("LU_ACCOUNT_WATCH_COORDINATORS", "").split(",") if c.strip()]
     coord_recipients = list(coordinators) if coordinators else (env_coords or ["claude-cto"])
     if config is None:
@@ -630,6 +728,32 @@ def tick(
                 report["notices_sent"].append({"kind": "stale_reading", "pool": "state", "recipients": ["claude-cto"]})
             return report
 
+        queue = load_queue(resolved_state)
+
+        def started(pool: str, attempt: dict, *, recovered: bool = False) -> None:
+            task = attempt["task_id"]
+            note(state, f"start:{pool}:{task}", "auto_start", pool, ["claude-cto", attempt["owner_coordinator"]],
+                 f"Account watch: started {task} (item {attempt['item_id']}, {attempt['issue_ref']}) on {pool}.")
+            events = report.setdefault("reconciled", []) if recovered else report["dispatches"]
+            events.append({"pool": pool, "task_id": task, "item_id": attempt["item_id"]})
+
+        holds = []
+        refused = set()
+        for pool, prior in list(state.setdefault("dispatches", {}).items()):
+            if not dry_run and "entry_key" in prior:
+                pending = prior["status"] != "dispatched"
+                result = _settle(resolved_state, state, pool, queue)
+                if result == "refused":
+                    # A late supervisor refusal must not keep reclaiming this
+                    # account ahead of the rest of the list on every tick.
+                    if "run_nonce" in prior:
+                        refused.add(prior["item_id"])
+                    continue
+                if pending and result == "dispatched":
+                    started(pool, prior, recovered=True)
+            if _prior_start_may_run(prior, now):
+                holds.append(prior)
+
         stale_err = "budget_unavailable" if not isinstance(budget, Mapping) else _snapshot_stale(budget, now)
         if stale_err is not None:
             report["snapshot_error"] = stale_err
@@ -660,7 +784,8 @@ def tick(
                 note(state, f"ledger:{now:%Y-%m-%d}", "ledger_fault", "snapshot", ["claude-cto"],
                      "Account watch: pacing ledger unavailable. Check admission before launching more work.")
 
-        queue, sub_cfg, queue_changed, last_forecasts = load_queue(resolved_state), (config or {}).get("subscription_pools") or {}, False, {}
+        sub_cfg, last_forecasts = (config or {}).get("subscription_pools") or {}, {}
+        eligible: dict[str, float] = {}
         today = f"{now:%Y-%m-%d}"
         for key in [k for k in state.get("notices", {}) if k.startswith("overspend:") and not k.endswith(today)]:
             state["notices"].pop(key, None)
@@ -705,22 +830,31 @@ def tick(
                 projected = max(0.0, spendable - float(fc["effective_burn_pct_per_hour"]) * hours)
             left_at_reset, short_only = projected + MIN_FLOOR_PCT, hours <= FINAL_WINDOW_HOURS
             keep_pct = STOP_LEFT_PCT if short_only else TARGET_LEFT_PCT
+            fc["final_day"] = hours <= FINAL_DAY_HOURS
+            if not fc["final_day"]:
+                # Ordinary work spends available allowance. Only the end-of-window drain
+                # depends on the forecast of what will otherwise expire.
+                left_at_reset, keep_pct = spendable, 0.0
             if not enabled:
                 skip: tuple[str, str] | None = ("disabled", "account_watch_disabled")
             elif hours <= STOP_MINUTES / 60.0:
                 skip = ("stop_window", "within_20m_stop_window")
-            elif hours <= FINAL_DAY_HOURS and left_at_reset > keep_pct:
+            elif report["snapshot_error"] or row.get("spend_allowed") is False:
+                skip = ("blocked_guard", report["snapshot_error"] or "spend_disallowed")
+            elif row.get("spend_down") and not pool_pace.funded(row):
+                skip = ("blocked_guard", "credit_unavailable")
+            elif left_at_reset > keep_pct:
                 skip = None
             else:
                 skip = ("observe", "within_pace")
             if skip is None:
                 if fc["session_used_pct"] is not None and fc["session_used_pct"] >= MAX_SESSION_USED_PCT:
                     skip = ("blocked_guard", "session_near_cap")
-                elif fc["in_flight"] is None:
+                elif fc["in_flight"] is None or fc["in_flight"] < 0:
                     skip = ("blocked_guard", "in_flight_unknown")
                 elif fc["in_flight"] > 0 and fc["in_flight"] * per_worker * hours >= spendable:
                     skip = ("covered", "covered_by_in_flight")
-                elif _prior_start_may_run(prior, reset_key, reset_moment, now):
+                elif prior in holds:
                     skip = ("already_dispatched", "one_worker_per_pool")
             if skip is not None:
                 report["pools"][pool] = {**fc, "action": skip[0], "reason": skip[1]}
@@ -729,58 +863,86 @@ def tick(
             # The job must end before the stop window, and its own use must leave more than ``keep_pct`` and the reserve.
             # Rounded, so float drift cannot admit a job that would land exactly on the limit.
             available_s = round(min(hours * 3600.0 - STOP_MINUTES * 60.0, (left_at_reset - keep_pct) / per_worker * 3600.0), 3)
-            idx, item = _select_standby(pool, queue, now=now, available_s=max(0.0, available_s), short_only=short_only)
-            if item is None or idx is None:
-                owners = [i["owner_coordinator"] for i in queue if pool_matches_item(pool, i) and isinstance(i.get("owner_coordinator"), str)]
-                note(state, f"empty:{pool}:{reset_key}", "queue_empty_expiring_allowance", pool, [*coord_recipients, *owners, "claude-cto"],
-                     f"Account watch: {pool} has {projected:.1f}% projected unspent ({hours:.1f}h left), but the standby queue has no eligible read-only job.")
-                report["pools"][pool] = {**fc, "action": "queue_empty", "reason": "no_eligible_standby_job"}
-                continue
+            eligible[pool] = available_s
+            report["pools"][pool] = {**fc, "action": "observe", "reason": "no_eligible_standby_job"}
 
-            slug = re.sub(r"[^a-z0-9]+", "-", f"{pool}-{item['item_id']}".lower()).strip("-")[:36]
-            task_id = f"aw-{slug}-{now:%Y%m%d%H%M}"
-            cmd = _build_dispatch_command(pool, item, task_id, py)
-            if dry_run:
-                report["pools"][pool] = {**fc, "action": "would_dispatch", "reason": item["item_id"]}
-                report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"], "cmd": cmd})
-                continue
-            state.setdefault("dispatches", {})[pool] = {
-                "window_resets_at": reset_key, "task_id": task_id, "item_id": item["item_id"],
-                "issue_ref": item["issue_ref"], "status": "launching", "dispatched_at": _utc(now),
-                "max_duration_s": item["max_duration_s"],
-            }
-            _write_json(resolved_state, "account_watch_state.json", state)
-            code, detail = dispatch(cmd)
-            if code == 124:
-                state["dispatches"][pool]["status"] = "timeout_uncertain"
-                _write_json(resolved_state, "account_watch_state.json", state)
-                note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
-                     f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} timed out; reservation kept to prevent duplicate start.")
-                report["pools"][pool] = {**fc, "action": "dispatch_timeout", "reason": detail or "dispatch_timeout"}
-                continue
-            if code != 0:
-                state["dispatches"].pop(pool, None)
-                note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
-                     f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} failed (exit {code}).")
-                report["pools"][pool] = {**fc, "action": "dispatch_failed", "reason": detail or f"exit_{code}"}
-                continue
-            queue.pop(idx)
-            queue_changed = True
-            # The hold on the pool counts from the confirmed launch, not from the start of this run.
-            launched = now + dt.timedelta(seconds=time.monotonic() - began)
-            state["dispatches"][pool].update(status="dispatched", dispatched_at=_utc(launched))
-            state.setdefault("totals", {})[pool] = int(state["totals"].get(pool, 0)) + 1
-            _write_json(resolved_state, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": queue})
-            _write_json(resolved_state, "account_watch_state.json", state)
-            note(state, f"start:{pool}:{reset_key}:{task_id}", "auto_start", pool, ["claude-cto", item["owner_coordinator"]],
-                 f"Account watch: started read-only job {task_id} (item {item['item_id']}, {item['issue_ref']}) on {pool} ({projected:.1f}% projected left, {hours:.1f}h to the reset).")
-            report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"]})
-            report["pools"][pool] = {**fc, "action": "dispatched", "reason": task_id}
+        # Rank accounts only *within* an entry. Use the same signed pace and reset tie-breaks as dispatch.
+        def rank(pool: str) -> tuple:
+            fc = report["pools"][pool]
+            return pool_pace.rank_key(fc["final_day"], _number(pools_map[pool].get("pace_deficit_pct_per_hour")) or 0.0,
+                                      _moment(fc["window_resets_at"]), fc["remaining_pct"])
 
+        starts = 0
+        for raw in queue.copy():
+            if starts >= 2 or not eligible or time.monotonic() - began > TICK_BUDGET_S - DISPATCH_TIMEOUT_S:
+                break
+            try:
+                item = validate_queue_item(raw, legacy=True)
+            except AccountWatchError:
+                continue
+            paths, _ = scope.with_generated_outputs(item.get("owned_paths", ()), item["repo"])
+            if item["item_id"] in refused or _conflicts(item, paths, holds):
+                continue
+            for pool in sorted(eligible, key=rank):
+                if not pool_matches_item(pool, item):
+                    continue
+                fc = report["pools"][pool]
+                elapsed = time.monotonic() - began
+                at = now + dt.timedelta(seconds=elapsed)
+                reset, expiry = _moment(fc["window_resets_at"]), _moment(item["expires_at"])
+                assert reset is not None and expiry is not None
+                duration = item["max_duration_s"]
+                left = (reset - at).total_seconds()
+                if (elapsed > TICK_BUDGET_S - DISPATCH_TIMEOUT_S or _snapshot_stale(budget, at)
+                        or expiry <= at or duration >= min(eligible[pool], left - STOP_MINUTES * 60)
+                        or (left <= FINAL_WINDOW_HOURS * 3600 and duration > FINAL_MAX_DURATION_S)):
+                    continue
+                task_id = f"aw-{uuid.uuid4().hex}"
+                cmd = _build_dispatch_command(pool, item, task_id, py)
+                reset_key = state["windows"][pool]
+                attempt = dict(task_id=task_id, item_id=item["item_id"], entry_key=_entry_key(raw),
+                               repo=item["repo"], owned_paths=paths, issue_ref=item["issue_ref"],
+                               owner_coordinator=item["owner_coordinator"], window_resets_at=reset_key,
+                               status="launching", dispatched_at=_utc(at), max_duration_s=duration)
+                if dry_run:
+                    fc.update(action="would_dispatch", reason=item["item_id"])
+                    report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"], "cmd": cmd})
+                else:
+                    state["dispatches"][pool] = attempt
+                    _write_json(resolved_state, "account_watch_state.json", state)
+                    reply = dispatch(cmd)
+                    result = _settle(resolved_state, state, pool, queue, reply)
+                    if result == "dispatched":
+                        started(pool, attempt)
+                        fc.update(action="dispatched", reason=task_id)
+                    elif reply[0] or result == "refused":
+                        timeout = reply[0] == 124 and result == "pending"
+                        action = "dispatch_timeout" if timeout else "dispatch_failed"
+                        detail = "timed out" if timeout else f"failed (exit {reply[0]})" if reply[0] else "was refused"
+                        note(state, f"fail:{pool}:{reset_key}:{item['item_id']}", "dispatch_failed", pool, ["claude-cto"],
+                             f"Account watch: launch of {task_id} ({item['issue_ref']}) on {pool} {detail} ({result}).")
+                        fc.update(action=action, reason=result)
+                    else:
+                        fc.update(action="already_dispatched", reason="awaiting_provider")
+                    if result == "refused":
+                        continue
+                starts += 1
+                holds.append(attempt)
+                del eligible[pool]
+                break
+
+        for pool in eligible:
+            fc = report["pools"][pool]
+            if (starts >= 2 or fc["action"] != "observe" or not fc["final_day"]
+                    or time.monotonic() - began > TICK_BUDGET_S - DISPATCH_TIMEOUT_S):
+                continue
+            owners = [i["owner_coordinator"] for i in queue if pool_matches_item(pool, i) and isinstance(i.get("owner_coordinator"), str)]
+            note(state, f"empty:{pool}:{state['windows'][pool]}", "queue_empty_expiring_allowance", pool,
+                 [*coord_recipients, *owners, "claude-cto"],
+                 f"Account watch: {pool} has expiring allowance, but the standby queue has no eligible job.")
+            fc.update(action="queue_empty")
         if not dry_run:
             state["last_forecasts"] = last_forecasts
-            if queue_changed:
-                _write_json(resolved_state, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": queue})
             _write_json(resolved_state, "account_watch_state.json", state)
     return report
 
@@ -792,7 +954,7 @@ def prometheus_metrics(state_dir: Path | None = None, *, now: dt.datetime | None
     state, queue = _read_json(resolved, "account_watch_state.json", {}), load_queue(resolved)
     projected = GaugeMetricFamily("monitor_account_watch_projected_left_pct", "Forecasted spendable percent left at target.", labels=("pool",))
     depth = GaugeMetricFamily("monitor_account_watch_queue_depth", "Active standby jobs matching each subscription pool.", labels=("pool",))
-    dispatched = GaugeMetricFamily("monitor_account_watch_auto_dispatched_total", "Cumulative read-only jobs started per pool.", labels=("pool",))
+    dispatched = GaugeMetricFamily("monitor_account_watch_auto_dispatched_total", "Cumulative jobs started per pool.", labels=("pool",))
     for pool, val in sorted((state.get("last_forecasts") or {}).items()):
         if isinstance(pool, str) and (num := _number(val)) is not None:
             projected.add_metric((pool,), num)
@@ -809,7 +971,7 @@ def _parser() -> argparse.ArgumentParser:
     entry = f"-m {__spec__.name}" if __spec__ is not None else os.fspath(__file__)
     parser = argparse.ArgumentParser(
         prog=f"python {entry}", formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Prepare future work and monitor subscription allowance. Only the timer starts read-only jobs.",
+        description="Prepare future work and monitor subscription allowance. Only the timer starts queued jobs.",
         epilog=f"Examples:\n  .venv/bin/python {entry} enqueue --help\n  .venv/bin/python {entry} list --json\n"
                "Outputs: queue JSON, timer state and notices.\nExit codes: 0 success, 1 refusal, 2 usage error.\n"
                "Related: docs/runbooks/account-watch.md",
@@ -823,7 +985,7 @@ def _parser() -> argparse.ArgumentParser:
     tk.add_argument("--history-file", type=Path, help="quota history JSONL (default: configured history)")
     tk.add_argument("--dry-run", action="store_true", help="preview without starts or notices (default: off)")
     enq = sub.add_parser("enqueue", help="dry-run and append a future job",
-                         description="Validate one brief and append it in coordinator order. Writers stay queued.")
+                         description="Validate one brief and append it in coordinator order.")
     for flag, help_text in {
         "item-id": "unique queue ID, e.g. audit-01", "repo": "fleet repository key, e.g. machinery",
         "model": "exact model ID from model_catalog.yaml for this agent", "brief-path": "absolute path to the UTF-8 brief",
