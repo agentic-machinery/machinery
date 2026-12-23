@@ -22,8 +22,8 @@ PRODUCT_GROUP = "product"
 GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
     ("start", "Start here: this index, service health, rules, one-shot orientation, the daily brief "
               "and your session handoff.", frozenset({"", "health", "rules", "orient", "monitor", "session"})),
-    ("work", "Dispatched tasks, coordinators, session streams, epic leases and the coordination ledger.",
-     frozenset({"delegate", "coordination", "session-streams", "epics"})),
+    ("work", "Dispatched tasks, coordinators, session streams and epic leases.",
+     frozenset({"delegate", "session-streams", "epics"})),
     ("fleet", "Fleet Comms message plane, inbox counts, deliveries, seats, requests, dead letters, "
               "hosts, workers and model statistics.", frozenset({"comms", "fleet", "observer", "occupancy"})),
     ("github", "Pull requests, branch cleanup, issues, milestones, worktrees and releases.",
