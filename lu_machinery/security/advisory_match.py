@@ -317,8 +317,8 @@ def parse_package_lock(path: Path, project: str, *, source_file: str | None = No
                 seen[(name, meta["version"])] = PackageRecord("npm", name, meta["version"], project, label)
     elif isinstance(data.get("dependencies"), Mapping):
         levels = [data["dependencies"]]  # version 1 nests a package's own dependencies below it
-        for level in levels:
-            for name, meta in level.items():
+        while levels:
+            for name, meta in levels.pop().items():
                 if isinstance(meta, Mapping) and isinstance(meta.get("version"), str):
                     seen[(str(name), meta["version"])] = PackageRecord("npm", str(name), meta["version"], project, label)
                 if isinstance(meta, Mapping) and isinstance(meta.get("dependencies"), Mapping):
