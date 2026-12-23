@@ -656,7 +656,8 @@ def _guard_launch_cleanup(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
 
 
 def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, progress: dict | None = None,
-          scope_limits: tuple[int, int, float] | None = None) -> None:
+          scope_limits: tuple[int, int, float] | None = None,
+          memory_limits: admission.dispatch_isolation.ScopeMemoryLimits | None = None) -> None:
     """Publish the task record and spawn its supervisor.
 
     ``progress`` is the caller's launch progress: ``progress["record"]`` is set immediately before the record
@@ -665,6 +666,7 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
     ``scope_limits`` (an orchestrator turn's ``RuntimeMaxSec``, ``TimeoutStopSec`` and latest scope start)
     bounds a scope launch and refuses the plain-process fallback. A launch refused before any of its processes
     started (``LaunchRefused.never_started``) sets ``progress["refused_before_start"]`` once its failure is recorded.
+    ``memory_limits`` are the scope's memory limits if the caller has read them; else they are read here.
     """
     from lu_machinery.orchestration import dispatch_isolation
     from lu_machinery.orchestration.dispatch_admission import new_admission_hold
@@ -677,7 +679,6 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
     path = store.record_path(spec.task_id)
     _, stderr_path = store.name_stream_logs(record, path)
     cap_mode = _worker_cap_mode(record, getattr(spec, "mode", None) or record.get("mode"))
-    memory_limits: dispatch_isolation.ScopeMemoryLimits | None = None
     try:
         if progress is not None:
             progress["record"] = True  # from here a record of this run may name the prompt file
@@ -692,7 +693,7 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
                 raise
         if predecessor is not None:
             lineage.record_adoption(predecessor, {"task_id": spec.task_id, "run_nonce": record["run_nonce"]})
-        if isinstance(cap_mode, str):
+        if memory_limits is None and isinstance(cap_mode, str):
             try:
                 memory_limits = admission.worker_scope_memory_limits(cap_mode)
             except (OSError, ValueError) as exc:

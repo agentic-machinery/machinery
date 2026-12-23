@@ -260,3 +260,46 @@ Without the key nothing is checked. Install a release that knows the key on ever
 first, because an older one refuses the whole settings file. Then install the hooks, and add
 an entry for every repository that takes write tasks. Verify each with a write
 `dispatch --dry-run`, once with `--server main` and once with `--server <peer>`.
+
+## Starts that wait for capacity
+
+A start that main or a pinned peer refuses for host capacity is not dropped. `dispatch` queues it, exits 0, prints the
+usual two lines (task id and run nonce) on stdout and its place on stderr:
+
+```text
+dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself when capacity frees; `dispatch cancel <task-id>` drops it
+```
+
+- **What waits:** a refusal for load, host memory, memory pressure, the worker memory pool, the write-worker cap or
+  test slots, also when a subscription limit is hit at the same time, and a pinned peer without room.
+- **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), and a subscription
+  limit or release hold alone. Dry runs, orchestrator turns, relayed or in-process calls and starts with
+  `--expected-head` never wait; their callers retry by their own rules.
+- **Same job twice:** the key is the brief's SHA-256 with the agent, model, mode, repository, PR, branch and pinned
+  head, as resolved. A second submission joins the queued one and prints the same task id and nonce.
+- **Order:** reviews first, then the oldest, among starts that wait for the same capacity on the same server. Load,
+  memory and a peer's room are shared by readers and writers; the write cap and test slots concern writers only. A new
+  start that would pass an earlier one waits too (`limit hit: queue_order`). A start that is
+  held only by a subscription limit at a later try keeps its place and holds back nobody.
+- **Where it runs:** placement runs again on every try, so a queued start goes to any server that has room by then. It
+  passes over a peer that an earlier start waits for.
+- **Following it:** `dispatch status`, `wait` and `cancel` accept the task id while it is queued. The Monitor's Fleet
+  page and the `queued` field of `/api/delegate/active` list position, age and limit, for local reads only.
+- **Cancelling:** `cancel` works until the start is over. While a try is preparing the worktree it shows
+  `"cancelling": true`; the start then ends before a worker runs. The same job can be submitted again once it ended.
+- **At once or not at all:** `--no-queue` and `--force-admission` refuse instead of waiting, also while the same job is
+  queued: cancel that one first. `--no-queue` keeps the order; `--force-admission` passes it.
+
+One small process per queued start holds the command, brief and environment in memory. The ticket in `admission-queue/`
+under the task store holds neither the brief nor any environment value. The process pauses
+between tries for the larger of the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s`; an override
+does not change that pause. A start pinned to one server is tried only while it is first in line there.
+
+A malformed `admission_limits.json` leaves the last good limits in force. Without them, or while the file is untrusted, nothing starts and nothing is lost: waiting starts go on once it is mended.
+
+If a reboot or a kill ends that process, the start is recorded as failed with `queue_waiter_lost` by the next
+submission that could wait, or by a `status` or `wait` for that task. Dispatch it again. While the task store cannot be
+written, the ticket stays and the next look tries again.
+
+To turn the queue off, set `{"admission": {"queue_starts": false}}` in the `admission_limits.json` override; no restart
+is needed. New starts are then refused as before. Those that already wait still run; `dispatch cancel` drops one.

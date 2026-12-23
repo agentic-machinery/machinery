@@ -285,6 +285,10 @@ class SlotDeferredResult:
         }
 
 
+class ReviewDeferredError(CutError):
+    """The dispatcher's admission deferred a review before any task started: the same command may work later."""
+
+
 class CutDeferredError(CutError):
     """A pre-tag step deferred because host test slots could not be acquired in time (EX_TEMPFAIL)."""
 
@@ -1253,6 +1257,7 @@ def _build_release_review_dispatch_argv(
         "--risk", resolved_risk,
         "--review-mode", "cross_family",
         "--require-review-verdict",
+        "--no-queue",  # advance retries a deferred start itself; a queued one has no task record it could find
     ]
     if _DISPATCH_ACCOUNT_FLAGS.intersection(reviewer_flags[::2]):
         argv.extend(["--account-reason", "Release review resolver selected this account for the eligible reviewer seat"])
@@ -4461,7 +4466,12 @@ class Cut:
             resolved_risk=resolved_risk,
             requires_silence_timeout=requires_silence,
         )
-        dispatched = self.run(dispatch_argv, cwd=repo_root, timeout=180)
+        dispatched = self.run(dispatch_argv, cwd=repo_root, timeout=180, check=False)
+        if dispatched.returncode:
+            tail = "\n".join((dispatched.stderr or dispatched.stdout).strip().splitlines()[-15:])
+            # Exit 3 is the dispatcher's own "host admission refused (retryable)".
+            error = ReviewDeferredError if dispatched.returncode == 3 else CutError
+            raise error(f"RELEASE_REVIEW_DISPATCH_REFUSED: dispatch exited {dispatched.returncode}: {tail}")
         dispatched_task_id, run_nonce = _parse_dispatch_output(dispatched.stdout)
         if dispatched_task_id != task_id:
             raise CutError("RELEASE_REVIEW_DISPATCH_REFUSED: unexpected task id")
@@ -5398,7 +5408,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo public --pr 42 --resume TASK NONCE\n"
         "Outputs: JSON custody and dispatch receipt. Resume also publishes the verdict and commit status.\n"
-        "Exit codes: 0 dispatched, waiting for CI, reused, skipped or resumed approval, 1 refusal or resumed non-approval, 2 invalid input.\n"
+        "Exit codes: 0 dispatched, waiting for CI, reused, skipped or resumed approval, 1 refusal or resumed non-approval, 2 invalid input,\n"
+        "  75 deferred by dispatch admission (no task started; retry later).\n"
         "Related: docs/release.md#cut-a-release.",
     )
     review_cmd.add_argument("--repo", required=True,
@@ -5635,6 +5646,9 @@ def _dispatch_review(args: argparse.Namespace) -> int:
             )
             if args.resume is not None:
                 outcome = cut.complete_adoption_review(outcome)
+        except ReviewDeferredError as exc:
+            print(f"dispatch-review deferred: {exc}", file=sys.stderr)
+            return os.EX_TEMPFAIL
         except (CutError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
             print(f"dispatch-review failed: {exc}", file=sys.stderr)
             return 1

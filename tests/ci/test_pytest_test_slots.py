@@ -344,16 +344,22 @@ def test_an_in_process_nested_session_restores_the_auto_worker_count(
         assert test_slots.inherited_hold() == 2
 
 
+# Ignore SIGINT: execnet interrupts a worker 5 s after its controller dies, which on a slow runner cut the test short.
 _LONG_TESTS = """\
 import os
+import signal
 import time
 
 
 def _run():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     out = os.environ["SLOT_PROBE_OUT"] + "." + os.environ["PYTEST_XDIST_WORKER"]
     start = time.monotonic()
     with open(out + ".start", "w", encoding="utf-8") as stream:
         stream.write(f"{start}\\n")
+    go = os.environ.get("SLOT_PROBE_GO")
+    while go and not os.path.exists(go):
+        time.sleep(0.05)
     time.sleep(float(os.environ["SLOT_TEST_SECONDS"]))
     with open(out + ".end", "w", encoding="utf-8") as stream:
         stream.write(f"{start} {time.monotonic()}\\n")
@@ -391,7 +397,8 @@ def test_slots_stay_taken_until_the_last_xdist_worker_of_a_killed_controller_exi
     monkeypatch.setenv(test_slots.COUNT_ENV, "2")
     (project / "tests" / "test_sample.py").write_text(_LONG_TESTS, encoding="utf-8")
     probe = project / "probe.jsonl"  # SLOT_PROBE_OUT, which each worker suffixes with its id
-    extra: dict[str, str | None] = {"SLOT_TEST_SECONDS": "4", test_slots.SESSION_ENV: None}
+    go = project / "go"  # the workers' tests cannot end before the slots were checked, however slow this process is
+    extra: dict[str, str | None] = {"SLOT_TEST_SECONDS": "4", "SLOT_PROBE_GO": str(go), test_slots.SESSION_ENV: None}
     issued = test_slots.acquire(2, kind="review", environ=_env(project)) if hold == "review-turn" else None
     if issued is not None:  # the dispatch worker's review hold; the controller below takes its turn
         extra[test_slots.HOLDER_ENV] = issued.marker()
@@ -412,6 +419,7 @@ def test_slots_stay_taken_until_the_last_xdist_worker_of_a_killed_controller_exi
         controller.wait(timeout=30)
         report = test_slots.status()
         assert (report["slots_in_use"], report["slots_draining"], report["slots_free"]) == (0, 2, 0), report
+        go.touch()
         stamp = project / "replacement"
         governor = [sys.executable, "-m", "lu_machinery.common.test_slots", "run", "--slots", "2", "--"]
         replacement = subprocess.run(

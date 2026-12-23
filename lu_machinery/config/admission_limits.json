@@ -1,7 +1,7 @@
 {
   "schema_version": "admission-limits.v1",
   "admission": {
-    "queue_starts": false,
+    "queue_starts": true,
     "max_live_write_workers": 2,
     "write_scaler": null,
     "max_live_orchestrators": 4,
@@ -76,6 +76,7 @@
       "refuse_pct": 90.0
     },
     "release_hold_s": 900.0,
+    "release_wait_s": 3600.0,
     "disk_alert": {
       "interval_s": 21600.0,
       "retry_s": 900.0

@@ -3905,6 +3905,8 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
             return ""
         return ""
 
+    refusals: list[tuple[int, str]] = []  # the dispatcher's next exit codes and refusal lines
+
     def fake_run(argv, **kwargs):
         cmd = [str(part) for part in argv]
         if cmd[:2] == ["git", "-C"] and ("push" in cmd or "fetch" in cmd):
@@ -3959,6 +3961,10 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
                     cmd, 0, json.dumps({"admitted": True, "rounds_used": 0, "budget": 3, "final_round": False}), "",
                 )
             if mod == "lu_machinery.dispatch" and "dispatch" in cmd:
+                if refusals:
+                    assert "--no-queue" in cmd  # a queued start leaves no task record for the next run
+                    code, line = refusals.pop()
+                    return subprocess.CompletedProcess(cmd, code, "", line)
                 dispatched_commands.append(cmd)
                 tid = cmd[cmd.index("--task-id") + 1]
                 nonce = f"nonce-{len(dispatched_commands)}"
@@ -4092,6 +4098,11 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
 
     # Moved head H1 -> H2 gets a fresh review dispatch pinned to H2 and updated owner custody.
     pr_table[(infra_repo, 42)]["headRefOid"] = infra_head_2
+    # A start the dispatcher's admission deferred (exit 3) exits 75, unlike a refusal no wait can clear (#3357).
+    for code, exit_code in ((3, os.EX_TEMPFAIL), (2, 1)):
+        refusals.append((code, "dispatch admission deferred: launch interval 30s (retry in 12.00s)"))
+        assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == exit_code
+        assert "retry in 12.00s" in capsys.readouterr().err
     assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 0
     moved_receipt = json.loads(capsys.readouterr().out)
     assert moved_receipt["review_status"] == "dispatched"
@@ -4179,6 +4190,8 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     tokens = [str(part) for part in argv]
     assert "--mode" in tokens and tokens[tokens.index("--mode") + 1] == "read-only"
     assert "--require-review-verdict" in tokens
+    # Defect class (#2996): a review that waits in the start queue has no record, and release advance stops for good.
+    assert "--no-queue" in tokens
     assert "--account-reason" not in tokens
     assert release_cut._DISPATCH_FORBIDDEN_FLAGS.isdisjoint(tokens)
     assert "pr-merge" not in tokens

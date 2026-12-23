@@ -27,13 +27,8 @@ Cursor is a first-class worker and orchestrator seat in the fleet roster. Promot
 
 ## Driver vs GUI Supervision
 
-- **Driver session:** A Cursor driver session claims the stream lease, respects lease lifecycles, and executes the standard `drive-epic` loop. On claim it heartbeats `POST /api/observer/presence` (`agent=cursor`) over the Monitor loopback tunnel and renews that row while the provider child is alive so occupancy can show the seat under `cloud-observer` without a RAM lease (#7075). A GUI Cursor driver session that is actually driving uses the same helper:
-
-```bash
-.venv/bin/python -m lu_machinery.orchestration.observer_heartbeat \
-  --agent cursor --task-id <issue-or-task> --epic <epic> --status working
-```
-- **GUI Cursor IDE = Human Supervision Only:** GUI Cursor chat is interactive human supervision and inspection. It is **not** a second driver protocol, does not claim autonomous stream leases, and does not run an unmonitored alternate orchestration loop. Idle GUI supervision heartbeats automatically via the Mac observer LaunchAgent with `instance_id: "gui"`; process existence alone never claims `working` (`lu_machinery/orchestration/install_mac_observer_launchd.py`, #7104).
+- **Driver session:** A Cursor driver session claims the stream lease, respects lease lifecycles, and executes the standard `drive-epic` loop.
+- **GUI Cursor IDE = Human Supervision Only:** GUI Cursor chat is interactive human supervision and inspection. It is **not** a second driver protocol, does not claim autonomous stream leases, and does not run an unmonitored alternate orchestration loop.
 
 ## Identity Contract & Attestation
 
