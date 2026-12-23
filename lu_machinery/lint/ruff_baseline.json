@@ -86,7 +86,7 @@
       "path": "lu_machinery/agent_runtime/adapters/acpx.py",
       "code": "LU001",
       "scope": "AcpxAdapter.parse_response",
-      "line_fingerprint": "bd31144fff954cc23f8c28e7cdec02f2f5068cee3665d504f340f23f23b26a44",
+      "line_fingerprint": "9c6af1c8928400c1f78045061306e23b8fc0db6e8f735f4e97a36c17071ca7cc",
       "occurrence": 0
     },
     {
@@ -107,63 +107,63 @@
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_agy_review_route",
-      "line_fingerprint": "9cf55e39f3423d85311b81cc14dc7c8b36ad47b52dd1891aec8d0213aabb127b",
+      "line_fingerprint": "b645efa2594dd64147bd6535561f22560030a77e64a84c3e6ee1ae5ba162bc6e",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_attempt_evidence",
-      "line_fingerprint": "40ff8f3cc71af55f1ae210667354d64a927986f55d9ad87a9a688370ebacd5c1",
+      "line_fingerprint": "72a6f8db6ff975ae21abe91d1120e02198c8f4f2e9dca297034b0ba1c1cd31f1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_attempt_evidence",
-      "line_fingerprint": "a03f9a23aa36ba01c6c94aeb288f10783a8d1c1ec4ab3432aa6bfebcd4c912e2",
+      "line_fingerprint": "c6baff25f196f07331eaf9af2dc95810bc1d6e1b82c74efd72cd8187cae5acbc",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_attempt_evidence",
-      "line_fingerprint": "bebffc8d5291b0793ae52d67e121d3c2c3a9883db9fd5a2678fdf90a96271a9e",
+      "line_fingerprint": "cf242175c1c9369c2260cdd73e1830f6f9f000ae8f66df65aafe26718bc276c3",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_headless_denial_evidence",
-      "line_fingerprint": "9722fced02e815a01bb1aaa8fc9360dfd0b3df3ec530a7bdb7cfd85d91686546",
+      "line_fingerprint": "2aab4e57da223f5766ba1e95eb487a2dbf146ece393fbfde1e1f20dbc89e61e1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_is_model_event",
-      "line_fingerprint": "6ffaf55e0cdf5e520762c40d183f9ae6a3f69833cfce12dd52e8c4223bf55a0c",
+      "line_fingerprint": "6f91e63adcc26a67351f07a435357a63e66710f84bd2cda87bf2d209ca0ad468",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_native_permission_denial",
-      "line_fingerprint": "5c8661b2208e7a9620456613c9d470c1b0c9983a506f73c28312f41c421a027c",
+      "line_fingerprint": "773051942f3580a683b032a28e762cd1b012ff6b3d6311bf36db7d4dc96e78a5",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_write_review_permissions",
-      "line_fingerprint": "20d1e4a82a6b94be5008a2df37654ca33c4b3354f9a6601c830383978034594f",
+      "line_fingerprint": "1c0e2c038c41257ee10ffb3b2aa66a60aeb0ef691a6c0c18aadff416537ea2fe",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/agy.py",
       "code": "LU001",
       "scope": "_write_review_permissions",
-      "line_fingerprint": "c3a1fa3fcff490bda9e887c0350c8827447803b515a5973399e58b513ce60060",
+      "line_fingerprint": "2c85f08b3e632f530e1243633ee984aadcb8fc4d8be6d9bcde78779fc19d80a7",
       "occurrence": 0
     },
     {
@@ -198,14 +198,14 @@
       "path": "lu_machinery/agent_runtime/adapters/claude.py",
       "code": "LU001",
       "scope": "_extract_stream_json_response",
-      "line_fingerprint": "2c5c383e3ab6e73f0f7f20972326e16bb9d83db70fb668a7dd40a86e50cfce52",
+      "line_fingerprint": "d509000d0afd45039bd7e57e035c4db6b8ee9e30ef002fa9c79ec2ba3f677bb3",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/adapters/claude.py",
       "code": "LU001",
       "scope": "_worker_guard_settings",
-      "line_fingerprint": "9b83a07c68eadeec76d08c630eeec3bee7b4deafc81bf75f0da7738017cdfaeb",
+      "line_fingerprint": "06914afe820fa6ee053b148b9434a71df2a09eee5cd828d731bb4011ae66c587",
       "occurrence": 0
     },
     {
@@ -226,7 +226,7 @@
       "path": "lu_machinery/agent_runtime/adapters/codex_events.py",
       "code": "LU001",
       "scope": "mcp_tool_event",
-      "line_fingerprint": "e71738884f6535bff5aef25b2f14d10dae6fb6ae76accf5d408e7f51f4f93a47",
+      "line_fingerprint": "1f5fc4a5ef547b8f9ad4410ab863c0579441b4bfc316daf1eb35a9bca9a232d3",
       "occurrence": 0
     },
     {
@@ -289,7 +289,7 @@
       "path": "lu_machinery/agent_runtime/adapters/grok_build.py",
       "code": "LU001",
       "scope": "_grok_stream_envelope",
-      "line_fingerprint": "bf36a8fa6fa3ea6424cd827f055662e03d2d4ae9600395df868cadcf0d940828",
+      "line_fingerprint": "ff52d45ea03bace9366d6572747543f80a8e4aa99eb8d85192de12d0816558b6",
       "occurrence": 0
     },
     {
@@ -338,7 +338,7 @@
       "path": "lu_machinery/agent_runtime/attempt_boundary.py",
       "code": "LU001",
       "scope": "authorized_closure",
-      "line_fingerprint": "14f787b7cdac423d2c2050f611ff821b3fad9a06af1219c7d0228701b224698b",
+      "line_fingerprint": "3724c7eb5661a3d0b5bd3817a4cc10b3fbdd05e1acfb56a7d6354e06974e4b05",
       "occurrence": 0
     },
     {
@@ -380,7 +380,7 @@
       "path": "lu_machinery/agent_runtime/bounded_advisory.py",
       "code": "LU001",
       "scope": "verify_worker_admission",
-      "line_fingerprint": "c118680449cd5192602cd32be3c23094c5e6dbe5c0ee4c88a5b9363faf22200e",
+      "line_fingerprint": "005834fccd2d2418f7434f8430adc6e8ac36f14a647504ffac8ca2619ad1db6c",
       "occurrence": 0
     },
     {
@@ -471,21 +471,21 @@
       "path": "lu_machinery/agent_runtime/model_pause.py",
       "code": "LU001",
       "scope": "_validate_role_entry",
-      "line_fingerprint": "59d348e27c4f662fb9c62f22203cda0f32c07bf529fa6a81c04fa134e7206f74",
+      "line_fingerprint": "443da226e65002be4477fb919079f34e66ce1895fe0c25bd2e9133f16b1a38ec",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/model_pause.py",
       "code": "LU001",
       "scope": "_validate_role_entry",
-      "line_fingerprint": "71e8cea55bbcebfa6371a31aace6db8fbc5e2066aac8ca417a4ae1f7854c0575",
+      "line_fingerprint": "c50d48c4b5eb15fd67aa9217f578ec0e4efe435f24a5a20d0a10bfa8f4c91e8b",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/agent_runtime/model_pause.py",
       "code": "LU001",
       "scope": "policy_for_seat",
-      "line_fingerprint": "da38bb132d2ef3e3d0425621fa8ac44fd807796241eacec417b04e1cb82fb544",
+      "line_fingerprint": "673f673ef81b2e7ddf7fe5974702205e102d9f3f4c8e2f0bc962c97328903338",
       "occurrence": 0
     },
     {
@@ -569,7 +569,7 @@
       "path": "lu_machinery/agent_runtime/runner.py",
       "code": "LU001",
       "scope": "_normalized_transport_outcome",
-      "line_fingerprint": "6e686916603f209d923f2fd52c7d7c0b524117ee3e69609f69f3cadbab834bde",
+      "line_fingerprint": "1bdd9dbd2fd9ac21d61d2b63302088b1ae41506ef10fd9d0a633aa6f4d753586",
       "occurrence": 0
     },
     {
@@ -702,7 +702,7 @@
       "path": "lu_machinery/ai_agent_bridge/_acp_compat.py",
       "code": "LU001",
       "scope": "_replay_result",
-      "line_fingerprint": "9bc3c9d3c57ba0fb1a172276be69e4255b00353e0b6cb3a7f16b12401ea40292",
+      "line_fingerprint": "f88efa7324aae96df2706e04c626ece47459bd9c82f84877f97b75f3d8790962",
       "occurrence": 0
     },
     {
@@ -758,7 +758,7 @@
       "path": "lu_machinery/ai_agent_bridge/_inbox_watch.py",
       "code": "LU001",
       "scope": "supervisory_launch_plan",
-      "line_fingerprint": "3df27f409683ce2bcfbd2f01fcfe2372766a661e2b64431b0c14391be5deb09b",
+      "line_fingerprint": "2110698fd672e7c97a1523781774264cfc2fc81fd3f4562c42c54afed1e5346e",
       "occurrence": 0
     },
     {
@@ -793,7 +793,7 @@
       "path": "lu_machinery/ai_agent_bridge/_ui_agy.py",
       "code": "LU001",
       "scope": "_extract_final_message",
-      "line_fingerprint": "b9247505b8e9e39578b23e4be563ed83b81a828c5b04ed48925872b92b92f25c",
+      "line_fingerprint": "4d6fda695d70a164e543cd5c13f070826bcaaad88d16074057c8ed942f423b7d",
       "occurrence": 0
     },
     {
@@ -828,7 +828,7 @@
       "path": "lu_machinery/ai_agent_bridge/monitor_client.py",
       "code": "LU001",
       "scope": "_is_app_origin_503",
-      "line_fingerprint": "04b4689141cc25bc19881d00cc5792850755a3bbc8301e38b256076500ba4484",
+      "line_fingerprint": "4fa8f637cb074c6e782f0a9defe0c439a8e8da3c6ae4309247afb1a855455d5d",
       "occurrence": 0
     },
     {
@@ -870,7 +870,7 @@
       "path": "lu_machinery/api/ai_accounts.py",
       "code": "LU001",
       "scope": "_other_credits",
-      "line_fingerprint": "2428bc12384925c617c1afa6e63c57ecdde6f933d71076408c4b00e5b3298c05",
+      "line_fingerprint": "dc0d10538b5a4c9b8f527cdfe06e917fc7d4c8a453045b564d188cb9256ddd03",
       "occurrence": 0
     },
     {
@@ -996,21 +996,21 @@
       "path": "lu_machinery/api/delegate_router.py",
       "code": "LU001",
       "scope": "_active_snapshot_tasks",
-      "line_fingerprint": "5d0b2d2eb0ce4f5cd31d91e8f26570a3e3d6b697a8a52c6a48b0fd6a2bcbd08c",
+      "line_fingerprint": "903266ea94319bfe6e98e536df3b971d82df2a8681bf23518610116bad04a8cf",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/delegate_router.py",
       "code": "LU001",
       "scope": "_collect_coordinator_inventory",
-      "line_fingerprint": "b9d4df90e7934ddb97e7cdfb1a5bd1d1068c2693769a6e84f4cd773fe275663f",
+      "line_fingerprint": "1f0d8a47cdc33df3ed053599c3962e45f0291f0f6fc078e7ecb5e1b10c5d9e0f",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/delegate_router.py",
       "code": "LU001",
       "scope": "get_delegate_task_detail",
-      "line_fingerprint": "980f58ffc70417e5caa3c32218e10b49d8842e251262ec97dafc7eeee867a748",
+      "line_fingerprint": "50ebb34dcb1a9dd9fa93c9177d8b3afd7567fad4b3de2096b9e621c5ae1da2c2",
       "occurrence": 0
     },
     {
@@ -1206,28 +1206,28 @@
       "path": "lu_machinery/api/fleet_router.py",
       "code": "LU001",
       "scope": "_safe_authority_failure",
-      "line_fingerprint": "58ca53412f5c856e9f6bf7fe38b70fc722af7018e11a03a70876b69c7b65ee9b",
+      "line_fingerprint": "5e7b0841ee4a454f5d89a93c792705e344b837f6b277f175ed7ba9e03a36f0c1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/fleet_router.py",
       "code": "LU001",
       "scope": "_safe_authority_failure",
-      "line_fingerprint": "f71582b8b25b5ab9d64277d9364f7a49cdd3400a141c1666fc1d7e49db8e6285",
+      "line_fingerprint": "dc9ea097e9bfcd4f44691d9409656c5a00b5ba8b9aea845b3fb429fde9a0cdd4",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/fleet_router.py",
       "code": "LU001",
       "scope": "_safe_batch_projection",
-      "line_fingerprint": "9b2dbd81cc138715e7a614fe1d6c6043762c19477d3c004389fa2be360b66976",
+      "line_fingerprint": "db1eca47df82fe2c56e6a2aa9dd0e7b4c7c662a34c99de4d8e0b6707e7e6b089",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/fleet_router.py",
       "code": "LU001",
       "scope": "fleet_requests",
-      "line_fingerprint": "5ccbb2d649402e1e523bab64d2c81a87f34d808beb194f4138d0369f1ff8f7fa",
+      "line_fingerprint": "13666dcb0fd6471095ce2714b40c6a3fae6a78837e236f2d03e081e6b5108e46",
       "occurrence": 0
     },
     {
@@ -1346,7 +1346,7 @@
       "path": "lu_machinery/api/fleet_workers_collect.py",
       "code": "LU001",
       "scope": "collect_delegate_workers",
-      "line_fingerprint": "798ba58305e7369686a8dcbe1ad2cbc48227bfe10449749fa78cb777509f6731",
+      "line_fingerprint": "6a899c46aaed56c613813f4eec62138d8debf00fc8651118ec8adf035b9eb494",
       "occurrence": 0
     },
     {
@@ -1402,7 +1402,7 @@
       "path": "lu_machinery/api/lane_health.py",
       "code": "LU001",
       "scope": "_credit_failure",
-      "line_fingerprint": "e3a99d21f27cded4c7231a27781dfb9830a4c12bda2d59517f5b4c618be7c472",
+      "line_fingerprint": "ad4b5a208cfb5a3d8d43c3fcb397c4c059b12f5310a9055326b36cf56801380f",
       "occurrence": 0
     },
     {
@@ -1528,7 +1528,7 @@
       "path": "lu_machinery/api/main.py",
       "code": "LU001",
       "scope": "PrometheusMetricsMiddleware._record",
-      "line_fingerprint": "db7ab038bd10fdd66dad1e623b4c995fa6a3ded408b54ce423a8cef3813dcbdb",
+      "line_fingerprint": "1f345ce24f9ab8fcfa67ef2d8aac34e0a02ed9482f0b6f428728b5553ac7218c",
       "occurrence": 0
     },
     {
@@ -1598,7 +1598,7 @@
       "path": "lu_machinery/api/model_stats_router.py",
       "code": "LU001",
       "scope": "_allowance",
-      "line_fingerprint": "d22ddd29b219bb510afec697cb9742243dc43a9c30798c7b4a778fe38aa4e962",
+      "line_fingerprint": "1a3c43e32a05d7b94a2c612a2fe20cfec3d6e7db8a26275e6868fd8eab4acb21",
       "occurrence": 0
     },
     {
@@ -1682,21 +1682,21 @@
       "path": "lu_machinery/api/model_stats_rows.py",
       "code": "LU001",
       "scope": "_allowance",
-      "line_fingerprint": "bf874063eb3822386d98d6bfca5d09ea2e8875cf6afa817dd92ca727778e7658",
+      "line_fingerprint": "09a2962bf4613f0ab54cc367c5e57c57b110bbf8782f0c486620f9bbe39ab9f8",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/model_stats_rows.py",
       "code": "LU001",
       "scope": "classify_ruff_attempt",
-      "line_fingerprint": "56b3b7863c8e41f7ab1daacd9e6df3c029c2633e5dc49cf579556e9fdeac1297",
+      "line_fingerprint": "8256c7528c0b70291170dee3c4de99af48b40e715b1b4cc2827f3928fe86d1a0",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/model_stats_rows.py",
       "code": "LU001",
       "scope": "work_category",
-      "line_fingerprint": "42e7d3dd01c8d821e63b39842586b45dae01a3d75d740797de407f8e065bf98c",
+      "line_fingerprint": "b3a0d3edac770a10b8a746f8b0858f9edcfb557b8b565a2298c65eee48ce158f",
       "occurrence": 0
     },
     {
@@ -1745,14 +1745,14 @@
       "path": "lu_machinery/api/occupancy.py",
       "code": "LU001",
       "scope": "_is_foundry_occupant",
-      "line_fingerprint": "290b2a82ee1674aba3de3d8cc7cb8681cdf62f976caf83bc25d7876901debaab",
+      "line_fingerprint": "3537363d822a26e05113d057124500b09c5c5172c263f28a9f57be766b4f162e",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/occupancy.py",
       "code": "LU001",
       "scope": "_is_foundry_occupant",
-      "line_fingerprint": "290b2a82ee1674aba3de3d8cc7cb8681cdf62f976caf83bc25d7876901debaab",
+      "line_fingerprint": "3537363d822a26e05113d057124500b09c5c5172c263f28a9f57be766b4f162e",
       "occurrence": 1
     },
     {
@@ -1822,84 +1822,84 @@
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_brief_delivered",
-      "line_fingerprint": "f517d8138f4e01556bc0eb7084e8cc06b55e39ffabb438190d9ef27f84e5ab43",
+      "line_fingerprint": "694b0787c28cb0aea7279ddf6e65cdab29a2e6e6c4e1e4ef958e7abc4990bb83",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_brief_lead",
-      "line_fingerprint": "e6d2a42e306f8718c751a048343716a7c3c1998c17a22e7ca80afb2fb1718862",
+      "line_fingerprint": "44be68178754b3be157e7b79246a7cb79b05e362a51eaf04b873b30cec2f524d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_brief_lead",
-      "line_fingerprint": "ed7dab18143b8ef44c274f91d98f4b30e249fd24c98c0410f23502379e8605f4",
+      "line_fingerprint": "678e43bf116b834f12cf3a6f9ff1e8854fa4eaac8890beff175447a02dc50412",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_brief_planning_blockers",
-      "line_fingerprint": "b7a0e1f1fde4530719f0164eb5432aec807dffc5f6bc2137ea484851fbcc704a",
+      "line_fingerprint": "359ae840e48ba33e5a0b5abc77d07a8478505531ce65bd0edb29b946e85ed32d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_brief_planning_blockers",
-      "line_fingerprint": "eaa404f3be12714c8a602249346aa7d0266de3d03626b5a1f5422c0c9a065c3c",
+      "line_fingerprint": "e314d5692263efadfdb8e69b9bc1302c30a7795e5f39eeac42ffdaab6d52e103",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_brief_prs_and_repos",
-      "line_fingerprint": "04b40d6c699fd46d736c2fce67d35ed7faa96b83f227eb0fe58be48dd0412a8f",
+      "line_fingerprint": "1b2409e7f31ad32d61cca344336144ee8f6da242da9a545dd00c8ef779544661",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_brief_prs_and_repos",
-      "line_fingerprint": "89980ea48ef5460256def63d3a5541eb5f9c88188443055f4b3d306c7f4f2a59",
+      "line_fingerprint": "e14924ffd248fa2913e5db0865f5cefca5e1f6b692717ef9023f3bd49ec701ff",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_milestones_section",
-      "line_fingerprint": "2c66a73c1f8cd836d4baff1868ef6eada2695f5f78155f271f4c0f8f56366a26",
+      "line_fingerprint": "18c4c05219aefcae795a32dccee05acb007fc37c5a018d0975b5910420b2d870",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_planning_section",
-      "line_fingerprint": "779bcee72a404a958d5bbb152c327174b8e4629f55dc3e7de4b3e4319d360c31",
+      "line_fingerprint": "edc14bf81ca79a22cd56a87d22f2efd738123637775bd6c0fd81b7d7dbac687a",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_pull_requests_section",
-      "line_fingerprint": "12a4006aa6bddc3cd93fad25ec05e2a41dac21ed709963f46d4bd3760e159bb8",
+      "line_fingerprint": "319c132aa27f593bb4c2bbbabd82c3155f1af8f74fc65b23442ba6ba6d82e0c0",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_pull_requests_section",
-      "line_fingerprint": "4b5facc822dac9630df6b783a0a3b676dc770383bb7e21a9e3588b97d5cc279f",
+      "line_fingerprint": "ef9eee82395686cdde8fc6b4b81dbad429473070f21c48fce3da6744a9d76a04",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/orient_steering.py",
       "code": "LU001",
       "scope": "_state",
-      "line_fingerprint": "7419172202e4ee4b6afa8aca7e258a7ac42f361683fff91573c1a9b3929be8d6",
+      "line_fingerprint": "2662974cb50c8a185d2e0b523449e2bb58efe3253319c1279aa9b3f43f97c1c7",
       "occurrence": 0
     },
     {
@@ -1927,42 +1927,42 @@
       "path": "lu_machinery/api/pool_burn_attribution.py",
       "code": "LU001",
       "scope": "_in_window",
-      "line_fingerprint": "02ed2dd5658b66a23fec3460f087cafabb3502f4429112fd5bee8cd4bf62ab16",
+      "line_fingerprint": "5768e19746c2e986bcea1d162c576a2afe346527827fae773a1d2d0022372b6f",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/pool_burn_attribution.py",
       "code": "LU001",
       "scope": "_last_hour",
-      "line_fingerprint": "b2b613b6fba7cbd8d355858e5378c82d97093d5e171144563d52a14e80d30cf2",
+      "line_fingerprint": "eea85cbaefb319ec1396aae5ebfe61a38dc533ecb15a1a6f015df85a47e0c4ee",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/pool_burn_attribution.py",
       "code": "LU001",
       "scope": "_task_overlap_s",
-      "line_fingerprint": "02ed2dd5658b66a23fec3460f087cafabb3502f4429112fd5bee8cd4bf62ab16",
+      "line_fingerprint": "5768e19746c2e986bcea1d162c576a2afe346527827fae773a1d2d0022372b6f",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/pool_burn_attribution.py",
       "code": "LU001",
       "scope": "_usage",
-      "line_fingerprint": "c53850beefd47a6e8a7a90aaa4fbb565c6ea5b42ce3093cfe59582d72689825a",
+      "line_fingerprint": "0a785edeaf508c8cec507686bdb3dc0790bd15b093dd1afe42625166a53e4665",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/pool_burn_attribution.py",
       "code": "LU001",
       "scope": "task_rows",
-      "line_fingerprint": "0bd349c68b7b314142d73a1a5944e562c2a12189257cd1f98deab245ccd48969",
+      "line_fingerprint": "14c400d410733a0ec4cbb3961a986f6ce9131d73cee22f1d97adfcc4bde2c71c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/pool_burn_attribution.py",
       "code": "LU001",
       "scope": "window_records",
-      "line_fingerprint": "add00cc30809e9507ed2d66d3ba3cda5f0a9b5160c7d33096d89be0e82cc873d",
+      "line_fingerprint": "508130970190e931871c1be2dbe671d1ac42d5ffdeafe2e8349497401fa0fd4c",
       "occurrence": 0
     },
     {
@@ -2011,7 +2011,7 @@
       "path": "lu_machinery/api/project_status.py",
       "code": "LU001",
       "scope": "_goal",
-      "line_fingerprint": "7f387fe81152d64b0b74f8f68f9fde436974d200f4b73d35f1f35a9330a1879b",
+      "line_fingerprint": "44970d668d8df1e37f083bd7ec87194e0cef0c007982a54964e45697ca4407b0",
       "occurrence": 0
     },
     {
@@ -2095,84 +2095,84 @@
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "_acp_rounds_completed",
-      "line_fingerprint": "5d74a9f6812b710dadb33693757d355fef9f3b477874e1a0622e750a37423be8",
+      "line_fingerprint": "348077e5b874bce692997fa44d7243b4f77754d91ab2f76492eb17b544fe004d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "_acp_summary",
-      "line_fingerprint": "35164df0db4cb66063b08256cd1bd34956d1e58b05b775aed3075641b3ba4627",
+      "line_fingerprint": "091e0c54224e4736804dee88844a19c0ede43911f5d1669fa8d3ad57d7f9ffb5",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "_browser_header_access_refusal",
-      "line_fingerprint": "5638b132358c3f10ba7c879edcab0e1b54a8bea246b0b9d0ebcb76286f92addd",
+      "line_fingerprint": "4c3810ff56c28adbbfe9aac7700570947cbc467b557a013ec1a0ab2760320961",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "_routing_refusal",
-      "line_fingerprint": "059fcb9a65f6ef42688f7983bfdabfa4089ff1d4094dbe0d662c0db5a91b5018",
+      "line_fingerprint": "7564b3cc3fb31f4d70cf49992e85c4e569beecdddde82dc8a628882398af9ddb",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "_routing_refusal",
-      "line_fingerprint": "f5e1ba2907b5c9eaa494939320fbfab719345485f0518fb82b9343c436fe4626",
+      "line_fingerprint": "863ad2352453799192f3bea6da841f12fb92aa8c5bb03cd32e7d42211854de76",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "recent_runtime_records",
-      "line_fingerprint": "2618e9007bf87d574bfae220be3a2ddc9bc89988ba3dc1aa10d8c9bc71af81f3",
+      "line_fingerprint": "1ea8217104867066b0bb5c2a7ddce01751fb117fadc4845ddd29f0c5b23a8fcc",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "recent_runtime_records",
-      "line_fingerprint": "6a7f2edab4aea1dc0ca8c11bbb4317939366873131f8f846b98dabd4c2361209",
+      "line_fingerprint": "2051d26cfb4fa2479b7c8e3bf2971adc1353418ade9a7a0ca0293ba390514dce",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "recent_runtime_records",
-      "line_fingerprint": "a2e65b4e2e578eb8af1860ea0288019dc33296f1a0b2e5ed9a82249f2d753bdc",
+      "line_fingerprint": "78af6500812f24694ccae5d4448ed650163298006a6f269cf1546ad43b875288",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "recent_runtime_records",
-      "line_fingerprint": "c188b9f9026fb558bbc972f820964d0d7f9fc2ecfb06d675df6b18b4909ccea7",
+      "line_fingerprint": "bb78477132cbea2a38b79bc5760661270f4f3ac2b1d5331e292bac48765e6cdd",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "runtime_routing",
-      "line_fingerprint": "4ccb6de9b2004dbb56170cd4d732ed2be7de43637028131b8ed5c46b5ebf08ae",
+      "line_fingerprint": "da38dc5b915371963b630275788adf5406ae6629db8155c557a5f055e369583b",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "runtime_routing.read",
-      "line_fingerprint": "64f4e688e384c54ae91e3ce8452f4cb0e4a1e6874e539abaf4455088859651bf",
+      "line_fingerprint": "27c840df3fc566fd23eb8918ee3650e3b905fe8b21b2d2d518904c119f733ef7",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/runtime_router.py",
       "code": "LU001",
       "scope": "runtime_subscriptions",
-      "line_fingerprint": "5b3f5c1be6f3cffcd788780b992fd5ddc955ad6cebb13c168d43a527d93ff8e5",
+      "line_fingerprint": "77bc952ba434a9d5f2acf81d3e8fe3115a3636c79e1586d41fa817f0ff95f5bd",
       "occurrence": 0
     },
     {
@@ -2193,42 +2193,42 @@
       "path": "lu_machinery/api/session_streams_router.py",
       "code": "LU001",
       "scope": "_build_coordinators",
-      "line_fingerprint": "5da7f7cc31f4f94644e025538094c80528af02ab01fb5600bb0473555aab4b07",
+      "line_fingerprint": "3476f14c5c5e33ac4bf81554bb3b7b81bb53722d3a74e1082e4ce1c5c277364e",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/session_streams_router.py",
       "code": "LU001",
       "scope": "_build_coordinators",
-      "line_fingerprint": "976a616260d5de7948fd7dd95b8d9e515a5166c79fd8ac091ac14e201dd31de8",
+      "line_fingerprint": "5bed0b85974b106cfa66dc9b449d9560548480a6d23021a10031063c3318ed44",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/session_streams_router.py",
       "code": "LU001",
       "scope": "_build_coordinators",
-      "line_fingerprint": "bc23bfdd175b2778922967755ddfd8fd41069ac9643b88c635be5b7ae1416d70",
+      "line_fingerprint": "90af9b636154d703aff201690b9ccb14a0a19f3a0cf0975c41730104ae03d22c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/session_streams_router.py",
       "code": "LU001",
       "scope": "_build_coordinators",
-      "line_fingerprint": "c80b43b7e44361f5f379376701c5fe3c37cd622a861648a1fe354c66976b32c3",
+      "line_fingerprint": "f92b1e3771b95f99997043f63e7650629d5f1090c588f81640715af0397d949b",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/session_streams_router.py",
       "code": "LU001",
       "scope": "_coordinator_tasks",
-      "line_fingerprint": "05acd98076f417d555ce823a3e313ae59be09c3b73cb532df42832e74a126a90",
+      "line_fingerprint": "5a570bb58e37f1851a7f88bf5fbc5e94c6f6e29394d3c70baa2f35477b40eecf",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/session_streams_router.py",
       "code": "LU001",
       "scope": "_coordinator_tasks",
-      "line_fingerprint": "200ff2d1c88d358a60c984a360c7ae1c1d26a23f4d5cc10256f06751b90790bf",
+      "line_fingerprint": "e4ae614d30b038512fd17e4ae5f3939fb4b67a094c621dd9d9900a80db9ea920",
       "occurrence": 0
     },
     {
@@ -2319,14 +2319,14 @@
       "path": "lu_machinery/api/snapshot_collector.py",
       "code": "LU001",
       "scope": "_is_response_unavailable",
-      "line_fingerprint": "660c31ae423dd74c968c35a4ec32d496ef8a71b3557a7379ac44dd86d4071759",
+      "line_fingerprint": "0289cf11c79bbc349519cfc88624c0cb73b7465051a09f9babe2286984849490",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/snapshot_collector.py",
       "code": "LU001",
       "scope": "_is_response_unavailable",
-      "line_fingerprint": "ee17d2dd3972a9dc3e08c862dec33a487b73d51c02c742fd6d884940784ba66b",
+      "line_fingerprint": "0deacf9f51952f17cbcf21214b3feea2e1f4c7063b9677f96f52ef84d525767e",
       "occurrence": 0
     },
     {
@@ -2361,7 +2361,7 @@
       "path": "lu_machinery/api/state_helpers.py",
       "code": "LU001",
       "scope": "reports_failure",
-      "line_fingerprint": "ec60aea9dcd0ec5c99d63fb19129a261f555bb81af57fa5ca1b3b84690244d48",
+      "line_fingerprint": "e70bf1fa50d7ad4ddcc2d69cddba8f3d2a628e06eaeb7c2f5131ae8d9e04a7ac",
       "occurrence": 0
     },
     {
@@ -2473,42 +2473,42 @@
       "path": "lu_machinery/api/state_router.py",
       "code": "LU001",
       "scope": "_age_codexbar_sources",
-      "line_fingerprint": "650612162c26e708012b7396cae725e11911d4f346bbdf4eeebac694b6f49d02",
+      "line_fingerprint": "34c70f505a8d752272f41c1aca12fb42c75573f34ad50650dcb6551a85fd0665",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/state_router.py",
       "code": "LU001",
       "scope": "_codex_subscription_rows",
-      "line_fingerprint": "58fb564176b5aa263a3a805f06c2b205084c7206770fc1a2b67d663717999bdf",
+      "line_fingerprint": "0973c33c2d425786fec8555a35d268b14e6181837f49500186ee7b361eff4098",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/state_router.py",
       "code": "LU001",
       "scope": "_compute_dispatch_routing_budget",
-      "line_fingerprint": "3ca34a12f307e3682e2aff72d5e5160237b85913ccba1dc82d4bab7430960008",
+      "line_fingerprint": "201c46f0e0b4e51aa1af593a33d362fc35ed0e6dd466d005a8e77037d5cf9b57",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/state_router.py",
       "code": "LU001",
       "scope": "_compute_dispatch_routing_budget",
-      "line_fingerprint": "9a6917cc4784824463dc7300b6efde2e2c1eeb57182378f19b7fb207769443c4",
+      "line_fingerprint": "67ee74d48e3cebc278d3515f1a15e71554776436c157bc453f7344fd7786c2b5",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/state_router.py",
       "code": "LU001",
       "scope": "_compute_dispatch_routing_budget",
-      "line_fingerprint": "f01d7bf632f77961d883be85ce38937bc4313ee990081bd4ac972c155808b375",
+      "line_fingerprint": "7adca6f5d0865c990491a2095c211d4a32bd7c39b7b945669ed5557fd169e559",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/state_router.py",
       "code": "LU001",
       "scope": "compute_account_pace",
-      "line_fingerprint": "0fd2df3e0b8491e15bcf30963144c7817ea2c1390bf1eebc6e30b6457e26721d",
+      "line_fingerprint": "19d1482080649be638006f4da98f7e1ec6fb7967dc3c4ace5c2b3edfbcf7e2e3",
       "occurrence": 0
     },
     {
@@ -2578,42 +2578,42 @@
       "path": "lu_machinery/api/subscription_usage.py",
       "code": "LU001",
       "scope": "_agy_finish_unparsed",
-      "line_fingerprint": "2b8378ae73bc0dfd68e2bd4976c6290e171ea023f0b397286ed7333de6694d6b",
+      "line_fingerprint": "5263b0d1e7063cd652a7a36cded3affc050bc26dfed579cf372ada88466adecd",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/subscription_usage.py",
       "code": "LU001",
       "scope": "_agy_finish_unparsed",
-      "line_fingerprint": "2b8378ae73bc0dfd68e2bd4976c6290e171ea023f0b397286ed7333de6694d6b",
+      "line_fingerprint": "5263b0d1e7063cd652a7a36cded3affc050bc26dfed579cf372ada88466adecd",
       "occurrence": 1
     },
     {
       "path": "lu_machinery/api/subscription_usage.py",
       "code": "LU001",
       "scope": "_cursor_probe_is_cacheable",
-      "line_fingerprint": "dcab949f818daa475b8156ac709ebfd0bd4a4525bfc828f5ffa376a3dd4bbd5e",
+      "line_fingerprint": "9fa7f50f6cb473491f5e52e19ac310336dfb21b1d07bfa9fa469d30ffdfaba5c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/subscription_usage.py",
       "code": "LU001",
       "scope": "_is_usable_capacity",
-      "line_fingerprint": "a86e665486c0ccfb87bfaf0320f84d3ec9b12a1a75ccb9b24be5c2b2addff14b",
+      "line_fingerprint": "7afad3c29f8be1a0a9cc6475c667a7b249dfbb15ab735fa7cbbda202c1d81a89",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/subscription_usage.py",
       "code": "LU001",
       "scope": "_is_usable_capacity",
-      "line_fingerprint": "fd21308c88154eeb2e9e60949a3fc604508dfb77b08ba4838f7b0ee9ee477ac4",
+      "line_fingerprint": "7b6dcc8ffbb95fedc66d213978cf51cd5b9a419bbee8dbde0bc344b6b7afe86f",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/api/subscription_usage.py",
       "code": "LU001",
       "scope": "get_api_account_data",
-      "line_fingerprint": "32e9ad83655259eb9a018095c95206a889134405bb46411287207265d3f4bace",
+      "line_fingerprint": "6ef843e8fe1fbc82cf538195bd3e505a17da7bd9f94f5a7490a3f0d3a0194d64",
       "occurrence": 0
     },
     {
@@ -2697,7 +2697,7 @@
       "path": "lu_machinery/api/subscriptions.py",
       "code": "LU001",
       "scope": "unspent_headroom",
-      "line_fingerprint": "42483be89d2666727a5b1768a49a10f7584335a6c780f3f3141d88899c146268",
+      "line_fingerprint": "7988cd6982e26a04ccc438840263eaf339b2249c898c888aff346a0070b9768a",
       "occurrence": 0
     },
     {
@@ -2725,7 +2725,7 @@
       "path": "lu_machinery/bakeoff/review_eval.py",
       "code": "LU001",
       "scope": "score",
-      "line_fingerprint": "137693279da114107369fad536eb34199d992a9f0ceaa7605c89ad38d21b89b4",
+      "line_fingerprint": "68fe265d8792f8c0fedefb8db80e245c7fcdb2588451b74ddb5bebd565de1bb9",
       "occurrence": 0
     },
     {
@@ -2746,7 +2746,7 @@
       "path": "lu_machinery/ci/audit_dependencies.py",
       "code": "LU001",
       "scope": "audit_node",
-      "line_fingerprint": "253a85670e83f39d2b443c7cf44bfe0b6068196b89bfeb46858494e8c3226959",
+      "line_fingerprint": "592ef8983301dbcce1daf63bda1857ad03a4066053604020889d366eb02a6130",
       "occurrence": 0
     },
     {
@@ -2865,7 +2865,7 @@
       "path": "lu_machinery/ci/component_shadow.py",
       "code": "LU001",
       "scope": "check",
-      "line_fingerprint": "f3442690098bff686e2162359772e0861a0700a312a5701eafaa6e991a45a343",
+      "line_fingerprint": "7754a053bb1bb81de0dde64eddfdfbfb70cfcf0a080d4f1c25ea13fe5dcfbbf9",
       "occurrence": 0
     },
     {
@@ -3033,7 +3033,7 @@
       "path": "lu_machinery/ci/gate.py",
       "code": "LU001",
       "scope": "event_tier",
-      "line_fingerprint": "83b596a93e9187874e190724130f1a755fc43b00dee7baa2b2aafe98f0ef778b",
+      "line_fingerprint": "a4ccef554420ccf1057245105898250f95993da4cd50c5e18bd7da6896fe2df8",
       "occurrence": 0
     },
     {
@@ -3061,7 +3061,7 @@
       "path": "lu_machinery/ci/pytest_shards.py",
       "code": "LU001",
       "scope": "load_duration_snapshot",
-      "line_fingerprint": "1d7182f0da57802a1fe4bedadecf8dc826db35d673e530f8040e95b633cee163",
+      "line_fingerprint": "091510bc63622de57393ec35e3f7a0faa431a93ba9697f880ee0dc62ad406053",
       "occurrence": 0
     },
     {
@@ -3138,14 +3138,14 @@
       "path": "lu_machinery/common/flake_quarantine.py",
       "code": "LU001",
       "scope": "_check_admission",
-      "line_fingerprint": "34deaabb0b6f8bf539784bf1d35e386409405155410a8236b2e17d4041feece0",
+      "line_fingerprint": "5ae8aa6f43c2cca34657deb5a54f531dfe7a7b73fcab51e8feab1cd81feacb52",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/common/flake_quarantine.py",
       "code": "LU001",
       "scope": "_check_admission",
-      "line_fingerprint": "ca57a5e5ae3f6eb2250251dd9d4373ca4e847fa23204d0706487a6c76aa58fa0",
+      "line_fingerprint": "c546850745938966eb13e152ad7879784b3c8e4e336392278d4057db2d1b0084",
       "occurrence": 0
     },
     {
@@ -3187,14 +3187,14 @@
       "path": "lu_machinery/common/github_client.py",
       "code": "LU001",
       "scope": "_read_command",
-      "line_fingerprint": "aa5b78e11c6f567515624600b20c66216fa31b07b23c72e9180a8edad9ad5c03",
+      "line_fingerprint": "bcf1243c39801384e6c4f6a39389c11f9ed18e8abb6f2b7c2d8f01c353b8dbb3",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/common/github_client.py",
       "code": "LU001",
       "scope": "refusal_of",
-      "line_fingerprint": "e18191d03f4e7f880280e4f08ea80b098c3ec94dd8889280fda9ce6b46e902ca",
+      "line_fingerprint": "162ba9d778f406227e808e89b2d62dfa4a4f0b27cf7cd87a1303c9acd3058a0a",
       "occurrence": 0
     },
     {
@@ -3481,21 +3481,21 @@
       "path": "lu_machinery/credits/sync.py",
       "code": "LU001",
       "scope": "_default_pr_comments_fetcher",
-      "line_fingerprint": "b2244bd684dc565db282209381e9c872438f2a7cc6e5069d7e5d41dc20978faa",
+      "line_fingerprint": "253c76eeefee8fd8575a02186d542ba58380f3e2e2214bc524cb8fd2e37787b7",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/credits/sync.py",
       "code": "LU001",
       "scope": "_derive_archived_dispatch_rows",
-      "line_fingerprint": "fe46bcc3c5f2ffe8a71ece6deb1d63ab316deee8326a71357e96ece99b206789",
+      "line_fingerprint": "2a6da9605a42ae5526956aaa757b2bb96e79271d17af72f243bd1429c5f25614",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/credits/sync.py",
       "code": "LU001",
       "scope": "_parse_review_comment",
-      "line_fingerprint": "f608dc90b13b12eecdcd2b2f0f68b76d445ec6e9e91de72753895635aa6b0cfb",
+      "line_fingerprint": "4e681f5beb0510a15ea7a56a0e5d0bbccfe55be3313a350ff4d53a8aa16004a1",
       "occurrence": 0
     },
     {
@@ -3565,7 +3565,7 @@
       "path": "lu_machinery/dispatcher/agy_sandbox.py",
       "code": "LU001",
       "scope": "_account_with_review_broker",
-      "line_fingerprint": "e21fd1f3681c2ef2ab6bb51061111d6b99d240312664605117f109065bd2af95",
+      "line_fingerprint": "451c444d52e95f00c4a7bec6a395b242ba4329a547d4dc6f5a47976f2f47a03b",
       "occurrence": 0
     },
     {
@@ -3628,28 +3628,28 @@
       "path": "lu_machinery/dispatcher/checks.py",
       "code": "LU001",
       "scope": "_check_savant_route",
-      "line_fingerprint": "f2d9e9fa9e9e93ca4ac9768e16670eb6a55b271fb439035ac68ab1850a12a2d7",
+      "line_fingerprint": "a174214889b66b7024d5806bd884d4ce00227b949dd518c7723d14383a214352",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/checks.py",
       "code": "LU001",
       "scope": "check_model_admission",
-      "line_fingerprint": "6d398df0f73237103ed5195464a9b6cb97489d3a680472f930fabc16b605654f",
+      "line_fingerprint": "a14aed72266488ae3ea8629b807ee417c21c84233d75c2ad9cbf8d9fe1acb868",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/checks.py",
       "code": "LU001",
       "scope": "check_private_input",
-      "line_fingerprint": "02ec0593d581ebbade15103bbe80b433fa2f36db76d117a9502e6c14925d0530",
+      "line_fingerprint": "32e19398d01eab4612ed6fecef86fdc9554cf1e332a30d9161329dd421dbb793",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/checks.py",
       "code": "LU001",
       "scope": "owned_path_overlap",
-      "line_fingerprint": "ab620e56e888a898766b525e49e65ae883cc940c5795f5ecb0a2ae39dc091e0c",
+      "line_fingerprint": "d55bc60387ced3f02df2a86aadc547685ea106b7d0cc965db351bdb882f5e230",
       "occurrence": 0
     },
     {
@@ -3691,7 +3691,7 @@
       "path": "lu_machinery/dispatcher/cli.py",
       "code": "LU001",
       "scope": "_retain_worktree",
-      "line_fingerprint": "dc9615cfd80f0f064427fa0e2764ddfc4a605aa499f2b687ed5221b5cc0743bc",
+      "line_fingerprint": "ffabffa318421772843bf2b72f2594e6f1d07fe7103cbfbf18d21adcf6e90540",
       "occurrence": 0
     },
     {
@@ -3782,56 +3782,56 @@
       "path": "lu_machinery/dispatcher/host_admission.py",
       "code": "LU001",
       "scope": "heal_dead",
-      "line_fingerprint": "4ed679f1912f82118165927666541fb72258c51e6f1fd9128884ad4f5bb91972",
+      "line_fingerprint": "1dcfdd8c64c11191fd807aa502eb679ffeeaf221d5766cfeb42e5312b4eaa71d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/host_admission.py",
       "code": "LU001",
       "scope": "refresh_after_settlement",
-      "line_fingerprint": "03c90679d2726253ae1c8208f7e220a2b8483bfcf40ae75621f77d1bbeb2d714",
+      "line_fingerprint": "7e97009815f55c2db57426db9541b8e0520184b53c1ce0acfbede2fac975a75f",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/host_admission.py",
       "code": "LU001",
       "scope": "test_slot_transition.verify_drain",
-      "line_fingerprint": "3d70076efbe79305964ba367530cb6dc60f626d18b2e7b5f00f9728775290a52",
+      "line_fingerprint": "00774fbe9fad240181ad3cd6b95f6803e0bb6514dcc4acd1f10fd89c67080fc5",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/item_owner.py",
       "code": "LU001",
       "scope": "_live",
-      "line_fingerprint": "58450f953294be9f58766fc2168ed55fc513595eb32b78db9cb90966cd0b1469",
+      "line_fingerprint": "3f660db6871b2efba5ee14931e7d6c037624f92805ef88fb81f3e234c476170b",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/item_owner.py",
       "code": "LU001",
       "scope": "_record",
-      "line_fingerprint": "bedd38e822bdf354687524d13eddcf73b674c5913eb014a880609be9f51133c2",
+      "line_fingerprint": "9c00b39bec343a99e46055c08eccf1836c2d09e5b4ee1a350ad8312275bd3481",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/job_routing.py",
       "code": "LU001",
       "scope": "infer_kind",
-      "line_fingerprint": "252bef47fa03eb89d5d758bbd05531f099ff51cca876a7a8231379a23864ffdb",
+      "line_fingerprint": "6ec586b3e209517f1d546371c0ad54cae64fa193be1153e3f8079008e83f53aa",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/job_routing.py",
       "code": "LU001",
       "scope": "infer_kind",
-      "line_fingerprint": "9eea58f2de076f6b117ec5cf406e1c26b44ffd858a48ee21fe36baeaee3f8e05",
+      "line_fingerprint": "70c78882414a0fdd6c1745bef8e45f523ed9572af065934d4ac3dc87482615df",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/job_routing.py",
       "code": "LU001",
       "scope": "infer_kind",
-      "line_fingerprint": "e47b881fa05333c61ae5cd996d485e6e5b926978ac61251f656dfcfec2fde4d2",
+      "line_fingerprint": "83ba7d87470a60f697169108851677725066a0f76d39671fceac8c5c9adff144",
       "occurrence": 0
     },
     {
@@ -3845,14 +3845,14 @@
       "path": "lu_machinery/dispatcher/ownership.py",
       "code": "LU001",
       "scope": "_task_record",
-      "line_fingerprint": "ff67d4f76cc823c35fd6565aef2e80d8f52e876d742fdb463bb049d65a421364",
+      "line_fingerprint": "b560a6cd00fdb513dc0488222f9b6d2eb1a8b184497a80bb5d103334af73923b",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/pace_ledger.py",
       "code": "LU001",
       "scope": "reconcile",
-      "line_fingerprint": "fbbf89d2bae2b7e445962b441f3ac030182d27ba0279e3104f6a408f335f2243",
+      "line_fingerprint": "ac4462f9f4a333bf449ef2760518f72e8141161b006b58151b0229869b244c91",
       "occurrence": 0
     },
     {
@@ -3866,14 +3866,14 @@
       "path": "lu_machinery/dispatcher/placement.py",
       "code": "LU001",
       "scope": "_reconcile_charge",
-      "line_fingerprint": "4d65f6728d908431425beeb1082562d0c15d70e6637f3973d698c45032ce47fb",
+      "line_fingerprint": "0110f045cf70324a99592af2176cbf17403ef547bfbc31e15bf040c3511d96d0",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/placement.py",
       "code": "LU001",
       "scope": "validate_request",
-      "line_fingerprint": "0ce81f3af24067f3fb0037675138a1cb42f32c7bd717f20806cfb8743a4c33ef",
+      "line_fingerprint": "c34c82e0e0aa60ec4b7e30a7c5c847d82e386307d0949ac20961ec8c6006ec5d",
       "occurrence": 0
     },
     {
@@ -3908,7 +3908,7 @@
       "path": "lu_machinery/dispatcher/pool_selector.py",
       "code": "LU001",
       "scope": "apply_exhaustion",
-      "line_fingerprint": "25391f2f2878cfa8980f942f4287b89de73f497755756207b0abeae253987a41",
+      "line_fingerprint": "6a112c0fb3ca0aae0af04c09cd4a318d3d5f680e71d08442b65fecbbc923be72",
       "occurrence": 0
     },
     {
@@ -3922,14 +3922,14 @@
       "path": "lu_machinery/dispatcher/providers/agy.py",
       "code": "LU001",
       "scope": "_open_commands",
-      "line_fingerprint": "534bee9e444092695e32b3b78e8f789ca6bc68f93365fa1ccc8a05a7f429178c",
+      "line_fingerprint": "7b0359ecaffa5bdb1bf1057784c7b9781b6e6c0d361ba7fedf33557418a6e26f",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/providers/agy.py",
       "code": "LU001",
       "scope": "_open_commands",
-      "line_fingerprint": "71784d81c80b2c7d3767ee8c3602ce673873e87a50ff2e2d4d34854acd025223",
+      "line_fingerprint": "c013609b93d91afab431647fe5837a7dde948f842aadd2e9e255ae5b3719d6f5",
       "occurrence": 0
     },
     {
@@ -3957,21 +3957,21 @@
       "path": "lu_machinery/dispatcher/providers/grok.py",
       "code": "LU001",
       "scope": "_final_turn",
-      "line_fingerprint": "0bae762edcbdd64ff53c1085c5e60e25d4f86ef525b6048050dae0a5f00da77b",
+      "line_fingerprint": "97d2f4cec96b5143eac6754c5b77e204ce95031d0fdef6b9762e2da222d533cd",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/providers/grok.py",
       "code": "LU001",
       "scope": "_final_turn",
-      "line_fingerprint": "675e9656ce0fc8572aa2dbcda424ff3912d6fc56370d72cca2357b07ab36b0f3",
+      "line_fingerprint": "ebccfb2eab765ff5361d2f725fa6eb2d5988a51dea090ad6de9bc202bb918af9",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/providers/grok.py",
       "code": "LU001",
       "scope": "_reported",
-      "line_fingerprint": "18764c677e96a6538e8ee00296b52a3982ae8154b28b4d6829ead20bf37a5bda",
+      "line_fingerprint": "2bc8903ff88c3100c0bba3c439e27a065cca2fd4f4a54ee6938469cfc55de604",
       "occurrence": 0
     },
     {
@@ -4097,63 +4097,63 @@
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "_child_already_counted_active",
-      "line_fingerprint": "fa5a321468c65b67f6cd63be8e1f96f8498622f5b301f20be249e8dba4ff7f14",
+      "line_fingerprint": "8c2df447c3e029dd991e369e4270456a20908d93d1f8e47e5069082646b87bc6",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "_grant_worktree",
-      "line_fingerprint": "414492d280feb549185b830c62c59e847bbac93880410d1f2cedbb12fe2af50f",
+      "line_fingerprint": "e55e08a4c127a5bac0625b1e0188dbbd20615a10c93c79f912872cdee20a9e51",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "_record_settlement_event",
-      "line_fingerprint": "2a295da2253e3fc265eaf8f032afd8d89507d9c169b06fb80f8f3f464e8bce1d",
+      "line_fingerprint": "304ca8bfc1e974b6581ee0827bf8761e89392a0230e97be421d5de8530a845a3",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "_write",
-      "line_fingerprint": "95672415a26e7c3366b667d6d4dd5681e058443dc53a8a49a54322dd142fba6d",
+      "line_fingerprint": "19849849b992e2d30ce33a56f1860e2adbfa58d29157039d8fe184eedb181866",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "_write_atomic",
-      "line_fingerprint": "73a69c4f44b79987fbcb901d785063cb50493f7267c2f1f628ea7c078ce2a2ac",
+      "line_fingerprint": "69ecb99047b95d807760df45d82e194571010d22e511c60dbd62a0e5243b0563",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "_write_atomic",
-      "line_fingerprint": "904aa08153df34f7e8fbb4e97759433009fea7603094598c61d372647b85d837",
+      "line_fingerprint": "78bae38af774dc92585cae8edade33541b44c9b54cb72fe22087f9beee92684a",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "_write_atomic",
-      "line_fingerprint": "dec6370bfa905559564dae15142e00a9934d1b75b5b4cbef69227a13d4a4f11a",
+      "line_fingerprint": "860e10a1b698b36bdb28a9e4dd4fc0371386a5098ef2338f00e2f67ffd87d44c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "note_supervisor_error",
-      "line_fingerprint": "68985a116c36115d4deaea13ea481ffb638145a62d39a9af7e455f5d46ce4375",
+      "line_fingerprint": "2e0ba3e2c342c284a0fd06a79f2483f2bdf0573a1c583c0e79efe75f988cc6a4",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
       "code": "LU001",
       "scope": "publish_failed_record",
-      "line_fingerprint": "bbd57f7f45f4d12095250720b4c693f9efcc067a063f5e1d31759a9ea3827bef",
+      "line_fingerprint": "3a0b171c5c44daa8d0636165aeb7c320be93fad6efc0ba66583097ea7f65ee44",
       "occurrence": 0
     },
     {
@@ -4349,35 +4349,35 @@
       "path": "lu_machinery/dispatcher/worker.py",
       "code": "LU001",
       "scope": "_answer_merged_refusal",
-      "line_fingerprint": "b59fc6997711edce9ccf03cec713155ff8a0d768b2a07cb32d779e5f58b65175",
+      "line_fingerprint": "7bad0163efb0db5d30a242b4d777bdbb1523348a70da139b9936cbc8a71eee41",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/worker.py",
       "code": "LU001",
       "scope": "_mark_client_cancel",
-      "line_fingerprint": "b12f44676b71007dce2cae022ad198f3bc95ac1646321a134e2c1b26e1fa1d9e",
+      "line_fingerprint": "214d1e5b0f3492fa56abb39f5bef920860ea6cad22424f0d90bf953b46f0035e",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/worker.py",
       "code": "LU001",
       "scope": "_observe",
-      "line_fingerprint": "4124a41b111b1fb9629aca4db9f95892d716e2e75659a6e52a70558837925639",
+      "line_fingerprint": "379e485b869aadcd369be5d2c907c8e48f1e359fbb5a52e11a4dd97e60af54c0",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/worker.py",
       "code": "LU001",
       "scope": "_provider_alive",
-      "line_fingerprint": "42588e9fad1927765d983f5533c1c2a54e5dbe890f8ab2b0c38b0214dd35fde1",
+      "line_fingerprint": "17cc8291e16cd9a780aa64f08c9a969090697cd5dba603585aee0fcbb0c8169b",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/dispatcher/worker.py",
       "code": "LU001",
       "scope": "_record_failed_launch",
-      "line_fingerprint": "6e42c49f801153e382a85740c6f3482a785f30ed4084fd811d6d11e00cb324bb",
+      "line_fingerprint": "11d1a88d96c4a5a37bc7d25ed818a74e85dbf60cf95eb055704761d1d38a9fbd",
       "occurrence": 0
     },
     {
@@ -4447,7 +4447,7 @@
       "path": "lu_machinery/dispatcher/write_boundary.py",
       "code": "LU001",
       "scope": "_Boundary._placed_agy",
-      "line_fingerprint": "01cfb69b0b143f22ef79d6008ccba1febddb318491abfe994a80b9b4136951b0",
+      "line_fingerprint": "9bf3f1130ab90fa664b4f69347f4221c5a009f5772547c32b5e86bcfe6605346",
       "occurrence": 0
     },
     {
@@ -4573,21 +4573,21 @@
       "path": "lu_machinery/driver_state.py",
       "code": "LU001",
       "scope": "_claude_session",
-      "line_fingerprint": "d9b317125b9fdcd1dbf122e7218d1a45861cea5b5da30c2d4c2c895bd65ab966",
+      "line_fingerprint": "a3400f82d65faf06986c160b2857fa21e43b8caedd2de49d45e25c332c5e79e1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/driver_state.py",
       "code": "LU001",
       "scope": "running_workers",
-      "line_fingerprint": "3bb565f3599ab06210eb7563e0a7c784dcbde086e38041884cfa6eda2ec61293",
+      "line_fingerprint": "8a60c88f8fe809a7ffab5a2a113061b2f2697afa2e850ffc739b0d84ce1bed38",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/driver_state.py",
       "code": "LU001",
       "scope": "running_workers",
-      "line_fingerprint": "f5f0892eca1ebd91ef3cb03bd187397ae6cef6f8ec2fae4b17e6977945661728",
+      "line_fingerprint": "c8d4c7e54619cd6e652caf18f5319d5f433c56ea5a9017f83c6bd8640a0ae683",
       "occurrence": 0
     },
     {
@@ -4615,14 +4615,14 @@
       "path": "lu_machinery/fleet/capacity_pick.py",
       "code": "LU001",
       "scope": "cooler_lanes",
-      "line_fingerprint": "5692ee23b5a0ffb3d408795583e852e083be4d02e6039e27c9b71bc0f296f11d",
+      "line_fingerprint": "a275732cae861270b98fc35755e6000a9cbc3a5c41c239bcaebd7d989dc8ad51",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet/capacity_pick.py",
       "code": "LU001",
       "scope": "write_success_stats",
-      "line_fingerprint": "c76d1b74040924d9eb8bcc4fe7e31d6515f84fcdfafd4f813ff8df9c19ccfe3a",
+      "line_fingerprint": "9cba58688ca4639628e76dbde1dcf028143f8cc390aedc2320adcb5277f28f87",
       "occurrence": 0
     },
     {
@@ -4650,21 +4650,21 @@
       "path": "lu_machinery/fleet/credit_lane.py",
       "code": "LU001",
       "scope": "shared_usage_agents",
-      "line_fingerprint": "1ef3db986b46bb33f0bcbbb9f24f70dd071ee124b90468be0cddfcc3eb959e76",
+      "line_fingerprint": "4809e1edb355d9d52c169db7405389ba007e1e7ba9039fdb07b57551a06193a0",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet/credit_lane.py",
       "code": "LU001",
       "scope": "shared_usage_agents",
-      "line_fingerprint": "3c1f583ead79c0d6ccdee8a841bdd327ae3699b28f9956262170cecbea58fe49",
+      "line_fingerprint": "f74fb80acfa6dc72b5ba616883ca49359af7f3c17de17cb4a711aca125a892b4",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet/credit_lane.py",
       "code": "LU001",
       "scope": "shared_usage_agents",
-      "line_fingerprint": "f670fe2ff3ad5f29b67abb36d49a59daac1a88bef0bc433c8703e46303395a4b",
+      "line_fingerprint": "fecf0e7997a39f5747bf2145c80fb8471d28a2d816ebdd42c6bc577bdc5b7439",
       "occurrence": 0
     },
     {
@@ -4678,14 +4678,14 @@
       "path": "lu_machinery/fleet/ignored_task_output.py",
       "code": "LU001",
       "scope": "abandon_task_is_terminal",
-      "line_fingerprint": "2745dfd701d2ef547927300df1087914828b179d94688644b7f5d82e7815fd6f",
+      "line_fingerprint": "160e7394c3eb7d6bc12561fd53cb4154cdb90e4dc83f032097e36ee213a3277d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet/ignored_task_output.py",
       "code": "LU001",
       "scope": "legacy_worktree_creator",
-      "line_fingerprint": "00ccdd9f6e2fbfbffb5259d5620e7115bdb597ccb67157db9eb03b00130df772",
+      "line_fingerprint": "4eb1eb352e619045d4985a0a1d4395373822b937743f7940a5922313ac1c0b84",
       "occurrence": 0
     },
     {
@@ -4699,35 +4699,35 @@
       "path": "lu_machinery/fleet/pr_identity.py",
       "code": "LU001",
       "scope": "supervisor_liveness",
-      "line_fingerprint": "6d63d69e8f000cf55cfdb392c6a580a265977b71db2470a40d85c1726d317cc7",
+      "line_fingerprint": "fe1d1a5aa2814f7d1ee98c1d4c07cd3ddcaa95446351ac2f33d5bc17080f5026",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet/pr_owner_check.py",
       "code": "LU001",
       "scope": "evaluate",
-      "line_fingerprint": "6d186d329194fdc8f6e527a9c3eeac30862cd6da2ff867795ffdaf77c0d56331",
+      "line_fingerprint": "609979a0c679c2ae7c887007cc51f98ef71177e3bdff07ac32d7ace5a7c28cc7",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet/pr_owner_check.py",
       "code": "LU001",
       "scope": "evaluate",
-      "line_fingerprint": "6d79734073af05c496012b57f94ae87b1cf5ba4bd5c91abd1829a93108a8edde",
+      "line_fingerprint": "8b9e4c239f70277936ccc8ea8ea6216946629952d91b6c8a264e398539eca52c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet/pr_owner_check.py",
       "code": "LU001",
       "scope": "evaluate",
-      "line_fingerprint": "f2a6053bd8de9c7cff66cdeb2fdef4c46703c89b4e0bf29e6b55aef52f57d244",
+      "line_fingerprint": "955904334065d8eef571e5570ecca8e605d9dd19b4cdc69529b9febdf4b3ee88",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet/prepaid_status.py",
       "code": "LU001",
       "scope": "_credit_run",
-      "line_fingerprint": "45ecee3ec367d766baed119c1e646178b752b072bd4d92ad07f517f331a5e92a",
+      "line_fingerprint": "3b0c489c3953d44bcbbbc7314c7eaedc8e4f5f7a3b292994ccce7f347d1f33b2",
       "occurrence": 0
     },
     {
@@ -4797,14 +4797,14 @@
       "path": "lu_machinery/fleet_comms/adapter_conformance.py",
       "code": "LU001",
       "scope": "_assistant_text_from_content",
-      "line_fingerprint": "e63c6349cd2a0172a16c5b5497196cb3ffcae9852edcf79fdd8f11cad4def339",
+      "line_fingerprint": "4f7c4fb1c5f756e25ea0cc3c2a7bc4165e06ba15cd01007581a4519fe48e9f36",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/adapter_conformance.py",
       "code": "LU001",
       "scope": "conform_codex",
-      "line_fingerprint": "b3ea939e6177af0d64b2f87eeff023bdce9cdd158da2eee304420fa5c930aeb4",
+      "line_fingerprint": "4c192bbde431de2a72b3de5aab10b77658fdff1b71b424a84ced0348a91cee1d",
       "occurrence": 0
     },
     {
@@ -4986,14 +4986,14 @@
       "path": "lu_machinery/fleet_comms/authority.py",
       "code": "LU001",
       "scope": "_safe_failure_metadata",
-      "line_fingerprint": "52c25205ee744cd2c2f8531f987abd9f7bfb7f0aa69fa53aa9bda90e7e037ad7",
+      "line_fingerprint": "292b4e52ee8f2689055af140679862fb577eb06f62cae77e6b0b5384f4ef6047",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/authority.py",
       "code": "LU001",
       "scope": "_safe_failure_metadata",
-      "line_fingerprint": "c1ea6218f7d66f6020bc8452583d28d7dc572a038b50d2d117e16c0e97d42dfd",
+      "line_fingerprint": "40f5056e519690a312f75f1e2f470627bc8eed1d3935a1c8fca01a5cbd14ce33",
       "occurrence": 0
     },
     {
@@ -5056,14 +5056,14 @@
       "path": "lu_machinery/fleet_comms/cli.py",
       "code": "LU001",
       "scope": "_fetch_json_fail_open",
-      "line_fingerprint": "0593c0d1e0785e2f566b8846d2ef95e7d93e94cfa511432e895c27cf99a85408",
+      "line_fingerprint": "1c93d58d772eb3363dbad42f820cd92e656ef9e06a7b04e275ebe3ddb36369c3",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/cli.py",
       "code": "LU001",
       "scope": "_refuse_unreadable_recipient",
-      "line_fingerprint": "53c3d7277b611b2c5e63dec4f2784b6a53fead12f6d015de48e0b2bf774792f1",
+      "line_fingerprint": "2cd81463ba3bf33b9d577f317870f0f668c5962e202898bc98662c611408fb07",
       "occurrence": 0
     },
     {
@@ -5133,14 +5133,14 @@
       "path": "lu_machinery/fleet_comms/cold_start_board.py",
       "code": "LU001",
       "scope": "compute_board_status",
-      "line_fingerprint": "992657ec2109cdf276476070957ce49d35a6573d57aead028bf4bdc0b6eed052",
+      "line_fingerprint": "2ab1b0beb207c5ed561e2a0d2afc0b97f236b8a8e222fca44111f8504b811789",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/cold_start_board.py",
       "code": "LU001",
       "scope": "compute_board_status",
-      "line_fingerprint": "ef9dd99c74f7feeb7027645931c177d587a356a7b7d52b940ce9481fb311779d",
+      "line_fingerprint": "d2267e6a67df89dd9ab9bbcb3b23917f5de6b08ab11da2699e353977d29454a8",
       "occurrence": 0
     },
     {
@@ -5175,63 +5175,63 @@
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "_recipient_standing_eligible",
-      "line_fingerprint": "1f45da1463205bdf9f3d289d0cc104cdb8b164734970bb457bf73c3cba419ec8",
+      "line_fingerprint": "1872ee2cb9d5fbd78ef1e739617d91911f38386feb4167228a3f875a57188aaf",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "_recipient_standing_eligible",
-      "line_fingerprint": "903482a34a6ac358f4cc5c9f34993fd304d6857b3c699ca83db0229d66d02e5d",
+      "line_fingerprint": "4d8c785ed1f15dd60993e82d4f763531ece544225cbc875070709349b6951c64",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "_recipient_standing_eligible",
-      "line_fingerprint": "9862880af90a799c0217f1321950aefb4a6c9c449f164cd7d04e48f8e4fe18aa",
+      "line_fingerprint": "bfe6415b9961b925d01ccdaa04f3f9160323319680e0d1d71b96c7b41e0384e0",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "_scan_relevant_hot_tasks",
-      "line_fingerprint": "dd08fc5b58811a461e459737664f285c2eaf6104a4a47af04ce18650785259ec",
+      "line_fingerprint": "a9c482a6d8e4136991dfa3d76ba0a05051e33ece2a5bd363413e11c1f0e545fe",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "classify_pr_ci_events",
-      "line_fingerprint": "5db6d3bd597f75d8a2f687ab99ab86341222f11ca1af81647535bea47c897264",
+      "line_fingerprint": "4cdf55fe9aeaa5f6e2da1d15804558a8f887f03b2a4ce902c2e1917c0e81a85e",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "classify_pr_ci_events",
-      "line_fingerprint": "6036ed9732a4806b324f793239468927c01e23425c6ea824ed065576c79a79b3",
+      "line_fingerprint": "5fc17fe979efa01bcfe0bbe8eaf97c35a966125e08580f2d8ee9ec8642268667",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "run_coordinator_watch_cycle",
-      "line_fingerprint": "2f901e04f833b50f5ae04c5751afa3331214a687e3ddc9c9d4f90bf11faabda4",
+      "line_fingerprint": "1872ee2cb9d5fbd78ef1e739617d91911f38386feb4167228a3f875a57188aaf",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "run_coordinator_watch_cycle",
-      "line_fingerprint": "85aec68391c4a5c22fef0799abe2b54553c90b158049dc340f695dce8dd21b4d",
+      "line_fingerprint": "1e076dc71e86c6bdc3e6393342a3ac36e2a0e828aaa3d1717093444a77af237d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/coordinator_watch.py",
       "code": "LU001",
       "scope": "run_coordinator_watch_cycle",
-      "line_fingerprint": "9862880af90a799c0217f1321950aefb4a6c9c449f164cd7d04e48f8e4fe18aa",
+      "line_fingerprint": "5d63b4a81d2c943f78a4cb7b864fd538631a15fa6e51ab219fcdd92a93df2568",
       "occurrence": 0
     },
     {
@@ -5308,7 +5308,7 @@
       "path": "lu_machinery/fleet_comms/endpoints.py",
       "code": "LU001",
       "scope": "parse_endpoint_registry",
-      "line_fingerprint": "af0a9c811a53cc587e80a2a27d09cb0cc584b4b3c7d724fe88f646ba52888e59",
+      "line_fingerprint": "77d3dba475da0bd2a344a62f638aefddb7657d8ff585a128ed78467a08f1034b",
       "occurrence": 0
     },
     {
@@ -5441,28 +5441,28 @@
       "path": "lu_machinery/fleet_comms/peer_relay.py",
       "code": "LU001",
       "scope": "_coordinator_turn_wait",
-      "line_fingerprint": "725bde30e194e48fb4cf274bfb07198cc59696c4a621f7a81fa22bd092688ab1",
+      "line_fingerprint": "cb337389cecb79c498fc79e6bbf43cd4ec2a9ff835c9d45876947e9a16f8fae6",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/peer_relay.py",
       "code": "LU001",
       "scope": "_placed_record",
-      "line_fingerprint": "c13f414afd7114c76d3491545fc9b408e2166921057384e99d4d0b454f6f7f7d",
+      "line_fingerprint": "a723db45d040372bf84adaddf6dfbbbf31bcfa09835d6a9640278fa6da3148a9",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/peer_relay.py",
       "code": "LU001",
       "scope": "local_review_main",
-      "line_fingerprint": "e21fd1f3681c2ef2ab6bb51061111d6b99d240312664605117f109065bd2af95",
+      "line_fingerprint": "451c444d52e95f00c4a7bec6a395b242ba4329a547d4dc6f5a47976f2f47a03b",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/peer_relay.py",
       "code": "LU001",
       "scope": "task_scope",
-      "line_fingerprint": "7cf8ae4bc63a64b795289c97bf317185a459b89045a55949789a05cbdf7f6e9c",
+      "line_fingerprint": "dc92201d7344a0d2fbcf4378666f569e8f42073b1ed9ab49c27194f37ce0ee91",
       "occurrence": 0
     },
     {
@@ -5581,35 +5581,35 @@
       "path": "lu_machinery/fleet_comms/seat_wait.py",
       "code": "LU001",
       "scope": "_WorkerWatcher._initialize",
-      "line_fingerprint": "753db740a3dc4765fa8c16edf7ac933a399ebb9f70febe74a5e28ac1468a8bf6",
+      "line_fingerprint": "19bfe9fa2220e71ebcee00dc5496978dbf025f22a729c239b558833ceb5fe538",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/seat_wait.py",
       "code": "LU001",
       "scope": "_WorkerWatcher._initialize",
-      "line_fingerprint": "bc105f24deee3c5bd9320c338f2f880f2f6616e09c4e963777462507083fd40e",
+      "line_fingerprint": "fd411c0e69ef0fb5968ed119624b902dfef60f2b6c0e30b4dbc151f830d601e1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/seat_wait.py",
       "code": "LU001",
       "scope": "_WorkerWatcher._scan_hot",
-      "line_fingerprint": "d9ac0254eaaa482cf62508fab2178119db28c808eb5123ec35f14082d4da9f3d",
+      "line_fingerprint": "52a29fb40f5541701a55be2854cd1532acfbe8559b9de8d46d4e4aff95a92d58",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/seat_wait.py",
       "code": "LU001",
       "scope": "_WorkerWatcher.poll_ended",
-      "line_fingerprint": "58811cfeef9b0787e29956be752d29f3ff2a35e108d43f27e87f129defe61af0",
+      "line_fingerprint": "1872ee2cb9d5fbd78ef1e739617d91911f38386feb4167228a3f875a57188aaf",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/fleet_comms/seat_wait.py",
       "code": "LU001",
       "scope": "_WorkerWatcher.poll_ended",
-      "line_fingerprint": "9862880af90a799c0217f1321950aefb4a6c9c449f164cd7d04e48f8e4fe18aa",
+      "line_fingerprint": "3486a6ee04599c6cfe20393c2fcc96aeed63653af5bcd95201a20f3a42356849",
       "occurrence": 0
     },
     {
@@ -5658,7 +5658,7 @@
       "path": "lu_machinery/github_graphql_budget.py",
       "code": "LU001",
       "scope": "_has_rate_limit_error",
-      "line_fingerprint": "c87e02aa7a8d420dc35614bdaf527978e3e3c4e5cf1f8427c69228c76d48e14d",
+      "line_fingerprint": "6702130075873112f20e0e94338526b2323684b8edfa3c1ced73c66086cc576b",
       "occurrence": 0
     },
     {
@@ -5686,14 +5686,14 @@
       "path": "lu_machinery/guardrails/delegate_ownership.py",
       "code": "LU001",
       "scope": "_task_still_active",
-      "line_fingerprint": "24364c5c1617a19b1d3c4ca4292a62507f6b3200a65666c4137eeba731cf8da2",
+      "line_fingerprint": "a22d15aeef35bd05e4da876c4c509a61c2b8666efa18da21f3ca44ce7c6633a8",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/guardrails/delegate_ownership.py",
       "code": "LU001",
       "scope": "_task_still_active",
-      "line_fingerprint": "5c73552d129f72d032a2326a358fe7e40195e75d97d05d7f70728bcec9125a98",
+      "line_fingerprint": "c0e37824611678927b7eda1f85f7f3daf3b1d79102b9c0d556abe8331fc185a3",
       "occurrence": 0
     },
     {
@@ -5840,7 +5840,7 @@
       "path": "lu_machinery/host_context.py",
       "code": "LU001",
       "scope": "_worker_hook_path",
-      "line_fingerprint": "801192fa5134769703cc4dd3c27fb6dc848d732e198943d4bbd655188fe78d9c",
+      "line_fingerprint": "763da55ba8ab91b18a350e7e29cab9290e049c3b7180d0057bfc3ead7119a3b9",
       "occurrence": 0
     },
     {
@@ -5854,7 +5854,7 @@
       "path": "lu_machinery/hygiene/branch_sweep.py",
       "code": "LU001",
       "scope": "_parse_issue_timeline",
-      "line_fingerprint": "3cf784654fb29fff649af970ed5819ff1563021b5c09c22b3a092ed96a1a3536",
+      "line_fingerprint": "5f95fc9c3adc193d4758e66982aabb7b7d325cff57490566b89e57a7f022b144",
       "occurrence": 0
     },
     {
@@ -6001,21 +6001,21 @@
       "path": "lu_machinery/hygiene/preserved_retention.py",
       "code": "LU001",
       "scope": "eligible",
-      "line_fingerprint": "7d85a49f3090a5bebda84fe19f19be0f855992f7718ffe156f5e2add6dba1a11",
+      "line_fingerprint": "877dc8c25cdf99338b856090a10eb0ba7391a6ec55cb0673e077e084ffed3532",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/hygiene/preserved_retention.py",
       "code": "LU001",
       "scope": "landed_reason",
-      "line_fingerprint": "d29dd30a6887877bd868325f746dffa500da07a21364be96e774134c8644d57b",
+      "line_fingerprint": "4ad7b5480e898aa4eac566aa8faa11f1a70152a9b3acd418ed8b811e053f4203",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/hygiene/preserved_retention.py",
       "code": "LU001",
       "scope": "release_reason",
-      "line_fingerprint": "75d87d89a1868e2861aef3bab66e32dd42c7f69a15e628f0b2794ee54399d552",
+      "line_fingerprint": "fa5ee6efc919591bf58acd7e9384f6917f01fae8953124885489d308ea5aba51",
       "occurrence": 0
     },
     {
@@ -6050,7 +6050,7 @@
       "path": "lu_machinery/hygiene/tmp_sweep.py",
       "code": "LU001",
       "scope": "_absorb_task_file",
-      "line_fingerprint": "df5e463feaec50cd3cb26ec091e9c47fda128cfe6e304bf8c0c830f44204a066",
+      "line_fingerprint": "9941f58da7a4b1e73010d60cd54b0ccdb5d75ae206e3be9bb9d2aeed2c25f77b",
       "occurrence": 0
     },
     {
@@ -6099,7 +6099,7 @@
       "path": "lu_machinery/hygiene/tmp_sweep_ledger.py",
       "code": "LU001",
       "scope": "Ledger.entries",
-      "line_fingerprint": "23e632159d6576d0f43e076e2cf0f76fc4343d508922d3deac1476f418551893",
+      "line_fingerprint": "f5be570a957387e34159aa6b00bba296d9097155923ce127990e2275aadabe15",
       "occurrence": 0
     },
     {
@@ -6211,7 +6211,7 @@
       "path": "lu_machinery/intake/triage.py",
       "code": "LU001",
       "scope": "_parse_agy_stream_output",
-      "line_fingerprint": "9bb9d2a1a0836e7ccc7cffcbe235740e0972400473d5db568eea90de809e5d3e",
+      "line_fingerprint": "53055aba240a8d15f062874e9d32cb3a38e0b7918618b52aa6641d0fe6b1fa23",
       "occurrence": 0
     },
     {
@@ -6260,14 +6260,14 @@
       "path": "lu_machinery/lint/boundary_ratchet.py",
       "code": "LU001",
       "scope": "_file_table",
-      "line_fingerprint": "6c35955491f43404e61a514067151206b498968e1c8ed9e132b714a52254f260",
+      "line_fingerprint": "cc9e8049b1fb09025cb3c5f3ff6e72a6011337772b68e6b660206405547e558e",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/lint/boundary_ratchet.py",
       "code": "LU001",
       "scope": "_role_table",
-      "line_fingerprint": "6c35955491f43404e61a514067151206b498968e1c8ed9e132b714a52254f260",
+      "line_fingerprint": "cc9e8049b1fb09025cb3c5f3ff6e72a6011337772b68e6b660206405547e558e",
       "occurrence": 0
     },
     {
@@ -6365,63 +6365,63 @@
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "Session.consume",
-      "line_fingerprint": "521e32a1903f43209fc1341e1258ede1a1aa0c4860d68b399eea3f551d27bc20",
+      "line_fingerprint": "1d97f93164f9cf4186ebbf417aa87710f19ff0bb684896f421cc9d9bd0f0c724",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "Session.consume",
-      "line_fingerprint": "96a57d47c4e027462cb95d7fdaad642c9ce207ef0ad96ee00339aac4534d8119",
+      "line_fingerprint": "3b85ffbc48cdbaf88e6c7f73d31c1e88f68d353093b2f73ed15888229a9f35fa",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "Session.consume",
-      "line_fingerprint": "aaf1c6055a60b1530f083adfef9ad907a26f8e7a793236f8c2bcdc3f14ccb159",
+      "line_fingerprint": "6892a1ccff6f8f5d9cf9d034c12f7ea3d9d0e803d2f07fa76d41bca7c947a523",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "Session.consume",
-      "line_fingerprint": "db71b271c136ad1befd2d0e053e6f77cc91acf7d2520b190903904241da7c3c7",
+      "line_fingerprint": "80102ad35a6d470d81ca8efe93a1f063abb1eda36666941a8813911098f863f8",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "Session.consume",
-      "line_fingerprint": "e18e4ead4c8a59fc1c613255255566c743d0b1e851f642aa1fda1f5ee7f242ce",
+      "line_fingerprint": "9a1edbc0e85f486dbc661c22589bbd31d244415402aa6a5b6694a99d3756daf1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "Session.consume",
-      "line_fingerprint": "e7be917319bf0848a1bf42c6b3bfadf290d1dae824eb8e17eed2e7b07906d617",
+      "line_fingerprint": "ef62205858dde7a6832f4ccd9def2441f9c8477a82ff71b8ea559773821b8d82",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "report",
-      "line_fingerprint": "02823eaaf5acbb8cb8bb5ef4fedb3a050500346326fc4fa5a3df927b58f9ad0f",
+      "line_fingerprint": "4fddf1596272e99a520acb07f3e0f317da9008947af0c6b0d56fd3889eb28ba1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "tools_in",
-      "line_fingerprint": "13b3e5742bcf814c1c1d38f9582bbbb75291959244036e57ff523fd2aa244db9",
+      "line_fingerprint": "3c0b70c1754e9449a0cdd57519bfa4f0f441e6af4ac4e34c1c3e883ae44cc340",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/ops/context_cost_report.py",
       "code": "LU001",
       "scope": "tools_in",
-      "line_fingerprint": "543c3503f3f03514be7be28c9d19a5247b943ae301c9e04bf4162b560f5574ef",
+      "line_fingerprint": "80028732df3bf00f1c394fcdb5cc4b703579e6210aa9ba0fd9a0cf035d5dbe5e",
       "occurrence": 0
     },
     {
@@ -6533,7 +6533,7 @@
       "path": "lu_machinery/ops/tool_readiness.py",
       "code": "LU001",
       "scope": "tool_calls",
-      "line_fingerprint": "b69b24df8364ca3b9b04221cda66bf0bf216ac2673a4fc3489cff7958bf63692",
+      "line_fingerprint": "990d4f39eea6c51cb8157f93751e5d6ad08dea511ba3edd44e065bddedf062ef",
       "occurrence": 0
     },
     {
@@ -6736,14 +6736,14 @@
       "path": "lu_machinery/orchestration/agent_ledger.py",
       "code": "LU001",
       "scope": "active_tasks",
-      "line_fingerprint": "79107ce8b59adde748abb6f8b8a134f997a9721437fb9e452d9fedad38f8ace4",
+      "line_fingerprint": "432aea4e4343775dbc43f4bc80d61c910b08e59f526c3d33fa96bbae592b8b1a",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/agent_ledger.py",
       "code": "LU001",
       "scope": "summary",
-      "line_fingerprint": "eaace5d95e01d0a0766e95329e200549ba009b2161626b98fc19a828fab77f3d",
+      "line_fingerprint": "cda43024d9aa9dad3435b1b435d7c9f2a2d87ad750a0a659143e2c0218bae37d",
       "occurrence": 0
     },
     {
@@ -6778,14 +6778,14 @@
       "path": "lu_machinery/orchestration/claudex_supervisor.py",
       "code": "LU001",
       "scope": "_validate_runtime",
-      "line_fingerprint": "0ab535569c6d2bd4783d442903a6e606b9ee741a12c78b62de43a74f3143f182",
+      "line_fingerprint": "5b60c51660b206e79e3d6def8f140021db953b344260c30a6279577add41f18a",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/claudex_supervisor.py",
       "code": "LU001",
       "scope": "create_rollover_request",
-      "line_fingerprint": "6410a8a2c21848536aec793f7d10fcbdc5c381a87880157758b3e7708f38f321",
+      "line_fingerprint": "ab3d613508c419237009de4705ba9289b7ab5b1f6c35a052c619ea70275cc50d",
       "occurrence": 0
     },
     {
@@ -6883,21 +6883,21 @@
       "path": "lu_machinery/orchestration/curriculum_readiness.py",
       "code": "LU001",
       "scope": "_research_quality",
-      "line_fingerprint": "ba975585636168b3eaebfc666dfda8055df20df90334a84cdc432acbda8dc601",
+      "line_fingerprint": "5dfac8a18b86161df37189262306ae5692bd297cf42ea6f12930c1549c283662",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/dead_worker_state.py",
       "code": "LU001",
       "scope": "_replace_if_unchanged",
-      "line_fingerprint": "1d6b2841a0a7f5d786cc639be62cebe55a345b745169af05bfa685c52678057f",
+      "line_fingerprint": "8c843536ad4bbb401a2b39232d249661cefea752e3d00ec129ebeb814aaf4821",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/dead_worker_state.py",
       "code": "LU001",
       "scope": "mark_missing_worktree_failed",
-      "line_fingerprint": "1d6b2841a0a7f5d786cc639be62cebe55a345b745169af05bfa685c52678057f",
+      "line_fingerprint": "8c843536ad4bbb401a2b39232d249661cefea752e3d00ec129ebeb814aaf4821",
       "occurrence": 0
     },
     {
@@ -6918,35 +6918,35 @@
       "path": "lu_machinery/orchestration/dispatch_admission.py",
       "code": "LU001",
       "scope": "is_orphaned_admission_hold",
-      "line_fingerprint": "d0a063564a3ff516b3eaa9280d3f6dcd0c907f69315f2e0f4f423e473711b46b",
+      "line_fingerprint": "1902d8235d5768451d9b30ccdf32e7538b0e27dd1c9c4fc534e42eeacbe042c7",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/dispatch_admission.py",
       "code": "LU001",
       "scope": "iter_active_records",
-      "line_fingerprint": "649d774ca737e91338d29998c2fa2c40e1d745fbe12082a22632e31dbfff05f0",
+      "line_fingerprint": "046a02cdb53354ca648402d3fe8fec51dc9a70d5fb76440fe14ff65a5897c8f1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/dispatch_admission.py",
       "code": "LU001",
       "scope": "iter_active_records",
-      "line_fingerprint": "99193e2f9407aa0c328e4dd4fa4cfd42db7903a34860572c0cc88d3b06157e5f",
+      "line_fingerprint": "552853b0f56fdb13924745deb745619e4ad43f4ee06b7b3800b29cd7ac960e57",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/dispatch_admission.py",
       "code": "LU001",
       "scope": "moved_aside_run",
-      "line_fingerprint": "ed9953a12f6f719d4af5e035158d66192472b3c9d746cec7f6abc518308e5cf4",
+      "line_fingerprint": "4f9cd4958db159039f9a78cd229a109339d6ea6a9eda0d326ecf2d0046d4df02",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/dispatch_admission.py",
       "code": "LU001",
       "scope": "scan_task_records",
-      "line_fingerprint": "443664a25459a2258a849ed33cda4f4471d5a2c7b3e5b7bda0355cd85a70d2f7",
+      "line_fingerprint": "57a4c1b05f60396e4246042d2ea2f87598fd84c89e814dc08e2ddb008763e94c",
       "occurrence": 0
     },
     {
@@ -7002,7 +7002,7 @@
       "path": "lu_machinery/orchestration/dispatch_settle.py",
       "code": "LU001",
       "scope": "settle_missing_worktree",
-      "line_fingerprint": "b8590ebdae39dc033836672bf6102f6307244ff34252162455a4c1568935fb42",
+      "line_fingerprint": "31af495dd7fc8690ea234b284041a520f1913c205bfb3647b735e75475371148",
       "occurrence": 0
     },
     {
@@ -7072,14 +7072,14 @@
       "path": "lu_machinery/orchestration/integration_sweep.py",
       "code": "LU001",
       "scope": "contributing_ukrainian_chunks",
-      "line_fingerprint": "b20c40c5ea5f8c2a2a260bd653a69c474c532cd29fa2bd28a1defb75318f6a18",
+      "line_fingerprint": "138e65fea4d4b3b7cdac06fb3cb9a5efcb411ad47c9ba2d037649fed3a264caa",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/integration_sweep.py",
       "code": "LU001",
       "scope": "priority_jump",
-      "line_fingerprint": "5441b6d3852f4a0f8cb965f46640176e89afef02892a9cd83cde0323e443aead",
+      "line_fingerprint": "59b4acf585320dc1159515492e39a5d642e7665e1e9c85463a637015025b787c",
       "occurrence": 0
     },
     {
@@ -7149,14 +7149,14 @@
       "path": "lu_machinery/orchestration/issue_stream_audit.py",
       "code": "LU001",
       "scope": "_is_valid_warning",
-      "line_fingerprint": "754091ece97099b69b53abaa65c5666e80066745d2c2259d709ca7ff4cd7164f",
+      "line_fingerprint": "70112a5a175aeeba25f2f527dc641dbc26de615570369424bf6146dd2686a6c3",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/issue_stream_audit.py",
       "code": "LU001",
       "scope": "_is_valid_warning",
-      "line_fingerprint": "f6e58b1adabd02c4c5f2d85fc5dd810cdef05f2d83a9da71da0cb6c252ddda1f",
+      "line_fingerprint": "bf6a60810683300cc99f922203b7e9014d099f5edbff938d077a86cfaf5acb4e",
       "occurrence": 0
     },
     {
@@ -7177,14 +7177,14 @@
       "path": "lu_machinery/orchestration/lifecycle_observation.py",
       "code": "LU001",
       "scope": "_closeout_worktree_gone",
-      "line_fingerprint": "e9c35605afe1b218f4d4eea953f14cc7b438c1bff44ba9e46f6770193207e223",
+      "line_fingerprint": "f89651433abfa6ece93827a324df8608fd7c5e116fc9c8b874fb528260f83d7c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/lifecycle_observation.py",
       "code": "LU001",
       "scope": "before_reap",
-      "line_fingerprint": "f4052c067640408a2ea059c6de91d2adcec56e6d8c4dd4e954fa5db0acb4266c",
+      "line_fingerprint": "b1ed8fc8092ab941809696d7325397cf82f2f0b66be41970d1c3876f67c75d19",
       "occurrence": 0
     },
     {
@@ -7268,42 +7268,42 @@
       "path": "lu_machinery/orchestration/merge_queue_keeper.py",
       "code": "LU001",
       "scope": "_base_ci_state",
-      "line_fingerprint": "32919fad10e5d3b3a4bce8dd6f45f6cf9bdab6c4803223bca996c9ce8434e440",
+      "line_fingerprint": "58237651928e8ca8c6df4bb6e967880210049f0115fa79d43823dc62f6c2bef7",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/merge_queue_keeper.py",
       "code": "LU001",
       "scope": "_base_ci_state",
-      "line_fingerprint": "4661fda851b6adb639c061dbebc4db1272b96c113015bfff696c4ae03e19d2da",
+      "line_fingerprint": "67588aba428418f83893e318c73c15a90e61def5713806c7f471ff338df05a9a",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/merge_queue_keeper.py",
       "code": "LU001",
       "scope": "_base_ci_state",
-      "line_fingerprint": "f520968fa716d40c11f6836ba69cc3c779fddf94e2c76e54193d251913d73b91",
+      "line_fingerprint": "da3dd3df23873d73baa768a8e2b4b37a644534cba5c2c87ed1085d6a55868392",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/merge_queue_keeper.py",
       "code": "LU001",
       "scope": "_direct_check_state",
-      "line_fingerprint": "29e6a20e90134efd3e111f65582c6bb5adf29b5a3337ae56e11bf8c4ab8425db",
+      "line_fingerprint": "5cac66cfd84317134088f3c75410c5e8d15ba50a97a61e661685d668e5704f74",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/merge_queue_keeper.py",
       "code": "LU001",
       "scope": "_ever_queued",
-      "line_fingerprint": "bb136fd506da80cf6f200949c2087b612f17c2a897e68f6b8c4b22dfd0b9622a",
+      "line_fingerprint": "567b4bc2ec0e6a06da5acf7487a8edef6e05d803390ff027b69368c100db66a6",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/merge_queue_keeper.py",
       "code": "LU001",
       "scope": "_reason",
-      "line_fingerprint": "8540f01c440aa73d2eafcc4b34c8cae5183e711f348026e530c7ec4a78aec562",
+      "line_fingerprint": "a8699bd3809e1d7e5019e7b4af9abc12a47ef358df126a715bdb871e95d42df4",
       "occurrence": 0
     },
     {
@@ -7429,35 +7429,35 @@
       "path": "lu_machinery/orchestration/pr_ownership.py",
       "code": "LU001",
       "scope": "_owner_records.candidate",
-      "line_fingerprint": "a92da59575911b8688ab4f2fb7d1c73dfba11a1121d9f4408d87a347571a8d6d",
+      "line_fingerprint": "7f1f83380546c36c90819a2d8e0acfc87a945dd596b15e0735b517be73ed2e83",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/pr_ownership.py",
       "code": "LU001",
       "scope": "_reconcile_seated_outbox",
-      "line_fingerprint": "954e28ec92b154873d72b9434af11f02dae52f5447e8ad410882fa400c0a00af",
+      "line_fingerprint": "4164bddda7b545a677b12be963703dc83c5d38fc99947c1811422242ab04e4d0",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/pr_ownership.py",
       "code": "LU001",
       "scope": "accept",
-      "line_fingerprint": "3529b86085a39406265cec0983078213b37d87e89e6bb430adb14890eecbb061",
+      "line_fingerprint": "07a68b377bae52e5001d35583161efaa3ec4deab783d5a1a451bb02298327ca6",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/pr_ownership.py",
       "code": "LU001",
       "scope": "custody_view",
-      "line_fingerprint": "6e52aad925fbd19b03c75b1843f0f6d9e51ec1aa61a5d39068b5994c8364407c",
+      "line_fingerprint": "922366667ecce5e8d32b4f0e790e7d10db3440f353bf59d0915a139b70d79095",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/pr_ownership.py",
       "code": "LU001",
       "scope": "keeper_custody",
-      "line_fingerprint": "2357b7491d55b58b8d8705d6965dc899fd6e2b65e1056a993e1e829d298f2277",
+      "line_fingerprint": "98d037541c4fad3289d5a34a02b186fad137bdb3c2c663f2656b78b810bbeed7",
       "occurrence": 0
     },
     {
@@ -7492,28 +7492,28 @@
       "path": "lu_machinery/orchestration/preparation_evidence.py",
       "code": "LU001",
       "scope": "_validated_manual_record",
-      "line_fingerprint": "6ff0d7fc48b994bc111781e2338776498513eca7693b5c2152b65182d5aa1a9c",
+      "line_fingerprint": "0fbeda638172e3f1d56559290bb50ca69ac398f7e905bbcb1e3829bf230ee783",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/preparation_evidence.py",
       "code": "LU001",
       "scope": "_validated_manual_record",
-      "line_fingerprint": "9e7551c05615bb3bc6125bf89de4083f7336256f51a053941bf97db761f3512d",
+      "line_fingerprint": "a191793fb1120801c98d7aec29f415d5ddfb27e9e175f3df44436127c0627321",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/preparation_evidence.py",
       "code": "LU001",
       "scope": "_validated_manual_record",
-      "line_fingerprint": "d9fef6471f13475f5cfbed7b6d0d7b4d856b7444bbf0516315d05a8086e6f204",
+      "line_fingerprint": "bbe09765fd9969db8d9bdadb51ce0d715cc4cc4f84d166571e95b2f07613d167",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/preparation_evidence.py",
       "code": "LU001",
       "scope": "_validated_manual_record",
-      "line_fingerprint": "e5e4069a770443afa53ba676359711236b13ad7630c7a482a5f4dd898db3a70a",
+      "line_fingerprint": "bda8e4b7414528f705bbd558068cff3f4bcd49a2be3c3095158c9837a850e07e",
       "occurrence": 0
     },
     {
@@ -7562,7 +7562,7 @@
       "path": "lu_machinery/orchestration/red_ci_known_failures.py",
       "code": "LU001",
       "scope": "load_and_validate_registry",
-      "line_fingerprint": "fc9f3f016e62f5ad3deade6e7eb09440c2cffb203a2a05feae2aeda93f41312e",
+      "line_fingerprint": "f9c5e3c1e9fcdd5e7027c1d0502ece7287f3e5a6554300c1b7226edcb69db9b9",
       "occurrence": 0
     },
     {
@@ -7590,14 +7590,14 @@
       "path": "lu_machinery/orchestration/release_pause.py",
       "code": "LU001",
       "scope": "_load_pause_record",
-      "line_fingerprint": "246f6286249bfb12cb971152f2cb79da37f3070e564477832f724a8af2ec03f9",
+      "line_fingerprint": "e6e638be122052f6d72090c213625bbf14e82f3e7da42fc06470ddcbfa4148d3",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/release_pause.py",
       "code": "LU001",
       "scope": "resume_pause",
-      "line_fingerprint": "cbd6c091567fb52119c1e3f49c0b816729283c0dc8bad938468a4b3f44049fda",
+      "line_fingerprint": "170da1e677071b9b2e67f18f5aa40b528e9dc92c7cc04d67e094922048f6c39e",
       "occurrence": 0
     },
     {
@@ -7765,49 +7765,49 @@
       "path": "lu_machinery/orchestration/stale_task_records.py",
       "code": "LU001",
       "scope": "_gates_beyond_delivery",
-      "line_fingerprint": "6d3ab1fb9f579bb9c2d424a5b594a3d5a6864e035ea115c68697f05e8c71e1d2",
+      "line_fingerprint": "2880425d0d6464e641f24c88760c8317fdd224c2ed599596dfc01cddd30bdd41",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/stale_task_records.py",
       "code": "LU001",
       "scope": "_parse_delivery_declaration",
-      "line_fingerprint": "2f8ba3f6d08ca7f8825e9cced9d443f49a47caeccb8c0583701efe639b8cb780",
+      "line_fingerprint": "eb3a825f74bcf159fc5f0ef64cd6cbb18d24bc04193277d0828e0fac5fb7b4fc",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/stalled_work.py",
       "code": "LU001",
       "scope": "journal_lines",
-      "line_fingerprint": "2324800c24702080e478ba9d39fafa842638c47a99f97cc299aef8c2ca249470",
+      "line_fingerprint": "b3186e13af1b666e3a4f9060107b07ecd061467a52ad102a07fa54cb756aea18",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/stalled_work.py",
       "code": "LU001",
       "scope": "scan",
-      "line_fingerprint": "3ac789a6282657f145c3ebfba1e72e47c8827aac86f6266133c963f062d42cfd",
+      "line_fingerprint": "3ee8c75f9ed9a9490482faa1debb939f155ca345be1e408219e52385747b0cca",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/stalled_work.py",
       "code": "LU001",
       "scope": "scan",
-      "line_fingerprint": "43bdfc8afc3e3180335983cb3bcd587f59e1bb75dadd2bdeab94e6c2356734cf",
+      "line_fingerprint": "87e9e55d76e518a6d46e821fa818b326f9e15106d2ab35643e9ef16c559506d4",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/stalled_work.py",
       "code": "LU001",
       "scope": "scan",
-      "line_fingerprint": "532fd6ab5350cd4354afa2374b28bfe4befb66bfded992d4c9fc5e31c97af0be",
+      "line_fingerprint": "ae7c4af0adb4c2b7a45d0a0377a19311a2c4097c84289c194e03ecd70c741b0f",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/stalled_work.py",
       "code": "LU001",
       "scope": "scan",
-      "line_fingerprint": "a7ac96183267860eef8c2c35c94ca4e2a9498f4f8c634ddb6ecba5276d4e61bc",
+      "line_fingerprint": "c87782bd2f0b3abb4d40f60a716adb43aac8c4b97f1d82c4a872926b015c4d14",
       "occurrence": 0
     },
     {
@@ -7842,7 +7842,7 @@
       "path": "lu_machinery/orchestration/task_family/cli.py",
       "code": "LU001",
       "scope": "_cmd_apply_cleanup",
-      "line_fingerprint": "51223a7b900c34eccd0f7a030497c737bce3ce0c3618db2ad9904d35d43ebb36",
+      "line_fingerprint": "c5722f3bf7278bfa266ca582f0c92427a7048ff3104bc5f22db9f74099752064",
       "occurrence": 0
     },
     {
@@ -7884,7 +7884,7 @@
       "path": "lu_machinery/orchestration/task_family/executor.py",
       "code": "LU001",
       "scope": "_status_ok",
-      "line_fingerprint": "a47e8e94bc22bc26404fdf9dda386bb151d2f5fb41cd31e2e7fe6e05054b1587",
+      "line_fingerprint": "fd986fb84e78c6ef959e2ec43719ff55be539b3618f97dd58aa063ff356336eb",
       "occurrence": 0
     },
     {
@@ -7905,21 +7905,21 @@
       "path": "lu_machinery/orchestration/task_family/rollover.py",
       "code": "LU001",
       "scope": "request_create_action",
-      "line_fingerprint": "9d0a3e376e779b2d4c64f229d511753b7af642c4a2c7f18ba6347ddbe98a8168",
+      "line_fingerprint": "8627aef9b717f8467d55216d77055e4a5c05b08be2f8f0e16e276485ad6eebcc",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/task_family/rollover_registry.py",
       "code": "LU001",
       "scope": "_effective_state_from_lease",
-      "line_fingerprint": "cba584fdef09a261bb0b99b29e184028296d52cbb919d4584435b9626376a5f1",
+      "line_fingerprint": "b4c598eabde7c777b8cf68d4c0776c410256d30ee3ab5f515505eaf78b443e47",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/task_family/rollover_registry.py",
       "code": "LU001",
       "scope": "record_from_lease",
-      "line_fingerprint": "66a6c6f7283c96d2aab8468e11a77e75e3be1e3706f4f2f83414e61f66fdf273",
+      "line_fingerprint": "7e87cae46bf6d85098d59439a6ce2573bb93cfb2a3a9bd9c3465fdb84e30a8a0",
       "occurrence": 0
     },
     {
@@ -7961,35 +7961,35 @@
       "path": "lu_machinery/orchestration/task_identity.py",
       "code": "LU001",
       "scope": "safe_recommended_resolution",
-      "line_fingerprint": "539fdb065f94f6da98b4077de7d5212b3c10d0a6b2e0a33a5d063dbd0a68ac27",
+      "line_fingerprint": "0a83209993785bacd88da0ab4de45bf0fc53b0967093ca657b0bdb7cb50296e1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/task_identity.py",
       "code": "LU001",
       "scope": "safe_recommended_resolution",
-      "line_fingerprint": "b3b43769e38d5004526ca2ec10537a4f316354b44dc25a7540c3ed024142c8a7",
+      "line_fingerprint": "6110a606d4e5f10c19e6b31b4a92513b34eb3cab829f58263d49c929cb3f3878",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/task_lifecycle.py",
       "code": "LU001",
       "scope": "_behavior_proof_reference_error",
-      "line_fingerprint": "8bb8a822640d5d75a29fbaeef196453894685373196a785bfbf583c1d1b576ed",
+      "line_fingerprint": "cdc4546ef0d50b20a5b41ae515316a96750440868cb3a97db42de5634715f364",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/task_lifecycle.py",
       "code": "LU001",
       "scope": "_checks_status",
-      "line_fingerprint": "f5f4b111515f69402f9b5105f4aa050f947c7fd3d467f09782da762f0091d45a",
+      "line_fingerprint": "495bac85e620f8feee652448fedc120a10ef1d18ef71ef71b7a3e0628d05615f",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/task_lifecycle.py",
       "code": "LU001",
       "scope": "evaluate",
-      "line_fingerprint": "7fb421ef5889948413eb452378a011dad477f82da0e6295d8c5024e6192a0372",
+      "line_fingerprint": "0a6cb665c353a4914545a0df14a858ef4c93e2a84a62b9da08f9be2d0a7db24b",
       "occurrence": 0
     },
     {
@@ -8087,77 +8087,77 @@
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "_cmd_prepare_locked",
-      "line_fingerprint": "8759010e8231546e380a0d39c2b7a59cf84b7bec96356d51dd6e55334adba013",
+      "line_fingerprint": "0476f07beae321faeee0aa6a7959982e5deb2ef227977a0db7838917076fabcb",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "_cmd_prepare_locked",
-      "line_fingerprint": "a0dfc56a7703928d812dd624b635005ee63c6f9cdf84247bfd278406a8d758e8",
+      "line_fingerprint": "285fd2af7f070c5ecbfffd6431fe33733b3ff8e05e1fa28821c678a9d5fb8a14",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "cmd_bootstrap_replacement",
-      "line_fingerprint": "cba584fdef09a261bb0b99b29e184028296d52cbb919d4584435b9626376a5f1",
+      "line_fingerprint": "b4c598eabde7c777b8cf68d4c0776c410256d30ee3ab5f515505eaf78b443e47",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "cmd_confirm_replacement",
-      "line_fingerprint": "e7bf2f60f0362022606d23450a5bd996d6e4cf8b5726f76fd219850b6ce8eb6e",
+      "line_fingerprint": "bf5ac841c782526e22bc76eb55cd18e5e949088831c393d0eaf2a13c8666f5df",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "confirm_started",
-      "line_fingerprint": "c5bf0bcbb6ab0fdb37114e171a6ca20691a1c55bbf6dba0a88408a4218ef0c0d",
+      "line_fingerprint": "36befbda54d58b87f0efe48d638d1a3f5e091c61ace60a089304f158fb6cf233",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "load_state",
-      "line_fingerprint": "c1861e14dad1b265ddf1af3256a4243807a65a9a919e3ef8699328b5186738fc",
+      "line_fingerprint": "62f6dc397c18e5ae27d9f1bb9c6acb8e3a88cbb4fb2ded154b84e12983575051",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "prepare_state",
-      "line_fingerprint": "2f11888eeb743a98d6a84efac48575ae76ab7b8420c722c96f0181201363ec68",
+      "line_fingerprint": "4aad09e62d5967e666b7ec6294b7448db84c9fde3b732a3c15a8115917f8c1b9",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "resume_state",
-      "line_fingerprint": "b1e71920318d4cf61ea1b59b4bce1c894af0200056203fffc7157a48f585e0a6",
+      "line_fingerprint": "b8ab018cc4237bd980ef3965a54f2efc11a678b47a3a8eb91abb0abe8a7ce5a4",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "rollover_identity_snapshot",
-      "line_fingerprint": "4f87d09ac3f2f76391d762ccd211bc64fed65e5051bb801c66f9f6ea983fd6e4",
+      "line_fingerprint": "c2e2a6232750025d494b201155d9345e1c191bad02865ec339963f2596abf14c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "validate_live_lease",
-      "line_fingerprint": "77654e860375b5b0a9fdfe14476a33f0f53f6f53137f91d8116074b54a61f556",
+      "line_fingerprint": "99d1cacc7adb7ef2893fe1b7aefad4ff492791e03ee2ed39ca558bbd86f7cd01",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/thread_handoff.py",
       "code": "LU001",
       "scope": "validate_live_lease",
-      "line_fingerprint": "89ad117db20a0085fa2484b14596c83fe741759fd1ab8c091dfea2b8a8e8cc54",
+      "line_fingerprint": "fb25884f1368a34955fb58007c5d7cc53df9d08a3234643d6d120e701beac51c",
       "occurrence": 0
     },
     {
@@ -8248,7 +8248,7 @@
       "path": "lu_machinery/orchestration/worktree_claims.py",
       "code": "LU001",
       "scope": "_worker_blocks_release",
-      "line_fingerprint": "32c7f7520e01df302facc99672976c99927015b15626e97c60d645fa7a04cdbd",
+      "line_fingerprint": "372348447a4376f1b819091643d8d9be2c7863d935950ed4b9aea187a06ff78f",
       "occurrence": 0
     },
     {
@@ -8297,42 +8297,42 @@
       "path": "lu_machinery/orchestration/worktree_git.py",
       "code": "LU001",
       "scope": "_preservation_merged_creator",
-      "line_fingerprint": "6769d01e14cf23c2c22036991e113d8a760c03ad40d2e61367985a59be541a4e",
+      "line_fingerprint": "5d63d25b7370a056bffddc1f2cb576c89fc1e4c85b3154b650ca8f82e2014fd2",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/worktree_git.py",
       "code": "LU001",
       "scope": "_resolve_merged_reuse_creator",
-      "line_fingerprint": "019a962cb67caa4f1d90a39e3b753d23f06f7e157cd5a15834de2a400d0f2c81",
+      "line_fingerprint": "5d63d25b7370a056bffddc1f2cb576c89fc1e4c85b3154b650ca8f82e2014fd2",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/worktree_git.py",
       "code": "LU001",
       "scope": "_resolve_merged_reuse_creator",
-      "line_fingerprint": "45c4e4675c0d32154998b8a352ad6fd33bc27f619cf547916e434f2e6195caa0",
+      "line_fingerprint": "d66d4aa247c430a219774b2628cdef37965faf829f949c15e8b8deeab016d26d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/worktree_git.py",
       "code": "LU001",
       "scope": "_resolve_merged_reuse_creator",
-      "line_fingerprint": "6769d01e14cf23c2c22036991e113d8a760c03ad40d2e61367985a59be541a4e",
+      "line_fingerprint": "edcb7ba9f6b97871fbd06bcac38ca120aff08f7852cc7ab3fc80b424573d97ba",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/worktree_git.py",
       "code": "LU001",
       "scope": "_same_branch_merged_cohort",
-      "line_fingerprint": "019a962cb67caa4f1d90a39e3b753d23f06f7e157cd5a15834de2a400d0f2c81",
+      "line_fingerprint": "d66d4aa247c430a219774b2628cdef37965faf829f949c15e8b8deeab016d26d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/orchestration/worktree_git.py",
       "code": "LU001",
       "scope": "_switched_branch_merge_proven",
-      "line_fingerprint": "e3cc397d597c09a7eb92b13fde8f1b875f162735c5ff71f3cd5f4fd73d4d6ce0",
+      "line_fingerprint": "6d9a8f6cdd02cff58692ba8516e9cb5e1dd2ce4ba2129c397468f8bedf93deae",
       "occurrence": 0
     },
     {
@@ -8899,7 +8899,7 @@
       "path": "lu_machinery/publish/github.py",
       "code": "LU001",
       "scope": "_dismiss_preflight",
-      "line_fingerprint": "7df0b2e0b8d0bdf3f11109becc8b2d399bb2edc3483ebef2058fcd0bd8560627",
+      "line_fingerprint": "7011b310ee179024ed1b002c9ab87bbaa8133dca55160778ebe3f95db490aa2d",
       "occurrence": 0
     },
     {
@@ -8990,21 +8990,21 @@
       "path": "lu_machinery/publish/recovery.py",
       "code": "LU001",
       "scope": "require_infrastructure_failures",
-      "line_fingerprint": "3f5bfec996d9634767e9d23157efb3bcd5ccca5cc990cebef54844f7d78a896a",
+      "line_fingerprint": "b982d3dc3f786085b95dd342d18782f5ee22dbd018658b86de61d437c4e5ffa2",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/publish/recovery.py",
       "code": "LU001",
       "scope": "require_infrastructure_failures",
-      "line_fingerprint": "8f19008aaf542c43cdd7d8fb5d75b38aaf99c78d24debda3ee9173ba813dfc90",
+      "line_fingerprint": "d2fae93b71fdeea2f012ced12fddd980cc637e399fd322cbdd3ad7468b923be0",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/publish/recovery.py",
       "code": "LU001",
       "scope": "require_infrastructure_failures",
-      "line_fingerprint": "b53bc8af43b220a3a7da4d44f8480dd89bbc04eda0f20fa7e323dc0b55207729",
+      "line_fingerprint": "dc40d3b2e7e981846c07aa021cc522cf4647cd5dcb889bed35cc5ffb4486b1fd",
       "occurrence": 0
     },
     {
@@ -9032,7 +9032,7 @@
       "path": "lu_machinery/release_advance.py",
       "code": "LU001",
       "scope": "_advance_pr_review",
-      "line_fingerprint": "a0d641b602a8c21eecff92e9b9d8a4f6304917d0a923e48357a22cc6f9b29393",
+      "line_fingerprint": "c817b3d9833df7989d17c1df63e120eb9be1f5c53a006eec82af7d0b8cd3219c",
       "occurrence": 0
     },
     {
@@ -9060,7 +9060,7 @@
       "path": "lu_machinery/release_cut.py",
       "code": "LU001",
       "scope": "_existing_head_review",
-      "line_fingerprint": "58e6d3c7ce36b79bd3b4af9e27a3f2954b0df7571e8f88b4d2a1a26905e21de7",
+      "line_fingerprint": "7e8ab64de26ffe79eabe759213959771802e76105f5745e24d1844422761d910",
       "occurrence": 0
     },
     {
@@ -9193,7 +9193,7 @@
       "path": "lu_machinery/research/observability.py",
       "code": "LU001",
       "scope": "_lifecycle_and_adoption",
-      "line_fingerprint": "59a67f08d8d550c1d50047f0cb2890ca156880938de474cf2764d8c80570e34c",
+      "line_fingerprint": "bba00ce3de195453553a9ef363bb7d6cacbdaa7221b6298dfee53f9375f3d582",
       "occurrence": 0
     },
     {
@@ -9235,14 +9235,14 @@
       "path": "lu_machinery/review/capability_failure.py",
       "code": "LU001",
       "scope": "events",
-      "line_fingerprint": "529b87d62cefb404e03d917d1da861a7da496bf3db42ecff32692aaab4ad51ab",
+      "line_fingerprint": "254eae7637568a53c13e28a5d4057b3585db9e9cfc74e86ee529465107fbfe6c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/capability_failure.py",
       "code": "LU001",
       "scope": "record_capability_failure",
-      "line_fingerprint": "d87b5dfb7d8d1288a27df5fb70990eb5a395618972251e1c6f499aa49817dd41",
+      "line_fingerprint": "9829201892c36d5eff28eb8947dd3c3241cb25c03307b0cc1e7438957748f696",
       "occurrence": 0
     },
     {
@@ -9256,14 +9256,14 @@
       "path": "lu_machinery/review/closeout_cli.py",
       "code": "LU001",
       "scope": "_resolve_on_authority",
-      "line_fingerprint": "3ab2efc485b4a5c4df62400bc4d4e26586be1ac576907cd6c025456883018113",
+      "line_fingerprint": "7506faf9258bdc311ddc9f136ade71a9d311402e253007e966afd9fa0188beb5",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/closeout_cli.py",
       "code": "LU001",
       "scope": "_target_from_dict",
-      "line_fingerprint": "13be0892e60033a3baaad819c6710a619a9efbb0e1d409f4253c001afb59e18b",
+      "line_fingerprint": "320ca43aa70f8470a0fbef960798cfe420483ab358f1fe28b2a0bdba5dc5c211",
       "occurrence": 0
     },
     {
@@ -9298,21 +9298,21 @@
       "path": "lu_machinery/review/contract_canary.py",
       "code": "LU001",
       "scope": "_attested_model",
-      "line_fingerprint": "8ec874f2dc57c41c59c01fa775d33963392b102f673e7c62078e021594df4bce",
+      "line_fingerprint": "237dba47213ef32a9080bab92c80c23d41a3242d1b22fe3adad662f3444f3eda",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/contract_canary.py",
       "code": "LU001",
       "scope": "_receipt_gated",
-      "line_fingerprint": "51bc192f0deb11d50b4ad10425cce331edc49a9858baa001c9ceaeaf24bfdaf5",
+      "line_fingerprint": "62fe6f61c5dd817581bd90c3a3973d48764caefb507faf98c30569bcc1de3c04",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/contract_canary.py",
       "code": "LU001",
       "scope": "_settled_receipt",
-      "line_fingerprint": "61f74551f3d1f63b698b49091cb6d4bf6a8d5e560a7a0fc0b910eea830458288",
+      "line_fingerprint": "4f975d25a5c1cbdf78158b67279f162e367fda55abdb8d68e04e6e21ca37dd6d",
       "occurrence": 0
     },
     {
@@ -9424,28 +9424,28 @@
       "path": "lu_machinery/review/model_catalog.py",
       "code": "LU001",
       "scope": "_validate_ukrainian_seat_catalog",
-      "line_fingerprint": "bfb135b3ad175df967b63e5d8d9f03362de4437c3982a0842ab31f38973a5e5f",
+      "line_fingerprint": "aa6a50302e3102331ec8ea5be35cf5dd4fb9eea441cdc818c7d788731a8a6292",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/model_catalog.py",
       "code": "LU001",
       "scope": "_validate_ukrainian_seat_catalog",
-      "line_fingerprint": "bfb135b3ad175df967b63e5d8d9f03362de4437c3982a0842ab31f38973a5e5f",
+      "line_fingerprint": "aa6a50302e3102331ec8ea5be35cf5dd4fb9eea441cdc818c7d788731a8a6292",
       "occurrence": 1
     },
     {
       "path": "lu_machinery/review/planted_defects/runner.py",
       "code": "LU001",
       "scope": "_is_blocking",
-      "line_fingerprint": "0bd4dd2e50b471e7661aeee83b5acb29a7f3888424f76a1000d95ba5c17ddb27",
+      "line_fingerprint": "972ee229a11bda579843de7be39f61e388e74b644bd85952de0841011bb27b45",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/planted_defects/runner.py",
       "code": "LU001",
       "scope": "load_cases",
-      "line_fingerprint": "0df28a91f3ccbd13d44528a02a2d69879fc2704d00a1d9f33cb26a4fb49fad83",
+      "line_fingerprint": "5353dc99364c0e57a4a6a08400fdc3569df50b13600bd26a317e43486c042dee",
       "occurrence": 0
     },
     {
@@ -9494,35 +9494,35 @@
       "path": "lu_machinery/review/record_cf_verdict.py",
       "code": "LU001",
       "scope": "_charges_budget",
-      "line_fingerprint": "771daad9c8c506f321d34168307af8f082b39665e11ee521b4119a09b5320785",
+      "line_fingerprint": "00720d594c1a3fbe588bf6bcb5b3c273127ecbe324467dac1ed83be2d81b897d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/record_cf_verdict.py",
       "code": "LU001",
       "scope": "_post_comment",
-      "line_fingerprint": "da941cb7feee315595bd7b5acb910734f2729e954b1f9cab830557723d7127c6",
+      "line_fingerprint": "1a1885a9a4ff0911394ca16aa29079d7c8e3adb79c742edd51043eacf0512929",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/record_cf_verdict.py",
       "code": "LU001",
       "scope": "_trusted_markers",
-      "line_fingerprint": "5e3ff4daee65cb0923079cc95e89fdfed0a7dd63e95c20288fd8118e49fbfeea",
+      "line_fingerprint": "e8c104c865bce0e9a6638c50eb2b2ac0fd31c0b0e41779a62462838a9af76b33",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/record_cf_verdict.py",
       "code": "LU001",
       "scope": "record",
-      "line_fingerprint": "850bbabc0e8a8dddbd87b33ba9182c2b07f1fc02e12de8984a1f8c3b5076d463",
+      "line_fingerprint": "277774beaa04d798559fddc9981193a971c47197240d68ffe3a76d1dded9706e",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/record_cf_verdict.py",
       "code": "LU001",
       "scope": "record",
-      "line_fingerprint": "b0faa7e20e6cdd0ec346734ba74d523f98b4949b1810261de69a72ba7b333668",
+      "line_fingerprint": "2cf160e02dfc08f3f18c0ae3bdda86518ad736a985becdb6deeaddb125638dc6",
       "occurrence": 0
     },
     {
@@ -9536,14 +9536,14 @@
       "path": "lu_machinery/review/repair_round.py",
       "code": "LU001",
       "scope": "_required_failure",
-      "line_fingerprint": "8802d318023a9b0c90495bdd5a2c6ec49c3fdac5dcf757b689dd3ddef5ade677",
+      "line_fingerprint": "e592bb1bcece4d6f46a4a2f8f65865e92eb1b2431fbfcdb345e90b6d33fd230d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/repair_round.py",
       "code": "LU001",
       "scope": "_required_failure",
-      "line_fingerprint": "8802d318023a9b0c90495bdd5a2c6ec49c3fdac5dcf757b689dd3ddef5ade677",
+      "line_fingerprint": "e592bb1bcece4d6f46a4a2f8f65865e92eb1b2431fbfcdb345e90b6d33fd230d",
       "occurrence": 1
     },
     {
@@ -9585,7 +9585,7 @@
       "path": "lu_machinery/review/review_contract.py",
       "code": "LU001",
       "scope": "captured_sources_events",
-      "line_fingerprint": "9b4c644c9eb0e9afda6f6d5dececd203c56275ea8b591b83618e00cb73e0036e",
+      "line_fingerprint": "ba5ed5dc5f9e282bf961428d23c7c5b4da292e7564767916893c1d3461750e51",
       "occurrence": 0
     },
     {
@@ -9606,14 +9606,14 @@
       "path": "lu_machinery/review/review_lineage.py",
       "code": "LU001",
       "scope": "_trusted_markers",
-      "line_fingerprint": "0c34afb6f6dbd7642d19751af4b0a8d8a4b8a189747a2aab7d79dc03b7b613b2",
+      "line_fingerprint": "2f50c0b1d805ab8011976c53fd88b37c3603a01c2c21edbd687aaedc40ff28e1",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/review_lineage.py",
       "code": "LU001",
       "scope": "check_lineage",
-      "line_fingerprint": "9f3817ec3af65b786c882e157141649022ec511067927636eead2f512006a302",
+      "line_fingerprint": "2371d990453d255f269f722feec33310c41cbe7f6cb87aad6192cbe42a9f2cbf",
       "occurrence": 0
     },
     {
@@ -9655,7 +9655,7 @@
       "path": "lu_machinery/review/role_resolution.py",
       "code": "LU001",
       "scope": "resolve_routing_reference",
-      "line_fingerprint": "c9650e4aec118e16c64a27df6e58e203055ba7b42365545d1ec3ff497073e0fd",
+      "line_fingerprint": "dfc598c0b3ae46b024fc49150afddd61212e952f31ec33fcceed26e117dfba98",
       "occurrence": 0
     },
     {
@@ -9669,21 +9669,21 @@
       "path": "lu_machinery/review/round_extension.py",
       "code": "LU001",
       "scope": "read_extension",
-      "line_fingerprint": "529b87d62cefb404e03d917d1da861a7da496bf3db42ecff32692aaab4ad51ab",
+      "line_fingerprint": "254eae7637568a53c13e28a5d4057b3585db9e9cfc74e86ee529465107fbfe6c",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/second_seat.py",
       "code": "LU001",
       "scope": "compare_findings",
-      "line_fingerprint": "0b0bc99c28a37745ad1c6d57608c9aa03f175d197fad4d0d1566562f13bb2f6e",
+      "line_fingerprint": "974ff42be7a46911f1c91dc6bddcfd1026a836fdd4ca4fd07f63dcc61d44b612",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/review/second_seat.py",
       "code": "LU001",
       "scope": "compare_findings",
-      "line_fingerprint": "bcb0fe51c974f92a875dffb5d252f752b81bbc0028c4c072932ecf4206cddee0",
+      "line_fingerprint": "cbdb30f3038a89a21901aa2e8e8ab61e2baee23a096242a5c0b07b1f79299842",
       "occurrence": 0
     },
     {
@@ -9711,7 +9711,7 @@
       "path": "lu_machinery/security/advisory_match.py",
       "code": "LU001",
       "scope": "_cvss3_base_score",
-      "line_fingerprint": "4fda3a84855e9b8edda7cc6641710552456c8c8bd2638818183353490b440bb1",
+      "line_fingerprint": "83bb8ba838dcaafd6629e3e58e0017ecd106020730ab87e5020b35b2534005b0",
       "occurrence": 0
     },
     {
@@ -9767,14 +9767,14 @@
       "path": "lu_machinery/security/alerts.py",
       "code": "LU001",
       "scope": "CompletedReadCache._load",
-      "line_fingerprint": "676d74fdd40b08e3a6be9d917ff4e9823a1a792741df3ca4a544763087f12ead",
+      "line_fingerprint": "cadefacf4b0bbf44e23819d329543abadcc0f7728fbbe8f7005b88c1c94a2719",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/security/alerts.py",
       "code": "LU001",
       "scope": "_read_caller_evidence",
-      "line_fingerprint": "9487bd95f0dc1b57f731205c30c9e49a3be65f8eca79be2e175648df35696a07",
+      "line_fingerprint": "02fcfcbbe20d266ce298d768c906055a0c24a3d00b76f9c0fb1315824c7bd488",
       "occurrence": 0
     },
     {
@@ -9886,7 +9886,7 @@
       "path": "lu_machinery/session_streams/handoff.py",
       "code": "LU001",
       "scope": "diagnose_handoff",
-      "line_fingerprint": "9079e1d06710094b122bf39f32f119b74dd76ed822f970456a39d32751a25452",
+      "line_fingerprint": "95860dbdf04ad48cf5f0ea305440254f589a89dade1b636cb5b807cb4643aed8",
       "occurrence": 0
     },
     {
@@ -10019,14 +10019,14 @@
       "path": "lu_machinery/signals/detectors/stalls.py",
       "code": "LU001",
       "scope": "_seat",
-      "line_fingerprint": "a92da59575911b8688ab4f2fb7d1c73dfba11a1121d9f4408d87a347571a8d6d",
+      "line_fingerprint": "7f1f83380546c36c90819a2d8e0acfc87a945dd596b15e0735b517be73ed2e83",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/signals/detectors/stalls.py",
       "code": "LU001",
       "scope": "detect_unanswered_questions",
-      "line_fingerprint": "6d63d69e8f000cf55cfdb392c6a580a265977b71db2470a40d85c1726d317cc7",
+      "line_fingerprint": "fe1d1a5aa2814f7d1ee98c1d4c07cd3ddcaa95446351ac2f33d5bc17080f5026",
       "occurrence": 0
     },
     {
@@ -10306,21 +10306,21 @@
       "path": "lu_machinery/telemetry/anomaly_report.py",
       "code": "LU001",
       "scope": "_pool_class",
-      "line_fingerprint": "e5010e85b3642d0958c483300cfe5de9e20c8167ae36c3f92c475a8b92ef39dc",
+      "line_fingerprint": "f40dcbb9ed59212e049a5fb4aa16ddab0da5a78a08008ac719f130c12dfcb882",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/anomaly_report.py",
       "code": "LU001",
       "scope": "_pools",
-      "line_fingerprint": "088c10085b189fbb3135f4d37c0248fd9baa6fcbe4f18196256492382b833d5c",
+      "line_fingerprint": "3864d31637acfbedf65dc6ec6008ced4643ccfec4e6dcf78de5696913c78a628",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/anomaly_report.py",
       "code": "LU001",
       "scope": "_pools",
-      "line_fingerprint": "8e2a07ebbe2727c75f9caa6678b5141fbdac6738af9eea337b8f5fcf86224409",
+      "line_fingerprint": "486707e46dfe266714eba7977281167d8b205676facb58156f5276584f7b97cd",
       "occurrence": 0
     },
     {
@@ -10362,28 +10362,28 @@
       "path": "lu_machinery/telemetry/coordinator_shift_report.py",
       "code": "LU001",
       "scope": "_merge_duplicate_records",
-      "line_fingerprint": "3f8150c13771a7f904afc012f599fd393c6d22f065359ac40f52087f9ac0d704",
+      "line_fingerprint": "f3042cd0db712b410bd8ea08ecee6f35dbdad6b7251ad3f31de1c580f6c84568",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/coordinator_shift_report.py",
       "code": "LU001",
       "scope": "_merge_duplicate_records",
-      "line_fingerprint": "8f44369d47b5f47b690dba2675f1ade9e291b0e514a93a81ec9f1dd6ce668e85",
+      "line_fingerprint": "fe2dd9779b90a8f5c8b246305092f1d58c4f4575e03c52fe08e2ba0ea673aec7",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/coordinator_shift_report.py",
       "code": "LU001",
       "scope": "build_coordinator_shifts",
-      "line_fingerprint": "6bd2caea4297bfbc7df92b3e9bddae3a99c792becd3d8945fbe35c4763fe6372",
+      "line_fingerprint": "daa8a358934a9f2ab725fe4b790672897116c1c7507a790ff526b9b65d0de0c5",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/coordinator_shift_report.py",
       "code": "LU001",
       "scope": "build_coordinator_shifts",
-      "line_fingerprint": "6bd2caea4297bfbc7df92b3e9bddae3a99c792becd3d8945fbe35c4763fe6372",
+      "line_fingerprint": "daa8a358934a9f2ab725fe4b790672897116c1c7507a790ff526b9b65d0de0c5",
       "occurrence": 1
     },
     {
@@ -10446,21 +10446,21 @@
       "path": "lu_machinery/telemetry/otlp.py",
       "code": "LU001",
       "scope": "event_spans",
-      "line_fingerprint": "3a1a478d5e7ca598fd8cd28d4e023bc9c55b97e951ea53aeb259b7a5edc927a8",
+      "line_fingerprint": "85739068209a661b98ea88eab606c1208796a92b7046ce658b0373d6f258d6f8",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/otlp.py",
       "code": "LU001",
       "scope": "event_spans",
-      "line_fingerprint": "67734037d6c3026308534f2c6032b4a67804f5140c6a91b2969efffd75fb3279",
+      "line_fingerprint": "c42e29ce28c87c5b7049753e32087b15c6a609df12b78a86bb2730ab5ce1ab87",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/otlp.py",
       "code": "LU001",
       "scope": "task_spans",
-      "line_fingerprint": "7a8dd5a5ca727569ddc8143ec8c229a7a3aed9f4f9d07ac7fe058466ac0f0412",
+      "line_fingerprint": "2700ec6dc8a9324bdf6a697c462d464f87ee5f1b8090afc535eb096cb7994770",
       "occurrence": 0
     },
     {
@@ -10474,14 +10474,14 @@
       "path": "lu_machinery/telemetry/query.py",
       "code": "LU001",
       "scope": "_classify_window_errors",
-      "line_fingerprint": "7ad54cd720c3554829a793c267e8df35e26e02adb482e0be32000faca460716f",
+      "line_fingerprint": "b06c1d022f1bcfa2a41f85d03bdd8d9027e1341e8b2eab3c0bcae3383bae893d",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/query.py",
       "code": "LU001",
       "scope": "_outcome",
-      "line_fingerprint": "c2dc265e9c8568359a75b30cd0097c73972dbb407c1a8308e498eeb6044a579b",
+      "line_fingerprint": "5fefc5180b289e38d842416612207ca1c02d038b79bd211f76fa7fef0b8f51bb",
       "occurrence": 0
     },
     {
@@ -10495,21 +10495,21 @@
       "path": "lu_machinery/telemetry/tool_usage.py",
       "code": "LU001",
       "scope": "_agy",
-      "line_fingerprint": "041ec0448993b38041e948c2c7187cb63e4f6be0a5f1bd765aa8a413f9a6e8e8",
+      "line_fingerprint": "008e212b7c42311eb10bb73c7bf60bbd328e19f6d665324c64ef3f02ba7496b9",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/tool_usage.py",
       "code": "LU001",
       "scope": "_claude",
-      "line_fingerprint": "f4d2ec364feb6919bc512d111db24df121168d321d68b17f4f895c4eb4b4c753",
+      "line_fingerprint": "3646f18d99d5c260d4f31baa9bde6edc56997a908505d76b07e4185462c30cf3",
       "occurrence": 0
     },
     {
       "path": "lu_machinery/telemetry/tool_usage.py",
       "code": "LU001",
       "scope": "_codex",
-      "line_fingerprint": "440294c00016a1f66809398b9d54c65cb7e523b786b6bccc1527a20a7dee352f",
+      "line_fingerprint": "8f432ac13ffa43e0b075cc3b4f3686f91d667c8b8aded329f3eb2c26f4e91639",
       "occurrence": 0
     },
     {

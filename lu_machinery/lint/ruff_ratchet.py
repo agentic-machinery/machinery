@@ -411,7 +411,7 @@ def _local_rows(root_resolved: Path, target: str) -> tuple[list[tuple[str, str, 
             continue
         lines = _LINE_BREAK_RE.split(source)
         for row, col in sites:
-            fingerprint = _normalize_line_fingerprint(lines[row - 1])
+            fingerprint = _normalize_line_fingerprint(f"LU001 {lines[row - 1]}")  # one bare digest looks like a token
             rows.append((rel, "LU001", _enclosing_scope(spans, row), fingerprint, row, col))
     return rows, fatal
 
