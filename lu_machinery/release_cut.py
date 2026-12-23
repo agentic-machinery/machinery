@@ -1247,7 +1247,7 @@ def _build_release_review_dispatch_argv(
         "--risk", resolved_risk,
         "--review-mode", "cross_family",
         "--require-review-verdict",
-        "--no-queue",  # both release callers look for the task's record, which a waiting start does not have
+        "--no-queue",  # advance retries a deferred start itself; a queued one has no task record it could find
     ]
     if _DISPATCH_ACCOUNT_FLAGS.intersection(reviewer_flags[::2]):
         argv.extend(["--account-reason", "Release review resolver selected this account for the eligible reviewer seat"])
