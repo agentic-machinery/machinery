@@ -38,6 +38,18 @@ Each ACP snapshot probes again, so repaired dependencies can recover without
 waiting for historical failure records to expire. Verify recovery with a bounded
 ordinary ask and inspect its response before claiming the provider works.
 
+## What a text-only discussion can do, by seat
+
+A text-only ask or discussion gives the asked model no command, no web page and
+no file. A seat that cannot be started that way is refused before the prompt is
+sent. A seat without a row has no proof yet: do not rely on it being tool-free.
+
+| Seat | Text-only ask or discussion | Test |
+| --- | --- | --- |
+| `codex` | Refused (`acp_adapter_incompatible`) | `test_codex_ordinary_ask_or_discussion_never_delivers_prompt_to_toolful_bridge` |
+
+### Codex
+
 **Ordinary Codex ACP is unavailable.** Asks, discussion legs and legacy shadow
 calls are refused before launch. Even with passing CLI help checks, ACP routing
 reports `eligible=false` and `acp_adapter_incompatible`. Do not retry through
