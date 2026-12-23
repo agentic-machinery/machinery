@@ -723,10 +723,10 @@ def render_text(document: Mapping[str, Any]) -> str:
     daily = report["daily_outcomes"]
     lines.append("False failures and refused starts per UTC day"
                  + (": unknown (telemetry_log_missing)." if daily is None else ":"))
-    lines += [f"  {row['day']}: {row['false_failures']} false failures of {row['not_done']} not done "
-              f"({row['write_runs']} write runs; {row['merged_part_or_later']} more merged in part or later); "
-              f"{row['refused_starts']} refused starts of {row['refused_jobs']} jobs {row['refused_by_reason']}"
-              for row in daily or ()]
+    for row in daily or ():
+        lines.append(f"  {row['day']}: {row['false_failures']} false failures of {row['not_done']} not done "
+                     f"({row['write_runs']} write runs; {row['merged_part_or_later']} more merged in part or later); "
+                     f"{row['refused_starts']} refused starts of {row['refused_jobs']} jobs {row['refused_by_reason']}")
     lines.append("Gaps (no denominator or no recorded source): "
                  + (", ".join(f"{name} ({reason})" for name, reason in report["gaps"].items()) or "none") + ".")
     removed = report.get("removed_metrics")
