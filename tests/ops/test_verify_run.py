@@ -2313,3 +2313,30 @@ def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:
     assert area["passed"] == 2
     assert area["failed"] == []
     assert area["product_contracts"] is False
+
+
+@pytest.mark.parametrize(("content", "detail"), [
+    ('{"worktrees": {}, "artifacts": {}}', ""), (None, "absent"), ("[]", "damaged"), ("{", "damaged"),
+])
+def test_host_area_names_a_checkout_without_a_usable_worktree_registry(tmp_path, monkeypatch, content, detail) -> None:
+    """Defect class (#3323): a server check passes on a checkout whose missing or damaged registry stops helper tasks."""
+    from lu_machinery.dispatcher import git
+
+    row = {"role": "public-content", "worktree_registry": ".agent/registry.json"}
+    catalog = tmp_path / "fleet_repos.yaml"
+    catalog.write_text(json.dumps({"repos": {
+        "declared": {**row, "local_name": "declared", "github": "example/declared"},
+        "elsewhere": {**row, "local_name": "elsewhere", "github": "example/elsewhere"},  # no checkout on this server
+        "plain": {"role": "public-content", "local_name": "plain", "github": "example/plain"},
+    }}), encoding="utf-8")
+    for name in ("declared", "plain"):
+        (tmp_path / name / ".git").mkdir(parents=True)
+    if content is not None:
+        (tmp_path / "declared/.agent").mkdir()
+        (tmp_path / "declared/.agent/registry.json").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(git, "_fleet_repos_path", lambda: catalog)
+    monkeypatch.setattr(git, "repos_root", lambda: tmp_path)
+    monkeypatch.setattr(verify_run, "pinned_units", lambda text: [])
+    receipt = verify_run.run(["host"])
+    assert [(row["target"], row["detail"]) for row in receipt["areas"][0]["checks"]] == [("worktree_registry:declared", detail)]
+    assert receipt["ok"] is (detail == "")
