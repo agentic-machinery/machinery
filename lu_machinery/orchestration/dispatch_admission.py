@@ -1182,28 +1182,40 @@ def keep_last_good(last_good: Path, marker: Path, raw: bytes) -> None:
         marker.unlink(missing_ok=True)
 
 
-def _limits_section(environ: Mapping[str, str] | None) -> Mapping[str, Any]:
-    """The limits in force. They are kept on disk after each good read: a dispatcher lives for one decision."""
+def _last_good_limits_path(environ: Mapping[str, str] | None) -> Path | None:
     from lu_machinery import state_paths
-    from lu_machinery.config_layer.schemas import validate_config
+    from lu_machinery.common.repo_root import StateRootError
 
     directory, _ = config_layer.resolve_override_dir(env=environ)
     binding = hashlib.sha256(str(directory).encode()).hexdigest()[:12]  # another directory has its own last good
-    last_good = state_paths.batch_state_path(f"admission-limits-{binding}.last-good.json")
-    marker = last_good.with_suffix(".rejected")
+    try:
+        return state_paths.batch_state_path(f"admission-limits-{binding}.last-good.json")
+    except StateRootError:  # valid limits need no state directory
+        return None
+
+
+def _limits_section(environ: Mapping[str, str] | None) -> Mapping[str, Any]:
+    """The limits in force. They are kept on disk after each good read: a dispatcher lives for one decision."""
+    from lu_machinery.config_layer.schemas import validate_config
+
+    last_good = _last_good_limits_path(environ)
     try:
         data = config_layer.load_config("admission_limits.json", env=environ).data
     except config_layer.ConfigOverrideError as exc:
-        alert_rejected_settings(marker, str(exc).encode(), f"admission_limits.json was rejected at {exc.key_path}. The last good "
-                                "limits stay in force; without them every dispatch refuses. Fix the file.")
+        if last_good is None:
+            raise
+        alert_rejected_settings(last_good.with_suffix(".rejected"), str(exc).encode(),
+                                f"admission_limits.json was rejected at {exc.key_path}. The last good limits stay in "
+                                "force; without them every dispatch refuses. Fix the file.")
         try:
-            data = json_depth.loads(last_good.read_bytes(), max_depth=32)
+            data = json_depth.loads(last_good.read_bytes(), max_depth=32)  # not-a-parameter: JSON parser bound
             validate_config("admission_limits.json", data, last_good)
         except (OSError, ValueError):
             raise exc from None
         _logger.warning("admission_limits.json rejected at %s; the last good limits stay in force", exc.key_path)
         return cast("Mapping[str, Any]", data["admission"])
-    keep_last_good(last_good, marker, json.dumps(data, sort_keys=True).encode())
+    if last_good is not None:
+        keep_last_good(last_good, last_good.with_suffix(".rejected"), json.dumps(data, sort_keys=True).encode())
     return cast("Mapping[str, Any]", data["admission"])
 
 
