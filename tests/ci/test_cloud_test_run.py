@@ -323,7 +323,7 @@ def test_result_with_many_failures_fits_the_log(tmp_path: Path, monkeypatch: pyt
     """Defect class: a shard with many failures is reported as "no result", because the log dropped its first parts."""
     state, text, start = tmp_path / "state", machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8"), 'bash "$self" on-host "$@"'
     (state / "runner").mkdir(parents=True)
-    rows = [{"test": f"tests/a.py::test_{n}", "outcome": "failed", "reason": os.urandom(120).hex()} for n in range(150)]
+    rows = [{"test": f"tests/a.py::test_{os.urandom(60).hex()}", "outcome": "failed", "reason": os.urandom(120).hex()} for _ in range(150)]
     (state / "runner" / "result.json").write_text(json.dumps({**RESULT, "failures": rows, "failures_omitted": 5}))
     assert text.count("state=/tmp/cloud-tests ") == 1 and text.count(start) == 1
     (tmp_path / "script.sh").write_text(text.replace("state=/tmp/cloud-tests ", f"state={state} ").replace(start, "true"))
