@@ -1773,6 +1773,7 @@ def preserve_worktree_artifacts(
     task_record: Mapping[str, Any] | None = None,
     repo_root: Path | None = None,
     extra_files: list[str] | None = None,
+    check_only: bool = False,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Mandatory preservation and retention gate, under the remover's lock.
 
@@ -1782,6 +1783,7 @@ def preserve_worktree_artifacts(
     failed publication, or explicit retention refuses removal.
     Vanished paths require fresh lstat absence proof; byte changes still refuse.
     Caller records and task IDs are hints, never retention authority.
+    ``check_only`` (a dry run) stops before the first copy or record write, with the refusal known by then.
     """
     from lu_machinery.orchestration.worktree_claims import (
         _created_worktree,
@@ -1823,13 +1825,15 @@ def preserve_worktree_artifacts(
             worktree,
             tasks_dir,
             repo_root=repo_root,
-            publish_cache=identity_cache_publication_allowed(worktree, tasks_dir),
+            publish_cache=not check_only and identity_cache_publication_allowed(worktree, tasks_dir),
         )
         # Task creators keep their existing attribution and retention rules.
         # Only a cohort consisting entirely of borrowers may use helper custody.
         if matches and not any(_created_worktree(member) for _, member in matches) and (worktree / ".git").is_file():
             helper = read_helper_creator(worktree, repo_root=repo_root)
             if helper is not None:
+                if check_only:  # helper custody is judged only as it copies
+                    return True, "", None
                 receipt = preserve_helper_output(
                     worktree, primary=primary, repo_root=repo_root, tasks_dir=tasks_dir,
                     creator_path=helper[0], creator=helper[1],
@@ -1937,6 +1941,10 @@ def preserve_worktree_artifacts(
         if copy_required and total_bytes > cap:
             metadata["next_condition"] = "owner retrieves output exceeding the preservation cap"
             raise ValueError(f"ignored output exceeds preservation cap ({total_bytes} > {cap} bytes)")
+        if check_only:
+            if kept:
+                raise ValueError("keep_worktree intent set")
+            return True, "", None
         if copy_required and (files or absent or kept):
             parent = state_paths.preserved_dir(primary, identity)
             if parent.is_relative_to(worktree):
@@ -2095,6 +2103,8 @@ def preserve_worktree_artifacts(
         detail = str(exc).replace(str(worktree), "<worktree>").replace(str(primary), "<primary>")
         detail = re.sub(r"/(?:home|Users)/[^\s'\"]+", "<private-path>", detail)
         reason = f"artifact preservation failed: {detail}; refusing worktree removal"
+        if check_only:
+            return False, reason, None
         metadata["retention_disposition"] = "retained"
         if metadata["next_condition"] == "none":
             metadata["next_condition"] = "owner repairs task receipt publication"

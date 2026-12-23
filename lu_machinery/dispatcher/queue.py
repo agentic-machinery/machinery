@@ -197,6 +197,12 @@ def _needs_later_checks(ticket: Ticket) -> bool:
     return not _FREED_BY_JOBS.issuperset(ticket["waits_for"]) or (bool(ticket["unfit"]) and ticket["pinned_head"] is None)
 
 
+def taken(task_id: str) -> bool:
+    """Whether an open queued start holds this id. A dry run asks, so nothing is settled or written."""
+    ticket = _find(task_id, None)
+    return ticket is not None and not _answered(_own_record(ticket)) and _alive(ticket)
+
+
 def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
     """The ticket as ``status`` and ``wait`` show it."""
     return {
