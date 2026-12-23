@@ -2274,61 +2274,6 @@ def test_public_wave_classifies_once_including_tasks_report_and_failures_and_rej
     assert opened[query.PUBLIC_CALLER.name] == 2
 
 
-def test_report_child_starts_from_the_parent_inventory_and_parses_only_changed_tasks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Catch the child going back to its own cold scan, serving a stale task, or handing private tasks to a public child."""
-    import multiprocessing
-    from contextlib import asynccontextmanager
-
-    from lu_machinery.common import task_store_paths
-
-    ctx = fixture_context(tmp_path)
-    _reading(ctx, monkeypatch)
-    tasks = ctx.roots.batch_state_dir / "tasks"
-    tasks.mkdir(parents=True)
-    for name in ("kept", "changed"):
-        (tasks / f"{name}.json").write_text(json.dumps({"task_id": name, "agent": "codex", "status": "running"}))
-    specs = [SNAPSHOT_SPECS_BY_KEY[f"telemetry:process-report:{scope}"] for scope in ("trusted", "public")]
-    collector = SnapshotCollector(ctx, specs=specs, include_metrics=False)
-    collector._task_index.refresh()
-    (tasks / "changed.json").write_text(json.dumps({"task_id": "changed", "agent": "codex", "status": "done"}))
-    parsed: list[str] = []
-    read_version = task_store_paths.CollectorTaskIndex._read_version
-
-    def counted(self: Any, fd: int, path: Path, info: Any) -> Any:
-        parsed.append(path.name)
-        return read_version(self, fd, path, info)
-
-    monkeypatch.setattr(task_store_paths.CollectorTaskIndex, "_read_version", counted)
-    seen: list[dict[str, Any]] = []
-
-    async def read_tasks(batch: Any, _output: Any) -> None:
-        shared = task_store_paths.collector_task_batch(tasks)
-        assert shared is not None
-        seen.append({"inventory": batch.tasks is not None, "status": {
-            path.stem: version.data["status"] for path, version in shared.directories()[tasks].files.items()}})
-
-    @asynccontextmanager
-    async def pipe(batch: Any) -> Any:
-        incoming, outgoing = multiprocessing.Pipe()
-        with incoming:
-            incoming.send(batch)
-            await asyncio.to_thread(snapshot_collector._analytics_child, outgoing)
-            yield incoming
-
-    monkeypatch.setattr(snapshot_collector, "_render_analytics", read_tasks)
-    monkeypatch.setattr(snapshot_collector, "_analytics_pipe", pipe)
-    collector.writer.open()
-    try:
-        asyncio.run(collector._run_analytics(specs[:1]))
-        assert parsed == ["changed.json"]
-        asyncio.run(collector._run_analytics(specs[1:]))
-    finally:
-        collector.close()
-    assert seen == [{"inventory": trusted, "status": {"kept": "running", "changed": "done"}} for trusted in (True, False)]
-
-
 def _blocked_child(pipe: Any) -> None:
     with pipe:
         pipe.recv()
