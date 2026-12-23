@@ -334,7 +334,7 @@
   },
   "lu_machinery/ai_agent_bridge/_ask_contract.py": {
    "effort": 5,
-   "limit": 2
+   "limit": 1
   },
   "lu_machinery/ai_agent_bridge/_cli.py": {
    "effort": 6,
@@ -363,7 +363,7 @@
   },
   "lu_machinery/ai_agent_bridge/_inbox_watch.py": {
    "interval_timeout": 5,
-   "limit": 3,
+   "limit": 2,
    "provider_account": 1
   },
   "lu_machinery/ai_agent_bridge/_job_host_forward.py": {
@@ -381,11 +381,11 @@
    "effort": 11,
    "interval_timeout": 5,
    "limit": 11,
-   "model_id": 5
+   "model_id": 4
   },
   "lu_machinery/ai_agent_bridge/_review_safety.py": {
    "interval_timeout": 1,
-   "limit": 4
+   "limit": 2
   },
   "lu_machinery/ai_agent_bridge/_ui_agy.py": {
    "interval_timeout": 1,
@@ -750,9 +750,6 @@
    "interval_timeout": 1,
    "limit": 4
   },
-  "lu_machinery/bakeoff/score_b1_writer_output.py": {
-   "limit": 3
-  },
   "lu_machinery/ci/audit_dependencies.py": {
    "host_port": 2,
    "interval_timeout": 6,
@@ -822,7 +819,7 @@
   },
   "lu_machinery/ci/frontend_change_scope.py": {
    "interval_timeout": 2,
-   "limit": 2
+   "limit": 1
   },
   "lu_machinery/ci/gate.py": {
    "interval_timeout": 4,
@@ -1395,7 +1392,7 @@
   },
   "lu_machinery/fleet_comms/routing_reservations.py": {
    "interval_timeout": 3,
-   "limit": 11
+   "limit": 7
   },
   "lu_machinery/fleet_comms/seat_wait.py": {
    "interval_timeout": 5,
@@ -1423,9 +1420,8 @@
    "interval_timeout": 1
   },
   "lu_machinery/guardrails/delegate_ownership.py": {
-   "interval_timeout": 5,
-   "limit": 9,
-   "recipient_channel": 1
+   "interval_timeout": 4,
+   "limit": 9
   },
   "lu_machinery/guardrails/primary_dirt_audit.py": {
    "interval_timeout": 4,
@@ -2205,7 +2201,7 @@
   "lu_machinery/review/isolation.py": {
    "host_port": 1,
    "interval_timeout": 17,
-   "limit": 12,
+   "limit": 11,
    "model_id": 1,
    "path": 18
   },
