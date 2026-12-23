@@ -267,8 +267,8 @@ def route_template(scope: Mapping[str, Any]) -> str:
     """Return the matched route template, never the request path or query.
 
     ``scope["route"]`` is the route as declared on its own router. For an
-    included router that path is only the suffix, so ``/api/delegate/tasks/{task_id}``
-    and ``/api/coordination/tasks/{task_id}`` would share ``/tasks/{task_id}``.
+    included router that path is only the suffix: ``/api/delegate/tasks/{task_id}``
+    would read ``/tasks/{task_id}``.
     FastAPI stores this match's prefixed template on
     ``scope["fastapi"]["effective_route_context"]``. That object is the match,
     not the first mount of the route: ``/artifacts`` and ``/files`` include the

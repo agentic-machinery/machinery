@@ -1,6 +1,5 @@
 """API state must not follow a separately selected product snapshot (#100 R15)."""
 
-import asyncio
 import importlib
 import json
 import re
@@ -12,7 +11,6 @@ import pytest
 
 from lu_machinery.api import (
     config,
-    coordination_router,
     monitor_context,
     occupancy_local,
     rollover_router,
@@ -80,23 +78,9 @@ def test_context_keeps_state_stores_out_of_product_and_refreshes_anchor(roots, t
     assert fixture.roots.logs_dir == tmp_path / "fixture/logs"
 
 
-def test_ledger_reads_and_timing_database_writes_use_state(roots):
+def test_timing_database_writes_use_state(roots):
     product, state = roots
-    for root, task_id in ((state, "state-task"), (product, "product-decoy")):
-        directory = root / "batch_state/agent-ledger/tasks"
-        directory.mkdir(parents=True)
-        (directory / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": "running"}))
-    from fastapi import HTTPException, Request
-
-    request = Request({
-        "type": "http", "server": ("127.0.0.1", 8765), "client": ("127.0.0.1", 50000),
-        "scheme": "http", "headers": [(b"host", b"127.0.0.1:8765")],
-    })
     ctx = monitor_context.production_context()
-    assert asyncio.run(coordination_router.coordination_task("state-task", request, ctx))["task_id"] == "state-task"
-    with pytest.raises(HTTPException) as caught:
-        asyncio.run(coordination_router.coordination_task("product-decoy", request, ctx))
-    assert caught.value.status_code == 404
     assert telemetry_router._tool_timings_path(ctx) == state / "data/telemetry/tool_timings.db"
     telemetry_router._init_db(ctx)
     assert (state / "data/telemetry/tool_timings.db").is_file()
