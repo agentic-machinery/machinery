@@ -336,6 +336,7 @@ tests/ci/test_check_large_files.py
 tests/ci/test_ci_cache_hygiene.py
 tests/ci/test_ci_slot_inventory.py
 tests/ci/test_ci_timings.py
+tests/ci/test_cloud_test_run.py
 tests/ci/test_component_shadow.py
 tests/ci/test_coverage_diff.py
 tests/ci/test_coverage_ref.py

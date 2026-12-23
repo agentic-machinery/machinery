@@ -16,11 +16,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime import codex_accounts
+from lu_machinery.common.task_scratch import TaskScratchError
 from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, queue, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
@@ -155,6 +157,7 @@ class Hands(placement.InProcessHands):
         self.cannot_run = None
         self.asked = []
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
+        self.commits = True  # whether that write run ends with commits of its own to bundle
 
     def hello(self):
         self.hello_calls += 1
@@ -317,6 +320,8 @@ class Hands(placement.InProcessHands):
             if self.artifacts:
                 expected.add(placement.ARTIFACT_MANIFEST)
                 expected.update(f"artifact-{i}" for i in range(len(self.artifacts)))
+            if not self.commits:
+                expected.remove(placement.COMMITS_BLOB)
             assert files.keys() == expected | {placement.AUDIT_BLOB}
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, exit_status)
@@ -1240,6 +1245,92 @@ def test_a_private_repository_write_places_on_a_peer(world, local_origin, monkey
     assert code == 0 and json.loads(output.out)["server"] == PEER, output.err
 
 
+HOOK = b"#!/bin/sh\nexit 0\n"
+GATE = {"pre-push": store.digest(HOOK)}
+
+
+def declare_push_gate(world, gates):
+    config = world.enable(("codex:workspace-write",), weight="normal")
+    config.write_text(json.dumps({**json.loads(config.read_text()), "push_gates": gates}))
+
+
+def install_hook(directory, body=HOOK, mode=0o755):
+    directory.mkdir(exist_ok=True)
+    (directory / "pre-push").write_bytes(body)
+    (directory / "pre-push").chmod(mode)
+
+
+@pytest.mark.parametrize(("state", "reason"), [
+    ("installed", None), ("missing", "push_gate_missing: pre-push"), ("changed", "push_gate_differs: pre-push"),
+    ("not-executable", "push_gate_not_executable: pre-push"), ("directory", "push_gate_unreadable: pre-push"),
+    ("redirected", "push_gate_missing: pre-push"), ("undeclared", "push_gate_undeclared"),
+])
+def test_a_write_starts_on_main_only_with_its_declared_push_gate(world, local_origin, state, reason):
+    """Defect class: a write worker starts where its pushes would skip the repository's secret scan (#2883)."""
+    declare_push_gate(world, {} if state == "undeclared" else {"machinery": GATE})
+    hooks = world.repo / ".git/hooks"
+    if state == "directory":
+        (hooks / "pre-push").mkdir(parents=True)
+    elif state != "missing":
+        install_hook(hooks, b"#!/bin/sh\n" if state == "changed" else HOOK, 0o644 if state == "not-executable" else 0o755)
+    if state == "redirected":
+        run_git(world.repo, "config", "core.hooksPath", str(world.repo / "elsewhere"))
+    write = ("--mode", "workspace-write", "--base", "origin/main", "--server", "main")
+    code, output = world.dispatch(*write, "--dry-run")
+    assert (code, reason or "") == (2 if reason else 0, reason or "") and (reason or "") in output.err, output.err
+    if reason:
+        assert world.dispatch(*write)[0] == 2
+        [record] = [json.loads(path.read_text()) for path in store.record_path(TASK).parent.glob("*.json")]
+        assert (record["requested_task_id"], record["refusal_reason"], record["never_started_reason"]) == (
+            TASK, "push_gate", "boundary_refusal")
+    assert world.dispatch("--server", "main", "--dry-run", task="reader")[0] == 0  # a read-only task never pushes
+
+
+@pytest.mark.parametrize(("hooks_path", "installed", "reason"), [
+    (None, ".git/hooks", None), (".githooks", "commit", None), ("ABSOLUTE", ".githooks", None),
+    (".githooks", ".githooks", "push_gate_missing: pre-push"), (".git/hooks", ".git/hooks", "push_gate_missing: pre-push"),
+    ("./.git/hooks", ".git/hooks", "push_gate_missing: pre-push"), ("", ".git/hooks", "push_gate_missing: hooks path"),
+])
+def test_the_push_gate_check_agrees_with_what_git_runs(world, tmp_path, hooks_path, installed, reason):
+    """Defect class: the check looks at a hook that a push from the new worktree does not run, or blocks a repository
+    whose correct gate is not the usual one (#2883). A real push from a real worktree decides."""
+    repo, tracked = world.repo, installed == "commit"
+    body = f"#!/bin/sh\ntouch {tmp_path}/ran\n".encode()
+    gate = {"pre-push": store.digest(body)}
+    directory = repo / (".githooks" if tracked else installed)
+    install_hook(directory, body)
+    if tracked:
+        run_git(repo, "add", ".githooks")
+        run_git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qnm", "Add hook")
+        install_hook(directory, b"changed after the commit")
+    if hooks_path is not None:
+        run_git(repo, "config", "core.hooksPath", str(directory) if hooks_path == "ABSOLUTE" else hooks_path)
+    start = run_git(repo, "rev-parse", "HEAD").strip()
+    assert git.push_gate_refusal(repo, gate, start) == reason
+
+    worktree, remote = tmp_path / "worktree", tmp_path / "remote.git"
+    run_git(tmp_path, "init", "-q", "--bare", str(remote))
+    run_git(repo, "worktree", "add", "-q", "--detach", str(worktree), start)
+    subprocess.run([git.GIT_BINARY, "-C", str(worktree), "push", "-q", str(remote), "HEAD:refs/heads/x"], check=True)
+    assert (tmp_path / "ran").exists() is (reason is None)
+    assert (git.push_gate_refusal(worktree, gate) is None) is (reason is None)  # the same answer for that worktree
+
+
+def test_a_repository_that_declares_no_hook_starts_without_one(world):
+    """Defect class: a repository with a genuinely different gate is held to the usual one (#2883)."""
+    assert git.push_gate_refusal(world.repo, {}, "HEAD") is None
+    assert git.push_gate_refusal(world.repo / "gone", GATE, "HEAD") == "push_gate_unreadable: hooks path"
+
+
+@pytest.mark.parametrize("gates", [None, [], {"machinery": None}, {"machinery": {"pre-push": "short"}},
+                                   {"machinery": {"../pre-push": "0" * 64}}])
+def test_a_malformed_push_gate_setting_refuses_instead_of_checking_nothing(world, gates):
+    """Defect class: a typing error in the settings switches the push gate check off (#2883)."""
+    declare_push_gate(world, gates)
+    code, output = world.dispatch("--dry-run")
+    assert code == 2 and "placement_settings_invalid" in output.err
+
+
 @pytest.mark.parametrize(("repositories", "missing"), [([], "repository_missing"), (None, "repositories_unreported"),
                                                        (["https://example.invalid/other.git"], "repository_missing")])
 def test_a_peer_without_a_checkout_of_the_repository_is_never_chosen(world, monkeypatch, repositories, missing):
@@ -1705,19 +1796,24 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "advanced_ambiguous", "advanced_merge_edit", "advanced_wrong_default",
                                   "advanced_unregistered", "advanced_wrong_merge", "advanced_live_merge",
                                   "stacked_unpublished", "stacked_live", "stacked_retargeted", "fast_forward_outside",
-                                  "opsec_refused", "artifact_directory_refused", "report_missing"])
+                                  "opsec_refused", "artifact_directory_refused", "report_missing",
+                                  "merged_then_new_main", "unmerged_on_new_main", "merged_then_start",
+                                  "advanced_scratch_lost"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
     the run's current grants), and never overwrite or recreate other work. A worker that published its tip itself
     (its branch, or its merged pull request after the branch was deleted) gets no second push from main.
     Main advancing after dispatch must neither count as outside work nor hide edits already merged into main.
-    A reply without its changes line lands like any other: refusing it threw the run's finished commits away."""
+    A reply without its changes line lands like any other: refusing it threw the run's finished commits away.
+    A worker whose pull request merged and who then moved to new main, or back to its start, has nothing left to land: it is done with the
+    merge SHA, while the same tip without a merged pull request of the task stays refused."""
     remote = local_origin
     merged = case in {"worker_merged", "advanced_squash", "advanced_merge", "advanced_merged_outside",
                       "advanced_wrong_head", "advanced_wrong_base", "advanced_missing_pr", "advanced_lookup_error",
                       "advanced_stale_pr", "advanced_wrong_merge", "advanced_live_merge",
-                      "stacked_retargeted", "fast_forward_outside"}
+                      "stacked_retargeted", "fast_forward_outside", "merged_then_new_main", "unmerged_on_new_main",
+                      "merged_then_start"}
     identity = ("-c", "user.name=Other", "-c", "user.email=other@example.invalid")
     # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
     # this test reads no host binding and restores whatever the process had.
@@ -1796,6 +1892,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 run_git(cwd, *identity, "commit", "-qm", "Merge upstream")
             else:
                 run_git(cwd, "merge", "--ff-only", "main")
+            if case == "advanced_scratch_lost":  # nothing was pushed: the refusal stays typed, never unknown
+                monkeypatch.setattr(git, "remote_default", Mock(side_effect=TaskScratchError("no scratch")))
             if case == "advanced_missing_main":
                 run_git(remote, "update-ref", "-d", "refs/heads/main")
             if case == "advanced_wrong_default":
@@ -1829,7 +1927,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
             if merged:  # GitHub keeps the PR head even when closeout deletes the branch.
                 tip = published[0][1]
-                parents = [] if case in {"worker_merged", "advanced_squash", "stacked_retargeted"} else ["-p", tip]
+                parents = [] if case in {"worker_merged", "advanced_squash", "stacked_retargeted", "merged_then_new_main",
+                                         "unmerged_on_new_main"} else ["-p", tip]
                 commit = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", *parents, "-m", "Land")
                 run_git(remote, "update-ref", "refs/heads/main", tip if case == "fast_forward_outside" else commit)
                 if case == "stacked_retargeted":
@@ -1837,12 +1936,18 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 run_git(remote, "update-ref", "refs/pull/8/head", tip)
                 if case != "advanced_live_merge":
                     run_git(remote, "update-ref", "-d", f"refs/heads/{branch}")
+                if case.endswith("_new_main"):
+                    run_git(cwd, "fetch", "-q", str(remote), "main")
+                    run_git(cwd, "reset", "-q", "--hard", "FETCH_HEAD")
+                if case == "merged_then_start":
+                    run_git(cwd, "reset", "-q", "--hard", start)
         Path(argv[1]).write_text('Placed write complete.' + (
             "" if case == "report_missing" else '\nchanges: {"files":["placed.txt"],"outside":[]}'))
         stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
         return SimpleNamespace(returncode=0)
 
     world.hands.write = provider
+    world.hands.commits = case != "merged_then_start"
     published = []
     if merged:
         slug = "agentic-machinery/machinery"
@@ -1855,6 +1960,9 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 raise ValueError("unavailable")
             if case == "advanced_missing_pr":
                 return "[[]]"
+            if case == "unmerged_on_new_main" and args[:3] == ("pr", "view", "8"):
+                return json.dumps(dict(state="CLOSED", baseRefName="main", headRefOid=tip, headRefName=branch,
+                                       mergedAt=None, mergeCommit=None, isCrossRepository=False))
             base = "other" if case == "advanced_wrong_base" else "main"
             head = start if case == "advanced_wrong_head" else tip
             commit = "f" * 40 if case == "advanced_wrong_merge" else run_git(remote, "rev-parse", "main")
@@ -1862,6 +1970,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             if missing_commit:
                 assert args[-1] == f"repos/{slug}/commits/{tip}/pulls"
                 return "[[]]"
+            if args[-1].startswith(f"repos/{slug}/pulls/8/commits"):
+                return json.dumps([[{"commit": {"message": run_git(remote, "log", "-1", "--format=%B", head)}}]])
             if args[:3] == ("pr", "view", "8"):
                 return json.dumps(dict(state="MERGED", baseRefName=base, headRefOid=head, headRefName=branch,
                                        mergedAt=when, mergeCommit={"oid": commit}, isCrossRepository=False))
@@ -1967,6 +2077,18 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             assert record["delivery_pr"] == "agentic-machinery/machinery#8"
             assert record["delivery_merge_sha"] == run_git(remote, "rev-parse", "main")
             assert run_git(remote, "rev-parse", "main^{tree}") == run_git(remote, "rev-parse", tip + "^{tree}")
+        return
+    if case.endswith("_new_main") or case == "merged_then_start":
+        assert not gated and not pushes and not advertised
+        assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
+        if case == "unmerged_on_new_main":
+            assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:publication_unverifiable")
+            assert "delivery_merge_sha" not in record
+            return
+        assert (record["status"], record["error"]) == ("done", None)
+        assert record["delivery_merge_sha"] == run_git(remote, "rev-parse", "main")
+        assert Path(record["result_file"]).read_text() == "Placed write complete."
+        assert record["change_audit"]["actual"]["files"] == ["placed.txt"] and not record["change_audit"]["unreported"]
         return
     landed = case in {"lands", "granted_during_run", "cancel_during_landing", "advanced_unpublished", "stacked_unpublished",
                       "report_missing"}

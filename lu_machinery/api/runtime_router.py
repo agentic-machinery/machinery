@@ -762,6 +762,21 @@ _ROUTING_METER_DEFERS = {
     "cap": "the pool's write-worker cap was reached",
     "cadence": "another write had just started on this pool (launches are spaced out)",
 }
+# Admission's own names for the limits a start hit (``AdmissionDecision.limits_hit``).
+_ROUTING_LIMITS = {
+    "disk": "the disk is too full",
+    "host_memory": "host memory is below the floor",
+    "host_reading": "a host reading was missing",
+    "load": "host CPU load is above the limit",
+    "memory_pressure": "the host is short of memory (kernel pressure)",
+    "orchestrator_turns": "the host's orchestrator cap was reached",
+    "release_hold": "a release holds new starts",
+    "release_pause": "a release pause is active",
+    "subscription": "the pool's allowance check refused it",
+    "test_slots": "too many runs are waiting for test slots",
+    "worker_memory_pool": "the shared worker memory pool is full",
+    "write_workers": "the host's write-worker cap was reached",
+}
 _ROUTING_CLAUDE_ACCOUNT_SOURCES = {
     "explicit": "helper",
     "config-override": "config_override",
@@ -806,63 +821,40 @@ def _routing_meter(
     return meter if meter in _ROUTING_POOL_LABELS else None
 
 
-def _routing_admission_check(record: Mapping[str, Any]) -> dict[str, list[str]]:
-    """Plain reasons for an admission snapshot (``AdmissionDecision.to_record`` shape), from its typed fields.
+def _routing_failed_checks(record: Mapping[str, Any]) -> str:
+    """The checks admission recorded as failed (``limits_hit``), in fixed words.
 
-    ``failing`` lists the checks that refused; ``unmeasured`` the checks with no
-    reading. Admission's free-text ``failures`` are never copied: a failure no typed
-    field explains is reported as "another admission check".
+    The numbers in the record are rounded, so comparing them here could contradict the decision. Admission's
+    free-text ``failures`` are never copied: a failure no typed field names is "another admission check".
     """
     failing: list[str] = []
-    unmeasured: list[str] = []
-
-    def above(value: object, limit: object) -> bool | None:
-        number, bound = _routing_number(value), _routing_number(limit)
-        return None if number is None or bound is None else number > bound
-
-    defer = record.get("meter_defer")
-    meter = record.get("meter")
+    defer, meter = record.get("meter_defer"), record.get("meter")
+    words = dict(_ROUTING_LIMITS)
     if isinstance(defer, str) and defer in _ROUTING_METER_DEFERS:
         pool = _ROUTING_POOL_LABELS.get(meter) if isinstance(meter, str) else None
-        failing.append(f"{pool + ': ' if pool else ''}{_ROUTING_METER_DEFERS[defer]}")
-    live, cap = _routing_number(record.get("live_write_workers")), _routing_number(record.get("max_live_write_workers"))
-    if live is not None and cap is not None and live >= cap:
-        failing.append("the host's write-worker cap was reached")
-    if record.get("orchestrator_cap_refused") is True:
-        failing.append("the host's orchestrator cap was reached")
-    memory = above(record.get("min_mem_available_gib"), record.get("mem_available_gib"))
-    if memory is None:
-        unmeasured.append("memory")
-    elif memory:
-        failing.append("host memory is below the floor")
-    load = above(record.get("load_per_cpu"), record.get("max_load_per_cpu"))
-    if load is None:
-        unmeasured.append("CPU load")
-    elif load:
-        failing.append("host CPU load is above the limit")
-    if record.get("pool_check_skipped") is not None:
-        unmeasured.append("shared worker memory pool")
-    else:
-        # Committed memory (#2107) counts the reserves live workers have not used yet; older records lack it.
-        committed = "pool_committed_gib" if record.get("pool_committed_gib") is not None else "pool_nonreclaimable_gib"
-        used = [_routing_number(record.get(key)) for key in (committed, "worker_mem_reserve_gib")]
-        limit = _routing_number(record.get("pool_limit_gib"))
-        if None in used or limit is None:
-            unmeasured.append("shared worker memory pool")
-        elif sum(used) > limit:  # type: ignore[arg-type]
-            failing.append("the shared worker memory pool is full")
-    queue = above(record.get("test_slot_queue_depth"), record.get("max_test_slot_queue"))
-    if record.get("test_slot_queue_skipped") is not None or queue is None:
-        unmeasured.append("test-slot queue")
-    elif queue:
-        failing.append("too many runs are waiting for test slots")
-    if record.get("disk_refused") is True:
-        failing.append("the disk is too full")
-    elif record.get("disk_check_skipped") is not None or _routing_number(record.get("disk_used_percent")) is None:
-        unmeasured.append("disk")
+        words["subscription"] = f"{pool + ': ' if pool else ''}{_ROUTING_METER_DEFERS[defer]}"
+        failing.append(words["subscription"])
+    if record.get("load_defer") == dispatch_admission.LoadDefer.UNAVAILABLE:
+        words["host_reading"] = "host CPU load could not be read"
+        failing.append(words["host_reading"])
+    elif record.get("load_defer") == dispatch_admission.LoadDefer.ABOVE_LIMIT:
+        failing.append(words["load"])
+    hit = record.get("limits_hit")
+    failing.extend(words.get(str(name), "another admission check") for name in (hit if isinstance(hit, list) else []))
     if record.get("admitted") is False and not failing:
         failing.append("another admission check")
-    return {"failing": failing, "unmeasured": unmeasured}
+    load = _routing_load_passed(record)
+    return "; ".join(dict.fromkeys(failing)) + (f" ({load})" if failing and load else "")
+
+
+def _routing_load_passed(record: Mapping[str, Any]) -> str | None:
+    """What admission made of a CPU load that stopped nothing; None when it did, or this host's was not judged."""
+    hit = record.get("limits_hit")
+    if not isinstance(hit, list) or "load" in hit or record.get("load_defer") or record.get("proc_available") is None:
+        return None
+    if _routing_number(record.get("load_per_cpu")) is None:
+        return "host CPU load could not be read, which does not stop a writer"
+    return "host CPU load was within the limit"
 
 
 def _routing_account_by(record: Mapping[str, Any], pool: str | None) -> str | None:
@@ -942,13 +934,13 @@ def _routing_refusal(record: Mapping[str, Any]) -> tuple[str | None, bool]:
 def _routing_admission(record: Mapping[str, Any], *, write: bool, refusal: str | None) -> dict[str, Any]:
     """The admission outcome a record proves, in fixed words; missing or contradictory evidence is unknown."""
     snapshot = record.get("admission")
-    check = _routing_admission_check(snapshot) if isinstance(snapshot, Mapping) else None
+    failing = _routing_failed_checks(snapshot) if isinstance(snapshot, Mapping) else ""
     if refusal == _ROUTING_REFUSAL_UNKNOWN:
         return {"state": "unknown", "reason": "its refusal marker contradicts the record"}
     if refusal is not None:
         state, reason = _ROUTING_START_REFUSALS[refusal]
-        if check and check["failing"] and state == "deferred":
-            reason = f"{reason}: {'; '.join(check['failing'])}"
+        if failing and state == "deferred":
+            reason = f"{reason}: {failing}"
         return {"state": state, "reason": reason}
     if not write and not isinstance(snapshot, Mapping):
         # Read-only work is pool-checked since #2107; an older record without a snapshot was never checked.
@@ -956,9 +948,8 @@ def _routing_admission(record: Mapping[str, Any], *, write: bool, refusal: str |
     if not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("admitted"), bool):
         return {"state": "unknown", "reason": "no admission record"}
     if snapshot["admitted"]:
-        return {"state": "admitted", "reason": None}
+        return {"state": "admitted", "reason": _routing_load_passed(snapshot)}
     if snapshot.get("forced") is True:
-        failing = "; ".join(check["failing"]) if check else ""
         return {"state": "forced", "reason": f"started by an admission override{': ' + failing if failing else ''}"}
     return {"state": "unknown", "reason": "started although its admission record did not admit it"}
 

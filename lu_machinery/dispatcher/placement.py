@@ -81,6 +81,7 @@ DELIVERY_BLOB = "final-delivery"
 ARTIFACT_MANIFEST = "artifact-manifest"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
+_HOOK = re.compile(r"[a-z][a-z-]{0,31}")
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
@@ -415,6 +416,9 @@ class PlacementConfiguration:
     classes: Mapping[str, ClassReserve] = field(default_factory=dict)
     settings_file: str | None = None
     missing_default: str | None = None
+    # Per fleet repository key, the Git hooks a push there must run: hook name -> SHA-256 of its file. Without the
+    # setting (``None``) no write task is checked; with it, a repository that has no entry is refused (#2883).
+    push_gates: Mapping[str, Mapping[str, str]] | None = None
 
     @classmethod
     def load(cls, location: str | None = None) -> PlacementConfiguration:
@@ -460,6 +464,16 @@ class PlacementConfiguration:
 
     @classmethod
     def parse(cls, raw: object) -> PlacementConfiguration:
+        push_gates = None
+        if isinstance(raw, dict) and "push_gates" in raw:
+            raw = dict(raw)
+            push_gates = raw.pop("push_gates")
+            if not isinstance(push_gates, dict) or not all(
+                    isinstance(gate, dict) and all(
+                        _HOOK.fullmatch(hook) and isinstance(digest, str) and _SHA256.fullmatch(digest)
+                        for hook, digest in gate.items())
+                    for gate in push_gates.values()):
+                raise PlacementError("placement_settings_invalid", "push_gates maps a repository to hook digests")
         row = _fields(raw, "settings protocol_version wheel_sha256 bind_address private_network_subnet_cidr servers classes")
         settings = PlacementSettings.from_mapping(row["settings"])
         if (not _number(row["protocol_version"], minimum=1, integer=True)
@@ -492,7 +506,7 @@ class PlacementConfiguration:
             if name == MAIN or not _ID.fullmatch(name):
                 raise PlacementError("placement_settings_invalid", "invalid peer server name")
             servers[name] = ServerEntry.parse(entry, classes, network)
-        return cls(**{**row, "settings": settings, "servers": servers, "classes": classes})
+        return cls(**{**row, "settings": settings, "servers": servers, "classes": classes, "push_gates": push_gates})
 
     def hands(self, server: str) -> HelloHands:
         from lu_machinery.dispatcher.hands_ssh import SshHands

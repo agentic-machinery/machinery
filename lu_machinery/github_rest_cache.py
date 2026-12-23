@@ -520,6 +520,25 @@ def _workflow_names_by_suite(
     return names
 
 
+def _without_details(
+    raw: dict[str, Any], *, comments: list[dict[str, Any]] | None = None, comments_complete: bool = False,
+) -> dict[str, Any]:
+    """A listed pull whose details were not read: known membership, unknown checks, reviews and merge state."""
+    projected = project_pull_request(
+        raw,
+        pull=None,
+        check_runs=[],
+        statuses=[],
+        reviews=[],
+        comments=comments,
+        reviews_complete=False,
+        checks_complete=False,
+        comments_complete=comments_complete,
+    )
+    projected["detailReadComplete"] = False
+    return projected
+
+
 def _detail_one(
     cache: GitHubRestCache,
     repo: str,
@@ -528,12 +547,27 @@ def _detail_one(
     deadline: float,
     timeout: float,
     include_comments: bool,
+    detail_if: Callable[[dict[str, Any]], bool] | None,
 ) -> dict[str, Any]:
     number = raw.get("number")
     head = raw.get("head") if isinstance(raw.get("head"), dict) else {}
     sha = head.get("sha")
     if not isinstance(number, int) or isinstance(number, bool) or not isinstance(sha, str) or not sha:
         raise GitHubRestError("open pull request is missing number or head sha")
+    comments: list[dict[str, Any]] | None = None
+    comments_complete = True
+    if include_comments:
+        comments, comments_complete = _list_body(
+            cache,
+            f"repos/{repo}/issues/{number}/comments?per_page=100",
+            deadline=deadline,
+            timeout=timeout,
+        )
+    comments_complete = comments_complete and not any(r.get("_github_stale") for r in comments or [])
+    if detail_if is not None:
+        listed = _without_details(raw, comments=comments, comments_complete=comments_complete)
+        if not detail_if(listed):
+            return listed
     pull = cache.get_json(f"repos/{repo}/pulls/{number}", timeout=_time_left(deadline, timeout))
     if pull.status not in {200, 304} or not isinstance(pull.body, dict):
         raise GitHubRestError(f"pull request {number} detail unavailable", status=pull.status)
@@ -560,16 +594,6 @@ def _detail_one(
         timeout=timeout,
     )
     reviews_complete = reviews_complete and not any(r.get("_github_stale") for r in reviews)
-    comments: list[dict[str, Any]] | None = None
-    comments_complete = True
-    if include_comments:
-        comments, comments_complete = _list_body(
-            cache,
-            f"repos/{repo}/issues/{number}/comments?per_page=100",
-            deadline=deadline,
-            timeout=timeout,
-        )
-    comments_complete = comments_complete and not any(r.get("_github_stale") for r in comments or [])
     projected = project_pull_request(
         raw,
         pull=pull.body,
@@ -600,8 +624,12 @@ def list_open_prs(
     timeout: float,
     cache: GitHubRestCache | None = None,
     include_comments: bool = False,
+    detail_if: Callable[[dict[str, Any]], bool] | None = None,
 ) -> RestPage:
     """Open pulls. Check runs, reviews, and mergeability are one conditional read per open PR.
+
+    ``detail_if`` sees each pull with its listed fields and comments. When it refuses one, the
+    other five reads for that pull are skipped and its details stay unknown.
 
     ``truncated`` is set when the pull list itself stopped early. An incomplete
     check or review list on one pull is unknown on that pull, not a silent
@@ -618,25 +646,9 @@ def list_open_prs(
     workers = max(1, min(_DETAIL_WORKERS, len(raw)))
     rate_limited = threading.Event()
 
-    def _incomplete(item: dict[str, Any]) -> dict[str, Any]:
-        # List membership is known even when this pull's details are not.
-        projected = project_pull_request(
-            item,
-            pull=None,
-            check_runs=[],
-            statuses=[],
-            reviews=[],
-            comments=None,
-            reviews_complete=False,
-            checks_complete=False,
-            comments_complete=False,
-        )
-        projected["detailReadComplete"] = False
-        return projected
-
     def _one(item: dict[str, Any]) -> dict[str, Any]:
         if rate_limited.is_set():
-            return _incomplete(item)
+            return _without_details(item)
         try:
             return _detail_one(
                 store,
@@ -645,12 +657,13 @@ def list_open_prs(
                 deadline=deadline,
                 timeout=timeout,
                 include_comments=include_comments,
+                detail_if=detail_if,
             )
         except GitHubRestRateLimited:
             rate_limited.set()
-            return _incomplete(item)
+            return _without_details(item)
         except (GitHubRestError, GitHubRestTimeout):
-            return _incomplete(item)
+            return _without_details(item)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         rows = list(pool.map(_one, raw))
