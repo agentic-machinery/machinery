@@ -6,10 +6,6 @@ import os
 from typing import Any
 
 from lu_machinery.api import config
-from lu_machinery.api.observer_presence import (
-    MAC_OPERATOR_HOST_ID,
-    fresh_notebook_presence_for_session,
-)
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.lib.session_record import SessionRecordError, validate_session_id
 
@@ -141,26 +137,6 @@ def _unavailable_session_payload(reason: str) -> dict[str, Any]:
     }
 
 
-def _notebook_presence_payload(session_id: str) -> dict[str, Any] | None:
-    match = fresh_notebook_presence_for_session(session_id)
-    if match is None:
-        return None
-    row, age = match
-    if row.host_id != MAC_OPERATOR_HOST_ID or row.ctx_tokens is None:
-        return None
-    payload: dict[str, Any] = {
-        "ctx": row.ctx_tokens,
-        "prev_ctx": None,
-        "turn": None,
-        "caller_match": True,
-        "source": "notebook-presence",
-        "age_s": round(age, 2),
-    }
-    if row.window_tokens is not None:
-        payload["window"] = row.window_tokens
-    return payload
-
-
 def build_telemetry_payload(
     session_id: str | None = None,
     *,
@@ -187,13 +163,7 @@ def build_telemetry_payload(
                     "transcript": telemetry.transcript_path.name,
                 }
         except SessionRecordError:
-            fallback = _notebook_presence_payload(session_id)
-            if fallback is not None:
-                return fallback
             return _unavailable_session_payload("session-record-error")
-        fallback = _notebook_presence_payload(session_id)
-        if fallback is not None:
-            return fallback
         if (codex := codex_session_occupancy(session_id)) is not None and codex[1].reason is not None:
             # The session exists, but its current size is stale, ambiguous or unmeasured: say which.
             return _unavailable_session_payload(f"context-{codex[1].reason.replace('_', '-')}")

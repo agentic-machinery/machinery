@@ -1630,20 +1630,6 @@
       "occurrence": 0
     },
     {
-      "path": "lu_machinery/api/observer_presence.py",
-      "code": "BLE001",
-      "scope": "_allowed_host_ids",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/observer_presence.py",
-      "code": "S110",
-      "scope": "_allowed_host_ids",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/api/occupancy.py",
       "code": "BLE001",
       "scope": "_in_process_api_host_load",
@@ -1670,13 +1656,6 @@
       "scope": "_is_foundry_occupant",
       "line_fingerprint": "3537363d822a26e05113d057124500b09c5c5172c263f28a9f57be766b4f162e",
       "occurrence": 1
-    },
-    {
-      "path": "lu_machinery/api/occupancy.py",
-      "code": "PLW2901",
-      "scope": "_bind_observer_sessions",
-      "line_fingerprint": "76c74e7fbe50b8c2c9cb6158e9c1e4a851f780fc040493ebb0daab751b91b1eb",
-      "occurrence": 0
     },
     {
       "path": "lu_machinery/api/occupancy_local.py",

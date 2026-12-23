@@ -18,9 +18,8 @@ from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx, resolve_context
-from lu_machinery.api.observer_presence import _direct_loopback_peer
 from lu_machinery.api.occupancy_sanitize import opaque_host_id, safe_field
-from lu_machinery.api.runtime_router import local_body_read_refusal_response
+from lu_machinery.api.runtime_router import _direct_loopback_peer, local_body_read_refusal_response
 from lu_machinery.api.state_helpers import cache_get_or_compute_async, cache_retain, ctx_scoped_ttl_key
 from lu_machinery.orchestration import issue_stream_audit as audit
 from lu_machinery.orchestration.fleet_repos import ascii_repo_slug

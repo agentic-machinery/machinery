@@ -285,8 +285,6 @@ tests/api/test_monitor_client_failover.py
 tests/api/test_monitor_ctx_store_isolation.py
 tests/api/test_monitor_read_cost.py
 tests/api/test_monitor_speed_usefulness.py
-tests/api/test_notebook_presence.py
-tests/api/test_observer_presence.py
 tests/api/test_occupancy_local.py
 tests/api/test_orient_ctx_isolation.py
 tests/api/test_orient_idle_prs.py

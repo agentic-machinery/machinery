@@ -40,6 +40,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from lu_machinery.api import panel_values
 from lu_machinery.api.monitor_context import MonitorContext
+from lu_machinery.api.telemetry import response as telemetry_response
 from lu_machinery.common import json_depth
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.orchestration.fleet_repos import (
@@ -82,7 +83,6 @@ VALID_COLLECTOR_MODES: frozenset[str] = frozenset({"embedded", "external", "off"
 STORE_DIR_NAME = "monitor-snapshots"
 STORE_DB_NAME = "snapshots.sqlite3"
 PUSHED_REPORTS_FILE = "pushed-reports.json"
-PUSHED_PRESENCE_FILE = "pushed-presence.json"
 
 # v3 invalidates pre-upgrade snapshots written before the two-field public coordinator roster and detail snapshot.
 SNAPSHOT_SCHEMA_VERSION = 3
@@ -910,84 +910,6 @@ def load_pushed_reports(
                 collected_at=collected_at,
                 workers_status=str(item.get("workers_status") or "unreported"),
             )
-        except (KeyError, TypeError, ValueError):
-            continue
-    store.clear()
-    store.update(fresh)
-
-
-def mirror_pushed_presence(ctx: MonitorContext, store: Mapping[tuple[str, str, str], Any] | None) -> None:
-    """Persist live pushed observer heartbeats for the collector process when in snapshot mode."""
-    if store is None or not is_snapshot_serve_mode(ctx):
-        return
-    now_mono = time.monotonic()
-    now_epoch = time.time()
-    rows: list[dict[str, Any]] = []
-    for row in list(store.values()):
-        remaining = row.expires_at_mono - now_mono
-        if remaining <= 0:
-            continue
-        rows.append({
-            "agent": row.agent,
-            "kind": row.kind,
-            "task_id": row.task_id,
-            "epic": row.epic,
-            "status": row.status,
-            "summary": row.summary,
-            "host_id": row.host_id,
-            "instance_id": row.instance_id,
-            "ctx_tokens": row.ctx_tokens,
-            "window_tokens": row.window_tokens,
-            "updated_at": row.updated_at,
-            "updated_at_epoch": now_epoch - max(0.0, now_mono - row.updated_at_mono),
-            "expires_at_epoch": now_epoch + remaining,
-        })
-    _atomic_write_json(snapshot_dir(ctx) / PUSHED_PRESENCE_FILE, {"rows": rows})
-
-
-def load_pushed_presence(
-    ctx: MonitorContext,
-    store: dict[tuple[str, str, str], Any] | None,
-    *,
-    presence_cls: Callable[..., Any],
-) -> None:
-    """Load non-expired observer heartbeats mirrored by the serving process."""
-    if store is None:
-        return
-    path = snapshot_dir(ctx) / PUSHED_PRESENCE_FILE
-    try:
-        raw = json_depth.loads(path.read_bytes().decode("utf-8"), max_depth=64)
-    except (OSError, ValueError, RecursionError):
-        return
-    if not isinstance(raw, dict) or not isinstance(raw.get("rows"), list):
-        return
-    now_mono = time.monotonic()
-    now_epoch = time.time()
-    fresh: dict[tuple[str, str, str], Any] = {}
-    for item in raw["rows"]:
-        if not isinstance(item, dict):
-            continue
-        try:
-            expires_epoch = float(item["expires_at_epoch"])
-            if expires_epoch <= now_epoch:
-                continue
-            updated_epoch = float(item["updated_at_epoch"])
-            row = presence_cls(
-                agent=str(item["agent"]),
-                kind=str(item["kind"]),
-                task_id=item.get("task_id"),
-                epic=item.get("epic"),
-                status=str(item["status"]),
-                summary=item.get("summary"),
-                host_id=str(item["host_id"]),
-                instance_id=item.get("instance_id"),
-                ctx_tokens=item.get("ctx_tokens"),
-                window_tokens=item.get("window_tokens"),
-                updated_at=str(item["updated_at"]),
-                updated_at_mono=now_mono - max(0.0, now_epoch - updated_epoch),
-                expires_at_mono=now_mono + (expires_epoch - now_epoch),
-            )
-            fresh[(row.host_id, row.agent, row.instance_id or "")] = row
         except (KeyError, TypeError, ValueError):
             continue
     store.clear()
@@ -2046,9 +1968,6 @@ class _SnapshotRouteLabel:
 
 async def _resolve_orient_session_telemetry(request: Request) -> tuple[bool, dict[str, Any] | None]:
     """Compute only the session-dependent ``_telemetry`` block on the request path."""
-    # Break snapshot_store <-> observer_presence cycle.
-    from lu_machinery.api.telemetry import response as telemetry_response  # noqa: PLC0415
-
     if not telemetry_response.telemetry_footer_enabled():
         return False, None
     session_id = telemetry_response.session_id_from_request(request)

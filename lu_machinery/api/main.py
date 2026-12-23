@@ -104,7 +104,6 @@ from .model_stats_router import cached_snapshot as model_stats_cached_snapshot
 from .model_stats_router import router as model_stats_router
 from .monitor_context import MonitorContext, get_ctx, production_context, resolve_context
 from .news_router import router as news_router
-from .observer_presence import router as observer_presence_router
 from .occupancy import router as occupancy_router
 from .occupancy_local import resolve_launcher_host_id
 from .ops_router import router as ops_router
@@ -2747,7 +2746,6 @@ def create_app(
     for mount in product.routers:
         factory_app.include_router(mount.router, prefix=mount.prefix, tags=list(mount.tags) or None)
     factory_app.include_router(occupancy_router, prefix="/api/occupancy", tags=["occupancy"])
-    factory_app.include_router(observer_presence_router, prefix="/api/observer", tags=["observer"])
     factory_app.include_router(epics_router, prefix="/api/epics", tags=["epics"])
     factory_app.include_router(comms_router, prefix="/api/comms")
     factory_app.include_router(fleet_router, prefix="/api/fleet", tags=["fleet"])

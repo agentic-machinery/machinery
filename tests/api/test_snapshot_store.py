@@ -21,7 +21,6 @@ from fastapi.testclient import TestClient
 from lu_machinery.api import snapshot_store
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
-from lu_machinery.api.observer_presence import ObserverPresence
 from lu_machinery.api.project_state_store import StoredReport
 from lu_machinery.api.snapshot_store import (
     METRICS_PUBLIC_KEY,
@@ -35,9 +34,7 @@ from lu_machinery.api.snapshot_store import (
     SnapshotStoreWriteError,
     SnapshotStoreWriter,
     compute_registry_visibility_digest,
-    load_pushed_presence,
     load_pushed_reports,
-    mirror_pushed_presence,
     mirror_pushed_reports,
     resolve_collector_launch_mode,
     resolve_snapshot_mode,
@@ -477,8 +474,8 @@ def test_full_disk_preserves_existing_snapshot_and_raises_typed_error(
         reader.close()
 
 
-def test_pushed_reports_and_presence_sidecar_round_trip(tmp_path: Path) -> None:
-    """Defect class: remote host reports or observer heartbeats lost across server/collector process split."""
+def test_pushed_reports_sidecar_round_trip(tmp_path: Path) -> None:
+    """Defect class: remote host reports lost across server/collector process split."""
     ctx = fixture_context(tmp_path)
     snapshot_store.mark_context_snapshot_mode(ctx, "snapshot")
     now_mono = time.monotonic()
@@ -507,28 +504,6 @@ def test_pushed_reports_and_presence_sidecar_round_trip(tmp_path: Path) -> None:
     assert list(loaded_reports) == ["host-b"]
     assert loaded_reports["host-b"].workers_status == "reported"
 
-    presence: dict[tuple[str, str, str], ObserverPresence] = {
-        ("mac-operator", "cursor", "i1"): ObserverPresence(
-            agent="cursor",
-            kind="observer",
-            task_id="t1",
-            epic="e1",
-            status="working",
-            summary="ok",
-            host_id="mac-operator",
-            instance_id="i1",
-            ctx_tokens=100,
-            window_tokens=1000,
-            updated_at=now_utc.isoformat(),
-            updated_at_mono=now_mono - 3.0,
-            expires_at_mono=now_mono + 600.0,
-        )
-    }
-    mirror_pushed_presence(ctx, presence)
-    loaded_presence: dict[tuple[str, str, str], ObserverPresence] = {}
-    load_pushed_presence(ctx, loaded_presence, presence_cls=ObserverPresence)
-    assert ("mac-operator", "cursor", "i1") in loaded_presence
-    assert loaded_presence[("mac-operator", "cursor", "i1")].agent == "cursor"
     assert len(SNAPSHOT_SPECS_BY_KEY) > 30
 
 

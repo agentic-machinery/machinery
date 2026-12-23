@@ -15,10 +15,9 @@ remain authoritative in every currently implemented plane mode.
 | GET | `/api/fleet/acp/conversations` | Existing body-free ACP conversation and round read model |
 
 Collection routes accept bounded `limit`/`offset`; applicable routes support
-`kind`, `state`, `agent`, `source`, `pr`, `conversation`, `since`, and `until`
-filters. Artifact content is deliberately omitted. Missing databases and
-optional tables return deterministic empty availability states, not a write or
-bootstrap attempt.
+`state`, `agent`, `source`, `conversation`, `since`, and `until` filters.
+Artifact content is deliberately omitted. Missing databases and optional tables
+return deterministic empty availability states, not a write or bootstrap attempt.
 
 | Method | Path | Purpose |
 | --- | --- | --- |

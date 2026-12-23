@@ -27,8 +27,7 @@ from lu_machinery.api.fleet_workers_models import (
     worker_row_dict,
 )
 from lu_machinery.api.fleet_workers_sanitize import validate_worker_row_dict
-from lu_machinery.api.observer_presence import ObserverPresence, list_live
-from lu_machinery.api.occupancy import DEFAULT_HOST_IDS, MAC_OPERATOR_HOST_ID, parse_host_id_map
+from lu_machinery.api.occupancy import DEFAULT_HOST_IDS, parse_host_id_map
 from lu_machinery.api.occupancy_local import (
     DEFAULT_MARKER_TTL_S,
     OccupancyRead,
@@ -41,7 +40,7 @@ from lu_machinery.api.occupancy_local import (
     self_host_opaque_ids,
     session_streams_db_path,
 )
-from lu_machinery.api.occupancy_sanitize import CLOUD_OBSERVER_HOST_ID, opaque_host_id, safe_field
+from lu_machinery.api.occupancy_sanitize import opaque_host_id, safe_field
 from lu_machinery.api.product_contribution import atlas_provider
 from lu_machinery.api.project_state_store import freshness_from_age, get_live_report
 from lu_machinery.common.task_store_paths import TASK_RECORD_CACHE_MAX_ENTRIES, collector_task_batch
@@ -496,49 +495,6 @@ def collect_driver_workers(
     return attributed, unattributed
 
 
-def collect_observer_workers(
-    *,
-    now_mono: float | None = None,
-    tally: SkipTally | None = None,
-    presence_store: Any = None,
-    presence_rows: list[ObserverPresence] | None = None,
-    now: datetime | None = None,
-) -> list[CollectedWorker]:
-    clock = now or datetime.now(UTC)
-    if presence_rows is None:
-        presence_rows = list_live(now_mono=now_mono, store=presence_store)
-    rows: list[CollectedWorker] = []
-    for presence in presence_rows:
-        agent = _agent_token(presence.agent)
-        if agent is None:
-            continue
-        task_id = _worker_id_token(presence.task_id, tally=tally)
-        row = _make_worker_row(
-            tally,
-            kind="observer",
-            agent=agent,
-            harness=None,
-            id=agent,
-            run_id=None,
-            epic=_epic_token(presence.epic),
-            state="live",
-            age_s=_age_seconds(presence.updated_at, now=clock),
-            seat_model="single",
-        )
-        if row is None:
-            continue
-        rows.append(
-            CollectedWorker(
-                source="observer",
-                row=row,
-                host_id=presence.host_id,
-                identity=WorkerIdentity("observer", "observer", agent),
-                task_id=task_id,
-            )
-        )
-    return rows
-
-
 def collect_job_workers(
     *,
     canonical_host: str | None,
@@ -799,7 +755,6 @@ def _build_workers_payload(
     session_db: Path | None = None,
     markers_root: Path | None = None,
     now_mono: float | None = None,
-    presence_store: Any = None,
     report_store: Any = None,
     host_payloads: dict[str | None, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -808,10 +763,6 @@ def _build_workers_payload(
     mapping = parse_host_id_map()
     reverse = {opaque: canonical for canonical, opaque in mapping.items()}
     local_hosts = _self_host_ids() - {UNATTRIBUTED_HOST_ID}
-    presence = list_live(now_mono=stamp, store=presence_store)
-    observer_hosts: tuple[str, ...] = (CLOUD_OBSERVER_HOST_ID,)
-    if any(item.host_id == MAC_OPERATOR_HOST_ID for item in presence):
-        observer_hosts += (MAC_OPERATOR_HOST_ID,)
     attention: list[str] = []
     task_scan_failed = False
 
@@ -837,7 +788,7 @@ def _build_workers_payload(
         attention.append(PLACEMENT_SERVER_NOT_OPAQUE)  # its runs stay in unmapped_workers
     placement_hosts = {name for name in (*(configured or ()), *recorded) if _publishable_placement_id(name)}
     known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts),
-                                      *sorted(placement_hosts), *observer_hosts)))
+                                      *sorted(placement_hosts))))
     selected = known_hosts if host_id is None else [host_id] if host_id in known_hosts else []
     hosts: list[dict[str, Any]] = []
     tally = SkipTally()
@@ -872,14 +823,12 @@ def _build_workers_payload(
             continue
         skipped_before = tally.count
         canonical = reverse.get(opaque)
-        host_presence = [item for item in presence if item.host_id == opaque]
         host_workers = [worker for worker in driver_attributed if worker.host_id == opaque]
         if canonical is not None or (opaque in local_hosts and len(local_hosts) == 1):
             job_workers, _ = collect_job_workers(
                 canonical_host=canonical, local_only=canonical is None, now=clock, tally=tally,
             )
             host_workers.extend(job_workers)
-        host_workers.extend(collect_observer_workers(presence_rows=host_presence, now=clock, tally=tally))
         age_s: float | None = None
         unattributed_burn: dict[str, Any] = {}
         reason: str | None = None
@@ -894,7 +843,7 @@ def _build_workers_payload(
             else:
                 age_s = 0.0
             host_workers.extend(collect_marker_workers(host_id=opaque, root=markers_root, now=clock, tally=tally))
-            selected_map = {item: reverse.get(item) for item in selected if item not in observer_hosts or item in local_hosts}
+            selected_map = {item: reverse.get(item) for item in selected}
             driver_read: OccupancyRead = read_session_streams(
                 host_id=opaque,
                 mapping=mapping,
@@ -905,7 +854,7 @@ def _build_workers_payload(
             if not driver_read.readable:
                 unattributed_burn["driver"] = dict(unknown_driver)
             if host_payloads is not None:
-                single_host = {opaque: canonical} if opaque != CLOUD_OBSERVER_HOST_ID else {}
+                single_host = {opaque: canonical}
                 if driver_seat_host_id(mapping, selected_map) == driver_seat_host_id(mapping, single_host):
                     filtered_driver_readable[opaque] = driver_read.readable
                 else:
@@ -925,11 +874,6 @@ def _build_workers_payload(
                 workers_status = "unreported" if task_scan_failed else "reported"
                 age_s = None if task_scan_failed else 0.0
                 reason = "dispatch store unreadable" if task_scan_failed else None
-        elif opaque in observer_hosts and opaque not in reverse:
-            workers_status = "reported"
-            reason = "observer_only"
-            if host_presence:
-                age_s = round(max(0.0, stamp - max(item.updated_at_mono for item in host_presence)), 3)
         else:
             age_s, workers_status, reported = _reported_workers(
                 opaque, now_mono=stamp, tally=tally, report_store=report_store,
@@ -1018,7 +962,6 @@ def workers_payload(
     session_db: Path | None = None,
     markers_root: Path | None = None,
     now_mono: float | None = None,
-    presence_store: Any = None,
     report_store: Any = None,
 ) -> dict[str, Any]:
     """Join workers for Python callers using a short in-process cache.
@@ -1041,7 +984,6 @@ def workers_payload(
         session_db=session_db,
         markers_root=markers_root,
         now_mono=now_mono,
-        presence_store=presence_store,
         report_store=report_store,
     )
     if use_cache:

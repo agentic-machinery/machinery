@@ -101,7 +101,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 100
-MAX_DETAIL_ROWS = 100
 MAX_ACP_SCAN = 500
 MAX_ACTIVITY_SCAN = 500
 AUTHORITY_HEALTH_WINDOW_HOURS = 24
@@ -365,16 +364,6 @@ def _safe_plane_status(ctx: MonitorContext | None = None) -> dict[str, Any]:
             "parity_fail_count": int(telemetry.get("parity_fail_count") or 0),
         },
     }
-
-
-# The bottleneck slice is lifecycle statistics over every task record: a few seconds
-# old is fine, and a cold scan of today's ledger outlasts the request timeout. Serve it
-# stale-while-revalidate; the stored copy is refreshed by one background flight.
-BOARD_BOTTLENECK_TTL_S = 60.0
-# A cold process waits this long for the first scan, then reports the probe as warming.
-BOARD_BOTTLENECK_WAIT_S = 2.0
-# ``gh pr list`` is a network round trip on every board; the five newest PRs may lag this much.
-BOARD_PR_LIST_TTL_S = 30.0
 
 
 # Dead letters the authority writes while cleaning up as designed (an operator's expire-stale

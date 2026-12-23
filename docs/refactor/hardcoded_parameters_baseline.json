@@ -593,11 +593,6 @@
    "interval_timeout": 2,
    "limit": 2
   },
-  "lu_machinery/api/observer_presence.py": {
-   "host_port": 1,
-   "interval_timeout": 3,
-   "limit": 2
-  },
   "lu_machinery/api/occupancy.py": {
    "threshold": 1
   },

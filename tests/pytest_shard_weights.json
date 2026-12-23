@@ -213,8 +213,6 @@
   "tests/api/test_monitor_read_cost.py": 0.931,
   "tests/api/test_monitor_speed_usefulness.py": 6.023,
   "tests/api/test_news_router.py": 3.03,
-  "tests/api/test_notebook_presence.py": 0.222,
-  "tests/api/test_observer_presence.py": 0.247,
   "tests/api/test_occupancy_local.py": 0.378,
   "tests/api/test_ops_incidents_route.py": 0.643,
   "tests/api/test_orient_ctx_isolation.py": 3.428,
