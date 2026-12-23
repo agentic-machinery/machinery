@@ -575,6 +575,9 @@ def test_automatic_placement_leaves_a_peer_to_the_start_that_waits_for_it(world,
         full.setattr(world.hands, "hello", lambda: {**hello, "available_memory_bytes": 5 * 1024**3})
         code, output = world.dispatch("--server", PEER, task="big", initialize_process=True)
     assert code == 0 and "queued at position 1 (limit hit: does_not_fit)" in output.err, output.err
+    code, output = world.dispatch("--no-queue", "--server", PEER, "--prompt", "Watch job.", task="watch", initialize_process=True)
+    assert code == 3 and "queue_order" in output.err
+    assert [ticket["task_id"] for ticket in queue.tickets()] == ["big"]
     code, output = world.dispatch("--prompt", "Another job.", task="small", initialize_process=True)
     assert code == 0, output.err
     assert (store.read("small")["server"], store.read("small")["placement"]["refused"]) == ("main", {PEER: "queue_order"})
@@ -948,6 +951,8 @@ def test_peer_refuses_invalid_settings_without_fallback(world, monkeypatch, miss
 
 
 def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
+    from lu_machinery.fleet import account_watch
+
     world.enable()
     world.hands.fail_prepare = True
     code, output = world.dispatch("--server", PEER)
@@ -958,6 +963,33 @@ def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
     assert record["provider_pgid"] is None and world.hands.provider_execs == 0 and not world.messages
     assert world.index.quarantine_reason(PEER) == "placement_unreachable"
     assert world.index.count(PEER) == 1
+    assert account_watch._launch_result({"task_id": TASK, "run_nonce": record["run_nonce"]}, None, []) == "refused"
+
+
+@pytest.mark.parametrize("stage, expected", [("prepare", "refused"), ("start", "refused"), ("lost", "pending")])
+def test_watch_distinguishes_peer_refusal_from_a_lost_start_reply(world, monkeypatch, stage, expected):
+    """Only proven pre-launch failures may release a writer, even after a quiet stop."""
+    from lu_machinery.fleet import account_watch
+
+    world.enable()
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+
+    def refuse(*_args):
+        raise placement.HandsRefused("busy")
+
+    if stage == "lost":
+        world.hands.lose_start_reply = True
+    else:
+        monkeypatch.setattr(world.hands, stage, refuse)
+    record = world.supervise()
+    assert record["status"] == "failed" and record.get("provider_started_at") is None
+    attempt = {"task_id": TASK, "run_nonce": record["run_nonce"]}
+    assert account_watch._launch_result(attempt, None, []) == expected
+    sidecar = placement.PlacementRun.record_path(placement.state_directory(world.tasks), TASK, record["run_nonce"])
+    data = json.loads(sidecar.read_text())
+    sidecar.write_text(json.dumps({**data, "nonce": "0" * 32, "launches": {}}))
+    assert account_watch._launch_result(attempt, None, []) == "pending"
 
 
 @pytest.mark.parametrize("verification_brief", [False, True])
@@ -1993,11 +2025,13 @@ def test_a_peer_above_the_load_aim_gets_only_a_start_with_a_recorded_reason(worl
     assert json.loads(world.dispatch("--dry-run")[1].out)["server"] == PEER
     plan = json.loads(world.dispatch("--dry-run", "--force-admission", "not needed")[1].out)["placement"]
     assert (plan["server"], plan["overridden"]) == (PEER, None)
+    assert (plan["load_per_cpu"], plan["max_load_per_cpu"]) == (1.0, 1.0)
     world.hands.capabilities = {"load_per_cpu": 3.0}
     code, output = world.dispatch("--force-admission", "urgent repair", task="urgent")
     assert code == 0, output.err
     record = store.read("urgent")
     assert (record["server"], record["admission"]["force_reason"]) == (PEER, "urgent repair")
+    assert (record["placement"]["load_per_cpu"], record["placement"]["max_load_per_cpu"]) == (3.0, 1.0)
     assert (record["placement"]["overridden"], record["admission"]["forced"]) == ("load_above_aim", True)
     from lu_machinery.api import runtime_router
 

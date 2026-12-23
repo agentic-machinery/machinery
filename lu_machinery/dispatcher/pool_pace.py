@@ -145,7 +145,7 @@ def in_final_day(reset: datetime | None, room: float | None, now: datetime) -> b
             and 0 < (reset - now).total_seconds() <= FINAL_DAY_HOURS * 3600.0)
 
 
-def _rank_key(
+def rank_key(
     final_day: bool, deficit: float, reset: datetime | None, room: float | None,
 ) -> tuple[tuple[int, float], float, tuple[int, float], tuple[int, float]]:
     """Sort key (smaller is preferred): final day by earliest reset, highest deficit, earliest reset, most room."""
@@ -228,7 +228,7 @@ def choose(
             candidate["excluded"] = "pace_unknown"
             unknown.append(label)
             continue
-        best = min(usable, key=lambda item: _rank_key(*item))
+        best = min(usable, key=lambda item: rank_key(*item))
         ranked[label] = best
         candidate["final_day"] = best[0]
         candidate["deficit_pct_per_hour"] = best[1] if math.isfinite(best[1]) else None
@@ -236,7 +236,7 @@ def choose(
         return keep_default("pace_unknown:" + ",".join(unknown))
     if not ranked:
         return keep_default("none_behind_pace")
-    chosen = min(ranked, key=lambda label: (*_rank_key(*ranked[label]), 0 if label == default else 1, label))
+    chosen = min(ranked, key=lambda label: (*rank_key(*ranked[label]), 0 if label == default else 1, label))
     record.update(chosen=chosen, source="pace", reason="largest_deficit")
     return record
 
