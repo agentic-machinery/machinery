@@ -2970,3 +2970,67 @@ def test_shared_review_does_not_substitute_launcher_for_repository_test_dependen
     assert code == 0, (receipt.get("reason"), output.out, output.err)
     assert "1 passed" in output.out
     assert not os.path.lexists(worktree / ".venv")
+
+
+_PAGE_CHECK = """
+import json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+from lu_machinery.ops.verify_pages import _LoopbackWebSocket
+
+deadline = time.monotonic() + 60
+socket = _LoopbackWebSocket(os.environ["LU_PAGE_BROWSER_CDP"], deadline=deadline)
+
+def call(method, params, session=None):
+    socket.send_text(json.dumps({"id": 1, "method": method, "params": params, **({"sessionId": session} if session else {})}),
+                     deadline=deadline)
+    while (reply := json.loads(socket.recv_text(deadline=deadline))).get("id") != 1:
+        pass
+    return reply["result"]
+
+def read(url, width, expression, ready):
+    target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
+    session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+    call("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+    call("Page.navigate", {"url": url}, session)
+    value = None
+    while not ready(value):
+        assert time.monotonic() < deadline, value
+        value = call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, session)["result"].get("value")
+    return value
+
+site = os.environ["LU_PAGE_BROWSER_URL"]
+print("PAGES", json.dumps({
+    "titles": [read(site, width, "document.title", lambda value: str(value).startswith("built-")) for width in (390, 1440)],
+    "private": read("file://" + sys.argv[2], 800, "document.body && document.body.innerText",
+                    lambda value: "ERR_" in str(value) or "private" in str(value)),
+}))
+"""
+
+
+def test_read_only_worker_checks_a_built_page_at_both_widths_in_the_sandboxed_browser(primary, tmp_path, capfd):
+    """Defect class: no browser starts for a read-only worker, or the one it gets shows it files its view hides (#3154)."""
+    _, worktree, _ = primary
+    root = Path(write_boundary.__file__).resolve().parents[2]
+    private = tmp_path / "home" / "login.txt"
+    private.write_text("private\n", encoding="utf-8")
+    site = worktree / "dist"
+    site.mkdir()
+    (site / "index.html").write_text("<script>document.title = 'built-' + innerWidth</script>", encoding="utf-8")
+    (worktree / "check.py").write_text(_PAGE_CHECK, encoding="utf-8")
+    start = f"import sys; sys.path.insert(0, {str(root)!r}); from lu_machinery.ops.page_browser import main; raise SystemExit(main())"
+    code, receipt = _run(primary, shlex.join([
+        sys.executable, "-c", start, "--directory", str(site), "--", sys.executable, str(worktree / "check.py"), str(root),
+        str(private)]))
+    output = capfd.readouterr()
+    assert code == 0, output.err[-2000:]
+    pages = json.loads(next(line for line in output.out.splitlines() if line.startswith("PAGES")).removeprefix("PAGES "))
+    assert pages["titles"] == ["built-390", "built-1440"]
+    assert "ERR_FILE_NOT_FOUND" in pages["private"]
+    assert [(entry["verb"], entry["returncode"]) for entry in receipt["broker"]] == [("page-browser", 0)] * 2
+
+
+@pytest.mark.parametrize("payload", [{}, {"action": "start"}, {"action": "start", "port": 80}, {"action": "start", "port": True},
+                                     {"action": "start", "port": 4321, "binary": "/bin/sh"}, {"action": "stop", "port": 4321}])
+def test_page_browser_verb_takes_only_a_port(broker, payload):
+    """Defect class: a read-only worker chooses what the host-side starter runs or mounts."""
+    assert "takes start with a port" in _refused(lambda: broker._page_browser(payload))

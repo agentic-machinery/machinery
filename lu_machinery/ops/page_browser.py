@@ -8,11 +8,15 @@ The namespace has a loopback interface and nothing else. Two relays (``page_rela
 in one exchange directory: the site under test goes in on its own port, DevTools comes out. The browser sees
 system files read-only and a private, empty home; it sees no user files, no checkout and no host environment.
 A step that cannot be set up raises ``PageBrowserError``. Nothing falls back to an unconfined browser.
+A read-only worker may create no namespace, so its launcher's broker starts the browser for it.
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
+import functools
+import http.server
 import os
 import re
 import selectors
@@ -40,6 +44,7 @@ _LOOPBACK = "127.0.0.1"  # not-a-parameter: the only interface the browser has
 _DEVTOOLS_PORTS = (9222, 9223)  # not-a-parameter: private to the namespace; the second if the site has the first
 _NAMESPACES = ("user", "net", "mnt", "pid", "ipc")
 _STOP_GRACE_S = 5.0  # not-a-parameter: bounds a wait for processes already killed
+_START_S = 60.0  # not-a-parameter: longer than the broker's own bound, so its reason arrives
 _ANNOUNCEMENT = re.compile(rb"DevTools listening on ws://127\.0\.0\.1:\d+(/devtools/browser/\S+)")
 # Second layer only. The namespace is what keeps the browser on the site's port.
 _EGRESS_FLAGS = (
@@ -252,6 +257,32 @@ class HostBrowser:
             (self.exchange / _DEVTOOLS_SOCKET).unlink()
 
 
+class _BrokerBrowser:
+    """The same browser for a read-only worker: its launcher's broker owns it outside the worker's sandbox."""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+
+    def _call(self, payload: dict[str, object]) -> dict[str, str]:
+        from lu_machinery.dispatcher.write_boundary import broker_call
+
+        reply = broker_call("page-browser", payload)
+        try:
+            answer: dict[str, str] = json_depth.loads(reply["stdout"], max_depth=4)  # not-a-parameter: the broker's flat answer
+        except ValueError:
+            raise _refused(f"the read-only boundary gave no browser: {str(reply['stderr']).strip()[:200]}") from None
+        if reply["returncode"] != 0:
+            raise PageBrowserError(answer["reason_code"], answer["detail"])
+        return answer
+
+    def start(self, deadline: float) -> str:
+        return self._call({"action": "start", "port": self.port})["devtools"]
+
+    def stop(self) -> None:
+        with contextlib.suppress(OSError, PageBrowserError):
+            self._call({"action": "stop"})
+
+
 class PageBrowser:
     """A sandboxed browser for one loopback site, used from the process that checks the page."""
 
@@ -260,18 +291,21 @@ class PageBrowser:
         self.port = port
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
         self._relay: subprocess.Popen[bytes] | None = None
-        self._host: HostBrowser | None = None
+        self._host: HostBrowser | _BrokerBrowser | None = None
 
     def start(self, deadline: float) -> str:
         """Start the browser and return its DevTools WebSocket URL on this side's loopback."""
+        from lu_machinery.dispatcher.write_boundary import PAGE_BROWSER_INSIDE, broker_path
+
         try:
-            self._scratch = tempfile.TemporaryDirectory(dir="/tmp", prefix="lu_vp_")  # not-a-parameter: short, for the socket path limit
-            exchange = Path(self._scratch.name)
+            if broker_path() is None:
+                self._scratch = tempfile.TemporaryDirectory(dir="/tmp", prefix="lu_vp_")  # not-a-parameter: short, for the socket path limit
+            exchange = PAGE_BROWSER_INSIDE if self._scratch is None else Path(self._scratch.name)
             self._relay = _relay(
                 [f"unix:{exchange / _SITE_SOCKET}={self.site}", f"tcp:{_LOOPBACK}:0=unix:{exchange / _DEVTOOLS_SOCKET}"],
                 [], str(machinery_path("ops/page_relay.py")))
             port = _ports(self._relay, deadline, "the page relay did not start")[1]
-            self._host = HostBrowser(exchange, self.port)
+            self._host = _BrokerBrowser(self.port) if self._scratch is None else HostBrowser(exchange, self.port)
             return f"ws://{_LOOPBACK}:{port}{self._host.start(deadline)}"
         except BaseException:
             self.stop()
@@ -286,3 +320,50 @@ class PageBrowser:
         if self._scratch is not None:
             self._scratch.cleanup()
             self._scratch = None
+
+
+class _Files(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m lu_machinery.ops.page_browser",
+        description="Run a page-check command with a sandboxed Chrome that reaches one local site and nothing else.\n"
+                    "Works on the host and inside a read-only worker. Use it instead of launching a browser.",
+        epilog="Example:\n  python -m lu_machinery.ops.page_browser --directory site/dist -- node check.mjs\n"
+               "The command gets LU_PAGE_BROWSER_CDP (for Playwright's chromium.connectOverCDP) and LU_PAGE_BROWSER_URL.\n"
+               "Outputs: the command's own output.\n"
+               "Exit codes: the command's status, or 3 with a reason on stderr when the browser cannot start.\n"
+               "Related: docs/runbooks/page-browser.md",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    site = parser.add_mutually_exclusive_group(required=True)
+    site.add_argument("--directory", type=Path, help="Serve this built site while the command runs")
+    site.add_argument("--port", type=int, help="Use the site already served on this loopback port")
+    parser.add_argument("command", nargs="+", help="The page check, after --")
+    args = parser.parse_args(argv)
+    with contextlib.ExitStack() as cleanup:
+        port = args.port
+        if args.directory is not None:
+            if not args.directory.is_dir():
+                parser.error("--directory is not a directory")
+            server = cleanup.enter_context(http.server.ThreadingHTTPServer(
+                (_LOOPBACK, 0), functools.partial(_Files, directory=args.directory)))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            cleanup.callback(server.shutdown)
+            port = server.server_port
+        browser = PageBrowser(_LOOPBACK, port)
+        try:
+            devtools = browser.start(time.monotonic() + _START_S)
+        except PageBrowserError as exc:
+            print(f"page browser: {exc.reason_code}: {exc.detail}", file=sys.stderr)
+            return 3
+        cleanup.callback(browser.stop)
+        env = {**os.environ, "LU_PAGE_BROWSER_CDP": devtools, "LU_PAGE_BROWSER_URL": f"http://{_LOOPBACK}:{port}/",
+               "NO_PROXY": _LOOPBACK, "no_proxy": _LOOPBACK}  # a read-only worker's proxy refuses loopback
+        return subprocess.run(args.command, env=env, check=False).returncode  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -18,6 +18,7 @@ from lu_machinery.dispatcher import agy_sandbox, cli, git, store, worker
 from lu_machinery.dispatcher.providers import agy as agy_provider
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from tests.dispatcher.test_providers_b import _bind_agy_test_host, _github_meta_path
+from tests.dispatcher.test_write_boundary import _PAGE_CHECK
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import host_layout as host_layout
 
@@ -811,3 +812,33 @@ def test_agy_terminal_not_found_does_not_override_capacity_code(agy_not_found_st
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
+
+
+def test_read_only_agy_checks_a_built_page_in_the_sandboxed_browser(
+    tmp_path, monkeypatch, configured_roots, host_layout):  # noqa: F811
+    """Defect class: AGY's own boundary leaves a page review without a browser (#3154)."""
+    if not _bwrap_usable():
+        pytest.skip("needs a usable unprivileged bubblewrap")
+    _, worktree = _linked_worktree(tmp_path)
+    _bind_agy_test_host(monkeypatch, host_layout, configured_roots.product)
+    tasks, task_id = Path(os.environ["LU_TASKS_DIR"]), "agy-page"
+    (tasks / f"{task_id}.json").write_text(json.dumps(
+        {"task_id": task_id, "mode": "read-only", "status": "running", "run_nonce": "2" * 32, "parent_task_id": "asker"}))
+    site = worktree / "dist"
+    site.mkdir()
+    (site / "index.html").write_text("<script>document.title = 'built-' + innerWidth</script>")
+    check = worktree / "check.py"
+    check.write_text(_PAGE_CHECK)
+    _git(worktree, "add", "-A")
+    _git(worktree, "-c", "user.email=s@example.invalid", "-c", "user.name=S", "commit", "-q", "-m", "site")
+    root = str(machinery_root().parent)
+    start = f"import sys; sys.path.insert(0, {root!r}); from lu_machinery.ops.page_browser import main; raise SystemExit(main())"
+    argv, env = _launch(tmp_path, worktree, task_id, [
+        "/bin/sh", "-c", 'exec "$LU_PYTHON" -c "$0" --directory "$1" -- "$LU_PYTHON" "$2" "$3" "$4"',
+        start, str(site), str(check), root, str(tmp_path / "agy-home/antigravity-oauth-token")], [])
+    argv.insert(argv.index("--"), "--task-artifacts")
+    run = subprocess.run(argv, env=env, cwd=worktree, capture_output=True, text=True, timeout=90, check=False)
+    assert run.returncode == 0, run.stderr[-2000:]
+    pages = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("PAGES")).removeprefix("PAGES "))
+    assert pages["titles"] == ["built-390", "built-1440"]
+    assert "ERR_FILE_NOT_FOUND" in pages["private"]

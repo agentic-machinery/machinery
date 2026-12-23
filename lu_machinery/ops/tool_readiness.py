@@ -94,11 +94,17 @@ CHECKS: dict[str, Check] = {
                    "P=.venv/bin/python; [ -x $P ] || P=\"$LEARN_UKRAINIAN_PYTHON\"; \"$P\" -I -m pytest -q "
                    "-p no:cacheprovider -c /dev/null --rootdir=\"$D\" --confcutdir=\"$D\" "
                    "\"$D/test_canary.py\"", re.compile(r"^1 passed\b", re.M)),
-    "browser": Check("playwright", "(cd site && node -e \"const {{chromium}}=require('playwright');(async()=>{{"
-                     "const b=await chromium.launch({{channel:'chrome'}});const p=await b.newPage();"
-                     "await p.setContent('<title>canary-'+(6*7)+'</title>');console.log(await p.title());await b.close()"
+    # The route a page check uses: a built page at both widths, in the sandboxed browser (page_browser).
+    "browser": Check("lu_machinery.ops.page_browser",
+                     "(D=$(mktemp -d); echo '<script>document.title=\"canary-\"+innerWidth</script>' > \"$D/index.html\"; "
+                     "cd site && \"$LU_PYTHON\" -I -m lu_machinery.ops.page_browser --directory \"$D\" -- "
+                     "node -e \"const {{chromium}}=require('playwright');(async()=>{{"
+                     "const b=await chromium.connectOverCDP(process.env.LU_PAGE_BROWSER_CDP),seen=[];"
+                     "for(const width of [390,1440]){{const p=await b.newPage({{viewport:{{width,height:900}}}});"
+                     "await p.goto(process.env.LU_PAGE_BROWSER_URL);seen.push(await p.title())}}"
+                     "console.log(seen.join(' '));await b.close()"
                      "}})().catch(e=>{{console.error(String(e).slice(0,300));process.exit(1)}})\")",
-                     re.compile(r"\bcanary-42\b")),
+                     re.compile(r"\bcanary-390 canary-1440\b")),
     "push": Check("git push --dry-run", "git push --dry-run origin HEAD:refs/heads/{branch}", re.compile(r"")),
     "fleet": Check("lu_machinery.fleet_comms", "\"$LU_PYTHON\" -I -m lu_machinery.fleet_comms deliveries receive "
                    "--recipient {task_id} --worker-id {task_id}", re.compile(r'"delivery"\s*:')),

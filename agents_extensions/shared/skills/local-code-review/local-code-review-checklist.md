@@ -147,7 +147,7 @@ review alone.**
 | Monitor API, Sources server, pinned host units | [verify](../verify/SKILL.md), and record the receipt |
 | Python CLI | The real entry point with real arguments; read stdout, stderr and exit code |
 | Other HTTP endpoint | `curl` the route; read status and body |
-| Browser UI | An available browser tool or the repository's E2E command; else reproducible manual steps |
+| Browser UI | The [sandboxed browser](../../../../docs/runbooks/page-browser.md), also in a read-only review, or the repository's E2E command; else reproducible manual steps |
 | Generated artifact | The real generator or deploy script; read its output and exit code |
 | Anything else | Say that no tool exists, then give the exact steps, inputs and observations |
 
