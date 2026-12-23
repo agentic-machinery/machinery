@@ -46,7 +46,7 @@ paths the delivery used. Grants never change sparse checkout or a sealed admissi
 ### Paths you get without the coordinator
 
 `lu_machinery/config/path_grants.yaml` is the rule (#3322): the exact files and test directories, per repository,
-that a running write task on main gets at once. Ask for literal files, never directories:
+that a running write task gets at once, on main or on a peer. Ask for literal files, never directories:
 
 ```bash
 "$LU_PYTHON" -m lu_machinery.dispatch request-paths "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --run-nonce "$NONCE" \
@@ -57,8 +57,8 @@ that a running write task on main gets at once. Ask for literal files, never dir
   write task that owns it, or a directory above it, refuses the request.
 - A guard, security or review word in the file name refuses. So does an existing test that names a High file or
   computes what it loads (`__file__`, `importlib`, a relative import).
-- `path_grant_needs_coordinator: <reason>` means ask the coordinator as before. So does a placed task. Never rename
-  a file or split a request to fit the rule.
+- `path_grant_needs_coordinator: <reason>` means ask the coordinator as before. Never rename a file or split a request to
+  fit the rule.
 - Sealed, bounded, short-rules, read-only and orchestrator tasks and external repositories get nothing this way.
 - The task's outcome does not change, and the review tier still comes from the actual diff. The dispatcher adds the
   granted paths, their rule and reason to the brief of the review that names the PR branch.

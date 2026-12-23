@@ -1,6 +1,7 @@
 """A repository that declares a worktree registry gets every dispatched worktree registered and archived (#12540)."""
 
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
@@ -96,7 +97,10 @@ def test_register_confirms_branch_and_head_and_a_malformed_registry_is_refused(s
 def test_a_clone_without_the_ignored_registry_directory_gets_an_empty_registry(tmp_path):
     """Defect class (#3193): a new clone has no ignored runtime state, so every dispatch into it was refused.
 
-    Only a registry that does not exist is made: a broken one is still an unknown to resolve."""
+    Only a registry that does not exist is made: a broken one is still an unknown to resolve.
+
+    Defect class (#3323): the new file gets the mode the process umask leaves, or an update changes the mode of an
+    existing one."""
     from lu_machinery.dispatcher import git
 
     registry, tree = tmp_path / REGISTRY, tmp_path / "tree"
@@ -106,11 +110,42 @@ def test_a_clone_without_the_ignored_registry_directory_gets_an_empty_registry(t
                           sha="0" * 40)
     data = json.loads(registry.read_text())
     assert (data["worktrees"][str(tree)]["state"], data["artifacts"]) == ("active", {})
+    assert registry.stat().st_mode & 0o777 == 0o600
+    registry.chmod(0o640)
+    assert git.archive_worktree(registry, tree, "gone") is True
+    assert registry.stat().st_mode & 0o777 == 0o640
     registry.unlink()
     registry.symlink_to("missing.json")
     with pytest.raises(FileNotFoundError):
         git.archive_worktree(registry, tree, "gone")
     assert registry.is_symlink()
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o400])
+def test_a_new_registry_is_private_from_its_creation_and_readable_by_its_owner(tmp_path, monkeypatch, umask):
+    """Defect class (#3323): the file is private only after publication, or a umask leaves its owner unable to read it."""
+    from lu_machinery.dispatcher import git
+
+    registry, modes = tmp_path / REGISTRY, []
+    real_open = open
+
+    def opened(file, *args, **kwargs):
+        handle = real_open(file, *args, **kwargs)
+        modes.append(os.fstat(handle.fileno()).st_mode & 0o777)
+        return handle
+
+    monkeypatch.setattr(git, "open", opened, raising=False)
+    registry.parent.mkdir()
+    before = os.umask(umask)
+    try:
+        git.register_worktree(registry, tmp_path / "tree", agent="claude", task_id="first", initiator=None, purpose="p",
+                              branch="b", sha="0" * 40)
+    finally:
+        os.umask(before)
+    assert modes[-1] & 0o077 == 0
+    assert registry.stat().st_mode & 0o777 == 0o600
+    assert git.archive_worktree(registry, tmp_path / "tree", "gone") is True
+    assert sorted(path.name for path in registry.parent.iterdir()) == [registry.name, registry.name + ".lock"]
 
 
 def test_a_creation_that_fails_after_git_made_the_tree_leaves_the_record_active(sandbox, monkeypatch):
