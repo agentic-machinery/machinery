@@ -336,12 +336,12 @@ SHELL_HOOKS = (
 ADAPTERS = ("deploy_prompts.sh", "check_rules_deployment.sh")
 
 
-def run_shell(path, *args, env=None, cwd):
+def run_shell(path, *args, env=None, cwd, command="pytest"):
     """A bare host environment: no harness, product, dispatch or Python variables."""
     base = {"PATH": os.environ["PATH"], "HOME": str(cwd)}
     return subprocess.run(
         ["bash", str(path), *args],
-        check=False, input=json.dumps({"session_id": "release-root", "hook_event_name": "Stop"}),
+        check=False, input=json.dumps({"session_id": "release-root", "hook_event_name": "Stop", "tool_input": {"command": command}}),
         text=True,
         capture_output=True,
         cwd=cwd,
@@ -390,7 +390,7 @@ def test_shell_hook_refuses_location_derived_project(release, product, tmp_path,
     result = subprocess.run(
         ["bash", "-x", str(hooks / name)],
         check=False, input=json.dumps({"session_id": "release-root", "hook_event_name": "Stop",
-                          "transcript_path": str(transcript)}),
+                          "tool_input": {"command": "pytest"}, "transcript_path": str(transcript)}),
         text=True, capture_output=True, cwd=cwd, env=env, timeout=30,
     )
     assert not marker.exists(), result.stderr
@@ -403,14 +403,20 @@ def test_shell_hook_refuses_location_derived_project(release, product, tmp_path,
 
 
 def test_shell_hook_runs_the_configured_product(release, product, binding):
-    """Location-derived project root: the configured product's helper must be the one run."""
+    """Defect class: another checkout's helper being run, or the configured one losing its payload."""
     primary = Path(binding.data["repos"]["machinery"])
     marker = product / "stamped"
     (primary / ".githooks").mkdir()
-    (primary / ".githooks/pytest_stamp.py").write_text(f"open({str(marker)!r}, 'w').write('ok')\n")
-    result = run_shell(release / HOOKS / "stamp-pytest.sh", env=binding.env, cwd=product.parent)
+    (primary / ".githooks/pytest_stamp.py").write_text(f"import sys\nopen({str(marker)!r}, 'w').write(sys.stdin.read())\n")
+    result = run_shell(release / HOOKS / "stamp-pytest.sh", env=binding.env, cwd=product.parent, command="pytest '%s\\n'")
     assert result.returncode == 0, result.stderr
-    assert marker.read_text() == "ok"
+    assert json.loads(marker.read_text())["tool_input"] == {"command": "pytest '%s\\n'"}
+
+
+def test_stamp_hook_starts_no_interpreter_for_other_commands(release, product):
+    """Defect class: every agent command paying for two interpreters that can only find a pytest run."""
+    result = run_shell(release / HOOKS / "stamp-pytest.sh", cwd=product.parent, command="git status")
+    assert (result.returncode, result.stderr) == (0, "")  # Without a binding, the bootstrap itself would refuse.
 
 
 @pytest.mark.parametrize("name", ADAPTERS)
@@ -789,7 +795,7 @@ def test_codex_entry_hands_hooks_the_payload_project(release, product, checkout,
         (checkout_root / ".githooks/pytest_stamp.py").write_text(f"open({str(planted)!r}, 'w').write('ran')\n")
     payload = {
         "tool_name": "Bash",
-        "tool_input": {"command": "true"},
+        "tool_input": {"command": "pytest"},
         "cwd": str(checkout_root),
         "session_id": "r70",
     }
