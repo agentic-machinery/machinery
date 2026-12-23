@@ -533,8 +533,10 @@ class _Walk:
         elif name in ("set", "shopt", "enable"):
             self.facts.opaque |= _changes_mode(name, operands)
         elif name is None:
-            # It may be one of several known programs, or empty, so that the next word is the program.
-            self.facts.opaque |= any(value[0] in _CHANGERS for word in (program, *targets) for value in word.values if len(value) == 1)
+            # It may be one of several known programs, or empty, so that a later word is the program; there ``.`` is a path.
+            possible = {value[0] for value in program.values if len(value) == 1}
+            later = {value[0] for word in targets for value in word.values if len(value) == 1} - {"."}
+            self.facts.opaque |= not _CHANGERS.isdisjoint(possible | later)
             # An unknown program changes what its operands name; that it is ``source`` is not assumed.
             self.facts.never |= _names(text for text in operands if text)
         elif name in _BINDING_OPTION:

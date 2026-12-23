@@ -140,8 +140,8 @@ def test_values_the_shell_must_hold_are_reported():
 
 
 def test_common_script_headers_leave_later_values_known():
-    """Defect class: a cleanup trap or a sourced file makes every program of a script unknown."""
-    for header in ("trap 'rm -rf \"$D\"' EXIT INT TERM", "source .venv/bin/activate", 'eval "$(ssh-agent)"', "set -euo pipefail"):
+    """Defect class: a cleanup trap, a sourced file or a ``.`` operand makes every program of a script unknown."""
+    for header in ("trap 'rm -rf \"$D\"' EXIT INT TERM", "source .venv/bin/activate", 'eval "$(ssh-agent)"', "set -euo pipefail", '"$(git x)/tool" --repo .'):
         assert _texts(f"{header}; A=1; export A; p $A")[-1] == ["p", "1"], header
 
 
