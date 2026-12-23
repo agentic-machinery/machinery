@@ -94,7 +94,7 @@ fields. List findings in column order.
   A dispatch with the PR or review settings reserves a round at its head. A recognized verdict or any
   completed nonempty reply charges it, and an attempt that settles with neither releases it. A dispatch typed only
   by `--review-author-model` charges nothing.
-- **Not charged:** a clean base merge; one repair round per lineage for a CI fix or conflict resolution after
+- **Not charged:** a carried approval; a clean base merge onto a reviewed, approved head; one repair round per lineage for a CI fix or conflict resolution after
   approval, whose APPROVE carries `REPAIR_VERIFIED: <delta_sha256>`; and one
   [capability failure](#recording-the-verdict).
 - **Scope closes after round 1.** Later rounds check open finding IDs, `not_applicable` evidence and
@@ -136,7 +136,8 @@ tighten that path's tier; otherwise loosen with evidence.
 ## Recording the verdict
 
 - **The verdict of record** is the reviewer's reply at the exact pushed head, published by
-  `record_cf_verdict`. A moved head voids it. On `security_paths.py` PRs, approval needs
+  `record_cf_verdict`. A moved head voids it, except as
+  [below](#carry-an-approval-over-a-clean-update). On `security_paths.py` PRs, approval needs
   `SECURITY_VERDICT: PASS` from the qualified critical reviewer.
 - **Mixed author families.** If the resolver returns a scoped pair, both seats APPROVE the same head, as one
   round. If one commit has several families, one qualified reviewer outside all of them reviews the whole diff. A
@@ -157,3 +158,28 @@ tighten that path's tier; otherwise loosen with evidence.
   "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict capability-failure --task-id "$REVIEW_TASK" --pr "$PR" \
     --capability <sources-mcp|test-execution|shell|browser|checkout-data|ci-logs> --authority claude-cto
   ```
+
+### Carry an approval over a clean update
+
+After a clean update from the default branch, repeat the record command for the approving review:
+
+```bash
+"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"
+```
+
+The recorder posts the approval at the new head, names the reviewed head (`Carried from:`) and charges no round.
+It does so only when all of this holds; otherwise the new head needs a review:
+
+- The head is one conflict-free merge of the default branch directly onto the reviewed head, and the PR's own
+  diff is the one that was reviewed. For this the brief declares its target on a line of its own,
+  `Review target: <merge base>..<head>` with full SHAs. That was the merge base at dispatch too, and every other
+  range in the brief that ends in the head starts there.
+- The merged part of the default branch touches no file of the PR.
+- The tier at the new head is below High, and the review is neither high-risk, critical nor Ukrainian, nor the
+  change learner content.
+- The approval stands at the reviewed head, and every review run of the PR is finished and recorded, with no
+  unanswered rejection.
+
+A carried approval is never carried again and is no base for a repair round or for a further free merge. For a
+later update, merge the newer default branch onto the reviewed head, or get a review. CI always runs again on the
+new head. A mixed pair repeats the command for each review.

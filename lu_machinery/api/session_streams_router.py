@@ -1,6 +1,6 @@
 """Sol PR-K: read-only Monitor surfaces for session streams.
 
-Exposes stream health, status and digest without any cutover mutation. The
+Exposes stream status and digest without any cutover mutation. The
 markdown-handoff mirror (dual-write status and projection drift) was retired in
 #512: a lane's handoff content is its DB note.
 """

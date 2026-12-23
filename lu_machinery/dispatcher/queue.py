@@ -81,9 +81,13 @@ _NOT_THE_JOB = frozenset({"command", "task_id", "prompt", "prompt_file", "initia
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
 _ID_SPENT = "task id already exists; choose a new task id"
-_ID_TAKEN = "task id already queued for another job; choose a new task id"
+_ID_TAKEN = "task_id_queued: task id already queued for another job; choose a new task id"
 
 Ticket = dict[str, Any]
+
+
+class Conflict(ValueError):
+    """Another job has this task id, or this job is queued already: the submitter must hear that, and not "no capacity"."""
 
 
 class Queued(Exception):
@@ -201,6 +205,7 @@ def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
         "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
         "position": (len(_ahead(ticket, ticket["servers"], tasks))
                      + len(_ahead_on_meter(ticket, ticket.get("meter"), tasks)) + 1),
+        "writer_run": ticket.get("writer_run"),
     }
 
 
@@ -246,7 +251,7 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
         **emit.mint_trace(), "schema_version": 2, "requested_task_id": ticket["task_id"], "status": status,
         "requested_at": ticket["queued_at"], "started_at": when, "finished_at": when, "duration_s": 0, "pid": None,
         "provider_pgid": None, "usage": None, "error": error,
-        "admission_queue": {name: ticket[name] for name in ("queued_at", "limits", "tries")},
+        "admission_queue": {name: ticket.get(name) for name in ("queued_at", "limits", "tries", "writer_run")},
     }
     if status == "failed":
         bucket = StartRefusal(ticket["never_started_reason"])
@@ -341,8 +346,8 @@ def _unclaimed(task_id: str) -> Iterator[None]:
 
 def _limits(exc: BaseException) -> list[str]:
     """The limits a refusal names: the admission decision's, or a placement refusal's own code."""
-    if isinstance(exc, placement.PlacementError):
-        return [str(exc).rpartition(": ")[2]]
+    if isinstance(exc, placement.PlacementError):  # only this one ends in a code; another's detail may be a path
+        return [str(exc).rpartition(": ")[2] if exc.code == "placement_server_ineligible" else exc.code]
     record = getattr(exc, "admission_record", None) or {}
     paced = record.get("meter_defer") in _PACE_DEFERS and record.get("meter_effective_cap") != 0
     return [_PACE if paced and name == "subscription" else name for name in record.get("limits_hit") or ()]
@@ -377,18 +382,19 @@ def _setting() -> bool | None:
         return None
 
 
-def submission(argv: Sequence[str]) -> Submission | None:
+def submission(argv: Sequence[str], writer_run: str | None = None) -> Submission | None:
     """The queue's part in one dispatch command, or None when nothing can wait and nothing does."""
     if TICKET_ENV in os.environ or enabled() or (directory().is_dir() and tickets()):
-        return Submission(argv)
+        return Submission(argv, writer_run)
     return None
 
 
 class Submission:
     """One dispatch command as the queue sees it: a new start, or a waiting process's next try (``ticket`` set)."""
 
-    def __init__(self, argv: Sequence[str]) -> None:
+    def __init__(self, argv: Sequence[str], writer_run: str | None = None) -> None:
         self.argv = list(argv)
+        self.writer_run = writer_run  # the run of the writer whose review the relay asks for
         self.request: Ticket | None = None  # None: this dispatch never waits
         self.brief = b""
         self.at_once = False  # refused instead of queued
@@ -438,14 +444,17 @@ class Submission:
         named = {**asked, **route, "model": model_id(args.model) or args.model, "account": account,
                  "hard_timeout": float(args.hard_timeout), "input": [os.path.abspath(path) for path in args.input],
                  **{name: path and os.path.abspath(path) for name, path in (("cwd", args.cwd), ("worktree", args.worktree))}}
-        key = store.digest(json.dumps([brief_sha256, named], sort_keys=True).encode())
+        # A writer can follow only the review its own run asked for, so it never joins another one.
+        job = [brief_sha256, named] if self.writer_run is None else [brief_sha256, named, self.writer_run]
+        key = store.digest(json.dumps(job, sort_keys=True).encode())
         server = getattr(args, "server", None)  # absent unless given
         self.request = self.ticket or {
             **route, "file": f"{key}.json", "task_id": task_id, "brief_sha256": brief_sha256,
             "server": server, "servers": [server or placement.MAIN],
             "write": args.mode in dispatch_admission.WRITE_CAPABLE_MODES,
             "review": dispatch_admission.is_read_only_review(vars(args)),
-            "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "queued_at": None, "tries": 0,
+            "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "writer_run": self.writer_run,
+            "queued_at": None, "tries": 0,
             "cancelling": False, "waits_for": [], "unfit": {}, "meter": None,
             "refusal_reason": None, "never_started_reason": str(StartRefusal.CAPACITY),
         }
@@ -460,12 +469,12 @@ class Submission:
         for ticket in _sweep():
             if ticket["file"] == request["file"]:
                 if ticket["cancelling"]:
-                    raise ValueError(f"start_already_queued: {ticket['task_id']} is being cancelled; dispatch again once it ended")
+                    raise Conflict(f"start_already_queued: {ticket['task_id']} is being cancelled; dispatch again once it ended")
                 if self.at_once:
-                    raise ValueError(f"start_already_queued: cancel {ticket['task_id']} before starting the same job at once")
+                    raise Conflict(f"start_already_queued: cancel {ticket['task_id']} before starting the same job at once")
                 raise Queued(ticket, joined=True)
             if ticket["task_id"] == request["task_id"]:
-                raise ValueError(_ID_TAKEN)
+                raise Conflict(_ID_TAKEN)
 
     def _own(self) -> None:
         """Refuse a try whose run already has a record, or whose ticket ended or is cancelled."""
@@ -497,6 +506,22 @@ class Submission:
                                           record_shadow=False)
             if not now.admitted:
                 host_admission.report(now)
+
+    @contextlib.contextmanager
+    def writer_held(self) -> Iterator[None]:
+        """Around a start: a review that waited starts only while the writer that asked for it still may ask.
+
+        The relay holds the writer's record lock around the first try. So does this, first of all locks as there: the
+        writer cannot begin to settle between the check and the start.
+        """
+        if self.ticket is None or self.ticket.get("writer_run") is None:
+            yield
+            return
+        from lu_machinery.fleet_comms import peer_relay
+
+        with store.task_state_lock(store.record_path(self.ticket["submitter"])):
+            peer_relay.check_queued_writer(self.ticket)
+            yield
 
     @property
     def skips_early_checks(self) -> bool:
@@ -564,6 +589,10 @@ class Submission:
         """The last look before a supervisor starts, which looks once more itself (``cancelled``)."""
         if self.ticket is not None and (held := _held(self.ticket)) is not None and held["cancelling"]:
             raise ValueError(_CANCELLED)
+        if self.ticket is not None and self.ticket.get("writer_run") is not None:
+            from lu_machinery.fleet_comms import peer_relay
+
+            peer_relay.queued_writer(self.ticket)  # its supervisor may have died since ``writer_held``
 
     def refused(self, exc: BaseException, bucket: StartRefusal, reason: store.RefusalReason | None,
                 hold: Mapping[str, Any] | None = None) -> bool:
@@ -602,6 +631,8 @@ class Submission:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,
                                          "holds_back": holds_back, "holds_turn": holds_turn, "meter": meter,
                                          "for_turn": limits == [_PACE]})
+            except Conflict:
+                raise
             except (OSError, RuntimeError, ValueError) as failure:
                 print(f"dispatcher: could not queue this start: {type(failure).__name__}", file=sys.stderr)
                 return False
@@ -630,13 +661,16 @@ class Submission:
         # The id must be free now, as it must be for a start: a run whose id stays spent could neither start nor end.
         if (previous := store.read(ticket["task_id"], missing_ok=True)) is not None:
             if not dispatch_admission.is_unspawned_terminal_record(previous):
-                raise ValueError(_ID_SPENT)
-            retire(previous)
+                raise Conflict(_ID_SPENT)
+            try:
+                retire(previous)
+            except ValueError as exc:
+                raise Conflict(str(exc)) from None
         with _locked():
             self._join(ticket)
             ticket["queued_at"] = store.now()  # its place in line, given under the lock
             if store.read(ticket["task_id"], missing_ok=True) is not None:
-                raise ValueError(_ID_SPENT)
+                raise Conflict(_ID_SPENT)
             process, _launch = dispatch_isolation.spawn_detached_worker(
                 [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", ticket["file"], ticket["run_nonce"]],
                 task_id=f"queue-{ticket['task_id']}", run_nonce=ticket["run_nonce"],

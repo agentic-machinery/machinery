@@ -814,11 +814,15 @@ def _with_head_commits(
     for slug, prs in open_prs.items():
         norm_slug = ascii_repo_slug(slug, strip=False)
         result[slug] = []
+        messages = _head_messages(slug, [
+            pr["headRefOid"] for pr in prs
+            if (norm_slug, int(pr["number"])) in pending and not pr.get("isCrossRepository") and pr.get("headRefOid")
+        ])
         for pr in prs:
-            number = int(pr["number"])
+            number, observed = int(pr["number"]), pr
             if norm_slug is not None and (norm_slug, number) in pending:
                 try:
-                    pr = _with_head_commit(slug, pr)
+                    observed = _with_head_commit(slug, pr, messages.get(str(pr.get("headRefOid"))))
                 except (OwnershipError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
                     key = pr_key(slug, number)
                     failures[key] = _UnreadableHead(
@@ -826,14 +830,40 @@ def _with_head_commits(
                         unknown=True, head=pr.get("headRefOid"), pr_state="OPEN",
                     )
                     continue
-            result[slug].append(pr)
+            result[slug].append(observed)
     return result, failures
 
 
-def _with_head_commit(slug: str, pr: dict[str, Any]) -> dict[str, Any]:
+def _head_messages(slug: str, oids: list[str]) -> dict[str, str]:
+    """The messages of several head commits by oid, from one query (#3379); a commit it lacks is read alone."""
+    if len(oids) < 2 or not all(re.fullmatch(r"[0-9a-f]{40}", oid) for oid in oids):
+        return {}
+    owner, name = slug.split("/", 1)
+    commits = " ".join(f'c{oid}:object(oid:"{oid}"){{... on Commit{{message}}}}' for oid in dict.fromkeys(oids))
+    query = f"query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{commits}}}}}"
+    try:
+        result = github_client.GitHubClient().request(
+            "POST", "graphql", payload={"query": query, "variables": {"owner": owner, "name": name}}, fresh=True,
+        )
+        found = result.require_fresh()["data"]["repository"]
+        return {oid: found[f"c{oid}"]["message"] for oid in oids if isinstance(found.get(f"c{oid}"), dict)}
+    except GitHubRateLimited:
+        raise
+    except (RuntimeError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return {}
+
+
+def _with_head_commit(slug: str, pr: dict[str, Any], message: str | None = None) -> dict[str, Any]:
     oid = pr.get("headRefOid")
     if pr.get("isCrossRepository") or not isinstance(oid, str) or not oid:
         return pr
+    if not isinstance(message, str):
+        message = _read_head_message(slug, pr, oid)
+    headline, _, body = message.partition("\n")
+    return {**pr, "commits": [{"oid": oid, "messageHeadline": headline, "messageBody": body}]}
+
+
+def _read_head_message(slug: str, pr: Mapping[str, Any], oid: str) -> str:
     proc = github_client.run(
         ["gh", "api", f"repos/{slug}/git/commits/{oid}"],
         capture_output=True, text=True, check=False, timeout=60,
@@ -846,8 +876,7 @@ def _with_head_commit(slug: str, pr: dict[str, Any]) -> dict[str, Any]:
         message = None
     if not isinstance(message, str):
         raise OwnershipError(f"cannot read the head commit of {slug}#{pr['number']}")
-    headline, _, body = message.partition("\n")
-    return {**pr, "commits": [{"oid": oid, "messageHeadline": headline, "messageBody": body}]}
+    return message
 
 
 def findings(

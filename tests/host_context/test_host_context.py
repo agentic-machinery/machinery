@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from lu_machinery import host_context
+from lu_machinery import host_context, release_switch_check
 from lu_machinery.agent_runtime.agy_hook_config import native_hook_command
 from lu_machinery.dispatcher import agy_sandbox, runtime_context
 from lu_machinery.dispatcher import worker as dispatcher_worker
@@ -670,3 +671,64 @@ def test_forward_compatibility_does_not_authorize_invalid_bindings(host_layout, 
     with pytest.raises(host_context.HostContextError) as error:
         host_context.load_host_context(role="state", env=host_layout.env)
     assert error.value.code == "invalid_schema"
+
+
+@pytest.mark.timeout(300)
+def test_a_release_switch_stops_no_running_worker(tmp_path):
+    """Defect class (#3370): an install takes the tools of a running machinery, product or KubeDojo worker.
+
+    The path with a space and the umask are the ones of a host on which the check itself once failed.
+    """
+    root = tmp_path / "with space"
+    root.mkdir()
+    umask = os.umask(0o002)
+    try:
+        passed = release_switch_check.check(root)
+    finally:
+        os.umask(umask)
+    for order in ("pointer first", "binding first"):
+        for when in ("during the switch", "after the switch"):
+            for record in ("", "without a record "):
+                assert {line for line in passed if line.endswith(f" {record}{when}, {order}")} >= {
+                    f"{key}: {tool} {record}{when}, {order}" for key, tools in release_switch_check.WORKERS.items() for tool in tools
+                }
+
+
+@pytest.mark.parametrize(("defect", "message"), [
+    ("no record", "worker lost its"),
+    ("other release", "left the admitted release before the switch"),
+    ("no hook ran", "left the admitted release before the switch"),
+    ("forged accepted", "did not refuse a changed projection"),
+    ("refused for another reason", "did not refuse a changed projection"),
+])
+def test_the_release_switch_check_fails_on_a_release_with_the_defect(monkeypatch, capsys, defect, message):
+    """Defect class: a check that certifies a wheel which stops workers or accepts a changed projection."""
+    answers = {
+        "other release": (0, "", "/other/bin/python"), "no hook ran": (0, "", ""), "forged accepted": (0, "", ""),
+        # A stale environment alias is refused too, after the changed projection was accepted.
+        "refused for another reason": (2, "HOOK-BOOTSTRAP-FAILED: [legacy_conflict] MONITOR_API_URL", ""),
+    }
+    if defect == "no record":
+        monkeypatch.setattr(host_context, "_record_admission", lambda *_: None)
+    else:
+        code, stderr, ran = answers[defect]
+        done = subprocess.CompletedProcess([], code, "", stderr)
+        monkeypatch.setattr(release_switch_check._Host, "use", lambda *_: (done, ran))
+    if message.startswith("did not refuse"):
+        monkeypatch.setattr(release_switch_check, "_expect_kept", lambda *_: [])
+    assert release_switch_check.main([]) == 1
+    captured = capsys.readouterr()
+    assert "RELEASE_SWITCH_OK" not in captured.out
+    assert message in captured.err
+
+
+def test_a_failed_admission_record_leaves_nothing_behind(tmp_path, monkeypatch):
+    """Defect class: a full disk leaves half-written admission records in the state root."""
+    def full(*_):
+        raise OSError(errno.ENOSPC, "no space left")
+
+    monkeypatch.setattr(Path, "write_bytes", full)
+    with pytest.raises(host_context.HostContextError) as error:
+        host_context._record_admission(tmp_path, "a" * 64, b"{}")
+    assert error.value.code == "admission_unrecorded"
+    assert not list((tmp_path / "batch_state/worker-hook-bindings").iterdir())

@@ -251,6 +251,35 @@ def test_a_refusal_waiting_cannot_fix_is_not_queued(waiting):
     assert _submit("both", refusal=both).ticket["limits"] == ["write_workers", "subscription"]
 
 
+def test_a_waiting_start_keeps_the_code_of_a_placement_failure_and_not_its_text(waiting, monkeypatch):
+    """Defect class (#3325): a private path from a failed try is stored as a limit, which a peer's wait can read."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    unset = placement.PlacementError("placement_disabled", "no settings file at /private/x")
+    assert _retry(monkeypatch, ticket, unset).again
+    kept = queue._held(ticket)
+    assert kept["limits"] == ["placement_disabled"] and "/private" not in json.dumps(kept)
+
+
+def test_a_reservation_never_waits_for_another_runs_record(waiting, monkeypatch):
+    """Defect class (#3325): two starts block each other for good. One holds a writer's record lock and waits for the
+    queue; the other holds the queue and waits for that record, to mark its dead writer. The first check, before any
+    queue lock, still marks it, and never waits for a placed run's record, which only the placement observer ends."""
+    dead = {"schema_version": 2, "status": "running", "mode": "workspace-write", "agent": "codex", "pid": 2**30,
+            "started_at": store.now()}
+    store.replace({**dead, "task_id": "local", "run_nonce": "a" * 32})
+    store.replace({**dead, "task_id": "placed", "run_nonce": "b" * 32, "placement": {"server": "peer"}})
+    locked, real = [], dead_worker_state.task_state_lock
+    monkeypatch.setattr(dead_worker_state, "task_state_lock", lambda path: locked.append(path.stem) or real(path))
+
+    first = host_admission.evaluate("read-only", sweep=False)
+    assert sorted(first.dead_task_ids) == ["local", "placed"]
+    with host_admission.reserve("next", "read-only", first, agent="codex", disk_guard=lambda: False,
+                                force_reason="only the locks matter here"):
+        assert locked == [] and store.read("local")["status"] == "running"
+    assert host_admission.evaluate("read-only", sweep=True).swept_task_ids == ("local",)
+    assert locked == ["local"]
+
+
 def test_the_same_brief_joins_the_queued_job_and_another_model_does_not(waiting):
     """Defect class: a hand retry starts the job twice, or one brief sent to two models becomes one job."""
     first = _submit("first", refusal=_refusal())
@@ -267,6 +296,18 @@ def test_one_task_id_cannot_name_two_queued_jobs(waiting):
     _submit("first", refusal=_refusal())
     with pytest.raises(ValueError, match="task id already queued"):
         _submit("first", brief=b"another job", refusal=_refusal())
+
+
+def test_a_task_id_taken_during_the_checks_is_named_as_the_reason(waiting):
+    """Defect class (#3325): two starts ask for one id at once, and the second hears "no capacity" and tries again."""
+    def another_job_takes_it():
+        _submit("same", brief=b"first job", refusal=_refusal())
+
+    # (F8 of #3348) The other one got its slot before this one could wait.
+    with pytest.raises(queue.Conflict, match=r"^task id already exists"):
+        _submit("started", meanwhile=lambda: _hold("started", "f" * 32), refusal=_refusal())
+    with pytest.raises(queue.Conflict, match=r"^task_id_queued"):
+        _submit("same", brief=b"second job", meanwhile=another_job_takes_it, refusal=_refusal())
 
 
 def test_another_spelling_of_the_same_job_joins_it(waiting):
@@ -440,7 +481,7 @@ def test_no_start_is_queued_under_an_id_another_run_took(waiting, monkeypatch, l
 
     if last_moment:  # after this start found the id free
         monkeypatch.setattr(queue.Submission, "_join", lambda _self, request: "run_nonce" in request and the_other_job_starts())
-    with pytest.raises(host_admission.Refused):
+    with pytest.raises(queue.Conflict, match=r"^task id already exists"):
         _submit("job", refusal=_refusal(), meanwhile=None if last_moment else the_other_job_starts)
     assert queue.tickets() == [] == waiting.spawned and store.read("job")["run_nonce"] == "other"
 
@@ -454,7 +495,7 @@ def test_a_start_is_queued_only_under_an_id_it_can_use(waiting, archived):
         path = archived_task_record_path(waiting.tasks, "job")
         path.parent.mkdir(parents=True, exist_ok=True)
         store.record_path("job").rename(path)
-        with pytest.raises(host_admission.Refused):
+        with pytest.raises(queue.Conflict, match=r"^task id already exists"):
             _submit("job", brief=b"again", early=_full)
         assert queue.tickets() == []
     else:
@@ -1061,6 +1102,20 @@ def test_the_reservation_publishes_inside_the_queue_lock(waiting, monkeypatch):
         pass
     assert locked == [True]
     assert isinstance(_submit("next", brief=b"next", refusal=_refusal()), queue.Queued)  # and released with it
+
+
+def test_the_reservation_names_an_id_that_another_start_took(waiting, monkeypatch):
+    """Defect class (F8 of #3348): two starts ask for one id at once, and the second hears of a failed slot reservation."""
+    admitted = adm.AdmissionDecision(admitted=True, mode="read-only", failures=())
+    monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: admitted)
+    monkeypatch.setattr(host_admission, "_capacity_lock", lambda _placed: contextlib.nullcontext())
+    _hold("same", "f" * 32)
+    # The other run may hold its record's lock while it waits for the queue, which this reservation holds.
+    monkeypatch.setattr(host_admission, "task_state_lock", lambda _path: pytest.fail("waits for the other run"))
+    with pytest.raises(ValueError, match=r"^task id already exists") as refused, host_admission.reserve(
+            "same", "read-only", SimpleNamespace(thresholds=None), agent="codex", disk_guard=lambda: False):
+        pass
+    assert cli._classify_dispatch_exception(refused.value).code == "task_id_exists"
 
 
 def test_a_lost_run_relaunched_under_its_id_stays_ended(waiting, monkeypatch):

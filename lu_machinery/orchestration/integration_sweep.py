@@ -110,6 +110,7 @@ MARKER = re.compile(  # nosemgrep: python.lang.security.audit.regex_dos
     r" scope_commits=(?P<scope_commits>[0-9a-f]{40}(?:,[0-9a-f]{40})*))?"
     r"(?: second_review=(?P<second_review>carbon))?"
     r"(?: shared_commit=(?P<shared_commit>yes))?"
+    r"(?: carried_from=(?P<carried_from>[0-9a-f]{40}))?"
     rf"(?: effort=(?P<effort>{_EFFORT_PATTERN}))? -->\Z"
 )
 # The marker token, and its readable line, of a binding second review (operator 2026-11-11).
@@ -359,6 +360,12 @@ def model_family(model: object) -> str | None:
         return None
 
 
+def reviewed_head(marker: Mapping[str, Any]) -> str:
+    """The head the marker's review run read: its own, or the one a carried approval comes from (#3319)."""
+    head: str = marker.get("carried_from") or marker["sha"]
+    return head
+
+
 def is_second_review(marker: Mapping[str, Any]) -> bool:
     """A recorder-verified binding second review (``second_review=carbon``), never the reviewer of record."""
     return marker.get("second_review") == SECOND_REVIEW_TOKEN
@@ -386,8 +393,13 @@ def parse_marker(body: str) -> dict[str, Any] | None:
     pair = item.pop("review_pair")
     second = item.pop("second_review")
     shared = item.pop("shared_commit")
+    carried_from = item.pop("carried_from")
     effort = item.pop("effort")
     raw_scope = item.pop("scope_commits")
+    if carried_from is not None:
+        if item["verdict"] != "APPROVED" or item["review_mode"] is not None or carried_from == item["sha"]:
+            return None
+        item["carried_from"] = carried_from
     scope = raw_scope.split(",") if raw_scope is not None else None
     # A pair token names the sorted author families of a MIXED_REVIEW_SETS member.
     pair_families = frozenset(pair.split("_")) if pair is not None else frozenset()
@@ -502,6 +514,8 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         identity.append(SECOND_REVIEW_LINE)
     if shared is not None:
         identity.append("Shared commit: yes")
+    if carried_from is not None:
+        identity.append(f"Carried from: {carried_from}")
     if effort is not None:
         identity.append(f"Reviewer effort: {effort}")
     if any(line not in readable for line in identity):

@@ -67,6 +67,7 @@ from lu_machinery.orchestration.integration_sweep import (
     _timestamp,
     lookup_verdict,
     parse_marker,
+    reviewed_head,
 )
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
@@ -307,7 +308,7 @@ def bound_published_run(
     markers = [marker for _, marker in _trusted_markers(comments, login)
                if marker["task"] == run.task_id and marker["started"] == started]
     publishable = recorder.published_verdicts(verdict, run.reply or "", run.record)
-    if not markers or any((m["sha"], m["model"], m["family"]) != (sha, model, family)
+    if not markers or any((reviewed_head(m), m["model"], m["family"]) != (sha, model, family)
                           or m["verdict"] not in publishable for m in markers):
         raise LineageRefused(f"{run.task_id}: publication missing or conflicts with recorded run")
     for comment in comments:
@@ -592,7 +593,7 @@ def _supersede(
             publishable = recorder.published_verdicts(verdict, run.reply or "", run.record)
             verdicts = {m["verdict"] for m in published}
             if len(verdicts) == 1 and verdicts <= publishable and all(
-                (m["sha"], m["model"], m["family"], _profile(m)) == (sha, model, family, profile) for m in published
+                (reviewed_head(m), m["model"], m["family"], _profile(m)) == (sha, model, family, profile) for m in published
             ):
                 witnesses.append(
                     {
@@ -1042,7 +1043,7 @@ def _binds_retry(
         (retry_sha, retry_family) == (sha, family)
         and bool(published)
         and all(
-            (marker["sha"], marker["model"], marker["family"], _profile(marker)) == (sha, model, family, profile)
+            (reviewed_head(marker), marker["model"], marker["family"], _profile(marker)) == (sha, model, family, profile)
             and marker["verdict"] in publishable
             for marker in published
         )
@@ -1152,7 +1153,7 @@ def check_lineage(
             raise LineageRefused(f"review task {run.task_id} finished but its verdict is unpublished")
         for marker in published:
             if (
-                marker["sha"] != run.record.get("worktree_base_sha")
+                reviewed_head(marker) != run.record.get("worktree_base_sha")
                 or marker["verdict"] not in recorder.published_verdicts(verdict, run.reply or "", run.record)
                 or marker["model"] != model
                 or marker["family"] != family

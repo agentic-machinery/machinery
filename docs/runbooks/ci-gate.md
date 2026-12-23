@@ -334,7 +334,8 @@ and takes effect once it lands.
 The step fails the candidate unless every PR in it, earlier queue entries
 included, has `fleet/cross-family-review` = `success` on its current head.
 GitHub keeps one current state per context, so a later failure overrides an
-earlier success and a moved head carries no approval. A head with no status
+earlier success and a moved head carries no approval until the recorder posts one
+at it (a new review, or an approval carried over one clean update from `main`). A head with no status
 passes only when its squash diff is Trivial (review policy section 2).
 Membership is the candidate's first-parent squash chain from its merge base
 with the live `main` tip. Each squash must be one paginated merge-queue entry,
@@ -665,6 +666,8 @@ merge-queue keeper never re-enqueues an ejected head: it holds it, comments once
 it to the CTO inbox, and the owner decides between a fix and the one evidenced re-enqueue.
 When it finds no failed merge-group run for the exit, it reports the cause as unknown, not as an
 ejection; the owner reads the PR's queue events and runs before enqueueing it again.
+A keeper run starts no further PR after two minutes and waits for no GitHub answer after 170 seconds, so it ends by
+itself. It keeps what it finished, and the next run goes on with the first PR it did not read.
 CI recovery uses one durable Git-common-directory `ci-recovery.sqlite3` record per
 repository/PR/head on each host for both failed-job reruns and the owner's
 re-enqueue. Before recovery, post
