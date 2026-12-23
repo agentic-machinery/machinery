@@ -678,6 +678,15 @@ def test_unborn_head_with_revision_named_path_gets_no_review_reply(tmp_path, mon
     assert ("result" in record, record["result_unavailable"]) == (False, "parent_head_unavailable")
 
 
+def _forge_pr(monkeypatch, number, branch, head, **changes):
+    """The review's pull request as GitHub shows it."""
+    from lu_machinery.orchestration import pr_ownership
+
+    pr = dict(number=number, headRefName=branch, headRefOid=head, isCrossRepository=False, **changes)
+    monkeypatch.setattr(pr_ownership, "_gh_pr", lambda repo, asked, **_: dict(pr))
+    return pr
+
+
 def _write_ownership_state(tmp_path: Path, handoffs: dict[str, dict]) -> Path:
     state_file = tmp_path / "pr_ownership" / "state.json"
     state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -696,6 +705,7 @@ def _write_ownership_state(tmp_path: Path, handoffs: dict[str, dict]) -> Path:
 def test_running_parent_reads_replacement_pr_reply_with_accepted_ownership(tmp_path, monkeypatch, capsys):
     """Defect class: PR branch replacement denies the running owner's sealed review reply."""
     tree = _review_of_takeover(tmp_path, monkeypatch, review_branch="codex/replacement", review_pr=1277)
+    _forge_pr(monkeypatch, 1277, "codex/replacement", run_git(tree, "rev-parse", "HEAD"))
     monkeypatch.setenv(ownership.TASK_ID_ENV, "author")
     argv = ["wait", "author-review", "--run-nonce", "r1", "--reply"]
 
@@ -714,6 +724,29 @@ def test_running_parent_reads_replacement_pr_reply_with_accepted_ownership(tmp_p
     assert cli.main(argv) == 0
     record = json.loads(capsys.readouterr().out)
     assert (record.get("result"), record.get("result_unavailable")) == (REPLY, None)
+
+
+@pytest.mark.parametrize(("field", "value", "expected"), [
+    (None, None, None),
+    ("parent_run_nonce", "earlier-run", "review_not_of_parent_branch"),
+    ("headRefOid", "c" * 40, "head_moved"),
+    ("headRefName", "codex/another", "review_not_of_parent_branch"),
+])
+def test_a_run_reads_the_review_it_ordered_on_its_second_branch(tmp_path, monkeypatch, field, value, expected):
+    """Defect class (#3414): a task that finished a PR on a second branch cannot read its own completed review."""
+    tree = _review_of_takeover(tmp_path, monkeypatch, review_branch="codex/second", review_pr=3411)
+    pr = _forge_pr(monkeypatch, 3411, "codex/second", run_git(tree, "rev-parse", "HEAD"))
+    path = tmp_path / "tasks/author-review.json"
+    review = {**json.loads(path.read_text()), "parent_run_nonce": "p1"}
+    if field in pr:
+        _forge_pr(monkeypatch, 3411, pr["headRefName"], pr["headRefOid"])
+        monkeypatch.setattr("lu_machinery.orchestration.pr_ownership._gh_pr", lambda repo, number, **_: {**pr, field: value})
+    elif field:
+        review[field] = value
+    path.write_text(json.dumps(review))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "author")
+    record, _code = worker.wait("author-review", "r1", reply=True)
+    assert (record.get("result"), record.get("result_unavailable")) == (None if expected else REPLY, expected)
 
 
 def _review_with_pr_successor(
@@ -799,18 +832,20 @@ def _review_with_pr_successor(
             "rerun_allowance": "unspent",
         }
         _write_ownership_state(tmp_path, {f"{handoff_repo.casefold()}#{handoff_pr}": entry})
+    _forge_pr(monkeypatch, review_pr, "release/start-0.1.63", head)
     return tree, head
 
 
 @pytest.mark.parametrize(("parent_status", "archive_parent", "successor_repo"), [
+    ("running", False, "org/repo"),
     ("timeout", False, "org/repo"),
     ("done", True, "Org/Repo"),
     ("no_deliverable", False, "org/repo"),
 ])
-def test_settled_parent_pr_successor_reads_exact_head_review_reply(
+def test_pr_successor_reads_exact_head_review_reply(
     tmp_path, monkeypatch, parent_status, archive_parent, successor_repo
 ):
-    """Defect: a settled parent's accepted PR successor is refused the sealed review reply."""
+    """Defect class: the PR's owner in main's ledger is refused the open review that the old holder ordered."""
     _review_with_pr_successor(
         tmp_path, monkeypatch, parent_status=parent_status, archive_parent=archive_parent,
         successor_repo=successor_repo,
@@ -918,23 +953,9 @@ def test_corrupt_ownership_state_fails_closed_for_pr_successor(tmp_path, monkeyp
     assert ("result" in record, record["result_unavailable"]) == (False, "ownership_state_unavailable")
 
 
-@pytest.mark.parametrize(("parent_status", "expected"), [
-    ("running", "parent_still_running"),
-    ("spawning", "parent_still_running"),
-    ("corrupt_status", "parent_record_unavailable"),
-])
-def test_pr_successor_refused_while_parent_is_not_settled(tmp_path, monkeypatch, parent_status, expected):
-    """Control: accepted PR ownership cannot read a review whose parent has not settled."""
-    _review_with_pr_successor(tmp_path, monkeypatch, parent_status=parent_status)
-    monkeypatch.setenv(ownership.TASK_ID_ENV, "successor")
-
-    record, _code = worker.wait("pr-review", "r1", reply=True)
-    assert ("result" in record, record["result_unavailable"]) == (False, expected)
-
-
 def test_pr_successor_refused_on_moved_head_branch_mismatch_or_bad_caller(tmp_path, monkeypatch):
-    """Control: successor reply requires exact head, matching PR branch/repo, active caller and run nonce."""
-    tree, _head = _review_with_pr_successor(tmp_path, monkeypatch)
+    """Control: successor reply requires the PR's live head to be the reviewed one, and the review's run nonce."""
+    _review_with_pr_successor(tmp_path, monkeypatch)
     monkeypatch.setenv(ownership.TASK_ID_ENV, "successor")
 
     # Omitted nonce refuses.
@@ -946,25 +967,26 @@ def test_pr_successor_refused_on_moved_head_branch_mismatch_or_bad_caller(tmp_pa
         worker.wait("pr-review", "stale", reply=True)
 
     # Head moved refuses.
-    run_git(tree, "-c", "user.email=s@example.invalid", "-c", "user.name=S", "commit", "--allow-empty", "-m", "fix")
+    _forge_pr(monkeypatch, 1277, "release/start-0.1.63", "c" * 40)
     moved, _code = worker.wait("pr-review", "r1", reply=True)
     assert ("result" in moved, moved["result_unavailable"]) == (False, "head_moved")
 
-    # Unborn HEAD refuses with successor_head_unavailable.
-    run_git(tree, "update-ref", "-d", "HEAD")
-    unborn, _code = worker.wait("pr-review", "r1", reply=True)
-    assert ("result" in unborn, unborn["result_unavailable"]) == (False, "successor_head_unavailable")
+    # An unreadable pull request refuses.
+    def unreadable(*_args, **_kwargs):
+        raise OSError("forge away")
+
+    monkeypatch.setattr("lu_machinery.orchestration.pr_ownership._gh_pr", unreadable)
+    unread, _code = worker.wait("pr-review", "r1", reply=True)
+    assert ("result" in unread, unread["result_unavailable"]) == (False, "successor_head_unavailable")
 
 
 @pytest.mark.parametrize(("kwargs", "expected"), [
-    ({"review_branch": "codex/successor"}, "review_not_of_successor_branch"),
-    ({"successor_publish_branch": "", "successor_worktree_branch": "release/start-0.1.63"},
-     "review_not_of_successor_branch"),
+    ({"review_branch": "codex/another"}, "review_not_of_successor_branch"),
     ({"successor_repo": "org/other"}, "review_not_of_successor_branch"),
     ({"successor_status": "done"}, "successor_not_running"),
 ])
 def test_pr_successor_refused_on_branch_repo_or_settled_caller(tmp_path, monkeypatch, kwargs, expected):
-    """Control: review branch must match the successor's PR head branch, repo and active status."""
+    """Control: the review must be of the PR's head branch, in the successor's repository, while the successor runs."""
     _review_with_pr_successor(tmp_path, monkeypatch, **kwargs)
     monkeypatch.setenv(ownership.TASK_ID_ENV, "successor")
 
@@ -972,8 +994,8 @@ def test_pr_successor_refused_on_branch_repo_or_settled_caller(tmp_path, monkeyp
     assert ("result" in record, record["result_unavailable"]) == (False, expected)
 
 
-def test_pr_successor_refused_when_parent_or_successor_record_missing(tmp_path, monkeypatch):
-    """Control: missing parent or successor task records fail closed with typed reasons."""
+def test_pr_successor_refused_when_its_own_record_is_missing(tmp_path, monkeypatch):
+    """Control: a successor without a task record fails closed with a typed reason."""
     _review_with_pr_successor(tmp_path, monkeypatch)
     monkeypatch.setenv(ownership.TASK_ID_ENV, "successor")
     (tmp_path / "tasks/successor.json").unlink()
@@ -981,9 +1003,6 @@ def test_pr_successor_refused_when_parent_or_successor_record_missing(tmp_path, 
     assert ("result" in missing_successor, missing_successor["result_unavailable"]) == (
         False, "successor_record_unavailable"
     )
-    (tmp_path / "tasks/parent.json").unlink()
-    missing_parent, _code = worker.wait("pr-review", "r1", reply=True)
-    assert ("result" in missing_parent, missing_parent["result_unavailable"]) == (False, "parent_record_unavailable")
 
 
 def test_review_record_repository_fields_can_straddle_transfer(monkeypatch):
@@ -1279,10 +1298,12 @@ def orchestrator_turn_reply(tmp_path, monkeypatch, capsys):
     return wait
 
 
-@pytest.mark.parametrize("status", ["running", "done"])
-def test_branchless_orchestrator_reads_child_authored_review_reply(orchestrator_turn_reply, status):
-    """Defect #2566: a lead without a PR checkout is refused its child's sealed review reply."""
-    result = orchestrator_turn_reply(lambda parent, child, review, pr, tasks: child.update(status=status))
+@pytest.mark.parametrize("child_changes", [
+    {"status": "running"}, {"status": "done"}, {"parent_task_id": "another-lead"}, {"parent_run_nonce": "previous-turn"},
+])
+def test_branchless_orchestrator_reads_the_review_it_ordered(orchestrator_turn_reply, child_changes):
+    """Defect #2566, #3414: a lead is refused the sealed reply of its own review for lack of a PR checkout or authorship."""
+    result = orchestrator_turn_reply(lambda parent, child, review, pr, tasks: child.update(child_changes))
     assert (result.get("result"), result.get("result_unavailable")) == (REPLY, None)
 
 
@@ -1304,14 +1325,9 @@ def test_branchless_orchestrator_reads_review_reply_under_accepted_custody(orche
 
 
 @pytest.mark.parametrize(("subject", "field", "value", "refusal"), [
-    ("child", "parent_task_id", "another-lead", "review_not_of_parent_branch"),
-    ("child", "repository_id", "org/other", "review_not_of_parent_branch"),
     ("lead", "repository_id", "org/other", "review_not_of_parent_branch"),
     ("lead", "status", "done", "parent_not_running"),
     ("lead", "settling_at", "2026-12-12T02:05:00+00:00", "parent_not_running"),
-    ("lead", "orchestrator", None, "review_not_of_parent_branch"),
-    ("lead", "orchestrator", {}, "review_not_of_parent_branch"),
-    ("child", "parent_run_nonce", "previous-turn", "review_not_of_parent_branch"),
     ("review", "parent_run_nonce", "previous-turn", "review_not_of_parent_branch"),
     ("review", "pr", None, "review_not_of_parent_branch"),
     ("pr", "isCrossRepository", True, "review_not_of_parent_branch"),
@@ -1319,8 +1335,8 @@ def test_branchless_orchestrator_reads_review_reply_under_accepted_custody(orche
     ("review", "result_sha256", "0" * 64, "result_unreadable"),
     ("review", "result_sha256", None, "result_unreadable"),
 ])
-def test_orchestrator_reply_refuses_unproven_child_pr_or_review(orchestrator_turn_reply, subject, field, value, refusal):
-    """Defect class: the lead receives a reply without live turn, ownership, head or seal evidence."""
+def test_orchestrator_reply_refuses_an_unproven_run_pr_or_review(orchestrator_turn_reply, subject, field, value, refusal):
+    """Defect class: the lead receives a reply without live turn, run, head or seal evidence."""
     def change(parent, child, review, pr, tasks):
         selected = {"lead": parent, "child": child, "review": review, "pr": pr}[subject]
         if value is None:
@@ -1331,17 +1347,6 @@ def test_orchestrator_reply_refuses_unproven_child_pr_or_review(orchestrator_tur
     result = orchestrator_turn_reply(change)
     assert "result" not in result
     assert result["result_unavailable"].split(":", 1)[0] == refusal
-
-
-def test_orchestrator_reply_refuses_ambiguous_branch_ownership(orchestrator_turn_reply):
-    """Defect class: a reused publish branch is treated as proof the child owns the PR."""
-    def reuse(parent, child, review, pr, tasks):
-        other = {**child, "schema_version": 2, "repository_id": ORCHESTRATOR_PR_REPO, "task_id": "previous-child",
-                 "run_nonce": "previous-child-nonce", "parent_run_nonce": "previous-turn"}
-        (tasks / "archive" / "previous-child.json").write_text(json.dumps(other), encoding="utf-8")
-
-    result = orchestrator_turn_reply(reuse)
-    assert (result.get("result"), result.get("result_unavailable")) == (None, "review_not_of_parent_branch")
 
 
 def test_relayed_dispatch_idempotency_ledger_persists_in_artifacts_and_reconciles_crashes(tmp_path, monkeypatch):

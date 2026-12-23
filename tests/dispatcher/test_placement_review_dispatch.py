@@ -1293,3 +1293,75 @@ def test_a_placed_worker_waits_for_its_own_child_where_the_child_runs(
     scope["run_nonce"] = "d" * 32  # a later run of the parent does not own this child
     assert cli.main(["wait", "child", "--run-nonce", run, "--reply"]) == 0
     assert json.loads(capsys.readouterr().out)["result_unavailable"] == "parent_run_mismatch"
+
+
+def _hand(second_pr, number, successor):
+    """Main's ledger as an accepted or moved handoff leaves it."""
+    path = pr_ownership.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with pr_ownership.locked(path) as data:
+        data["handoffs"][pr_ownership.pr_key(REPO, number)] = {
+            "successor": successor, "predecessor": "old-holder", "accepted_at": "2026-12-23T20:00:00+00:00",
+            "head": HEAD, "custody": [], "rerun_allowance": "unspent",
+        }
+
+
+@pytest.fixture
+def foreign_pr(coordinator_review, second_pr, tmp_path, monkeypatch):
+    """Another agent's open PR, with its commits and the review that agent ordered; main gave the PR to this task."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / f"{TASK}.json").rename(tmp_path / "tasks" / f"{TASK}.json")
+    second_pr.tasks = tmp_path / "tasks"
+    second_pr.pr.update(number=19, headRefName="claude/old-holder")
+    second_pr.commits[:] = [_commit("Change\n\nX-Agent: claude/old-holder")]
+    coordinator_review.write(parent_task_id="old-holder", parent_run_nonce="f" * 32)
+    _hand(second_pr, 19, TASK)
+    return SimpleNamespace(**vars(coordinator_review), tasks=second_pr.tasks, launched=second_pr.launched)
+
+
+def test_the_ledgers_owner_finishes_anothers_pr_on_its_own_branch(foreign_pr, monkeypatch, capsys):
+    """Defect class (#3414): a task that owns another agent's PR by main's ledger is refused for the PR's branch name."""
+    code, reply = _serve(capsys, "review-wait", **ORDERED, review_nonce="e" * 32)
+    assert code == 0 and reply["result"] == "VERDICT: CHANGES_REQUESTED\n"
+    assert _serve(capsys, "review-record", **ORDERED, pr=19) == (0, None)
+    assert _serve(capsys, "review-finding", **ORDERED, pr=19, finding="F1", label="wrong") == (0, None)
+    monkeypatch.setattr(cli, "_dispatch", lambda args, _submission=None: foreign_pr.launched.append(args.pr) or 0)
+    assert _serve(capsys, "review-dispatch", pr=19, head=HEAD, repo="machinery", branch="claude/old-holder", agent="agy",
+                  model="gemini-4-neon-high", effort="high", profile="infra", risk="critical") == (0, None)
+    assert foreign_pr.launched == [19]
+
+
+@pytest.mark.parametrize("branch", [BRANCH, f"{BRANCH}-2"])
+@pytest.mark.parametrize(("verb", "fields"), [
+    ("review-record", {}), ("review-finding", {"label": "fixed"}), ("review-budget", {"head": HEAD}),
+])
+def test_the_old_holder_cannot_act_on_a_pr_that_moved(foreign_pr, capsys, branch, verb, fields):
+    """Defect class (#3414): two writers at once, because the old holder keeps its recorded branch or own review."""
+    foreign_pr.pr.update(number=17, headRefName=branch)
+    foreign_pr.write(parent_task_id=TASK, parent_run_nonce=NONCE)
+    _hand(foreign_pr, 17, "new-holder")
+    request = {**fields, "pr": 17} if verb == "review-budget" else {**ORDERED, **fields}
+    assert _serve(capsys, verb, **request)[1]["error"] == "relay_review_branch_mismatch"
+    assert not foreign_pr.calls
+
+
+@pytest.mark.parametrize(("moved", "refused"), [("new-holder", True), (TASK, False)])
+def test_a_queued_review_starts_only_for_the_prs_owner(foreign_pr, moved, refused):
+    """Defect class (#3414): the old holder's waiting review starts after its PR moved, and spends the new owner's round."""
+    foreign_pr.pr.update(number=17, headRefName=BRANCH)
+    _hand(foreign_pr, 17, moved)
+    ticket = {"submitter": TASK, "writer_run": NONCE, "branch": BRANCH, "pr": 17, "pinned_head": HEAD}
+    if refused:
+        with pytest.raises(ValueError, match="queued_review_not_owned"):
+            peer_relay.check_queued_writer(ticket)
+    else:
+        peer_relay.check_queued_writer(ticket)
+
+
+def test_each_seat_of_a_two_family_change_can_name_the_other_familys_author(second_pr, capsys):
+    """Defect class (#3414): the owner of a change with two author families cannot start its own family's seat."""
+    code, reply = _serve(capsys, "review-dispatch", pr=18, head=HEAD, repo="machinery", branch=f"{BRANCH}-2", agent="codex",
+                         model="gpt-6.2-sol", author_model="claude-opus-5-6", effort="high", profile="infra", risk="critical")
+    assert (code, reply) == (0, None)
+    assert second_pr.launched == [(f"{BRANCH}-2", HEAD, 18, "claude-opus-5-6")]

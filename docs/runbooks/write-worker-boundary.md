@@ -195,18 +195,16 @@ any other delivery or fence, and both verbs on a placed run. Inside the boundary
 
 The owning write worker records the finished review through `record_cf_verdict.py`. The reviewer supplies its structured result and cannot publish a verdict or act for a child task.
 
-`dispatch wait <review> --run-nonce <nonce> --reply` gives the running parent the sealed review reply
-when the review is on the parent's recorded publish or worktree branch in the same repository. For a
-replacement PR on another branch, the parent needs recorded accepted ownership of that repository and
-PR. The dispatcher verifies the PR branch and pinned commit when it admits the read-only review. A
-running task with recorded accepted ownership can also read the review of a settled parent if the review
-branch matches the running task's publish branch, or its worktree branch if it has no publish branch.
-Each path requires the running task's worktree HEAD to match the reviewed commit. A bound review
+`dispatch wait <review> --run-nonce <nonce> --reply` gives the sealed review reply to a running task in
+the review's repository: the run that ordered the review, whatever the PR's branch is called, or the task
+that main's ownership ledger names as the PR's owner, also while the task that ordered the review still
+runs. The reviewed commit must be current: the task's worktree HEAD for a review of its recorded publish or
+worktree branch, else the PR's live head on GitHub. A bound review
 attempt has no branch or PR, so only its running parent in the same repository reads its reply, with no
 HEAD check: the attempt's manifest pins every input to its dispatch commit. That reply is the exact
 result bytes, and it is refused unless they hash to the record's `result_sha256`. A refused request
-returns `result_unavailable` in place of the reply. For example, a running parent without accepted
-ownership receives `review_not_of_parent_branch` for a review on an unrecorded branch.
+returns `result_unavailable` in place of the reply. For example, a task that neither
+ordered the review nor owns the PR receives `caller_not_parent`.
 
 The boundary receipt includes the launch mode and GitHub read-relay outcomes. Setup or canary failure
 refuses the run, with no uncontained fallback.
