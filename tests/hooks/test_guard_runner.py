@@ -248,18 +248,16 @@ HOOK_OVERDUE = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded i
     (config.AGY_BASH_MODE, "validation", HOOK_OVERDUE),
     (config.AGY_BASH_MODE, "guard-secret-print", SECRET_OVERDUE),
     (config.GUARD_MODE, "guard-secret-print", SECRET_OVERDUE),
-    (config.GUARD_MODE, "guard-secret-print", HOOK_OVERDUE),
     (config.AGY_BASH_MODE, "guard-primary-checkout-write", HOOK_OVERDUE),
     (config.PRIMARY_GUARD_MODE, "guard-primary-checkout-write", HOOK_OVERDUE),
 ])
 def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, hanging, reason):
     """Defect class: a stalled event, validation or guard leaving no decision, or one that names a wrong cause."""
-    seconds = (60, 0.5) if reason == SECRET_OVERDUE else (config.AGY_ANSWER_MARGIN + 2, 60)
-    entry = tmp_path / "entry.py"  # The real entry with shorter deadlines and one guard that never ends.
+    entry = tmp_path / "entry.py"  # The real entry with a shorter deadline and one guard that never ends.
     entry.write_text(
         "import runpy, sys, threading\n"
-        "from lu_machinery.agent_runtime import agy_hook_config as config, secret_print_hook\n"
-        f"config.AGY_PROVIDER_SECONDS[{mode!r}], secret_print_hook.DEFAULT_TIMEOUT = {seconds}\n"
+        "from lu_machinery.agent_runtime import agy_hook_config as config\n"
+        f"config.AGY_PROVIDER_SECONDS[{mode!r}] = {config.AGY_ANSWER_MARGIN + 2}\n"
         "real = runpy.run_module\n"
         "def run(module, **options):\n"
         f"    while module.endswith({hanging!r}):\n"
@@ -368,7 +366,7 @@ class Clock:
     ITIMER_REAL, SIGALRM = signal.ITIMER_REAL, signal.SIGALRM
 
     def __init__(self, delays, end):
-        self.now, self.end, self.delays, self.step, self.rings_at_once = 0.0, end, delays, 0, False
+        self.now, self.end, self.delays, self.step = 0.0, end, delays, 0
 
     def monotonic(self):
         self.now += self.delays.get(self.step, 0)
@@ -384,25 +382,21 @@ class Clock:
     def setitimer(self, _which, seconds):
         now = self.monotonic()
         self.end = now + seconds if seconds else None
-        self.rings_at_once = seconds == 0.001  # The deadline has passed already.
 
     def signal(self, *_):
         return signal.SIG_DFL
 
+    def raise_signal(self, _which):
+        raise Denied
+
 
 @pytest.mark.parametrize("inherited", [None, 5, 9])
 def test_no_delay_moves_the_agy_deadline(monkeypatch, inherited):
-    """Defect class: a timer that is set, checked or given back from an old reading and ends after the deadline."""
+    """Defect class: a timer that is set or checked from an old reading, cleared or replaced, and ends after the deadline."""
     ends = []
 
-    def alarm():
-        ends.append(0 if clock.rings_at_once else clock.end)
-
     def guards(mode):
-        alarm()
-        with guard_runner.deadline(4, None):  # The secret guard's own shorter limit.
-            alarm()
-        alarm()
+        ends.append(clock.end)
 
     monkeypatch.setattr(config, "_run_native_hook", guards)
     monkeypatch.setattr(config, "_agy_seconds_left", lambda mode: 8 - clock.monotonic())
@@ -411,9 +405,8 @@ def test_no_delay_moves_the_agy_deadline(monkeypatch, inherited):
     for place in places:
         for delays in itertools.product((1.3, 3), repeat=len(place)):
             clock = Clock(dict(zip(place, delays, strict=True)), inherited)
-            for module in (config, guard_runner):
-                monkeypatch.setattr(module, "signal", clock)
-                monkeypatch.setattr(module, "time", clock)
+            monkeypatch.setattr(config, "signal", clock)
+            monkeypatch.setattr(config, "time", clock)
             ends.clear()
             with contextlib.suppress(Denied):
                 config.run_native_hook(config.AGY_BASH_MODE)
@@ -430,17 +423,18 @@ def test_agy_hook_with_an_unknown_start_denies(monkeypatch, capsys):
     assert answer["decision"] == "deny" and "hook_start_unknown" in answer["reason"]
 
 
-def test_an_inner_deadline_gives_the_enclosing_one_back():
-    """Defect class: the first guard's own deadline switching off the deadline of the whole event."""
-    def enclosing(*_):
-        raise AssertionError
-
-    with guard_runner.deadline(30, enclosing):
-        with guard_runner.deadline(5, lambda *_: None):
-            assert signal.getitimer(signal.ITIMER_REAL)[0] <= 5
-        assert 5 < signal.getitimer(signal.ITIMER_REAL)[0] <= 30 and signal.getsignal(signal.SIGALRM) is enclosing
-        with guard_runner.deadline(60, lambda *_: None):
-            assert signal.getsignal(signal.SIGALRM) is enclosing
+@pytest.mark.parametrize("mode", config.AGY_PROVIDER_SECONDS)
+def test_agy_guards_leave_the_alarm_of_the_hook_run_alone(monkeypatch, capsys, mode):
+    """Defect class: a guard's own limit that clears or replaces the only alarm, so a later stall has no denial."""
+    changes, timer = [], signal.setitimer
+    monkeypatch.setattr(signal, "setitimer", lambda *new: changes.append(new) or timer(*new))
+    monkeypatch.setattr(config, "hook_environment", lambda context: {})
+    raw = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}).encode()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    handler = signal.getsignal(signal.SIGALRM)
+    assert config._run_agy_guards(mode, None) == 0
+    assert not changes and signal.getsignal(signal.SIGALRM) is handler
+    assert "decision" in json.loads(capsys.readouterr().out)  # The last guard answered.
 
 
 @pytest.mark.parametrize(("arguments", "command", "expected"), [

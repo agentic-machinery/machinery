@@ -26,11 +26,9 @@ import runpy
 import signal
 import subprocess
 import sys
-import time
 import traceback
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from types import FrameType
 from typing import NoReturn
 
 GUARD_PACKAGE = "agents_extensions.shared.hooks"
@@ -67,7 +65,7 @@ def _refuse(name: str, problem: str) -> str:
     return f"BLOCKED: guard {name} {problem}; refusing the call.\n"
 
 
-def _venv_guard(raw: bytes, seconds: float) -> tuple[int, str, str]:
+def _venv_guard(raw: bytes, seconds: float | None) -> tuple[int, str, str]:
     """Run the shell guard unless its own first test provably passes the command."""
     from lu_machinery.common import json_depth
     from lu_machinery.common.repo_root import machinery_path
@@ -92,45 +90,12 @@ def _venv_guard(raw: bytes, seconds: float) -> tuple[int, str, str]:
     return result.returncode, result.stdout.decode("utf-8", "replace"), result.stderr.decode("utf-8", "replace")
 
 
-def alarm_by(ends: float) -> None:
-    """Let the alarm ring no later than the monotonic time ``ends``, and never move a running alarm later.
+@contextmanager
+def _isolated(name: str, raw: bytes, seconds: float | None, overdue_status: int) -> Iterator[None]:
+    """Give one guard its own stdin and deadline, and undo its process-wide changes.
 
-    The timer takes a duration, so a delay just before it is set moves its end. It is therefore read back,
-    between two readings of the clock: a delay between any of them only makes the check stricter.
+    Without ``seconds`` the caller's own alarm stays as it is.
     """
-    while True:
-        before, armed, now = time.monotonic(), signal.getitimer(signal.ITIMER_REAL)[0], time.monotonic()
-        if 0 < armed <= ends - now:
-            return
-        if armed:
-            ends = min(ends, before + armed)
-        signal.setitimer(signal.ITIMER_REAL, max(ends - now - 0.01, 0.001))
-        if ends - now <= 0.01:
-            return  # It rings at once.
-
-
-@contextmanager
-def deadline(seconds: float, overdue: Callable[[int, FrameType | None], NoReturn]) -> Iterator[None]:
-    """End the process through ``overdue`` after ``seconds``; an enclosing deadline that ends first stays in force."""
-    now = time.monotonic()
-    enclosing = signal.getitimer(signal.ITIMER_REAL)[0]
-    if 0 < enclosing <= seconds:
-        yield
-        return
-    previous = signal.signal(signal.SIGALRM, overdue)
-    try:
-        alarm_by(now + seconds)
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        if enclosing:
-            alarm_by(now + enclosing)
-
-
-@contextmanager
-def _isolated(name: str, raw: bytes, seconds: float, overdue_status: int) -> Iterator[None]:
-    """Give one guard its own stdin and deadline, and undo its process-wide changes."""
     env, path, argv, cwd, stdin = dict(os.environ), sys.path[:], sys.argv[:], os.getcwd(), sys.stdin
 
     def overdue(_signum: int, _frame: object) -> NoReturn:
@@ -138,11 +103,16 @@ def _isolated(name: str, raw: bytes, seconds: float, overdue_status: int) -> Ite
             os.write(2, _refuse(name, f"exceeded {seconds:g}s").encode())
         os._exit(overdue_status)
 
+    previous = signal.signal(signal.SIGALRM, overdue) if seconds else None
     sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding=stdin.encoding, errors=stdin.errors)
+    if seconds:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
-        with deadline(seconds, overdue):
-            yield
+        yield
     finally:
+        if seconds:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
         sys.stdin, sys.path[:], sys.argv[:] = stdin, path, argv
         if dict(os.environ) != env:
             os.environ.clear()
@@ -150,7 +120,7 @@ def _isolated(name: str, raw: bytes, seconds: float, overdue_status: int) -> Ite
         os.chdir(cwd)
 
 
-def run_guard(name: str, raw: bytes, seconds: float, *, overdue_status: int = 2) -> tuple[int, str, str]:
+def run_guard(name: str, raw: bytes, seconds: float | None, *, overdue_status: int = 2) -> tuple[int, str, str]:
     """Return one guard's exit status, stdout and stderr; raise ``GuardFailure`` when it crashes.
 
     ``overdue_status`` 0 is only for a last step that decides nothing: it lets the call through.

@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, alarm_by, run_guard, run_guards
+from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, run_guard, run_guards
 from lu_machinery.common import json_depth
 from lu_machinery.common.acp_runtime_lock import process_start_time
 from lu_machinery.common.repo_root import (
@@ -195,7 +195,7 @@ def _run_agy_guards(mode: str, context: HostContext) -> int:
             return secret_print_hook.emit_decision("agy", False, message)
     if mode != GUARD_MODE:
         try:
-            code, answer, notes = run_guard("guard-primary-checkout-write", raw, AGY_PROVIDER_SECONDS[mode])
+            code, answer, notes = run_guard("guard-primary-checkout-write", raw, None)
         except GuardFailure as exc:
             code, answer, notes = 2, "", str(exc)
         sys.stderr.write(notes)
@@ -263,6 +263,24 @@ def _agy_seconds_left(mode: str) -> float | None:
     return AGY_PROVIDER_SECONDS[mode] - AGY_ANSWER_MARGIN - max(age, 0)
 
 
+def _alarm_by(ends: float) -> None:
+    """Let the alarm ring no later than the monotonic time ``ends``, and never move a running alarm later.
+
+    A re-entry leaves its alarm running. The timer takes a duration, so a delay just before it is set
+    moves its end. It is therefore read back, between two readings of the clock: a delay between any
+    of them only makes the check stricter.
+    """
+    while True:
+        before, armed, now = time.monotonic(), signal.getitimer(signal.ITIMER_REAL)[0], time.monotonic()
+        if 0 < armed <= ends - now:
+            return
+        if armed:
+            ends = min(ends, before + armed)
+        if ends - now <= 0.01:
+            signal.raise_signal(signal.SIGALRM)  # Too late: the handler denies here and ends the process.
+        signal.setitimer(signal.ITIMER_REAL, ends - now - 0.01)
+
+
 def run_native_hook(mode: str) -> int:
     """Run a registered hook; an AGY guard mode answers within its deadline, whatever the hook waits for."""
     if mode not in AGY_PROVIDER_SECONDS:
@@ -275,7 +293,7 @@ def run_native_hook(mode: str) -> int:
         now, seconds = time.monotonic(), _agy_seconds_left(mode)
         if seconds is None:
             return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
-        alarm_by(now + seconds)  # The alarm that a re-entry left running ends in time and stays.
+        _alarm_by(now + seconds)
         return _run_native_hook(mode)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)

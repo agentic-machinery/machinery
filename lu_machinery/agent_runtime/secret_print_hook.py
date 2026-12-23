@@ -13,6 +13,7 @@ import argparse
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -123,7 +124,10 @@ def end_agy_denied(reason: str) -> NoReturn:
 
 
 def decide_agy(raw: bytes) -> tuple[bool, str]:
-    """Judge one AGY event with the shared guard in this process; any problem denies."""
+    """Judge one AGY event with the shared guard in this process; any problem denies.
+
+    The alarm belongs to the caller's hook run. Only its text changes while the guard runs.
+    """
     from lu_machinery.agent_runtime import guard_runner
     from lu_machinery.common import json_depth
 
@@ -135,8 +139,11 @@ def decide_agy(raw: bytes) -> tuple[bool, str]:
             return True, ""
         payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
         overdue = BLOCK_PREFIX + "shared guard deadline exceeded.\n"
-        with guard_runner.deadline(DEFAULT_TIMEOUT, lambda *_: end_agy_denied(overdue)):
-            return _verdict(*guard_runner.run_guard("guard-secret-print", payload.encode(), DEFAULT_TIMEOUT))
+        previous = signal.signal(signal.SIGALRM, lambda *_: end_agy_denied(overdue))
+        try:
+            return _verdict(*guard_runner.run_guard("guard-secret-print", payload.encode(), None))
+        finally:
+            signal.signal(signal.SIGALRM, previous)
     except guard_runner.GuardFailure:
         return False, BLOCK_PREFIX + "shared guard failed.\n"
     except (ValueError, RecursionError):
