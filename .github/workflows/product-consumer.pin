@@ -12,9 +12,10 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-22 by hand for agentic-machinery/machinery#3249: learn-ukrainian/learn-ukrainian.github.io#14260
-# reads the offered Claude AGY and Grok review seats from the installed release, which no longer has the AGY one.
-commit 58dd1677dc2fbdb99d122b96f3cb3d6c8492e194
+# Pinned 2026-12-23 by hand for agentic-machinery/machinery#3249: learn-ukrainian/learn-ukrainian.github.io#14260
+# reads the offered Claude AGY and Grok review seats from the installed release, which no longer has the AGY one, and
+# learn-ukrainian/learn-ukrainian.github.io#14268 replays its AGY review fixture with a Claude model that AGY serves.
+commit 5a03f303695199a7fe209587a335ce8f31bd8976
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
