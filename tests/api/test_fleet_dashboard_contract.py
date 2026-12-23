@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from html.parser import HTMLParser
 
 from fastapi import FastAPI
 
@@ -73,6 +74,55 @@ def test_cloud_sessions_show_state_and_result() -> None:
     assert '<td data-label="State" class="ok">running</td>' in html and 'class="warn">unknown</td>' in html
     assert "unavailable" in _render_outside({"cloud_sessions": {"availability": "unavailable", "sessions": []}})
     assert "unavailable" in _render_outside({})
+
+
+def _cells(html: str) -> dict[str, list[tuple[str, str]]]:
+    """The text and tone of each cell of a rendered table, by the text of the row's first cell."""
+    rows: list[list[tuple[str, str]]] = []
+
+    class Reader(HTMLParser):
+        cell = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag == "tr":
+                rows.append([])
+            elif tag == "td":
+                self.cell = True
+                rows[-1].append(("", dict(attrs).get("class") or ""))
+
+        def handle_endtag(self, tag: str) -> None:
+            self.cell = self.cell and tag != "td"
+
+        def handle_data(self, data: str) -> None:
+            if self.cell:
+                rows[-1][-1] = (rows[-1][-1][0] + data, rows[-1][-1][1])
+
+    Reader().feed(html)
+    return {row[0][0]: row[1:] for row in rows if row}
+
+
+def test_external_coordinators_show_contact_silence_and_waiting_messages() -> None:
+    """Defect class: a silent coordinator looks connected, or one without mail is called silent on acknowledgements alone."""
+    def row(seat: str, at: str | None, source: str | None, silent: bool | None, queued: int | None = 0) -> dict:
+        return {"seat": seat, "kind": "external", "queued": queued, "last_activity_at": at, "last_activity_source": source, "silent": silent}
+
+    payload = {
+        "driver_roster": "available", "external_roster": "available", "external_silence_hours": 24, "contact_log": "available",
+        "seats": [row("heard", "2026-12-23T10:00:00Z", "contact", False, 2), row("silent", "2026-12-01T10:00:00Z", "ack", True),
+                  row("never", None, None, True), row("unread", None, None, None, None), {"seat": "own", "kind": "driver"}]}
+    html = _render_outside(payload)
+    cells = _cells(html)
+    assert {name: state[1] for name, (state, *_) in cells.items()} == {"heard": "ok", "silent": "bad", "never": "bad", "unread": "warn"}
+    assert cells["heard"][2][0] == "2" and "warn" in cells["unread"][2][1]
+    assert "acknowledged" in cells["silent"][1][0] and "acknowledged" not in cells["heard"][1][0]
+    assert "unavailable" in html  # the cloud half; it does not hide this one
+    cells = _cells(_render_outside({**payload, "contact_log": "unavailable"}))
+    assert {name: state[1] for name, (state, *_) in cells.items()} == {"heard": "ok", "silent": "warn", "never": "warn", "unread": "warn"}
+    cloud = {"availability": "available", "unreadable": 0, "sessions": [{
+        "repository": "owner/repo", "commit": "a" * 9, "shard": 1, "shards": 1, "started_at": "2026-12-23T10:00:00Z",
+        "state": "running", "result": None, "counts": {}}]}
+    html = _render_outside({**payload, "external_roster": "unavailable", "cloud_sessions": cloud})
+    assert "unavailable" in html and len(_cells(html)) == 1
 
 
 def test_live_worker_shown_without_its_server() -> None:

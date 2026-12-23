@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse
 
 from lu_machinery import state_paths
 from lu_machinery.ci import cloud_test_run
+from lu_machinery.common import json_depth
 from lu_machinery.control_plane import storage
 from lu_machinery.control_plane.health import read_failure_code
 from lu_machinery.fleet_comms import message_plane
@@ -106,6 +107,8 @@ MAX_DETAIL_ROWS = 100
 MAX_ACP_SCAN = 500
 MAX_ACTIVITY_SCAN = 500
 AUTHORITY_HEALTH_WINDOW_HOURS = 24
+# An external coordinator not heard for this long is marked on the Fleet page: a notebook may sleep for a night.
+EXTERNAL_SILENCE_HOURS = 24
 
 _DELIVERY_STATES = frozenset(get_args(AuthorityDeliveryState))
 _DELIVERY_WINDOWS = OBSERVATION_WINDOWS
@@ -649,6 +652,19 @@ def _fleet_panel(payload: dict[str, Any], *, unavailable: bool) -> JSONResponse:
     return JSONResponse(payload, headers=headers)
 
 
+def _external_contacts(ctx: MonitorContext) -> dict[str, datetime] | None:
+    """The last contact of each external coordinator, as the message gateway writes it, or ``None`` without its file."""
+    try:
+        text = (_plane_root(ctx) / "external-contacts.json").read_text(encoding="utf-8")
+        data = json_depth.loads(text, max_depth=5)
+        if data["schema"] != "external-contacts.v1":
+            return None
+        contacts = {name: _panel_datetime(value) for name, value in data["contacts"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, PlaneRootAnchorError):
+        return None
+    return {name: at for name, at in contacts.items() if at is not None}
+
+
 def _cloud_sessions(now: datetime) -> dict[str, Any]:
     """The cloud sessions that cloud_test_run started on this server. No session is asked; only its files are read."""
     try:
@@ -700,6 +716,7 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     )
     lease_by_stream = {lease["stream_id"]: lease for lease in leases} if lease_availability == "available" else {}
     stream_by_seat = _seat_streams(seats, ctx)
+    contacts = _external_contacts(ctx)
     items = []
     for seat in seats:
         stream_id = stream_by_seat.get(seat.seat)
@@ -719,6 +736,9 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
         last_activity_at, source = ack_at, "ack" if ack_at is not None else None
         if lease_at is not None and (ack_at is None or lease_at > ack_at):
             last_activity_at, source = lease_at, "lease"
+        contact_at = (contacts or {}).get(seat.seat) if seat.kind == "external" else None
+        if contact_at is not None and (last_activity_at is None or contact_at > last_activity_at):
+            last_activity_at, source = contact_at, "contact"
         queued = None
         if availability == "available":
             queued = stats["queued"] if stats is not None else 0
@@ -733,6 +753,11 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
             "lease_state": lease_state,
             "lease_reason": lease_reason,
         })
+        if seat.kind == "external":
+            # Without the plane an unknown last contact is no silence.
+            known = last_activity_at is not None or availability == "available"
+            silent = last_activity_at is None or now - last_activity_at > timedelta(hours=EXTERNAL_SILENCE_HOURS)
+            items[-1]["silent"] = silent if known else None
     return _fleet_panel(
         {
             "read_only": True,
@@ -741,6 +766,8 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
             "external_roster": external_roster,
             "lease_availability": lease_availability,
             "seats": items,
+            "contact_log": "unavailable" if contacts is None else "available",
+            "external_silence_hours": EXTERNAL_SILENCE_HOURS,
             "cloud_sessions": _cloud_sessions(now),
             "total": len(items) if availability == "available" and roster_available else None,
         },
