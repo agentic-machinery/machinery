@@ -379,19 +379,21 @@ nothing.
 
 The installed timer configures the read-only holder helper through
 `LU_TMP_SWEEP_HOLDER_PROBE`. A successful helper run augments the sweep's
-process view for `/tmp`, `/var/tmp` and `/dev/shm`. The output is a stream
-of NUL-terminated PID, kind and path records. The sweep validates the whole
-stream and uses the paths inside those areas. Newer helpers also emit valid
-paths elsewhere, including process roots and executables.
+process view. The output is a stream of NUL-terminated PID, kind and path
+records, and the sweep validates the whole stream. The first helper version
+printed only paths in `/tmp`, `/var/tmp` and `/dev/shm`; the current one prints
+every held path, including process roots and executables. For a location
+outside those three areas, such as `--batch-state`, the sweep accepts the run
+only when the output holds at least one path outside them. Otherwise it reports
+`out_of_scope` / `location_outside_probe_areas`.
 
 An interactive dry run needs the same helper binding (`LU_TMP_SWEEP_HOLDER_PROBE`)
 to reproduce the timer's coverage. Without it, `holder_probe.outcome` is `unset`
 and `process_probe_complete` stays `false` on any host with other users' or
 non-dumpable processes. Check `process_probe_complete` and `holder_probe.reason`
 in the summary. A failed helper run, malformed records or a location outside
-the helper's coverage (such as `--batch-state`, which reports `out_of_scope` /
-`location_outside_probe_areas`) leaves the sweep dependent on the invoking
-user's process view.
+the helper's coverage leaves the sweep dependent on the invoking user's process
+view.
 
 If `process_probe_complete` is `true` and `bytes_reclaimable` is zero, check
 `by_reason` and `bytes_by_reason` for the retention decisions. `unattributed`

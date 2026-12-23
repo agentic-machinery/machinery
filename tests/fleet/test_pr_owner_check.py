@@ -12,6 +12,7 @@ import pytest
 from lu_machinery.common import git_credentials
 from lu_machinery.common.github_client import GitHubRateLimited, Result
 from lu_machinery.fleet import pr_owner_check as check
+from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 
 PUBLIC = "learn-ukrainian/learn-ukrainian.github.io"
@@ -116,6 +117,7 @@ def fake_supervisor(monkeypatch, *, running):
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(dead_worker_state, "_pid_namespace", lambda: dead_worker_state.INITIAL_PID_NAMESPACE)
 
 
 @pytest.mark.parametrize(

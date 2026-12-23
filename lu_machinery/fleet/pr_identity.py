@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
 DEFAULT_PROBE_TIMEOUT_SECONDS = 30.0
 _REPO_SLUG_TIMEOUT_SECONDS = 15.0
+# PR ownership asks while it holds its shared ledger lock, so a stalled host must not hold the answer open.
+_HOST_LIVENESS_TIMEOUT_SECONDS = 10.0  # not-a-parameter: bounds this lock holder, part of the broker protocol
 ACTIVE_TASK_STATUSES = frozenset({"spawning", "running"})
 
 # Same isolation contract as the reaper modules: gh/git must resolve nothing
@@ -103,7 +105,8 @@ def record_repository(record: Mapping[str, object], repos: Mapping[str, FleetRep
 def supervisor_liveness(record: Mapping[str, Any] | None) -> bool | None:
     """Check the dispatch supervisor's recorded boot ID and process start time.
 
-    ``None`` means the record or host lacks the evidence needed to decide.
+    ``None`` means the record or host lacks the evidence needed to decide. A caller in a private
+    PID namespace cannot read that identity itself, so it takes the host's verdict on the same run.
     """
     if record is None or record.get("status") not in ACTIVE_TASK_STATUSES:
         return False
@@ -111,11 +114,11 @@ def supervisor_liveness(record: Mapping[str, Any] | None) -> bool | None:
     if not pid or not isinstance(started, str) or not started:
         return None
     # Dispatch records name host supervisors. In a private PID namespace even an
-    # exact numeric match could be an unrelated process. Preserve custody on unknown.
+    # exact numeric match could be an unrelated process. Only the launcher's host broker can decide.
     from lu_machinery.orchestration import dead_worker_state
 
     if dead_worker_state._pid_namespace() != dead_worker_state.INITIAL_PID_NAMESPACE:
-        return None
+        return _host_supervisor_liveness(record)
     try:
         stat = Path(f"/proc/{int(pid)}/stat").read_text()
     except FileNotFoundError:
@@ -131,6 +134,25 @@ def supervisor_liveness(record: Mapping[str, Any] | None) -> bool | None:
     if fields[0] == "Z":
         return False
     return f"{boot}:{start_ticks}" == started
+
+
+def _host_supervisor_liveness(record: Mapping[str, Any]) -> bool | None:
+    """Ask the AGY launcher's broker for this exact run (#2465); no broker or no clear answer is unknown."""
+    from lu_machinery.dispatcher import write_boundary
+
+    endpoint = os.environ.get(write_boundary.AGY_REVIEW_BROKER_ENV)
+    if not endpoint:
+        return None
+    run = {"task_id": record.get("task_id"), "run_nonce": record.get("run_nonce")}
+    try:
+        reply = write_boundary.broker_call(
+            "supervisor-liveness", run, path=endpoint, timeout=_HOST_LIVENESS_TIMEOUT_SECONDS)
+        if reply.get("returncode") != 0:
+            return None
+        alive = json_depth.loads(reply["stdout"], max_depth=8)["alive"]  # not-a-parameter: the reply is one flat object
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return alive if isinstance(alive, bool) else None
 
 
 def _sanitized_env() -> dict[str, str]:

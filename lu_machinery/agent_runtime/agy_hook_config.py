@@ -49,6 +49,7 @@ from lu_machinery.common.repo_root import (
 )
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.host_context import (
+    HostContext,
     HostContextError,
     SandboxStateContext,
     hook_environment,
@@ -185,6 +186,19 @@ def _run_projected_secret_guard(context: SandboxStateContext) -> int:
     return emit_decision("agy", allowed, message)
 
 
+def _run_codex_policy(context: HostContext) -> int:
+    """Run the Codex PreToolUse policy here; anything but a clean allow is exit 2."""
+    from lu_machinery.agent_runtime import codex_hook_policy
+
+    os.environ.update(hook_environment(context))
+    code = codex_hook_policy.main([
+        "--python-bin", os.fspath(context.runtime.python),
+        "--hooks-dir", os.fspath(machinery_path("agents_extensions/shared/hooks")),
+        "--canonical-root", os.fspath(context.repos["machinery"]),
+    ])
+    return 2 if code else 0
+
+
 def run_native_hook(mode: str) -> int:
     """Validate the host binding before starting a registered hook."""
     if mode not in NATIVE_HOOK_MODES:
@@ -221,6 +235,11 @@ def run_native_hook(mode: str) -> int:
             return run_guards(CLAUDE_BASH_GUARDS, sys.stdin.buffer.read())
         except OSError:
             return _refuse_hook(mode, "hook_exec_failed", "installed guards could not be started")
+    if mode == "codex-pre-tool-use" and not (
+        os.environ.get("SESSION_SEAT") == "cto" and os.environ.get("CODEX_SESSION") == "1"
+    ):
+        # The shell entry repeats the binding check and adds only the CTO seat's identity check.
+        return _run_codex_policy(context)
     if mode in CLAUDE_GUARD_MODES:
         argv = [python, "-I", "-m", f"agents_extensions.shared.hooks.{mode.removeprefix('claude-')}"]
     elif mode == "claude-audit-hook":
