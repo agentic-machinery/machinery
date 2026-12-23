@@ -435,10 +435,10 @@ not permanent routing weights and do not override current Monitor pool verdicts.
   memory, web, MCP, and LSP tools inside the Grok ACP server. This is required
   in addition to ACPX `--deny-all --no-fs --no-terminal --allowed-tools ""`:
   ACPX client flags alone do not remove native Grok tools.
-- AGY uses the project-owned text ACP server. It accepts one text
-  prompt, runs source-blind in a fresh temporary directory, and removes that
-  directory after the turn. AGY runs `plan` + sandbox without permission
-  bypasses. DeepSeek's standing route is first-party via
+- AGY is refused for text-only talk: its CLI runs web search even when the
+  settings deny every tool. `ask-agy` runs as a read-only dispatch
+  ([seat table](acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat)).
+  DeepSeek's standing route is first-party via
   `opencode acp --pure`, with deny-all tool confinement; see
   [the DeepSeek route contract](#deepseek-acp--historical-hermes-route-retired).
 - GLM uses native `opencode acp --pure`, pinned to

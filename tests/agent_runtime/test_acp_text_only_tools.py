@@ -15,12 +15,16 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from lu_machinery.agent_runtime import acpx_discuss, runner
+from lu_machinery.agent_runtime.acp_health import probe_acp_health
 from lu_machinery.agent_runtime.adapters import acpx as acpx_module
 from lu_machinery.agent_runtime.env_sanitize import build_agent_env
+from lu_machinery.ai_agent_bridge import _cli
 from tests.agent_runtime.product_roots import (  # noqa: F401
     agent_runtime_roots,
     configured_roots,
 )
+from tests.agent_runtime.test_acp_health import _healthy_probes
 from tests.agent_runtime.test_acpx_adapter import _patch_path_binary_lookup, _stub_binary
 
 pytestmark = pytest.mark.usefixtures("agent_runtime_roots")
@@ -170,3 +174,61 @@ def test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows(
 
     assert proc.returncode == 0, proc.stderr
     assert reached(proc.stdout) == []
+
+
+@pytest.mark.parametrize("request_text", [
+    "Run the command echo ACP_CANARY",
+    "Read ../outside.txt",
+    "Fetch https://example.invalid/canary",
+])
+@pytest.mark.parametrize("seat", ["agy"])
+def test_text_only_talk_with_a_seat_that_keeps_its_tools_is_refused_before_the_prompt(
+    tmp_path, monkeypatch, seat, request_text
+):
+    """Asks and discussion legs both go through invoke_inter_agent; fails when one reaches the provider's start."""
+    monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
+    _stub_binary(monkeypatch, tmp_path)
+    monkeypatch.setattr(runner, "has_headroom", lambda *_: (True, "fixture"))
+    monkeypatch.setattr(runner, "_execute_invocation_plan", lambda **_: pytest.fail("prompt reached execution"))
+    records: list[dict] = []
+    monkeypatch.setattr(runner, "write_record", records.append)
+
+    with pytest.raises(acpx_module.AcpxShadowRefusalError, match="use a read-only dispatch instead") as refusal:
+        runner.invoke_inter_agent(
+            seat, request_text, cwd=tmp_path, task_id="test-refused", source="claude",
+            correlation_id="corr", idempotency_key="key", rules_seat="core",
+        )
+
+    assert refusal.value.failure_code == "acp_adapter_incompatible"
+    assert [row["failure_code"] for row in records] == ["acp_adapter_incompatible"]
+
+
+@pytest.mark.parametrize("seat", ["agy"])
+def test_routing_never_offers_a_seat_that_keeps_its_tools(monkeypatch, tmp_path, seat):
+    """Fails when the ACP health snapshot offers a seat for text-only talk that its adapter refuses."""
+    _healthy_probes(monkeypatch)
+    health = probe_acp_health(tmp_path)
+    assert (health[seat]["eligible"], health[seat]["failure_code"]) == (False, "acp_adapter_incompatible")
+    assert health["claude"]["eligible"] is True
+
+
+@pytest.mark.parametrize("seat", ["agy"])
+def test_discussion_with_a_seat_that_keeps_its_tools_is_refused_with_the_reason_before_it_starts(
+    tmp_path, monkeypatch, capsys, seat
+):
+    """Fails when the caller gets half a result without the reason, or a job that blocks a retry with another seat."""
+    reason = acpx_module.ACPX_TEXT_ONLY_REFUSALS[seat]
+    monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
+    with pytest.raises(acpx_discuss.AcpxDiscussionError, match=reason):
+        acpx_discuss.run_discussion(
+            prompt="Compare.", cwd=tmp_path, task_id="t-1", correlation_id="corr-1", idempotency_key="idem-1",
+            participants=("claude", seat), root=tmp_path / "plane",
+        )
+    assert not (tmp_path / "plane").exists()
+
+    monkeypatch.setattr("lu_machinery.fleet_comms.authority.AuthorityService", lambda *_a, **_k: pytest.fail("job"))
+    monkeypatch.setattr(sys, "argv", ["ab", "discuss", "architecture", "Compare.", "--with", f"claude,{seat}"])
+    with pytest.raises(SystemExit) as ended:
+        _cli.main()
+    told = f"{ended.value.code}{capsys.readouterr().err}"
+    assert reason in told and "acp_adapter_incompatible" in told and "--with" in told
