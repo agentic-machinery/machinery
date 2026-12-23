@@ -173,7 +173,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -1150,14 +1150,96 @@ def required_review_receipts(author_families: Iterable[str]) -> frozenset[str]:
     return load_product_policy().required_review_receipts(author_families)
 
 
+def alert_rejected_settings(marker: Path, raw: bytes, message: str) -> None:
+    """One Fleet Comms alert per rejected version of a settings file; never raises.
+
+    ``marker`` is locked without waiting: a concurrent reader that holds it is already alerting. The outcome is
+    recorded after the post, so a killed reader loses no alert, and a failed post is retried after
+    ``DISK_ALERT_RETRY_S``. A sandboxed reader cannot write it and leaves the alert to the next dispatch.
+    """
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        descriptor = os.open(marker, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state, now = _read_alert_state(descriptor), time.time()
+        failed = state.get("failed_at")
+        if state.get("digest") == digest and (
+            "posted_at" in state or (isinstance(failed, float) and 0 <= now - failed < DISK_ALERT_RETRY_S)
+        ):
+            return
+        outcome = "posted_at"
+        try:
+            post_disk_alert(f"[settings] {message}\n", f"settings-rejected:{digest[:16]}:{time.time_ns()}")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:  # never blocks admission
+            outcome = "failed_at"
+            _logger.warning("settings alert failed: %s", type(exc).__name__)
+        _write_alert_state(descriptor, {"digest": digest, outcome: time.time()})
+    except OSError:
+        return
+    finally:
+        os.close(descriptor)
+
+
+def keep_last_good(last_good: Path, marker: Path, raw: bytes) -> None:
+    """Keep the validated bytes for the next malformed edit. Best effort: a sandboxed reader cannot write them."""
+    with contextlib.suppress(OSError):
+        if not last_good.is_file() or last_good.read_bytes() != raw:
+            staged = last_good.with_name(f".{last_good.name}.{os.getpid()}")
+            staged.write_bytes(raw)
+            staged.replace(last_good)
+        marker.unlink(missing_ok=True)
+
+
+def _last_good_limits_path(environ: Mapping[str, str] | None) -> Path | None:
+    from lu_machinery import state_paths
+    from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
+
+    directory, _ = config_layer.resolve_override_dir(env=environ)
+    binding = hashlib.sha256(str(directory).encode()).hexdigest()[:12]  # another directory has its own last good
+    try:
+        root = configured_state_root(environ)
+    except MachineryConfigError:  # valid limits need no state directory
+        return None
+    return root and state_paths.batch_state_path(f"admission-limits-{binding}.last-good.json", root=root)
+
+
+def limits_section(environ: Mapping[str, str] | None) -> Mapping[str, Any]:
+    """The limits in force. They are kept on disk after each good read: a dispatcher lives for one decision."""
+    from lu_machinery.config_layer.schemas import validate_config
+
+    last_good = _last_good_limits_path(environ)
+    try:
+        data = config_layer.load_config("admission_limits.json", env=environ).data
+    except config_layer.ConfigOverrideError as exc:
+        if last_good is None:
+            raise
+        alert_rejected_settings(last_good.with_suffix(".rejected"), str(exc).encode(),
+                                f"admission_limits.json was rejected at {exc.key_path}. The last good limits stay in "
+                                "force; without them every dispatch refuses. Fix the file.")
+        try:
+            data = json_depth.loads(last_good.read_bytes(), max_depth=32)  # not-a-parameter: JSON parser bound
+            validate_config("admission_limits.json", data, last_good)
+        except (OSError, ValueError):
+            raise exc from None
+        _logger.warning("admission_limits.json rejected at %s; the last good limits stay in force", exc.key_path)
+        return cast("Mapping[str, Any]", data["admission"])
+    if last_good is not None:
+        keep_last_good(last_good, last_good.with_suffix(".rejected"), json.dumps(data, sort_keys=True).encode())
+    return cast("Mapping[str, Any]", data["admission"])
+
+
 def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
     """Return effective ``admission_limits.json`` thresholds (packaged defaults plus runtime override).
 
     Loaded once per admission decision; every consumer in that decision takes its values from the
-    returned :class:`Thresholds`. Invalid or untrusted overrides raise :class:`ValueError` so
-    admission fails closed.
+    returned :class:`Thresholds`. A malformed override keeps the last good limits (:func:`limits_section`).
+    An untrusted one, or a malformed one with no last good limits, raises :class:`ValueError` so admission
+    fails closed.
     """
-    section: Mapping[str, Any] = config_layer.load_config_data("admission_limits.json", env=environ)["admission"]
+    section = limits_section(environ)
     disk = section["disk"]
     decay = section["decay"]
     class_peaks = section["class_peaks"]

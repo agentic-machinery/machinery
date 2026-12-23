@@ -1027,3 +1027,13 @@ def test_git_ls_files_timeout_exits_2_and_git_ranges_ignored_for_fixed_versions(
         ],
     }
     assert am.advisory_affects_package(adv, pkg) is False
+
+
+def test_version_1_package_lock_reads_nested_dependencies(tmp_path) -> None:
+    """Defect class: a package locked only below another one is never sent to OSV and reads as clean."""
+    lock = tmp_path / "package-lock.json"
+    lock.write_text(json.dumps({"lockfileVersion": 1, "dependencies": {
+        "htmlparser2": {"version": "9.0.0", "dependencies": {"domutils": {"version": "3.2.2"}}},
+    }}), encoding="utf-8")
+    found = am.parse_package_lock(lock, "demo")
+    assert [(row.name, row.version) for row in found] == [("htmlparser2", "9.0.0"), ("domutils", "3.2.2")]

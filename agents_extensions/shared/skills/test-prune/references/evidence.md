@@ -62,7 +62,4 @@ A test with `unknown_spawned_child` is never deleted on this evidence. Its child
 | timing-flaky | at least one flaky run in history or a wall-clock sleep it depends on; zero unique kills. A flaky test with unique kills is fixed (wait on an observable condition), not deleted |
 | dead-code | no production caller (`git grep` of the symbol); its owner removes the code in the same PR. Outside a tests-only scope it is a residual |
 
-Never delete on unknown evidence alone, a model's proposal alone, a dominator that is itself being deleted, or a focus mutant that did not run (`not_run_budget`): rerun
-with a larger budget or leave the test.
-
-The numbers a PR reports, with their sources, are the table in the [PR template](pr-template.md).
+Never delete on a dominator that is itself being deleted, or a focus mutant that did not run (`not_run_budget`): rerun with a larger budget or leave the test.

@@ -6511,13 +6511,6 @@
     {
       "path": "lu_machinery/ops/verify_pages.py",
       "code": "S101",
-      "scope": "ChromeCdpAdapter._read_devtools_url",
-      "line_fingerprint": "5b29e384b4490d257c250bdedc1cbf92fcdfad2216245feb4343c518738d7772",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/ops/verify_pages.py",
-      "code": "S101",
       "scope": "ChromeCdpAdapter._send",
       "line_fingerprint": "479aa6bc78b3f44a92b2d6badf1b2e23c2a5ea2f15b54a97e94f53a127966ff4",
       "occurrence": 0
@@ -6563,20 +6556,6 @@
       "scope": "run_pages.effective_page_budget",
       "line_fingerprint": "f2d828cd93ec32fdebe3baef1673d27bc7dcea5b0cb8226f2f220b1f1e142c32",
       "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/ops/verify_pages.py",
-      "code": "S108",
-      "scope": "ChromeCdpAdapter.__enter__",
-      "line_fingerprint": "eaff303bd7116fe6d989f2f7af1ba8a4f38972a49e28687e3961b829b672c87b",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/ops/verify_pages.py",
-      "code": "S108",
-      "scope": "ChromeCdpAdapter.__enter__",
-      "line_fingerprint": "eaff303bd7116fe6d989f2f7af1ba8a4f38972a49e28687e3961b829b672c87b",
-      "occurrence": 1
     },
     {
       "path": "lu_machinery/opsec/gh_entry.py",

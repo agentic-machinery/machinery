@@ -244,8 +244,16 @@ def _rework_references(title: str, body: str, slugs: frozenset[str]) -> tuple[se
     return prs, shas
 
 
+# A merged commit's first-parent size never changes, so each commit is measured once. An analytics child
+# starts with the map its collector kept from the last one.
+landed_size_by_sha: dict[str, str] = {}
+
+
 def _landed_sizes(checkout: Path, prs: list[_MergedPR], env: Mapping[str, str]) -> None:
     """One batched local first-parent diff. A missing blob or malformed block leaves its sizes unknown."""
+    for pr in prs:
+        pr.size = landed_size_by_sha.get(pr.sha, pr.size)
+    prs = [pr for pr in prs if pr.sha not in landed_size_by_sha]
     if not prs:
         return
     try:
@@ -272,6 +280,7 @@ def _landed_sizes(checkout: Path, prs: list[_MergedPR], env: Mapping[str, str]) 
             sizes.append((pr, 0))
     for pr, size in sizes:
         pr.size = next((label for maximum, label in _SIZE_LIMITS if size <= maximum), "large")
+        landed_size_by_sha[pr.sha] = pr.size
 
 
 def scan_landing(primary_root: Path, since: datetime, *,

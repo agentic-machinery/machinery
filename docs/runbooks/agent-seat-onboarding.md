@@ -228,7 +228,7 @@ example a private checkout next to this one) without `--repo` is refused: the
 worktree would otherwise be created under the primary while the brief still
 described the sibling (#6900).
 
-**Preferred (#672 P2.1):** pass an allowlisted `--repo` key from
+**Preferred (#672 P2.1):** pass an allowlisted `--repo` key, or its GitHub `owner/name`, from
 `lu_machinery/config/fleet_repos.yaml` so delegate creates the layout-A worktree
 under that sibling checkout:
 

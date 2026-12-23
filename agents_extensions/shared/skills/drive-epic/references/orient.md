@@ -29,7 +29,7 @@ The steering snapshot, which a Claude driver also gets at SessionStart and after
 none itself: each section says `fresh`, `stale` or `unknown`. Missing, stale or partial evidence leaves that scope unknown.
 Never infer an empty queue or permission to dispatch from it.
 
-Know your `SESSION_EPIC`, stream and handoff slot. The launcher claimed the lease; never open or resume it. Session health by
+Know your `SESSION_EPIC`, stream and handoff slot. Session health by
 seat: **gemini** has a canary lane (`.venv/bin/python -m lu_machinery.session_canary.gemini_lane mint --epic <epic>`);
 **Claude** uses the native SessionStart and PostCompact hooks plus `thread-rollover`.
 
