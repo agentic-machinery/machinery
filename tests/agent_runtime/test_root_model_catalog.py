@@ -392,7 +392,8 @@ def test_unknown_activity_and_unknown_model():
     for mode, model in (("workspace-write", "auto"), ("read-only", "grok-4.7-build"), ("read-only", "claude-opus-5-5")):
         with pytest.raises(ValueError, match=r"cursor_auto_outside_coding_task|CURSOR_MODEL_NOT_APPROVED|CURSOR_CLAUDE_REFUSED"):
             check_model_admission("cursor", model, mode, {}, b"")
-    check_model_admission("cursor", "grok-4.7-high", "read-only", {}, b"")
+    with pytest.raises(ValueError, match=r"model grok-4\.7 is closed"):
+        check_model_admission("cursor", "grok-4.7-high", "read-only", {}, b"")
     check_model_admission("claude", "opus", "read-only", {}, b"")
     check_model_admission("claude", "fable", "read-only", {}, b"")
     check_model_admission("codex", f"{CURRENT_SOL}-high", "read-only", {}, b"")
@@ -481,9 +482,9 @@ def test_catalog_requires_activity_roles_for_reviewers_and_the_advisor(mutate, m
 def test_catalog_rejects_a_high_ladder_seat_outside_risk_reviewer_models():
     """#9538: the high ladder can list only the models risk_reviewer_models.high names."""
     broken = deepcopy(load_model_catalog())
-    broken["review_scheduler"]["risk_reviewer_models"]["high"].remove("grok-4.7")
+    broken["review_scheduler"]["risk_reviewer_models"]["high"].remove("gemini-4-neon")
     with pytest.raises(
-        ModelCatalogError, match=rf"review_ladders\.high candidate 'grok-4\.7-native'.*performed only by {re.escape(CURRENT_SOL)}, {CURRENT_OPUS}, gemini-4-neon"
+        ModelCatalogError, match=rf"review_ladders\.high candidate 'gemini-4-neon-high'.*performed only by {re.escape(CURRENT_SOL)}, {CURRENT_OPUS}"
     ):
         validate_catalog(broken)
 
@@ -813,7 +814,7 @@ def test_catalog_rejects_cursor_auto_as_formal_review_identity():
 
 def test_catalog_enforces_quality_floor_and_homogeneous_rungs():
     broken = deepcopy(load_model_catalog())
-    broken["models"]["grok-4.7"]["tier"] = "economical"
+    broken["models"]["gemini-4-neon"]["tier"] = "economical"
     with pytest.raises(ModelCatalogError, match="mixes quality tiers"):
         validate_catalog(broken)
 
@@ -1338,7 +1339,7 @@ def test_unpinned_agy_review_runs_the_formal_review_default_not_the_work_model(m
     aliased = {**attempt, "review_profile": "code", "task_family": "ukrainian-review"}
     with pytest.raises(target_admission.ReviewAdmissionRefused, match="is retired in the model catalog"):
         target_admission.resolve_and_admit(("claude",), model="claude-sonnet-5-5", **aliased)
-    with pytest.raises(ValueError, match="UKRAINIAN_REVIEW_SEAT_REFUSED"):
+    with pytest.raises(ValueError, match=r"model grok-4\.7 is closed"):
         checks.check_model_admission("cursor", "grok-4.7-high", "read-only", review, b"review the change")
     checks.check_model_admission(
         "claude", CURRENT_OPUS, "read-only",

@@ -218,6 +218,7 @@ review_scheduler:
       # The one switch for formal Grok review. Designated approval of that requested-effort attestation:
       # operator 2026-12-08 (C-10094, #2315). Re-enabled 2026-12-09 after the #2345 setup fix (owner order
       # REVIEW-CODING-ROUTING-1208). Disabled by the 2026-12-10 routing hold (#2457).
+      # Grok is closed for the fleet since 2026-12-21 (learn-ukrainian #14207, rule 5).
       formal_review_eligible: false
       formal_review_exclusion_reason: "native Grok formal review is off under the 2026-12-10 routing hold (#2457)"
       # C-10094: a sampled second-review audit of Grok's first `sample_size` formal approvals published at or
@@ -1133,6 +1134,9 @@ models:
     runtime_model_ids: [grok-4.7-build]
     roles: [coding, standard_review, critical_review]
     transports: [native_grok, cursor]
+    # Grok is closed for the fleet (learn-ukrainian #14207, rule 5): no mode, so every dispatch is refused.
+    # Its seat stays off every ladder, only so that recorded Grok verdicts still resolve.
+    modes: []
     strengths: [strong_coding, sharp_review, agentic_work, residual_positional_review]
     weaknesses: [native_subscription_window]
     notes: >-
@@ -1599,7 +1603,7 @@ formal_cf_defaults:
 
 review_ladders:
   # Hard filters precede last-resort preference, then suitability and quality.
-  # Sol, Opus, Neon and native Grok (grok-4.7, effort high) have entries in the
+  # Sol, Opus and Neon have entries in the
   # first rung at every risk. The resolver applies formal eligibility before ranking.
   # No Claude model reviews through Cursor (D-129, #10464).
   # Unsubscribed models have no review candidates. Fable holds no review role (#9583).
@@ -1609,7 +1613,6 @@ review_ladders:
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
-      - {role: legacy_reviewers, seat: xai_reviewer, route_name: native, field: legacy_label}
   # High lists only review_scheduler.risk_reviewer_models.high (#9538): when
   # no seat is eligible the resolver returns no reviewer with a stated reason.
   high:
@@ -1618,14 +1621,12 @@ review_ladders:
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
-      - {role: legacy_reviewers, seat: xai_reviewer, route_name: native, field: legacy_label}
   medium: &practical_first_code_review
     - - {role: openai_frontier_coder, seat: openai_frontier, route_name: native_b, field: legacy_label}
       - {role: openai_frontier_coder, seat: openai_frontier, route_name: native, field: legacy_label}
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
-      - {role: legacy_reviewers, seat: xai_reviewer, route_name: native, field: legacy_label}
   low: *practical_first_code_review
 
 # Explicit --model rewrite when a hard substitution changes the agent (#8855).
@@ -1848,7 +1849,6 @@ roles:
     - anthropic_authority/native
     - google_bounded/native
     - google_bounded/native_b
-    - xai_reviewer/native
     cardinality: many
     risk: low
   code_review_medium:
@@ -1858,7 +1858,6 @@ roles:
     - anthropic_authority/native
     - google_bounded/native
     - google_bounded/native_b
-    - xai_reviewer/native
     cardinality: many
     risk: medium
   code_review_high:
@@ -1868,7 +1867,6 @@ roles:
     - anthropic_authority/native
     - google_bounded/native
     - google_bounded/native_b
-    - xai_reviewer/native
     cardinality: many
     risk: high
   code_review_critical:
@@ -1878,7 +1876,6 @@ roles:
     - anthropic_authority/native
     - google_bounded/native
     - google_bounded/native_b
-    - xai_reviewer/native
     cardinality: many
     risk: critical
     required_model_roles:

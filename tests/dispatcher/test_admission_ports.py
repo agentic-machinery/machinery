@@ -652,6 +652,17 @@ def test_dispatch_admits_haiku_for_typed_helper_work_only(headroom_box, monkeypa
     assert headroom_box.launches == [] or refusal is None
 
 
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+@pytest.mark.parametrize(("agent", "model"), [("grok", "grok-4.7"), ("cursor", "grok-4.7-high")])
+def test_dispatch_refuses_the_closed_grok_model_on_every_route(headroom_box, monkeypatch, capsys, agent, model, mode):
+    """Defect class: a model closed for the fleet still starts through one of its routes or modes."""
+    _helper_repo(headroom_box, monkeypatch)
+    flags = _HELPER_WRITE if mode == "workspace-write" else ()
+    assert headroom_box.dispatch(*flags, "--dry-run", agent=agent, model=model) == 2
+    assert "model grok-4.7 is closed" in capsys.readouterr().err
+    assert headroom_box.launches == []
+
+
 @pytest.mark.parametrize(("model", "flags", "refusal"), [
     pytest.param("claude-sonnet-5-6", _BOUNDED_BRIEF, None, id="bounded"),
     pytest.param("sonnet", _BOUNDED_BRIEF, None, id="bounded-alias"),

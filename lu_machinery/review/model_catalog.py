@@ -927,7 +927,7 @@ def validate_catalog(data: Any) -> dict[str, Any]:
                     f"models.{model_id}.efforts must be distinct values from {sorted(VALID_CODEX_EFFORTS)}"
                 )
         if "modes" in model:
-            modes = _require_string_list(model["modes"], f"models.{model_id}.modes")
+            modes = _require_string_list(model["modes"], f"models.{model_id}.modes", allow_empty=True)
             if not set(modes) <= VALID_DISPATCH_MODES or len(set(modes)) != len(modes):
                 raise ModelCatalogError(
                     f"models.{model_id}.modes must be distinct values from {sorted(VALID_DISPATCH_MODES)}"
@@ -1625,13 +1625,16 @@ def mode_refusal(model: Any, mode: Any, catalog: dict[str, Any] | None = None) -
     """Refuse a sandbox mode outside the model's catalog ``modes`` list.
 
     Astra 6.2's one use is an extra read-only security review (operator 2026-11-17), so its
-    entry lists only read-only. A model without the field and an unknown model return None.
+    entry lists only read-only. An empty list closes the model, and its recorded work still resolves.
+    A model without the field and an unknown model return None.
     """
     catalog = catalog or load_model_catalog()
     model_id = resolve_catalog_model_id(str(model or "").strip(), catalog)
     allowed = catalog["models"].get(model_id, {}).get("modes") if model_id else None
     if allowed is None or mode in allowed:
         return None
+    if not allowed:
+        return f"model {model_id} is closed: the model catalog allows it no mode (models.{model_id}.modes)"
     return (f"model {model_id} does not run in mode {mode!r}; allowed: {', '.join(allowed)} "
             f"(model catalog models.{model_id}.modes)")
 
