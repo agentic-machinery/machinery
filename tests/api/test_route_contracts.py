@@ -13,7 +13,7 @@ from lu_machinery.api.api_index import GROUPS, PRODUCT_GROUP, group_of
 from lu_machinery.api.route_contracts import contract_for_route
 
 
-@pytest.mark.parametrize("path", ["/api/fleet", "/api/fleet/overview", "/api/fleet/v10/now"])
+@pytest.mark.parametrize("path", ["/api/fleet", "/api/fleet/health", "/api/fleet/v10/now"])
 def test_fleet_comms_routes_keep_observer_contract(path: str) -> None:
     contract = contract_for_route(path)
 
