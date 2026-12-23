@@ -3906,12 +3906,6 @@ class _AcpxDiscussionAdapter:
             tc.get("sealed_review_mcp_config"),
             adapter_label=type(self).__name__,
         )
-        if sealed_review_mcp_config is None and self.target_agent in ACPX_TEXT_ONLY_REFUSALS:
-            raise AcpxShadowRefusalError(
-                f"{type(self).__name__}: text-only talk with {self.target_agent} refused because "
-                f"{ACPX_TEXT_ONLY_REFUSALS[self.target_agent]}; use a read-only dispatch instead",
-                failure_code="acp_adapter_incompatible",
-            )
         if self.fixed_model is not None and model not in {None, self.fixed_model}:
             raise AcpxShadowRefusalError(
                 f"{type(self).__name__}: model={model!r} rejected; caller may only pass None or {self.fixed_model!r}"
@@ -3926,6 +3920,12 @@ class _AcpxDiscussionAdapter:
         if self.allowed_models and model is not None and model not in self.allowed_models:
             raise AcpxShadowRefusalError(
                 f"{type(self).__name__}: model={model!r} rejected; allowed pins are {sorted(self.allowed_models)!r}"
+            )
+        if sealed_review_mcp_config is None and self.target_agent in ACPX_TEXT_ONLY_REFUSALS:
+            raise AcpxShadowRefusalError(
+                f"{type(self).__name__}: text-only talk with {self.target_agent} refused because "
+                f"{ACPX_TEXT_ONLY_REFUSALS[self.target_agent]}; use a read-only dispatch instead",
+                failure_code="acp_adapter_incompatible",
             )
         if self.fixed_effort is not None and effort not in {None, self.fixed_effort}:
             raise AcpxShadowRefusalError(

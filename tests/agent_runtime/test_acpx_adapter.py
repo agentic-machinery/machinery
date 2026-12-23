@@ -2250,7 +2250,6 @@ def test_cursor_acp_records_executed_grok_id_and_fast_flag(tmp_path, monkeypatch
         ("grok-4.7-fast", "CURSOR_MODEL_NOT_APPROVED"),
     ],
 )
-@pytest.mark.usefixtures("seats_open_over_acp")
 def test_cursor_acp_refuses_auto_and_unpinned_models(tmp_path, monkeypatch, model, code):
     message = "allowed pins" if code == "adapter_refused" else code
     with pytest.raises(AcpxShadowRefusalError, match=message) as raised:
@@ -2258,7 +2257,6 @@ def test_cursor_acp_refuses_auto_and_unpinned_models(tmp_path, monkeypatch, mode
     assert raised.value.failure_code == "adapter_refused"
 
 
-@pytest.mark.usefixtures("seats_open_over_acp")
 def test_cursor_acp_variant_refusal_writes_typed_usage_record(tmp_path, monkeypatch):
     from lu_machinery.agent_runtime import runner
 
