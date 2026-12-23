@@ -61,7 +61,6 @@ def test_acp_provider_contract_failure_is_scoped_and_recovers(monkeypatch, tmp_p
     assert calls.count("opencode") == 1
     assert health["deepseek"]["eligible"] is False
     assert health["glm"]["eligible"] is False
-    assert health["agy"]["eligible"] is True
     assert health["claude"]["eligible"] is True
     monkeypatch.setattr(acpx, "_resolve_participant_binary", lambda *_a, **_kw: ("opencode", "1.0.1"))
     assert acp_health.probe_acp_health(tmp_path)["deepseek"]["eligible"] is True
@@ -78,7 +77,7 @@ def test_acp_missing_builtin_exec_excludes_only_that_lane(monkeypatch, tmp_path,
     health = acp_health.probe_acp_health(tmp_path)
     assert health[lane]["eligible"] is False
     assert health[lane]["failure_code"] == "cli_incompatible"
-    assert health["agy"]["eligible"] is True
+    assert health["deepseek"]["eligible"] is True
 
 
 def test_acp_unavailable_probe_is_unknown_and_ineligible(monkeypatch):
@@ -104,7 +103,6 @@ def test_acp_missing_generic_exec_does_not_exclude_builtin_routes(monkeypatch, t
     _healthy_probes(monkeypatch)
     monkeypatch.setattr(acpx, "_probe_cli_help", lambda _b, *args: "" if args == ("exec",) else _HELP)
     health = acp_health.probe_acp_health(tmp_path)
-    assert health["agy"]["eligible"] is False
     assert health["deepseek"]["eligible"] is False
     assert health["grok"]["eligible"] is False
     assert health["claude"]["eligible"] is True
@@ -122,4 +120,4 @@ def test_acp_refused_host_claude_code_excludes_only_the_claude_lane(monkeypatch,
     health = acp_health.probe_acp_health(tmp_path)
     assert health["claude"]["eligible"] is False
     assert health["claude"]["failure_code"] == "acp_adapter_incompatible"
-    assert health["agy"]["eligible"] is True
+    assert health["deepseek"]["eligible"] is True

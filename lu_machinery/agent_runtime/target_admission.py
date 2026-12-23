@@ -539,6 +539,11 @@ def review_default_model(seat: str, harness: str | None = None) -> str | None:
     return _harness_fixed_model(harness) or substitution_default_model(seat) or _seat_default_model(seat)
 
 
+def ask_default_model(seat: str) -> str | None:
+    """The model an ordinary ask runs on ``seat`` when it pins none: the seat's fixed ACP model, else its default."""
+    return _seat_default_model(seat, seat)
+
+
 def _harness_fixed_model(harness: str | None) -> str | None:
     if harness:
         try:
