@@ -7598,7 +7598,7 @@ def test_a_wheel_that_stops_running_workers_stops_the_cut(tmp_path):
               machinery_repo=REPO, product_repo="unused", host_python=Path(sys.executable),
               primary=tmp_path, alert=False, x_agent="claude/test", head=HEAD)
     cut.built = "9.9.9"
-    workflow = Path(release_cut.__file__).parents[1] / ".github/workflows/ci-gate.yml"
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci-gate.yml"
     copied = tmp_path / "src/.github/workflows/ci-gate.yml"
     copied.parent.mkdir(parents=True)
     shutil.copyfile(workflow, copied)
