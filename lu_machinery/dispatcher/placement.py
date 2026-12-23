@@ -96,7 +96,7 @@ _SHORT_OPTIONS = frozenset({"rules", "rules_sha256", "research_role"})
 PLACED_OPTIONS = _SOURCES_OPTIONS | _SHORT_OPTIONS | frozenset({
     "start_page", "start_page_sha256", "start_time", "start_project", "start_sender", "start_head",
     "data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
-    "review_mode", "review_author_model", "risk", "placement_github_networks"})
+    "review_mode", "review_author_model", "risk", "placement_github_networks", "push_gate"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
 _ABANDONED = {"cancelled": "cancelled", "timeout": "expired", "crashed": "crashed", "failed": "failed",
               "rate_limited": "rate_limited", "no_deliverable": "no_deliverable"}

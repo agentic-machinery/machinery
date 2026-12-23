@@ -1567,6 +1567,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if orchestrator is not None and turn_run_nonce is not None:
         options["orchestrator_stream"] = orchestrator["stream"]
         options["orchestrator_run_nonce"] = turn_run_nonce
+    if push_gate:
+        options["push_gate"] = json.dumps(push_gate)  # checked again in the run's own checkout
     # The supervisor reads its options back; child_env's TRACEPARENT names this span.
     options.update(trace)
     if read_paths:

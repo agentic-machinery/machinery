@@ -917,6 +917,7 @@ def push_gate_refusal(checkout: Path, gate: Mapping[str, str], commit: str | Non
     ``gate`` maps each required hook to the SHA-256 of its file; an empty one requires none. ``commit`` and ``branch``
     are the start of a worktree that does not exist yet. Its configuration can depend on its branch and its place, and
     Git can convert a tracked hook on checkout. So Git answers from a private directory made like that worktree's own.
+    That chooses a server. The run checks its real checkout again before its provider starts.
     """
     if not gate:
         return None
@@ -960,8 +961,13 @@ def _hooks_refusal(checkout: Path, gate: Mapping[str, str], commit: str | None =
             if commit is not None and not hooks.is_absolute():
                 _git(top, "-c", "core.hooksPath=/dev/null", "read-tree", commit, isolate=True, env=env)
                 for hook in gate:
+                    name = os.path.normpath(hooks / hook)
                     with suppress(subprocess.CalledProcessError):  # not in the commit: the file is missing below
-                        _git(top, "checkout-index", "--", os.path.normpath(hooks / hook), isolate=True, env=env)
+                        # An unreviewed commit must not choose a program that runs here.
+                        if not _git(top, "check-attr", "--cached", "filter", "--", name, isolate=True, env=env).endswith(
+                                (": unspecified", ": unset")):
+                            return f"push_gate_unreadable: {hook}"
+                        _git(top, "checkout-index", "--", name, isolate=True, env=env)
     except (OSError, ValueError, subprocess.SubprocessError):
         return "push_gate_unreadable: hooks path"
     for hook, expected in sorted(gate.items()):

@@ -1301,6 +1301,63 @@ def test_the_push_gate_check_agrees_with_what_git_runs(world, tmp_path, hooks_pa
     assert (git.push_gate_refusal(worktree, gate) or "").partition(":")[0] == (reason or "").partition(":")[0]
 
 
+@pytest.mark.parametrize("server", ["main", PEER])
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_write_ends_before_its_provider_without_the_gate_in_its_own_checkout(
+        world, local_origin, tmp_path, monkeypatch, server, lost):
+    """Defect class: admission cannot know what only the real checkout shows, here a configuration for its exact Git
+    directory, and the provider starts where a push runs no hook (#2883)."""
+    declare_push_gate(world, {"machinery": GATE})
+    install_hook(world.repo / ".git/hooks")
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+
+    reached, real_popen, real_start = [], subprocess.Popen, worker.scratch.start
+
+    def start(*args):  # the next step of a provider start, on main and on the peer
+        reached.append(args)
+        return real_start(*args)
+
+    if lost:
+        (tmp_path / "off").write_text("[core]\n\thooksPath = /dev/null\n")
+        run_git(world.repo, "config", f"includeIf.gitdir:**/worktrees/{TASK if server == 'main' else 'checkout'}.path",
+                str(tmp_path / "off"))
+    code, output = world.dispatch("--mode", "workspace-write", "--base", "origin/main", "--server", server)
+    assert code == 0, output.err  # admission sees the gate either way
+    missing = "push_gate_missing: pre-push"
+    monkeypatch.setattr(worker.scratch, "start", start)
+    world.hands.exec_refusal = missing if lost else None
+
+    def write(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        Path(argv[1]).write_text('Done.\nchanges: "none"')
+        return SimpleNamespace(returncode=0)
+
+    world.hands.write, world.hands.commits = write, False
+    record = world.supervise()
+    assert bool(reached) is not lost and (missing in str(record["error"])) is lost, record["error"]
+    if lost and server == "main":
+        assert (record["refusal_reason"], record["never_started_reason"]) == ("push_gate", "boundary_refusal")
+
+
+@pytest.mark.parametrize("attribute", ["filter=host", "filter", "-filter"])
+def test_the_push_gate_check_runs_no_filter_an_unreviewed_commit_names(world, tmp_path, attribute):
+    """Defect class: choosing a server runs a host program that an unreviewed commit picks for its hook (#2883)."""
+    repo = world.repo
+    install_hook(repo / ".githooks")
+    (repo / ".gitattributes").write_text(f"pre-push {attribute}\n")
+    run_git(repo, "add", ".githooks", ".gitattributes")
+    run_git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qnm", "Add hook")
+    run_git(repo, "config", "core.hooksPath", ".githooks")
+    for name in ("host", "true"):
+        run_git(repo, "config", f"filter.{name}.smudge", f"touch {tmp_path}/ran; cat")
+    refusal = git.push_gate_refusal(repo, GATE, run_git(repo, "rev-parse", "HEAD").strip(), "topic")
+    assert refusal == (None if attribute == "-filter" else "push_gate_unreadable: pre-push")
+    assert not (tmp_path / "ran").exists()
+
+
 def test_a_repository_that_declares_no_hook_starts_without_one(world):
     """Defect class: a repository with a genuinely different gate is held to the usual one (#2883)."""
     assert git.push_gate_refusal(world.repo, {}, "HEAD") is None
@@ -1308,7 +1365,7 @@ def test_a_repository_that_declares_no_hook_starts_without_one(world):
 
 
 @pytest.mark.parametrize("gates", [None, [], {"machinery": None}, {"machinery": {"pre-push": "short"}},
-                                   {"machinery": {"../pre-push": "0" * 64}}])
+                                   {"machinery": {"../pre-push": "0" * 64}}, {"machinery": {"post-commit": "0" * 64}}])
 def test_a_malformed_push_gate_setting_refuses_instead_of_checking_nothing(world, gates):
     """Defect class: a typing error in the settings switches the push gate check off (#2883)."""
     declare_push_gate(world, gates)

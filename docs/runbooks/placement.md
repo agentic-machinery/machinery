@@ -226,7 +226,11 @@ a push there must run. With it, a write task starts only where these hooks are i
 
 The keys are those of `fleet_repos.yaml`. The digest is that of the file Git runs, which
 `sha256sum "$(git rev-parse --git-path hooks)/pre-push"` prints in a prepared checkout. `{}`
-declares that a repository needs no hook. Every server is judged by the same digests.
+declares that a repository needs no hook. Every server is judged by the same digests. A
+`post-*` hook cannot be declared: it runs too late to stop a push.
+
+The gate is checked twice: when a server is chosen, and in the task's own checkout right
+before its provider starts. The second check ends the task with the same reason.
 
 | Refusal | Meaning |
 | --- | --- |
@@ -234,7 +238,7 @@ declares that a repository needs no hook. Every server is judged by the same dig
 | `push_gate_missing: <hook>` | Git would run no such hook there. `hooks path` in place of a hook: `core.hooksPath` is empty. |
 | `push_gate_not_executable: <hook>` | Git would skip the file. |
 | `push_gate_differs: <hook>` | The file is not the declared one. |
-| `push_gate_unreadable: <hook>` | The state cannot be read. |
+| `push_gate_unreadable: <hook>` | The state cannot be read, or an external Git filter would produce the hook. |
 
 Automatic placement leaves a peer with such a refusal for main, and main is then checked too.
 An explicit `--server` is refused with the reason. Read-only tasks are not checked. A hook's
