@@ -1256,7 +1256,7 @@ exact-head review rules.
 When attribution partitions the commits, the resolver returns a pair using existing qualified seats: one Anthropic reviewer for the
 OpenAI-authored commits and one OpenAI reviewer for the Anthropic-authored commits. Each
 gets the whole PR diff as context. Both must APPROVE the same exact head before enqueue;
-either rejection blocks, and a head move voids both approvals. The pair counts as one round.
+either rejection blocks, and a head move voids both approvals (each may be carried over one clean update). The pair counts as one round.
 Verified app-bot commits have no model family and remain part of the whole-diff context.
 Risk floors, security sign-off roles, subject exclusions and `SELF_REVIEW_DETECTED` bind per
 seat. When complete attribution for a mixed-family pair set identifies a commit with

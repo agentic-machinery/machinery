@@ -404,7 +404,7 @@ def admit_repair_round(
         entry = _registry_entry(repository)
         github = github_reads(entry[0].active_github if entry else repository, number)
     markers = recorder._trusted_markers(comments, login)
-    others = [marker for _, marker in markers if marker["sha"] != head]
+    others = [marker for _, marker in markers if marker["sha"] != head and not marker.get("carried_from")]
     if not others:
         raise RepairRefused(LINEAGE, f"PR #{number} has no reviewed head before {head}")
     approved = others[-1]["sha"]

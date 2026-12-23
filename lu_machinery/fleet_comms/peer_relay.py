@@ -840,8 +840,9 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if not isinstance(branch, str) or branch != (child["review_branch"] if child else request.get("branch", branch)):
         raise Refused("relay_review_branch_mismatch")
     # A finding labels the child's published rejection on its reviewed head.
-    # The recorder verifies that prior publication when the PR advances.
-    if verb != "review-finding" and pr.get("headRefOid") != head:
+    # The recorder verifies that prior publication when the PR advances. A record at a moved head is the
+    # recorder's decision too: it carries an approval over one clean update from the default branch (#3319).
+    if verb not in {"review-finding", "review-record"} and pr.get("headRefOid") != head:
         raise Refused("relay_review_head_moved")
     if branch == recorded:
         if record.get("pr") is not None and record["pr"] != number:

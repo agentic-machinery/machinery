@@ -170,7 +170,9 @@ def test_a_writers_second_pr_is_reviewed_and_recorded_at_its_exact_head(second_p
     assert _serve(capsys, "review-record", **child, pr=18) == (0, {"status": "posted", "pr": 18})
     assert _serve(capsys, "pr-accept", repo=REPO, pr=18, head=HEAD)[1]["error"] == "relay_review_branch_mismatch"
     second_pr.pr["headRefOid"] = "c" * 40
-    assert _serve(capsys, "review-record", **child, pr=18)[1]["error"] == "relay_review_head_moved"
+    assert _serve(capsys, "review-wait", **child, review_nonce="e" * 32)[1]["error"] == "relay_review_head_moved"
+    # The recorder decides on a moved head: it carries an approval over one clean update and refuses the rest.
+    assert _serve(capsys, "review-record", **child, pr=18) == (0, {"status": "posted", "pr": 18})
 
 
 @pytest.fixture
@@ -216,7 +218,6 @@ def test_branch_owner_finishes_a_review_another_session_ordered(coordinator_revi
     ("review-finding", {"label": "wrong"}, {}, BRANCH, "relay_review_label_not_owned"),
     ("review-record", {}, {"status": "running"}, BRANCH, "relay_review_reply_unsealed"),
     ("review-record", {}, {"result_sha256": None}, BRANCH, "relay_review_reply_unsealed"),
-    ("review-record", {}, {"pinned_head": "c" * 40}, BRANCH, "relay_review_head_moved"),
     ("review-record", {}, {"repository": "example/other"}, BRANCH, "relay_review_child_not_owned"),
     ("review-record", {}, {"require_review_verdict": False}, BRANCH, "relay_review_child_not_owned"),
     ("review-wait", {"review_nonce": "e" * 32}, {}, BRANCH, "relay_review_child_not_owned"),
