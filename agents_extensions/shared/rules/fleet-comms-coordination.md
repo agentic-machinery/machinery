@@ -252,7 +252,9 @@ synchronous wait. Delegate admission pins the remote-tracking target and fetch
 refuses movement; compare task SHA evidence, not reply stdout (drive-epic §6).
 Settlement, recording and landing follow the `review-loop` and `full-send`
 skills.
-`--pr` targets an existing PR; only non-review `ask-*` stays on ACP.
+`--pr` targets an existing PR; only non-review `ask-*` stays on ACP, except
+`ask-codex` and `ask-agy`: those seats cannot start without tools over ACP, so
+their question runs as a read-only dispatch. `ask-cursor` is refused.
 
 There is no bridge/provider-execution fallback. Unknown routes, invalid model or
 effort overrides, unavailable ACP, cancellation, timeout, and partial results are

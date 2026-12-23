@@ -507,7 +507,7 @@ discussion, formal review, or coordination authority.
 The legacy `discuss` CLI is now a compatibility surface, not a second
 execution engine, for supported 2-to-4-seat panels: it delegates to ACP and
 records the durable ACP conversation. Ordinary `ask-*` calls also use the
-2-to-4-seat ACP controller; queued ordinary `process-*` calls drain through that
+2-to-4-seat ACP controller, except `ask-codex` and `ask-agy`, which run as a read-only dispatch, and `ask-cursor`, which is refused; queued ordinary `process-*` calls drain through that
 same transport. Do not add one-shot provider launch logic. Toolful tasks use
 `dispatch.py`; explicit review asks retain headless toolful dispatch.
 The retirement order is compatibility shim → deprecation event → measured zero
