@@ -56,7 +56,7 @@ import sys
 import time
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO, TextIO
 
@@ -664,6 +664,17 @@ def _refusal(code: str, **details: Any) -> int:
     return EXIT_REFUSED
 
 
+def _ledger_owner(repository: str, number: int) -> str | None:
+    """The task main's ownership ledger names for the PR; empty for a record without one, None without a record."""
+    from lu_machinery.orchestration import pr_ownership
+
+    try:
+        handoff = pr_ownership.load(pr_ownership.state_path())["handoffs"].get(pr_ownership.pr_key(repository, number))
+        return (handoff.get("successor") or "") if handoff else None
+    except (OSError, ValueError, KeyError, TypeError, pr_ownership.OwnershipError):
+        raise Refused("relay_review_pr_unavailable") from None
+
+
 def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: str, branch: str) -> bool:
     """Whether a PR outside the writer's recorded branch is its own: ``<agent>/<task ID>`` plus any suffix.
 
@@ -673,7 +684,6 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
     another author's commits out of this writer's review.
     """
     from lu_machinery.dispatcher import store
-    from lu_machinery.orchestration import pr_ownership
     from lu_machinery.orchestration.fleet_repos import same_repository
     from lu_machinery.review import record_cf_verdict as recorder
 
@@ -689,8 +699,7 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
                 and (other.get("repository") is None or same_repository(other["repository"], repository)))
 
     try:
-        handoff = pr_ownership.load(pr_ownership.state_path())["handoffs"].get(pr_ownership.pr_key(repository, number))
-        if ((handoff and handoff.get("successor") != task)
+        if (_ledger_owner(repository, number) not in (None, task)
                 or store.list_tasks(include_archive=True, strict=True, match_record=rival)):
             return False
         listing: Any = recorder.Request("read-commits", repo=repository, number=number)
@@ -701,12 +710,16 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
             else len(commit["parents"]) > 1
             for commit in commits
         )
-    except (OSError, ValueError, KeyError, TypeError, pr_ownership.OwnershipError, recorder.RecordError):
+    except (OSError, ValueError, KeyError, TypeError, recorder.RecordError):
         raise Refused("relay_review_pr_unavailable") from None
 
 
-def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any]:
-    """This run's own review: ``review-dispatch`` checked the branch before naming this parent and run nonce."""
+def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """A review in the parent's repository, and whether this run dispatched it.
+
+    ``review-dispatch`` checked the branch before naming this parent and run nonce. The caller must check who owns
+    the PR of a review that another session dispatched, and only its finished verdict and labels are open to it.
+    """
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.fleet_repos import same_repository
 
@@ -714,16 +727,17 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict
         child = store.read(request["review_task"], request.get("review_nonce"))
     except (OSError, ValueError):
         child = None
-    if (child is None or child.get("schema_version") != 2 or child.get("mode") != "read-only"
+    own = (child is not None and child.get("parent_task_id") == parent["task_id"]
+           and child.get("parent_run_nonce") == parent["run_nonce"])
+    if (child is None or (request["verb"] == "review-wait" and not own)
+            or child.get("schema_version") != 2 or child.get("mode") != "read-only"
             or child.get("require_review_verdict") is not True
             or child.get("review_mode", "cross_family") != "cross_family"
             or child.get("task_id") != request["review_task"]
-            or child.get("parent_task_id") != parent["task_id"]
-            or child.get("parent_run_nonce") != parent["run_nonce"]
             or not same_repository(child.get("repository"), parent.get("repository"))
             or not child.get("review_branch")):
         raise Refused("relay_review_child_not_owned")
-    return child
+    return child, own
 
 
 def _review_receipt(record: Mapping[str, Any], verb: str, pr: int, head: str, **evidence: Any) -> None:
@@ -783,9 +797,9 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_parent_mismatch")
     if not repository or not isinstance(repo, str) or not repo or not isinstance(recorded, str) or not recorded:
         raise Refused("relay_review_parent_unbound")
-    child = None
+    child, own = None, False
     if verb in {"review-wait", "review-record", "review-finding"}:
-        child = _review_child(request, record)
+        child, own = _review_child(request, record)
     number, head = (child.get("pr"), child.get("pinned_head")) if child else (request.get("pr"), request["head"])
     if number is None and child is None and verb == "review-resolve":
         try:
@@ -832,8 +846,16 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if branch == recorded:
         if record.get("pr") is not None and record["pr"] != number:
             raise Refused("relay_review_pr_mismatch")
-    elif child is None and (verb == "pr-accept" or not _owns_branch(record, repository, number, head, branch)):
+        # Dispatch records a takeover's publish branch before the task accepts the PR, so only its own worktree
+        # branch or the ledger lets it act on a review that another session ordered.
+        if (child is not None and not own and (owner := _ledger_owner(repository, number)) != record["task_id"]
+                and (owner is not None or branch != record.get("worktree_branch"))):
+            raise Refused("relay_review_branch_mismatch")
+    elif not own and (verb == "pr-accept" or not _owns_branch(record, repository, number, pr["headRefOid"], branch)):
         raise Refused("relay_review_branch_mismatch")
+    # The other labels dispute the reviewer's finding: they stay with the session that ordered the review.
+    if verb == "review-finding" and not own and request["label"] != "fixed":
+        raise Refused("relay_review_label_not_owned")
 
     if local_brief is None and verb != "review-wait":
         # SSH can read task state without a shell's product and sibling checkout settings.
@@ -897,6 +919,13 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
             return int(recorder.main(args))
         if child.get("status") != "done" or not _has_sealed_digest(child):
             raise Refused("relay_review_reply_unsealed")
+        if not own:
+            verdict = None
+            with suppress(recorder.RecordError):  # the recorder below refuses such a reply with its own reason
+                verdict = recorder._item_judgments_or_review_verdict(*recorder._task(child["task_id"], store.tasks_dir()))
+            # It may be a capability failure, which the CTO can classify only while the reply is unpublished.
+            if verdict == ("BLOCKED", 0):
+                raise Refused("relay_review_blocked_without_findings")
         return int(recorder.main([*args, "--review-mode=cross_family"]))
 
 
