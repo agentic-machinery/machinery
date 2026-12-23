@@ -17,6 +17,8 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
   author provenance (repository, agent, model), which the peer's pre-push owned-path check
   (``ownership._load_record``) and its review tooling's commit attribution read. No other task's record is
   served.
+- ``request-paths``: ``nonce``, ``paths`` and ``reason``; main applies the automatic path-grant rule
+  (``store.auto_grant_paths``) to the task's own request and records the grant;
 - ``review-*``: an exact-head review of any open PR of a live placed writer: the one on its recorded branch, or
   another that :func:`_owns_branch` proves is its own. Main binds the selectors to the writer and GitHub,
   applies its normal review tooling and keeps a receipt in the writer's artifacts.
@@ -152,6 +154,7 @@ _FIELDS = {
     "receive": frozenset({"verb", "task", "nonce"}),
     "ack": frozenset({"verb", "task", "nonce", "delivery_id", "fence_token"}),
     "scope": frozenset({"verb", "task"}),
+    "request-paths": frozenset({"verb", "task", "nonce", "paths", "reason"}),
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _REVIEW_FIELDS.items()},
     **{verb: fields | {"verb", "task", "nonce"} for verb, fields in _COORDINATOR_FIELDS.items()},
 }
@@ -224,6 +227,12 @@ def parse_request(raw: str | None) -> dict[str, Any]:
         _token(request.get("delivery_id"))
         fence = request.get("fence_token")
         if type(fence) is not int or not 0 < fence < 2**53:
+            raise Refused("relay_request_invalid")
+    elif verb == "request-paths":
+        _token(request.get("nonce"), _NONCE)
+        paths = request.get("paths")
+        if (not isinstance(paths, list) or not paths or not all(isinstance(path, str) for path in paths)
+                or not isinstance(request.get("reason"), str)):
             raise Refused("relay_request_invalid")
     elif verb in _REVIEW_FIELDS:
         _validate_review_fields(request)
@@ -587,7 +596,7 @@ def _authorize(request: Mapping[str, Any], record: Mapping[str, Any]) -> None:
     task = request["task"]
     # A turn has no writer scope. An empty scope would enable unrestricted commits and
     # disclose the turn nonce to callers that only know its task id.
-    if "orchestrator" in record and (request["verb"] == "scope" or request["verb"] in _REVIEW_FIELDS):
+    if "orchestrator" in record and (request["verb"] in ("scope", "request-paths") or request["verb"] in _REVIEW_FIELDS):
         raise Refused("relay_turn_writer_refused")
     if request["verb"] == "publish":
         if request.get("kind", "message") == "status" and "orchestrator" not in record:
@@ -629,6 +638,27 @@ def _scope(record: Mapping[str, Any]) -> dict[str, Any]:
     scope["owned_path_grants"] = ([{field: grant.get(field) for field in _GRANT_FIELDS} if isinstance(grant, dict)
                                    else grant for grant in grants] if isinstance(grants, list) else grants)
     return scope
+
+
+def _request_paths(request: Mapping[str, Any], record: Mapping[str, Any]) -> int:
+    """Apply the automatic path-grant rule to the placed task's own request.
+
+    Diagnostics stay on main: a warning of the task scan names main's paths and other tasks.
+    """
+    from lu_machinery.dispatcher import path_grants, store
+
+    if request["nonce"] != record.get("run_nonce"):
+        raise Refused("relay_task_run_mismatch")
+    _configure_authority_host_context("relay_path_host_context_unavailable")
+    try:
+        with redirect_stderr(io.StringIO()):
+            receipt = store.auto_grant_paths(request["task"], request["nonce"], request["paths"], request["reason"])
+    except path_grants.Refused as exc:
+        raise Refused("path_grant_needs_coordinator", reason=exc.reason) from None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Refused("relay_path_request_refused") from None
+    print(json.dumps({**receipt, "content_included": False}))
+    return 0
 
 
 def _read_body(stdin: BinaryIO, timeout: float = BODY_READ_TIMEOUT_S) -> str:
@@ -2028,6 +2058,11 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
             if request["verb"] == "scope":
                 print(json.dumps({"scope": _scope(record), "status": record["status"], "content_included": False}))
                 code = 0
+            elif request["verb"] == "request-paths":
+                try:
+                    code = _request_paths(request, record)
+                except Refused as exc:
+                    code = _refusal(exc.code, **exc.details)
             elif request["verb"] in _REVIEW_FIELDS:
                 from lu_machinery.dispatcher.ownership import TASK_ID_ENV
 

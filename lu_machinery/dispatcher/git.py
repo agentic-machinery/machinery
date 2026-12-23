@@ -809,6 +809,16 @@ def lock_until(lock, deadline: float) -> bool:
             time.sleep(0.05)  # not-a-parameter: flock has no timeout of its own, so this is its poll step
 
 
+def read_registry(registry: Path) -> dict:
+    """The registry's content; an absent one reads as empty, and a damaged one raises ``OSError`` or ``ValueError``."""
+    if not os.path.lexists(registry):
+        return {"worktrees": {}, "artifacts": {}}
+    data = json_depth.loads(registry.read_text(encoding="utf-8"), max_depth=512)
+    if not isinstance(data, dict) or not isinstance(data.get("worktrees"), dict):
+        raise ValueError(f"worktree registry has an invalid shape: {registry}")
+    return data
+
+
 def registry_update(registry: Path, key: str, change, *, timeout: float | None = None) -> dict | None:
     """Read-modify-write one ``worktrees`` entry in the target repository's own registry format.
 
@@ -831,19 +841,18 @@ def registry_update(registry: Path, key: str, change, *, timeout: float | None =
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"worktree registry lock is held: {registry}") from None
                 time.sleep(0.05)
-        if os.path.lexists(registry):
-            data = json_depth.loads(registry.read_text(encoding="utf-8"), max_depth=512)
-        else:
-            data = {"worktrees": {}, "artifacts": {}}
-        if not isinstance(data, dict) or not isinstance(data.get("worktrees"), dict):
-            raise ValueError(f"worktree registry has an invalid shape: {registry}")
+        data = read_registry(registry)
         entry = change(data["worktrees"].get(key))
         if entry is None:
             return None
         data["worktrees"][key] = entry
-        temporary = registry.with_name(f".{registry.name}.{os.getpid()}.tmp")
+        # A new registry is private, like the task records it names. ``mkstemp`` never creates it wider than 0600, and
+        # the explicit mode restores what the umask took from the owner. An existing registry keeps its mode.
+        descriptor, staged = tempfile.mkstemp(dir=registry.parent, prefix=f".{registry.name}.", suffix=".tmp")
+        temporary = Path(staged)
         try:
-            with open(temporary, "w", encoding="utf-8") as handle:
+            with open(descriptor, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), stat.S_IMODE(registry.stat().st_mode) if registry.exists() else 0o600)
                 handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())

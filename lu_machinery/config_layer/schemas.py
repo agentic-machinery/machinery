@@ -1226,6 +1226,7 @@ _ADMISSION_KEYS = frozenset({
     "max_test_slot_queue",
     "disk",
     "release_hold_s",
+    "release_wait_s",
     "disk_alert",
 })
 
@@ -1408,6 +1409,7 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
         exclusive_min=0.0,
         max_val=3600.0,
     )
+    _require_number(adm["release_wait_s"], file_path, "admission.release_wait_s", min_val=0.0)
     disk_alert = _require_dict(adm["disk_alert"], file_path, "admission.disk_alert")
     _check_keys(
         disk_alert,
