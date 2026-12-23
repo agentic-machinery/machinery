@@ -1156,10 +1156,11 @@ def _exit_unreported(previous: Mapping[str, Any], number: int, head: str) -> boo
 
 
 def _reading_order(rows: Sequence[dict[str, Any]], resume_at: object) -> list[dict[str, Any]]:
-    """``rows`` as the snapshot lists them (newest first), rotated to start at ``resume_at``."""
+    """``rows`` as the snapshot lists them, or from ``resume_at`` down and then from the highest number down."""
     if type(resume_at) is not int:
         return list(rows)
-    return sorted(rows, key=lambda row: isinstance(row.get("number"), int) and row["number"] > resume_at)
+    numbered = [(row["number"] if isinstance(row.get("number"), int) else 0, row) for row in rows]
+    return [row for _number, row in sorted(numbered, key=lambda item: (item[0] > resume_at, -item[0]))]
 
 
 def _latest(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3136,6 +3137,13 @@ def run(
         number: head for number, head in previous["queued"].items() if number in open_numbers
     }
 
+    def checkpoint(number: int) -> None:
+        """Save what the pass has so far; if it is killed in PR ``number``, the next pass reads that one last."""
+        _save(state_path, {
+            **previous, "queued": queued_now, "approved": {**previous.get("approved", {}), **approved_now},
+            "resume_at": number - 1,
+        })
+
     def cached_base_ci(base_name: str) -> tuple[str, str | None, list[int]]:
         if base_name not in base_ci_cache:
             base_ci_cache[base_name] = _base_ci_state(gh, base_name)
@@ -3368,11 +3376,7 @@ def run(
                         f"{number}:{previous['queued'][key]}", previous.get("observed", "")
                     )
                 continue
-            # A killed pass keeps what it finished. The pull request it was killed in comes last next time.
-            _save(state_path, {
-                **previous, "queued": queued_now, "approved": {**previous.get("approved", {}), **approved_now},
-                "resume_at": number - 1,
-            })
+            checkpoint(number)
         read += 1
         if queued is False:
             queued_now.pop(key, None)
@@ -3690,11 +3694,11 @@ def run(
                     "status": "merging",
                     "updated_at": observed,
                 }
-                _save(state_path, previous)
+                checkpoint(number)
                 direct_merged_this_tick += 1
                 gh.direct_merge(number, head)
                 previous["tracked"][key]["status"] = "merge-sent"
-                _save(state_path, previous)
+                checkpoint(number)
                 lines.append(f"#{number} direct-merged head={head[:12]}")
                 estimated_remaining -= 30
             except KeeperError as exc:
@@ -4113,7 +4117,7 @@ def run(
                                 "number": number, "repo": canonical_repo, "base": base_name,
                                 "head": head, "mode": "queue", "status": "re-enqueuing", "updated_at": observed,
                             }
-                            _save(state_path, previous)
+                            checkpoint(number)
                         jumped = gh.re_enqueue(number, head, recovery_run_id)
                         if not gh.membership(number):
                             raise KeeperError("re-enqueue returned success without queue membership")
@@ -4234,7 +4238,7 @@ def run(
                                 "number": number, "repo": canonical_repo, "base": base_name,
                                 "head": head, "mode": "queue", "status": "re-enqueuing", "updated_at": observed,
                             }
-                        _save(state_path, previous)
+                        checkpoint(number)
                         jumped = gh.enqueue(number, head)
                         if not gh.membership(number):
                             after_enqueue = gh.current(number)
@@ -4270,7 +4274,7 @@ def run(
                         "number": number, "repo": canonical_repo, "base": base_name,
                         "head": head, "mode": "queue", "status": "enqueuing", "updated_at": observed,
                     }
-                    _save(state_path, previous)
+                    checkpoint(number)
                 jumped = gh.enqueue(number, head)
                 if not gh.membership(number):
                     after_enqueue = gh.current(number)

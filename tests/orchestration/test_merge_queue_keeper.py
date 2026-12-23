@@ -378,6 +378,14 @@ def test_killed_pass_keeps_what_it_finished(tmp_path: Path) -> None:
     assert fake.pass_(path)[0] == [1, 5, 4, 3, 2]  # the one it was killed in comes last
 
 
+def test_every_pull_request_is_read_when_a_pass_has_time_for_one(tmp_path: Path) -> None:
+    """Defect class: the next pass starts at another PR than the saved one when the list is not in order (#3379)."""
+    fake = SlowGitHub(range(1, 5), seconds=float(keeper.READ_SECONDS))
+    fake.rows = {number: fake.rows[number] for number in (3, 4, 2, 1)}
+    path = tmp_path / "state.json"
+    assert [fake.pass_(path)[0] for _ in range(5)] == [[3], [4], [3], [2], [1]]
+
+
 def test_queued_without_cf_at_head_is_revoked(tmp_path: Path) -> None:
     fake = FakeGitHub(pr(isInMergeQueue=True))
     fake.comments_rows = []
@@ -1101,6 +1109,17 @@ def test_direct_landing_head_move_ci_failure_and_queue_mode_race_hold_and_dedupl
         closeout_runner=lambda num, repo, root: ("closed_out", ""),
     )
     assert not rf2 and ("direct-merge", (42, HEAD_B)) in retry_fake.actions and "#42 direct-merged" in "\n".join(rl2)
+
+
+def test_pass_killed_in_a_direct_merge_keeps_what_it_finished(tmp_path: Path) -> None:
+    """Defect class: a save in the middle of one PR writes back the state from before the pass (#3379)."""
+    path = tmp_path / "state.json"
+    fake = DirectFakeGitHub([pr(number=43, isInMergeQueue=True, headRefOid=HEAD_B), pr(number=42)])
+    fake.comments_by_pr[43], fake.direct_merge_error = [], SystemExit("killed")
+    with pytest.raises(SystemExit):
+        keeper.run(fake, path, apply=True, direct_config=_direct_cfg())
+    state = json.loads(path.read_text())
+    assert (state["queued"], state["resume_at"], state["tracked"]["42"]["status"]) == ({"43": HEAD_B}, 41, "merging")
 
 
 def test_restart_after_lost_response_reconciles_closeout_only_after_merged_and_worktree_settled(tmp_path: Path) -> None:
