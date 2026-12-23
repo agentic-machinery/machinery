@@ -317,6 +317,7 @@ signals:
       - {kind: alert, ref: EvidenceStoreUnexpectedBucket}
       - {kind: alert, ref: EvidenceStoreUsageJump}
       - {kind: alert, ref: LitestreamReplicaLag}
+      - {kind: alert, ref: LitestreamRestoreUnproven}
       - {kind: alert, ref: OffsiteBackupFreshnessUnknown}
       - {kind: alert, ref: OffsiteBackupOverdue}
       - {kind: alert, ref: OffsiteBackupRunFailed}
@@ -343,6 +344,8 @@ signals:
     runbook: docs/runbooks/signals.md#security-and-secrets-health
     review_by: 2027-02-25
     surfaces:
+      - {kind: alert, ref: AccessEndsNow}
+      - {kind: alert, ref: AccessEndsSoon}
       - {kind: alert, ref: CertExpirySoon}
       - {kind: alert, ref: ListenerEvidenceUnavailable}
       - {kind: alert, ref: NonLoopbackListener}
@@ -385,6 +388,7 @@ signals:
       - {kind: route, ref: /api/ops/v1/test-slots}
       - {kind: alert, ref: CappedScopeOomKill}
       - {kind: alert, ref: CgroupCapOomKill}
+      - {kind: alert, ref: CleanupJobStale}
       - {kind: alert, ref: DiskAlmostFull}
       - {kind: alert, ref: DiskCensusCategoryGrowth}
       - {kind: alert, ref: DiskCensusCategoryOverLimit}
@@ -409,6 +413,7 @@ signals:
       - {kind: alert, ref: TempHygieneStale}
       - {kind: alert, ref: TempHygieneUnreadable}
       - {kind: alert, ref: TempRootBytesHigh}
+      - {kind: alert, ref: TempoDiskUsageOverBudget}
       - {kind: ui_predicate, ref: "index.html:diskRow"}
       - {kind: ui_predicate, ref: "index.html:diskFilesystem"}
       - {kind: ui_predicate, ref: "index.html:renderDisk"}
@@ -435,7 +440,12 @@ signals:
       - {kind: route, ref: /api/cluster/readiness}
       - {kind: route, ref: /api/occupancy}
       - {kind: alert, ref: AlloyScrapeDown}
+      - {kind: alert, ref: BotGatewayWakeProbeFailed}
+      - {kind: alert, ref: CtoWatchCheckFailing}
+      - {kind: alert, ref: CtoWatchDown}
       - {kind: alert, ref: GoatCounterExporterStale}
+      - {kind: alert, ref: GoatCounterHistoryDown}
+      - {kind: alert, ref: GoatCounterHistoryStale}
       - {kind: alert, ref: GoatCounterSiteZeroVisits}
       - {kind: alert, ref: GoatCounterSourceDown}
       - {kind: alert, ref: LokiRulerEvaluationFailed}
@@ -454,6 +464,8 @@ signals:
       - {kind: alert, ref: SystemdUnitFailed}
       - {kind: alert, ref: TeacherApiProbeDown}
       - {kind: alert, ref: TeacherApiScrapeDown}
+      - {kind: alert, ref: TempoScrapeDown}
+      - {kind: alert, ref: TraceArrivalStalled}
       - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_collect_for_publish"}
       - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_deliver"}
       - {kind: watcher, ref: "lu_machinery.ops.error_digest:fn:_publish_run"}
@@ -529,6 +541,7 @@ signals:
       - {kind: route, ref: /api/issues/upkeep}
       - {kind: route, ref: /api/state/owner-waits/v1}
       - {kind: route, ref: /api/worktrees}
+      - {kind: alert, ref: BotGatewayDeliveryUnwaked}
       - {kind: alert, ref: CfRunnerStuck}
       - {kind: alert, ref: CiRecoveriesOver3PerDay}
       - {kind: alert, ref: CliHealthBehind}

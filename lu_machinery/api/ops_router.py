@@ -110,6 +110,12 @@ _STATE_ROOT_DISK_GROWTH = "StateRootDiskGrowth"
 # Subject kind "pool" or "cli" names the one fixed-set label that identifies what the
 # alert is about; any other label stays server-side.
 _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
+    "AccessEndsNow": (
+        "Access or plan is ending", "A plan, key or certificate ends within three days or has already ended.",
+        "The CTO gets the owner's decision today: renew it, or remove its end date once it is meant to be over.", None),
+    "AccessEndsSoon": (
+        "Access or plan ends soon", "A plan, key or bot access ends within two weeks.",
+        "The CTO asks the owner to renew it or let it end, and records the new end date.", None),
     "AlloyScrapeDown": (
         "Collector metrics unavailable", "The monitoring system cannot read the collector's metrics.",
         "The infrastructure lane checks the collector and restores metrics collection.", None),
@@ -119,6 +125,12 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "BackupSuccessOverdue": (
         "Scheduled data copy overdue", "The regular data copy has not completed successfully in time.",
         "The infrastructure lane checks the last run and repeats it.", None),
+    "BotGatewayDeliveryUnwaked": (
+        "Bot message is waiting", "A message for a bot has waited over five minutes without waking it.",
+        "The infrastructure lane checks the recovery job and its failed wakes.", None),
+    "BotGatewayWakeProbeFailed": (
+        "Bot wake readings unavailable", "The readings that show whether bots are woken are missing or stale.",
+        "The infrastructure lane restores the reading.", None),
     "CappedScopeOomKill": (
         "Limited task hit its memory cap", "A task running under a memory limit was stopped for using too much memory.",
         "Informational: the limit did its job. The task owner may rerun it or raise the limit.", None),
@@ -134,6 +146,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "CiRecoveriesOver3PerDay": (
         "Too many CI recoveries today", "More than three infrastructure recoveries of checks happened in one day.",
         "The CTO looks for the common cause before more reruns.", None),
+    "CleanupJobStale": (
+        "Cleanup job has not succeeded", "A scheduled cleanup job has not completed successfully in time.",
+        "The infrastructure lane reads the job's log and fixes the first error.", None),
     "CliHealthBehind": (
         "Command-line tool is out of date", "An installed agent tool is older than the latest release.",
         "The tool is updated at the next maintenance pass.", "cli"),
@@ -170,6 +185,12 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "CtoNoLiveCli": (
         "No live coordinator session", "The coordinating agent has no running session.",
         "The launcher restarts it; the infrastructure lane checks if it does not return.", None),
+    "CtoWatchCheckFailing": (
+        "Coordinator check keeps failing", "One of the coordinator's scheduled checks has not succeeded for three runs.",
+        "The infrastructure lane reads its log and repairs it.", None),
+    "CtoWatchDown": (
+        "Coordinator checks have stopped", "The job that runs the coordinator's scheduled checks is not running.",
+        "The infrastructure lane restores the job.", None),
     "DiskAlmostFull": (
         "Storage is almost full", "Free storage is running low.",
         "The infrastructure lane clears old data before it fills.", None),
@@ -245,6 +266,12 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "GoatCounterExporterStale": (
         "Visit metrics are stale", "The collector has not refreshed the website visit metrics in time.",
         "The infrastructure lane checks the collector and restores the readings.", None),
+    "GoatCounterHistoryDown": (
+        "Visitor history unavailable", "The store of past visitor numbers is not answering.",
+        "The infrastructure lane restarts it and restores the missing days.", None),
+    "GoatCounterHistoryStale": (
+        "Visitor history is stale", "The store of past visitor numbers receives no new daily figures.",
+        "The infrastructure lane checks the daily visitor report and restores it.", None),
     "GoatCounterSiteZeroVisits": (
         "No website visits reported", "The visit metrics show zero visits for a site.",
         "The infrastructure lane checks whether visits are being recorded.", None),
@@ -266,6 +293,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "LitestreamReplicaLag": (
         "Database copy is behind", "A replica has fallen behind the latest database changes.",
         "The infrastructure lane checks replication and confirms the copy catches up.", None),
+    "LitestreamRestoreUnproven": (
+        "Data copy restore not proven", "No recent test shows that a data copy can be restored.",
+        "The infrastructure lane fixes the restore test and runs it again.", None),
     "LokiDailyIntakeNearCap": (
         "Log intake nearing its daily limit", "The volume of logs received today is close to its daily limit.",
         "The infrastructure lane checks which sources are sending the most logs.", None),
@@ -498,6 +528,12 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "TempRootBytesHigh": (
         "Temporary storage use is high", "Temporary data is taking up more space than allowed.",
         "The infrastructure lane finds what is using the space and clears expired temporary data.", None),
+    "TempoDiskUsageOverBudget": (
+        "Trace storage over budget", "Stored traces take up more space than planned.",
+        "The infrastructure lane finds the largest sender and checks that old traces are removed.", None),
+    "TempoScrapeDown": (
+        "Trace storage metrics missing", "The trace storage metrics cannot be read.",
+        "The infrastructure lane checks the service and restores the reading.", None),
     "ThroughputReportTimerMissed": (
         "Throughput report did not run", "The scheduled throughput report missed its run.",
         "The infrastructure lane runs it and fixes the schedule.", None),
@@ -507,6 +543,9 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "TokenWasteShareHigh": (
         "Token waste is high", "A larger than expected share of tokens is counted as waste.",
         "The CTO checks which work is driving the waste and addresses the cause.", None),
+    "TraceArrivalStalled": (
+        "Traces have stopped arriving", "No trace arrived for an hour while agents were working.",
+        "The infrastructure lane checks the collector and the sender.", None),
     "UsageCacheStale": (
         "Usage data is stale", "The cached subscription usage data has not been refreshed recently.",
         "The infrastructure lane restarts the usage reader.", None),
