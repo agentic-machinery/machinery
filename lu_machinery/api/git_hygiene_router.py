@@ -1360,7 +1360,7 @@ LIVE_WORKERS_MAX_AGE_S = 60.0
 # restart starts it again.
 _UNKNOWN_SINCE: dict[str, str] = {}
 _PR_FIELDS = (
-    "number title isDraft createdAt headRefName isCrossRepository mergeStateStatus"
+    "number title isDraft createdAt headRefName isCrossRepository"
     " mergeQueueEntry { position state }"
     " commits(last: 1) { nodes { commit { statusCheckRollup { state }"
     f' status {{ context(name: "{REVIEW_STATUS_CONTEXT}") {{ state }} }} }} }} }}'
@@ -1374,10 +1374,55 @@ _MILESTONE_ISSUES = (
 )
 
 
-def _pull_requests_query(repositories: list[tuple[str, str, str] | None]) -> str:
-    pulls = (
-        f"pullRequests(states: OPEN, first: {PULL_REQUESTS_PER_REPOSITORY}, orderBy: {{field: CREATED_AT, direction: DESC}})"
+_OPEN_PULLS = (
+    f"pullRequests(states: OPEN, first: {PULL_REQUESTS_PER_REPOSITORY}, orderBy: {{field: CREATED_AT, direction: DESC}})"
+)
+
+
+def _merge_states(project_root: Path, repositories: list[tuple[str, str, str] | None], *,
+                  timeout: float) -> dict[tuple[str, int], object]:
+    """GitHub's merge state by repository alias and PR number; a state it did not give is absent.
+
+    GitHub computes this field for each PR, and a fleet's worth exceeds its limit for one query. It is
+    read apart, so that the limit costs merge states and never the public-visibility reading.
+    """
+    if timeout <= 0:  # the first read used the time; the client would take 0 as its own default of 30 s
+        return {}
+    query = "query { " + " ".join(
+        f'r{index}: repository(owner: "{entry[1]}", name: "{entry[2]}") {{ {_OPEN_PULLS} {{ nodes {{ number mergeStateStatus }} }} }}'
+        for index, entry in enumerate(repositories) if entry is not None
+    ) + " }"
+    try:
+        data = _mapping(_graphql_document(project_root, query, timeout=timeout)[0]).get("data")
+        return {
+            (alias, node["number"]): node["mergeStateStatus"]
+            for alias, repo in _mapping(data).items()
+            for node in _mapping(_mapping(repo).get("pullRequests")).get("nodes") or []
+            if isinstance(node, dict) and _graphql_int(node.get("number"), 1)
+            and _enum(node.get("mergeStateStatus"), _MERGE_STATE_ENUM)
+        }
+    except (subprocess.TimeoutExpired, OSError, TypeError):
+        return {}
+
+
+def _graphql_document(project_root: Path, query: str, *, timeout: float) -> tuple[Any, int]:
+    """GitHub's whole answer (None when it is not JSON), errors included, and the exit code of the read."""
+    proc = github_client.run(
+        ["gh", "api", "graphql", "-f", f"query={query}"],
+        cwd=project_root, capture_output=True, text=True, timeout=timeout, check=False,
     )
+    # With GraphQL errors (one repository unresolvable) the shared client refuses the response and
+    # carries the whole document on its typed result; native gh prints it on stdout and exits 1.
+    result = getattr(proc, "github_result", None)
+    if result is not None and (result.error, result.reason) == ("github_graphql_error", "graphql_errors"):
+        return result.value, proc.returncode
+    try:
+        return json_depth.loads(proc.stdout or "", max_depth=512), proc.returncode
+    except (ValueError, TypeError, RecursionError):  # json_depth raises RecursionError past its bound
+        return None, proc.returncode
+
+
+def _pull_requests_query(repositories: list[tuple[str, str, str] | None]) -> str:
     blocks = []
     for index, entry in enumerate(repositories):
         if entry is None:  # an invalid slug stays out of the query; its row says so
@@ -1391,7 +1436,7 @@ def _pull_requests_query(repositories: list[tuple[str, str, str] | None]) -> str
         # nameWithOwner is GitHub's canonical slug: a renamed or transferred repository answers the
         # old slug too, so only a canonical slug equal to the requested one confirms the row public.
         blocks.append(
-            f"{header} {{ nameWithOwner isPrivate {tip} {pin} {goals}{pulls} {{ totalCount nodes {{ {_PR_FIELDS} }} }} }}"
+            f"{header} {{ nameWithOwner isPrivate {tip} {pin} {goals}{_OPEN_PULLS} {{ totalCount nodes {{ {_PR_FIELDS} }} }} }}"
         )
     return "query { " + " ".join(blocks) + " }"
 
@@ -1631,7 +1676,7 @@ def _enum(value: object, names: frozenset[str]) -> TypeGuard[str]:
 
 
 # Keys every PR node, its commit and its queue entry carry when GitHub answers the query as asked.
-_PR_NODE_KEYS = {"number", "title", "isDraft", "createdAt", "headRefName", "mergeStateStatus", "mergeQueueEntry", "commits"}
+_PR_NODE_KEYS = {"number", "title", "isDraft", "createdAt", "headRefName", "mergeQueueEntry", "commits"}
 
 
 def _complete_pull_request(node: object) -> bool:
@@ -1647,7 +1692,7 @@ def _complete_pull_request(node: object) -> bool:
     if (not _graphql_int(node["number"], 1) or node["number"] >= 1_000_000_000 or type(node["isDraft"]) is not bool
             or ("isCrossRepository" in node and type(node["isCrossRepository"]) is not bool)
             or not isinstance(node["title"], str)
-            or not isinstance(node["headRefName"], str) or not _enum(node["mergeStateStatus"], _MERGE_STATE_ENUM)
+            or not isinstance(node["headRefName"], str)
             or not isinstance(created, str) or not _DATETIME.fullmatch(created) or panel_values.timestamp(created) is None):
         return False
     queue, commits = node["mergeQueueEntry"], node["commits"]
@@ -1676,7 +1721,7 @@ def _complete_pull_request(node: object) -> bool:
 
 
 def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) -> dict[str, Any]:
-    """Read every registered project in one GraphQL call; never raises.
+    """Read every registered project in one GraphQL call, and the PRs' merge states in a second; never raises.
 
     ``tasks_dir`` is the dispatcher task store. The HTTP route passes the
     monitor context's store, which is not always ``project_root / batch_state``.
@@ -1723,36 +1768,22 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
     if not any(valid):
         return unknown("invalid_repository" if "invalid_repository" in refused else "repository_resolution_failed")
 
+    deadline = time.monotonic() + PULL_REQUESTS_TIMEOUT_S  # both reads share it: the collector waits 30 s for them
+    # Partial data is read per repository; no data at all is a failed read.
     try:
-        proc = github_client.run(
-            ["gh", "api", "graphql", "-f", f"query={_pull_requests_query(repositories)}"],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            timeout=PULL_REQUESTS_TIMEOUT_S,
-            check=False,
-        )
+        document, returncode = _graphql_document(
+            project_root, _pull_requests_query(repositories), timeout=PULL_REQUESTS_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return unknown("github_timeout")
     except OSError:
         return unknown("github_unavailable")
-    # With GraphQL errors (one repository unresolvable) the shared client refuses the response and
-    # carries the whole document on its typed result; native gh prints it on stdout and exits 1.
-    # Read it per repository; no data at all is a failed read.
-    try:
-        result = getattr(proc, "github_result", None)
-        if result is not None and (result.error, result.reason) == ("github_graphql_error", "graphql_errors"):
-            document = result.value
-        else:
-            document = json_depth.loads(proc.stdout or "", max_depth=512)
-        data = document["data"]
-    except (ValueError, KeyError, TypeError, RecursionError):  # json_depth raises RecursionError past its bound
-        return unknown("github_unavailable" if proc.returncode != 0 else "github_invalid_response")
+    data = _mapping(document).get("data")
     if not isinstance(data, dict):
-        return unknown("github_unavailable" if proc.returncode != 0 else "github_invalid_response")
+        return unknown("github_unavailable" if returncode != 0 else "github_invalid_response")
     errored = _errored_fields(document, {f"r{index}" for index, ok in enumerate(valid) if ok})
     if errored is None:
-        return unknown("github_unavailable" if proc.returncode != 0 else "github_invalid_response")
+        return unknown("github_unavailable" if returncode != 0 else "github_invalid_response")
+    merge_states = _merge_states(project_root, repositories, timeout=deadline - time.monotonic())
     rows = []
     for index, (key, owner, name, display) in enumerate(targets):
         repo = data.get(f"r{index}")
@@ -1798,13 +1829,14 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
             **({"_milestone_issues": _milestone_issues(repo, errored="milestoneIssues" in failed)}
                if key in GOAL_STATUS_KEYS and not private else {}),
             "pull_requests": [
-                _pull_request_row(node, private=private, repository=f"{owner}/{name}",
+                _pull_request_row({**node, "mergeStateStatus": merge_states.get((f"r{index}", node["number"]))},
+                                  private=private, repository=f"{owner}/{name}",
                                   slugs=frozenset(slug.casefold() for slug in catalog[index].slugs if slug.isascii()),
                                   tasks_dir=records)
                 for node in nodes[:PULL_REQUESTS_PER_REPOSITORY]
             ],
         })
-    if proc.returncode != 0 and not any(row["status"] == "ok" for row in rows):
+    if returncode != 0 and not any(row["status"] == "ok" for row in rows):
         # gh failed (rate limit, auth) and no repository came back: a failed read, not "all unreadable".
         return unknown("github_unavailable")
     return {"status": "ok", "reason": None, "observed_at": observed_at, "repositories": rows}
@@ -2006,7 +2038,7 @@ async def refresh_pull_requests_periodically(ctx: MonitorContext) -> None:
 async def pull_requests(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) -> JSONResponse:
     """Open PRs, CI rollup, cross-family review status and merge-queue position per fleet repository.
 
-    One GraphQL call refreshed at most every two minutes. An expired reading is
+    Two GraphQL calls refreshed at most every two minutes. An expired reading is
     served at once with its true age while one background read replaces it, so
     a page never waits on GitHub after the first read. ``status: unknown`` with
     a ``reason`` when GitHub cannot be read, never an empty "no PRs" list.

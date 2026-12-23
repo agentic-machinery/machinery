@@ -841,6 +841,15 @@ def _write_plan(args, repo, info, agent, task_id):
     return git.worktree_plan(repo, agent, task_id, start, args.cwd, args.worktree, **exact), remote
 
 
+def _announce(task_id: str, run_nonce: str) -> None:
+    """Print the started run's task ID and nonce at once. A caller that is gone does not stop its launch (#3320)."""
+    try:
+        print(task_id, run_nonce, sep="\n", flush=True)
+    except OSError:
+        with contextlib.suppress(OSError):  # the unsent lines must not fail this process's exit either
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 def _dispatch(args, submission: Submission | None = None) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
@@ -1329,6 +1338,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             takeover=takeover and not peer_takeover,
             origin=lambda: git.verification_origin(repo), model=args.model,
             account=getattr(args, f"{agent}_account", None),
+            awaited=frozenset() if submission is None or server is not None else submission.awaited(),
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
@@ -1382,9 +1392,12 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 raise ValueError(f"owned_path_overlap_refused: owned paths overlap live write tasks {', '.join(overlap)}")
         gate_fields.update(owned_path_overlap=overlap, owned_path_overlap_not_checked=not_checked)
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
-        host_admission.precheck(
-            args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
-        )
+        if submission is not None:
+            submission.arrive(args, agent, placement_decision)
+        if submission is None or not submission.skips_early_checks:
+            host_admission.precheck(
+                args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
+            )
     role_record = {**vars(args), **account_fields, "prompt_sha256": store.digest(prompt),
                    "repository_id": info.get("github")}
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
@@ -1525,6 +1538,12 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         raise ValueError("pinned head must be a full commit SHA")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         helper_admitted = checks.check_helper_admission(args, args.model, repo, worktree, sha, prompt)
+    push_gate = None
+    if args.mode == "workspace-write" and placement_config.push_gates is not None:
+        with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):
+            push_gate = placement_config.push_gates.get(info["key"])
+            if push_gate is None:
+                raise RefusalError(RefusalReason.PUSH_GATE, "push_gate_undeclared")
     takeover_base = None
     if placed and placement_decision is not None:
         from lu_machinery.dispatcher import agy_sandbox
@@ -1544,15 +1563,14 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                     raise placement.PlacementError("placement_takeover_base_ambiguous")
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
             placement_decision = host_admission.confirm_placement(
-                placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode)
+                placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode,
+                push_gate=push_gate, branch=branch)
         placed = placement_decision.server != placement.MAIN  # main's own capacity is then checked below
         gate_fields.update(server=placement_decision.server, placement=placement_decision.to_record())
-    if args.mode == "workspace-write" and not placed and placement_config.push_gates is not None:
+    if push_gate is not None and not placed:
         with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):
-            push_gate = placement_config.push_gates.get(info["key"])
-            gate_refusal = "push_gate_undeclared" if push_gate is None else git.push_gate_refusal(
-                *((worktree, push_gate) if args.cwd else (repo, push_gate, sha)))
-            if gate_refusal:
+            if gate_refusal := git.push_gate_refusal(
+                    *((worktree, push_gate) if args.cwd else (repo, push_gate, sha, branch))):
                 raise RefusalError(RefusalReason.PUSH_GATE, gate_refusal)
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
@@ -1562,6 +1580,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if orchestrator is not None and turn_run_nonce is not None:
         options["orchestrator_stream"] = orchestrator["stream"]
         options["orchestrator_run_nonce"] = turn_run_nonce
+    if push_gate:
+        options["push_gate"] = json.dumps(push_gate)  # checked again in the run's own checkout
     # The supervisor reads its options back; child_env's TRACEPARENT names this span.
     options.update(trace)
     if read_paths:
@@ -1714,6 +1734,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         if takeover_grant is not None
         else contextlib.nullcontext()
     )
+    if submission is not None:
+        submission.confirmed(placement_decision, sha)
     with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
         decision = host_admission.check(
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
@@ -1832,7 +1854,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        gate = (queue.unclaimed(task_id) if submission is None or submission.request is None else submission.publishing())
+        gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
+                else submission.publishing(str(gate_fields["server"])))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         if submission is not None and submission.run_nonce is not None:
             queued["run_nonce"] = submission.run_nonce
@@ -1848,6 +1871,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued,
                 placement_decision=placement_decision, peer_room=peer_room,
                 review=read_only_review, observation=observation,
+                # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
+                on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
@@ -2012,7 +2037,6 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             raise _LaunchRefusalExit(exc) from None
     if account_choice is not None and account_choice["source"] == "explicit":
         print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
-    print(task_id, record["run_nonce"], sep="\n")
     return 0
 
 
@@ -2532,8 +2556,6 @@ def main(
                 return peer_relay.turn_wait(args)
             if (placed or (agy_broker and args.reply)) and not turn_nonce and not (
                     placed and _dispatched_here(args.task_id, args.run_nonce, task)):
-                if not args.run_nonce:
-                    raise ValueError("relay_review_run_nonce_required")
                 return peer_relay.print_review_call(
                     "review-wait", {"review_task": args.task_id, "review_nonce": args.run_nonce,
                                     **({} if args.reply else {"reply": False})},
