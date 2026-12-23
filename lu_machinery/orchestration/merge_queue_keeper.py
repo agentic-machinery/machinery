@@ -118,6 +118,8 @@ TEST_JOB_MARKER = "pytest"
 # A test node that failed merge_group runs of this many distinct PRs within 24 hours is
 # reported to the CTO as a defect.
 REPEATED_FAILURE_PRS = 2
+# The CTO is told once when this many runs in a row failed or were killed.
+FAILED_RUNS = 3
 EJECTED_NOTE = (
     " The keeper enqueues only a pull request that has never been in the merge queue; every later"
     " enqueue is the owner's own pr-merge (rules core P4). A failing test is fixed, or the test is"
@@ -2330,6 +2332,46 @@ def _deliver_alerts(state_path: Path, service_factory: Callable[[], Any] = _aler
     return [f"CTO alert delivery FAILED: {error}" for error in errors]
 
 
+def _failed_runs_path(state_path: Path) -> Path:
+    return state_path.with_suffix(".failed-runs.json")
+
+
+def _begin_run(state_path: Path, repository: str) -> None:
+    """Count this run as failed until ``_end_run`` clears it, so a killed run counts itself (#3379).
+
+    When the ``FAILED_RUNS`` runs before this one all failed or were killed, the CTO is told once.
+    """
+    path = _failed_runs_path(state_path)
+    try:
+        record = _load(path)
+    except KeeperError:
+        record = {"queued": {}}
+    count = record["failed_runs"] if type(record.get("failed_runs")) is int else 0
+    since = record.setdefault("since", datetime.now(UTC).isoformat(timespec="seconds"))
+    if count == FAILED_RUNS:
+        slug = _canonical_slug(repository)
+        _queue_cto_report(record, "keeper-runs-failed", f"merge-queue-keeper:runs-failed:{slug}:{since}", (
+            f"Merge queue keeper for {slug}: {count} runs in a row failed or were killed since {since}. Until a run ends"
+            " well, no approved pull request of this repository may enter the queue by itself. Read the unit's journal."
+        ))
+    record["failed_runs"] = count + 1
+    _save(path, record)
+    for line in _deliver_alerts(path, _alert_service):
+        print(line)
+
+
+def _end_run(state_path: Path, code: int) -> int:
+    """The run's exit ``code``; a run that ended well clears the count, but no message still to be sent."""
+    if code == 0:
+        path = _failed_runs_path(state_path)
+        unsent = _load(path).get("cto_outbox")
+        if unsent:
+            _save(path, {"queued": {}, "cto_outbox": unsent})
+        else:
+            path.unlink(missing_ok=True)
+    return code
+
+
 _SETUP_LINE_MARKERS = ("E: Failed to fetch", "HTTP 503", "503 Service Unavailable")
 _LOG_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+Z\s+")
 _GENERIC_RUNNER_ERROR = "Process completed with exit code"
@@ -4477,7 +4519,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. After three runs in a row that failed or were killed, the next run reports it to the CTO\ninbox once. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")
@@ -4614,6 +4656,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_kwargs["repair_receipt_root"] = tasks_dir().parent / RECEIPT_DIR
         run_kwargs["lock_path"] = lock_path
     if not args.apply:
+        if direct_config is not None:  # the scheduled report run of a repository without a merge queue
+            _begin_run(state_path, args.repo)
         try:
             lines, failed = run(
                 GitHub(root, args.repo),
@@ -4623,7 +4667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         except GitHubRateLimited as exc:
             print(f"merge queue keeper: skipped reset_at={exc.reset_at}")
-            return 0
+            return _end_run(state_path, 0) if direct_config is not None else 0
         except KeeperError as exc:
             print(f"merge queue keeper failed: {exc}")
             return 1
@@ -4638,7 +4682,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             lines, failed = [*lines, *alert_lines], failed or bool(alert_lines)
         for line in lines:
             print(line)
-        return int(failed)
+        return _end_run(state_path, int(failed)) if direct_config is not None else int(failed)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as lock, time_limit(RUN_SECONDS):
         try:
@@ -4656,6 +4700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             for line in shown:
                 print(line)
             return 0
+        _begin_run(state_path, args.repo)
         try:
             lines, failed = run(GitHub(root, args.repo), state_path, apply=args.apply, **run_kwargs)
         except GitHubRateLimited as exc:
@@ -4682,7 +4727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ownership_lines, ownership_failed = [f"pr ownership: FAILED ({type(exc).__name__})"], True
         for line in [*quiet_for_journal(state_path, lines, full_pass=full_pass), *ownership_lines]:
             print(line)
-        return int(failed or ownership_failed)
+        return _end_run(state_path, int(failed or ownership_failed))
 
 
 if __name__ == "__main__":

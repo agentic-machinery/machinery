@@ -1610,3 +1610,44 @@ def test_sync_offline_then_online_upgrades_not_recorded_writer_in_summary(tmp_pa
     )
     assert r_third.rows_appended == 0
     assert check_repo(repo).ok is True
+
+
+def test_sync_credits_a_carried_approval_as_the_one_review_it_repeats(tmp_path: Path) -> None:
+    """Defect class: an approval carried over a clean update adds a second reviewer row for the same review (#3319)."""
+    repo = _init_minimal_daily_repo(tmp_path)
+    pack = repo / "src" / "data" / "daily" / "one.ts"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"export const one = 1;\n")
+    _git(repo, "add", str(pack.relative_to(repo)))
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: add one (#612)\n\nX-Agent: codex/w-carry")
+    reviewed = _git(repo, "rev-parse", "HEAD")
+
+    def comment(number: int, sha: str, carried_from: str | None = None) -> dict[str, object]:
+        posted = f"2026-12-09T16:0{number}:00Z"
+        return {
+            "created_at": posted,
+            "updated_at": posted,
+            "author_association": "OWNER",
+            "html_url": f"https://github.com/kube-dojo/kube-dojo.github.io/pull/612#issuecomment-612{number}",
+            "body": record_cf_verdict.build_comment(
+                sha=sha, task_id="rv-612-1", started="2026-12-09T15:50:00.000000+00:00", verdict="APPROVED",
+                model="claude-opus-5-5", family="anthropic", reply="VERDICT: APPROVE",
+                author_models=["gpt-6.2-sol"], carried_from=carried_from,
+            ),
+        }
+
+    comments = [comment(1, reviewed), comment(2, "b" * 40, carried_from=reviewed)]
+    sync_repo(
+        repo,
+        repo_slug="kube-dojo/kube-dojo.github.io",
+        repo_key="kube-dojo",
+        batch_state_dir=tmp_path / "state",
+        pr_comments_fetcher=lambda _slug, _pr: comments,
+        github_blob_fetcher=lambda *_args: None,
+    )
+    rows = [
+        json.loads(line)
+        for path in (repo / "credits").rglob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(row["checked_head"], row["round"]) for row in rows if row["role"] == "reviewer"] == [(reviewed, 1)]

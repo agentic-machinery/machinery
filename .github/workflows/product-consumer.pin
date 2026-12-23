@@ -12,10 +12,10 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-23 to the green product main commit of learn-ukrainian/learn-ukrainian.github.io#14319: machinery
+# Pinned 2026-12-23 to the green product main commit of learn-ukrainian/learn-ukrainian.github.io#14322: machinery
 # removes Monitor addresses that this product no longer uses (#3334). uv.lock is unchanged since the adoption
 # commit of release v0.1.145 (learn-ukrainian/learn-ukrainian.github.io#14272).
-commit a51e2fbc9bf0ad2aa48b1d2b3db8f045050d1267
+commit f5260024b54f18597302dee9f6d26f291cd849d1
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

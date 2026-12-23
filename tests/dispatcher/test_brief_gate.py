@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -10,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery.config_layer import load_config_data
-from lu_machinery.dispatcher import brief_gate, checks, cli, git, store, worker
+from lu_machinery.dispatcher import brief_gate, checks, cli, git, queue, store, worker
+from lu_machinery.fleet import ignored_task_output
 from lu_machinery.review import record_cf_verdict as recorder
 from tests.dispatcher.conftest import run_git
 from tests.helpers import current_sol
@@ -585,3 +587,204 @@ def test_an_unknown_repository_is_refused_with_the_names_that_work(monkeypatch):
     """Defect: the refusal does not say which repository names dispatch accepts."""
     with pytest.raises(ValueError, match=r"unknown repository key: use .*machinery.* or a registered GitHub owner/name"):
         git.resolve_repo("example/unknown")
+
+
+@pytest.mark.usefixtures("fixed_pool")
+def test_a_write_based_on_an_open_prs_head_needs_the_branch_it_publishes(admission_dispatch, tree, monkeypatch, capsys):
+    """Defect class (#3171): a takeover without --branch runs, pushes the PR's head and then settles
+    publish_branch_required; or an ordinary start pays for, or is refused by, a lookup it does not need."""
+    repo, head = tree
+    for branch in ("topic", "merged"):
+        run_git(repo, "update-ref", f"refs/remotes/origin/{branch}", head)
+    asked = []
+
+    def open_pr(_repository, branch):
+        asked.append(branch)
+        return {"topic": 42}.get(branch)
+
+    monkeypatch.setattr(recorder, "_open_pr_number", open_pr)
+    flags = ("--prompt", BRIEF, "--owned-path", SOURCE)
+    for extra in (["--dry-run"], []):
+        for base in ("origin/topic", "refs/remotes/origin/topic"):
+            assert admission_dispatch.dispatch(*flags, "--base", base, *extra) == 2
+            error = capsys.readouterr().err
+            assert "publish_branch_required" in error and "open PR #42" in error
+            assert "use --base origin/main --branch topic" in error
+    assert not admission_dispatch.spawned
+    assert admission_dispatch.dispatch(*flags, "--base", "origin/merged", "--dry-run") == 0
+    assert asked == ["topic"] * 4 + ["merged"]
+
+    # A borrowed tree brings its own branch, whatever its base says; its record names no publish branch either.
+    borrowed = repo / ".worktrees/dispatch/codex/borrowed"
+    run_git(repo, "worktree", "add", "-q", "-b", "topic", str(borrowed), head)
+    for base in ("origin/topic", "origin/main"):
+        for extra in (["--dry-run"], []):
+            assert admission_dispatch.dispatch(*flags, "--cwd", str(borrowed), "--base", base, *extra) == 2
+            error = capsys.readouterr().err
+            assert "publish_branch_required" in error and "--branch topic without --cwd" in error
+    run_git(borrowed, "switch", "-q", "-c", "free")
+    assert admission_dispatch.dispatch(*flags, "--cwd", str(borrowed), "--dry-run") == 0, capsys.readouterr().err
+    assert not admission_dispatch.spawned
+
+    asked.clear()
+    assert admission_dispatch.dispatch(*flags, "--base", "origin/main", "--dry-run") == 0
+    monkeypatch.setattr(git, "publish_start", lambda *_: (head, "origin"))
+    monkeypatch.setattr(checks, "check_write_review_budget", lambda *_: None)
+    assert admission_dispatch.dispatch(*flags, "--branch", "topic", "--dry-run") == 0, capsys.readouterr().err
+    assert asked == []
+
+    def unreadable(*_):
+        raise recorder.RecordError("GitHub did not answer")
+
+    monkeypatch.setattr(recorder, "_open_pr_number", unreadable)
+    capsys.readouterr()
+    assert admission_dispatch.dispatch(*flags, "--base", "origin/topic", "--dry-run") == 2
+    assert "publish_branch_unverified" in capsys.readouterr().err
+    assert admission_dispatch.dispatch(*flags, "--cwd", str(borrowed), "--dry-run") == 0
+    assert "cannot read whether free heads an open PR (GitHub did not answer)" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("fixed_pool")
+@pytest.mark.parametrize(("gate", "status", "message"), [
+    ("headroom", 3, "fixture headroom exhausted"),
+    ("origin", 2, "origin must match the registered canonical repository URL"),
+    ("turn_tree", 2, "orchestrator_turn_writer_refused"),
+    ("budget", 2, "REVIEW_BUDGET_EXHAUSTED: fixture"),
+    ("path", 2, "worktree path already exists"),
+    ("branch", 2, "branch already exists: codex/adm-worker"),
+    ("registered", 2, "worktree path is missing but still registered in Git"),
+    ("queued", 2, "task id already queued for another job"),
+])
+def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkeypatch, capsys, gate, status, message):
+    """Defect class (#3171): a dry run prints a plan for a start that is then refused."""
+    from lu_machinery.dispatcher import headroom, host_admission
+
+    repo, head = tree
+    flags = ["--prompt", BRIEF, "--owned-path", SOURCE]
+    if gate == "headroom":
+        def limited(agent, model, **_):
+            raise headroom.RateLimitedError(agent, model, message)
+
+        monkeypatch.setattr(headroom, "check_runtime", limited)
+    elif gate == "origin":
+        monkeypatch.setattr(git, "canonical_origins", lambda _: set())
+    elif gate == "turn_tree":
+        borrowed = repo / ".worktrees/dispatch/codex/borrowed"
+        run_git(repo, "worktree", "add", "-q", "-b", "borrowed", str(borrowed), head)
+        monkeypatch.setattr(host_admission, "turn_tree_refusal", lambda _: message)
+        monkeypatch.setattr(recorder, "_open_pr_number", lambda *_: None)
+        flags += ["--cwd", str(borrowed)]
+    elif gate == "path":
+        (repo / ".worktrees/dispatch/codex/adm-worker").mkdir(parents=True)
+    elif gate == "branch":
+        run_git(repo, "branch", "codex/adm-worker", head)
+    elif gate == "registered":
+        path = repo / ".worktrees/dispatch/codex/adm-worker"
+        run_git(repo, "worktree", "add", "-q", "-b", "other", str(path), head)
+        shutil.rmtree(path)
+    elif gate == "queued":
+        queue.directory().mkdir(parents=True)
+        waiting = {"task_id": "adm-worker", "run_nonce": "0" * 32, "file": "waiting.json"}
+        monkeypatch.setattr(queue, "tickets", lambda *_: [waiting])
+        monkeypatch.setattr(queue, "_alive", lambda _: True)
+    else:
+        def spent(*_args, **asked):
+            assert asked["next_round"] and asked["head"] == head
+            raise recorder.ReviewBudgetExhausted(message)
+
+        monkeypatch.setattr(git, "publish_start", lambda *_: (head, "origin"))
+        monkeypatch.setattr(recorder, "_open_pr_number", lambda *_: 42)
+        monkeypatch.setattr(recorder, "budget_check", spent)
+        flags += ["--branch", "topic"]
+    assert admission_dispatch.dispatch(*flags, "--dry-run") == status
+    planned = capsys.readouterr()
+    assert message in planned.err and not planned.out
+    assert not list(admission_dispatch.tasks.glob("*.json"))
+    assert admission_dispatch.dispatch(*flags) == status and not admission_dispatch.spawned
+    # Git itself refuses a taken path or branch in the start, in its own words.
+    assert gate in ("path", "branch", "registered") or message in capsys.readouterr().err
+
+
+def test_dry_run_reads_branches_from_the_repository_the_start_uses(tree, tmp_path, monkeypatch):
+    """Defect class: under an inherited GIT_DIR a dry run looks for the task branch in another checkout."""
+    other = tmp_path / "other"
+    run_git(tmp_path, "clone", "-q", str(tree[0]), str(other))
+    run_git(other, "branch", "codex/adm-worker")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    assert "refs/heads/codex/adm-worker" in git._git(tree[0], "for-each-ref", "--format=%(refname)")
+    git.create_worktree(tree[0], tmp_path / "new", "codex/adm-worker", tree[1], preview=True)
+
+
+@pytest.mark.usefixtures("fixed_pool")
+@pytest.mark.parametrize(("left", "refusal"), [
+    ("clean", None),
+    ("moved", None),
+    ("nothing", None),
+    ("locked", "reason='worktree_remove_failed'"),
+    ("dirty", "reason='dirty'"),
+    ("output", None),
+    ("large-output", "reason='removal_refused'"),
+    ("archived", "task id already exists"),
+    ("reservation", "reason='unknown'"),
+    ("branch", "still exists and is not proven to be this run's"),
+    ("unmerged", "still exists and is not proven to be this run's"),
+])
+def test_dry_run_of_a_relaunch_judges_what_the_earlier_run_left(admission_dispatch, tree, monkeypatch, capsys, left, refusal):
+    """Defect class (#3171): a dry run plans over a tree or branch of a never-started run that the start keeps."""
+    repo, head = tree
+    path, branch = repo / ".worktrees/dispatch/codex/adm-worker", "codex/adm-worker"
+    flags = ["--prompt", BRIEF, "--owned-path", SOURCE]
+
+    def fails(*_args, **_kwargs):
+        raise ValueError("injected setup fault")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "new_record", fails)
+        assert admission_dispatch.dispatch(*flags) == 2
+    record = store.read("adm-worker")
+    assert record["worktree_path"] == str(path) and record["worktree_branch"] == branch
+    # Replace what that run left by the state under test.
+    run_git(repo, "worktree", "remove", "--force", str(path))
+    run_git(repo, "branch", "-D", branch)
+    for key in [key for key in record if key.startswith("worktree_disposition")]:
+        del record[key]
+    if left == "unmerged":
+        head = run_git(repo, "-c", "user.name=F", "-c", "user.email=f@example.invalid",
+                       "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "only on the task branch")
+        record.update(worktree_base_sha=head, worktree_start_sha=head)
+    store.replace(record)
+    if left == "reservation":
+        path.mkdir(parents=True)
+    elif left == "archived":
+        archive = admission_dispatch.tasks / "archive"
+        archive.mkdir(exist_ok=True)
+        store.record_path("adm-worker").rename(archive / "adm-worker.json")
+    elif left == "branch":
+        run_git(repo, "branch", branch, head)
+    elif left != "nothing":
+        run_git(repo, "worktree", "add", "-q", "-b", branch, str(path), head)
+        if "output" in left:
+            (path / "notes.txt").write_text("untracked")
+            if left == "large-output":
+                monkeypatch.setattr(ignored_task_output, "MAX_PRESERVED_BYTES", 3)
+        elif left == "dirty":
+            (path / "src/parser.py").write_text("edited")
+        elif left == "locked":
+            run_git(repo, "worktree", "lock", str(path))
+        elif left == "moved":
+            flags += ["--worktree", str(path.with_name("elsewhere"))]
+        os.utime(path / "src/parser.py", (1, 1))  # a stale index entry, which a plain git status rewrites
+    index = repo / ".git/worktrees/adm-worker/index"
+    capsys.readouterr()
+
+    def state():
+        return (store.read("adm-worker"), sorted(admission_dispatch.tasks.glob("adm-worker*")), path.exists(),
+                run_git(repo, "for-each-ref"), index.read_bytes() if index.exists() else None)
+
+    before = state()
+    for extra in (["--dry-run"], []):
+        assert admission_dispatch.dispatch(*flags, *extra) == (0 if refusal is None else 2)
+        error = capsys.readouterr().err
+        assert refusal is None or (refusal in error and (left == "archived" or "task_id_relaunch_refused" in error))
+        assert not extra or state() == before
+    assert len(admission_dispatch.spawned) == (refusal is None)

@@ -164,7 +164,7 @@ def test_refusal_diagnostics_reach_the_http_trace_in_both_scopes(app: FastAPI, p
     assert entry["refusal_reason"] == "review_budget_exhausted"
     assert entry["refusal_stage"] == "review_budget"
     assert entry["refusal_retryable"] is False
-    assert entry["refusal_message"] == "Escalate the exhausted review round budget."
+    assert entry["refusal_message"] == "Continue in a fresh pull request on the CTO's order, or ask the CTO for one more round."
     assert "private prompt" not in response.text and "/home/fixture/input" not in response.text
 
 

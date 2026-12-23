@@ -1122,7 +1122,7 @@ def test_budget_check_agrees_with_dispatcher_admission_for_each_attempt_state(
     assert exit_code == (0 if admitted else 1)
     if not admitted:
         assert result["refusal"].startswith("REVIEW_BUDGET_EXHAUSTED:")
-        assert dispatch_refusal == f"review dispatch refused: {result['refusal']}"
+        assert dispatch_refusal.startswith(f"review dispatch refused: {result['refusal']}; continue the work in a fresh PR")
 
 
 EXTENSION_REASON = "Verify the fix for F2"
@@ -1697,6 +1697,104 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
         published = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
         assert published["verdict"] == "APPROVED"
         assert calls == {"posts": 1, "statuses": 1}
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize(("rounds", "last", "live", "extended", "refused"), [
+    (3, "CHANGES_REQUESTED", "reviewed", False, True),
+    (3, "CHANGES_REQUESTED", "pushed", False, True),
+    (3, None, "reviewed", False, True),
+    (4, "CHANGES_REQUESTED", "reviewed", "merge", True),
+    (3, "CHANGES_REQUESTED", "reviewed", "merge", False),
+    (3, "APPROVED", "reviewed", False, False),
+    (3, "SCOPED", "reviewed", False, True),
+    (2, "SCOPED", "reviewed", False, False),
+    (3, "CHANGES_REQUESTED", "reviewed", True, False),
+    (2, "CHANGES_REQUESTED", "reviewed", False, False),
+    (0, None, "pushed", False, False),
+    (3, "CHANGES_REQUESTED", "pruned", False, True),
+    (4, None, "waiting", "merge", False),
+    (4, None, "reviewed", "merge", True),
+    (4, None, "waiting", "capability", False),
+    (4, None, "reviewed", "capability", True),
+], ids=["rejected-at-cap", "unreviewed-past-cap", "verdict-unpublished", "merge-rejected-at-cap", "merge-rejected-round-left",
+        "approved-at-cap", "half-approved-pair-at-cap", "half-approved-pair-round-left", "cto-extension", "round-left",
+        "first-round", "local-records-pruned", "unreviewed-clean-merge-at-cap",
+        "clean-merge-verdict-unpublished", "capability-replacement-to-come", "capability-replacement-unpublished"])
+def test_write_start_is_refused_only_when_its_push_could_get_no_review(
+    monkeypatch, tmp_path, rounds, last, live, extended, refused,
+):
+    """Defect class (#3171): a worker is started to fix a PR whose spent budget leaves the fix without a review;
+    or a PR that can still land, or still has a round (a clean base merge spends none), is refused."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.review import round_extension
+    from tests.review.record_support import BRANCH, REPOSITORY, recorded_verdict
+    from tests.review.test_capability_charge import event
+    from tests.review.test_capability_charge import run as capability_run
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    for filename in ("review-one.json", "review-one.result"):
+        (tasks / filename).unlink()
+    for index in range(rounds):
+        final = index == rounds - 1
+        head = SHA if final and live != "pushed" else f"{index + 1:040x}"
+        if live == "waiting" and final:  # nobody dispatched its review yet
+            break
+        if extended == "capability" and index == rounds - 2:  # this run charges nothing: its reviewer lacked a tool
+            failed = capability_run(f"round-{index}", head, "2026-09-23T10:00:00.000001+00:00")
+            (tasks / f"{failed.task_id}.json").write_text(json.dumps(failed.record | {"review_branch": BRANCH}))
+            (tasks / f"{failed.task_id}.result").write_text(failed.reply)
+            comments.append(event(failed))
+            continue
+        if live != "pruned":
+            write_task(tasks, task_id=f"round-{index}", pr=42, worktree_base_sha=head)
+        verdict = last if final else "APPROVED" if extended == "merge" and index == rounds - 2 else "CHANGES_REQUESTED"
+        if verdict == "SCOPED":  # one approval of a mixed-family pair: the head still waits for the other
+            comments.append({**recorded_verdict(head, "APPROVED"), "body": recorder.build_comment(
+                sha=head, task_id=f"round-{index}", started="2026-09-23T11:00:00.000001+00:00", verdict="APPROVED",
+                model="claude-opus-5-5", family="anthropic", reply="VERDICT: APPROVED",
+                author_models=["claude-opus-5-5", CURRENT_SOL], scope_commits=["c" * 40])})
+        elif verdict is not None:
+            comments.append(recorded_verdict(head, verdict, task_id=f"round-{index}"))
+    monkeypatch.setattr(recorder, "head_approval_context", lambda *_a, **_kw: {})  # the synthetic heads have no diff
+    if extended == "merge":  # the reviewed head is a clean merge of main into the approved head before it
+        merged = (f"{rounds - 1:040x}", SHA)
+        monkeypatch.setattr(recorder, "_clean_merge_descent_prover",
+                            lambda *_a, **_kw: lambda *pair: ["b" * 40] if pair == merged else None)
+    elif extended is True:
+        comments.append({**comments[-1], "id": 123, "body": round_extension._body(REPOSITORY, 42, EXTENSION_REASON)})
+
+    for number, branch in ((42, BRANCH), (None, BRANCH)):
+        args = SimpleNamespace(pr=number, branch=branch)
+        if refused:
+            with pytest.raises(checks.RefusalError, match=r"REVIEW_BUDGET_EXHAUSTED.*fresh PR") as refusal:
+                checks.check_write_review_budget(args, {"github": REPOSITORY}, SHA)
+            assert refusal.value.refusal_reason == checks.RefusalReason.REVIEW_BUDGET_EXHAUSTED
+        else:
+            checks.check_write_review_budget(args, {"github": REPOSITORY}, SHA)
+    # A review of the reviewed head itself stays a free retry.
+    if live == "reviewed":
+        checks.check_review_budget(SimpleNamespace(pr=42, branch=BRANCH), {"github": REPOSITORY}, SHA)
+    assert calls == {"posts": 0, "statuses": 0}
+
+
+def test_write_start_is_not_refused_when_the_budget_cannot_be_read(monkeypatch, tmp_path, capsys):
+    """Defect class: an unreadable verdict history stops every write to that PR, though its review still checks it."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import checks
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+
+    def unreadable(*_args, **_kwargs):
+        raise recorder.RecordError("comments unavailable")
+
+    monkeypatch.setattr(recorder, "budget_check", unreadable)
+    checks.check_write_review_budget(SimpleNamespace(pr=42, branch="topic"), {"github": "owner/repo"}, SHA)
+    assert "review budget of the publish branch not checked (comments unavailable)" in capsys.readouterr().err
 
 
 PRODUCT = "learn-ukrainian/learn-ukrainian.github.io"

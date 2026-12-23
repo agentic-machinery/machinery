@@ -2560,15 +2560,7 @@ def retire_unspawned_run(observed: dict) -> None:
             return
         if current.get("run_nonce") != observed.get("run_nonce") or not is_unspawned_terminal_record(current):
             raise ValueError("task id already exists; choose a new task id")
-        tree = current.get("worktree_path")
-        if tree is not None and (not isinstance(tree, str) or not tree or store.worktree_may_exist(tree)):
-            raise ValueError(
-                f"task_id_relaunch_refused: the never-spawned run {current['run_nonce']} still has its worktree "
-                f"{tree} (worktree_disposition={current.get('worktree_disposition')!r}, "
-                f"reason={current.get('worktree_disposition_reason')!r}); choose a new task id, or have a person "
-                f"who checked that it holds no work remove it with the guarded worktree_claims remove {tree} "
-                f"--owner-task-id {task_id} (its branch then refuses reuse the same way)")
-        if (refusal := _unspawned_branch_refusal(current)) is not None:
+        if (refusal := _unspawned_tree_refusal(current) or _unspawned_branch_refusal(current)) is not None:
             raise ValueError(refusal)
         try:
             store.archive_superseded(path)
@@ -2577,6 +2569,37 @@ def retire_unspawned_run(observed: dict) -> None:
         except OSError as exc:
             raise ValueError(f"task_id_relaunch_refused: could not move the never-spawned run's record aside: "
                              f"{type(exc).__name__}") from None
+
+
+def check_unspawned_run(observed: dict) -> None:
+    """Refuse, writing nothing, a dry run whose start ``retire_unspawned_run`` would refuse."""
+    if not store.record_path(observed["task_id"]).exists():  # only the long-term archive holds it: that id stays spent
+        raise ValueError("task id already exists; choose a new task id")
+    record = dict(observed)
+    goes = {}
+    if _tree_needs_retry(record):
+        goes = git.settle_worktree(record, borrowed=partial(_borrowed, record), preview=True)
+        record.update(goes)
+    if goes.get("worktree_disposition") != "removed":
+        refusal = _unspawned_tree_refusal(record) or _unspawned_branch_refusal(record)
+    elif goes["worktree_disposition_reason"] != "clean":  # the tree goes, but only its branch holds its commit
+        refusal = _unspawned_branch_refusal(record)
+    else:
+        return
+    if refusal is not None:
+        raise ValueError(refusal)
+
+
+def _unspawned_tree_refusal(record: dict) -> str | None:
+    """Why the never-spawned run's worktree blocks reusing its id, or None once it is gone."""
+    tree = record.get("worktree_path")
+    if tree is None or (isinstance(tree, str) and tree and not store.worktree_may_exist(tree)):
+        return None
+    return (f"task_id_relaunch_refused: the never-spawned run {record['run_nonce']} still has its worktree "
+            f"{tree} (worktree_disposition={record.get('worktree_disposition')!r}, "
+            f"reason={record.get('worktree_disposition_reason')!r}); choose a new task id, or have a person "
+            f"who checked that it holds no work remove it with the guarded worktree_claims remove {tree} "
+            f"--owner-task-id {record['task_id']} (its branch then refuses reuse the same way)")
 
 
 def _unspawned_branch_refusal(record: dict) -> str | None:
