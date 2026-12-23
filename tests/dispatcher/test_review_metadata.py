@@ -51,7 +51,8 @@ def dispatch(tmp_path, monkeypatch, hermetic_monitor):
                          "--prompt", "Review this change", *flags]) == expected
         if expected:
             start.assert_not_called()
-            git.create_worktree.assert_not_called()
+            # A dry run may have asked for the preview, which creates nothing.
+            assert [call for call in git.create_worktree.call_args_list if not call.kwargs.get("preview")] == []
             new = [record for record in store.list_tasks() if record["task_id"] not in before]
             assert store.read("review", missing_ok=True) is None
             if refusal is None or "--dry-run" in flags:
