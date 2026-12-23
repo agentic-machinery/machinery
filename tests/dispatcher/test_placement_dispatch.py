@@ -2160,7 +2160,7 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "opsec_refused", "artifact_directory_refused", "report_missing",
                                   "merged_then_new_main", "unmerged_on_new_main", "merged_then_start",
                                   "advanced_scratch_lost", "moved_pr", "moved_pr_outside", "moved_pr_merged",
-                                  "moved_pr_unchanged"])
+                                  "moved_pr_unchanged", "moved_pr_differs"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
@@ -2421,6 +2421,9 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     advertised = run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}").split()
     if case == "moved_pr_outside":
         assert record["placement_landing_refusal"] == "outside_owned_paths: unowned.txt" and record["status"] == "failed"
+        return
+    if case == "moved_pr_differs":  # its tip is not the PR's head: no second branch, the bundle stays recoverable
+        assert record["error"] == "placement_landing_refused:given_pr_differs" and not pushes and not advertised
         return
     if case == "moved_pr_unchanged":
         assert (record["status"], record["commits_ahead"]) == ("no_deliverable", 0) and not pushes

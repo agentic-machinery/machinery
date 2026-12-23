@@ -68,13 +68,13 @@ and the receipt says whether the head's rerun is spent.
 
 The coordinator can also give the PR of an ended task to your running task (`pr_ownership move`). You then own it
 with its branch, its reviews and its remaining rounds: check out its branch, push to it, and use the usual commands
-with its number. Its changed files join your owned paths; the commits you took over do not count as yours. To bring
-such a PR up to date, merge the base into it instead of rebasing: a rebase makes those commits yours.
+with its number. Its changed files join your owned paths; the commits you took over do not count as yours.
 
 ## The base moves
 
 If the PR is BEHIND or DIRTY, rebase in the authoring lane and push with
-`--force-with-lease=<branch>:<observed head>`. If another PR makes it obsolete, stop and report the
+`--force-with-lease=<branch>:<observed head>`. A PR that was moved to you gets the base by merge and an ordinary push
+instead: a rebase would make the commits you took over yours. If another PR makes it obsolete, stop and report the
 evidence; closing a PR is a driver act.
 
 ## Merge-queue kicks

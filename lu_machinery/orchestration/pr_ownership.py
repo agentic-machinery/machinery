@@ -1372,15 +1372,16 @@ def _rerun_allowance(repo: str, number: int, head: str) -> str:
 
 def _past_holders(data: Mapping[str, Any], records: list[dict[str, Any]], repo: str, number: int,
                   pr: Mapping[str, Any]) -> set[str]:
-    """The tasks that held the PR: those the ledger ever accepted for it and the writers dispatched on its branch.
+    """The tasks that held the PR: those the ledger ever accepted for it, the writer its head commit names and the
+    writers dispatched on its branch.
 
-    A decision owner is a person or a seat, not a holder. A task that hands over to the keeper is one of these two.
+    A decision owner is a person or a seat, not a holder. A task that hands over to the keeper is one of these.
     """
     key = pr_key(repo, number)
     return {
         entry["successor"] for entry in data["history"]
         if entry["event"] == "accepted" and entry.get("pr") == key and not decision_custody(entry)
-    } | {
+    } | set(_head_task_ids(pr)) | {
         record["task_id"] for record in records
         if record.get("mode") != "read-only" and same_repository(record.get("repository"), repo)
         and pr.get("headRefName") in (record.get("publish_branch"), record.get("worktree_branch"))

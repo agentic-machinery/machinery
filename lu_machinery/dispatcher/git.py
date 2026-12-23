@@ -2300,6 +2300,9 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         if held not in (expected, tip) and not published:
             raise refuse("remote_moved")
         if held != tip and not published:
+            # Work on top of a given pull request belongs to that one, even when its head has moved on since.
+            if set(ownership.inherited_heads(record)).intersection(run("rev-list", tip, "--not", start).split()):
+                raise refuse("given_pr_differs")
             try:
                 _require_public_push(tree, remote, ref, tip)
             except _Kept:

@@ -989,6 +989,7 @@ def test_one_move_gives_an_ended_holders_pr_to_a_running_task(move_world, monkey
     ("other-repo", "not a task of"), ("fork", "fork"), ("merged", "not open"), ("pushed", "changed while"),
     ("rebased", "changed while"), ("stop-unproven", "waiter has ended, but its processes are not proven stopped"),
     ("earlier-stop-unproven", "earlier has ended, but its processes are not proven stopped"),
+    ("trailer-stop-unproven", "split has ended, but its processes are not proven stopped"),
     ("keeper", "active keeper custody"), ("grant", "sealed"), ("unknown-task", "task not found"),
 ])
 def test_a_refused_move_leaves_the_owner_in_place(move_world, monkeypatch, capsys, defect, reason):
@@ -1019,6 +1020,10 @@ def test_a_refused_move_leaves_the_owner_in_place(move_world, monkeypatch, capsy
         monkeypatch.setattr(GitHubAdapter, "pr_files", lambda *_: move_world.pr.update(baseRefOid="b" * 40) or ["old.py"])
     elif defect == "stop-unproven":  # a cancel whose stop was never acknowledged keeps the peer's charge
         monkeypatch.setattr(worker, "_placement_released", lambda record: record["task_id"] != "waiter")
+    elif defect == "trailer-stop-unproven":  # it wrote the PR's head from another branch than its own
+        move_world.records.append({**holder, "task_id": "split", "publish_branch": "claude/split"})
+        move_world.pr["commits"] = [{"oid": HEAD, "messageHeadline": "Fix", "messageBody": "X-Agent: claude/split"}]
+        monkeypatch.setattr(worker, "_placement_released", lambda record: record["task_id"] != "split")
     elif defect == "earlier-stop-unproven":  # it held the PR by a move, on a branch of its own
         move_world.records.append({**holder, "task_id": "earlier", "publish_branch": "claude/earlier"})
         with own.locked(move_world.path) as data:
