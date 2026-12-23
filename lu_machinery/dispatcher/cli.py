@@ -1814,8 +1814,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if args.dry_run:
         with record_refusal(args, agent, StartRefusal.SETUP):
             check_borrowed_tree()
-            if not args.cwd and not placed:
-                git.require_unused_tree(repo, worktree, branch, previous)
+            # A relaunch settles its earlier run first, so what that run left is not judged here.
+            if not args.cwd and not placed and (previous is None or previous.get("worktree_path") != str(worktree)):
+                git.create_worktree(repo, worktree, branch, sha, preview=True)
         if charges_round:
             if args.pr is not None:
                 checks.check_review_required_checks(github, args.pr, sha)

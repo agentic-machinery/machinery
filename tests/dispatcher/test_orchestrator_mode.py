@@ -3658,7 +3658,8 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     monkeypatch.setattr(git, "resolve_repo", lambda _repo=None: (repo_dir, {"key": "public", "github": "example/public"}))
     monkeypatch.setattr(git, "review_branch_start", lambda *_a, **_k: head)
     monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt-dry", "review/pr-42", head))
-    monkeypatch.setattr(git, "create_worktree", lambda *_a, **_k: pytest.fail("dry-run must not create worktree"))
+    monkeypatch.setattr(git, "create_worktree",
+                        lambda *_a, preview=False, **_k: preview or pytest.fail("dry-run must not create worktree"))
     monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("dry-run must not start worker"))
     monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
     monkeypatch.setattr(providers, "read_only_refusal", lambda *_a, **_k: None)

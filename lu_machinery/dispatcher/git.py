@@ -485,20 +485,6 @@ def worktree_plan(repo: Path, agent: str, task_id: str, base: str, cwd=None, wor
     return path, branch, sha
 
 
-def require_unused_tree(repo: Path, path: Path, branch: str, previous: dict | None) -> None:
-    """Refuse in a dry run the path or branch ``create_worktree`` could not create.
-
-    A relaunch settles its earlier run first, so what that run left is not judged here.
-    """
-    if previous is not None and previous.get("worktree_path") == str(path):
-        return
-    if os.path.lexists(path):
-        raise ValueError(f"worktree path already exists: {path}")
-    with suppress(subprocess.SubprocessError):  # a repository that cannot be listed fails on its own in the start
-        if f"refs/heads/{branch}" in _git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").splitlines():
-            raise ValueError(f"branch already exists: {branch}")
-
-
 _HELD_WORKTREE_LOCKS: contextvars.ContextVar[frozenset[tuple[int, str]]] = contextvars.ContextVar(
     "held_dispatch_worktree_locks", default=frozenset()
 )
@@ -619,13 +605,13 @@ def _worktree_config_enabled(repo: Path) -> bool:
 
 def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_checkout=False, sparse_include=(),
                     exact=False, registration: dict | None = None, creator_actor: str | None = None,
-                    on_reserved=None, deploy_agents: bool = False) -> None:
+                    on_reserved=None, deploy_agents: bool = False, preview: bool = False) -> None:
     """Create a task worktree; ``registration`` (see register_worktree) also keeps its registry entry true.
 
     ``deploy_agents`` (write tasks) applies the checkout's agent deployment (``deploy_agent_extensions``) under
     the per-worktree lock, so an attachment waits for it without blocking other worktrees. A deployment that
     refuses raises, so the task never launches; the tree it leaves stays attributed like any other failed
-    creation's.
+    creation's. ``preview`` (a dry run) only refuses a taken path or branch, and creates nothing.
 
     The entry is written before the tree exists and confirmed after, all under the per-worktree lock that
     settlement removes (and archives) under, so a later dispatch to the same path cannot interleave.
@@ -635,6 +621,13 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
     attribution. A failure removes the reservation only while it is still empty; attribution must survive
     until the tree is verifiably gone.
     """
+    if preview:
+        if os.path.lexists(path):
+            raise ValueError(f"worktree path already exists: {path}")
+        with suppress(subprocess.SubprocessError):  # a repository that cannot be listed fails on its own in the start
+            if f"refs/heads/{branch}" in _git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").splitlines():
+                raise ValueError(f"branch already exists: {branch}")
+        return
     excluded = sparse_excludes(sparse_include)
     # A published start is checked out as that exact object, not a shared replacement.
     no_replace = ("--no-replace-objects",) if exact else ()
