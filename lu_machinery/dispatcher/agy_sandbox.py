@@ -3331,6 +3331,9 @@ class _Boundary:
             self.fleet = write_boundary._Broker(None, endpoint, agy_publish=self, final_delivery=final_delivery)
             masks += ["--ro-bind", str(endpoint), write_boundary._BROKER_INSIDE]
             hook_env[write_boundary.BROKER_ENV] = write_boundary._BROKER_INSIDE
+            exchange = self.fleet.page_exchange = boundary / write_boundary.PAGE_BROWSER_INSIDE.name
+            exchange.mkdir(mode=0o700)
+            masks += ["--bind", str(exchange), str(write_boundary.PAGE_BROWSER_INSIDE)]
         masks += [argument for copy, source in overlays for argument in ("--ro-bind", str(copy), str(source))]
         for link, target in databases:
             primary = repository / link.relative_to(self.worktree)

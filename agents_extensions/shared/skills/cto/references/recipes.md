@@ -54,7 +54,6 @@ such as one PR's diff or an issue's comments. An `unknown` or `stale` answer, or
 | Security advisories and project news (untrusted text) | `/api/news` |
 | Duplicate, already fixed and unlinked issues (check `generated_at`) | `/api/issues/upkeep` |
 | One PR's whole history | `/api/telemetry/v1/work-item?repo=<key>&pr=<N>` |
-| Queued or stuck Fleet jobs | `/api/fleet/authority/jobs?state=queued` |
 | Where a document, data store or resource lives | `/api/knowledge/find?q=<words>` |
 | Firing alerts | `/api/ops/v1/alerts` |
 | Failures by stage and code | `/api/telemetry/v1/errors?hours=6` |

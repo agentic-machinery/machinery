@@ -51,11 +51,15 @@ command, change `cloud_tests.sh` too.
 The result comes back through the session log, which keeps only the start of a command's
 output. The script therefore prints it compressed in short parts, and the tool joins them.
 
-## Finished sessions
+## Sessions are used again
 
-Each run leaves its sessions on claude.ai/code: one, or eight for the full suite. Their names begin
-with `tests` and the commit. Claude Code has no command to archive a cloud session, so archive them
-there by hand.
+Claude Code has no command to archive a cloud session, so this command does not leave a new one
+behind each time. It remembers the sessions it started, one small file each below
+`cloud-test-sessions/` in the scratch root, and sends the next run into them. It never touches any
+other session. A run takes only sessions that no other run is using. A session is not used again when
+it gave no whole result, when it could not confirm that its container is gone or when the command was
+stopped before it had the result, because its tests may still run. The same holds for one whose file
+the scratch cleanup removed. Archive those by hand at claude.ai/code (their names begin with `tests`).
 
 ## When it does not start
 
@@ -65,6 +69,7 @@ there by hand.
 | `cannot rule out an upload of local files` | Use CI. The message names the managed settings found. |
 | `branch ... is not on GitHub` | Push the branch. |
 | `the CLI asks whether to trust this repository` | The owner of the machine answers that question once in an interactive `claude` session. The tool never answers it. |
+| `session ... may still work on an earlier request` | Start the run again later. If the log of that session can never be read again, delete the one file below `cloud-test-sessions/` in the scratch root that names it; the next run then starts a new session. |
 | `the CLI started no cloud session` | Check `claude auth status`; the account needs cloud sessions, and the repository the Claude GitHub App. |
 
 ## Limits
