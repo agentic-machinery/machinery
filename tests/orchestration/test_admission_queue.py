@@ -603,18 +603,38 @@ def test_a_turn_that_no_wait_brings_is_refused_at_once(waiting, tmp_path, beside
     assert isinstance(_submit("later", brief=b"2", meter="codex:b"), queue.Submission)
 
 
-@pytest.mark.parametrize("host_was_full", [False, True])
-def test_a_start_whose_subscription_closes_while_it_waits_for_its_turn_ends(waiting, monkeypatch, tmp_path, host_was_full):
+@pytest.mark.parametrize("before", [None, "host was full", "host was full too"])
+def test_a_start_whose_subscription_closes_while_it_waits_for_its_turn_ends(waiting, monkeypatch, tmp_path, before):
     """Defect class (#3325): the submitter waits on without an answer while the subscription stays closed."""
     ticket = _submit("job", brief=b"1", refusal=_paced(tmp_path)).ticket
-    if host_was_full:
-        assert _retry(monkeypatch, ticket, early=_full).again
     closed = _refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY, meter="codex:b", meter_defer="conserve")
+    if before == "host was full":
+        assert _retry(monkeypatch, ticket, early=_full).again
+    if before == "host was full too":
+        assert _retry(monkeypatch, ticket, _refusal("load", "subscription", meter="codex:b", meter_defer="conserve")).again
     with pytest.raises(host_admission.Refused):
         _retry(monkeypatch, ticket, closed)
     kept = queue._held(ticket)  # what the process behind the ticket then writes into the final record
     assert (kept["limits"], kept["refusal_reason"], kept["tries"]) == (
-        ["subscription"], "subscription_capacity", 1 + host_was_full)
+        ["subscription"], "subscription_capacity", 1 + (before is not None))
+
+
+def test_a_start_that_cannot_use_its_turn_leaves_it_to_the_next(waiting, monkeypatch, tmp_path):
+    """Defect class (#3325): a subscription stands idle, because the first in line waits for a slot of its own turn."""
+    ticket = _submit("child", brief=b"1", refusal=_paced(tmp_path)).ticket
+    child_cap = _refusal(reason=store.RefusalReason.TURN_CHILD_CAP)
+    child_cap.admission_record["limits_hit"] = []  # as ``host_admission.check_turn_child_cap`` refuses
+
+    def turn_is_full():
+        raise child_cap
+
+    paused = _refusal("release_pause", reason=store.RefusalReason.RELEASE_PAUSED)
+    for name, end in (("a", {"early": turn_is_full}), ("b", {"refusal": paused})):  # a pause changes nothing
+        assert _retry(monkeypatch, ticket, **end).again
+        assert isinstance(_submit(name, brief=name.encode(), meter="codex:b"), queue.Submission)
+    assert _retry(monkeypatch, ticket, _paced(tmp_path)).again  # its turn has a slot again
+    assert _retry(monkeypatch, ticket, paused).again
+    assert _submit("later", brief=b"3", meter="codex:b").ticket["limits"] == ["subscription_pace"]
 
 
 def test_a_waiting_review_takes_the_next_turn_on_its_subscription(waiting, tmp_path):

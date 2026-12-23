@@ -174,7 +174,7 @@ def _ahead(ticket: Ticket, servers: Iterable[str]) -> list[Ticket]:
 def _ahead_on_meter(ticket: Ticket, meter: str | None) -> list[Ticket]:
     """The earlier tickets that wait only for their turn on the subscription this one would use."""
     return [] if meter is None else _earlier(
-        ticket, lambda other: other["waits_for"] == [_PACE] and other.get("meter") == meter)
+        ticket, lambda other: bool(other.get("holds_turn")) and other.get("meter") == meter)
 
 
 def _earlier(ticket: Ticket, blocks: Callable[[Ticket], bool]) -> list[Ticket]:
@@ -530,9 +530,10 @@ class Submission:
         if self.ticket is None and (self.request is None or self.at_once or not full):
             return False
         limits = _limits(exc) or [str(reason or bucket)]
-        known = set(cast("Ticket", self.ticket or self.request)["waits_for"])
-        # It waited for its turn, and now the subscription is closed or used up: refused, as a new start would be.
-        turn_lost = _PACE in known and "subscription" in limits and not full
+        before = cast("Ticket", self.ticket or self.request)
+        known = set(before["waits_for"])
+        # Only its turn put it in the queue, and now the subscription is closed or used up: refused, as a new start is.
+        turn_lost = bool(before.get("for_turn")) and "subscription" in limits and not full
         if hold is not None:
             known.discard(_PACING)  # the reservation is made, so pacing admitted it
         seen = set(_limits(exc)) - {"queue_order", "release_pause"}
@@ -541,25 +542,28 @@ class Submission:
         if seen and (full or self.decides):
             known = seen | (known & {_PACING} if self.decides else known)
         waits_for = sorted(known)
-        meter = cast("Ticket", self.ticket or self.request).get("meter")
+        meter = before.get("meter")
         if _PACE in limits:
             meter = (getattr(exc, "admission_record", None) or {}).get("meter")
         # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
         # A release pause or a busy admission lock ends a try before it learns anything.
         learned_nothing = reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
         holds_back = (full or learned_nothing) and _FREED_BY_JOBS.issuperset(waits_for)
+        # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
+        holds_turn = waits_for == [_PACE] and (limits == [_PACE] or (learned_nothing and bool(before.get("holds_turn"))))
         if self.ticket is None:
             try:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,
-                                         "holds_back": holds_back, "meter": meter})
+                                         "holds_back": holds_back, "holds_turn": holds_turn, "meter": meter,
+                                         "for_turn": limits == [_PACE]})
             except (OSError, RuntimeError, ValueError) as failure:
                 print(f"dispatcher: could not queue this start: {type(failure).__name__}", file=sys.stderr)
                 return False
             raise Queued(ticket) from None
         with _locked():
             if (held := _held(self.ticket)) is not None:
-                _save({**held, "limits": limits, "waits_for": waits_for, "holds_back": holds_back, "meter": meter,
-                       "servers": self.ticket["servers"], "unfit": self.ticket["unfit"],
+                _save({**held, "limits": limits, "waits_for": waits_for, "holds_back": holds_back,
+                       "holds_turn": holds_turn, "meter": meter, "servers": self.ticket["servers"], "unfit": self.ticket["unfit"],
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
