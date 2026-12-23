@@ -559,6 +559,7 @@ def build_dispatch_command(args: argparse.Namespace, prompt_file: Path) -> list[
         args.mode,
         "--prompt-file",
         str(prompt_file),
+        "--no-queue",  # the run ledger records this task id as started; a joined start would run under another
     ]
     if args.model:
         command.extend(["--model", args.model])

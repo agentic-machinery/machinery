@@ -723,6 +723,7 @@ def test_build_dispatch_command_parses_with_real_dispatcher_cli_for_every_pool(t
         assert cmd[:4] == [sys.executable, "-I", "-m", "lu_machinery.dispatch"]
         parsed = parser.parse_args(cmd[4:])
         assert parsed.command == "dispatch" and parsed.mode == "read-only" and parsed.agent == agent
+        assert parsed.no_queue  # a start queued past the allowance reset would spend the next window
 
 
 def test_account_watch_tolerates_reset_jitter_for_idempotency_and_notices(tmp_path: Path) -> None:

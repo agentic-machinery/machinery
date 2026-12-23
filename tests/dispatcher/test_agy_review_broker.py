@@ -124,7 +124,8 @@ def test_projected_turn_dispatches_on_host_without_writer_repo_restriction(proje
                     "--pinned-head", HEAD, "--review-profile", "infra", "--risk", "critical"]
     else:
         command += ["--mode", "workspace-write", "--owned-path", "src/file.py"]
-    assert cli.main(command) == 0
+    # Defect class (#2996): the relay refuses the flag that ask-<seat> and the run ledger always pass.
+    assert cli.main([*command, "--no-queue"]) == 0
     assert calls == [CHILD]
     assert capsys.readouterr().out.splitlines() == [CHILD, CHILD_NONCE]
 
@@ -258,7 +259,7 @@ def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch
                "--pr", "17", "--branch", BRANCH, "--pinned-head", HEAD, "--task-id", CHILD, "--prompt-file"]
     assert cli.main([*command, str(author.brief.parent.parent / author.brief.name)]) == 2
     assert "relay_review_brief_outside_artifacts" in capsys.readouterr().err
-    assert cli.main([*command, str(author.brief)]) == 0
+    assert cli.main([*command, str(author.brief), "--no-queue"]) == 0  # the relay refused the flag (#2996)
     assert capsys.readouterr().out.splitlines() == [CHILD, CHILD_NONCE]
     assert cli.main(["wait", CHILD, "--run-nonce", CHILD_NONCE, "--reply"]) == 0
     result = json.loads(capsys.readouterr().out)

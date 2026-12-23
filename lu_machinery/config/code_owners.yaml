@@ -14,7 +14,7 @@ version: 1
 main_owner: claude-cto
 areas:
   - area: review-and-dispatch
-    owner: claude-opus-5-5
+    owner: claude-opus-5-6
     paths:
       - lu_machinery/review/**
       - lu_machinery/dispatcher/**
@@ -38,7 +38,7 @@ areas:
       - .python-version
 
   - area: fleet-comms-and-orchestration
-    owner: claude-opus-5-5
+    owner: claude-opus-5-6
     paths:
       - lu_machinery/fleet_comms/**
       - lu_machinery/orchestration/**

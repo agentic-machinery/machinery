@@ -320,7 +320,7 @@ def _stub_binary(
             "claude_code_launch_identity": "1:2:3:4:5",
             "claude_code_executable_identity": "1:2:3:4000000000:5000000000",
             "claude_code_version": "2.1.296",
-            "claude_code_version_floor": "2.1.280" if model == "claude-opus-5-5" else "2.1.116",
+            "claude_code_version_floor": "2.1.328" if model == "claude-opus-5-5" else "2.1.116",
         },
     )
     monkeypatch.setattr(acpx_module, "_require_claude_acp_launcher", lambda *, adapter_label: "/repo/claude_acp_exec.sh")
@@ -1647,6 +1647,26 @@ def test_parse_response_typed_provider_rate_limit_sets_rate_limited(data):
     assert result.rate_limited is True
     assert result.failure_code == "rate_limited"
     assert "provider rejected the turn" in (result.stderr_excerpt or "")
+
+
+@pytest.mark.parametrize(
+    "error_fields",
+    [{}, {"data": {"poolId": "codex", "meterId": "weekly", "resetsAt": "2026-12-25T00:00:00Z"}}],
+    ids=["no-data", "quota-data"],
+)
+def test_parse_response_acp_quota_code_is_rate_limited_without_provider_fields(error_fields):
+    """Defect class: codex-acp 2.15.0 quota errors read as transport failures, so no seat substitution."""
+    error = {"code": -32003, "message": "provider rejected the turn", **error_fields}
+    result = AcpxAdapter().parse_response(
+        stdout=json.dumps({"jsonrpc": "2.0", "id": 2, "error": error}) + "\n",
+        stderr="",
+        returncode=1,
+        output_file=None,
+    )
+
+    assert result.ok is False
+    assert result.rate_limited is True
+    assert result.failure_code == "rate_limited"
 
 
 @pytest.mark.parametrize(

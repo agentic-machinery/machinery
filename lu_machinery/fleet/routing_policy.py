@@ -59,22 +59,6 @@ def load_defaults(path: Path | None = None) -> dict[str, Any]:
     return data
 
 
-def done_check_pass_rate(outcomes: list[Mapping[str, Any]]) -> dict[str, dict[str, float]]:
-    """Passive rate of done-check passes per lane and model. No new runs."""
-    counts: dict[str, dict[str, list[int]]] = {}
-    for row in outcomes:
-        lane = str(row.get("lane") or "")
-        model = str(row.get("model") or "")
-        bucket = counts.setdefault(lane, {}).setdefault(model, [0, 0])
-        bucket[1] += 1
-        if row.get("passed") is True:
-            bucket[0] += 1
-    return {
-        lane: {model: (hits[0] / hits[1] if hits[1] else 0.0) for model, hits in models.items()}
-        for lane, models in counts.items()
-    }
-
-
 def _pair(defaults: Mapping[str, Any], pair_id: str | None) -> dict[str, Any] | None:
     if not pair_id:
         return None

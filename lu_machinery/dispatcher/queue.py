@@ -351,7 +351,8 @@ class Submission:
         from lu_machinery.orchestration import dispatch_admission
 
         self.brief = brief
-        self.at_once = args.force_admission is not None or not enabled()
+        # ``no_queue`` is absent unless given.
+        self.at_once = args.force_admission is not None or getattr(args, "no_queue", False) or not enabled()
         brief_sha256 = store.digest(brief)
         route = {"agent": agent, "model": args.model, "mode": args.mode, "repo": repo, "pr": args.pr, "branch": args.branch,
                  "pinned_head": (args.pinned_head or "").lower() or None}
