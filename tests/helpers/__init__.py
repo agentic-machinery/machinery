@@ -52,3 +52,12 @@ def current_sol() -> str:
 
     # Plain read: leaves load_model_catalog's cache cold for tests that patch or clear it.
     return yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8"))["seats"]["openai_frontier"]["model_id"]
+
+
+def current_opus() -> str:
+    """The model catalog's current Claude reviewer, the ``anthropic_authority`` seat; see :func:`current_sol`."""
+    import yaml
+
+    from lu_machinery.review.model_catalog import CATALOG_PATH
+
+    return yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8"))["seats"]["anthropic_authority"]["model_id"]

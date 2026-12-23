@@ -2076,7 +2076,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action=_AuthorModel,
         help=(
             "Supply once. Concrete seat/model id, or '<ambiguous-harness>:<concrete-model>' "
-            "(e.g. 'cursor:claude-opus-5-5') to disambiguate a multi-model harness session. "
+            "(e.g. 'cursor:claude-opus-5-6') to disambiguate a multi-model harness session. "
             "Required unless --author-family automation is supplied."
         ),
     )

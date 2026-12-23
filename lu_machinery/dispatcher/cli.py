@@ -823,7 +823,7 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
             return {**base, "default": default, "default_source": default_source, "chosen": default,
                     "source": "default", "reason": "agy_claude_gpt_keeps_default"}
     try:
-        budget = pool_selector.read_budget()
+        budget = pool_selector.shared_budget()
     except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
         budget = None
     gated = vars(args) if requested_mode is None else {**vars(args), "mode": requested_mode}

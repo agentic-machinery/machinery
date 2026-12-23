@@ -7,9 +7,10 @@ import json
 import signal
 import socket
 import struct
+import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -226,13 +227,41 @@ def test_a_start_that_times_out_leaves_no_namespace_behind(
     assert not left
 
 
+@contextlib.contextmanager
+def calling(exchange: Path, name: str = "page") -> Iterator[Callable[[], None]]:
+    """The page check's side of the exchange, for a ``HostBrowser`` on its own. It yields what ends the check."""
+    relay = page_browser._relay([f"unix:{name}.caller=hold"], [], str(page_browser.machinery_path("ops/page_relay.py")),
+                                cwd=exchange)  # a short name, for the socket path limit
+    try:
+        page_browser._ports(relay, time.monotonic() + 30, "the relay did not start")
+        yield lambda: page_browser._end(relay, 5)
+    finally:
+        page_browser._end(relay, 5)
+
+
+def test_the_browser_ends_with_its_page_check(site: int) -> None:
+    """Defect class: a cancelled page check leaves Chrome running on the host."""
+    browser = page_browser.PageBrowser("127.0.0.1", site)
+    browser.start(time.monotonic() + 60)
+    try:
+        assert isinstance(browser._host, page_browser.HostBrowser) and browser._host.holder is not None
+        assert browser._host.browser is not None and browser._relay is not None and browser._relay.stdin is not None
+        left = [process for root in (browser._host.holder, browser._host.browser) for process in _descendants(root.pid)]
+        browser._relay.stdin.close()  # as when the check's process ends
+        assert left
+        wait_until(lambda: not [process for process in left if process.exists()], timeout=10, message="nothing runs")
+    finally:
+        browser.stop()
+
+
 def test_the_browser_never_joins_a_namespace_that_took_over_the_process_number(tmp_path: Path) -> None:
     """Defect class: the holder ends, its number is reused, and Chrome joins another sandbox."""
     ended, other = (page_browser.HostBrowser(tmp_path / name, 4321) for name in ("ended", "other"))
-    deadline = time.monotonic() + 60
+    deadline, calls = time.monotonic() + 60, contextlib.ExitStack()
     try:
         for host in (ended, other):
             host.exchange.mkdir()
+            calls.enter_context(calling(host.exchange))
             pid = host._hold(Path("/usr/bin/true"), deadline)
         assert ended.init is not None
         signal.pidfd_send_signal(ended.init, signal.SIGKILL)
@@ -242,6 +271,7 @@ def test_the_browser_never_joins_a_namespace_that_took_over_the_process_number(t
     finally:
         ended.stop()
         other.stop()
+        calls.close()
 
 
 def test_a_reset_by_the_site_closes_the_browsers_connection() -> None:
@@ -260,6 +290,31 @@ def test_a_reset_by_the_site_closes_the_browsers_connection() -> None:
                 assert client.recv(1) == b""
         finally:
             page_browser._end(relay, 5)
+
+
+_READ_TITLE = """
+import json, os, time
+from lu_machinery.ops.verify_pages import _LoopbackWebSocket
+
+deadline = time.monotonic() + 30
+socket = _LoopbackWebSocket(os.environ["LU_PAGE_BROWSER_CDP"], deadline=deadline)
+
+def call(method, params):
+    socket.send_text(json.dumps({"id": 1, "method": method, "params": params}), deadline=deadline)
+    while (reply := json.loads(socket.recv_text(deadline=deadline))).get("id") != 1:
+        pass
+    return reply["result"]
+
+call("Target.createTarget", {"url": os.environ["LU_PAGE_BROWSER_URL"]})
+while "site" not in [target["title"] for target in call("Target.getTargets", {})["targetInfos"]]:
+    pass
+"""
+
+
+@pytest.mark.parametrize("site", ["::1"], indirect=True)
+def test_the_command_checks_a_server_that_took_only_ipv6_loopback(site: int) -> None:
+    """Defect class: a dev server on the other loopback address looks like a broken page."""
+    assert page_browser.main(["--port", str(site), "--", sys.executable, "-c", _READ_TITLE]) == 0
 
 
 def test_a_relay_that_cannot_start_is_a_typed_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

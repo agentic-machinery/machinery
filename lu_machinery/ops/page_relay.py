@@ -4,6 +4,9 @@ Each route is ``LISTEN=CONNECT``. An end is ``tcp:HOST:PORT``, ``unix:PATH``, or
 Unix socket the parent already bound. A listening HOST may name several addresses, with commas; one whose
 address family this network does not have is left out. The relay prints one JSON list with each route's TCP port (null for the
 others) once it listens, and ends when its stdin closes, so it never outlives the process that started it.
+
+``LISTEN=hold`` accepts connections and keeps them open. ``until=CONNECT`` opens one and ends when it closes: the
+relay that holds the browser's namespace then ends with the relay of the page check, whichever way that ended.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import signal
 import socket
 import sys
 
@@ -45,6 +49,9 @@ def _handler(connect: str):
         writers = [writer]
         try:
             with contextlib.suppress(OSError):
+                if connect == "hold":
+                    await reader.read()
+                    return
                 far_reader, far_writer = await _connect(connect)
                 writers.append(far_writer)
                 # A reset on either side ends the gather, so the other side is closed too instead of waiting.
@@ -57,14 +64,20 @@ def _handler(connect: str):
 
 
 async def _run(routes: list[str]) -> None:
-    servers = []
+    servers, kept, lifelines = [], [], [asyncio.StreamReader()]
+    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(lifelines[0]), sys.stdin)
     for route in routes:
         listen, _, connect = route.partition("=")
-        servers.append((listen, await _listen(listen, _handler(connect))))
+        if listen == "until":
+            kept.append(await _connect(connect))  # a writer that nobody holds closes its connection
+            lifelines.append(kept[-1][0])
+        else:
+            servers.append((listen, await _listen(listen, _handler(connect))))
     print(json.dumps([server.sockets[0].getsockname()[1] if listen.startswith("tcp:") else None
                       for listen, server in servers]), flush=True)
-    await asyncio.to_thread(sys.stdin.buffer.read)
+    await asyncio.wait([asyncio.ensure_future(end.read()) for end in lifelines], return_when=asyncio.FIRST_COMPLETED)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # as process 1 it inherits orphans, which the kernel then reaps
     asyncio.run(_run(sys.argv[1:]))

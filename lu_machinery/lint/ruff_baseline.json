@@ -1176,20 +1176,6 @@
     },
     {
       "path": "lu_machinery/api/fleet_router.py",
-      "code": "LU001",
-      "scope": "_safe_authority_failure",
-      "line_fingerprint": "5e7b0841ee4a454f5d89a93c792705e344b837f6b277f175ed7ba9e03a36f0c1",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "LU001",
-      "scope": "_safe_authority_failure",
-      "line_fingerprint": "dc9ea097e9bfcd4f44691d9409656c5a00b5ba8b9aea845b3fb429fde9a0cdd4",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
       "code": "PLW2901",
       "scope": "fleet_deliveries",
       "line_fingerprint": "4730af7c6df761c2b4f284a67631a59f98acd17fc3ea2ee43fdf92f85dc5fd7f",

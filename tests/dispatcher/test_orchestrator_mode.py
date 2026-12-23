@@ -3676,7 +3676,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     with contextlib.redirect_stdout(out_buf):
         rc_review = cli.main(
             [
-                "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+                "dispatch", "--agent", "claude", "--model", "claude-opus-5-6", "--mode", "read-only",
                 "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
                 "--task-id", "dry-review-ok", "--prompt", "Review PR #42", "--dry-run",
             ],
@@ -3719,7 +3719,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     rev_cap_refusals: list[cli.DispatchRefusal] = []
     rc_rev_cap = cli.main(
         [
-            "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--mode", "read-only",
+            "dispatch", "--agent", "claude", "--model", "claude-opus-5-6", "--mode", "read-only",
             "--repo", "public", "--pr", "42", "--review-profile", "code", "--require-review-verdict",
             "--task-id", "dry-review-over-cap", "--prompt", "Review PR #42", "--dry-run",
         ],

@@ -239,7 +239,7 @@ def approving_run():
     record = {
         "task_id": "review-approve",
         "worktree_base_sha": SHA,
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "agent": "claude",
         "started_at": "2026-09-23T11:00:00.000001+00:00",
         "status": "done",
@@ -319,7 +319,7 @@ def test_a_capability_failure_waives_no_required_seat():
         task_id="review-approve",
         started="2026-09-23T11:00:00.000001+00:00",
         verdict="APPROVED",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         family="anthropic",
         reply="VERDICT: APPROVED",
         review_profile="ukrainian",

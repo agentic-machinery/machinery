@@ -17,7 +17,7 @@ from typing import Any
 GEMINI = "google"
 SOL = "openai"
 ANTHROPIC = "anthropic"
-OPUS = "claude-opus-5-5"
+OPUS = "claude-opus-5-6"
 UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
 UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
 NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
@@ -44,9 +44,13 @@ def eligible_ukrainian_seat(route: str, family: str, model: str) -> bool:
 
 
 def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
-    """A recorded same-model Ukrainian approval may contribute to a seat."""
+    """Whether a recorded Ukrainian approval counts for its seat family.
+
+    A Claude marker also counts after the seat moves on, while its model keeps a review role in the catalog.
+    """
     from lu_machinery.identity import resolve_author_family
     from lu_machinery.review.language_lane import is_ukrainian_review
+    from lu_machinery.review.model_catalog import REVIEW_ACTIVITY, activity_role_refusal
 
     model, family = marker.get("model"), marker.get("family")
     return (
@@ -54,7 +58,7 @@ def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
         and isinstance(family, str)
         and family in UKRAINIAN_SEAT_FAMILIES
         and resolve_author_family(model) == family
-        and (family != ANTHROPIC or model == anthropic_ukrainian_model())
+        and (family != ANTHROPIC or activity_role_refusal(model, REVIEW_ACTIVITY) is None)
         and marker.get("review_mode", "cross_family") == "cross_family"
         and is_ukrainian_review(marker)
     )

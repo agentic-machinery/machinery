@@ -273,6 +273,8 @@ One bubblewrap invocation per launch, built in full by the launcher:
   `<task>.inputs` (inputs a driver stages for the worker) and Codex's `.codex-schemas/<task>.json`.
   Claude's and Cursor's file tools get the same grants (`--add-dir`): the shared skills and
   `<task>.inputs`.
+- Page checks: the broker starts a [sandboxed browser](page-browser.md) outside this sandbox for the worker's own
+  local site (`page-browser`). Its socket directory, `/run/lu-write-boundary/page-browser`, is writable.
 - Writable: a private `TMPDIR` (also `LU_SCRATCH_ROOT` and `XDG_RUNTIME_DIR`) and the declared outputs
   (the final-message file). When available, the verified test pool's ticket directories and lock files
   are mounted writable inside a read-only pool root. The worktree and its Git metadata are read-only mounts.
@@ -416,7 +418,7 @@ These apply to the read-only review dispatches the boundary still contains.
 
 No protected executor holds a GitHub principal whose credential write workers cannot read: a write
 worker runs as the dispatching user with that user's `gh` login (above), and the broker relays only
-`github-read`, `fleet-publish` and `fleet-deliveries`. The publisher's `repo-create` and `repo-transfer` verbs
+`github-read`, `fleet-publish` and `fleet-deliveries` to GitHub and Fleet. The publisher's `repo-create` and `repo-transfer` verbs
 (decision GH-ADMIN-VERBS-1124) therefore run only from an operator-run script. They refuse a process
 carrying `LEARN_UKRAINIAN_DISPATCH_TASK_ID` or `LU_WRITE_BOUNDARY_BROKER`, refuse every caller
 credential override (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,

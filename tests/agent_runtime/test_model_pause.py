@@ -618,18 +618,18 @@ def test_role_policy_validation_and_expiry(tmp_path, monkeypatch, case, expected
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
-    task = {"task_id": "role-run", "model": "claude-opus-5-5", "status": "timeout", "duration_s": 12,
+    task = {"task_id": "role-run", "model": "claude-opus-5-6", "status": "timeout", "duration_s": 12,
             "started_at": "2026-10-09T12:00:00Z", "kill_reason": "hard_timeout",
             "error": "process deadline exceeded"}
     (tasks / "role-run.json").write_text(json.dumps(task))
     run = {"task_id": "role-run", "status": "timeout", "duration_s": 12, "timeout_source": "caller",
            "cause": "process deadline exceeded", "model_failure": False}
-    entry = {"model": "claude-opus-5-5", "roles": ["review"], "reason": "Decision citing role-run",
+    entry = {"model": "claude-opus-5-6", "roles": ["review"], "reason": "Decision citing role-run",
              "start": "2026-10-10T00:00:00Z", "review_date": "2026-10-12T00:00:00Z", "decided_by": "cto",
              "evidence": {"window_start": "2026-10-09T00:00:00Z", "window_end": "2026-10-10T00:00:00Z",
                           "dispatch_records": [run]}}
     policy = {"bans": [entry], "trials": []}
-    roles, model, shadow = {"review"}, "claude-opus-5-5", False
+    roles, model, shadow = {"review"}, "claude-opus-5-6", False
     if case == "other_role":
         roles = {"implementation"}
     elif case == "expired":

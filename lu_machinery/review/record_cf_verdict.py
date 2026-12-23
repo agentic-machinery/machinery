@@ -170,6 +170,7 @@ from lu_machinery.review.subject_seat import prepare_subject_exclusion
 from lu_machinery.review.target_resolution import TargetResolutionError, resolve_review_repository
 from lu_machinery.review.tiers import ReviewTier, classify_pr_files
 from lu_machinery.review.ukrainian_seats import (
+    UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
     eligible_ukrainian_seat,
     ukrainian_quorum,
@@ -595,9 +596,10 @@ def _signed_off(reply: str, signals: _SecuritySignals) -> bool:
     return isinstance(explanation, str) and explanation.split("\n", 1)[0] == SECURITY_ATTESTATION
 
 
-def _critical_review_seat(task: Mapping[str, Any], model: str) -> bool:
+def _critical_review_seat(task: Mapping[str, Any], model: str, *, published: bool = False) -> bool:
     """Whether the reviewer's catalog seat holds the ``critical_review`` role (critical and security sign-off)."""
-    return any("critical_review" in candidate.model_roles for candidate in _review_candidates(task, model))
+    candidates = _review_candidates(task, model, published=published)
+    return any("critical_review" in candidate.model_roles for candidate in candidates)
 
 
 def _inherited_security_reviews(
@@ -732,10 +734,11 @@ def _require_independent_signoff(
         _require_qualified_reviewer(
             replace(facts, subject_seats=facts.subject_seats | subject.seats,
                     subject_families=facts.subject_families | subject.families),
-            task={**task, "review_risk": "critical"}, model=review.model, family=review.family,
+            task={**task, "review_risk": "critical"}, model=review.model, family=review.family, published=True,
         )
         _require_security_approval(
-            sealed, critical=True, critical_seat=_critical_review_seat(record, review.model), inherited=(),
+            sealed, critical=True, critical_seat=_critical_review_seat(record, review.model, published=True),
+            inherited=(),
         )
         return
     raise RecordError("SECURITY_APPROVAL_REFUSED: no independent exact-head security sign-off after all findings")
@@ -2261,8 +2264,30 @@ def _task_flag_values(task: dict[str, Any], key: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _review_candidates(task: Mapping[str, Any], model: str) -> list[Any]:
-    """The catalog review candidates of the reviewer's route and model."""
+def _superseded_seat(agent: str, model: str | None) -> list[Any]:
+    """The family's current seat, standing in for the model it replaced on the route that model ran on (#3160).
+
+    Only while the catalog still gives the earlier model that transport and ``critical_review``.
+    """
+    catalog = load_model_catalog()
+    row = catalog["models"].get(model) or {}
+    endpoint = catalog["review_scheduler"]["endpoints"].get(agent) or {}
+    transport = str(endpoint.get("catalog_transport", ""))
+    if transport not in row.get("transports", ()) or "critical_review" not in row["roles"]:
+        return []
+    identity = {key: endpoint[key] for key in ("participant", "adapter_transport", "catalog_transport", "sealed_executable")}
+    return [
+        replace(candidate, route=agent, endpoint=agent, transport=transport, **identity)
+        for candidate in REVIEW_CANDIDATES.values()
+        if candidate.family == row["family"] and "critical_review" in candidate.model_roles
+    ]
+
+
+def _review_candidates(task: Mapping[str, Any], model: str, *, published: bool = False) -> list[Any]:
+    """The catalog review candidates of the reviewer's route and model.
+
+    ``published`` is only for replaying a trusted, sealed verdict: its model may have left the seat since.
+    """
     # Seat aliases (``grok-build``) name the canonical route the catalog lists.
     agent = normalize_seat(str(task.get("agent") or "")) or ""
     canonical = resolve_catalog_model_id(model)
@@ -2271,6 +2296,8 @@ def _review_candidates(task: Mapping[str, Any], model: str) -> list[Any]:
         for candidate in REVIEW_CANDIDATES.values()
         if candidate.route == agent and resolve_catalog_model_id(candidate.concrete_model) == canonical
     ]
+    if published and not candidates:
+        return _superseded_seat(agent, canonical)
     if agent != "agy":
         return candidates
     # #2356 AC-04: a seat pinned to an AGY account qualifies only a review that ran on that account, so an
@@ -2306,9 +2333,20 @@ def _requires_code_profile(facts: BranchReviewFacts) -> bool:
     return bool(facts.subject_seats or facts.subject_families or is_security_sensitive_change(facts.changed_paths))
 
 
+def _verdict_already_posted(
+    comments: Sequence[Mapping[str, Any]], login: str, *, sha: str, task_id: str, started: str, model: str,
+) -> bool:
+    """Whether the publisher's own, unedited comment already holds this exact review's verdict (#3160)."""
+    return any(
+        (marker["sha"], marker["task"], marker["started"], marker["model"]) == (sha, task_id, started, model)
+        and comments[index].get("created_at") == comments[index].get("updated_at")
+        for index, marker in _trusted_markers(comments, login)
+    )
+
+
 def _require_qualified_reviewer(
     facts: BranchReviewFacts, *, task: dict[str, Any], model: str, family: str, review_mode: str = "cross_family",
-    low_tier: bool = False,
+    low_tier: bool = False, published: bool = False,
 ) -> None:
     """Evaluate the actual reviewer against the resolver's rules on the branch facts (AC-01).
 
@@ -2330,11 +2368,13 @@ def _require_qualified_reviewer(
     agent = normalize_seat(str(task.get("agent") or "")) or ""
     # Lane flags and task-family aliases classify a review as Ukrainian even
     # when the profile field says code. The seat allowlist covers that too.
-    if is_ukrainian_review(task) and not eligible_ukrainian_seat(
-        agent, family, resolve_catalog_model_id(model) or model
+    # A trusted publication by the route's former model keeps its seat (#3160).
+    if is_ukrainian_review(task) and not (
+        eligible_ukrainian_seat(agent, family, resolve_catalog_model_id(model) or model)
+        or (published and (agent, family) in UKRAINIAN_SEAT_ROUTES)
     ):
         raise RecordError("reviewer not qualified: Ukrainian review needs an eligible Sources-enabled seat")
-    candidates = _review_candidates(task, model)
+    candidates = _review_candidates(task, model, published=published)
     if not candidates:
         raise RecordError(f"reviewer not qualified: {agent}/{model} is not a catalog review candidate")
     if profile == "ukrainian":
@@ -5540,11 +5580,20 @@ def record(
     require_resolved_branch_authors(facts)
     if review_mode != "red_team" and not low_tier and family in scope.excluded_families:
         raise RecordError("reviewer family equals an author family")
-    _require_qualified_reviewer(
-        facts, task=task, model=model, family=family, review_mode=review_mode, low_tier=low_tier,
-    )
     adapter = GitHubAdapter(Path.cwd())
     login = adapter.identity()
+    # A retry may finish a verdict that was posted before its model left the seat; a first publication may not.
+    published = False
+    if not _review_candidates(task, model):
+        try:
+            published = _verdict_already_posted(
+                adapter.comments(github.active, number), login, sha=sha, task_id=task_id, started=started, model=model,
+            )
+        except SweepError as exc:
+            raise RecordError(f"comment lookup failed: {exc}") from exc
+    _require_qualified_reviewer(
+        facts, task=task, model=model, family=family, review_mode=review_mode, low_tier=low_tier, published=published,
+    )
     reply = repository_relative_reply(reply, task=task, primary_root=review_root)
     chunk = _item_chunk(task, reply, verdict, source_claims_validated=ukrainian and verdict == "APPROVED")
     scope_commits = tuple(commit.sha for commit in scope.commits) if mixed_pair else None
@@ -5655,6 +5704,8 @@ def record(
                         raise RecordError("existing verdict marker was edited or conflicts with task")
                     existing = item
                     break
+        if published and existing is None:
+            raise RecordError("the published verdict of a former seat is no longer on the PR")
         if existing_verdict in REJECTED:
             # A rejection already on the PR (an earlier recorder, or an approval gate that refused) is kept on retry.
             publish_p3_approval = False
@@ -5678,7 +5729,7 @@ def record(
                     )
                 else:
                     _require_security_approval(
-                        reply, critical=critical, critical_seat=_critical_review_seat(task, model),
+                        reply, critical=critical, critical_seat=_critical_review_seat(task, model, published=published),
                         inherited=tuple(dict.fromkeys(name for name, _ in inherited)),
                     )
                 if repaired is not None:
