@@ -1221,6 +1221,39 @@ def test_track_shares_preserve_fifo_without_debt_for_an_unavailable_track(tmp_pa
     assert results == expected
 
 
+@pytest.mark.parametrize(("history_weight", "first_pool", "expected"), [(3, "codex:a", 18), (2, "codex:b", 16)])
+def test_track_shares_hold_when_provider_confirmation_arrives_after_dispatch(tmp_path, history_weight, first_pool, expected):
+    """Delayed and reordered confirmations must preserve unequal shares across two-start ticks."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    writer = _writer(tmp_path)
+    shares = {"history": history_weight, "biography": 1}
+    for track in shares:
+        for number in range(24):
+            name = f"{track}-{number}"
+            aw.enqueue_item(state, {**writer, "item_id": name, "track": track, "owned_paths": [f"docs/{name}"]})
+
+    starts = []
+    for cycle in range(12):
+        at = now + dt.timedelta(hours=cycle)
+        pools = {p: _pool_row(at, hours_left=48, used_pct=30) for p in ("codex:a", "codex:b")}
+        pools[first_pool]["pace_deficit_pct_per_hour"] = 1.0
+        calls = []
+
+        def detach(cmd, calls=calls):
+            calls.append(cmd)
+            task = cmd[cmd.index("--task-id") + 1]
+            return 0, f"{task}\n{'a' * 32}"
+
+        assert not _cycle(tmp_path, pools, detach, at, shares=shares)["dispatches"]
+        for cmd in calls:
+            _record(cmd, at)
+            starts.append(next(arg for arg in cmd if arg.startswith("--owned-path=")))
+    _cycle(tmp_path, {}, pytest.fail, now + dt.timedelta(hours=12), shares=shares)
+    assert sum(_state(tmp_path)["totals"].values()) == 24
+    assert sum(path.startswith("--owned-path=docs/history-") for path in starts) == expected
+
+
 @pytest.mark.parametrize("other", ["site/src/components/button", "site/src/components", "site/src",
                                     "docs/lesson-schema.yaml", "docs"])
 def test_crash_before_reply_keeps_effective_writer_scope_across_reset(tmp_path, other):

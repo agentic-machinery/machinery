@@ -687,13 +687,19 @@ def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dic
 
 
 def _validate_track_service(state: dict) -> None:
-    if "track_service" not in state:
-        return
-    service = state["track_service"]
+    service = state.get("track_service", {"floor": "0", "passes": {}})
     if not isinstance(service, dict) or service.keys() != {"floor", "passes"} or not isinstance(service["passes"], dict):
         raise AccountWatchError("invalid_track_service")
     try:
-        values = (service["floor"], *service["passes"].values())
+        values = [service["floor"], *service["passes"].values()]
+        for attempt in state.get("dispatches", {}).values():
+            if "share_debit" in attempt:
+                debit = attempt["share_debit"]
+                track = attempt.get("track")
+                if (not isinstance(track, str) or (track and track not in WORKLIST_TRACKS)
+                        or not isinstance(debit, list) or len(debit) != 2):
+                    raise ValueError("invalid share debit")
+                values.extend(debit)
         if any(not isinstance(value, str) or Fraction(value) < 0 for value in values):
             raise ValueError("invalid service counter")
     except (ValueError, ZeroDivisionError) as exc:
@@ -705,9 +711,9 @@ def _track_pass(state: dict, track: str) -> Fraction:
     return max(Fraction(service.get("floor", "0")), Fraction(service.get("passes", {}).get(track, "0")))
 
 
-def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> Iterator[dict]:
+def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> Iterator[tuple[dict, list[str]]]:
     if not shares:
-        yield from queue.copy()
+        yield from ((row, []) for row in queue.copy())
         return
     tracks: dict[str, deque[tuple[int, dict]]] = {}
     for position, row in enumerate(queue):
@@ -715,22 +721,33 @@ def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> It
         key = track if isinstance(track, str) and track in WORKLIST_TRACKS else ""
         tracks.setdefault(key, deque()).append((position, row))
     while tracks:
+        # A detached launch may not have a provider receipt yet. Reserve its
+        # service for selection without persisting a charge before confirmation.
+        service = state.get("track_service", {"floor": "0", "passes": {}})
+        projected = {"track_service": copy.deepcopy(service)}
+        for attempt in state.get("dispatches", {}).values():
+            if attempt["status"] != "dispatched":
+                _charge_track(projected, attempt)
         # A track returning to eligibility starts at the current floor. Its
         # former position never gives it credit for time spent out of rotation.
-        selected = min(tracks, key=lambda track: (_track_pass(state, track), tracks[track][0][0]))
+        selected = min(tracks, key=lambda track: (_track_pass(projected, track), tracks[track][0][0]))
         _, row = tracks[selected].popleft()
         if not tracks[selected]:
             del tracks[selected]
-        yield row
+        current = _track_pass(projected, selected)
+        previous = Fraction(projected["track_service"]["passes"].get(selected, "0"))
+        yield row, [str(current), str(current - previous + Fraction(1, shares.get(selected, 1)))]
 
 
 def _charge_track(state: dict, attempt: dict) -> None:
-    if "share_weight" in attempt:
+    if "share_debit" in attempt:
+        # Freeze the virtual start and advance at selection. Confirmation order
+        # must not raise another launch's start or its track's service.
         track = attempt["track"]
-        current = _track_pass(state, track)
+        start, advance = map(Fraction, attempt["share_debit"])
         service = state.setdefault("track_service", {"floor": "0", "passes": {}})
-        service["floor"] = str(current)
-        service["passes"][track] = str(current + Fraction(1, attempt["share_weight"]))
+        service["floor"] = str(max(start, Fraction(service["floor"])))
+        service["passes"][track] = str(Fraction(service["passes"].get(track, "0")) + advance)
 
 
 def _settle(state_dir: Path, state: dict, pool: str, queue: list[dict], reply: tuple[int, str] | None = None) -> str:
@@ -956,7 +973,7 @@ def tick(
                                       _moment(fc["window_resets_at"]), fc["remaining_pct"])
 
         starts = 0
-        for raw in _work_order(queue, state, shares):
+        for raw, share_debit in _work_order(queue, state, shares):
             if starts >= 2 or not eligible or time.monotonic() - began > TICK_BUDGET_S - DISPATCH_TIMEOUT_S:
                 break
             try:
@@ -988,9 +1005,8 @@ def tick(
                                repo=item["repo"], owned_paths=paths, issue_ref=item["issue_ref"],
                                owner_coordinator=item["owner_coordinator"], window_resets_at=reset_key,
                                status="launching", dispatched_at=_utc(at), max_duration_s=duration)
-                if shares:
-                    track = item.get("track", "")
-                    attempt.update(track=track, share_weight=shares.get(track, 1))
+                if share_debit:
+                    attempt.update(track=item.get("track", ""), share_debit=share_debit)
                 if dry_run:
                     _charge_track(state, attempt)
                     fc.update(action="would_dispatch", reason=item["item_id"])
