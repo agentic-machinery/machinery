@@ -690,8 +690,8 @@ Use `cursor-agent` only on the designated primary host. Cursor pins no formal re
   Historical Grok records retain xAI attribution. Historical Composer records
   retain Moonshot attribution.
 
-For a tool-free Cursor ACP ask with no model specified, the adapter records
-the default `grok-4.7` model and `fast=true` in its provenance.
+An ordinary Cursor ask over ACP is refused: its CLI cannot be started without
+tools, and its only pin is closed.
 
 ## Orchestration operating pattern (operator 2026-07-26 — binding)
 

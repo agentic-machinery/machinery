@@ -105,7 +105,7 @@ following [the worktree-cleanup runbook](worktree-cleanup.md); never use raw `gi
 | **`discuss`** (bridge) | An observable exception for agent communication that ACP cannot serve; bounded multi-agent deliberation and design input | Implementation, merge authority, or the formal cross-family review gate |
 | **`lu_machinery/dispatch.py dispatch`** | Isolated implementation execution in a worktree | Durable fleet authority or formal CF |
 | **Fleet-comms + legacy file handoffs** | Durable coordination authority in `authority` mode; legacy file stores remain read-only migration/projection inputs | Competing message buses; new legacy writes; silent plane/retention/eligibility flips |
-| **ACPX** | Routine first-choice structured transport for eligible 2-to-4-seat read-only communication; fleet launchers make `discuss` select it automatically for Codex, Grok, Claude, Cursor, Pool, AGY/Gemini, GLM, and DeepSeek (Kimi is retired, OO-58); not a coordination plane | Persistent sessions, backlog, auto-retries, unrestricted chat, plane flips, review eligibility |
+| **ACPX** | Routine first-choice structured transport for eligible 2-to-4-seat read-only communication; fleet launchers make `discuss` select it automatically for the seats that start without tools ([seat table](acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat); Kimi is retired, OO-58); not a coordination plane | Persistent sessions, backlog, auto-retries, unrestricted chat, plane flips, review eligibility |
 | **Buzz** | **Explicitly deferred** | Anything in this rollout — relay-as-authority conflicts with the current authority model |
 
 ### Caveman output-style skill
@@ -493,8 +493,10 @@ printf '%s\n' 'Compare the two bounded options and name risks.' |
 
 Every fleet launcher exports ACP as the routine transport. The project
 `discuss` command automatically selects the durable ACP controller when the request names
-2 to 4 distinct enabled participants: Codex, Grok, Claude,
-Cursor, Pool, AGY/Gemini, GLM, or DeepSeek. Never Kimi. The direct `acp-discuss` command remains available for
+2 to 4 distinct enabled participants. Which seats answer, and which are
+refused because they cannot be started without tools, stands in the
+[seat table](acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat).
+Never Kimi. The direct `acp-discuss` command remains available for
 operators and tests. Selection starts no process at cold start and does not
 change `dispatch.py`. Any other count or invalid seat list is rejected loudly
 before it creates a conversation; there is no bridge/provider-execution

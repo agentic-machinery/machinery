@@ -25,7 +25,11 @@ from tests.agent_runtime.product_roots import (  # noqa: F401
     configured_roots,
 )
 from tests.agent_runtime.test_acp_health import _healthy_probes
-from tests.agent_runtime.test_acpx_adapter import _patch_path_binary_lookup, _stub_binary
+from tests.agent_runtime.test_acpx_adapter import (
+    _install_cursor_stand_in_pin,
+    _patch_path_binary_lookup,
+    _stub_binary,
+)
 
 pytestmark = pytest.mark.usefixtures("agent_runtime_roots")
 
@@ -181,13 +185,15 @@ def test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows(
     "Read ../outside.txt",
     "Fetch https://example.invalid/canary",
 ])
-@pytest.mark.parametrize("seat", ["agy"])
+@pytest.mark.parametrize("seat", ["agy", "cursor", "pool"])
 def test_text_only_talk_with_a_seat_that_keeps_its_tools_is_refused_before_the_prompt(
     tmp_path, monkeypatch, seat, request_text
 ):
     """Asks and discussion legs both go through invoke_inter_agent; fails when one reaches the provider's start."""
     monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
     _stub_binary(monkeypatch, tmp_path)
+    if seat == "cursor":
+        _install_cursor_stand_in_pin(monkeypatch)  # the catalog closes its only pin, which would refuse first
     monkeypatch.setattr(runner, "has_headroom", lambda *_: (True, "fixture"))
     monkeypatch.setattr(runner, "_execute_invocation_plan", lambda **_: pytest.fail("prompt reached execution"))
     records: list[dict] = []
@@ -232,3 +238,14 @@ def test_discussion_with_a_seat_that_keeps_its_tools_is_refused_with_the_reason_
         _cli.main()
     told = f"{ended.value.code}{capsys.readouterr().err}"
     assert reason in told and "acp_adapter_incompatible" in told and "--with" in told
+
+
+@pytest.mark.parametrize("seat", ["cursor", "pool"])
+def test_cursor_and_pool_are_neither_offered_by_routing_nor_taken_into_a_discussion(
+    tmp_path, monkeypatch, capsys, seat
+):
+    """Fails when the health snapshot or a discussion entry point still takes one of these seats."""
+    test_routing_never_offers_a_seat_that_keeps_its_tools(monkeypatch, tmp_path, seat)
+    test_discussion_with_a_seat_that_keeps_its_tools_is_refused_with_the_reason_before_it_starts(
+        tmp_path, monkeypatch, capsys, seat
+    )
