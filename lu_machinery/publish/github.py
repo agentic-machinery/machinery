@@ -1506,10 +1506,11 @@ def _refuse_unreadable_criteria(body, *, creating=False):
 
 
 # A dependency stated outside the section dispatch reads: a label or heading of its own, or the wording with a reference
-# after it. "Dependencies" alone reaches to the end of its sentence, so "... are pinned. See #12" is not one.
+# after it in its sentence, wrapped or not ("... are pinned. See #12" is none), or for a relation on the same line.
 _LOOSE_DEPENDENCY = re.compile(
     r"""^(?:\[[xX]\]|[^A-Za-z\n])*(?:dependenc(?:y|ies)|depends[ ]on|blocked[ ]by)\b[*_ \t]*(?::|\r?$)
-    | (?:\bdependenc(?:y|ies)\b(?:(?![.!?][*_]*[ \t]+(?-i:[A-Z]))[^\n]){0,2000}?
+    | (?:\b(?:dependenc(?:y|ies)|depends?[ ]on|blocked[ ]by)\b
+          (?:(?![.!?][*_]*\s+(?-i:[A-Z]))(?:[^\n]|\n(?![ \t]*(?:[\r\n*+>-]|\d+[.)])))){0,2000}?
         | \b(?:depends?[ ]on|blocked[ ]by)\b(?:[^\n]{0,2000}?|[*_ \t]*\r?\n[^\n]{0,200}?)
       )(?:\#|/issues/|/pull/)[0-9]""", re.I | re.M | re.X)
 

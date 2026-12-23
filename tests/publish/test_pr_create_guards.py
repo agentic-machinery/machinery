@@ -399,6 +399,7 @@ def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tm
     ("Dependencies are pinned in the lock file.", [], "Dependencies are pinned in the lock file.\n\n"),
     ("```text\nDepends on #12\n```", [], "Depends on #12\n```\n\n"),
     ("**No dependencies.** Build on merged #12.", [], "merged #12.\n\n"),
+    ("It has no dependencies\n\n#12 is background.", [], "background.\n\n"),
     ("Dependencies are pinned in the lock file. See #12 for background.", [], "See #12 for background.\n\n"),
     ("Body\n\n<!--\n## Notes\nDepends on #12\n-->", [], "Depends on #12\n-->\n\n"),
     ("Fix #12: the page lists its dependencies twice.", [], "twice.\n\n"),
@@ -438,7 +439,8 @@ def test_issue_create_does_not_take_an_example_heading_for_the_section(example):
                                   "- [ ] Depends on #12", "- [x] **Blocked by** #12", "1. Depends on #12", "| Depends on | #12 |",
                                   "This card depends on the parser work in #12.", "The page is blocked by\n#12.",
                                   "Dependencies are #12 and #13", "Dependencies include #12.",
-                                  "Its dependencies, e.g. #12, come first.", "Depends on the parser. Tracked in #12.",
+                                  "Its dependencies, e.g. #12, come first.", "Dependencies include the parser and\n#12.",
+                                  "It depends on the parser work\r\nfrom #12.", "Depends on the parser. Tracked in #12.",
                                   "```text\nleft open"])
 @pytest.mark.parametrize("section", ["", "\n## Dependencies\n\n## Notes\n"], ids=["no-section", "empty-section"])
 def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, section, tmp_path):
