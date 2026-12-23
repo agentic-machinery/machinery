@@ -105,6 +105,10 @@ def _parse_iso(value: str, *, field: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def _default_deadline(created_at: str) -> str:
+    return _iso(_parse_iso(created_at, field="created_at") + timedelta(days=7))
+
+
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -211,6 +215,8 @@ _TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _SUPERVISORY_RECIPIENT_RE = re.compile(r"supervisor:epic:[1-9][0-9]*")
 _SUPERVISORY_REQUEST_KIND = "supervisory-request"
 _SUPERVISORY_CLAIM_PREDICATE = "(? OR m.kind <> ?)"
+NOTICE_DIGEST_KIND = "notice-digest"
+_NOTICE_DIGEST_HEAD = "Notices. None needs an action within the hour. Oldest first; the Monitor has the details."
 RecipientStanding = Literal["registered", "live_task", "settled_task", "not_registered", "unknown"]
 _ROSTER_CACHE: dict[tuple[object, ...], tuple[frozenset[str], bool]] = {}
 # Dispatch v2 terminal statuses; only these prove a task has settled. Any other
@@ -1054,6 +1060,61 @@ class AuthorityService:
                 created_at=created_at,
                 idempotency_key=message_key,
             )
+
+    def publish_notice(
+        self,
+        *,
+        sender: str,
+        recipient: str,
+        body: str,
+        idempotency_key: str,
+        now: str | None = None,
+    ) -> AuthorityMessage:
+        """Add a machine notice to its recipient's one unread digest; the digest message.
+
+        The rule, applied by the sender: a notice that needs an action within the hour is
+        an ordinary message (``publish_message``) and arrives alone. Every other notice
+        comes here. fleet-comms-coordination.md lists the kinds.
+
+        Messages are immutable, so the grown digest is a new message and the waiting
+        delivery moves to it. A digest that a reader has ever claimed is never touched, not
+        even when it comes back: its recorded outcome and its spent attempts must not cover
+        a later notice. The next notice starts a new one. A repeated key adds nothing.
+        """
+        (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE)
+        name = _reporting_turn(target.recipient)
+        text, now_value = _nonempty(body, field="body"), self._now_string(now)
+        payload_sha = _sha256_json({"sender": sender, "recipient": target.recipient, "body": text})
+        with self._write_transaction():
+            known = self._check_idempotency_tx("notice", idempotency_key, payload_sha)
+            if known is not None:
+                return self.get_message(known)
+            waiting = self._conn.execute(
+                """SELECT d.delivery_id, d.message_id FROM authority_deliveries d JOIN comms_messages m USING (message_id)
+                   WHERE d.recipient = ? AND d.state = 'queued' AND d.attempt_count = 0
+                     AND m.kind = ? AND d.deadline_at > ?
+                   ORDER BY d.created_at DESC, d.delivery_id DESC LIMIT 1""",
+                (name, NOTICE_DIGEST_KIND, now_value),
+            ).fetchone()
+            digest = _NOTICE_DIGEST_HEAD
+            if waiting is not None:
+                try:
+                    digest = self.read_message_body(str(waiting["message_id"]))
+                except (AuthorityServiceError, ArtifactStoreError, OSError):
+                    waiting = None  # its reader gets the read error; this notice starts a new digest
+            message = self._publish_message_tx(
+                sender="fleet-comms",  # not-a-parameter: this component's own name on its messages
+                body=f"{digest}\n\n[{now_value} {sender}] {text}", channel=None,
+                targets=(target,), kind=NOTICE_DIGEST_KIND, created_at=now_value,
+                idempotency_key=new_id("notice-digest"), deliver=waiting is None,
+            )
+            if waiting is not None:
+                self._conn.execute(
+                    "UPDATE authority_deliveries SET message_id = ?, deadline_at = ?, updated_at = ? WHERE delivery_id = ?",
+                    (message.message_id, _default_deadline(now_value), now_value, str(waiting["delivery_id"])),
+                )
+            self._insert_idempotency_tx("notice", idempotency_key, payload_sha, message.message_id)
+            return self.get_message(message.message_id)
 
     def _marker(self, namespace: str, key: str) -> str | None:
         row = self._conn.execute(
@@ -2369,7 +2430,7 @@ class AuthorityService:
         # a null deadline so a historical replay is not expired on the next claim.
         stored_deadline = deadline
         if stored_deadline is None and imported_source is None and imported_delivery_state is None:
-            stored_deadline = _iso(_parse_iso(creation, field="created_at") + timedelta(days=7))
+            stored_deadline = _default_deadline(creation)
         body_bytes = body.encode("utf-8")
         body_sha = _sha256_bytes(body_bytes)
         caller_fields = {

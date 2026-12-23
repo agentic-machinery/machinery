@@ -575,7 +575,8 @@ def test_tick_alerts_cto_inbox_and_clears_on_accepted_handoff(tmp_path):
     lines, _ = own.keeper_tick(now=at(20), path=path, observe=owned, service_factory=fleet(tmp_path))
     assert seen == {(REPO.casefold(), 42): "succ"}
     assert "cleared=1" in lines[0]
-    assert "Ownerless-PR alerts cleared" in inbox(tmp_path)[-1][2]
+    # Defect class: a cleared alert, which needs nothing, arrives as a message of its own.
+    assert inbox(tmp_path)[-1][1] == "notice-digest" and "Ownerless-PR alerts cleared" in inbox(tmp_path)[-1][2]
 
 
 def test_unreadable_source_is_unknown_and_never_counts_toward_grace(tmp_path):

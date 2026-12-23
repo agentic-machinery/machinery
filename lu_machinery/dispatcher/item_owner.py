@@ -184,10 +184,10 @@ def _tell(owner: str, items: list[tuple[dict[str, Any], str | None]]) -> str | N
         from lu_machinery.fleet_comms.authority import open_authority_service
 
         with open_authority_service() as service:
-            return service.publish_message(
-                sender=_SENDER, body=body, recipients=[owner],
+            # A digest entry, not a message: nothing about an ended task is due within the hour.
+            return service.publish_notice(
+                sender=_SENDER, recipient=owner, body=body,
                 idempotency_key="item-owner-" + hashlib.sha256(key.encode()).hexdigest(),
-                provenance={"Source": _SENDER, "Agent": _SENDER, "Via": "fleet-comms"},
             ).message_id
     except _FAILURES as exc:  # the new owner is still recorded, and the hourly cleanup tells it
         _LOG.warning("item owner %s not told: %s", owner, type(exc).__name__)

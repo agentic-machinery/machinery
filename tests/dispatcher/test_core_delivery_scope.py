@@ -444,6 +444,7 @@ def checkout(tmp_path, monkeypatch):
     monkeypatch.setattr(change_capture, "resources", lambda: {"product.data": protected})
     alerts = {}
     monkeypatch.setattr(change_audit, "_alert", lambda key, body: alerts.setdefault(key, body))
+    monkeypatch.setattr(change_audit, "_notice", change_audit._alert)
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
     return root, protected, alerts
 
@@ -530,6 +531,24 @@ def test_real_fleet_delivery_for_scope_violation_is_idempotent(tmp_path, monkeyp
     with authority.AuthorityService(root=root) as service:
         assert service.claim_next_delivery("claude-cto", "test") is not None
         assert service.claim_next_delivery("claude-cto", "another") is None
+
+
+def test_only_protected_drift_reaches_the_coordinator_alone(tmp_path, monkeypatch):
+    """Defect class: a discrepancy of an ended task interrupts the coordinator, or drift by an unknown writer waits."""
+    from lu_machinery.fleet_comms import authority
+
+    monkeypatch.setattr(authority, "open_authority_service", lambda: authority.AuthorityService(root=tmp_path / "plane"))
+    change_audit._notify({"task_id": "work", "run_nonce": "n"}, {
+        "unreported": ["a"], "out_of_scope": [], "inventory_incomplete": False,
+        "actual": {"protected": ["product.data"]}, "fingerprints": {"product.data": ["a" * 64, "b" * 64]},
+    })
+    with authority.AuthorityService(root=tmp_path / "plane") as service:
+        got = {service.get_message(lease.delivery.message_id).kind:
+               service.read_message_body(lease.delivery.message_id)
+               for lease in service.claim_deliveries("claude-cto", "test", lease_seconds=60, max_attempts=3)}
+    assert set(got) == {"message", authority.NOTICE_DIGEST_KIND}
+    assert "Protected resource drift" in got["message"]
+    assert "Change audit alert for task work" in got[authority.NOTICE_DIGEST_KIND]
 
 
 def test_boundary_inventory_is_checked_for_identity_and_does_not_leak_host_paths(tmp_path):

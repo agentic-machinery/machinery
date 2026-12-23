@@ -91,6 +91,9 @@ WRITERS: dict[str, Writer] = {
     f"{_AUTH}::AuthorityService._publish_message_tx": Writer(
         ADMITTED, "admitted targets or subscribers; a historical import records terminal history rows"
     ),
+    f"{_AUTH}::AuthorityService.publish_notice": Writer(
+        ADMITTED, "admitted recipient; moves its waiting digest delivery to the grown digest"
+    ),
     f"{_AUTH}::AuthorityService._enqueue_job_tx": Writer(
         HELPER,
         "inserts one job for a message or conversation its caller admitted",
