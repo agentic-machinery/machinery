@@ -251,6 +251,35 @@ def test_a_refusal_waiting_cannot_fix_is_not_queued(waiting):
     assert _submit("both", refusal=both).ticket["limits"] == ["write_workers", "subscription"]
 
 
+def test_a_waiting_start_keeps_the_code_of_a_placement_failure_and_not_its_text(waiting, monkeypatch):
+    """Defect class (#3325): a private path from a failed try is stored as a limit, which a peer's wait can read."""
+    ticket = _submit("job", refusal=_refusal()).ticket
+    unset = placement.PlacementError("placement_disabled", "no settings file at /private/x")
+    assert _retry(monkeypatch, ticket, unset).again
+    kept = queue._held(ticket)
+    assert kept["limits"] == ["placement_disabled"] and "/private" not in json.dumps(kept)
+
+
+def test_a_reservation_never_waits_for_another_runs_record(waiting, monkeypatch):
+    """Defect class (#3325): two starts block each other for good. One holds a writer's record lock and waits for the
+    queue; the other holds the queue and waits for that record, to mark its dead writer. The first check, before any
+    queue lock, still marks it, and never waits for a placed run's record, which only the placement observer ends."""
+    dead = {"schema_version": 2, "status": "running", "mode": "workspace-write", "agent": "codex", "pid": 2**30,
+            "started_at": store.now()}
+    store.replace({**dead, "task_id": "local", "run_nonce": "a" * 32})
+    store.replace({**dead, "task_id": "placed", "run_nonce": "b" * 32, "placement": {"server": "peer"}})
+    locked, real = [], dead_worker_state.task_state_lock
+    monkeypatch.setattr(dead_worker_state, "task_state_lock", lambda path: locked.append(path.stem) or real(path))
+
+    first = host_admission.evaluate("read-only", sweep=False)
+    assert sorted(first.dead_task_ids) == ["local", "placed"]
+    with host_admission.reserve("next", "read-only", first, agent="codex", disk_guard=lambda: False,
+                                force_reason="only the locks matter here"):
+        assert locked == [] and store.read("local")["status"] == "running"
+    assert host_admission.evaluate("read-only", sweep=True).swept_task_ids == ("local",)
+    assert locked == ["local"]
+
+
 def test_the_same_brief_joins_the_queued_job_and_another_model_does_not(waiting):
     """Defect class: a hand retry starts the job twice, or one brief sent to two models becomes one job."""
     first = _submit("first", refusal=_refusal())

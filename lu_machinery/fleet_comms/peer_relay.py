@@ -800,16 +800,15 @@ def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dic
         return None
     if found["status"] in {"failed", "crashed"}:
         found["refusal_reason"] = _never_ran_because(found)
+    found["limits"] = [code for code in found.get("limits") or () if isinstance(code, str) and _SAFE_DEFER_CODE.fullmatch(code)]
     return found
 
 
 def _never_ran_because(record: Mapping[str, Any]) -> str | None:
     """The code of what ended a start before its provider ran. The free text beside it stays on main."""
     bucket, lead = record.get("never_started_reason"), _REFUSAL_LEAD.match(str(record.get("error") or ""))
-    if lead and lead[1] != bucket:
-        return lead[1]
     # ``refusal_reason`` is the last try's: what ended the wait, such as ``queue_waiter_lost``, comes before it.
-    codes = (record.get("refusal_reason"), record.get("returncode_reason"), bucket)
+    codes = (lead[1] if lead and lead[1] != bucket else None, record.get("refusal_reason"), record.get("returncode_reason"), bucket)
     return next((code for code in codes if isinstance(code, str) and _SAFE_REFUSAL_CODE.fullmatch(code)), None)
 
 
@@ -841,13 +840,15 @@ def check_queued_writer(ticket: Mapping[str, Any]) -> None:
     The dispatch checks the PR's state and head again itself.
     """
     from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration.dead_worker_state import worker_liveness
     from lu_machinery.orchestration.fleet_repos import ascii_repo_slug
 
     try:
         record = store.read(ticket["submitter"], ticket["writer_run"])
     except (OSError, ValueError):
         raise ValueError("queued_review_writer_ended: the run that asked for this review is not the current one") from None
-    if record is None or record["status"] not in store.ACTIVE or record.get("settling_at"):
+    if (record is None or record["status"] not in store.ACTIVE or record.get("settling_at")
+            or worker_liveness(record) is False):
         raise ValueError("queued_review_writer_ended: the run that asked for this review has ended")
     repository = ascii_repo_slug(record.get("repository"), strip=False)
     branch, number, head = ticket["branch"], ticket["pr"], ticket["pinned_head"]

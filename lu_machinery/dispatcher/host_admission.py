@@ -71,6 +71,8 @@ def heal_dead(path, state):
     if state.get("status") not in legacy.ACTIVE_STATUSES:
         return False
     if state.get("pid"):
+        if legacy.is_placed(state):
+            return False  # the placement observer settles it; do not wait for its record lock to learn that
         _record, wrote = mark_dead_worker_terminal(
             path, state, source="admission", terminal_status="crashed",
             allowed_statuses=("running", "spawning"), pid_alive=legacy.process_alive,
@@ -1266,8 +1268,9 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                 resolved_model = (
                     _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None
                 )
+                # No sweep: it takes other runs' record locks, and a relayed start holds its writer's before this gate.
                 current = evaluate(
-                    mode, sweep=True, thresholds=decision.thresholds, disk_guard=disk_guard(),
+                    mode, sweep=False, thresholds=decision.thresholds, disk_guard=disk_guard(),
                     meter=meter, budget=budget, budget_error=budget_error,
                     orchestrator=orchestrator is not None,
                     agent=resolved_agent,

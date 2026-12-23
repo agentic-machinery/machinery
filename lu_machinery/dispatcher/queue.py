@@ -346,8 +346,8 @@ def _unclaimed(task_id: str) -> Iterator[None]:
 
 def _limits(exc: BaseException) -> list[str]:
     """The limits a refusal names: the admission decision's, or a placement refusal's own code."""
-    if isinstance(exc, placement.PlacementError):
-        return [str(exc).rpartition(": ")[2]]
+    if isinstance(exc, placement.PlacementError):  # only this one ends in a code; another's detail may be a path
+        return [str(exc).rpartition(": ")[2] if exc.code == "placement_server_ineligible" else exc.code]
     record = getattr(exc, "admission_record", None) or {}
     paced = record.get("meter_defer") in _PACE_DEFERS and record.get("meter_effective_cap") != 0
     return [_PACE if paced and name == "subscription" else name for name in record.get("limits_hit") or ()]

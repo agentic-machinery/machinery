@@ -690,16 +690,19 @@ def full_host(monkeypatch):
     ({"status": "done"}, "queued_review_writer_ended"),
     ({"settling_at": "2026-12-23T00:00:00Z"}, "queued_review_writer_ended"),
     ({"run_nonce": "b" * 32}, "queued_review_writer_ended"),
+    ({"schema_version": 2, "pid": 2**30}, "queued_review_writer_ended"),
     ({"pr": 18}, "queued_review_not_owned"),
     ({"worktree_branch": "codex/another-task"}, "queued_review_not_owned"),
-], ids=["writer lives", "settled", "settling", "new run", "other PR", "branch gone"])
+], ids=["writer lives", "settled", "settling", "new run", "crashed", "other PR", "branch gone"])
 def test_a_queued_review_starts_only_while_its_writer_may_still_ask_for_it(
     round_two, full_host, monkeypatch, capsys, change, answer,
 ):
     """Defect class (#3325): the writer ends while its review waits. The review still starts, costs a round, and
     nobody can read its verdict."""
     from lu_machinery.dispatcher import host_admission, queue
+    from lu_machinery.orchestration import dead_worker_state
 
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
     commands, real_main = [], cli.main
     monkeypatch.setattr(cli, "main", lambda argv, **options: commands.append(argv) or real_main(argv, **options))
     monkeypatch.setattr(peer_relay, "_owns_branch", lambda *_a: False)
@@ -1025,6 +1028,8 @@ def test_a_relayed_review_waits_for_capacity_and_its_writer_can_follow_it(author
     assert (code, json.loads(out)["status"], json.loads(out)["limits"]) == (124, "queued", ["load"])
 
     ticket = queue._find(task, run)
+    queue._save({**ticket, "limits": ["load", "/private/settings.json", 7]})  # only codes cross to the peer
+    assert json.loads(serve("review-wait", review_task=task, review_nonce=run)[1])["limits"] == ["load"]
     queue._save({**ticket, "writer_run": "f" * 32})
     code, out = serve("review-wait", review_task=task, review_nonce=run)
     assert (code, json.loads(out)["error"]) == (3, "relay_review_child_not_owned")
