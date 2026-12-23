@@ -13,7 +13,7 @@ One command checks the area a change can break. Run it from a machinery checkout
 
 | Area | Run when the diff touches | What must hold |
 | --- | --- | --- |
-| `api` | `lu_machinery/api/`, Monitor route or page contracts, dashboard HTML | every page-contract URL, concrete HTTP route-contract path and parameter-free GET answers in under 10 s with no 5xx; routes of 1 s or longer appear in the receipt's `slow` list |
+| `api` | `lu_machinery/api/`, Monitor route or page contracts, dashboard HTML | every page-contract URL, concrete HTTP route-contract path and parameter-free GET answers in under 10 s with no 5xx; passing routes of 1 s or longer appear in the receipt's `slow` list |
 | `sources` | the Sources server, its unit, or a caller of `verify_word` | the running server's `/health` answers within 1 s and one `verify_word` returns a VESUM match; no second process is started |
 | `host` | `packaging/systemd/`, the loopback target, or a long-running unit | every unit in `Requires=` of `lu_machinery/packaging/systemd/learn-ukrainian-loopback.target` is `active` |
 

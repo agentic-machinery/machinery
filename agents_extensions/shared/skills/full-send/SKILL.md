@@ -147,7 +147,8 @@ recipient is your bare task ID:
 ```
 
 - Exit 0 with `"delivery": null` means no reply yet. Exit 3, or `delivery.kind: delivery-error`, is an error:
-  report its ID and `reason_code`, acknowledge a delivered one, and stop dependent work. Never filter the output.
+  report its ID and `reason_code`, acknowledge a delivered one, and stop dependent work. Keep the whole
+  output, unfiltered, and the exit code.
 - Apply `delivery.body`, then acknowledge with the ID and fence of that same output and confirm
   `state: acknowledged`. After an expired lease, receive again and acknowledge the new fence without applying it
   twice. `claim` returns no body.

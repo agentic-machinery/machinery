@@ -7,7 +7,8 @@ task. `PLAN` and `VERIFY` are the [shared arguments](manifest.md#shared-argument
 .venv/bin/python -m lu_machinery.orchestration.task_family preview-rename "${PLAN[@]}"
 ```
 
-After the user has seen the preview, call `set_thread_title` once per task with that task's exact `new_title`, and reconcile each result before the next:
+After the user has seen the preview, call `set_thread_title` once per task with that task's exact `new_title`, and reconcile each result before the next, with
+that `new_title` as the expected title:
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.task_family reconcile-title "${VERIFY[@]}" --plan-digest <64-lowercase-hex-digest>

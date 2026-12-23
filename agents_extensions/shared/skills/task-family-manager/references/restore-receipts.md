@@ -1,6 +1,7 @@
 ## Restore and receipts
 
-To restore, call `set_thread_archived` with `archived: false`, then reconcile the same task (`VERIFY` is in the [shared arguments](manifest.md#shared-arguments)):
+To restore, call `set_thread_archived` with `archived: false`, then reconcile the same task. `VERIFY` ([shared arguments](manifest.md#shared-arguments))
+keeps the operation ID of the archive preview and a task it selected; a fresh ID has no stored plan:
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.task_family reconcile-restore "${VERIFY[@]}"

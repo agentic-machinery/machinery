@@ -18,8 +18,12 @@ An already resumed packet: confirm it.
 .venv/bin/python -m lu_machinery.orchestration.thread_handoff confirm-replacement --agent <agent> --lineage-id <lineage-id> --rollover-id <rollover-id> --replacement-thread-id <exact-replacement-task-id>
 ```
 
-A native adapter that already registered the replacement can use the lower-level `resume` (same flags as `confirm-replacement`) and `confirm-started`
-(`--new-thread-id` instead of `--replacement-thread-id`).
+A native adapter that already registered the replacement can use the lower-level commands:
+
+```bash
+.venv/bin/python -m lu_machinery.orchestration.thread_handoff resume --agent <agent> --lineage-id <lineage-id> --rollover-id <rollover-id> --replacement-thread-id <exact-replacement-task-id>
+.venv/bin/python -m lu_machinery.orchestration.thread_handoff confirm-started --agent <agent> --lineage-id <lineage-id> --rollover-id <rollover-id> --new-thread-id <exact-replacement-task-id>
+```
 
 Confirmation checks the stored binding and lease, without a quiz or canary, and uploads nothing. An exact retry needs the same clean, continuous checkout, is
 idempotent and repairs the registry projection after a partial write; another replacement ID fails closed. Before you archive the predecessor, follow

@@ -11,7 +11,8 @@ Read-only, at a session boundary:
 candidates come with their exact IDs: `check` the intended lineage, match its rollover ID, then use the exact commands in [resume and confirm](resume.md). Never
 choose by title or order.
 
-For an interrupted successor creation, use `reconcile-native` with authoritative native evidence. A missing local process never authorizes cleanup.
+For an interrupted successor creation, use `reconcile-native` with authoritative native evidence. Exact native IDs, title readback and
+binding still govern resume and confirmation. A missing local process never authorizes cleanup.
 
 ## Claude compaction
 

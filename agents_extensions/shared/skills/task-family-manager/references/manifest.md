@@ -39,12 +39,14 @@ Read the native pinned inventory first and keep the evidence. The planner does n
 
 ## Shared arguments
 
-The operation files write `$PLAN` and `$VERIFY` for these. Use a fresh UUID for each operation, and repeat the two selection arguments for every task.
+The operation files write `$PLAN` and `$VERIFY` for these. Use a fresh UUID for each
+preview, and repeat the two selection arguments for every task. Fill `VERIFY` from the stored plan before any native action: that plan's operation ID, one task
+it selected, and that task's exact expected title. Never use a fresh ID to reconcile.
 
 ```bash
 PLAN=(--repo-root /absolute/project --manifest /absolute/manifest.json --operation-id <operation-uuid>
   --base-title "Lifecycle complete" --select-task <task-uuid> --confirm-pin-unknown <task-uuid>
   --actor codex/operator --json)
 VERIFY=(--repo-root /absolute/project --family-id issue-5140-family --operation-id <operation-uuid> --db auto
-  --task-id <task-uuid> --cwd /absolute/project --expected-title "Lifecycle complete [Lead]")
+  --task-id <task-uuid> --cwd /absolute/project --expected-title "<exact title of this task>")
 ```
