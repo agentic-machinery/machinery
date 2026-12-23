@@ -1237,6 +1237,76 @@ def test_each_cto_extension_admits_one_more_round(monkeypatch, tmp_path, capsys)
         assert admitted()["budget"] == 6
 
 
+def _capped_pr(monkeypatch, tmp_path, repository, rounds):
+    """An open PR in the CTO's session, with ``rounds`` finished rounds that each asked for changes."""
+    from lu_machinery.review import round_extension
+    from tests.review.record_support import recorded_verdict
+
+    monkeypatch.delenv(EXTENSION_WORKER_MARKER, raising=False)
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    for filename in ("review-one.json", "review-one.result"):
+        (tasks / filename).unlink()
+    monkeypatch.setattr(round_extension, "tasks_dir", lambda: tasks)
+    for index in range(1, rounds + 1):
+        task_id, head = f"round-{index}", f"{index:040x}"
+        write_task(tasks, task_id=task_id, repository=repository, pr=42, worktree_base_sha=head)
+        comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=task_id))
+    return tasks, comments, calls
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("spent", [2, 3], ids=["first-grant", "next-grant"])
+def test_running_review_has_not_spent_its_round(monkeypatch, tmp_path, capsys, spent):
+    """Defect class: a grant given for a running round, which can still end without a reply and stay available."""
+    from tests.review.record_support import REPOSITORY
+
+    tasks, _, calls = _capped_pr(monkeypatch, tmp_path, REPOSITORY, spent)
+    if spent == 3:
+        assert recorder.main(EXTENSION_ARGS) == 0
+        capsys.readouterr()
+    grant = [*EXTENSION_ARGS, "--grant", str(spent - 1)]
+    posts = calls["posts"]
+    last = {"task_id": "last", "pr": 42, "worktree_base_sha": "f" * 40, "mode": "read-only",
+            "require_review_verdict": True}
+    for run in (
+        {"status": "running", "reply": ""},
+        {"status": "cancelled", "reply": "", "result_sha256": None},
+    ):
+        write_task(tasks, **last, **run)
+        if run["status"] == "cancelled":
+            (tasks / "last.result").unlink()
+        assert recorder.main(grant) == 1
+        assert "REVIEW_EXTENSION_BELOW_CAP" in json.loads(capsys.readouterr().out)["refusal"]
+    assert calls["posts"] == posts
+    write_task(tasks, **last, reply="VERDICT: REQUEST_CHANGES")
+    assert recorder.main(grant) == 0
+    assert json.loads(capsys.readouterr().out)["number"] == spent - 1
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize(("path", "granted"), [("curriculum/l2-uk-en/a2/example.mdx", False), ("scripts/example.py", True)])
+def test_grant_must_add_a_round_the_reviews_can_use(monkeypatch, tmp_path, capsys, path, granted):
+    """Defect class: a grant on learner content, whose six-round budget no grant can raise."""
+    from dataclasses import replace
+
+    from tests.review.record_support import facts_for
+
+    _, _, calls = _capped_pr(monkeypatch, tmp_path, PRODUCT, 4)
+    facts = replace(facts_for({"google"}, changed_paths=(path,)), repository=PRODUCT)
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *a, **kw: facts)
+    monkeypatch.setattr(recorder, "admitted_unknown_history", lambda **kw: ())
+    args = ["extend-budget", "--repository", PRODUCT, "--pr", "42", "--reason", EXTENSION_REASON]
+    assert recorder.main(args) == (0 if granted else 1)
+    result = json.loads(capsys.readouterr().out)
+    assert calls["posts"] == int(granted)
+    if granted:
+        assert result["number"] == 1
+    else:
+        assert "REVIEW_EXTENSION_CEILING" in result["refusal"]
+
+
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
 def test_superseding_pr_starts_with_fresh_rounds_on_same_branch(monkeypatch, tmp_path):
     """Defect class: the predecessor's capped rounds are charged to a new PR."""

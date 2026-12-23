@@ -16,6 +16,7 @@ from typing import Any, Literal
 from lu_machinery import cto_safe_mode
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.opsec.prepublish import check_texts, publication_boundary
+from lu_machinery.orchestration.fleet_repos import learn_ukrainian_slug
 from lu_machinery.publish.github import REVIEW_ROUND_EXTENSION_MARKER_PREFIX, ReviewRoundExtensionRecord
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review.repair_round import repair_heads
@@ -100,18 +101,30 @@ def read_extensions(
 
 
 def _require_cap(
-    repository: str, pr: int, branch: str, sha: str, *, granted: int,
+    repository: str, active: str, pr: int, branch: str, sha: str, *, granted: int,
     comments: Sequence[Mapping[str, Any]], login: str, task_root: Path, review_root: Path,
 ) -> None:
-    budget = recorder.repository_review_rounds(repository) + granted
+    """Every round the PR has is spent, and one more is a round its reviews can use."""
+    budget = recorder.repository_review_rounds(repository)
+    if repository == learn_ukrainian_slug():
+        # Learner content has six rounds without a grant, so a grant on such a PR would add none.
+        facts = recorder.pr_review_facts(
+            repository, pr, head_sha=sha, task_root=task_root, repo_root=review_root, fetch=False,
+            github_repository=active, unknown_history=recorder.admitted_unknown_history(
+                repository=repository, branch=branch, head_sha=sha, task_root=task_root, repo_root=review_root),
+        )
+        budget = recorder._pr_review_rounds(repository, sha, facts, "ukrainian")
+    budget += granted
     if budget >= recorder.CONTENT_REVIEW_ROUNDS:
         raise recorder.RecordError(
             f"REVIEW_EXTENSION_CEILING: PR #{pr} has {budget} rounds; no PR gets more than {recorder.CONTENT_REVIEW_ROUNDS}"
         )
     # Decide whether a new head could open a charged round. Include the current head in
     # the history so the CTO can extend the cap as soon as the last round has been spent.
+    # A running review has not spent its round: it can still end without a reply and give it back.
     history = recorder._charging(
         task_root=task_root, repository=repository, number=pr, branch=branch, comments=comments, login=login, sha="",
+        finished_only=True,
     )
     prove = recorder._clean_merge_descent_prover(review_root, sha, fetch=False)
     try:
@@ -125,7 +138,7 @@ def _require_cap(
         )
     except recorder.ReviewBudgetExhausted:
         return
-    raise recorder.RecordError(f"REVIEW_EXTENSION_BELOW_CAP: PR #{pr} still has room in its {budget}-round budget")
+    raise recorder.RecordError(f"REVIEW_EXTENSION_BELOW_CAP: PR #{pr} has an unspent or unfinished round in its {budget}-round budget")
 
 
 @publication_boundary(recorder.RecordError)
@@ -165,7 +178,7 @@ def record_extension(
         if number != len(existing) + 1:
             raise recorder.RecordError(f"REVIEW_EXTENSION_INVALID: the next extension of PR #{pr} is {len(existing) + 1}")
         _require_cap(
-            repository, pr, branch, sha, granted=len(existing), comments=comments, login=login,
+            repository, github.active, pr, branch, sha, granted=len(existing), comments=comments, login=login,
             task_root=task_root, review_root=review_root,
         )
         body = _body(repository, pr, reason, number, sha)

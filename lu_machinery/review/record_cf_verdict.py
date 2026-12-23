@@ -3561,8 +3561,11 @@ def _charging(
     login: str,
     sha: str,
     pr_view: Mapping[str, Any] | None = None,
+    finished_only: bool = False,
 ) -> _Charging:
     """Heads other than ``sha`` charged or reserved by review runs on record, with their task ids.
+
+    ``finished_only`` leaves out unfinished runs, whose reservation a run without a reply gives back.
 
     ``exemption`` is the lineage's one uncharged capability failure (``review_lineage.capability_exemption``)
     with its head and seat, read from the PR's capability-failure events. An unreadable task ledger or
@@ -3571,6 +3574,7 @@ def _charging(
     # The lineage reader builds on this module, so it is imported only when a new head is counted.
     from lu_machinery.review.capability_failure import run_started
     from lu_machinery.review.review_lineage import (
+        TERMINAL_TASK_STATUSES,
         capability_exemption,
         dispatched_rounds,
         lineage_runs,
@@ -3581,6 +3585,8 @@ def _charging(
         records = _budget_review_records(task_root, repository)
         runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records,
                             pr_view=pr_view)
+    if finished_only:
+        runs = [run for run in runs if str(run.record.get("status")) in TERMINAL_TASK_STATUSES]
     key = capability_exemption(runs=runs, comments=comments, login=login)
     exemption = None
     if key is not None:
