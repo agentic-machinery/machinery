@@ -243,7 +243,6 @@ HOOK_OVERDUE = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded i
     (config.GUARD_MODE, "stdin", HOOK_OVERDUE),
     (config.PRIMARY_GUARD_MODE, "stdin", HOOK_OVERDUE),
     (config.AGY_BASH_MODE, "validation", HOOK_OVERDUE),
-    (config.AGY_BASH_MODE, "stdin after re-entry", HOOK_OVERDUE),
     (config.AGY_BASH_MODE, "guard-secret-print", SECRET_OVERDUE),
     (config.GUARD_MODE, "guard-secret-print", SECRET_OVERDUE),
     (config.GUARD_MODE, "guard-secret-print", HOOK_OVERDUE),
@@ -252,10 +251,10 @@ HOOK_OVERDUE = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded i
 ])
 def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, hanging, reason):
     """Defect class: a stalled event, validation or guard leaving no decision, or one that names a wrong cause."""
-    seconds = (60, 0.5) if reason == SECRET_OVERDUE else (5 if "re-entry" in hanging else 1, 60)
+    seconds = (60, 0.5) if reason == SECRET_OVERDUE else (1, 60)
     entry = tmp_path / "entry.py"  # The real entry with shorter deadlines and one guard that never ends.
     entry.write_text(
-        "import os, runpy, sys, threading\n"
+        "import runpy, sys, threading\n"
         "from lu_machinery.agent_runtime import agy_hook_config as config, secret_print_hook\n"
         f"config.AGY_GUARD_SECONDS, secret_print_hook.DEFAULT_TIMEOUT = {seconds}\n"
         "real = runpy.run_module\n"
@@ -267,8 +266,6 @@ def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, ha
         "runpy.run_module = run\n"
         f"if {hanging!r} == 'validation':\n"
         "    config.load_hook_context = lambda cwd: threading.Event().wait(60)\n"
-        f"if 're-entry' in {hanging!r}:\n"
-        f"    config.worker_hook_environment = lambda: {{**os.environ, 'LU_PYTHON': {str(host_layout.python)!r}}}\n"
         "raise SystemExit(config.main(sys.argv[-2:]))\n")
     python = tmp_path / "python"
     python.write_text(f'#!/bin/bash\nexec {shlex.quote(str(host_layout.python))} -I {shlex.quote(str(entry))} "$@"\n')
@@ -281,7 +278,7 @@ def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, ha
     try:
         process.stdin.write(event)
         process.stdin.flush()
-        if "stdin" not in hanging:
+        if hanging != "stdin":
             process.stdin.close()
         assert process.wait(timeout=60) == 0
         assert json.loads(process.stdout.read()) == {"decision": "deny", "reason": reason}, process.stderr.read()
@@ -289,6 +286,20 @@ def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, ha
         process.kill()
         for stream in (process.stdin, process.stdout, process.stderr):
             stream.close()
+
+
+def test_agy_re_entry_leaves_the_admitted_release_its_own_limit(tmp_path):
+    """Defect class: an alarm that survives exec ending an older release's hook while its guard still runs."""
+    admitted = tmp_path / "python"
+    admitted.write_text(f"#!{sys.executable} -I\nimport signal\nprint(signal.getitimer(signal.ITIMER_REAL))\n")
+    admitted.chmod(0o700)
+    code = ("import os, sys; sys.path.insert(0, sys.argv[1])\n"
+            "from lu_machinery.agent_runtime import agy_hook_config as config\n"
+            "config.worker_hook_environment = lambda: {**os.environ, 'LU_PYTHON': sys.argv[2]}\n"
+            "config.run_native_hook(config.AGY_BASH_MODE)")
+    done = subprocess.run([sys.executable, "-c", code, str(Path(config.__file__).parents[2]), str(admitted)],
+                          capture_output=True, text=True, check=False, timeout=60)
+    assert done.stdout == "(0.0, 0.0)\n", done.stderr
 
 
 def test_an_inner_deadline_gives_the_enclosing_one_back():

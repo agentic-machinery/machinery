@@ -70,7 +70,7 @@ GUARD_MODE = "agy-secret-print"
 PRIMARY_GUARD_MODE = "agy-primary-write"
 # For one AGY event: host validation, reading the event and every guard that its entry runs.
 AGY_GUARD_SECONDS = GUARD_TIMEOUT_FLOOR - 1
-# AGY's own limit also counts the interpreter start, and its outcome is unknown, so it must come later.
+# AGY's own limit, whose outcome is unknown, also counts the interpreter start and a re-entry's second deadline.
 AGY_PROVIDER_SECONDS = 2 * GUARD_TIMEOUT_FLOOR
 # One process that runs both guards for a ``run_command`` event. The primary guard's own entry
 # then covers only the file tools.
@@ -231,9 +231,7 @@ def run_native_hook(mode: str) -> int:
     from lu_machinery.agent_runtime.secret_print_hook import end_agy_denied
 
     overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
-    # The re-entry on the admitted release keeps the running timer but not its handler.
-    remaining = signal.setitimer(signal.ITIMER_REAL, 0)[0] or AGY_GUARD_SECONDS
-    with deadline(remaining, lambda *_: end_agy_denied(overdue)):
+    with deadline(AGY_GUARD_SECONDS, lambda *_: end_agy_denied(overdue)):
         return _run_native_hook(mode)
 
 
@@ -245,6 +243,9 @@ def _run_native_hook(mode: str) -> int:
         if (pinned := worker_hook_environment()) is not None:
             # Re-enter once on the admitted release, including its policy and shell resources.
             python = pinned["LU_PYTHON"]
+            # A timer survives exec without its handler. The admitted release sets its own limit, and an
+            # alarm there could end its hook but not the guard that the hook started.
+            signal.setitimer(signal.ITIMER_REAL, 0)
             try:
                 # The dispatcher checked this absolute interpreter at admission. Its digest-bound
                 # projection is verified above. Only a registered mode varies in the isolated argv.
