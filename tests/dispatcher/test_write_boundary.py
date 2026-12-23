@@ -3034,7 +3034,7 @@ def test_read_only_worker_checks_a_built_page_at_both_widths_in_the_sandboxed_br
 
 def test_page_browser_verb_survives_a_name_the_worker_took(broker, tmp_path):
     """Defect class: what a worker leaves in its writable directory breaks the broker's own cleanup."""
-    (tmp_path / "devtools.sock").mkdir()
+    (tmp_path / f"{'a' * 32}.devtools").mkdir()
     broker.page_exchange = tmp_path
     reply = broker._page_browser(_start())
     assert (reply["returncode"], json.loads(reply["stdout"])["reason_code"]) == (1, "browser_sandbox_unavailable")
@@ -3074,10 +3074,43 @@ def test_page_browser_requests_that_outlive_their_caller_leave_a_retry_alone(bro
     late = broker._page_browser(_start("a", wait=-1))
     assert json.loads(late["stdout"])["reason_code"] == "browser_startup_timeout"
     broker._page_browser({"action": "stop", "browser": "a" * 32})
+    broker.caller, killed = socket.socketpair()
+    killed.shutdown(socket.SHUT_WR)
+    killed.close()
+    with broker.caller:
+        assert json.loads(broker._page_browser(_start("d"))["stdout"])["reason_code"] == "browser_startup_timeout"
+    broker.caller, waiting = socket.socketpair()
+    waiting.shutdown(socket.SHUT_WR)  # as broker_call does before it waits for the reply
     assert ended == [] and broker.page_browser.name == "b" * 32
     broker._page_browser(_start("c"))  # a new check of the same run takes over
     broker._page_browser({"action": "stop", "browser": "c" * 32})
     assert ended == ["b", "c"] and broker.page_browser is None
+    broker.caller.close()
+    waiting.close()
+
+
+def test_a_page_check_that_is_never_admitted_leaves_the_running_one_its_site(tmp_path, monkeypatch):
+    """Defect class: an overlapping check takes the socket of the running one, which then sees the wrong site or none."""
+    monkeypatch.chdir(tmp_path)  # short names, for the socket path limit
+    monkeypatch.setattr(write_boundary, "PAGE_BROWSER_INSIDE", Path("."))
+    monkeypatch.setenv(write_boundary.BROKER_ENV, "absent.sock")
+    with socket.create_server(("127.0.0.1", 0)) as site, socket.create_server(("127.0.0.1", 0)) as other:
+        site.settimeout(10)
+        other.settimeout(0.2)
+        running, late = (page_browser.PageBrowser("127.0.0.1", server.getsockname()[1]) for server in (site, other))
+        with monkeypatch.context() as admitted:
+            admitted.setattr(page_browser._BrokerBrowser, "start", lambda self, deadline: "/devtools/browser/x")
+            running.start(time.monotonic() + 30)
+        try:
+            with pytest.raises(page_browser.PageBrowserError):  # the broker does not answer this one
+                late.start(time.monotonic() + 30)
+            with socket.socket(socket.AF_UNIX) as browser:
+                browser.connect(str(next(tmp_path.glob(f"{running.name}*")).relative_to(tmp_path)))
+                site.accept()[0].close()
+            with pytest.raises(TimeoutError):
+                other.accept()
+        finally:
+            running.stop()
 
 
 def test_page_browser_start_ends_with_the_callers_time(tmp_path, monkeypatch):

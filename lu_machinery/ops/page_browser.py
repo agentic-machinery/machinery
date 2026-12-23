@@ -37,8 +37,9 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
 
 BROWSER_BIN_ENV = "LU_VERIFY_BROWSER_BIN"
-_SITE_SOCKET = "site.sock"
-_DEVTOOLS_SOCKET = "devtools.sock"
+# Suffixes of a start's own ID: checks of one worker share the directory, and none may take another's socket.
+_SITE_SOCKET = ".site"
+_DEVTOOLS_SOCKET = ".devtools"
 _INSIDE = "/run/page"  # not-a-parameter: a mount point inside the namespace
 _HOME_INSIDE = "/run/browser-home"  # not-a-parameter: a mount point inside the namespace
 _RELAY_INSIDE = "/run/page-relay.py"  # not-a-parameter: a mount point inside the namespace
@@ -189,7 +190,7 @@ class HostBrowser:
     returns once nothing of it runs.
     """
 
-    def __init__(self, exchange: Path, port: int, name: str = "") -> None:
+    def __init__(self, exchange: Path, port: int, name: str = "page") -> None:
         self.exchange, self.port, self.name = exchange, port, name
         self.devtools_port = next(own for own in _DEVTOOLS_PORTS if own != port)
         self.holder: subprocess.Popen[bytes] | None = None
@@ -244,11 +245,11 @@ class HostBrowser:
                 fonts.seek(0)
                 directory = os.open(self.exchange, os.O_RDONLY | os.O_DIRECTORY)
                 try:  # the descriptor path avoids the sockaddr_un length limit
-                    devtools.bind(f"/proc/self/fd/{directory}/{_DEVTOOLS_SOCKET}")
+                    devtools.bind(f"/proc/self/fd/{directory}/{self.name}{_DEVTOOLS_SOCKET}")
                 finally:
                     os.close(directory)
                 devtools.listen(16)
-                site = f"unix:{_INSIDE}/{_SITE_SOCKET}"
+                site = f"unix:{_INSIDE}/{self.name}{_SITE_SOCKET}"
                 self.holder = _relay(
                     [f"tcp:{_SITE_HOSTS}:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:{_LOOPBACK}:{self.devtools_port}"],
                     [*argv, "--ro-bind-data", str(fonts.fileno()), "/etc/fonts/fonts.conf",  # not-a-parameter: fontconfig's own path
@@ -309,7 +310,7 @@ class HostBrowser:
             init, holder, browser = self.init, self.holder, self.browser
             self.init = self.holder = self.browser = None
             with contextlib.suppress(OSError):  # a read-only worker may have put a directory there
-                (self.exchange / _DEVTOOLS_SOCKET).unlink()
+                (self.exchange / (self.name + _DEVTOOLS_SOCKET)).unlink()
             with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
                 steps.callback(_end, browser, _STOP_GRACE_S)
                 steps.callback(_end, holder, _STOP_GRACE_S)
@@ -322,8 +323,8 @@ class HostBrowser:
 class _BrokerBrowser:
     """The same browser for a read-only worker: its launcher's broker owns it outside the worker's sandbox."""
 
-    def __init__(self, port: int) -> None:
-        self.port, self.name, self.stop_wait = port, uuid.uuid4().hex, _STOP_GRACE_S
+    def __init__(self, port: int, name: str) -> None:
+        self.port, self.name, self.stop_wait = port, name, _STOP_GRACE_S
 
     def _call(self, payload: dict[str, object], timeout: float) -> dict[str, str]:
         from lu_machinery.dispatcher.write_boundary import broker_call
@@ -358,7 +359,7 @@ class PageBrowser:
 
     def __init__(self, host: str, port: int) -> None:
         self.site = f"tcp:{host}:{port}"
-        self.port = port
+        self.port, self.name = port, uuid.uuid4().hex
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
         self._relay: subprocess.Popen[bytes] | None = None
         self._host: HostBrowser | _BrokerBrowser | None = None
@@ -372,10 +373,12 @@ class PageBrowser:
                 self._scratch = tempfile.TemporaryDirectory(dir="/tmp", prefix="lu_vp_")  # not-a-parameter: short, for the socket path limit
             exchange = PAGE_BROWSER_INSIDE if self._scratch is None else Path(self._scratch.name)
             self._relay = _relay(
-                [f"unix:{exchange / _SITE_SOCKET}={self.site}", f"tcp:{_LOOPBACK}:0=unix:{exchange / _DEVTOOLS_SOCKET}"],
+                [f"unix:{exchange / self.name}{_SITE_SOCKET}={self.site}",
+                 f"tcp:{_LOOPBACK}:0=unix:{exchange / self.name}{_DEVTOOLS_SOCKET}"],
                 [], str(machinery_path("ops/page_relay.py")))
             port = _ports(self._relay, deadline, "the page relay did not start")[1]
-            self._host = _BrokerBrowser(self.port) if self._scratch is None else HostBrowser(exchange, self.port)
+            self._host = (_BrokerBrowser(self.port, self.name) if self._scratch is None
+                          else HostBrowser(exchange, self.port, self.name))
             return f"ws://{_LOOPBACK}:{port}{self._host.start(deadline)}"
         except OSError as exc:
             self.stop()

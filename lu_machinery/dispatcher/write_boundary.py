@@ -1425,6 +1425,17 @@ def _final_delivery(record: dict, task_id: str, nonce: str) -> tuple[str, str] |
     return recipient, f"dispatch-final:{task_id}:{nonce}"
 
 
+def _hung_up(connection) -> bool:
+    """Whether the other end closed the connection. A caller that waits for its reply has only ended its request."""
+    import select
+
+    if connection is None:
+        return False
+    poll = select.poll()
+    poll.register(connection, 0)
+    return bool(poll.poll(0))
+
+
 class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
@@ -1434,6 +1445,7 @@ class _Broker:
     slots_verify_only: bool = False
     page_browser: HostBrowser | None = None
     page_exchange: Path | None = None  # set by a launcher that binds it at PAGE_BROWSER_INSIDE
+    caller: Any = None  # the connection of the request that runs now, one at a time
 
     def __init__(self, boundary: _Boundary | None, path: Path, *, final_delivery: tuple[str, str] | None = None,
                  deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None,
@@ -1588,6 +1600,7 @@ class _Broker:
                 with self.serial:
                     if self.closed:
                         raise _BrokerRefusal("the read-only boundary is closing")
+                    self.caller = connection
                     if self.agy_review:
                         reply = self._review(verb, payload)
                     else:
@@ -1620,8 +1633,8 @@ class _Broker:
 
         The caller names only its request, the port of its own site and when to give up. The browser has its own
         namespaces and an empty home: it reaches this run's exchange directory and the system files every review
-        sandbox shows. A request can wait here longer than its caller did, so an expired start touches nothing and a
-        stop ends only the browser it names.
+        sandbox shows. A request can wait here longer than its caller did, so a start that expired or whose caller is
+        gone touches nothing, and a stop ends only the browser it names.
         """
         name, port, deadline = payload.get("browser"), payload.get("port"), payload.get("deadline")
         stop = payload == {"action": "stop", "browser": name}
@@ -1633,7 +1646,7 @@ class _Broker:
         current = self.page_browser
         if stop and (current is None or current.name != name):
             return {"returncode": 0, "stdout": "{}", "stderr": ""}
-        if start and time.monotonic() >= payload["deadline"]:
+        if start and (time.monotonic() >= payload["deadline"] or _hung_up(self.caller)):
             late = {"reason_code": "browser_startup_timeout", "detail": "the request waited longer than its caller"}
             return {"returncode": 1, "stdout": json.dumps(late), "stderr": "browser_startup_timeout\n"}
         if current is not None:
