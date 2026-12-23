@@ -68,8 +68,15 @@ def test_other_remotes_are_refused(remote: str) -> None:
         run.public_head(remote, "main")
 
 
-def test_unpushed_branch_is_refused(fake_git) -> None:
-    fake_git("", 0)
+def test_only_the_exact_branch_counts(fake_git) -> None:
+    """Defect class: the commit of a longer branch name that ends the same way is tested and reported."""
+    fake_git(f"{'b' * 40}\\trefs/heads/old/refs/heads/topic\\n{COMMIT}\\trefs/heads/topic\\n", 0)
+    assert run.public_head("https://github.com/owner/repo", "topic") == ("owner/repo", COMMIT)
+
+
+@pytest.mark.parametrize("answer", ["", f"{COMMIT}\\trefs/heads/old/refs/heads/topic\\n"])
+def test_unpushed_branch_is_refused(fake_git, answer: str) -> None:
+    fake_git(answer, 0)
     with pytest.raises(run.CloudRunError, match="push it first"):
         run.public_head("https://github.com/owner/repo", "topic")
 
@@ -80,6 +87,7 @@ def test_result_is_joined_across_log_pages_and_failures_reach_the_file(
     """Defect class: a failing shard is reported as passed, or its failures are lost."""
     pages = iter([{}, {"session_x": _log(RESULT, only=slice(0, 2))}, {"session_x": _log(RESULT, only=slice(2, None))}])
     monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
+    monkeypatch.setattr(run, "managed_policy", lambda env: None)
     monkeypatch.setattr(run, "start_session", lambda prompt, name, cwd: "session_x")
     monkeypatch.setattr(run, "read_logs", lambda sessions: next(pages))
     monkeypatch.setattr(run, "POLL_S", 0)
@@ -106,6 +114,13 @@ def test_damaged_result_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     logs = {"good": _log(RESULT), "bad": "[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS part 1/1 AAAA"}
     results = run.collect(["good", "bad"], deadline=time.monotonic() + 60, read=lambda sessions: logs)
     assert results["good"] == RESULT and "cannot be read" in results["bad"]["error"]
+
+
+def test_wait_ends_at_the_time_limit() -> None:
+    """Defect class: a full minute's sleep carries the run past the limit it was given."""
+    began = time.monotonic()
+    assert "time limit" in run.collect(["s"], deadline=began + 0.1, read=lambda sessions: {})["s"]["error"]
+    assert time.monotonic() - began < 10
 
 
 def test_time_limit_is_not_a_pass() -> None:
@@ -137,10 +152,12 @@ def test_only_the_default_login_folder_is_dropped(tmp_path: Path, monkeypatch: p
 
 
 def test_local_files_are_never_uploaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: the CLI sends the local repository, with unpublished work, when it cannot clone from GitHub."""
+    """Defect class: the CLI sends the local repository, with unpublished work, when it cannot clone from GitHub.
+
+    Its settings files replace inherited variables, so the switch must also be on the command line."""
     tool = tmp_path / "bin" / "claude"
     tool.parent.mkdir()
-    tool.write_text(f"#!/bin/sh\nenv > {tmp_path}/seen\necho https://claude.ai/code/session_1\n")
+    tool.write_text(f"#!/bin/sh\n{{ env; echo \"$@\"; }} > {tmp_path}/seen\necho https://claude.ai/code/session_1\n")
     tool.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
     monkeypatch.setenv("CCR_FORCE_BUNDLE", "1")
@@ -148,7 +165,20 @@ def test_local_files_are_never_uploaded(tmp_path: Path, monkeypatch: pytest.Monk
     run.start_session("prompt", "name", cwd=tmp_path)
     seen = (tmp_path / "seen").read_text().splitlines()
     assert {"CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1", "DISABLE_GROWTHBOOK=1"} <= set(seen)
-    assert not any(line.startswith("CCR_FORCE_BUNDLE") for line in seen)
+    assert "CCR_FORCE_BUNDLE=" in seen
+    assert json.loads(seen[-1].partition("--settings ")[2]) == {"env": {
+        "CLAUDE_CODE_DISABLE_FEATURE_FLAGS": "1", "DISABLE_GROWTHBOOK": "1", "CCR_FORCE_BUNDLE": ""}}
+
+
+def test_managed_settings_refuse_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: a policy that outranks the command line switches the upload on again."""
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
+    monkeypatch.setattr(run, "managed_policy", lambda env: "managed policy is present")
+    monkeypatch.setattr(run, "start_session", lambda prompt, name, cwd: pytest.fail("a session was started"))
+    assert run.main(["--branch", "topic", "--out", str(tmp_path / "result.json")]) == 2
+    assert "managed policy is present" in capsys.readouterr().err
 
 
 def test_a_session_sees_no_path_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,6 +206,7 @@ def test_shards_that_started_are_reported_when_another_did_not(
     passed = {**RESULT, "exit": 0, "failures": [], "counts": {"passed": 2}}
     monkeypatch.setattr(run, "FULL_SUITE_SHARDS", 3)
     monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
+    monkeypatch.setattr(run, "managed_policy", lambda env: None)
     monkeypatch.setattr(run, "start_session", start)
     monkeypatch.setattr(run, "read_logs", lambda sessions: {
         session: _log({**passed, "shard": int(session[-1])}) for session in sessions})
@@ -218,11 +249,15 @@ def test_script_refuses_an_inexact_target(arguments: tuple[str, ...]) -> None:
     ('<testcase classname="tests.test_a.PlainName" name="test_b"/>', 0),
     ('<testcase classname="tests.test_a" name="test_b"><skipped message="no tool"/></testcase>', 1),
     ('<testcase classname="tests.test_c" name="test_b"/>', 1),
+    ('<testcase classname="tests.test_a.test_d" name="test_b"/>', 1),  # tests/test_a/test_d.py, not this file
 ])
 def test_file_without_a_passing_test_fails_the_run(tmp_path: Path, case: str, code: int) -> None:
     """Defect class: a file whose tests all skipped, or never ran, is reported as passed because pytest exits 0."""
     writer = machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8").split("result.json\" <<'PY'\n")[1].split("\nPY\n")[0]
     (tmp_path / "files").write_text("tests/test_a.py\n")
+    for name in ("test_a.py", "test_c.py", "test_a/test_d.py"):
+        (tmp_path / "tests" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "tests" / name).touch()
     (tmp_path / "junit.xml").write_text(f"<testsuites><testsuite>{case}</testsuite></testsuites>")
     (tmp_path / "psql").write_text("#!/bin/sh\n")
     (tmp_path / "psql").chmod(0o755)

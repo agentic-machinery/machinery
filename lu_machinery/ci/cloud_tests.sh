@@ -187,10 +187,12 @@ results = parse_junit([pathlib.Path(junit)])
 files = pathlib.Path(files).read_text().splitlines()
 bad = [(r.node_id, r.outcome, r.message) for r in results if r.outcome in ("failed", "error")]
 # As tests.yml: a file without a passing test, or a skipped Postgres test, fails the run.
-# parse_junit reads a class whose name does not start with "Test" as one more folder of the path.
-passed = [r.node_id.split("::")[0] for r in results if r.outcome == "passed"]
-silent = [(path, "error", "no test of this file passed") for path in files
-          if not any(name == path or name.startswith(path.removesuffix(".py") + "/") for name in passed)]
+# parse_junit reads a class whose name does not start with "Test" as one more folder of the path, so a name that is
+# no file belongs to the file above it.
+names = {r.node_id.split("::")[0] for r in results if r.outcome == "passed"}
+passed = {next((file for file in (name, *(f"{folder}.py" for folder in pathlib.Path(name).parents))
+                if pathlib.Path(file).is_file()), name) for name in names}
+silent = [(path, "error", "no test of this file passed") for path in files if path not in passed]
 skips = pg_skip_guard.check(results, pg_skip_guard.postgres_test_files(pathlib.Path.cwd()))[0]
 bad = [*silent, *(("Postgres tests", "error", problem) for problem in skips), *bad]
 tools = [["git", "--version"], [bwrap, "--version"], ["psql", "--version"], [sys.executable, "--version"]]

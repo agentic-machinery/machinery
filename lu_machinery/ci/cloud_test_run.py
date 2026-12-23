@@ -33,9 +33,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from lu_machinery.common import json_depth
+from lu_machinery.dispatcher.providers.claude import managed_policy
 
 MODEL = "haiku"  # the CLI's name for its smallest model, which only repeats one command
 FULL_SUITE_SHARDS = 8  # each then takes about ten minutes, of which two are setup
+# Without these the CLI sends a copy of the local repository, unpublished work included, when the Claude GitHub App
+# cannot read it. The upload depends on feature flags; the second name is the one older CLI versions read.
+NO_UPLOAD = {"CLAUDE_CODE_DISABLE_FEATURE_FLAGS": "1", "DISABLE_GROWTHBOOK": "1", "CCR_FORCE_BUNDLE": ""}
 START_TIMEOUT_S = 90  # not-a-parameter: a session starts in about four seconds
 READ_TIMEOUT_S = 120  # not-a-parameter: a log is read in about three seconds
 POLL_S = 60  # not-a-parameter: small against a run of ten minutes
@@ -69,9 +73,11 @@ def public_head(remote: str, branch: str) -> tuple[str, str]:
         )
     if done.returncode:
         raise CloudRunError(f"{match[1]} cannot be read without credentials: only public repositories run in the cloud")
-    if not done.stdout.strip():
+    # ls-remote also lists longer names that end the same way.
+    commits = [commit for commit, name in map(str.split, done.stdout.splitlines()) if name == f"refs/heads/{branch}"]
+    if not commits:
         raise CloudRunError(f"branch {branch} is not on GitHub: push it first (a push without a pull request starts no CI)")
-    return match[1], done.stdout.split()[0]
+    return match[1], commits[0]
 
 
 def manifest_paths(paths: Sequence[str], *, root: Path) -> list[str]:
@@ -105,22 +111,16 @@ def cli_environment(environ: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
-def cloud_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """``cli_environment`` with the upload of local files switched off. Without it, the CLI sends a copy of the local
-    repository, unpublished work included, when the Claude GitHub App cannot read it. The upload depends on feature
-    flags; the second name is the one older CLI versions read."""
-    env = cli_environment(environ) | {"CLAUDE_CODE_DISABLE_FEATURE_FLAGS": "1", "DISABLE_GROWTHBOOK": "1"}
-    env.pop("CCR_FORCE_BUNDLE", None)
-    return env
-
-
 def start_session(prompt: str, name: str, *, cwd: Path) -> str:
-    """Start one cloud session and return its ID. ``claude --cloud`` works only on a terminal, so give it one."""
+    """Start one cloud session and return its ID. ``claude --cloud`` works only on a terminal, so give it one.
+
+    ``--settings`` carries NO_UPLOAD as well, because the settings files replace inherited variables. Only managed
+    settings rank higher, and ``main`` refuses to start where there are any."""
     controller, terminal = pty.openpty()
     termios.tcsetwinsize(terminal, (50, 200))
     process = subprocess.Popen(
-        ["claude", "--cloud", prompt, "--model", MODEL, "--name", name],
-        cwd=cwd, env=cloud_environment(os.environ), stdin=terminal, stdout=terminal, stderr=terminal, start_new_session=True,
+        ["claude", "--cloud", prompt, "--model", MODEL, "--name", name, "--settings", json.dumps({"env": NO_UPLOAD})],
+        cwd=cwd, env=cli_environment(os.environ) | NO_UPLOAD, stdin=terminal, stdout=terminal, stderr=terminal, start_new_session=True,
     )
     os.close(terminal)
     output, deadline = b"", time.monotonic() + START_TIMEOUT_S
@@ -184,7 +184,8 @@ def join_parts(parts: Mapping[int, str], total: int) -> dict | None:
 
 
 def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict]:
-    """Wait for every session's result; a session without one by the deadline, or that stopped early, gets an error."""
+    """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
+    read starts at the deadline."""
     parts: dict[str, dict[int, str]] = {session: {} for session in sessions}
     totals = dict.fromkeys(sessions, 0)
     results: dict[str, dict] = {}
@@ -192,7 +193,7 @@ def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict
         if time.monotonic() >= deadline:
             results |= {session: {"error": "no result before the time limit"} for session in waiting}
             break
-        time.sleep(POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+        time.sleep(max(0, min(POLL_S, deadline - time.monotonic())))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         try:
             logs = read(waiting)
         except (subprocess.TimeoutExpired, ValueError, RecursionError) as exc:
@@ -223,7 +224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("paths", nargs="*", help="test files or folders (default: the full suite)")
     parser.add_argument("--branch", help="a pushed branch (default: the current one)")
     parser.add_argument("--out", type=Path, required=True, help="result file (JSON)")
-    parser.add_argument("--timeout-minutes", type=int, default=60)  # not-a-parameter: the full suite took at most 21
+    parser.add_argument("--timeout-minutes", type=int, default=60, help="when to read the logs for the last time")  # not-a-parameter: the full suite took at most 21
     args = parser.parse_args(argv)
 
     def git(*command: str) -> str:
@@ -237,6 +238,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         paths = manifest_paths(args.paths, root=root)
         branch = args.branch or git("branch", "--show-current")
         repository, commit = public_head(git("remote", "get-url", "origin"), branch)
+        if policy := managed_policy(cli_environment(os.environ)):
+            raise CloudRunError(f"cannot rule out an upload of local files: {policy}")
         shards = 1 if paths else FULL_SUITE_SHARDS
 
         def start(shard: int) -> dict:
