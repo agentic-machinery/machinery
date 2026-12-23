@@ -240,7 +240,10 @@ def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch
         captured = capsys.readouterr()
         return {"returncode": code, "stdout": captured.out, "stderr": captured.err}
 
+    no_queue = []
+
     def admit(args, _submission=None):
+        no_queue.append(args.no_queue)
         linkage = cli._parent_linkage(CHILD)
         assert (linkage["parent_task_id"], linkage["parent_run_nonce"]) == (TASK, NONCE)
         assert args.repo == "machinery" and args.pr == 17 and args.pinned_head == HEAD and args.branch == BRANCH
@@ -260,6 +263,7 @@ def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch
     assert cli.main([*command, str(author.brief.parent.parent / author.brief.name)]) == 2
     assert "relay_review_brief_outside_artifacts" in capsys.readouterr().err
     assert cli.main([*command, str(author.brief), "--no-queue"]) == 0  # the relay refused the flag (#2996)
+    assert no_queue == [True]  # and then dropped it, so main would have queued the review (#3325)
     assert capsys.readouterr().out.splitlines() == [CHILD, CHILD_NONCE]
     assert cli.main(["wait", CHILD, "--run-nonce", CHILD_NONCE, "--reply"]) == 0
     result = json.loads(capsys.readouterr().out)

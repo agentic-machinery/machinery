@@ -1856,6 +1856,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
+        if submission is not None:
+            with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
+                submission.check_writer()
         # A queued start (never a turn) keeps the run nonce its submitter was given.
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
                 else submission.publishing(str(gate_fields["server"])))
@@ -2201,6 +2204,9 @@ def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     if hasattr(args, "job_kind"):
         fields["job_kind"] = args.job_kind
         allowed.add("job_kind")
+    if getattr(args, "no_queue", False):  # absent unless given
+        fields["no_queue"] = True
+        allowed.add("no_queue")
     defaults = vars(build_parser().parse_args(["dispatch", "--agent", args.agent, "--model", args.model]))
     if (args.mode != "read-only" or not args.require_review_verdict or args.worktree not in (None, "")
             or args.review_mode not in (None, "cross_family") or not all((args.pr, args.repo, args.branch, args.pinned_head))
@@ -2271,6 +2277,8 @@ _MODEL_PAUSE_CODES = frozenset({
 _EXACT_VALUE_ERROR_CODES = frozenset({
     "REVIEW_BUDGET_EXHAUSTED",
     "UKRAINIAN_REVIEW_SEAT_REFUSED",
+    "start_already_queued",
+    "task_id_queued",
 })
 _HOLD_WAIT_RE = re.compile(r"\bfor ([0-9]+(?:\.[0-9]+)?)s more\b")
 _CADENCE_RETRY_RE = re.compile(r"\(retry in ([0-9]+(?:\.[0-9]+)?)s\)")
@@ -2433,11 +2441,11 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
 
 def main(
     argv=None, *, initialize_process: bool = False, refusal_out: list[DispatchRefusal] | None = None,
-    may_wait: bool = False,
+    writer_run: str | None = None,
 ) -> int:
     """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``).
 
-    ``may_wait``: an in-process caller (``refusal_out``) that can follow a queued start lets it wait for capacity.
+    ``writer_run``: the relay names the run of the writer that asked for this review, which may wait for capacity.
     """
     parser = build_parser()
     words = sys.argv[1:] if argv is None else list(argv)
@@ -2508,9 +2516,8 @@ def main(
             return _status_or_fail(args)
         if args.command == "dispatch":
             own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)
-            if turn_nonce or own_review:
-                vars(args).pop("no_queue", None)  # the host never queues a relayed start, so no relay carries the flag
             if turn_nonce:
+                vars(args).pop("no_queue", None)  # the host never queues a turn's relayed start: nothing to opt out of
                 return peer_relay.turn_dispatch(args, agy_broker)
             if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
@@ -2521,7 +2528,8 @@ def main(
             # Before admission: every later reader of the AGY binding gets this process's absolute path.
             pin_accounts_override(os.environ)
             # Any other in-process caller gets the refusal at once and retries by its own rules.
-            submission = queue.submission(words) if (refusal_out is None or may_wait) and initialize_process else None
+            submission = (queue.submission(words, writer_run)
+                          if (refusal_out is None or writer_run is not None) and initialize_process else None)
             return _dispatch(args) if submission is None else _dispatch(args, submission)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))

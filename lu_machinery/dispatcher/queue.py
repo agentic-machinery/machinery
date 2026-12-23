@@ -71,7 +71,7 @@ _SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_me
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
 _ID_SPENT = "task id already exists; choose a new task id"
-_ID_TAKEN = "task id already queued for another job; choose a new task id"
+_ID_TAKEN = "task_id_queued: task id already queued for another job; choose a new task id"
 
 Ticket = dict[str, Any]
 
@@ -180,7 +180,7 @@ def view(ticket: Ticket) -> dict[str, Any]:
         **{name: ticket[name] for name in ("task_id", "run_nonce", "agent", "model", "mode", "repo", "server", "submitter",
                                            "brief_sha256", "queued_at", "limits", "tries", "cancelling")},
         "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
-        "position": len(_ahead(ticket, ticket["servers"])) + 1,
+        "position": len(_ahead(ticket, ticket["servers"])) + 1, "writer_run": ticket.get("writer_run"),
     }
 
 
@@ -221,7 +221,7 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
         **emit.mint_trace(), "schema_version": 2, "requested_task_id": ticket["task_id"], "status": status,
         "requested_at": ticket["queued_at"], "started_at": when, "finished_at": when, "duration_s": 0, "pid": None,
         "provider_pgid": None, "usage": None, "error": error,
-        "admission_queue": {name: ticket[name] for name in ("queued_at", "limits", "tries", "submitter")},
+        "admission_queue": {name: ticket.get(name) for name in ("queued_at", "limits", "tries", "writer_run")},
     }
     if status == "failed":
         bucket = StartRefusal(ticket["never_started_reason"])
@@ -334,18 +334,19 @@ def enabled() -> bool:
     return bool(limits_section(None)["queue_starts"])
 
 
-def submission(argv: Sequence[str]) -> Submission | None:
+def submission(argv: Sequence[str], writer_run: str | None = None) -> Submission | None:
     """The queue's part in one dispatch command, or None when nothing can wait and nothing does."""
     if TICKET_ENV in os.environ or enabled() or (directory().is_dir() and tickets()):
-        return Submission(argv)
+        return Submission(argv, writer_run)
     return None
 
 
 class Submission:
     """One dispatch command as the queue sees it: a new start, or a waiting process's next try (``ticket`` set)."""
 
-    def __init__(self, argv: Sequence[str]) -> None:
+    def __init__(self, argv: Sequence[str], writer_run: str | None = None) -> None:
         self.argv = list(argv)
+        self.writer_run = writer_run  # the run of the writer whose review the relay asks for
         self.request: Ticket | None = None  # None: this dispatch never waits
         self.brief = b""
         self.at_once = False  # refused instead of queued
@@ -377,14 +378,17 @@ class Submission:
         route = {"agent": agent, "model": args.model, "mode": args.mode, "repo": repo, "pr": args.pr, "branch": args.branch,
                  "pinned_head": (args.pinned_head or "").lower() or None}
         named = {**route, "model": model_id(args.model) or args.model}  # an alias is the model it runs
-        key = store.digest(json.dumps([brief_sha256, named], sort_keys=True).encode())
+        # A writer can follow only the review its own run asked for, so it never joins another one.
+        job = [brief_sha256, named] if self.writer_run is None else [brief_sha256, named, self.writer_run]
+        key = store.digest(json.dumps(job, sort_keys=True).encode())
         server = getattr(args, "server", None)  # absent unless given
         self.request = self.ticket or {
             **route, "file": f"{key}.json", "task_id": task_id, "brief_sha256": brief_sha256,
             "server": server, "servers": [server or placement.MAIN],
             "write": args.mode in dispatch_admission.WRITE_CAPABLE_MODES,
             "review": dispatch_admission.is_read_only_review(vars(args)),
-            "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "queued_at": None, "tries": 0,
+            "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "writer_run": self.writer_run,
+            "queued_at": None, "tries": 0,
             "cancelling": False, "waits_for": [], "unfit": {},
             "refusal_reason": None, "never_started_reason": str(StartRefusal.CAPACITY),
         }
@@ -436,6 +440,13 @@ class Submission:
                                           record_shadow=False)
             if not now.admitted:
                 host_admission.report(now)
+
+    def check_writer(self) -> None:
+        """Last before a start: a review that waited starts only while the writer that asked for it still may ask."""
+        if self.ticket is not None and self.ticket.get("writer_run") is not None:
+            from lu_machinery.fleet_comms import peer_relay
+
+            peer_relay.check_queued_writer(self.ticket)
 
     @property
     def skips_early_checks(self) -> bool:
