@@ -67,7 +67,7 @@ def _refusal(*limits, reason=FULL):
 
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
-            decision=None, meanwhile=None, early=None):
+            decision=None, confirmed=None, head="a", meanwhile=None, early=None):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -80,16 +80,15 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
             submission.arrive(args, "codex", decision)
             if early:  # before dispatch frees the id
                 early()
-            submission.confirmed(decision)
+            submission.confirmed(confirmed or decision, head)
             if (ended := store.read(task_id, missing_ok=True)) is not None:
                 queue.retire(ended)  # as dispatch does for an id whose last run never started
             if meanwhile is not None:
                 meanwhile()
-            with submission.publishing("main" if decision is None else decision.server):
-                if refusal is None:
-                    _hold(task_id, submission.run_nonce or "own")
-            if refusal is not None:
+            if refusal is not None:  # as the full check does, before anything is published
                 raise refusal
+            with submission.publishing("main" if decision is None else decision.server):
+                _hold(task_id, submission.run_nonce or "own")
     except queue.Queued as queued:
         return queued
     return submission
@@ -555,7 +554,7 @@ def test_a_reader_waits_behind_an_older_writer_only_for_what_both_need(waiting):
     writer = _submit("writer", brief=b"1", refusal=_refusal("write_workers", "load")).ticket
     assert _submit("reader", brief=b"2", mode="read-only").ticket["limits"] == ["queue_order"]
     queue.cancel("reader")
-    queue._save({**writer, "limits": ["write_workers"]})
+    queue._save({**writer, "waits_for": ["write_workers"]})
     assert isinstance(_submit("other-reader", brief=b"3", mode="read-only"), queue.Submission)
 
 
@@ -611,13 +610,65 @@ def test_only_a_start_that_can_still_take_the_capacity_holds_others_back(waiting
 @pytest.mark.parametrize("other", ["subscription", "release_hold"])
 def test_a_start_that_freed_capacity_would_not_start_holds_nobody_back(waiting, monkeypatch, other):
     """Defect class (F20): capacity stays unused, because the first in line also waits for something else."""
+    paused = _refusal("release_pause", reason=store.RefusalReason.RELEASE_PAUSED)
     ticket = _submit("both", brief=b"1", refusal=_refusal("worker_memory_pool", other)).ticket
     assert isinstance(_submit("fits", brief=b"2"), queue.Submission)
-    if other == "subscription":  # a try that ends at the early checks did not read it again
-        assert _retry(monkeypatch, ticket, early=_full).ticket and queue._held(ticket)["limits"] == ["load", "subscription"]
-        assert isinstance(_submit("fits-too", brief=b"3"), queue.Submission)
+    # Tries that end before the subscription is read again: at the early checks, at a release pause, and both.
+    for name, again in (("a", {"early": _full}), ("b", {"refusal": paused}), ("c", {"early": _full})):
+        assert _retry(monkeypatch, ticket, **again).again
+        assert isinstance(_submit(name, brief=name.encode()), queue.Submission)
     _retry(monkeypatch, ticket, _refusal("load"))  # only the host is full now
+    _retry(monkeypatch, ticket, paused)  # which a pause does not change
     assert _submit("behind", brief=b"4").ticket["limits"] == ["queue_order"]
+
+
+def test_a_start_that_only_its_place_stops_no_longer_waits_for_a_subscription(waiting, monkeypatch):
+    """Defect class (F20): the full check admits a start, an old subscription limit stays, and later ones pass it."""
+    ticket = _submit("job", brief=b"1", refusal=_refusal("load", "subscription")).ticket
+    review = ("--review-profile", "code")
+    assert _retry(monkeypatch, ticket, meanwhile=lambda: _submit(
+        "review", *review, brief=b"2", mode="read-only", refusal=_refusal())).again
+    queue.cancel("review")
+    assert _submit("behind", brief=b"3").ticket["limits"] == ["queue_order"]
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_a_try_that_ends_at_the_order_check_keeps_what_the_start_waits_for(waiting, monkeypatch, published):
+    """Defect class (F21): a writer waits for memory, its try ends behind another writer, and a later reader takes it."""
+    def another_writer_queues_first():
+        _submit("slot", brief=b"1", refusal=_refusal("write_workers"))
+        raise _refusal("worker_memory_pool")
+
+    def a_review_queues():  # after the full check
+        _submit("review", "--review-profile", "code", brief=b"4", mode="read-only", refusal=_refusal())
+
+    memory = _submit("memory", brief=b"2", early=another_writer_queues_first).ticket
+    if published:
+        queue.cancel("slot")
+    assert _retry(monkeypatch, memory, meanwhile=a_review_queues if published else None).again
+    assert queue._held(memory)["limits"] == ["queue_order"]
+    queue.cancel("review" if published else "slot")
+    assert _submit("reader", brief=b"3", mode="read-only").ticket["limits"] == ["queue_order"]
+
+
+def test_a_peer_that_refused_the_commit_is_not_held_until_it_accepts_one(waiting, monkeypatch):
+    """Defect class (F19): a try that finds the peer too full for this start forgets the refusal, and the peer idles."""
+    def after(server="main", full=("peer",), code=None, head="a"):
+        to_main = placement.Decision("main", "main fallback", {"main": 0.0}, {"peer": code})
+        _retry(monkeypatch, ticket, _refusal(), decision=_placed(server, *full), confirmed=code and to_main, head=head)
+        return queue._held(ticket)["servers"]
+
+    ticket = _submit("big", refusal=_refusal(), decision=_placed("main", "peer")).ticket
+    assert ticket["servers"] == ["main", "peer"]
+    assert after("peer", (), "placed_site_deps_invalid") == ["main"]
+    assert after() == after() == ["main"]  # too full for this start, so nobody asks the peer again
+    assert after("peer", (), "can_run_unknown") == after() == ["main"]  # no answer takes nothing back
+    small = _submit("small", "--server", "peer", brief=b"small", decision=_placed("peer"))
+    assert isinstance(small, queue.Submission)
+    assert after("peer", ()) == after() == ["main", "peer"]  # it accepted the commit
+    assert after("peer", (), "commit_unreadable") == ["main"]
+    assert after(head="b") == ["main", "peer"]  # another commit
+    assert after("peer", (), "can_run_timeout", head="b") == ["main"] and after(head="b") == ["main", "peer"]
 
 
 def test_a_job_waits_only_behind_those_that_can_use_the_same_server(waiting, monkeypatch):
@@ -659,6 +710,11 @@ def test_a_waiting_reader_looks_at_the_host_before_its_costly_checks(waiting, mo
     full = adm.AdmissionDecision("read-only", False, failures=(adm.LimitFailure("load", "full"),))
     monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: full)
     assert _retry(monkeypatch, ticket, mode="read-only", meanwhile=lambda: pytest.fail("went on")).again
+    # Unless it also waits for a subscription, which only the full check reads (F20).
+    queue._save({**ticket, "waits_for": ["load", "subscription"]})
+    assert isinstance(_retry(monkeypatch, ticket, mode="read-only"), queue.Submission)
+    store.record_path("job").unlink()
+    queue._save(ticket)
     monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: SimpleNamespace(admitted=True))
     assert isinstance(_retry(monkeypatch, ticket, mode="read-only"), queue.Submission)
 

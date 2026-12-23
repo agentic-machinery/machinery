@@ -547,7 +547,16 @@ def test_a_waiting_start_does_not_hold_a_peer_that_refused_its_commit(world, mon
     world.hands.cannot_run = "placed_site_deps_invalid"
     code, output = world.dispatch(task="waits", initialize_process=True)
     assert code == 0 and "queued at position 1 (limit hit: host_memory)" in output.err, output.err
-    assert [ticket["servers"] for ticket in queue.tickets()] == [["main"]]
+    [ticket] = queue.tickets()
+    assert ticket["servers"] == ["main"]
+    with monkeypatch.context() as again:  # its next try finds the peer full, so nobody asks it again
+        hello = world.hands.hello()
+        again.setattr(world.hands, "hello", lambda: {**hello, "available_memory_bytes": 5 * 1024**3})
+        again.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+        again.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"Review this public checkout.")))
+        assert world.dispatch(task="waits", initialize_process=True)[0] == os.EX_TEMPFAIL
+    [ticket] = queue.tickets()
+    assert (ticket["servers"], ticket["tries"]) == (["main"], 1)
     world.hands.cannot_run = None
     code, output = world.dispatch("--server", PEER, "--prompt", "Another job.", task="on-peer", initialize_process=True)
     assert code == 0 and store.read("on-peer")["server"] == PEER, output.err
