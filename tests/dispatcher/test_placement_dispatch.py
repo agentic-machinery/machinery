@@ -158,6 +158,10 @@ class Hands(placement.InProcessHands):
         self.asked = []
         self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
         self.commits = True  # whether that write run ends with commits of its own to bundle
+        self.exit_status = 0
+        self.hangs = False  # the write run's provider wrote its files and keeps running until it is stopped
+        self.peer = None
+        self.deletes = False  # whether a release also runs the peer's own, which deletes its run directory
 
     def hello(self):
         self.hello_calls += 1
@@ -193,6 +197,23 @@ class Hands(placement.InProcessHands):
         self.ready.set()
         return result
 
+    def get(self, h, n, name, offset, limit, *, timeout):
+        """Artifact files come from the peer's own code and run directory, as every real copy reads them."""
+        try:
+            return super().get(h, n, name, offset, limit, timeout=timeout)
+        except placement.HandsRefused as exc:
+            if exc.code != "not_listed" or not name.startswith("artifact-") or self.peer is None:
+                raise
+        try:
+            return self.peer.get(h, n, name, offset, limit)[1]
+        except hands_serve.Refusal as exc:
+            raise placement.HandsRefused(exc.code) from None
+
+    def release(self, h, *, keep=False):
+        super().release(h, keep=keep)
+        if self.deletes and self.peer is not None:
+            self.peer.release(h, keep=keep)
+
     def outputs(self, h, n):
         run = self.runs[h]
         task, nonce = run.task_id, run.nonce
@@ -203,6 +224,8 @@ class Hands(placement.InProcessHands):
             hands_serve.ServeSettings(PEER, peer_state, WHEEL, repositories={self.origin: self.scratch / "repo"}),
             self.scratch / "peer.json",
         )
+        self.peer = peer
+        peer._launch_busy = lambda *_: False  # systemd's part: ``InProcessHands`` answers it
         peer_run, launch = peer.run_dir(h), peer.launch_dir(h, n)
         worktree, out = peer_run / "checkout", launch / "out"
         if self.write is None:
@@ -303,7 +326,7 @@ class Hands(placement.InProcessHands):
             assert peer.exec(h, n) == 2 and _refused_only(out, "hands_serve: exec_input_digest_mismatch")
             peer_prompt.write_bytes(prompt)
             exit_status = peer.exec(h, n)
-            assert exit_status == (2 if self.exec_refusal else 0)
+            assert exit_status == (2 if self.exec_refusal else self.exit_status)
             if self.expect_sources and self.exec_refusal != "placement_sources_unavailable":
                 assert os.environ["LU_PRODUCT_ROOT"] == binding.data["repos"]["public"]
                 assert (os.environ[host_context.CONTEXT_ENV] != str(binding.file)) is (self.write is None)
@@ -327,7 +350,7 @@ class Hands(placement.InProcessHands):
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, exit_status)
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
-        return placement.FakeProvider(files, exit_status)
+        return placement.FakeProvider(files, exit_status, linger=self.hangs)
 
     def write_outputs(self, receipt, record, n):
         task, nonce = record["task_id"], record["run_nonce"]
@@ -1534,6 +1557,104 @@ def test_placed_read_only_artifacts_survive_peer_release(world):
     assert (summary["state"], summary["count"], summary["bytes"]) == ("promoted", 2, 6)
     assert {name: (root / name).read_bytes() for name in world.hands.artifacts} == world.hands.artifacts
     assert Path(record["result_file"]).read_text() == "Placed review complete."
+
+
+@pytest.mark.parametrize("ending", ["done", "provider_failed", "reply_missing", "timeout", "cancelled",
+                                    "supervisor_killed", "copy_failed"])
+def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_origin, tmp_path, monkeypatch, ending):
+    """Defect class (#3362): only a read-only run that exited 0 exported its artifact files, so the release of the run
+    directory deleted the hand-off of every write run and of every run that failed. The files must be on main before
+    the terminal record is, and a copy that fails must leave them on the peer and say so once."""
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+    from lu_machinery.dispatcher import change_audit
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):  # the peer's write launch rebinds both
+        monkeypatch.setenv(name, os.environ.get(name, ""))
+        if not os.environ[name]:
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+    monkeypatch.setattr(git, "_require_public_push", lambda *_: None)
+    alerts = []
+    monkeypatch.setattr(change_audit, "_alert", lambda key, message: (
+        alerts.append((key, message)) if "could not be copied" in message else None))
+    files = {"handoff.md": b"resume here", "nested/unit-08.patch": b"\x00patch", "empty": b""}
+    real_popen = subprocess.Popen
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        directory = Path(kwargs["env"]["LU_TASKS_DIR"]) / f"{TASK}.artifacts"
+        for name, body in files.items():
+            (directory / name).parent.mkdir(parents=True, exist_ok=True)
+            (directory / name).write_bytes(body)
+        if ending == "copy_failed":
+            (directory / "link").symlink_to(directory / "handoff.md")
+        (kwargs["cwd"] / "placed.txt").write_text("written on the peer\n")
+        run_git(kwargs["cwd"], "add", "placed.txt")
+        run_git(kwargs["cwd"], "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-qm",
+                f"Placed change\n\nX-Agent: codex/{TASK}")
+        Path(argv[1]).write_text("" if ending == "reply_missing" else 'Placed.\nchanges: {"files":["placed.txt"],"outside":[]}')
+        kwargs["stdout"].write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
+        return SimpleNamespace(returncode=world.hands.exit_status)
+
+    world.hands.write, world.hands.deletes = provider, True
+    world.hands.exit_status = 1 if ending == "provider_failed" else 0
+    world.hands.hangs = ending in {"timeout", "cancelled"}
+    world.enable(("codex:workspace-write",))
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", "placed.txt")
+    assert code == 0, output.err
+
+    class SupervisorDied(BaseException):
+        pass
+
+    real_communicate = worker.communicate
+
+    def running(*args, **kwargs):  # main waits on the running unit
+        if ending == "timeout":
+            raise worker.DeadlineExpired(["unit"], "hard_timeout", 1.0, diagnostic="hard timeout")
+        if ending == "cancelled":
+            worker._open_placed_run(store.record_path(TASK), store.read(TASK)).cancel("c" * 32)
+        return real_communicate(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "communicate", running)
+    if ending == "supervisor_killed":  # the next reader of the task settles it, and copies before it releases
+        from lu_machinery.orchestration import dead_worker_state
+
+        with monkeypatch.context() as dying:
+            dying.setattr(worker, "_collect_placed_artifacts", Mock(side_effect=SupervisorDied))
+            with pytest.raises(SupervisorDied):
+                world.supervise()
+        assert store.read(TASK)["status"] == "running"
+        monkeypatch.setattr(worker, "_identity", lambda _pid: None)
+        monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda *_a, **_kw: False)
+        record = worker.wait(TASK, timeout=1)[0]
+    else:
+        record = world.supervise()
+    expected = {"done": "done", "copy_failed": "done", "timeout": "timeout", "cancelled": "cancelled",
+                "supervisor_killed": "done"}.get(ending, "failed")
+    assert record["status"] == expected, record.get("error")
+    [h] = world.hands.tombstones
+    peer_state = world.hands.peer.root
+    summary = worker._open_placed_run(store.record_path(TASK), record).read()["artifacts"]
+    assert world.index.count(PEER) == 0 and not world.hands.peer.run_dir(h).exists()
+    if ending != "supervisor_killed":  # copied before the terminal record, so its reader finds the files
+        assert record["placement"]["artifacts"] == summary
+    root = world.tasks / f"{TASK}.artifacts"
+    if ending == "copy_failed":
+        assert (summary["state"], summary["error"]) == ("kept", "placement_import_refused:get_placement_artifacts_invalid")
+        kept = peer_state / "trash" / h / "launches/1/out/.task" / f"{TASK}.artifacts"
+        assert {name: (kept / name).read_bytes() for name in files} == files
+        assert len(dict(alerts)) == 1 and TASK in alerts[0][1] and h in alerts[0][1]
+        return
+    assert summary["state"] == "promoted" and summary["count"] == len(files) and not alerts
+    copied = world.tasks / summary["path"]
+    assert copied.parent == root
+    assert {str(path.relative_to(copied)): path.read_bytes() for path in copied.rglob("*") if path.is_file()} == files
+    assert not (peer_state / "trash" / h).exists() and world.hands.count("retain") == 0
 
 
 @pytest.mark.parametrize("restart", [False, True])

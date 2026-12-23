@@ -396,7 +396,8 @@ def test_sol10_3_failed_hold_write_removes_the_charge(world: World) -> None:
 def _reconcile(world: World, *, record: dict | None, creator_alive: bool = False,
                supervisor_alive: bool = False) -> pl.ReconcileReport:
     return pl.reconcile(world.index, {SERVER: world.hands}, read_record=lambda t, n: record,
-                        creator_alive=lambda c: creator_alive, supervisor_alive=lambda r: supervisor_alive)
+                        creator_alive=lambda c: creator_alive, supervisor_alive=lambda r: supervisor_alive,
+                        collect=lambda c: True)
 
 
 def test_sol10_3_crash_after_index_write_is_released_once_creator_is_dead(world: World) -> None:
@@ -1068,6 +1069,56 @@ def test_artifacts_belong_only_to_the_verified_commit(world: World, case: str, m
     assert not world.fleet.messages
 
 
+@pytest.mark.parametrize("case", ["digest", "disk", "escape", "unanswered"])
+def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3362): the server deletes the only copy although main has none, or has other bytes. A definite
+    failure is recorded as ``kept``; an unanswered call records nothing, so the next pass copies the files."""
+    from types import SimpleNamespace
+
+    world.provider.files.update({pl.ARTIFACT_MANIFEST: _manifest("../out" if case == "escape" else "handoff.md"),
+                                 "artifact-0": b"other" if case == "digest" else b"proof"})
+    child = world.run.start(1, "inputs")
+    assert child is not None and world.run.cancel("client-1") == "cancel_marked"  # over, and nothing was imported
+    with monkeypatch.context() as fault:
+        if case == "disk":
+            fault.setattr(pl.shutil, "disk_usage", lambda _path: SimpleNamespace(total=10000, used=9000, free=1000))
+        if case == "unanswered":
+            world.hands.interrupt_get_after = 0
+            with pytest.raises(pl.HandsReplyLost):
+                world.run.collect_artifacts()
+            assert "artifacts" not in world.record()
+        outcome = world.run.collect_artifacts()
+    copied = world.state / f"{TASK}.artifacts" / f"placed-{NONCE}" / "handoff.md"
+    if case == "unanswered":
+        assert outcome["state"] == "promoted" and copied.read_bytes() == b"proof"
+    else:
+        reason = {"digest": "digest_mismatch", "disk": "import_disk_floor", "escape": "artifacts_invalid"}[case]
+        assert (outcome["state"], outcome["error"]) == ("kept", f"placement_import_refused:{reason}")
+        assert not copied.exists() and not (world.state / "out").exists()
+    assert world.run.collect_artifacts() == outcome == world.record()["artifacts"]  # decided once
+    assert not list(world.state.glob("*.collect")) and not world.hands.lock_violations
+
+
+def test_an_unsent_alert_keeps_the_run_charged_until_it_is_sent(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3362): the server sets a failed copy aside and nobody ever hears of it."""
+    from lu_machinery.dispatcher import change_audit, worker
+
+    world.provider.files.update({pl.ARTIFACT_MANIFEST: _manifest("handoff.md"), "artifact-0": b"other"})
+    assert world.run.start(1, "inputs") is not None and world.run.cancel("client-1") == "cancel_marked"
+    sent: list[str] = []
+
+    def alert(key: str, _message: str) -> None:
+        if not sent:
+            sent.append("refused")
+            raise RuntimeError("authority unavailable")
+        sent.append(key)
+
+    monkeypatch.setattr(change_audit, "_alert", alert)
+    with pytest.raises(RuntimeError):
+        worker._collect_placed_artifacts(world.run)
+    assert worker._collect_placed_artifacts(world.run) is False and len(sent) == 2
+
+
 def test_sol9_b4_delivery_for_another_run_key_is_refused(tmp_path: Path, clock: FakeClock,
                                                          settings: pl.PlacementSettings) -> None:
     """sol-9 B4: a deferred request naming another run's key must not be published under this run."""
@@ -1424,7 +1475,8 @@ def test_r2_f8_creator_death_is_proven_before_the_record_is_read(world: World) -
 
     report = pl.reconcile(world.index, {SERVER: world.hands},
                           read_record=lambda t, n: {"status": "running" if handed else "spawning"},
-                          creator_alive=creator_alive, supervisor_alive=lambda r: r["status"] == "running")
+                          creator_alive=creator_alive, supervisor_alive=lambda r: r["status"] == "running",
+                          collect=lambda c: True)
     assert report.kept and world.index.entries(SERVER) != []
     assert world.hands.count("stop") == 0 and world.hands.count("release") == 0
 

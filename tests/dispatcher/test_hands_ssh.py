@@ -1025,6 +1025,31 @@ def test_release_refused_while_the_cgroup_exists(peer: PeerHost) -> None:
     assert worktrees.count("worktree ") - worktrees.count("\nprunable ") == 1
 
 
+def test_a_stopped_run_still_serves_its_artifacts_and_a_retained_run_stays_on_disk(peer: PeerHost) -> None:
+    """Defect class (#3362): the files of a run that was stopped are out of reach, or a repeated request deletes the
+    ones main could not copy. Main repeats ``retain`` when its reply is lost; only a plain release deletes them."""
+    assert peer.launch(1, inputs={})["ok"]
+    launch = peer.host.launch_dir(H, 1)
+    source = launch / "out" / ".task" / f"{TASK}.artifacts"
+    source.mkdir(parents=True)
+    (source / "handoff.md").write_bytes(b"resume here")
+    ask = {"h": H, "n": 1, "offset": 0, "limit": 1 << 20}
+    assert peer.call("get", name=pl.ARTIFACT_MANIFEST, **ask)[0] == {"ok": False, "code": "not_collected"}
+    assert peer.call("stop", h=H, linger=False)[0] == {"ok": True}
+    (launch / "seal").unlink(missing_ok=True)  # a seal step that systemd killed
+    [row] = json.loads(peer.call("get", name=pl.ARTIFACT_MANIFEST, **ask)[1])
+    assert row == {"path": "handoff.md", "size": 11, "sha256": hashlib.sha256(b"resume here").hexdigest()}
+    assert peer.call("get", name="artifact-0", **ask)[1] == b"resume here"
+    assert peer.call("get", name="artifact-1", **ask)[0] == {"ok": False, "code": "not_listed"}
+
+    for _ in range(2):
+        assert peer.call("retain", h=H)[0] == {"ok": True}
+        assert peer.call("list")[0] == {"ok": True, "runs": {}}
+    kept = peer.host.root / "trash" / H
+    assert (kept / source.relative_to(peer.host.run_dir(H)) / "handoff.md").read_bytes() == b"resume here"
+    assert peer.call("release", h=H)[0] == {"ok": True} and not kept.exists()
+
+
 class Killed(BaseException):
     """The serving process died here: no handler of the code under test runs."""
 
