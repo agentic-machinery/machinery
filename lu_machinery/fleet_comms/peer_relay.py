@@ -825,7 +825,7 @@ def _await_review(request: dict[str, Any], authorized: Callable[[], dict[str, An
     timeout = min(request.get("timeout") or 0, TURN_WAIT_MAX_TIMEOUT_S)
     if request["verb"] != "review-wait" or timeout <= 0:  # 0 would wait without a limit
         return request
-    with suppress(Refused, OSError, ValueError):  # the answer meets the same error and names it
+    with suppress(Refused, OSError, ValueError, subprocess.SubprocessError):  # the answer meets the same error and names it
         with store.task_state_lock(store.record_path(request["task"])):
             record = authorized()
             if request["nonce"] != record.get("run_nonce"):

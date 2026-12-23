@@ -1148,6 +1148,26 @@ def test_a_writer_that_ends_during_its_wait_gets_no_reply(authority, tmp_path, m
     assert json.loads(capsys.readouterr().out)["error"] == "relay_task_not_placed_here"
 
 
+def test_an_error_during_the_wait_tells_the_peer_nothing_of_main(authority, monkeypatch, capsys):
+    """Defect class (#3325): the wait settles a dead review with Git, outside the relay's error handler, and a failed
+    command sends the peer a traceback with paths of main."""
+    from lu_machinery.dispatcher import worker
+
+    child = {"task_id": "review", "run_nonce": CHILD_NONCE, "status": "running", "pr": 17, "pinned_head": HEAD,
+             "review_branch": BRANCH}
+    monkeypatch.setattr(peer_relay, "_queued_review", lambda *_a: None)
+    monkeypatch.setattr(peer_relay, "_review_child", lambda *_a: (child, True))
+
+    def wait(*_a):
+        raise subprocess.TimeoutExpired(["git", "-C", "/home/fixture"], 1)
+
+    monkeypatch.setattr(worker, "wait", wait)
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE}
+    peer_relay.serve("test-peer", json.dumps({**request, "timeout": 10}), io.BytesIO(b""))
+    answer = capsys.readouterr()
+    assert isinstance(json.loads(answer.out), dict) and "/home/fixture" not in answer.out + answer.err
+
+
 @pytest.mark.parametrize("message, code", [
     ("task id already exists; choose a new task id", "task_id_exists"),
     ("task_id_queued: task id already queued for another job; choose a new task id", "task_id_queued"),
