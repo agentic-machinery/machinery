@@ -1131,7 +1131,7 @@ EXTENSION_WORKER_MARKER = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
-def test_cto_extension_admits_only_one_more_round(monkeypatch, tmp_path, capsys):
+def test_each_cto_extension_admits_one_more_round(monkeypatch, tmp_path, capsys):
     """Defect classes: grants before the cap, extra-round refusal, and repeat grants bypassing the cap."""
     from lu_machinery.common import task_store_paths
     from lu_machinery.review import round_extension
@@ -1179,7 +1179,7 @@ def test_cto_extension_admits_only_one_more_round(monkeypatch, tmp_path, capsys)
     live_head = EXTENSION_ROUNDS[-1]
     expected = {
         "pr": 42, "comment_id": 1, "granted_at": "2026-09-23T13:00:00Z",
-        "actor": "claude-cto", "reason": EXTENSION_REASON, "additional_rounds": 1,
+        "actor": "claude-cto", "reason": EXTENSION_REASON, "additional_rounds": 1, "number": 1, "head": live_head,
     }
     assert recorder.main(EXTENSION_ARGS) == 0
     assert json.loads(capsys.readouterr().out) == {**expected, "comment": "posted"}
@@ -1187,6 +1187,9 @@ def test_cto_extension_admits_only_one_more_round(monkeypatch, tmp_path, capsys)
     assert json.loads(capsys.readouterr().out) == {**expected, "comment": "existing"}
     assert recorder.main([*EXTENSION_ARGS[:-1], "Try a second extension"]) == 1
     assert "REVIEW_EXTENSION_ALREADY_RECORDED" in json.loads(capsys.readouterr().out)["refusal"]
+    second = [*EXTENSION_ARGS[:-1], "Confirm the fix for F3", "--grant", "2"]
+    assert recorder.main(second) == 1
+    assert "REVIEW_EXTENSION_BELOW_CAP" in json.loads(capsys.readouterr().out)["refusal"]
     assert calls["posts"] == 1
 
     live_head = SHA
@@ -1204,6 +1207,34 @@ def test_cto_extension_admits_only_one_more_round(monkeypatch, tmp_path, capsys)
     with pytest.raises(recorder.RecordError, match=r"REVIEW_BUDGET_EXHAUSTED:.*budget is 4 rounds"):
         recorder.dispatch_budget_check(REPOSITORY, number=42, branch=BRANCH, head=live_head, task_root=tasks)
     assert calls == {"posts": 2, "statuses": 1}
+
+    # The granted round is spent: a late retry still adds nothing, and the CTO may give the next number.
+    assert recorder.main(EXTENSION_ARGS) == 0
+    assert json.loads(capsys.readouterr().out) == {**expected, "comment": "existing"}
+    assert recorder.main([*second[:-1], "3"]) == 1
+    assert "the next extension of PR #42 is 2" in json.loads(capsys.readouterr().out)["refusal"]
+    assert recorder.main(second) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert (receipt["comment"], receipt["number"], receipt["reason"]) == ("posted", 2, "Confirm the fix for F3")
+    assert f"Extension: 2 on this PR\nHead: {live_head}\nReason: Confirm the fix for F3\n" in comments[-1]["body"]
+    assert recorder.main(second) == 0
+    assert json.loads(capsys.readouterr().out) == {**receipt, "comment": "existing"}
+
+    def admitted():
+        return recorder.dispatch_budget_check(REPOSITORY, number=42, branch=BRANCH, head=live_head, task_root=tasks)
+
+    budget = admitted()
+    assert (budget["budget"], budget["rounds_used"], budget["final_round"]) == (5, 4, True)
+    assert budget["review_round_extension"]["number"] == 2
+
+    # Six rounds are the ceiling for every PR: no fourth grant, and records beyond it add nothing.
+    for number in (3, 4):
+        if number == 4:
+            assert recorder.main([*second[:-1], "4"]) == 1
+            assert "REVIEW_EXTENSION_CEILING" in json.loads(capsys.readouterr().out)["refusal"]
+        comments.append({**comments[-1], "id": 100 + number, "body": round_extension._body(
+            REPOSITORY, 42, EXTENSION_REASON, number, live_head)})
+        assert admitted()["budget"] == 6
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
@@ -1317,9 +1348,30 @@ def test_untrusted_or_changed_extension_cannot_raise_cap(change, refused):
     }
     if refused:
         with pytest.raises(ValueError, match="REVIEW_EXTENSION_INVALID:"):
-            round_extension.read_extension([comment], "fleet", repository=REPOSITORY, pr=42)
+            round_extension.read_extensions([comment], "fleet", repository=REPOSITORY, pr=42)
     else:
-        assert round_extension.read_extension([comment], "fleet", repository=REPOSITORY, pr=42) is None
+        assert round_extension.read_extensions([comment], "fleet", repository=REPOSITORY, pr=42) == ()
+
+
+@pytest.mark.parametrize(("numbers", "valid"), [((1, 2, 3), True), ((1, 1), False), ((2,), False), ((1, 3), False)])
+def test_extension_numbers_must_count_up_from_one(numbers, valid):
+    """Defect class: a repeated, lost or skipped grant record silently changes the number of extra rounds."""
+    from lu_machinery.review import round_extension
+    from tests.review.record_support import REPOSITORY
+
+    stamp = "2026-09-23T13:00:00Z"
+    legacy = round_extension._body(REPOSITORY, 42, EXTENSION_REASON)  # recorded before grants had numbers
+    comments = [{
+        "id": index, "body": round_extension._body(REPOSITORY, 42, EXTENSION_REASON, number, "a" * 40),
+        "user": {"login": "fleet"}, "author_association": "MEMBER", "created_at": stamp, "updated_at": stamp,
+    } for index, number in enumerate(numbers, start=1)]
+    comments[0]["body"] = comments[0]["body"] if numbers[0] > 1 else legacy
+    if valid:
+        grants = round_extension.read_extensions(comments, "fleet", repository=REPOSITORY, pr=42)
+        assert [grant.number for grant in grants] == list(numbers)
+    else:
+        with pytest.raises(ValueError, match="REVIEW_EXTENSION_INVALID:"):
+            round_extension.read_extensions(comments, "fleet", repository=REPOSITORY, pr=42)
 
 
 @pytest.mark.parametrize("verb", ["pr-comment", "issue-comment-json", "comment-edit"])

@@ -105,17 +105,18 @@ fields. List findings in column order.
   [ask the CTO](../../full-send/SKILL.md#ask-the-cto-and-wait-for-the-answer), with the finding, both diff
   sizes and the smallest fix inside scope.
 - **At the cap** with an open blocker, blocking uncertainty or unmet criterion, send `claude-cto` the ledger,
-  rounds used, full head SHA and each blocker with its owner. No grant, including an earlier one, can raise
-  the six-round content ceiling. For other budgets the CTO may add one round on that PR, from the
-  CTO session; repeating the command returns the same receipt:
+  rounds used, full head SHA and each blocker with its owner. The CTO may add one round on that PR, from the
+  CTO session, and another with the next `--grant` number each time the last granted round is spent. Each
+  grant names the open blocker as its reason and is numbered on the PR; repeating a number returns its
+  receipt and adds nothing. No PR gets more than six rounds in total, whatever its budget and grants:
 
   ```bash
   "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict extend-budget \
-    --repository owner/name --pr 42 --reason 'Verify the fix for F2'
+    --repository owner/name --pr 42 --grant 1 --reason 'Verify the fix for F2'
   ```
 
-  The worker then reruns `budget-check`. If blockers stay open after that round, the CTO records on the parent
-  issue what the work waits for or why it ends.
+  The worker then reruns `budget-check`. If blockers stay open and the CTO grants no further round, the CTO
+  records on the parent issue what the work waits for or why it ends.
 - Each PR has its own budget, so a capped PR continues as that PR. Only a CTO order opens a successor, which
   carries the open findings (`Supersedes #N`), not the rounds.
 

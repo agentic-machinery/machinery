@@ -1,10 +1,11 @@
-"""The CTO's one additional review round on an open PR."""
+"""The CTO's additional review rounds on an open PR, one per grant."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -19,7 +20,7 @@ from lu_machinery.publish.github import REVIEW_ROUND_EXTENSION_MARKER_PREFIX, Re
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review.repair_round import repair_heads
 
-HEADER = f"### Review round extension\n\nRecorded by: {cto_safe_mode.CTO_SEAT}\nAdditional rounds: +1\nReason: "
+HEADER = f"### Review round extension\n\nRecorded by: {cto_safe_mode.CTO_SEAT}\nAdditional rounds: +1\n"
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,8 @@ class RoundExtension:
     comment_id: int
     granted_at: str
     reason: str
+    number: int = 1
+    head: str | None = None
     actor: str = cto_safe_mode.CTO_SEAT
     additional_rounds: Literal[1] = 1
 
@@ -44,8 +47,13 @@ def _marker(repository: str, pr: int) -> str:
     return f"{REVIEW_ROUND_EXTENSION_MARKER_PREFIX} v1 repo={repository} pr={pr} -->"
 
 
-def _body(repository: str, pr: int, reason: str) -> str:
-    return f"{HEADER}{reason}\n\n{_marker(repository, pr)}"
+def _body(repository: str, pr: int, reason: str, number: int = 1, head: str | None = None) -> str:
+    """A grant names its number and the PR head at which the earlier rounds were spent.
+
+    Without a head it is the form from before repeated grants, which stays valid as a PR's first grant.
+    """
+    count = f"Extension: {number} on this PR\nHead: {head}\n" if head else ""
+    return f"{HEADER}{count}Reason: {reason}\n\n{_marker(repository, pr)}"
 
 
 def _timestamp(value: object) -> bool:
@@ -57,42 +65,49 @@ def _timestamp(value: object) -> bool:
         return False
 
 
-def read_extension(
+def read_extensions(
     comments: Sequence[Mapping[str, Any]], login: str, *, repository: str, pr: int,
-) -> RoundExtension | None:
-    """Read the scoped grant from the same trusted publisher as the verdicts."""
-    extension = None
+) -> tuple[RoundExtension, ...]:
+    """Read the scoped grants, numbered from 1 in order, from the same trusted publisher as the verdicts."""
+    extensions: list[RoundExtension] = []
     for comment in comments:
-        body = comment.get("body")
+        body, association = comment.get("body"), comment.get("author_association")
         if (
-            not isinstance(body, str)
+            not isinstance(body, str) or not isinstance(association, str)
             or not body.rsplit("\n", 1)[-1].startswith(REVIEW_ROUND_EXTENSION_MARKER_PREFIX)
             or recorder._author_login(comment, rest_only=True) != login
-            or comment.get("author_association") not in recorder.TRUSTED_ASSOCIATIONS
+            or association not in recorder.TRUSTED_ASSOCIATIONS
         ):
             continue
-        reason = body.removeprefix(HEADER).removesuffix(f"\n\n{_marker(repository, pr)}")
+        number = len(extensions) + 1
+        opening, _, rest = body.partition("\nReason: ")
+        reason = rest.removesuffix(f"\n\n{_marker(repository, pr)}")
+        named = re.search(r"\nHead: ([0-9a-f]{40})\Z", opening)
+        head = named[1] if named else None
         created_at, comment_id = comment.get("created_at"), comment.get("id")
         if (
             not _valid_reason(reason)
-            or body != _body(repository, pr, reason)
+            or (head is None and number > 1)
+            or body != _body(repository, pr, reason, number, head)
             or type(comment_id) is not int
             or not isinstance(created_at, str)
             or not _timestamp(created_at)
             or created_at != comment.get("updated_at")
         ):
-            raise ValueError(f"REVIEW_EXTENSION_INVALID: PR #{pr} has a malformed or edited extension")
-        if extension is not None:
-            raise ValueError(f"REVIEW_EXTENSION_INVALID: PR #{pr} has multiple extension records")
-        extension = RoundExtension(comment_id, created_at, reason)
-    return extension
+            raise ValueError(f"REVIEW_EXTENSION_INVALID: PR #{pr} has a malformed, edited or misnumbered extension {number}")
+        extensions.append(RoundExtension(comment_id, created_at, reason, number, head))
+    return tuple(extensions)
 
 
 def _require_cap(
-    repository: str, pr: int, branch: str, sha: str, *,
+    repository: str, pr: int, branch: str, sha: str, *, granted: int,
     comments: Sequence[Mapping[str, Any]], login: str, task_root: Path, review_root: Path,
 ) -> None:
-    budget = recorder.repository_review_rounds(repository)
+    budget = recorder.repository_review_rounds(repository) + granted
+    if budget >= recorder.CONTENT_REVIEW_ROUNDS:
+        raise recorder.RecordError(
+            f"REVIEW_EXTENSION_CEILING: PR #{pr} has {budget} rounds; no PR gets more than {recorder.CONTENT_REVIEW_ROUNDS}"
+        )
     # Decide whether a new head could open a charged round. Include the current head in
     # the history so the CTO can extend the cap as soon as the last round has been spent.
     history = recorder._charging(
@@ -115,16 +130,20 @@ def _require_cap(
 
 @publication_boundary(recorder.RecordError)
 def record_extension(
-    repository: str, pr: int, reason: str, *, task_root: Path | None = None,
+    repository: str, pr: int, reason: str, *, number: int = 1, task_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Record the CTO's grant once and verify the comment before returning its receipt."""
+    """Record the CTO's grant ``number`` once and verify the comment before returning its receipt.
+
+    A new grant takes the next number and needs every earlier round spent. Repeating a number with its reason
+    returns the receipt on record, so a retry never adds a round.
+    """
     if not cto_safe_mode.is_cto_caller(os.environ):
         raise recorder.RecordError("CTO_CALLER_REQUIRED: extend-budget requires the CTO launcher session")
     reason = reason.strip()
     if not _valid_reason(reason):
         raise recorder.RecordError("REVIEW_EXTENSION_INVALID: give a nonempty, single-line public reason")
-    if pr < 1:
-        raise recorder.RecordError("REVIEW_EXTENSION_INVALID: give a positive open PR number")
+    if pr < 1 or number < 1:
+        raise recorder.RecordError("REVIEW_EXTENSION_INVALID: give a positive open PR number and grant number")
 
     root = recorder._repo_root()
     github = recorder._review_github(repository)
@@ -132,27 +151,32 @@ def record_extension(
     review_root = recorder._review_repository_root(repository, root)
     adapter = recorder.GitHubAdapter(review_root)
     task_root = task_root or tasks_dir()
-    body = _body(repository, pr, reason)
-    check_texts(github.active, [body], environment={})
     with recorder.pr_lock(repository, pr, task_root.parent / "locks"):
         sha, branch = _open_pr(github.active, pr)
         login = adapter.identity()
         comments = adapter.comments(github.active, pr)
-        existing = read_extension(comments, login, repository=repository, pr=pr)
-        if existing is not None:
-            if existing.reason != reason:
-                raise recorder.RecordError(f"REVIEW_EXTENSION_ALREADY_RECORDED: PR #{pr} already has its one extension")
-            return {"pr": pr, "comment": "existing", **existing.receipt()}
+        existing = read_extensions(comments, login, repository=repository, pr=pr)
+        if number <= len(existing):
+            if existing[number - 1].reason != reason:
+                raise recorder.RecordError(
+                    f"REVIEW_EXTENSION_ALREADY_RECORDED: PR #{pr} has extension {number} with another reason"
+                )
+            return {"pr": pr, "comment": "existing", **existing[number - 1].receipt()}
+        if number != len(existing) + 1:
+            raise recorder.RecordError(f"REVIEW_EXTENSION_INVALID: the next extension of PR #{pr} is {len(existing) + 1}")
         _require_cap(
-            repository, pr, branch, sha, comments=comments, login=login, task_root=task_root, review_root=review_root,
+            repository, pr, branch, sha, granted=len(existing), comments=comments, login=login,
+            task_root=task_root, review_root=review_root,
         )
+        body = _body(repository, pr, reason, number, sha)
+        check_texts(github.active, [body], environment={})
         if _open_pr(github.active, pr) != (sha, branch):
             raise recorder.RecordError(f"REVIEW_EXTENSION_INVALID: PR #{pr} moved before publication")
         readback = recorder._post_comment(github.active, pr, ReviewRoundExtensionRecord(body), login)
-        extension = read_extension([readback], login, repository=repository, pr=pr)
-        if extension is None:
+        recorded = read_extensions([*comments, readback], login, repository=repository, pr=pr)
+        if len(recorded) != len(existing) + 1:
             raise recorder.RecordError("extension comment readback mismatch. Retry to reconcile.")
-        return {"pr": pr, "comment": "posted", **extension.receipt()}
+        return {"pr": pr, "comment": "posted", **recorded[-1].receipt()}
 
 
 def _open_pr(repository: str, number: int) -> tuple[str, str]:
@@ -171,20 +195,22 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="record_cf_verdict.py extend-budget",
         description="Record one additional review round on an open PR.\n"
-        "The CTO runs this command once per PR after the PR reaches its review cap.",
+        "The CTO runs this command after the PR reaches its review cap, and again with the next --grant number\n"
+        "when that round is spent. Repeating a number adds nothing. No PR gets more than six rounds.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"{recorder.RECORDER_EXAMPLES}  {recorder.RECORDER_COMMAND} extend-budget "
         "--repository owner/name --pr 42 --reason 'Verify the fix for F2'\n"
-        "Outputs: One PR comment and a JSON receipt with the actor, time, reason, and additional round.\n"
+        "Outputs: One PR comment and a JSON receipt with the actor, time, reason, number, head, and additional round.\n"
         "Exit codes: 0: recorded or already recorded. 1: refused. 2: invalid arguments or bootstrap refusal.\n"
         "Related: agents_extensions/shared/skills/review-loop/references/policy.md",
     )
     parser.add_argument("--repository", required=True, help="GitHub owner/name of the PR, for example owner/name")
     parser.add_argument("--pr", required=True, type=int, help="Open PR number, for example 42")
     parser.add_argument("--reason", required=True, help="Public reason on one line, for example 'Verify the fix for F2'")
+    parser.add_argument("--grant", type=int, default=1, help="Number of this grant on the PR (default: 1), for example 2")
     args = parser.parse_args(argv)
     try:
-        result = record_extension(args.repository, args.pr, args.reason)
+        result = record_extension(args.repository, args.pr, args.reason, number=args.grant)
     except (recorder.RecordError, recorder.SweepError, ValueError) as exc:
         print(json.dumps({"pr": args.pr, "refusal": str(exc)}, sort_keys=True))
         return 1

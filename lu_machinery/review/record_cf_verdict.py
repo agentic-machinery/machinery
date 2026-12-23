@@ -3679,17 +3679,17 @@ def budget_admission(
         sha=sha,
     ))
     from lu_machinery.review.repair_round import repair_heads
-    from lu_machinery.review.round_extension import read_extension
+    from lu_machinery.review.round_extension import read_extensions
 
     try:
-        extension = read_extension(comments, login, repository=repository, pr=number)
+        extensions = read_extensions(comments, login, repository=repository, pr=number)
     except ValueError as exc:
         raise RecordError(str(exc)) from None
     if budget == CONTENT_REVIEW_ROUNDS:
         # Still validate historical grants, but never apply or advertise a seventh round.
-        extension = None
-    if extension is not None:
-        budget += extension.additional_rounds
+        extensions = ()
+    if extensions:
+        budget = min(budget + sum(extension.additional_rounds for extension in extensions), CONTENT_REVIEW_ROUNDS)
     recovery = None
 
     @cache
@@ -3742,8 +3742,8 @@ def budget_admission(
         counted = {head: tasks for head, tasks in charged.items() if head in exc.counted}
         roles = _budget_roles(task_root, repository, number=number, branch=branch, charged=counted)
         raise ReviewBudgetExhausted(f"{exc}; {roles}", counted=exc.counted) from None
-    if extension is not None:
-        receipt["review_round_extension"] = extension.receipt()
+    if extensions:
+        receipt["review_round_extension"] = extensions[-1].receipt()
     if recovery is not None:
         receipt["provider_crash_recovery"] = recovery
     if report_usage:
