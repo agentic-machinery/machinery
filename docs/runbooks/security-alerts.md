@@ -65,6 +65,41 @@ subprocesses are never invoked.
   rendered; real credentials are escalated to the operator through the private
   channel.
 
+### 3. Watch main for new high advisories
+
+```bash
+.venv/bin/python -I -m lu_machinery.security.advisory_watch --dry-run
+```
+
+`lu_machinery.security.advisory_watch` gives a new advisory an owner before every worker finds it alone (#3321).
+It runs from `learn-ukrainian-reconcile.service` every five minutes. Every 30 minutes it reads `uv.lock`,
+`requirements.lock` and `package-lock.json` on `main` of each repository in
+`lu_machinery/config/advisory_watch.yaml` and matches them against OSV. Then it does this for new high and
+critical findings:
+
+1. It opens one issue in that repository. The issue names no package. Once the fix pull request is open, the
+   issue says which one to wait for.
+2. It starts one fix task, `advisory-fix-<repo>-<issue>-<n>`, with a three-hour limit. The task's brief and a private
+   message to `claude-cto` carry the package, installed version, fixed version and advisory ID.
+3. It sets the commit status `security-fix` on every open pull request: the issue, and the pull request to wait for.
+   The status is always `success`, so it never blocks a merge. When the finding is gone from `main`, the status says so.
+
+What to expect:
+
+- **Red security check with a `security-fix` status:** do not analyse it. Wait for the pull request it names.
+- **Public CI still prints counts only** (#1428). The names are in the message to `claude-cto`. `--dry-run` prints
+  them too, so do not paste its output into a public place.
+- **A finding gets one task while it stays on `main`.** If the task ends and the finding is still there,
+  `claude-cto` gets one message and decides. A finding that appears while a task runs is sent to that task.
+  If the task ends without fixing it, it gets its own task.
+- **Accepted advisories** in `.trivyignore`, `pip-audit-ignore.yaml` or `npm-audit-ignore.yaml` on `main` open nothing.
+- **A refused start** (no capacity) is retried every tick under the same task ID.
+- **An unreadable repository or feed** is an error in the journal, never a clean result. After an hour `claude-cto`
+  gets a message.
+
+State is in `batch_state/advisory-watch/state.json` under the state root. To stop watching a repository, remove its
+row from the configuration.
+
 ## Prometheus metrics
 
 | Metric | Labels | Meaning |
