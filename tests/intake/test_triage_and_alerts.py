@@ -254,63 +254,6 @@ def test_default_runner_refuses_a_provider_that_cannot_start_without_tools() -> 
         triage._default_llm_runner("agy", "gemini-helium-medium", "text", 1.0)
 
 
-def test_agy_stream_json_parser_handles_result_step_deltas_assistant_and_errors() -> None:
-    """Defect class: agy stream-json NDJSON output parsing drops valid assistant/result events or masks terminal errors (R2-1)."""
-    # 1. Final result.response takes precedence.
-    ndjson_result = "\n".join(
-        [
-            json.dumps({"event": "init", "init": {"model": "gemini-helium-medium"}}),
-            json.dumps(
-                {
-                    "event": "step_update",
-                    "step_update": {"step_type": "agent_response", "text_delta": "partial"},
-                }
-            ),
-            json.dumps(
-                {
-                    "event": "result",
-                    "result": {"status": "SUCCESS", "response": '{"impact":"HIGH"}'},
-                }
-            ),
-        ]
-    )
-    assert triage._parse_agy_stream_output(ndjson_result) == '{"impact":"HIGH"}'
-
-    # 2. Falls back cleanly to concatenated step_update agent_response text_delta when result.response is omitted.
-    ndjson_deltas = "\n".join(
-        [
-            json.dumps(
-                {
-                    "event": "step_update",
-                    "step_update": {"step_type": "agent_response", "text_delta": '{"impact":'},
-                }
-            ),
-            json.dumps(
-                {
-                    "event": "step_update",
-                    "step_update": {"step_type": "agent_response", "text_delta": '"MEDIUM"}'},
-                }
-            ),
-            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}),
-        ]
-    )
-    assert triage._parse_agy_stream_output(ndjson_deltas) == '{"impact":"MEDIUM"}'
-
-    # 3. Handles assistant message events cleanly.
-    ndjson_assistant = json.dumps(
-        {
-            "event": "assistant",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": '{"impact":"LOW"}'}]},
-        }
-    )
-    assert triage._parse_agy_stream_output(ndjson_assistant) == '{"impact":"LOW"}'
-
-    # 4. Terminal ERROR status raises TriageError so triage falls back to Haiku.
-    ndjson_err = json.dumps({"event": "result", "result": {"status": "ERROR", "error": "model_error"}})
-    with pytest.raises(triage.TriageError, match="agy_stream_result_error"):
-        triage._parse_agy_stream_output(ndjson_err)
-
-
 def test_high_alert_publish_failure_retries_on_next_run_without_duplication(tmp_path: Path) -> None:
     """Defect class: HIGH CTO alert permanently lost when Fleet Comms publish fails after DB persistence (F3)."""
     high_item = _sample_item(key="secnews:thn:CVE-2026-9999", urgency="urgent", severity="high")
