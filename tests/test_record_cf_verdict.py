@@ -3030,6 +3030,52 @@ def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(mon
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("classification", [
+    {"review_profile": "ukrainian"},
+    {"review_profile": "infra", "review_language_lane": True},
+], ids=["profile", "language-lane"])
+@pytest.mark.parametrize("case, refusal", [
+    ("posted", None),
+    ("never-posted", "needs an eligible Sources-enabled seat"),
+    ("edited", "needs an eligible Sources-enabled seat"),
+    ("other-route", "needs an eligible Sources-enabled seat"),
+    ("no-sources", "Sources"),
+])
+def test_retry_finishes_only_a_posted_ukrainian_verdict_of_the_former_seat(
+    monkeypatch, tmp_path, classification, case, refusal,
+):
+    """Defect class: the Ukrainian seat allowlist refuses to finish a verdict Opus 5.5 posted before the seat moved,
+    or the exception for it admits an unposted verdict, another route or a review without Sources calls."""
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path, families={"openai"})
+    statuses = _recording_statuses(monkeypatch)
+    write_task(tasks, task_id="review-opus", agent="claude", model="claude-opus-5-6", sources_mcp_call_count=3,
+               **classification)
+    recorder.record("review-opus", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    path = tasks / "review-opus.json"
+    task = {**json.loads(path.read_text()), "model": "claude-opus-5-5"}
+    [comment] = comments
+    comment["body"] = comment["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    if case == "never-posted":
+        comments.clear()
+    elif case == "edited":
+        comment["updated_at"] = "2026-09-23T14:00:00Z"
+    elif case == "other-route":
+        task["agent"] = "agy"
+    elif case == "no-sources":
+        task["sources_mcp_call_count"] = 0
+    path.write_text(json.dumps(task))
+    statuses.clear()
+    if refusal:
+        with pytest.raises(recorder.RecordError, match=refusal):
+            recorder.record("review-opus", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls["posts"] == 1 and not statuses
+        return
+    result = recorder.record("review-opus", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert (result["comment"], result["publication_marker"], calls["posts"]) == ("existing", "stored", 1)
+    assert [row["state"] for row in statuses] == ["success"]
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 def test_critical_signoff_does_not_fill_a_missing_ukrainian_seat(monkeypatch, tmp_path):
     tasks, comments, _, statuses = _security_rounds(monkeypatch, tmp_path, author="xai")
     recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")

@@ -170,6 +170,7 @@ from lu_machinery.review.subject_seat import prepare_subject_exclusion
 from lu_machinery.review.target_resolution import TargetResolutionError, resolve_review_repository
 from lu_machinery.review.tiers import ReviewTier, classify_pr_files
 from lu_machinery.review.ukrainian_seats import (
+    UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
     eligible_ukrainian_seat,
     ukrainian_quorum,
@@ -2367,8 +2368,10 @@ def _require_qualified_reviewer(
     agent = normalize_seat(str(task.get("agent") or "")) or ""
     # Lane flags and task-family aliases classify a review as Ukrainian even
     # when the profile field says code. The seat allowlist covers that too.
-    if is_ukrainian_review(task) and not eligible_ukrainian_seat(
-        agent, family, resolve_catalog_model_id(model) or model
+    # A trusted publication by the route's former model keeps its seat (#3160).
+    if is_ukrainian_review(task) and not (
+        eligible_ukrainian_seat(agent, family, resolve_catalog_model_id(model) or model)
+        or (published and (agent, family) in UKRAINIAN_SEAT_ROUTES)
     ):
         raise RecordError("reviewer not qualified: Ukrainian review needs an eligible Sources-enabled seat")
     candidates = _review_candidates(task, model, published=published)
