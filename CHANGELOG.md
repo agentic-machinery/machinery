@@ -9,6 +9,71 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.146"></a>
+## [0.1.146] - 2026-12-23
+
+### Added
+
+- Place a write task only on a server that has its push gate ([#3313](https://github.com/agentic-machinery/machinery/pull/3313))
+- Write the brief header and take a repository by its GitHub name ([#3337](https://github.com/agentic-machinery/machinery/pull/3337))
+- File one site update issue for news that changes its pages ([#3341](https://github.com/agentic-machinery/machinery/pull/3341))
+- Give a new high advisory on main one issue and one fix task ([#3331](https://github.com/agentic-machinery/machinery/pull/3331))
+- Run both shell guards in one process ([#3343](https://github.com/agentic-machinery/machinery/pull/3343))
+- The operating system keeps the page-check browser on the site's port ([#3340](https://github.com/agentic-machinery/machinery/pull/3340))
+- Count false failures and refused starts per day ([#3353](https://github.com/agentic-machinery/machinery/pull/3353))
+- Grant listed harmless paths without the coordinator ([#3355](https://github.com/agentic-machinery/machinery/pull/3355))
+- A malformed pause file keeps the last good policy; a preference may reorder reviewers ([#3344](https://github.com/agentic-machinery/machinery/pull/3344))
+- Let placed tasks request listed harmless paths ([#3365](https://github.com/agentic-machinery/machinery/pull/3365))
+- Starts refused for host capacity wait by default ([#3367](https://github.com/agentic-machinery/machinery/pull/3367))
+- Start cloud test runs with one command ([#3366](https://github.com/agentic-machinery/machinery/pull/3366))
+- Move the Claude review seat from Opus 5.5 to Opus 5.6 ([#3351](https://github.com/agentic-machinery/machinery/pull/3351))
+- Read-only workers get the sandboxed page browser (#3154) ([#3372](https://github.com/agentic-machinery/machinery/pull/3372))
+- Use finished cloud sessions again ([#3373](https://github.com/agentic-machinery/machinery/pull/3373))
+- Close Grok for the whole fleet ([#3377](https://github.com/agentic-machinery/machinery/pull/3377))
+- A start waits for its turn on the subscription it asked for ([#3381](https://github.com/agentic-machinery/machinery/pull/3381))
+- Let the CTO grant one more review round more than once ([#3383](https://github.com/agentic-machinery/machinery/pull/3383))
+- Give every new issue the Dependencies section dispatch reads ([#3384](https://github.com/agentic-machinery/machinery/pull/3384))
+- Keep an approval over one clean update from main ([#3389](https://github.com/agentic-machinery/machinery/pull/3389))
+- Refuse a wheel whose install would stop running workers (#3370) ([#3386](https://github.com/agentic-machinery/machinery/pull/3386))
+- A placed worker's review waits on main, and its writer can follow it ([#3385](https://github.com/agentic-machinery/machinery/pull/3385))
+- Report three failed or killed runs in a row ([#3395](https://github.com/agentic-machinery/machinery/pull/3395))
+- Refuse at the start what a later step would refuse (#3171) ([#3390](https://github.com/agentic-machinery/machinery/pull/3390))
+
+### Changed
+
+- Replace rules the driver and review pages repeat with links (#3221) ([#3326](https://github.com/agentic-machinery/machinery/pull/3326))
+- Measure the size of a merged commit once ([#3332](https://github.com/agentic-machinery/machinery/pull/3332))
+- Record the class of a fixed finding and how to pick a lint ([#3338](https://github.com/agentic-machinery/machinery/pull/3338))
+- Share one routing-budget answer between dispatch processes ([#3358](https://github.com/agentic-machinery/machinery/pull/3358))
+- Read no evidence for drafts and held pull requests ([#3380](https://github.com/agentic-machinery/machinery/pull/3380))
+- End a run in time and go on from there in the next one ([#3387](https://github.com/agentic-machinery/machinery/pull/3387))
+- Stop writing session markers that nothing reads (#3334) ([#3396](https://github.com/agentic-machinery/machinery/pull/3396))
+
+### Fixed
+
+- A malformed limits file keeps the last good limits and alerts ([#3318](https://github.com/agentic-machinery/machinery/pull/3318))
+- Rerun every proven failed run with one recovery allowance ([#3307](https://github.com/agentic-machinery/machinery/pull/3307))
+- Accept a retry's approval of the same head and judge rebound release checks ([#3336](https://github.com/agentic-machinery/machinery/pull/3336))
+- Never lose the run nonce of a started review ([#3333](https://github.com/agentic-machinery/machinery/pull/3333))
+- Keep the end of a failed scheduled cut's output ([#3314](https://github.com/agentic-machinery/machinery/pull/3314))
+- Let the PR's own worker finish a review another session ordered ([#3328](https://github.com/agentic-machinery/machinery/pull/3328))
+- Try a deferred review start again on the next run ([#3360](https://github.com/agentic-machinery/machinery/pull/3360))
+- Keep a busy runner from failing the browser page and slot tests ([#3329](https://github.com/agentic-machinery/machinery/pull/3329))
+- Keep a new worktree registry private and report a checkout without one ([#3339](https://github.com/agentic-machinery/machinery/pull/3339))
+- Read verify_words results that a provider keeps as text ([#3309](https://github.com/agentic-machinery/machinery/pull/3309))
+- Copy a placed worker's artifact files before its run directory goes ([#3368](https://github.com/agentic-machinery/machinery/pull/3368))
+- Report a queue exit without a failed run as unknown ([#3369](https://github.com/agentic-machinery/machinery/pull/3369))
+- Judge a running worker by the binding it was admitted with (#3370) ([#3382](https://github.com/agentic-machinery/machinery/pull/3382))
+- Count a carried approval as the one review it repeats ([#3391](https://github.com/agentic-machinery/machinery/pull/3391))
+- Review a changed lockfile with main's packages and say so ([#3394](https://github.com/agentic-machinery/machinery/pull/3394))
+
+### Removed
+
+- Remove two addresses that nothing reads ([#3356](https://github.com/agentic-machinery/machinery/pull/3356))
+- Remove the laptop heartbeat that nothing runs ([#3361](https://github.com/agentic-machinery/machinery/pull/3361))
+- Remove two fleet addresses that nothing reads ([#3364](https://github.com/agentic-machinery/machinery/pull/3364))
+- Remove two fleet addresses that only texts named (#3334) ([#3374](https://github.com/agentic-machinery/machinery/pull/3374))
+
 <a id="v0.1.145"></a>
 ## [0.1.145] - 2026-12-23
 
@@ -3492,7 +3557,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.145...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.146...HEAD
+[0.1.146]: https://github.com/agentic-machinery/machinery/compare/v0.1.145...v0.1.146
 [0.1.145]: https://github.com/agentic-machinery/machinery/compare/v0.1.144...v0.1.145
 [0.1.144]: https://github.com/agentic-machinery/machinery/compare/v0.1.143...v0.1.144
 [0.1.143]: https://github.com/agentic-machinery/machinery/compare/v0.1.141...v0.1.143
