@@ -126,8 +126,9 @@ Only the operator-only list and a review dispute still open after two replies go
 
 ## Ask the CTO and wait for the answer
 
-For an edit outside your owned paths, send the exact paths, task ID, run nonce, reason and approval
-reference.
+For an edit outside your owned paths, first try
+[`dispatch request-paths`](../../rules/dispatch-must-use-worktree.md#paths-you-get-without-the-coordinator).
+If it refuses, send the exact paths, task ID, run nonce, reason and approval reference.
 
 ```bash
 printf '%s\n' "question: <one decision, the options, your recommendation>; reply to: $LEARN_UKRAINIAN_DISPATCH_TASK_ID" |

@@ -1,0 +1,234 @@
+"""Automatic path grants (#3322): the dispatcher widens a scope only by the reviewed rule."""
+
+import concurrent.futures
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from lu_machinery.config_layer import load_config
+from lu_machinery.dispatcher import cli, ownership, path_grants, store
+from tests.dispatcher.conftest import run_git
+from tests.helpers.product_tree import configured_roots  # noqa: F401 - pytest fixture
+
+pytestmark = pytest.mark.usefixtures("configured_roots")
+PLAIN, NEW = "tests/api/test_news.py", "tests/api/test_brand_new.py"
+
+
+@pytest.fixture
+def task(tmp_path, monkeypatch):
+    """A running write task in a checkout whose fetched default branch holds one file of each kind."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    run_git(root, "init", "--template=", "-b", "main")
+    files = {
+        PLAIN: "from lu_machinery.api import news_router\n", "CHANGELOG.md": "# Changelog\n",
+        "tests/api/test_listed.py": "", "tests/api/conftest.py": "", "tests/api/data.json": "{}",
+        "tests/api/test_covers.py": "from lu_machinery.dispatcher import store\n",
+        "tests/api/test_names.py": "TARGET = 'lu_machinery/config/fleet_repos.yaml'\n",
+        "tests/api/test_wide.py": "import pytest\npytestmark = pytest.mark.repo_wide\n",
+        "tests/api/test_broken.py": "def (\n",
+        "lu_machinery/ci/pr-affected-guards.txt": "tests/api/test_listed.py::test_one\n",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    (root / "tests/api/test_link.py").symlink_to("test_news.py")
+    (root / "tests/work").symlink_to("api")
+    run_git(root, "add", "-A")
+    run_git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-m", "base")
+    run_git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    run_git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "worker")
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    (tmp_path / "tasks").mkdir()
+    record = dict(schema_version=2, task_id="worker", run_nonce="nonce", status="running", mode="workspace-write",
+                  worktree_path=str(root), repo="machinery", repository_id="org/repo", publish_branch="topic",
+                  owned_paths=["original.txt"], options={})
+    store.replace(record)
+    return record
+
+
+def ask(*paths, task_id="worker"):
+    return store.auto_grant_paths(task_id, "nonce", list(paths), "Pins the renamed field")
+
+
+def test_listed_files_are_granted_once_and_recorded(task):
+    """Defect class: a grant that is not durable, not attributable to its rule, or doubled by a retry."""
+    receipt = ask(NEW, PLAIN)
+    assert ask(PLAIN, NEW)["grant_id"] == receipt["grant_id"]
+    assert ask("CHANGELOG.md")["grant"]["rules"] == {"CHANGELOG.md": "changelog"}
+    current = store.read("worker")
+    first, second = current["owned_path_grants"]
+    assert first["automatic"] and first["rules"] == {NEW: "python-tests", PLAIN: "python-tests"}
+    assert (first["granted_by"], first["approval_ref"]) == ("dispatcher", path_grants.RULE)
+    assert ownership.effective_scope(current) == ["original.txt", NEW, PLAIN, "CHANGELOG.md"]
+    assert current["owned_paths"] == ["original.txt"] and second["owned_paths"] == ["CHANGELOG.md"]
+
+
+@pytest.mark.parametrize(("path", "reason"), [
+    ("tests/api/conftest.py", "not_on_the_allowlist"), ("tests/api/data.json", "not_on_the_allowlist"),
+    ("tests/api/helpers.py", "not_on_the_allowlist"), ("tests/api", "not_on_the_allowlist"),
+    ("tests/api/deep/test_x.py", "not_on_the_allowlist"), ("tests/dispatcher/test_x.py", "not_on_the_allowlist"),
+    ("tests/machinery_tests.txt", "not_on_the_allowlist"), ("tests/flake_quarantine.yaml", "not_on_the_allowlist"),
+    ("lu_machinery/api/news_router.py", "not_on_the_allowlist"), ("docs/release.md", "not_on_the_allowlist"),
+    ("lu_machinery/config/path_grants.yaml", "not_on_the_allowlist"), (".github/workflows/x.yml", "literal"),
+    ("tests/api/test_host_guard.py", "protected_test_name"), ("tests/api/test_reviewHook.py", "protected_test_name"),
+    ("tests/api/test_listed.py", "guard_test"), ("tests/api/test_covers.py", "covers_a_protected_path"),
+    ("tests/api/test_names.py", "covers_a_protected_path"), ("tests/api/test_wide.py", "covers_a_protected_path"),
+    ("tests/api/test_broken.py", "covers_a_protected_path"), ("tests/api/test_link.py", "not_a_regular_file"),
+    ("tests/work/test_news.py", "not_a_regular_file"), ("tests/ops/test_new_tree.py", "not_a_regular_file"),
+    ("tests/api/../api/test_news.py", "literal"), ("tests/api/test_*.py", "literal"),
+    ("tests/api/test_news.py/", "literal"), ("tests/api/test_[a].py", "literal"), ("/etc/hosts", "literal"),
+])
+def test_every_other_path_refuses_the_whole_request(task, path, reason):
+    """Defect class: a guard, shared test file, registry, code path or ambiguous spelling is granted."""
+    before = store.record_path("worker").read_bytes()
+    with pytest.raises(ValueError, match=reason):
+        ask(NEW, path)
+    assert store.record_path("worker").read_bytes() == before
+
+
+def test_an_uncommitted_link_and_an_unfetched_default_branch_refuse(task):
+    """Defect class: the check trusts the worktree's file type, or passes when the trusted tree is unknown."""
+    root = Path(task["worktree_path"])
+    (root / NEW).symlink_to("conftest.py")
+    with pytest.raises(path_grants.Refused, match="not_a_regular_file"):
+        ask(NEW)
+    run_git(root, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    with pytest.raises(path_grants.Refused, match="default_branch_unreadable"):
+        ask(PLAIN)
+
+
+def test_six_paths_are_the_lifetime_limit(task):
+    """Defect class: the limit counts one request, so repeated requests widen a scope without end."""
+    for index in range(5):
+        ask(f"tests/api/test_new_{index}.py")
+    with pytest.raises(path_grants.Refused, match="more_than_6"):
+        ask(NEW, PLAIN)
+    ask(NEW)
+    with pytest.raises(path_grants.Refused, match="more_than_6"):
+        ask(PLAIN)
+    assert len(store.read("worker")["owned_path_grants"]) == 6
+
+
+@pytest.mark.parametrize(("other", "refusal"), [
+    ({"owned_paths": [PLAIN]}, "owned_by"), ({"owned_paths": ["tests"]}, "owned_by"),
+    ({"owned_paths": ["tests/**"]}, "owned_by"), ({"owned_paths": []}, "owned_by"),
+    ({"owned_paths": ["docs"], "status": "spawning", "owned_path_grants": [
+        {"task_id": "other", "run_nonce": "n", "grant_id": "g", "owned_paths": [PLAIN]}]}, "owned_by"),
+    ({"owned_paths": ["docs"], "owned_path_grants": [{"task_id": "wrong"}]}, "live_owner_unknown"),
+    ({"owned_paths": ["docs"]}, None), ({"owned_paths": ["tests"], "repo": "public"}, None),
+    ({"owned_paths": ["tests"], "status": "done"}, None), ({"owned_paths": ["tests"], "mode": "read-only"}, None),
+])
+def test_live_owners_refuse(task, other, refusal):
+    """Defect class: a live owner is missed, whichever way its scope covers the path."""
+    store.replace({**task, "task_id": "other", "run_nonce": "n", **other})
+    if refusal is None:
+        assert ask(PLAIN)["owned_paths"] == [PLAIN]
+        return
+    with pytest.raises(path_grants.Refused, match=refusal) as caught:
+        ask(PLAIN)
+    assert "other:" not in str(caught.value)
+
+
+def test_an_unreadable_task_record_refuses(task):
+    """Defect class: a live owner whose record cannot be read counts as no owner."""
+    store.record_path("damaged").write_text('{"task_id": "damaged", "status": "running"')
+    with pytest.raises(path_grants.Refused, match="live_tasks_unreadable"):
+        ask(PLAIN)
+
+
+def test_two_tasks_never_get_the_same_path(task):
+    """Defect class: the ownership check and the grant are two steps, so concurrent requests both pass."""
+    names = [f"worker-{index}" for index in range(4)]
+    for name in names:
+        store.replace({**task, "task_id": name})
+
+    def attempt(name):
+        try:
+            return bool(ask(PLAIN, task_id=name))
+        except path_grants.Refused:
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        assert sorted(pool.map(attempt, names)) == [False, False, False, True]
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"mode": "read-only"}, "sealed"), ({"research_task_family": "bounded_implementation"}, "sealed"),
+    ({"bounded": True}, "sealed"), ({"review_attempt": {}}, "sealed"), ({"rules_seat": "short"}, "short_rules_scope"),
+    ({"orchestrator": {}}, "orchestrator"), ({"settling_at": "now"}, "not settling"),
+    ({"repo": "willow"}, "repository_not"), ({"repo": None}, "repository_not"),
+    ({"repo": "unknown"}, "repository_not"), ({"owned_paths": []}, "unrestricted"),
+])
+def test_sealed_tasks_and_unlisted_repositories_get_nothing(task, change, reason):
+    """Defect class: a task whose scope is sealed, unrestricted or outside the allowlist is widened."""
+    store.replace({**task, **change})
+    with pytest.raises(ValueError, match=reason):
+        ask(PLAIN)
+    assert "owned_path_grants" not in store.read("worker")
+
+
+def test_a_listed_external_repository_is_refused(task, monkeypatch):
+    """Defect class: listing an external repository by mistake opens it."""
+    monkeypatch.setattr("lu_machinery.dispatcher.git.resolve_repo", lambda key: (Path(), {"external": True}))
+    with pytest.raises(path_grants.Refused, match="repository_not_on_the_allowlist"):
+        ask(PLAIN)
+
+
+def test_command_serves_only_the_task_itself(task, monkeypatch, capsys):
+    """Defect class: one task widens another, or a placed task writes to a store that is not the authority."""
+    args = ["request-paths", "worker", "--run-nonce", "nonce", "--owned-path", PLAIN, "--reason", "Pins the field"]
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "other")
+    assert cli.main(args) == 2 and "only the running task itself" in capsys.readouterr().err
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "worker")
+    with monkeypatch.context() as placed:
+        placed.setenv(ownership.PLACED_WORKTREE_ENV, task["worktree_path"])
+        assert cli.main(args) == 2 and "needs_coordinator" in capsys.readouterr().err
+    assert "owned_path_grants" not in store.read("worker")
+    assert cli.main([*args[:-1], "two\nlines"]) == 2
+    capsys.readouterr()
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["grant"]["rules"] == {PLAIN: "python-tests"}
+
+
+def test_reviewer_and_audit_see_every_automatic_path(task, monkeypatch, capsys):
+    """Defect class: a scope widened without the coordinator stays invisible to the reviewer or the audit."""
+    assert path_grants.review_note("worker", "topic", "machinery") == ""
+    ask(PLAIN)
+    monkeypatch.delenv(ownership.TASK_ID_ENV)
+    store.grant_paths("worker", "nonce", ["docs/x.md"], "reason", "message")
+    for author, branch in (("worker", None), (None, "topic")):
+        note = path_grants.review_note(author, branch, "machinery")
+        assert f"- `{PLAIN}` (rule python-tests, task worker): Pins the renamed field" in note
+        assert "docs/x.md" not in note
+    assert path_grants.review_note(None, None, "machinery") == path_grants.review_note("worker", "topic", "public") == ""
+    assert cli.main(["path-grants"]) == 0
+    audit = json.loads(capsys.readouterr().out)
+    assert list(audit["grants_per_day"].values()) == [{"automatic": 1, "coordinator": 1}]
+    assert [(row["task_id"], row["path"]) for row in audit["automatic_paths"]] == [("worker", PLAIN)]
+    assert [cli.main(["path-grants", "--days", days]) for days in ("0", "9999999", "99999999999")] == [2, 2, 2]
+
+
+def test_no_tracked_guard_or_protected_file_is_on_this_repository_list():
+    """Defect class: a rule change that lists a guard test or a High path of machinery itself."""
+    root = Path(__file__).parents[2]
+    rule = load_config("path_grants.yaml").data
+    machinery = rule["repositories"]["machinery"]
+    guards = {line.split("::")[0] for line in (root / machinery["guard_list"]).read_text().split()}
+    tracked = subprocess.run(["git", "-C", str(root), "ls-files"], capture_output=True, text=True, check=True,
+                             timeout=30).stdout.split("\n")
+    granted = set()
+    for path in filter(None, tracked):
+        try:
+            path_grants._rule(path, machinery, rule["protected_words"])
+        except path_grants.Refused:
+            continue
+        granted.add(path)
+    assert "tests/api/test_news_router.py" in granted
+    assert not granted & guards
+    assert all(path == "CHANGELOG.md" or path.startswith("tests/") for path in granted)
+    assert {path_grants._tier(path, "agentic-machinery/machinery") for path in granted} == {"trivial", "low"}

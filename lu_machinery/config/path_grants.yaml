@@ -1,0 +1,38 @@
+# The rule for owned paths a running write task gets without asking the coordinator (#3322, council 2026-12-23).
+# lu_machinery/dispatcher/path_grants.py applies it; dispatch-must-use-worktree.md explains it to workers.
+# A path outside these lists, and every doubt, stays the coordinator's decision (`dispatch grant-paths`).
+#
+# `files` are exact files. `directories` hold test files directly inside them, named prefix + name + suffix.
+# Never add conftest.py, fixtures, helpers, quarantine or shard files, test manifests, executable proof files,
+# registries, agent-facing docs, learner pages, or a tree that tests a guard, hook, review, dispatch, publish or
+# security path. The check refuses those again by review tier, by `security_paths.py`, by the repository's own
+# guard list, by `protected_words` in the file name, and by what an existing test imports or names.
+schema_version: path-grants.v1
+
+# Paths one task can get this way over its whole life.
+max_paths_per_task: 6
+
+# A test whose file name holds one of these words needs the coordinator, even in a listed directory.
+protected_words: [admission, auth, ci, confinement, contract, contracts, credential, csp, delegate, dispatch,
+                  gate, guard, hook, isolation, lock, locks, ownership, permission, policy, provenance, publish,
+                  purity, redaction, registry, release, review, routing, rules, safe, safety, sandbox, sanitize,
+                  secret, security, token, withholding, xss]
+
+repositories:
+  machinery:
+    guard_list: lu_machinery/ci/pr-affected-guards.txt
+    rules:
+      changelog:
+        files: [CHANGELOG.md]
+      python-tests:
+        directories: [tests/api, tests/credits, tests/drill, tests/goal_driver, tests/intake, tests/ops,
+                      tests/research, tests/session_canary, tests/signals, tests/telemetry, tests/work]
+        prefix: test_
+        suffix: .py
+  public:
+    guard_list: scripts/ci/pr-affected-guards.txt
+    rules:
+      site-unit-tests:
+        directories: [site/tests/unit]
+        prefix: ''
+        suffix: .test.ts
