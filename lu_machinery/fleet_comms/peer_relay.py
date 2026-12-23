@@ -697,11 +697,13 @@ def _refusal(code: str, **details: Any) -> int:
 
 
 def _ledger_owner(repository: str, number: int) -> str | None:
-    """The task main's ownership ledger names for the PR; empty for a record without one, None without a record."""
+    """The task main's ownership ledger names for the PR; empty for custody without a task, None without a record."""
     from lu_machinery.orchestration import pr_ownership
 
     try:
         handoff = pr_ownership.load(pr_ownership.state_path())["handoffs"].get(pr_ownership.pr_key(repository, number))
+        if handoff and (pr_ownership.decision_custody(handoff) or pr_ownership.keeper_custody(handoff)):
+            return ""
         return (handoff.get("successor") or "") if handoff else None
     except (OSError, ValueError, KeyError, TypeError, pr_ownership.OwnershipError):
         raise Refused("relay_review_pr_unavailable") from None
@@ -750,7 +752,7 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> tupl
     """A review in the parent's repository, and whether this run dispatched it.
 
     ``review-dispatch`` checked the branch before naming this parent and run nonce. The caller must check who owns
-    the PR of a review that another session dispatched, and only its finished verdict and labels are open to it.
+    the PR of a review that another session dispatched. Only the PR's owner in main's ledger may wait for that review.
     """
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.fleet_repos import same_repository
@@ -761,13 +763,14 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> tupl
         child = None
     own = (child is not None and child.get("parent_task_id") == parent["task_id"]
            and child.get("parent_run_nonce") == parent["run_nonce"])
-    if (child is None or (request["verb"] == "review-wait" and not own)
-            or child.get("schema_version") != 2 or child.get("mode") != "read-only"
+    if (child is None or child.get("schema_version") != 2 or child.get("mode") != "read-only"
             or child.get("require_review_verdict") is not True
             or child.get("review_mode", "cross_family") != "cross_family"
             or child.get("task_id") != request["review_task"]
             or not same_repository(child.get("repository"), parent.get("repository"))
-            or not child.get("review_branch")):
+            or not child.get("review_branch")
+            or (request["verb"] == "review-wait" and not own
+                and _ledger_owner(str(child["repository"]), child.get("pr") or 0) != parent["task_id"])):
         raise Refused("relay_review_child_not_owned")
     return child, own
 
@@ -862,7 +865,10 @@ def check_queued_writer(ticket: Mapping[str, Any]) -> None:
     repository = ascii_repo_slug(record.get("repository"), strip=False)
     branch, number, head = ticket["branch"], ticket["pr"], ticket["pinned_head"]
     try:
-        own = (record.get("pr") in (None, number) if branch == (record.get("publish_branch") or record.get("worktree_branch"))
+        owner = _ledger_owner(repository, number) if repository is not None else None
+        own = (owner == record["task_id"] if owner
+               else record.get("pr") in (None, number)
+               if branch == (record.get("publish_branch") or record.get("worktree_branch"))
                else repository is not None and _owns_branch(record, repository, number, head, branch))
     except Refused as exc:
         raise ValueError(f"queued_review_writer_unverified: {exc.code}") from None
@@ -976,18 +982,28 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     # recorder's decision too: it carries an approval over one clean update from the default branch (#3319).
     if verb not in {"review-finding", "review-record"} and pr.get("headRefOid") != head:
         raise Refused("relay_review_head_moved")
-    if branch == recorded:
-        if record.get("pr") is not None and record["pr"] != number:
-            raise Refused("relay_review_pr_mismatch")
+    # Main's ownership ledger decides who acts on the PR, whatever its branch is called. A PR it gives to no task
+    # belongs to the writer of its branch, and a review to the run that ordered it.
+    owner = _ledger_owner(repository, number)
+    held = owner == record["task_id"]
+    if branch == recorded and not held and record.get("pr") not in (None, number):
+        raise Refused("relay_review_pr_mismatch")
+    if verb == "pr-accept":
+        allowed = branch == recorded
+    elif owner:
+        allowed = held or (own and verb == "review-wait")  # a run may always read the review it ordered
+    elif own:
+        allowed = True
+    elif branch == recorded:
         # Dispatch records a takeover's publish branch before the task accepts the PR, so only its own worktree
         # branch or the ledger lets it act on a review that another session ordered.
-        if (child is not None and not own and (owner := _ledger_owner(repository, number)) != record["task_id"]
-                and (owner is not None or branch != record.get("worktree_branch"))):
-            raise Refused("relay_review_branch_mismatch")
-    elif not own and (verb == "pr-accept" or not _owns_branch(record, repository, number, pr["headRefOid"], branch)):
+        allowed = child is None or (owner is None and branch == record.get("worktree_branch"))
+    else:
+        allowed = _owns_branch(record, repository, number, pr["headRefOid"], branch)
+    if not allowed:
         raise Refused("relay_review_branch_mismatch")
-    # The other labels dispute the reviewer's finding: they stay with the session that ordered the review.
-    if verb == "review-finding" and not own and request["label"] != "fixed":
+    # The other labels dispute the reviewer's finding: they stay with the session that ordered the review, or move with the PR.
+    if verb == "review-finding" and not (own or held) and request["label"] != "fixed":
         raise Refused("relay_review_label_not_owned")
 
     if local_brief is None and verb != "review-wait":
@@ -1063,9 +1079,14 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
 
 
 def _review_author(request: Mapping[str, Any], record: Mapping[str, Any]) -> str:
-    model = record.get("model")
-    if not isinstance(model, str) or not model or request.get("author_model", model) != model:
-        raise Refused("relay_review_author_mismatch")
+    """The author the request names, else the task's own model.
+
+    It only adds an author: the resolver, admission and the verdict recorder read every author family from the
+    PR's commits. A seat of a two-family change needs an author outside its own family, often not this task.
+    """
+    model = request.get("author_model", record.get("model"))
+    if not isinstance(model, str) or not model:
+        raise Refused("relay_review_author_unknown")
     return model
 
 
@@ -1103,17 +1124,20 @@ def _resolve_local_dispatch(request: Mapping[str, Any], record: Mapping[str, Any
         )
     except closeout_cli.CloseoutStateError:
         raise Refused("relay_review_resolution_unavailable") from None
-    selected = receipt.get("selected")
-    if code or not isinstance(selected, dict) or not isinstance(invocation := selected.get("invocation"), str):
+    seats = [selected] if isinstance(selected := receipt.get("selected"), dict) else receipt.get("quorum") or []
+    if code or not seats:
         raise Refused("relay_review_resolution_unavailable")
-    words = shlex.split(invocation)
-    if "dispatch" not in words:
-        raise Refused("relay_review_resolution_unavailable")
-    picked = vars(cli.build_parser().parse_args(words[words.index("dispatch"):]))
-    if any(picked[key] != request.get(key) for key in ("agent", "model", "effort", "codex_account", "agy_account")):
-        raise Refused("relay_review_route_changed")
-    # Claude's resolver judges the account in the request, even when the catalog invocation omits that flag.
-    if picked["claude_account"] is not None and picked["claude_account"] != request.get("claude_account"):
+
+    def picks(seat: Mapping[str, Any]) -> bool:
+        words = shlex.split(seat["invocation"]) if isinstance(seat.get("invocation"), str) else []
+        if "dispatch" not in words:
+            raise Refused("relay_review_resolution_unavailable")
+        picked = vars(cli.build_parser().parse_args(words[words.index("dispatch"):]))
+        # Claude's resolver judges the account in the request, even when the catalog invocation omits that flag.
+        return (all(picked[key] == request.get(key) for key in ("agent", "model", "effort", "codex_account", "agy_account"))
+                and picked["claude_account"] in (None, request.get("claude_account")))
+
+    if not any(picks(seat) for seat in seats):
         raise Refused("relay_review_route_changed")
     _review_receipt(record, "review-resolved", pr, head, brief_sha256=brief_sha256, resolver=receipt)
 

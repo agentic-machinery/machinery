@@ -291,6 +291,21 @@ def test_local_review_rejects_nonlocal_or_inconsistent_parent(author, monkeypatc
     launch.assert_not_called()
 
 
+@pytest.mark.parametrize("seat", [0, 1])
+def test_broker_starts_either_seat_of_a_resolved_pair(author, monkeypatch, capsys, seat):
+    """Defect class (#3414): a change with two author families resolves to two seats, and the broker starts neither."""
+    pair = [("codex", MODEL), ("agy", "gemini-4-neon-high")]
+    author.resolution.clear()
+    author.resolution.update(selected=None, quorum=[
+        {"invocation": f"dispatch --agent {agent} --model {model} --effort high"} for agent, model in pair])
+    author.request.update(agent=pair[seat][0], model=pair[seat][1], author_model="claude-opus-5-6")
+    started = []
+    monkeypatch.setattr(cli, "_dispatch", lambda args, _submission=None: started.append(
+        (args.model, args.review_author_model)) or 0)
+    assert _host_request(monkeypatch, "review-dispatch", author.request) == 0, capsys.readouterr().out
+    assert started == [(pair[seat][1], "claude-opus-5-6")]
+
+
 @pytest.mark.parametrize(("defect", "reason"), [
     ("foreign", "relay_review_branch_mismatch"), ("moved", "relay_review_head_moved"),
     ("other-pr", "relay_review_pr_mismatch"),

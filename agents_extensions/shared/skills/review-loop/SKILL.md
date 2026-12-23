@@ -47,6 +47,10 @@ Before each round and after each wait, drain the inbox for a
      ${CLAUDE_ACCOUNT:+--claude-account "$CLAUDE_ACCOUNT"}
    ```
 
+   `AUTHOR_MODEL` is the model of an author of the PR's commits, not yours if you committed nothing. A change by two
+   families can return two seats in `quorum`: dispatch both, each with the `AUTHOR_MODEL` of an author outside that
+   seat's family.
+
    Set `CLAUDE_ACCOUNT` only if the dispatch will pass the same `--claude-account`. Add `--owned-path`,
    `--subject-seat` or `--subject-family` when the change governs a seat's adapter or reviewer hooks. Keep the
    returned model, every account flag in `invocation` (`REVIEW_ACCOUNT_FLAGS`) and
