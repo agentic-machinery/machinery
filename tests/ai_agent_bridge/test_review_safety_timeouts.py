@@ -29,12 +29,3 @@ def test_primary_checkout_root_worktree_list_timeout_returns_root(tmp_path: Path
     with patch("subprocess.run", side_effect=fake_run):
         res = safety.primary_checkout_root(tmp_path)
     assert res == tmp_path.resolve()
-
-
-def test_list_repo_worktree_paths_timeout_returns_frozenset_root(tmp_path: Path) -> None:
-    with patch(
-        "subprocess.run",
-        side_effect=subprocess.TimeoutExpired(["git", "worktree"], safety.DEFAULT_GIT_TIMEOUT_SECONDS),
-    ):
-        res = safety.list_repo_worktree_paths(tmp_path)
-    assert res == frozenset({tmp_path.resolve()})

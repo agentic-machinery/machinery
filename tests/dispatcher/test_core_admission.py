@@ -211,6 +211,10 @@ _NEWEST_OPUS = "claude-opus-5-6"  # what the bare alias runs
         pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_NEWEST_OPUS, _HAIKU), _NEWEST_OPUS, "done", id="subagent-attested"),
         pytest.param("opus", (_NEWEST_OPUS, "claude-opus-5"), (), (_NEWEST_OPUS, "claude-opus-5"), None, "failed",
                      id="mid-run-refusal-fallback-accepted"),
+        pytest.param("opus", (_NEWEST_OPUS, "claude-opus-4-8"), (_HAIKU,), (_NEWEST_OPUS, "claude-opus-4-8", _HAIKU),
+                     None, "failed", id="answering-model-lost-after-cybersecurity-fallback"),
+        pytest.param("opus", (_NEWEST_OPUS, "claude-opus-4-8"), (), (_NEWEST_OPUS, "claude-opus-4-8"), None,
+                     "rate_limited", id="answering-model-lost-on-overload-after-fallback"),
         pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_HAIKU,), None, "failed", id="subagent-usage-disagreement"),
         pytest.param("opus", (_NEWEST_OPUS,), (), (_NEWEST_OPUS,), _NEWEST_OPUS, "done", id="request-echo-instead-of-plain-executor"),
     ],
@@ -231,6 +235,8 @@ def test_claude_worker_settles_from_executed_model(
                   for model in auxiliary)
     events.append({"type": "result", "subtype": "success", "is_error": False, "result": 'done\nchanges: "none"',
                    "modelUsage": {model: {"canonicalModel": model} for model in usage}})
+    if expected_status == "rate_limited":
+        events[-1] |= {"is_error": True, "api_error_status": 529, "result": "API Error: 529 Overloaded."}
     stream = "\n".join(map(json.dumps, events))
     code = f"import sys\nsys.stdin.read()\nprint({stream!r})\n"
     tasks = tmp_path / "tasks"
@@ -262,11 +268,15 @@ def test_claude_worker_settles_from_executed_model(
         assert settled["error"] == (
             f"claude_model_identity_unverified: expected {claude.model_id(requested)}, attested {attested or 'none'}"
         )
+    elif expected_status == "rate_limited":
+        assert settled["error"] == "claude: API Error: 529 Overloaded."
     else:
         assert settled["error"] is None
     assert (settled["resolved_model"], settled["resolved_model_known"], settled["resolved_model_source"]) == (
         (attested, True, "claude-stream-json") if attested else ("unknown", False, "pending")
     )
+    # Defect: a safeguard switch left no trace of the model that answered (#3160).
+    assert settled.get("switched_models") == (list(main_thread) if len(main_thread) > 1 else None)
 
 
 def _spawn_refused_record(tmp_path, monkeypatch, task_id):
@@ -1864,12 +1874,18 @@ def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
     from lu_machinery.dispatcher.providers import claude as claude_provider
     from lu_machinery.review import model_catalog
 
-    assert claude_provider.model_id(" sonnet [1m] ") == "claude-sonnet-5-5"
+    assert claude_provider.model_id(" sonnet [1m] ") == "claude-sonnet-5-6"
     assert claude_provider.model_id(" haiku [1m] ") == "claude-haiku-5-5"
 
-    for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
-        with pytest.raises(ValueError, match="retired in the model catalog"):
-            checks.check_model_admission("claude", alias, "read-only", {}, b"")
+    # A family whose newest model is retired: its alias is refused, too.
+    retired = deepcopy(model_catalog.load_model_catalog())
+    del retired["models"]["claude-sonnet-5-6"]
+    with monkeypatch.context() as patched:
+        for module in (model_catalog, checks):
+            patched.setattr(module, "load_model_catalog", lambda *_a, **_k: retired)
+        for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
+            with pytest.raises(ValueError, match="retired in the model catalog"):
+                checks.check_model_admission("claude", alias, "read-only", {}, b"")
     # Control: an active native Claude alias remains admitted.
     checks.check_model_admission("claude", "opus", "read-only", {}, b"")
 

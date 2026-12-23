@@ -42,20 +42,16 @@ draft, a pending human input or a running command.
 
 ## Inbox
 
-Read each delivery in full, apply it, record the outcome, then acknowledge that one delivery.
-An instruction you must hold counts as applied once its issue records it with an owner and a next
-action and an open tracker item of a
-[kind `render` lists](references/recipes.md#drain-ordinary-deliveries) links that issue. Leave
-anything unread, refused or uncertain unacknowledged, and record its ID, owner and next action.
-Follow the [drain recipe](references/recipes.md#drain-ordinary-deliveries).
+Read each delivery in full, apply it, record the outcome, then acknowledge that one delivery. The
+[drain recipe](references/recipes.md#drain-ordinary-deliveries) says how, and what counts as applied for an
+instruction you must hold.
 
 ## Evidence
 
-Verify every reported fact this turn with a command, file line, run ID or SHA. Label a gap
-`NOT CHECKED` with the command that would settle it. Probe a limitation before relying on it.
-Keep [tool results small](references/recipes.md#keep-tool-results-small). For claims in reports,
-owner messages and handoff notes, render live
-[reading slots](references/recipes.md#render-a-cto-draft) before sending or writing.
+Core P0 binds. Label a gap `NOT CHECKED` with the command that would settle it, and keep
+[tool results small](references/recipes.md#keep-tool-results-small). Render the live
+[reading slots](references/recipes.md#render-a-cto-draft) of a report, owner message or handoff note right before
+you send or write it.
 
 ## The owner
 
@@ -90,10 +86,9 @@ Follow core P6 and operator-expectations item 12 for approval and escalation. Wh
 that only the owner can make waits, verify the restriction, record the residual and its
 workaround, and continue independent approved work.
 
-Read core P2, `model-assignment.md`, the catalog's `review_ladders` and the served rules
-before routing or setting a budget. A current tracker order takes precedence over a
-conflicting catalog entry. Record the mismatch as a rules change item. At a quota limit, seat
-the next eligible reviewer the resolver returns.
+Read core P2 and `model-assignment.md` before routing or setting a budget. A current tracker order takes
+precedence over a conflicting catalog entry; record the mismatch as a rules change item. At a quota limit,
+seat the next eligible reviewer the resolver returns.
 
 ## What to read when
 

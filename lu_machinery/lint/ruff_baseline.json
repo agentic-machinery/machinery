@@ -2061,34 +2061,6 @@
       "occurrence": 0
     },
     {
-      "path": "lu_machinery/bakeoff/score_b1_writer_output.py",
-      "code": "BLE001",
-      "scope": "_artifact_report",
-      "line_fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/bakeoff/score_b1_writer_output.py",
-      "code": "BLE001",
-      "scope": "_artifact_report",
-      "line_fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4",
-      "occurrence": 1
-    },
-    {
-      "path": "lu_machinery/bakeoff/score_b1_writer_output.py",
-      "code": "BLE001",
-      "scope": "_artifact_report",
-      "line_fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4",
-      "occurrence": 2
-    },
-    {
-      "path": "lu_machinery/bakeoff/score_b1_writer_output.py",
-      "code": "BLE001",
-      "scope": "_artifact_report",
-      "line_fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4",
-      "occurrence": 3
-    },
-    {
       "path": "lu_machinery/ci/audit_dependencies.py",
       "code": "BLE001",
       "scope": "resolve_cve_to_ghsa",

@@ -40,7 +40,7 @@ at the **onboarding contract** for ownership and experimental ACPX scope; this r
 | Caveman | Optional output-style compression (lite default); never persisted GitHub/curriculum text |
 
 - ACP / ACPX are **toolless**. Use them only for inter-agent communication (state transfer). Do **not** use `ask-*` ACP/ACPX for plan, create, review, or design tasks.
-- Use toolful native or dispatch seats for planning, implementation, review and design. Route Grok 4.7 coding through xAI's Grok CLI. Formal Grok review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false. Use the resolver's non-xAI pick for Grok-authored work. For AGY, use bounded task-level work and eligible review (operator decision 2026-10-03, #9584). Kimi is retired (OO-58, #11327).
+- Use toolful native or dispatch seats for planning, implementation, review and design. Grok is closed for the fleet: never dispatch or ask it. For AGY, use bounded task-level work and eligible review (operator decision 2026-10-03, #9584). Kimi is retired (OO-58, #11327).
 - Explicit: `ask-* --type review` over ACP is **not** the review-of-record path when the reviewer needs to read the tree. Review of record = the `review-loop` skill (qualified toolful exact-head approval, bound with `record_cf_verdict.py`, then same-head CI).
 - Caveman is **style**, not transport. Default intensity: **lite** (drop filler/hedging, keep articles and full sentences). Never use it as a substitute for fleet-comms durable state, and never caveman persisted artifacts (commits, PR/issue bodies, curriculum, runbooks, review-of-record text posted on GitHub).
 
@@ -72,6 +72,8 @@ Use the launcher-provided worker identity throughout the
 ## Plane modes
 
 ```bash
+curl -fsS "http://127.0.0.1:8765/api/comms/v1/plane-status"
+# When the Monitor does not answer or returns an error:
 .venv/bin/python -I -m lu_machinery.fleet_comms plane-status
 ```
 
@@ -98,13 +100,18 @@ cold-prompts; silent plane flips; “for now” cutovers.
 ## Required primitives (tool-backed)
 
 ```bash
-# Topology / health / parity
-.venv/bin/python -I -m lu_machinery.fleet_comms plane-status
-.venv/bin/python -I -m lu_machinery.fleet_comms metrics
+# Topology / health / parity: the Monitor serves these reads (workflow.md § Monitor API URL map)
+curl -fsS "http://127.0.0.1:8765/api/comms/v1/plane-status"
+curl -fsS "http://127.0.0.1:8765/api/comms/v1/metrics"
+curl -fsS "http://127.0.0.1:8765/api/comms/v1/dead-letters?since=all&include_cleanup=true"
+# Queued and running deliveries with status and recipient (/api/fleet/seats counts queued only):
 .venv/bin/python -I -m lu_machinery.fleet_comms backlog
-.venv/bin/python -I -m lu_machinery.fleet_comms dead-letters
+# When the Monitor does not answer or returns an error, the CLI has the same reads:
+.venv/bin/python -I -m lu_machinery.fleet_comms plane-status   # also metrics, dead-letters
 
 # Continuity (lease already claimed by launcher — do not re-open)
+curl -fsS "http://127.0.0.1:8765/api/session-streams/v1/digest/epic:<N>?limit=20"
+# When the Monitor does not answer or returns an error:
 .venv/bin/python -m lu_machinery.session_streams tail --stream epic:<N> --limit 20
 
 # Cross-family PR review and landing: the review-loop and full-send / full-stop skills.
@@ -128,7 +135,7 @@ concentration to an orchestrator or scheduler. A “No ledger update” cue is
 stale activity evidence, not provider-liveness proof and not authority to
 reclaim a lease early. Corroborate headroom with
 `.venv/bin/python -m lu_machinery.fleet.capacity_pick` and
-`.venv/bin/python -m lu_machinery.fleet.usage show` (2026-10-16) and durable authority
+`.venv/bin/python -m lu_machinery.fleet.usage show` (2026-10-16; it reads `/api/state/routing-budget?transport=dispatch`, prepaid balances included, and probes natively when the Monitor does not answer) and durable authority
 job/reservation state. The dashboard is read-only: its filters, search,
 details, and load-more controls never select, retry, cancel, reclaim, or reroute
 work.
@@ -173,10 +180,10 @@ Every epic driver session (any harness) MUST:
 
 ## Operator launch surface (#5632)
 
-- Driver entrypoints: `./start-claude-driver.sh --epic <epic> [--model claude-opus-5-5]`,
+- Driver entrypoints: `./start-claude-driver.sh --epic <epic> [--model claude-opus-5-6]`,
   and `./start-codex-driver.sh --epic <epic>`. Interactive launchers reject `--epic`.
 - Gemini/AGY (Flash) is not an epic-driver seat (operator decision 2026-10-03, #9584).
-- Seat routing reminder: `docs/runbooks/epic-orchestrator-roster.md` (Opus 5.5 is the Claude driver and worker — it
+- Seat routing reminder: `docs/runbooks/epic-orchestrator-roster.md` (Opus 5.6 is the Claude driver and worker — it
   spends the cross-family review-of-record seat). **Live policy** is still
   `model_catalog.orchestrator_seats` + `/api/rules?scope=task:routing` (or `scope=full`).
 - **Codex is the named alternate for the harness / infra and DevOps streams** (re-added
@@ -228,7 +235,7 @@ Never auto-reset branches for review thrash. Do not reintroduce sealed formal CF
 For normal **read-only inter-agent communication**, ACP is the only provider
 transport. Fleet launchers make ordinary (non-review) `ask-*` and `discuss`
 calls that name **2 to 4 distinct enabled seats** use the durable ACP controller:
-Codex, Claude, Cursor, Pool, AGY, GLM, and DeepSeek. Kimi seats are never participants (retired, OO-58, #11327; the runtime refuses them). Grok 4.7 coding runs through xAI's Grok CLI. See [model assignment](model-assignment.md) for eligible review routes.
+Codex, Claude, Cursor, Pool, AGY, GLM, and DeepSeek. Kimi seats are never participants (retired, OO-58, #11327; the runtime refuses them). Grok is closed for the fleet. See [model assignment](model-assignment.md) for eligible review routes.
 Any other participant count is rejected before a conversation begins. Operators
 can inspect the direct command with
 `.venv/bin/python -I -m lu_machinery.fleet_comms acp-discuss --help`.

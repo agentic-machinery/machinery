@@ -48,8 +48,7 @@
    "limit": 5,
    "path": 4,
    "provider_account": 3,
-   "recipient_channel": 2,
-   "repository": 1
+   "recipient_channel": 2
   },
   "agents_extensions/shared/hooks/shell_redirects.py": {
    "limit": 2
@@ -335,7 +334,7 @@
   },
   "lu_machinery/ai_agent_bridge/_ask_contract.py": {
    "effort": 5,
-   "limit": 2
+   "limit": 1
   },
   "lu_machinery/ai_agent_bridge/_cli.py": {
    "effort": 6,
@@ -364,7 +363,7 @@
   },
   "lu_machinery/ai_agent_bridge/_inbox_watch.py": {
    "interval_timeout": 5,
-   "limit": 3,
+   "limit": 2,
    "provider_account": 1
   },
   "lu_machinery/ai_agent_bridge/_job_host_forward.py": {
@@ -382,11 +381,11 @@
    "effort": 11,
    "interval_timeout": 5,
    "limit": 11,
-   "model_id": 5
+   "model_id": 4
   },
   "lu_machinery/ai_agent_bridge/_review_safety.py": {
    "interval_timeout": 1,
-   "limit": 4
+   "limit": 2
   },
   "lu_machinery/ai_agent_bridge/_ui_agy.py": {
    "interval_timeout": 1,
@@ -751,14 +750,6 @@
    "interval_timeout": 1,
    "limit": 4
   },
-  "lu_machinery/bakeoff/run_b1_writer.py": {
-   "effort": 5,
-   "interval_timeout": 1,
-   "limit": 1
-  },
-  "lu_machinery/bakeoff/score_b1_writer_output.py": {
-   "limit": 3
-  },
   "lu_machinery/ci/audit_dependencies.py": {
    "host_port": 2,
    "interval_timeout": 6,
@@ -828,7 +819,7 @@
   },
   "lu_machinery/ci/frontend_change_scope.py": {
    "interval_timeout": 2,
-   "limit": 2
+   "limit": 1
   },
   "lu_machinery/ci/gate.py": {
    "interval_timeout": 4,
@@ -937,9 +928,6 @@
   "lu_machinery/common/profile.py": {
    "limit": 3
   },
-  "lu_machinery/common/repo_root.py": {
-   "repository": 1
-  },
   "lu_machinery/common/schema_check.py": {
    "limit": 2
   },
@@ -994,8 +982,7 @@
    "interval_timeout": 8,
    "limit": 6,
    "path": 7,
-   "provider_account": 3,
-   "repository": 1
+   "provider_account": 3
   },
   "lu_machinery/control_plane/health.py": {
    "limit": 1
@@ -1006,9 +993,6 @@
    "recipient_channel": 3
   },
   "lu_machinery/control_plane/storage.py": {
-   "interval_timeout": 1
-  },
-  "lu_machinery/core_bare_watchdog.sh": {
    "interval_timeout": 1
   },
   "lu_machinery/credits/check.py": {
@@ -1406,12 +1390,9 @@
    "limit": 1,
    "recipient_channel": 1
   },
-  "lu_machinery/fleet_comms/review_ground_truth.py": {
-   "limit": 2
-  },
   "lu_machinery/fleet_comms/routing_reservations.py": {
    "interval_timeout": 3,
-   "limit": 11
+   "limit": 7
   },
   "lu_machinery/fleet_comms/seat_wait.py": {
    "interval_timeout": 5,
@@ -1439,9 +1420,8 @@
    "interval_timeout": 1
   },
   "lu_machinery/guardrails/delegate_ownership.py": {
-   "interval_timeout": 5,
-   "limit": 9,
-   "recipient_channel": 1
+   "interval_timeout": 4,
+   "limit": 9
   },
   "lu_machinery/guardrails/primary_dirt_audit.py": {
    "interval_timeout": 4,
@@ -1539,8 +1519,7 @@
   },
   "lu_machinery/hygiene/remote_branch_cleanup.py": {
    "interval_timeout": 3,
-   "limit": 2,
-   "repository": 2
+   "limit": 2
   },
   "lu_machinery/hygiene/retention_engine.py": {
    "interval_timeout": 4,
@@ -2020,7 +1999,7 @@
    "limit": 1
   },
   "lu_machinery/orchestration/task_family/codex_state.py": {
-   "interval_timeout": 18
+   "interval_timeout": 16
   },
   "lu_machinery/orchestration/task_family/executor.py": {
    "interval_timeout": 1,
@@ -2222,7 +2201,7 @@
   "lu_machinery/review/isolation.py": {
    "host_port": 1,
    "interval_timeout": 17,
-   "limit": 12,
+   "limit": 11,
    "model_id": 1,
    "path": 18
   },
@@ -2346,12 +2325,8 @@
   },
   "lu_machinery/session_canary/shared_hydration.py": {
    "host_port": 1,
-   "interval_timeout": 6,
+   "interval_timeout": 5,
    "limit": 5
-  },
-  "lu_machinery/session_end.sh": {
-   "host_port": 1,
-   "limit": 1
   },
   "lu_machinery/session_start.sh": {
    "host_port": 3,

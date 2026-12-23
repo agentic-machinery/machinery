@@ -56,7 +56,7 @@ def test_config_layer_refuses_a_job_tier_without_a_route(tmp_path):
 def test_model_on_the_pool_behind_pace_beats_an_equal_model_on_an_over_pace_pool():
     """Defect class: a red (unspent) pool's eligible model loses to an over-pace pool's model in the same row."""
     record = choose("everyday_code", budget(claude_b=pool("claude:b", 0.27)))
-    assert (record["model"], record["pool"]) == ("claude-opus-5-5", "claude:b")
+    assert (record["model"], record["pool"]) == ("claude-opus-5-6", "claude:b")
     record = choose("everyday_code", budget(codex_b=pool("codex:b", 0.27)))
     assert (record["model"], record["pool"]) == ("gpt-6.2-sol", "codex:b")
 
@@ -119,7 +119,7 @@ def test_imminent_reset_orders_accounts_but_never_beats_a_larger_deficit_of_anot
     assert (record["model"], record["pool"]) == ("gpt-6.2-sol", "codex:b")
     # Within the provider the last-day account still goes first (the existing account choice).
     record = choose("everyday_code", budget(claude_a=last_day, claude_b=pool("claude:b", 0.4)))
-    assert (record["model"], record["pool"]) == ("claude-opus-5-5", "claude:a")
+    assert (record["model"], record["pool"]) == ("claude-opus-5-6", "claude:a")
 
 
 def test_each_spend_down_account_is_ranked_by_its_own_measured_burn():
@@ -131,7 +131,8 @@ def test_each_spend_down_account_is_ranked_by_its_own_measured_burn():
 
 
 SOL, ASTRA, LUNA = "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"
-OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-5-5"
+OPUS, HAIKU = "claude-opus-5-6", "claude-haiku-5-5"
+REVIEW_OPUS = "claude-opus-5-5"  # the review and approval rows follow the review seat
 NEON, HELIUM = "gemini-4-neon", "gemini-helium"
 
 
@@ -140,12 +141,12 @@ def test_unapproved_models_and_dropped_jobs_cannot_hide_behind_a_winning_first_c
     rows = {
         "coordinator": [SOL, OPUS, NEON], "hard_code": [ASTRA, OPUS, NEON],
         "machinery_security_code": [ASTRA], "security_code": [ASTRA, OPUS, NEON],
-        "everyday_code": [SOL, HELIUM, OPUS], "bounded_code": [HELIUM, SOL, HAIKU],
+        "everyday_code": [SOL, HELIUM, OPUS], "bounded_code": [HELIUM, SOL, "claude-sonnet-5-6", HAIKU],
         "fact_gathering": [HELIUM, HAIKU, LUNA], "mechanical": [HELIUM, HAIKU],
-        "ukrainian_writing": [ASTRA], "ukrainian_review": [NEON, OPUS],
-        "advice": [OPUS, NEON], "council": [ASTRA, OPUS, NEON], "code_review": [],
+        "ukrainian_writing": [ASTRA], "ukrainian_review": [NEON, REVIEW_OPUS],
+        "advice": [OPUS, NEON], "council": [ASTRA, REVIEW_OPUS, NEON], "code_review": [],
         "kubedojo_coordinator": [OPUS], "kubedojo_writing": [OPUS, NEON],
-        "kubedojo_hard_writing": [ASTRA, OPUS, NEON], "kubedojo_review": [SOL, NEON, OPUS],
+        "kubedojo_hard_writing": [ASTRA, OPUS, NEON], "kubedojo_review": [SOL, NEON, REVIEW_OPUS],
         "kubedojo_research": [OPUS, NEON],
     }
     table = job_routing.load_table()
@@ -195,7 +196,7 @@ def test_unknown_pace_cannot_admit_astra_or_invent_a_security_fallback():
 
 def test_fixed_review_seat_never_borrows_a_sibling_meter_or_reviews_its_own_family():
     snapshot = budget(agy_gemini_b=pool("agy:gemini:b", 5), claude_a=pool("claude:a", 0.2))
-    assert choose("ukrainian_review", snapshot, author_model=ASTRA)["model"] == OPUS
+    assert choose("ukrainian_review", snapshot, author_model=ASTRA)["model"] == REVIEW_OPUS
     assert choose("ukrainian_review", snapshot, author_model=HAIKU)["model"] == NEON
     assert choose("ukrainian_review", snapshot)["reason"] == "author_family_unknown"
     assert choose("council", snapshot, named_model=SOL)["reason"] == "no_eligible_model"
@@ -222,9 +223,9 @@ def test_unlabelled_dispatch_maps_metadata_without_using_the_actual_model(mode, 
 
 def test_match_uses_canonical_model_and_pool_and_retains_the_original_wire_id():
     for label in ("a", "b"):
-        task = dict(agent="claude", model=f"{OPUS}[1m]", claude_account=label, mode="read-only")
+        task = dict(agent="claude", model="opus", claude_account=label, mode="read-only")
         record = job_routing.shadow(task, "advice", None)
-        assert record["actual_model"] == f"{OPUS}[1m]" and record["actual_pool"] == f"claude:{label}"
+        assert record["actual_model"] == "opus" and record["actual_pool"] == f"claude:{label}"
         assert record["model"] == OPUS and record["match"] is (label == "a")
 
 

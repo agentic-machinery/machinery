@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from lu_machinery.ci import pytest_dispatch_cap
 from lu_machinery.ci.pytest_dispatch_cap import (
     DISPATCH_TASK_ENV,
     FULL_SUITE_BUSY,
@@ -42,6 +43,18 @@ def test_repository_root_checks_the_running_interpreter(tmp_path: Path, register
             with pytest.raises(pytest.UsageError) as refused:
                 repository_root(product)
             assert str(refused.value) == PRODUCT_UNRESOLVED
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("tests", True), (".", True), ("tests/ci", False), ("{product}/tests", True), ("{product}/tests/ci", False)])
+def test_the_product_and_the_current_checkout_are_both_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str, expected: bool,
+) -> None:
+    """Defect class: a worker on another repository runs that repository's whole tree without the full-suite lock."""
+    monkeypatch.setattr(pytest_dispatch_cap, "repository_root", lambda _directory: tmp_path)
+    path = raw.format(product=tmp_path)
+    checkout = Path(__file__).resolve().parents[2]
+    assert pytest_dispatch_cap.path_covers_full_suite(path, invocation_dir=checkout) is expected
 
 
 @pytest.mark.parametrize("paths", [[], ["."], ["tests"], [str(_REPO_ROOT / "tests")]])

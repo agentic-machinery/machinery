@@ -71,8 +71,10 @@ What it does not do:
 
 Wiring:
 
-- Claude: `agents_extensions/shared/settings.json`, `Bash` matcher on
-  PreToolUse, PostToolUse and PostToolUseFailure. These hooks are fail-open
+- Claude: the `Bash` matcher in the deployed `.claude/settings.json`. Before the
+  call, the snapshot is the last step of `claude-bash-guards` and runs only after
+  every guard allowed the call; if it crashes or exceeds 10 s, the call is refused.
+  PostToolUse and PostToolUseFailure run `claude-audit-hook`, which is fail-open
   (no `onFailure`).
 - Codex: `lu_machinery/agent_runtime/codex_hook_policy.py` takes the snapshot
   only after every PreToolUse guard has allowed the call.
@@ -88,8 +90,8 @@ Each shell call runs two status probes. On the full repository (about 33,000
 tracked files, clean tree), one probe measured 0.13–0.15 s and about 16 MB
 RSS. The whole hook, interpreter start-up included, measured a median of
 274 ms (max 329 ms) before the call and 198 ms (max 235 ms) after it, over 20
-calls at load average 10 on 16 CPUs. On Claude the pre-call phase runs in
-parallel with the PreToolUse guards. Each git probe has a 3 s deadline. A status listing more than 20,000
+calls at load average 10 on 16 CPUs. On Claude the pre-call phase shares one
+process with the PreToolUse guards. Each git probe has a 3 s deadline. A status listing more than 20,000
 entries makes the call unauditable rather than slow. Only new untracked files
 are fingerprinted: at most 200 per call, and files are hashed only up to
 8 MiB.

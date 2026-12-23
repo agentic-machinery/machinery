@@ -2617,7 +2617,7 @@ def _record_stopped_command(record: dict, path: Path, note: StoppedCommand) -> N
 
 
 def _record_provider_findings(record: dict, parsed: ParsedResult) -> None:
-    """Keep the provider's Codex process rejection reasons and its MCP client failures on the record.
+    """Keep the provider's Codex process rejection reasons, model switches and MCP client failures on the record.
 
     Each distinct MCP failure is also one telemetry event naming the server, phase and task (#2466).
     """
@@ -2625,6 +2625,8 @@ def _record_provider_findings(record: dict, parsed: ParsedResult) -> None:
 
     if reasons := getattr(parsed, "exec_rejection_reasons", ()):
         record["codex_exec_rejection_reasons"] = list(reasons)
+    if parsed.switched_models:
+        record["switched_models"] = list(parsed.switched_models)
     if failures := parsed.mcp_failures:
         record["mcp_failures"] = [dict(failure) for failure in failures]
         for failure in failures:
@@ -2956,6 +2958,7 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
 
     An inherited ``TRACEPARENT`` never passes through: the dispatcher validated it when it joined that trace, and the
     supervisor's own is this task's (TRACETEL-1128 Slice 3). A record with no trace identity gets none.
+    Neither does ``PYTHONPATH``, which a dispatching write worker has for its own pytest runs (#3227).
     On a bound host the root settings are validated and canonicalized (``environment.canonical_host_roots``,
     #2067): the supervisor imports product hooks, and a genuine conflict refuses this launch.
     A placed worker's launch variables name its own run and private task view. A task it dispatches here is not that
@@ -2965,7 +2968,8 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     from lu_machinery.common.repo_root import configured_host_state_root
     from lu_machinery.telemetry import emit
 
-    env = canonical_host_roots({name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV})
+    env = canonical_host_roots({name: value for name, value in os.environ.items()
+                                if name not in (emit.TRACEPARENT_ENV, "PYTHONPATH")})
     if env.get("LU_PLACED_LAUNCH") and configured_host_state_root(env) is not None:
         for name in ("LU_PLACED_LAUNCH", ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):
             env.pop(name, None)
