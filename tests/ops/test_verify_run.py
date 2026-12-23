@@ -599,9 +599,9 @@ class _HomeFixtureServer:
             self._thread.join(timeout=5)
 
 
-@pytest.mark.parametrize("stream", ["announcement", "websocket"])
+@pytest.mark.parametrize("stream", ["announcement", "holder", "websocket"])
 def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None:
-    """A crowded process must still read both the startup pipe and the DevTools socket."""
+    """A crowded process must still read the startup pipe, the holder's state and the DevTools socket."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if hard != resource.RLIM_INFINITY and hard <= 1024:
         pytest.skip("hard descriptor limit does not permit a descriptor above 1023")
@@ -617,6 +617,8 @@ def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None
             if stream == "announcement":
                 _output, match = page_browser._read_until(high, page_browser._ANNOUNCEMENT, deadline)
                 assert match is not None and match.group(1) == b"/devtools/browser/demo"
+            elif stream == "holder":
+                assert page_browser._ended(high.fileno())  # readable, as a pidfd is once its process ended
             else:
                 ws = object.__new__(verify_pages._LoopbackWebSocket)
                 ws._sock = high

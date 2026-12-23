@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import select
 import signal
 import socket
 import struct
@@ -238,7 +237,7 @@ def test_the_browser_never_joins_a_namespace_that_took_over_the_process_number(t
             pid = host._hold(Path("/usr/bin/true"), deadline)
         assert ended.init is not None
         signal.pidfd_send_signal(ended.init, signal.SIGKILL)
-        wait_until(lambda: select.select([ended.init], [], [], 0)[0], timeout=10, message="the first holder ended")
+        wait_until(lambda: page_browser._ended(ended.init), timeout=10, message="the first holder ended")
         with pytest.raises(page_browser.PageBrowserError, match="ended before the browser joined it"):
             ended._launch(Path("/usr/bin/true"), page_browser._system("nsenter"), pid, deadline)
     finally:
@@ -287,3 +286,11 @@ while "site" not in [target["title"] for target in call("Target.getTargets", {})
 def test_the_command_checks_a_server_that_took_only_ipv6_loopback(site: int) -> None:
     """Defect class: a dev server on the other loopback address looks like a broken page."""
     assert page_browser.main(["--port", str(site), "--", sys.executable, "-c", _READ_TITLE]) == 0
+
+
+def test_a_relay_that_cannot_start_is_a_typed_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Defect class: a full or broken host crashes the page check instead of giving its reason."""
+    monkeypatch.setattr(page_browser.sys, "executable", str(tmp_path / "missing"))
+    with pytest.raises(page_browser.PageBrowserError) as failure:
+        page_browser.PageBrowser("127.0.0.1", 4321).start(time.monotonic() + 30)
+    assert failure.value.reason_code == "browser_sandbox_unavailable"
