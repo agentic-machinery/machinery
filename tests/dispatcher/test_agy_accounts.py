@@ -87,7 +87,7 @@ def test_one_account_fleet_is_unchanged(one_account, tmp_path, monkeypatch, conf
     assert agy_accounts.bound_login_files() == []
     assert "AGY_APP_DATA_DIR" not in child_env(spec) and agy_accounts.ACCOUNTS_FILE_ENV not in child_env(spec)
     assert dispatch_admission.subscription_meter("agy", model=GEMINI) == "agy:gemini"
-    assert dispatch_admission.subscription_meter("agy", model="claude-opus-5-6-high") == "agy:claude_gpt"
+    assert dispatch_admission.subscription_meter("agy", model="claude-opus-5-5-high") == "agy:claude_gpt"
     assert state_router._in_flight_pool_key("agy", {"model": GEMINI}, None) == "agy:gemini"
     assert "AGY b Gemini" not in subscriptions.active_pool_ids()
     assert subscriptions.active_pool_ids() == {
@@ -132,7 +132,7 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     assert agy_accounts.bound_login_files() == [account_b.joinpath(*agy_accounts.LOGIN_PARTS)]
     # b also runs native writes and Claude/GPT models.
     assert admission.agy_account("agy", "b", mode="workspace-write", model=GEMINI) == {"agy_account": "b"}
-    assert admission.agy_account("agy", "b", mode="read-only", model="claude-opus-5-6-high") == {"agy_account": "b"}
+    assert admission.agy_account("agy", "b", mode="read-only", model="claude-opus-5-5-high") == {"agy_account": "b"}
     # b also takes formal reviews in the read-only sandbox, which copies b's login as for any read-only run (#2451).
     assert admission.agy_account("agy", "b", mode="read-only", model=GEMINI, review=True) == {"agy_account": "b"}
     # A native write on b runs AGY on b's own state, projected over the user's own: a's login and b's home are out
@@ -417,7 +417,7 @@ def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypa
     """AC-02: account b's pool, meter row, plan headroom and runtime headroom are its own, never a's."""
     assert dispatch_admission.subscription_meter("agy", model=GEMINI, agy_account="b") == "agy:gemini:b"
     assert dispatch_admission.subscription_meter("agy", model=GEMINI, agy_account="a") == "agy:gemini"
-    claude = "claude-opus-5-6-high"
+    claude = "claude-opus-5-5-high"
     assert dispatch_admission.subscription_meter("agy", model=claude, agy_account="b") == "agy:claude_gpt:b"
     assert dispatch_admission.subscription_meter("agy", model=claude, agy_account="a") == "agy:claude_gpt"
     assert state_router._in_flight_pool_key("agy", {"model": claude, "agy_account": "b"}, None) == "agy:claude_gpt:b"

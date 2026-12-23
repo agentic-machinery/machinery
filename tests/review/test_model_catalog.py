@@ -1015,6 +1015,7 @@ def test_hook_failure_overlay_changes_only_worker_guard_settings(configuration):
         assert [row[1] for row in new_policy if row[3] is None] == ["heal-core-bare.py"]
 
 
+@pytest.mark.usefixtures("configured_roots")
 def test_catalog_authorizes_no_claude_review_through_cursor():
     """#10464 AC-01/AC-02: no Claude review seat on Cursor; #2643: retired Sonnet on no ladder or transport."""
     catalog = load_model_catalog()
