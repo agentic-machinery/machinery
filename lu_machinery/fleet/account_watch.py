@@ -826,7 +826,7 @@ def _parser() -> argparse.ArgumentParser:
                          description="Validate one brief and append it in coordinator order. Writers stay queued.")
     for flag, help_text in {
         "item-id": "unique queue ID, e.g. audit-01", "repo": "fleet repository key, e.g. machinery",
-        "model": "exact model pin, e.g. gpt-6.2-sol", "brief-path": "absolute path to the UTF-8 brief",
+        "model": "exact model ID from model_catalog.yaml for this agent", "brief-path": "absolute path to the UTF-8 brief",
         "owner-coordinator": "coordinator ID, e.g. claude-cto", "issue-ref": "open issue, #N or owner/repo#N",
         "expires-at": "future ISO timestamp with offset", "job-kind": "job_routing.yaml job, e.g. everyday_code",
     }.items():
