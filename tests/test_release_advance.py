@@ -2462,6 +2462,86 @@ def test_rollout_stopped_after_main_install_is_settled_before_already_installed_
     assert len(unsent.messages) == 1 and "rollout complete for lu-machinery 0.1.134 (from 0.1.133)" in unsent.messages[0][1]
 
 
+def test_failed_scheduled_cut_names_its_step_and_every_failed_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3170): the state, alert or report of a failed cut losing the failed step, a test name or the exit code."""
+    import datetime as dt
+
+    from lu_machinery.ci.junit_results import SUMMARY_ROW_CAP
+
+    nodes = [
+        f"tests/test_ignored_task_output.py::test_10303_abandon_preserves_present_hidden_tracked_bytes[True-case-{n:02d}]"
+        for n in range(SUMMARY_ROW_CAP)
+    ]
+    cause = f"product tests the release changes: {len(nodes)} product test node(s) failed: {', '.join(nodes)}"
+    output = (
+        "[00:00] work directory /w\n" + "[00:41] an early step passed\n" * 400
+        + f"[41:07] FAILED at {cause}\n[41:08] alert suppressed (--no-alert): release-cut FAILED (cut) at {cause}\n"
+    )
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 1, output, "late warning\n" * 1000),
+    )
+    with pytest.raises(release_advance.AdvanceStopError) as stop:
+        _live_ports(tmp_path).start_scheduled_cut("claude/claude-opus-5-5", window_slot="2026-12-19T05:00Z")
+
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(
+        json.dumps({
+            "scheduled_cut": True, "x_agent": "claude/claude-opus-5-5",
+            "windows_utc": ["05:00"], "window_grace_minutes": 60,
+        }),
+        encoding="utf-8",
+    )
+    ports = RolloutReplayPorts(
+        task_root=tmp_path / "t",
+        release=_make_release(
+            "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+        ),
+        installed="0.1.134",
+    )
+    ports.candidate = _sample_candidate(
+        changed_paths=("lu_machinery/release_advance.py",),
+        runs=({"headSha": "e" * 40, "event": "push", "status": "completed", "conclusion": "success", "databaseId": 50},),
+    )
+    ports.fail_scheduled_cut = stop.value.reason
+    report = release_advance.advance_release(
+        ports, state_dir=tmp_path / "s", environ={release_advance.CONFIG_ENV: str(cfg)},
+        now=dt.datetime(2026, 12, 19, 5, 10, tzinfo=dt.UTC),
+    )
+    record = json.loads((tmp_path / "s/state.json").read_text(encoding="utf-8"))["windows"]["2026-12-19T05:00Z"]
+    for text in (record["reason"], ports.messages[0][1], report.detail):
+        assert "exited 1 in window 2026-12-19T05:00Z" in text
+        assert text.count(f"FAILED at {cause}") == 1
+        assert "work directory /w" not in text and "late warning" not in text
+
+
+def test_cut_that_dies_without_a_stop_record_reports_the_end_of_its_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3170): a crashed cut, which prints no stop record, reported by its first lines."""
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_kwargs: subprocess.CompletedProcess(
+        cmd, 1, "[00:00] work directory /w\n" + "[00:41] passed\n" * 900, "Traceback\nMemoryError: no memory\n"))
+    with pytest.raises(release_advance.AdvanceStopError) as stop:
+        _live_ports(tmp_path).start_scheduled_cut("claude/claude-opus-5-5", window_slot="2026-12-19T05:00Z")
+    assert stop.value.reason.endswith("MemoryError: no memory") and "work directory /w" not in stop.value.reason
+
+
+def test_window_history_stays_loadable_and_keeps_unsent_alerts(tmp_path: Path) -> None:
+    """Defect class (#3314 F1): failure texts piling up until state.json exceeds its read limit, or pruning an unsent alert."""
+    state = release_advance._load_state(tmp_path / "s")
+    state["windows"] = {"2020-01-01T04:00Z": {"status": "stopped", "notified": False, "body": "b", "key": "k"}}
+    ports = RolloutReplayPorts(task_root=tmp_path / "t", release=None, installed=None)
+    slots = [f"20{year:02d}-{month:02d}-01T04:00Z" for year in range(26, 52) for month in range(1, 13)]
+    for slot in slots:
+        release_advance._halt_window_and_notify(
+            ports, tmp_path / "s", state, state["windows"],
+            window_slot=slot, version="0.1.134", step="scheduled_cut_start", reason="x" * 8300,
+        )
+    kept = release_advance._load_state(tmp_path / "s")["windows"]
+    assert set(kept) == {"2020-01-01T04:00Z", *slots[-60:]}
+
+
 def test_scheduled_cut_uses_the_admitted_window_and_records_skips_and_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
