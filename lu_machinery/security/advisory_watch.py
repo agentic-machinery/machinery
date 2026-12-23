@@ -47,9 +47,10 @@ _PARSERS: dict[str, Callable[..., list[advisory_match.PackageRecord]]] = {
     "package-lock.json": advisory_match.parse_package_lock,
 }
 _MANIFESTS = {"uv.lock": "pyproject.toml", "package-lock.json": "package.json"}
-_IGNORE_NAMES = frozenset({
-    ".trivyignore", ".pip-audit-ignore.yaml", "pip-audit-ignore.yaml", ".npm-audit-ignore.yaml", "npm-audit-ignore.yaml",
-})
+# Only the files the repositories' own checks read. A file of the same name elsewhere accepts nothing.
+_IGNORE_PATHS = (".trivyignore", *(
+    f"{prefix}{tool}-audit-ignore.yaml" for prefix in (".", "scripts/config/", "lu_machinery/config/") for tool in ("pip", "npm")
+))
 
 Runner = Callable[[Sequence[str], str | None], tuple[int, str]]
 
@@ -97,6 +98,17 @@ def _get(client: Any, endpoint: str) -> dict[str, Any]:
     return result.value
 
 
+def _trivy_ignores(text: str) -> set[str]:
+    """IDs a .trivyignore accepts. As in Trivy, an entry with a past ``exp:`` date accepts nothing."""
+    today = datetime.now(UTC).date().isoformat()
+    accepted: set[str] = set()
+    for line in text.splitlines():
+        words = line.split("#", 1)[0].split()
+        if words and all(word.removeprefix("exp:") >= today for word in words[1:] if word.startswith("exp:")):
+            accepted.add(words[0].upper())
+    return accepted
+
+
 def scan_main(client: Any, slug: str, key: str, fetcher: advisory_match.HttpFetcher | None = None) -> dict[str, dict[str, Any]]:
     """High and critical findings in the lock files on main, without the ones the repository accepts."""
     tree = _get(client, f"repos/{slug}/git/trees/main?recursive=1")
@@ -109,7 +121,7 @@ def scan_main(client: Any, slug: str, key: str, fetcher: advisory_match.HttpFetc
             path = str(entry.get("path"))
             name = path.rsplit("/", 1)[-1]
             is_lock = name in _PARSERS and path.count("/") <= 1  # the depth advisory_match reads in a checkout
-            if entry.get("type") != "blob" or not (is_lock or name in _IGNORE_NAMES):
+            if entry.get("type") != "blob" or not (is_lock or path in _IGNORE_PATHS):
                 continue
             blob = _get(client, f"repos/{slug}/git/blobs/{entry['sha']}")
             local = Path(tmp) / name
@@ -118,8 +130,7 @@ def scan_main(client: Any, slug: str, key: str, fetcher: advisory_match.HttpFetc
                 if is_lock:
                     packages += _PARSERS[name](local, key, source_file=path)
                 elif name == ".trivyignore":
-                    lines = local.read_text(encoding="utf-8").splitlines()
-                    ignored |= {line.split()[0].upper() for line in lines if line.strip() and not line.lstrip().startswith("#")}
+                    ignored |= _trivy_ignores(local.read_text(encoding="utf-8"))
                 else:
                     ignored |= {item.upper() for item in load_pip_audit_ignores(local)}
             except (KeyError, TypeError, ValueError, yaml.YAMLError) as exc:

@@ -167,6 +167,12 @@ def test_unreadable_scan_is_an_error_and_accepted_findings_open_nothing(world):
     assert world.result == "error: osv_timeout"
     assert "has not read main" in world.tick(61)["channel"][0][1]
     world.osv_up = True
-    world.files["scripts/config/npm-audit-ignore.yaml"] = "vulnerabilities:\n  - id: GHSA-42h4-gpjh-8xhf\n"
+    accepted = "vulnerabilities:\n  - id: GHSA-42h4-gpjh-8xhf\n"
+    world.files["scripts/config/npm-audit-ignore.yaml"] = accepted
     assert world.tick(66) == {}
     assert world.result == "findings=0"
+    del world.files["scripts/config/npm-audit-ignore.yaml"]
+    world.files["tests/fixtures/npm-audit-ignore.yaml"] = accepted  # no check reads this one
+    world.files[".trivyignore"] = "# reason\nGHSA-42h4-gpjh-8xhf exp:2020-01-01\n"
+    world.tick(97)
+    assert world.result == "findings=1"
