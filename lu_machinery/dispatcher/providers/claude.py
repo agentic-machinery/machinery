@@ -71,7 +71,7 @@ _LABELLED_SETTING_SOURCES = "project,local"
 _LABELLED_SETTINGS = json.dumps({"permissions": {"deny": _BACKGROUND_DENIES.split(",")}}, separators=(",", ":"))
 _BACKGROUND_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
 _ADVISOR_OFF_ENV = {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
-# Opus 5.5 advises headless workspace-write workers on Haiku 5.5 only when the dispatch
+# Opus 5.6 advises headless workspace-write workers on Haiku 5.5 only when the dispatch
 # asks with --advisor opus (#12094, operator decision 2026-10-30). Every other run, read-only reviews and
 # Opus included, keeps the advisor disabled. The advisor needs Claude Code's feature-flag fetch: the child
 # environment is an allowlist that carries no telemetry opt-out, and the flag is silently inert if

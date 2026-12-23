@@ -55,6 +55,17 @@ def test_bridge_accepts_release_guards_and_refuses_the_rest(tmp_path, monkeypatc
             guard_argv(command)
 
 
+def test_bridge_runs_the_guard_runner_with_a_known_set_only():
+    """Defect class: a worker's combined guards refused by the bridge, or the runner taking an arbitrary argument."""
+    runner = str(RELEASE / "lu_machinery/agent_runtime/guard_runner.py")
+    for name in ("worker", "reviewer"):
+        assert guard_argv(shlex.join([runner, name])) == [sys.executable, "-I", runner, name]
+    for words in ([runner], [runner, "other"], [runner, "worker", "x"], ["/tmp/guard_runner.py", "worker"],
+                  [str(RELEASE_HOOKS / "guard-pr-merge.py"), "worker"]):
+        with pytest.raises(GuardInvocationError):
+            guard_argv(shlex.join(words))
+
+
 def test_bridge_without_a_product_runs_release_guards_only(tmp_path, monkeypatch):
     """No configured product: release guards still run, a product-shaped tree does not."""
     stray_hooks = _hooks_tree(tmp_path)

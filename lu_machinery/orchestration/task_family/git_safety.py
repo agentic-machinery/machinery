@@ -51,7 +51,6 @@ class LockAcquisitionError(GitSafetyError):
     """Required advisory lock is unavailable."""
 
 
-STATE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*\.[A-Za-z0-9]{2,8}$")
 
 
 @dataclass(frozen=True)
@@ -341,28 +340,6 @@ def is_worktree_locked(repo_root: Path, worktree: Path) -> bool:
         if item.path.resolve() == canonical:
             return item.locked or item.prunable or worktree_index_locked(worktree)
     return worktree_index_locked(worktree)
-
-
-def active_jobs_or_leases(repo_root: Path, lineage_id: str | None = None) -> list[Path]:
-    family_state = resolve_state_root(repo_root)
-    entries: list[Path] = []
-    for path in sorted((family_state / "jobs").glob("*")):
-        if not path.is_file() or not STATE_FILE_RE.match(path.name):
-            continue
-        if lineage_id is not None and lineage_id not in path.name:
-            continue
-        entries.append(path)
-    for path in sorted((family_state / "leases").glob("*")):
-        if not path.is_file() or not STATE_FILE_RE.match(path.name):
-            continue
-        if lineage_id is not None and lineage_id not in path.name:
-            continue
-        entries.append(path)
-    for path in sorted(family_state.glob("*/operations/*/state.json")):
-        if not STATE_FILE_RE.match(path.name):
-            continue
-        entries.append(path)
-    return entries
 
 
 def _repo_owner_and_name(repo_root: Path) -> tuple[str, str]:

@@ -36,7 +36,6 @@ from lu_machinery.review.evidence import (
     EvidenceError,
     changed_lines_map,
     compute_target_input_fingerprint,
-    normalize_line_endings,
     verify_finding_evidence,
 )
 from lu_machinery.review.target_resolution import ReviewTarget
@@ -1378,11 +1377,6 @@ def verify_review(
         receipt=receipt,
         error=error,
     )
-
-
-def normalize_for_hash(raw: str) -> str:
-    """Expose line-ending-only normalization for callers that need it."""
-    return normalize_line_endings(raw)
 
 
 # A chunked Ukrainian review. The tool builds the packet; the reviewer returns judgments only.

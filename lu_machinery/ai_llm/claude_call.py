@@ -7,7 +7,7 @@ from pathlib import Path
 from .agent_runtime_call import call_agent_with_fallback
 from .fallback import CallResult
 
-CLAUDE_MODEL_LADDER = ("claude-opus-5-5",)
+CLAUDE_MODEL_LADDER = ("claude-opus-5-6",)
 
 
 def call_claude_with_fallback(

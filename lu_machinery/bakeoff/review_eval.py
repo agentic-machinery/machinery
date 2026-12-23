@@ -5,9 +5,8 @@ Reads the frozen set in ``docs/review-eval/`` (``known-answers.yaml``, ``control
 through the normal dispatcher, has a judge from a different family map each finding to the answer
 key, and writes per-seat recall, false-alarm rate on controls and minutes.
 
-Like ``run_b1_writer.py`` it is a bakeoff runner: one invocation, one output directory, raw
-provider output kept beside a ``summary.json``. Every dispatch goes through
-``lu_machinery.dispatch``; this module adds no provider route of its own.
+One invocation, one output directory, raw provider output kept beside a ``summary.json``. Every
+dispatch goes through ``lu_machinery.dispatch``; this module adds no provider route of its own.
 
 Usage:
     .venv/bin/python -m lu_machinery.bakeoff.review_eval --seat neon --dry-run
@@ -539,6 +538,7 @@ def review_argv(evalset: EvalSet, item: Item, brief: Path, task_id: str) -> list
         *(["--review-profile", "code", "--require-review-verdict"] if seat["review_role"]
           else ["--output-schema", str(Path(__file__).resolve().parents[1] / FINDINGS_SCHEMA.split("/", 1)[1])]),
         "--hard-timeout", str(evalset.protocol["limits"]["review_hard_timeout_s"]),
+        "--no-queue",  # nobody collects a case that starts after the bounded wait
     ]
 
 
@@ -547,6 +547,7 @@ def judge_argv(evalset: EvalSet, judge: dict[str, Any], task_id: str, brief: Pat
         "dispatch", "--agent", judge["agent"], "--model", judge["model"], "--effort", "high",
         "--mode", "read-only", "--worktree", "--task-id", task_id, "--prompt-file", str(brief),
         "--repo", "machinery", "--hard-timeout", str(evalset.protocol["limits"]["judge_hard_timeout_s"]),
+        "--no-queue",
     ]
 
 

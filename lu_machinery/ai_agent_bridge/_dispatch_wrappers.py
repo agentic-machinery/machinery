@@ -346,6 +346,7 @@ def build_ask_review_dispatch_command(
         "--prompt-file",
         str(prompt_file),
         "--require-review-verdict",
+        "--no-queue",  # the caller names this task id itself; a joined start would run under another
     ]
     if repo is not None:
         cmd.extend(["--repo", repo])

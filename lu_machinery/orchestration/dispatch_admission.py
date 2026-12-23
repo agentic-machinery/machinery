@@ -586,6 +586,24 @@ class Thresholds:
         return {key: float(value) for key, value in self.worker_mem_cap_gib}
 
 
+class LimitFailure(str):
+    """A failed check's text that also names the limit it hit (#2996).
+
+    ``host_reading`` stands for every host state that could not be read: that is not a full host, and no other job's
+    end repairs it.
+    """
+
+    limit: str
+
+    def __new__(cls, limit: str, text: str) -> LimitFailure:
+        failure = super().__new__(cls, text)
+        failure.limit = limit
+        return failure
+
+
+_NO_MEMORY_AUTHORITY = LimitFailure("host_reading", "test memory authority unavailable")
+
+
 class LoadDefer(StrEnum):
     ABOVE_LIMIT = "above_limit"
     UNAVAILABLE = "unavailable"
@@ -797,6 +815,11 @@ class AdmissionDecision:
         return len(self.live_task_ids)
 
     @property
+    def limits_hit(self) -> tuple[str, ...]:
+        """The name of every limit this decision failed, in the order it was checked."""
+        return tuple(dict.fromkeys(getattr(failure, "limit", "other") for failure in self.failures))
+
+    @property
     def pool_committed_bytes(self) -> int | None:
         """Pool non-cache use plus the reserve every live worker has not used yet; ``None`` when unmeasured."""
         memory = self.pool.memory if self.pool is not None else None
@@ -1002,6 +1025,7 @@ class AdmissionDecision:
             ),
             "force_reason": force_reason,
             "failures": list(self.failures),
+            "limits_hit": list(self.limits_hit),
             "live_write_workers": self.live_write_workers,
             "placed_write_workers": self.placed_write_workers,
             "live_workers": len(self.live_worker_ids),
@@ -4539,9 +4563,10 @@ def _memory_floor_failure(probe: HostProbe, limits: Thresholds) -> str | None:
     """Refusal text when ``MemAvailable`` is below the fixed floor; ``None`` when above or unknown."""
     mem = probe.mem_available_gib
     if mem is not None and mem < limits.min_mem_available_gib:
-        return (
+        return LimitFailure(
+            "host_memory",
             f"MemAvailable {mem:.1f} GiB is below the floor of {limits.min_mem_available_gib:g} GiB "
-            f"({ENV_MIN_MEM_AVAILABLE_GIB}={limits.min_mem_available_gib:g})"
+            f"({ENV_MIN_MEM_AVAILABLE_GIB}={limits.min_mem_available_gib:g})",
         )
     return None
 
@@ -4553,10 +4578,11 @@ def host_failures(probe: HostProbe, limits: Thresholds) -> list[str]:
         failures.append(mem_failure)
     load = probe.load_per_cpu
     if load is not None and load > limits.max_load_per_cpu:
-        failures.append(
+        failures.append(LimitFailure(
+            "load",
             f"load {load:.2f} per CPU (1-minute load {probe.load1:.2f} on {probe.cpu_count} CPU{'' if probe.cpu_count == 1 else 's'}) is above the "
-            f"limit of {limits.max_load_per_cpu:.2f} ({ENV_MAX_LOAD_PER_CPU}={limits.max_load_per_cpu:g})"
-        )
+            f"limit of {limits.max_load_per_cpu:.2f} ({ENV_MAX_LOAD_PER_CPU}={limits.max_load_per_cpu:g})",
+        ))
     return failures
 
 
@@ -5167,7 +5193,7 @@ def evaluate(
         return AdmissionDecision(
             mode=mode,
             admitted=False,
-            failures=(pause_failure,),
+            failures=(LimitFailure("release_pause", pause_failure),),
             release_pause_refused=True,
         )
     writer = mode in WRITE_CAPABLE_MODES
@@ -5188,12 +5214,12 @@ def evaluate(
     failures: list[str] = []
     release_pause_refused = pause_failure is not None
     if pause_failure is not None:
-        failures.append(pause_failure)
+        failures.append(LimitFailure("release_pause", pause_failure))
     hold_failure = release_hold_refusal(
         tasks_dir, limits, now=clock.timestamp(), holder_nonce=os.environ.get(ENV_RELEASE_HOLD_NONCE) or None,
     )
     if hold_failure is not None:
-        failures.append(hold_failure)
+        failures.append(LimitFailure("release_hold", hold_failure))
     orchestrator_cap_refused = False
     live_orchestrator_ids = scan.live_orchestrator_ids
     if orchestrator:
@@ -5203,23 +5229,26 @@ def evaluate(
             )
         except (OSError, ValueError) as exc:
             orchestrator_cap_refused = True
-            failures.append(f"orchestrator_cap_unknown: {exc}: cannot verify live orchestrator turn count")
+            failures.append(LimitFailure(
+                "orchestrator_turns", f"orchestrator_cap_unknown: {exc}: cannot verify live orchestrator turn count",
+            ))
         else:
             combined_orchestrators = tuple(sorted(set(scan.live_orchestrator_ids) | set(verified_orchestrators)))
             live_orchestrator_ids = combined_orchestrators
             live_orch_count = len(combined_orchestrators)
             if live_orch_count >= limits.max_live_orchestrators:
                 orchestrator_cap_refused = True
-                failures.append(
+                failures.append(LimitFailure(
+                    "orchestrator_turns",
                     f"live orchestrator turns {live_orch_count}/{limits.max_live_orchestrators} reached the cap "
-                    f"({ENV_MAX_LIVE_ORCHESTRATORS}={limits.max_live_orchestrators})"
-                )
+                    f"({ENV_MAX_LIVE_ORCHESTRATORS}={limits.max_live_orchestrators})",
+                ))
     if placed:
         meter_check = _worker_meter_check(
             meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent, model=model,
         )
         if meter_check is not None and meter_check.defer is not None:
-            failures.append(meter_check.clause())
+            failures.append(LimitFailure("subscription", meter_check.clause()))
         placed_decision = AdmissionDecision(
             mode=mode,
             admitted=not failures,
@@ -5255,19 +5284,20 @@ def evaluate(
     if not writer:
         probe, load_defer, load_failure = _read_only_load(limits)
         if load_defer is not None:
-            failures.append(load_failure)
+            failures.append(LimitFailure("load" if load_defer is LoadDefer.ABOVE_LIMIT else "host_reading", load_failure))
         if (mem_failure := _memory_floor_failure(probe, limits)) is not None:
             failures.append(mem_failure)
         memory_psi = probe_memory_pressure()
         memory_pressure_reason, memory_pressure_failure = check_memory_pressure(memory_psi, limits)
         memory_pressure_refused = memory_pressure_failure is not None
         if memory_pressure_failure is not None:
-            failures.append(memory_pressure_failure)
+            failures.append(LimitFailure("host_reading" if memory_pressure_reason == MEMORY_PRESSURE_UNKNOWN else "memory_pressure",
+                                         memory_pressure_failure))
         meter_check = _read_only_meter_check(
             meter, meter_budget, meter_budget_error, clock, limits, scan, agent=agent,
         )
         if meter_check is not None:
-            failures.append(meter_check.clause())
+            failures.append(LimitFailure("subscription", meter_check.clause()))
         outcome = _pool_check(
             pool_limits,
             scan.live_workers,
@@ -5326,12 +5356,13 @@ def evaluate(
     live = len(scan.live_task_ids)
     cap_failure_index = len(failures)
     if memory_pressure_failure is not None:
-        failures.append(memory_pressure_failure)
+        failures.append(LimitFailure("host_reading" if memory_pressure_reason == MEMORY_PRESSURE_UNKNOWN else "memory_pressure",
+                                         memory_pressure_failure))
     meter_check = _worker_meter_check(
         meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent, model=model,
     )
     if meter_check is not None and meter_check.defer is not None:
-        failures.append(meter_check.clause())
+        failures.append(LimitFailure("subscription", meter_check.clause()))
     failures.extend(host_failures(probe, limits))
     slots = probe_test_slots()
     outcome = _pool_check(
@@ -5349,16 +5380,17 @@ def evaluate(
     if outcome.failure is not None:
         failures.append(outcome.failure)
     if slots.depth is not None and slots.depth > limits.max_test_slot_queue:
-        failures.append(
+        failures.append(LimitFailure(
+            "test_slots",
             f"test-slot queue {slots.depth} is longer than {limits.max_test_slot_queue} waiting runs "
-            f"({ENV_MAX_TEST_SLOT_QUEUE}={limits.max_test_slot_queue})"
-        )
+            f"({ENV_MAX_TEST_SLOT_QUEUE}={limits.max_test_slot_queue})",
+        ))
     if not disk_guard:
         disk, disk_failure = DiskCheck(probe=DiskProbe(skipped=DISK_GUARD_REUSE_SKIP)), None
     else:
         disk, disk_failure = check_disk(limits)
     if disk_failure is not None:
-        failures.append(disk_failure)
+        failures.append(LimitFailure("disk", disk_failure))
     disk_used = disk.probe.used_percent
     if disk_used is not None and disk_used >= limits.disk_alert_used_percent:
         alert = maybe_alert_disk(tasks_dir, disk, limits, refused=disk_failure is not None)
@@ -5409,8 +5441,8 @@ def evaluate(
         setting = ENV_MAX_LIVE_WRITE_WORKERS if limits.write_scaler is None else "write scaler"
         failures.insert(
             cap_failure_index,
-            f"live write workers {live}/{limits.max_live_write_workers} reached the cap "
-            f"({setting}={limits.max_live_write_workers})",
+            LimitFailure("write_workers", f"live write workers {live}/{limits.max_live_write_workers} reached the cap "
+                         f"({setting}={limits.max_live_write_workers})"),
         )
         decision = replace(decision, admitted=False, failures=tuple(failures))
     return replace(
@@ -5640,12 +5672,12 @@ def _pool_check(
             except (OSError, test_slots.SlotError):
                 active = True
             if active:
-                return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, "test memory authority unavailable")
+                return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, _NO_MEMORY_AUTHORITY)
         return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, reserve_basis=basis)
     snapshot = slots() if slots is not None else None
     if snapshot and (snapshot.memory_error or (snapshot.skipped and snapshot.skipped != TEST_HOST_POOL_SKIP
                                                 and snapshot.skipped != "pool disabled")):
-        return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, "test memory authority unavailable")
+        return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, _NO_MEMORY_AUTHORITY)
     summary = summarize_pool_pending(
         workers,
         limits,
@@ -5695,14 +5727,15 @@ def _pool_check(
         + (f", {unmeasured} unmeasured]" if unmeasured else "]")
         for worker_class, (used, unused, unmeasured) in sorted(by_class.items())
     )
-    return replace(outcome, failure=(
+    return replace(outcome, failure=LimitFailure(
+        "worker_memory_pool",
         f"{pool_headroom.POOL_SLICE} committed memory {(memory.nonreclaimable + pending) / _GIB:.1f} GiB "
         f"(non-cache use {memory.nonreclaimable / _GIB:.1f} GiB plus {pending / _GIB:.1f} GiB of reserves "
         f"not yet used by {len(workers)} live worker(s) of every mode; "
         f"{summary.unmeasured_workers} unmeasured, {summary.decayed_workers} decayed{burst}) "
         f"plus a {incoming_reserve_gib:g} GiB worker reserve ({reserve_class}"
         + (f", {basis}" if basis else "") + f") exceeds {ceiling} ({settings})"
-        + (f". By worker class: {classes}" if classes else "")
+        + (f". By worker class: {classes}" if classes else ""),
     ))
 
 

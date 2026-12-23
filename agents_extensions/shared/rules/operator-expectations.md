@@ -153,10 +153,10 @@ are the tie-breakers.
     the queue, an order, or an already-approved design — EXECUTE and report past-tense.
     Options-menus and "should I?" on *implementation* of decided work are disobedience,
     including "should I slice this into a smaller PR first?" once the work is decided:
-    drive decided work to one complete, user-visible outcome. "One PR to one concern" is a
-    scope-mixing guard, not license to pause mid-implementation and re-ask — files that
-    outcome touches stay in the same PR; only a genuinely separate user-visible outcome goes
-    in a different PR. **Stop and get approval** for: the operator's accounts and credentials;
+    drive decided work to one complete, user-visible outcome. Asking permission to slice is
+    the disobedience; slicing is the rule. Land a large outcome as a sequence of small
+    self-contained PRs (`workflow.md` § Merge policy, Small PRs), without pausing between
+    them. **Stop and get approval** for: the operator's accounts and credentials;
     production, Pages, or public cutover; HA, Patroni, a new VPS, or a fenced cutover;
     deleting bulk corpus or Drive/SMB payloads; paid-plan changes; **and any
     NEW architecture, process, or working-model decision that has not already been ordered**
@@ -189,8 +189,8 @@ are the tie-breakers.
     three-member council: **Opus 5.6** (`claude-opus-5-6`), **GPT-6.3 Astra** (`gpt-6.3-astra`; falls
     back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`) and
     **Neon** (`gemini-4-neon-high`). The member from the author's family is excluded and both
-    remaining members must approve; a proposal by an author from no member's family (Grok or
-    another seat) needs two members; a split goes to the operator. Council approval is not
+    remaining members must approve; a proposal by an author from no member's family needs
+    two members; a split goes to the operator. Council approval is not
     review of record (#9583, #9616, #2391, #2542; roster may change — confirm via `/api/rules` / `model-assignment.md` when unsure;
     do not treat stale digests as roster). Fable 5.1 is parked: not routed by default, explicit pin only; reintroduction or a successor model is an operator decision. Retired `gpt-6-astra` and pin-only `gpt-6.2-astra` hold no advisory,
     approval or review-of-record role.
@@ -198,9 +198,9 @@ are the tie-breakers.
     for design. This gate governs *deciding*, not *implementing*: once the operator has
     ordered the work or its council approval above is complete, item 10 governs — drive it to a complete outcome
     without re-opening a GO request. Routine implementation of already-queued work does not
-    need a new council turn. Slicing an already-approved user-visible outcome into PR-sized
-    stages is item-10 disobedience, not an extra exemption from this gate; unrelated outcomes
-    stay in other PRs.
+    need a new council turn, and neither does landing an approved outcome as a sequence of
+    small self-contained PRs: asking permission to slice it is item-10 disobedience.
+    Unrelated outcomes stay in other PRs.
     Violations: shipping
     helpers/layouts/process "for now", redefining primary-checkout semantics, flipping gates
     without an operator or council record, or citing this gate to pause already-decided implementation.
@@ -230,7 +230,7 @@ are the tie-breakers.
     system, not a hypothetical one. Reviews stay adversarial (item 13) but proportionate: rank
     every finding blocking or non-blocking by real impact and likelihood; a theoretical edge case
     that an existing safety net already bounds is non-blocking. Every driver and reviewer applies
-    the concrete [review stopping rule](../skills/drive-epic/references/review-merge-cleanup.md#review-stopping-rule)
+    the [review policy](../skills/review-loop/references/policy.md#3-findings)
     for review scope, blockers, follow-ups and approach changes.
     When two designs both meet the outcome, pick the one that is
     easier to understand, test and undo. "Adequate" still means every quality gate above passes.

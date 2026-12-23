@@ -398,7 +398,7 @@ def test_unknown_activity_and_unknown_model():
     check_model_admission("codex", f"{CURRENT_SOL}-high", "read-only", {}, b"")
     check_model_admission("agy", "claude-opus-5-5-high", "read-only", {}, b"")
     for pin in (
-        "claude-opus-5-7", "claude-sonnet-5-6", "claude-fable-5-3", "claude-opus-5-7[1m]",
+        "claude-opus-5-7", "claude-sonnet-5-7", "claude-fable-5-3", "claude-opus-5-7[1m]",
         "gpt-6-luna-garbage", "gpt-6-luna-highest", "grok-4.7-build-fast",
     ):
         with pytest.raises(ValueError, match=re.escape(unknown_model_refusal(pin))):
@@ -953,7 +953,8 @@ def test_catalog_refuses_a_direct_bounded_worker_route():
         ("claude-opus-5-5[1m]", "claude-opus-5-5"),
         ("claude-opus-5-6", "claude-opus-5-6"),
         ("claude-opus-5-7", None),
-        ("claude-sonnet-5-6", None),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("claude-sonnet-5-7", None),
         ("claude-fable-5-3", None),
         ("claude-opus-5-6[1m]", "claude-opus-5-6"),
         ("claude-opus-5-7[1m]", None),
@@ -1015,7 +1016,7 @@ def test_retired_model_refusal_admits_non_retired_ids(model):
     ("model", "prefix", "kind"),
     [
         ("claude-opus-5-7", "claude-opus-5", "retired"),
-        ("claude-sonnet-5-6", "claude-sonnet-5", "retired"),
+        ("claude-sonnet-5-7", "claude-sonnet-5", "retired"),
         ("claude-fable-5-3", "claude-fable-5", "retired"),
         ("gemma-4-26b-a4b-it", "google-ais/gemma-4-31b-it", "active"),
         ("google-ais/gemma-4-26b-a4b-it", "google-ais/gemma-4-31b-it", "active"),
@@ -1408,11 +1409,12 @@ def test_live_claude_caller_defaults_are_active_catalog_models(monkeypatch):
     assert isinstance(live_ladder, tuple) and live_ladder
     for model in (CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL, ClaudeAdapter.default_model, *live_ladder):
         assert catalog["models"][model]["lifecycle"] == "active"
-    assert CLAUDE_ACP_MODEL == ClaudeAdapter.default_model == "claude-opus-5-5"
-    assert CLAUDE_ACP_OPUS_MODEL == "claude-opus-5-5"
+    # The ACP pin follows the review seat, which still names Opus 5.5.
+    assert CLAUDE_ACP_MODEL == CLAUDE_ACP_OPUS_MODEL == "claude-opus-5-5"
+    assert ClaudeAdapter.default_model == "claude-opus-5-6"
     assert captured["agent_name"] == "claude"
-    assert captured["preferred_model"] == "claude-opus-5-5"
-    assert live_ladder == ("claude-opus-5-5",)
+    assert captured["preferred_model"] == "claude-opus-5-6"
+    assert live_ladder == ("claude-opus-5-6",)
     assert "claude-sonnet-5-5" not in live_ladder
 
 
@@ -1437,12 +1439,12 @@ def test_driver_brief_population_follows_catalog_capabilities():
     from lu_machinery.review.model_catalog import driver_brief_models
 
     catalog = deepcopy(load_model_catalog())
-    assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-haiku-5-5"}
+    assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-haiku-5-5", "claude-sonnet-5-6"}
     catalog["models"]["claude-haiku-5-5"]["roles"].remove("bounded_implementation")
-    assert driver_brief_models(catalog) == {"gpt-6-luna"}
+    assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-sonnet-5-6"}
     catalog["models"]["claude-haiku-5-5"]["roles"].append("bounded_implementation")
     catalog["models"]["claude-haiku-5-5"]["lifecycle"] = "hold"
-    assert driver_brief_models(catalog) == {"gpt-6-luna"}
+    assert driver_brief_models(catalog) == {"gpt-6-luna", "claude-sonnet-5-6"}
 
 
 @pytest.mark.parametrize(

@@ -142,10 +142,6 @@ def _clean_agent(value: object) -> str:
     return agent
 
 
-def normalize_agent(value: str) -> str:
-    return _clean_agent(value)
-
-
 def normalize_lineage_id(value: str) -> str:
     lineage_id = value.strip().lower()
     if lineage_id != value or not LINEAGE_ID_RE.fullmatch(lineage_id):
@@ -2038,14 +2034,3 @@ def apply_maintenance_plan(state_root: Path, *, plan_path: Path) -> dict[str, An
         }
         atomic_write_json(receipt_path, receipt)
     return receipt
-
-
-def monitor_snapshot(state_root: Path) -> dict[str, Any]:
-    audit = audit_fleet(state_root)
-    return {
-        "schema_version": audit["schema_version"],
-        "generated_at": audit["generated_at"],
-        "counts": audit["counts"],
-        "entries": audit["entries"],
-        "errors": audit["errors"],
-    }

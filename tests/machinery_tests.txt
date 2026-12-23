@@ -449,7 +449,6 @@ tests/fleet_comms/test_fleet_comms_fleet_progress.py
 tests/fleet_comms/test_fleet_comms_formal_review_jobs.py
 tests/fleet_comms/test_fleet_comms_message_plane.py
 tests/fleet_comms/test_fleet_comms_message_plane_e2e.py
-tests/fleet_comms/test_fleet_comms_review_ground_truth.py
 tests/fleet_comms/test_fleet_comms_review_publication.py
 tests/fleet_comms/test_fleet_comms_routing_reservations.py
 tests/fleet_comms/test_fleet_comms_wave1.py
@@ -470,6 +469,7 @@ tests/guardrails/test_delegate_ownership_identity.py
 tests/guardrails/test_guardrails_timeouts.py
 tests/guardrails/test_worktree_containment_bare.py
 tests/helpers/test_github_helper_import_boundary.py
+tests/hooks/test_guard_runner.py
 tests/hooks/test_hook_timing_and_profile.py
 tests/hooks/test_interpreter_rule.py
 tests/hooks/test_primary_dirt_audit_writer.py
@@ -543,6 +543,7 @@ tests/orchestration/task_family/test_graph_planner.py
 tests/orchestration/task_family/test_rollover.py
 tests/orchestration/task_family/test_rollover_registry.py
 tests/orchestration/test_admission_shadow.py
+tests/orchestration/test_admission_queue.py
 tests/orchestration/test_archived_thread_cleanup.py
 tests/orchestration/test_backup_failure_alert.py
 tests/orchestration/test_check_worktree_cleanup_integrity.py
@@ -710,6 +711,7 @@ tests/dispatcher/test_codex_accounts.py
 tests/dispatcher/test_codex_read_only_scratch.py
 tests/dispatcher/test_core.py
 tests/dispatcher/test_core_admission.py
+tests/dispatcher/test_queued_start.py
 tests/dispatcher/test_dispatch_card_gate.py
 tests/dispatcher/test_core_branch_start.py
 tests/dispatcher/test_core_delivery.py
@@ -777,6 +779,7 @@ tests/opsec/test_override_command_scope.py
 tests/opsec/test_publish_hostname.py
 tests/opsec/test_publish_workflow_inputs.py
 tests/dispatcher/test_task_store_records.py
+tests/dispatcher/test_worker_site.py
 tests/dispatcher/test_worktree_links.py
 tests/dispatcher/test_worktree_registry.py
 tests/dispatcher/test_write_boundary.py

@@ -1,6 +1,7 @@
 {
   "schema_version": "admission-limits.v1",
   "admission": {
+    "queue_starts": false,
     "max_live_write_workers": 2,
     "write_scaler": null,
     "max_live_orchestrators": 4,

@@ -452,18 +452,6 @@ def text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def read_handoff_text(path: Path) -> str:
-    """Strict UTF-8 read of the whole file.
-
-    ``OSError`` (including ``PermissionError``) and ``UnicodeDecodeError``
-    propagate. Selection must prefer :func:`read_candidate_text` so a candidate
-    is skipped. A consumer of a recorded path must use
-    :func:`read_consumed_handoff`, which turns those errors into
-    :class:`RecordedHandoffMissingError`.
-    """
-    return path.read_text(encoding="utf-8")
-
-
 def handoff_changed_since_mint(recorded_sha: object, current_text: str) -> bool:
     """Whether the living file differs from the informational mint digest.
 

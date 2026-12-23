@@ -37,10 +37,12 @@ _GIB = 1024**3
 @contextlib.contextmanager
 def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | None = None, hold: dict | None = None,
                    trace: dict | None = None, refusal_reason: store.RefusalReason | None = None,
-                   observation: dict | None = None):
+                   observation: dict | None = None, submission=None):
     """Keep an operational admission refusal while preserving the CLI error and its exit code.
 
     ``trace`` is the dispatch's trace identity; the refusal record carries it (TRACETEL-1128 Slice 3).
+    ``submission`` (``queue.Submission``) turns a host-capacity refusal into a queued start, which is no refusal and
+    leaves no refusal record (#2996). A queued start's final refusal is recorded once, under its own task id.
     """
     try:
         yield
@@ -48,6 +50,10 @@ def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | Non
         if agent in providers.PROVIDERS and not (args.dry_run or args.print_advisory_binding):
             admission_record = getattr(refusal_exc, "admission_record", None)
             diagnostic = getattr(refusal_exc, "refusal_reason", None)
+            if not isinstance(diagnostic, store.RefusalReason):
+                diagnostic = refusal_reason
+            if submission is not None and submission.refused(refusal_exc, reason, diagnostic, hold):
+                raise
             try:
                 store.record_admission_refusal(
                     task_id or args.task_id,
@@ -56,7 +62,7 @@ def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | Non
                     reason,
                     hold=hold,
                     detail=str(refusal_exc),
-                    refusal_reason=diagnostic if isinstance(diagnostic, store.RefusalReason) else refusal_reason,
+                    refusal_reason=diagnostic,
                     admission=admission_record if isinstance(admission_record, dict) else None,
                     trace=trace, observation=observation,
                 )

@@ -100,10 +100,6 @@ def default_task_state_dir() -> Path:
 # Live-PID fast path only applies inside this grace window (seconds).
 ADMISSION_PID_GRACE_S = 180.0
 
-# Fallback queue budget for holders without usable hard_timeout metadata.
-# Known holder budgets are not clamped to this legacy environment override cap.
-QUEUE_WAIT_ENV_VAR = "DELEGATE_OWNERSHIP_WAIT_S"
-DEFAULT_QUEUE_WAIT_S = 1800.0
 MAX_QUEUE_WAIT_S = 7200.0
 DEFAULT_QUEUE_POLL_S = 5.0
 # A bracket name expands to at most this many concrete paths; more is not comparable.
@@ -822,18 +818,6 @@ def _task_still_active(
     return False
 
 
-def publish_requeue_notice(notice: str, *, task_id: str, initiator: str, run_nonce: str) -> None:
-    """Reuse Fleet's immutable message/delivery API, deduplicated for this dispatch."""
-    from lu_machinery.fleet_comms.authority import AuthorityService
-
-    with AuthorityService() as service:
-        service.publish_message(
-            sender="delegate", recipients=(initiator,), body=notice,
-            kind="ownership_requeue", correlation_id=task_id,
-            idempotency_key=f"ownership-requeue:{task_id}:{run_nonce}",
-        )
-
-
 def _warn_broad_claims(paths: Sequence[str] | None) -> None:
     """Warn once per broad claim; file claims and read-only admission stay quiet."""
     for raw in dict.fromkeys(paths or ()):
@@ -1497,18 +1481,6 @@ def _bounded_wait(wait_s: float) -> float:
     if value != value or value <= 0:
         return 0.0
     return min(value, MAX_QUEUE_WAIT_S)
-
-
-def env_queue_wait_s() -> float:
-    """Unknown-holder fallback from ``DELEGATE_OWNERSHIP_WAIT_S``; invalid → capped default."""
-    raw = (os.environ.get(QUEUE_WAIT_ENV_VAR) or "").strip()
-    try:
-        value = float(raw) if raw else DEFAULT_QUEUE_WAIT_S
-    except ValueError:
-        value = DEFAULT_QUEUE_WAIT_S
-    if value != value:
-        value = DEFAULT_QUEUE_WAIT_S
-    return _bounded_wait(value)
 
 
 def admit_write_paths(

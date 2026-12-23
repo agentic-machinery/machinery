@@ -14,6 +14,12 @@ dispatch stays on main and an explicit peer request fails with `placement_disabl
 and the path checked. An invalid settings file or an override pointing to a missing
 file fails with `placement_settings_invalid`.
 
+`settings.retry_interval_s` (default 15) is the time in seconds between two checks of a
+running placed worker, so a finished worker is noticed within that time. Each check starts a
+process on the server that runs the worker: a shorter interval costs that server CPU. After a
+stop or a cancel the checks come every `settings.stop_check_interval_s` (default 1), so these
+end as fast as before.
+
 Two optional settings bound how long a call waits for a server that disappeared.
 `settings.ssh_alive_interval_s` (default 15) is the silence in seconds after which ssh asks
 the server for a sign of life. `settings.ssh_alive_count_max` (default 3) is how many of
@@ -21,6 +27,21 @@ these requests may stay unanswered before ssh ends the call, about a minute with
 defaults. An interrupted read is then retried within its transfer budget. A live server
 answers these requests however long a call takes, so a long call is not cut. An upload keeps
 its own timeout as the bound, because its data can delay the answers on a slow link.
+
+Main checks each running placed worker again and again, and each check is a new Python process
+on the peer. The peer's Python therefore needs compiled bytecode for its standard library: an
+installation without it, in a directory the worker's user cannot write, compiles the same
+modules again in every check, which costs several times the check itself. Count what is compiled
+with the release's Python; the first number must not be near zero:
+
+```bash
+"$PY" -I -c 'import importlib.util as u, os, sysconfig; d = sysconfig.get_path("stdlib")
+n = [f for f in os.listdir(d) if f.endswith(".py")]
+print(sum(os.path.exists(u.cache_from_source(os.path.join(d, f))) for f in n), "of", len(n))'
+```
+
+The owner of that Python installation compiles it once after each install or upgrade, with
+`"$PY" -I -m compileall -q "$("$PY" -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"`.
 
 With `settings.enabled` set to `true`, add `--server <peer> --dry-run` to a dispatch command
 to verify that the peer is eligible.

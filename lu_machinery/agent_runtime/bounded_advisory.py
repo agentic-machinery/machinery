@@ -240,14 +240,12 @@ def seal_advisor_result(response: str, *, model: str | None, run_nonce: str | No
     }
 
 
-
 def _as_list(value: Any) -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
         return [value]
     return [str(item) for item in value]
-
 
 
 def bounded_requirement(
@@ -397,12 +395,6 @@ def validate_driver_brief(
     except MechanicalAdmissionRefused as exc:
         raise AdvisoryRefused(DRIVER_BRIEF_REFUSED, str(exc)) from None
     return owned
-
-
-def driver_brief_prompt_block(args: Mapping[str, Any]) -> str:
-    """Carry the bound ownership and acceptance command into the worker's exact prompt."""
-    owned = "\n".join(f"- {path}" for path in args["owned_path"])
-    return f"\n\n## Driver brief scope and acceptance\n\nOwned paths:\n{owned}\n\nRun and report: {args['verify_command']}\n"
 
 
 def _require_text(envelope: Mapping[str, Any], field: str) -> None:
@@ -628,20 +620,6 @@ def load_envelope(
         envelope_sha256=digest,
         binding_sha256=binding_sha256,
     )
-
-
-def require_unchanged(validated: ValidatedEnvelope, current: ValidatedEnvelope) -> None:
-    """Refuse when the advisor record or result changed between validation and spawn."""
-    if (current.result_sha256, current.envelope_sha256, current.advisor_run_nonce) != (
-        validated.result_sha256,
-        validated.envelope_sha256,
-        validated.advisor_run_nonce,
-    ):
-        raise AdvisoryRefused(
-            ENVELOPE_CHANGED,
-            f"advisory task {validated.advisor_task_id!r} result changed after validation "
-            f"(sha256 {validated.result_sha256} → {current.result_sha256})",
-        )
 
 
 def require_owned_paths_match(envelope_paths: Sequence[str], dispatch_paths: Sequence[str] | None) -> None:
@@ -919,29 +897,6 @@ def verify_worker_admission(
     _require_execution(admitted, args, record, execution=actual, envelope_paths=current.owned_paths)
     return _require_bound_prompt(
         prompt, prompt_sha256=prompt_sha256, compose=lambda brief: compose_prompt(brief, current, args)
-    )
-
-
-def worker_prompt_block(validated: ValidatedEnvelope) -> str:
-    """The envelope as the bounded worker reads it, ceilings included."""
-    envelope = validated.envelope
-
-    def bullets(field: str) -> str:
-        return "\n".join(f"- {item}" for item in envelope[field])
-
-    return (
-        "\n\n## Advisory envelope (bounded worker)\n\n"
-        f"Issued by advisory task `{validated.advisor_task_id}` on {validated.advisor_model} "
-        f"(result sha256 `{validated.result_sha256}`). Work only within it.\n\n"
-        f"Task contract: {envelope['task_contract']}\n\n"
-        f"Owned paths:\n{bullets('owned_paths')}\n\n"
-        f"Scope ceilings, checked when the task finalizes (exceeding either fails the task): "
-        f"at most {envelope['max_changed_files']} changed files and at most "
-        f"{envelope['max_non_test_loc']} changed non-test lines (added plus deleted).\n\n"
-        f"Constraints:\n{bullets('constraints')}\n\n"
-        f"Risk boundaries:\n{bullets('risk_boundaries')}\n\n"
-        f"Acceptance evidence:\n{bullets('acceptance_evidence')}\n\n"
-        f"Escalation triggers — stop and report instead of continuing when:\n{bullets('escalation_triggers')}\n"
     )
 
 
