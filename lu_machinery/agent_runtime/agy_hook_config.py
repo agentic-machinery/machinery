@@ -270,15 +270,19 @@ def run_native_hook(mode: str) -> int:
     from lu_machinery.agent_runtime.secret_print_hook import end_agy_denied
 
     overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
-    seconds = _agy_seconds_left(mode)
-    if seconds is None:
-        return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
-    # A timer that a re-entry left running stays on until this one replaces it, and it may end first.
-    seconds = min(seconds, signal.getitimer(signal.ITIMER_REAL)[0] or seconds)
     previous = signal.signal(signal.SIGALRM, lambda *_: end_agy_denied(overdue))
-    # A run that is already late still needs a positive time: zero would switch the timer off.
-    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
     try:
+        while True:
+            seconds = _agy_seconds_left(mode)
+            if seconds is None:
+                return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
+            if seconds <= 0:
+                end_agy_denied(overdue)
+            # A timer that ends in time stays, such as the one that a re-entry left running. One that was set
+            # here is read back: a delay just before it was set has moved its end.
+            if 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= seconds + 0.1:
+                break
+            signal.setitimer(signal.ITIMER_REAL, seconds)
         return _run_native_hook(mode)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -472,17 +476,18 @@ def hook_locations(cwd: Path, home: Path, agy_home: Path | None = None) -> tuple
     return (cwd / AGY_WORKSPACE_CONFIG_DIRS[0] / "hooks.json", effective_home / ".gemini/config/hooks.json")
 
 
-def _read_config(path: Path) -> dict:
-    def unique_members(pairs: list[tuple[str, object]]) -> dict:
-        data = {}
-        for key, value in pairs:
-            if key in data:
-                raise ValueError("duplicate_member")
-            data[key] = value
-        return data
+def _unique_members(pairs: list[tuple[str, object]]) -> dict:
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError("duplicate_member")
+        data[key] = value
+    return data
 
+
+def _read_config(path: Path) -> dict:
     try:
-        data = json_depth.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_members, max_depth=512)
+        data = json_depth.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_members, max_depth=512)
     except FileNotFoundError:
         raise AgyHookConfigError("missing_file") from None
     except (OSError, UnicodeError, ValueError):
@@ -711,15 +716,18 @@ def provision_workspace_guard(cwd: Path) -> None:
             with os.fdopen(fd, "r", encoding="utf-8", newline="") as handle:
                 original = handle.read()
         try:
-            data = json_depth.loads(original, max_depth=512)
+            data = json_depth.loads(original, object_pairs_hook=_unique_members, max_depth=512)
         except (ValueError, UnicodeError):
             raise AgyHookConfigError("invalid_json") from None
         if not isinstance(data, dict):
             raise AgyHookConfigError("invalid_json")
         pair = _agy_guard_pair(native_hook_command)
         separate = {GUARD_NAME: guard_registration(), PRIMARY_GUARD_NAME: primary_guard_registration()}
-        # Preserve edited, explicitly disabled or invalid user wiring.
-        generated = all(data.get(name, guard) == guard for name, guard in separate.items())
+        # Preserve edited, explicitly disabled or invalid user wiring. As text, 10 and 10.0 differ.
+        generated = all(
+            json.dumps(data.get(name, guard), sort_keys=True) == json.dumps(guard, sort_keys=True)
+            for name, guard in separate.items()
+        )
         missing = {name: guard for name, guard in (pair if generated else separate).items() if name not in data}
         if generated and separate.keys() & data.keys():
             payload = json.dumps({**data, **pair}, indent=2) + "\n"

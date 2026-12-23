@@ -356,6 +356,27 @@ def test_a_process_age_only_shortens_the_agy_deadline(monkeypatch, mode, age):
     assert config._agy_seconds_left(mode) == config.AGY_PROVIDER_SECONDS[mode] - 2 - max(age, 0)
 
 
+@pytest.mark.parametrize(("inherited", "left", "expected"), [
+    (3, [6], [0]),  # A re-entry keeps the alarm of the first interpreter.
+    (9, [6, 6], [6, 0]),
+    (0, [6, 6], [6, 0]),
+    (0, [6, 4, 4], [6, 4, 0]),  # Two seconds passed between reading the time left and setting the timer.
+])
+def test_a_delay_never_moves_the_agy_deadline(monkeypatch, inherited, left, expected):
+    """Defect class: a timer that is set from an old reading and so ends after the deadline."""
+    real, calls, times = signal.setitimer, [], iter(left)
+    monkeypatch.setattr(config, "_agy_seconds_left", lambda mode: next(times))
+    monkeypatch.setattr(config, "_run_native_hook", lambda mode: signal.getsignal(signal.SIGALRM) is before)
+    before = signal.getsignal(signal.SIGALRM)
+    real(signal.ITIMER_REAL, inherited)
+    monkeypatch.setattr(signal, "setitimer", lambda which, seconds: calls.append(seconds) or real(which, seconds))
+    try:
+        assert config.run_native_hook(config.AGY_BASH_MODE) is False
+    finally:
+        real(signal.ITIMER_REAL, 0)
+    assert calls == expected and signal.getsignal(signal.SIGALRM) is before
+
+
 def test_agy_hook_with_an_unknown_start_denies(monkeypatch, capsys):
     """Defect class: a hook that runs without a deadline because it cannot read its own start."""
     monkeypatch.setattr(config, "process_start_time", lambda pid: None)

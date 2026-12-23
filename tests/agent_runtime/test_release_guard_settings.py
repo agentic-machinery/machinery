@@ -412,7 +412,7 @@ def test_install_twice_byte_equal_preserves_user_and_driver_hooks(tmp_path):
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("written", ["installer", "primary first", "primary only", "deployer", "edited"])
+@pytest.mark.parametrize("written", ["installer", "primary first", "primary only", "deployer", "edited", "float", "duplicate"])
 def test_provision_replaces_only_the_generated_separate_pair(tmp_path, written):
     """Defect class: a reused workspace that keeps two processes for each command, or loses an operator's edit."""
     separate = {config.GUARD_NAME: config.guard_registration(),
@@ -421,19 +421,26 @@ def test_provision_replaces_only_the_generated_separate_pair(tmp_path, written):
         separate = dict(reversed(separate.items()))
     if written == "primary only":
         del separate[config.GUARD_NAME]
-    if written == "edited":
-        separate[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = 30
+    if written in {"edited", "float"}:
+        separate[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = 30 if written == "edited" else 10.0
     path = tmp_path / ".agents/hooks.json"
     path.parent.mkdir()
     user = {"user-hook": {"Stop": [], "note": "\u0457\ud83d"}}
     path.write_text(json.dumps(user | separate, sort_keys=written == "deployer", indent=2))
+    if written == "duplicate":  # A disabled entry that a reader keeping the last one would hide.
+        path.write_text(path.read_text().replace("{", f'{{"{config.GUARD_NAME}": {{"enabled": false}},', 1))
     before = path.read_bytes()
-    config.provision_workspace_guard(tmp_path)
-    if written == "edited":
+    if written == "duplicate":
+        with pytest.raises(config.AgyHookConfigError, match="invalid_json"):
+            config.provision_workspace_guard(tmp_path)
+    else:
+        config.provision_workspace_guard(tmp_path)
+    if written in {"edited", "float", "duplicate"}:
         assert path.read_bytes() == before
     else:
         assert json.loads(path.read_bytes()) == user | config._agy_guard_pair(config.native_hook_command)
-    assert config.check_hook_config((path,)).passed
+    refused = {"float": "invalid_timeout", "duplicate": "invalid_json"}.get(written)
+    assert config.check_hook_config((path,)).reason == (refused or "guard_registered")
 
 
 @pytest.mark.usefixtures('configured_roots')
