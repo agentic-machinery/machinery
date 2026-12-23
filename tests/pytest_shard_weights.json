@@ -198,7 +198,7 @@
   "tests/api/test_host_path_guard.py": 0.347,
   "tests/api/test_hramatka_teacher_dashboard_contract.py": 0.015,
   "tests/api/test_http_route_metrics.py": 0.493,
-  "tests/api/test_issues_auth_api.py": 0.241,
+  "tests/api/test_issues_upkeep_api.py": 0.241,
   "tests/api/test_journal_router.py": 4.802,
   "tests/api/test_lane_health.py": 1.234,
   "tests/api/test_lane_health_redaction.py": 9.93,
