@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from lu_machinery import config_layer, host_context
+from lu_machinery import host_context
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import providers, store
 from lu_machinery.dispatcher.types import StartRefusal
@@ -442,14 +442,14 @@ def _parse_cap_env_float(name: str, raw: str) -> float:
 def load_worker_memory_caps_gib(env: Mapping[str, str] | None = None) -> dict[str, float]:
     """Load effective per-mode worker memory caps in GiB from ``admission_limits.json`` plus env overrides.
 
-    Caps must be strictly positive finite numbers; disabled, zero, negative, or malformed values raise
-    ``ValueError`` or ``ConfigOverrideError`` so admission and launch fail closed.
+    Caps must be strictly positive finite numbers; a malformed limits file keeps the last good caps, and
+    any other bad value raises ``ValueError`` so admission and launch fail closed.
     """
     from lu_machinery.orchestration import dispatch_admission
 
     live = env is None
     source: Mapping[str, str] = os.environ if live else env  # type: ignore[assignment]
-    section: Mapping[str, Any] = config_layer.load_config("admission_limits.json", env=source).data["admission"]
+    section = dispatch_admission.limits_section(source)
     caps: dict[str, float] = {
         str(mode): _validate_cap_gib(f"admission.worker_mem_cap_gib.{mode}", value)
         for mode, value in section["worker_mem_cap_gib"].items()
