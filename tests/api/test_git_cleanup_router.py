@@ -759,6 +759,9 @@ def test_pull_requests_route_hides_private_repo_titles_and_branches(monkeypatch,
     catalog["infra-private"] = FleetRepo("infra-private", "other-owner/private-infra", "private-infra", "public-labs")
 
     def github_run(args, **_kwargs):
+        if "mergeStateStatus" in args[-1]:  # the second read asks for merge states and nothing that names a PR
+            assert not any(field in args[-1] for field in ("title", "headRefName", "isPrivate", "pin:"))
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": repos}))
         assert 'r0: repository(owner: "new-owner", name: "machinery")' in args[-1]
         # The machinery repository's own lock is never fetched; every other project's uv.lock is.
         assert args[-1].count('pin: object(expression: "HEAD:uv.lock")') == 2
@@ -777,6 +780,7 @@ def test_pull_requests_route_hides_private_repo_titles_and_branches(monkeypatch,
     assert public["pull_requests"][0]["task_reference"] is None
     assert "secret-branch" not in json.dumps(public["pull_requests"])
     assert public["pull_requests"][0]["queue"] == {"position": 1, "state": "queued"}
+    assert public["pull_requests"][0]["merge_state"] == "clean"
     assert public["default_branch"] == {"ci": "failure"}
     # The machinery repository itself shows "self", never a version read from elsewhere.
     assert public["pin"] == {"state": "self", "version": None}
@@ -1043,13 +1047,19 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
                              ({"mergeQueueEntry": {"position": 1, "state": "LOC\u212aED"}}, 1),
                              ({"mergeQueueEntry": {"position": 2**31, "state": "QUEUED"}}, 1),
                              ({"mergeQueueEntry": {"position": 1, "state": []}}, 1),
-                             ({"mergeStateStatus": "clean"}, 1), ({"mergeStateStatus": {}}, 1),
                              ({"createdAt": "2030-01-01"}, 1), ({"createdAt": "2030-01-01T00:00:00+05:00"}, 1),
                              ({"createdAt": None}, 1), ({"headRefName": 7}, 1), ({}, 2**31),
                              ({"title": None}, 1), ({"title": 7}, 1)):
         repos["r1"] = {"isPrivate": False, "pullRequests": {"totalCount": total, "nodes": [{**_open_pr("codex/x", 3), **malformed}]}}
         _graphql_result(monkeypatch, 0, json.dumps({"data": repos}))
         assert git_hygiene_router.compute_pull_requests(tmp_path)["repositories"][1]["status"] == "unknown", malformed
+    # A merge state GitHub did not give, or spelled otherwise, is unknown on that PR alone.
+    for state in ("clean", {}, None):
+        repos["r1"] = {"isPrivate": False, "pullRequests": {"totalCount": 1, "nodes": [
+            {**_open_pr("codex/x", 3), "mergeStateStatus": state}]}}
+        _graphql_result(monkeypatch, 0, json.dumps({"data": _canonical(repos)}))
+        row = git_hygiene_router.compute_pull_requests(tmp_path)["repositories"][1]
+        assert (row["status"], row["pull_requests"][0]["merge_state"]) == ("ok", "unknown"), state
     # GitHub nulls a failed field and keeps its parent: an error anywhere in a repository's PRs leaves
     # that repository unknown (never "not queued" or "no CI yet"); one on its pin or CI leaves only that
     # field unknown; an error naming no repository of the query is no reading at all.
@@ -1082,6 +1092,15 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
                   {"path": ["r1", None], "message": "x"}, {"path": ["r1", ["isPrivate"]], "message": "x"}):
         _graphql_result(monkeypatch, 1, json.dumps({"data": repos, "errors": [stray]}))
         assert git_hygiene_router.compute_pull_requests(tmp_path)["status"] == "unknown", stray
+
+
+def test_merge_states_are_not_read_after_the_shared_deadline(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: a slow first read gives the second a fresh 30 s, past the collector's bound for both."""
+    calls: list[object] = []
+    monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_a, **kwargs: calls.append(kwargs["timeout"]))
+    for left in (0.0, -0.5):
+        assert git_hygiene_router._merge_states(tmp_path, [("machinery", "new-owner", "machinery")], timeout=left) == {}
+    assert calls == []
 
 
 # Untrusted identifier text. These strings are filename-safe under the old check.
