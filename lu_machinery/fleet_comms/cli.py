@@ -1235,7 +1235,7 @@ def _add_deliveries_parser(sub: Any) -> None:
         "Examples:\n"
         f"  <project python> -I -m {_PACKAGE} deliveries claim --recipient claude-cto --worker-id seat-1\n"
         f"  <project python> -I -m {_PACKAGE} deliveries receive --recipient <task-id> --worker-id <task-id>\n"
-        f"  <project python> -I -m {_PACKAGE} deliveries receive-all --recipient claude-cto --worker-id seat-1\n"
+        f"  <project python> -I -m {_PACKAGE} deliveries receive-all --recipient claude-cto --worker-id seat-1 --lease-seconds 900\n"
         f"  <project python> -I -m {_PACKAGE} deliveries settle DELIVERY:1 DELIVERY:2 --worker-id seat-1 --sha256 DIGEST\n"
         f"  <project python> -I -m {_PACKAGE} deliveries consume DELIVERY --worker-id seat-1 --fence-token 1 --driver-generation gen-1\n"
         f"  <project python> -I -m {_PACKAGE} deliveries ack DELIVERY --worker-id seat-1 --fence-token 1\n"
@@ -1343,13 +1343,10 @@ def _add_deliveries_parser(sub: Any) -> None:
                 "--recipient", required=True,
                 help="Exact recipient: a registered slot (e.g. claude-cto) or a live task id",
             )
-            # A whole inbox takes longer to read and apply than one message.
-            lease = 900 if name == "receive-all" else 300
-            operation.add_argument("--lease-seconds", type=int, default=lease,
-                                   help=f"Positive lease duration in seconds (default: {lease})")
+            operation.add_argument("--lease-seconds", type=int, default=300, help="Positive lease duration in seconds (default: 300)")
             operation.add_argument("--max-attempts", type=int, default=3, help="Positive delivery attempt limit (default: 3)")
             if name == "receive-all":
-                operation.add_argument("--limit", type=int, default=100, help="Most deliveries to return (default: 100)")
+                operation.add_argument("--limit", type=int, default=None, help="Most deliveries to return (default: all)")
         elif name == "settle":
             operation.add_argument("items", nargs="+", type=_settle_item, metavar="DELIVERY:FENCE",
                                    help="delivery_id and fence_token of one received delivery, joined by a colon")

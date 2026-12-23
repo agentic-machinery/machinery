@@ -809,10 +809,10 @@ def test_batch_mail_comes_back_when_the_reader_dies_before_settling(plane, capsy
     """Defect class: a crash between reading and settling loses the mail, or an old fence still settles it."""
     (settled_id, lost_id) = fill(plane, ("done", "message"), ("lost", "message"))
     with AuthorityService(root=plane) as service:
-        leases = service.claim_deliveries("claude-cto", "seat-1", limit=10, lease_seconds=60, now="2026-12-23T11:00:00Z")
+        leases = service.claim_deliveries("claude-cto", "seat-1", lease_seconds=60, max_attempts=3, now="2026-12-23T11:00:00Z")
         service.acknowledge_delivery(settled_id, worker_id="seat-1", fence_token=1, now="2026-12-23T11:00:30Z")
         assert [lease.delivery.delivery_id for lease in leases] == [settled_id, lost_id]
-        assert service.claim_deliveries("claude-cto", "seat-2", limit=10, lease_seconds=60, now="2026-12-23T11:00:59Z") == []
+        assert service.claim_deliveries("claude-cto", "seat-2", lease_seconds=60, max_attempts=3, now="2026-12-23T11:00:59Z") == []
     (row,) = batch(capsys, "receive-all", "--recipient", "claude-cto", "--worker-id", "seat-2")["deliveries"]
     assert (row["delivery_id"], row["body"], row["fence_token"]) == (lost_id, "lost", 2)
     late = batch(capsys, "settle", f"{lost_id}:1", "--worker-id", "seat-1", expected=EXIT_ERROR)

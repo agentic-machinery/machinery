@@ -1684,12 +1684,12 @@ class AuthorityService:
         recipient: str,
         worker_id: str,
         *,
-        limit: int,
         lease_seconds: int,
-        max_attempts: int = 3,
+        max_attempts: int,
+        limit: int | None = None,
         now: str | None = None,
     ) -> list[AuthorityDeliveryLease]:
-        """Claim up to ``limit`` deliveries in one transaction, by the rules of ``claim_next_delivery``.
+        """Claim all waiting deliveries, or the first ``limit``, in one transaction, as ``claim_next_delivery`` does.
 
         Each delivery gets its own lease, fence token and attempt row. The worker's current
         leases are returned too, with their fence and expiry unchanged. A question comes
@@ -1698,7 +1698,7 @@ class AuthorityService:
         (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE, claiming=True)
         recipient_name = _nonempty(target.recipient, field="recipient")
         worker = _nonempty(worker_id, field="worker_id")
-        if limit <= 0:
+        if limit is not None and limit <= 0:
             raise AuthorityServiceError("claim_limit_must_be_positive")
         if lease_seconds <= 0 or max_attempts <= 0:
             raise AuthorityServiceError("lease_and_max_attempts_must_be_positive")

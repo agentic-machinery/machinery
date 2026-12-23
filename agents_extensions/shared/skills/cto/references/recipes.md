@@ -119,7 +119,7 @@ server.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms deliveries receive-all \
-  --recipient claude-cto --worker-id "$LU_INBOX_WORKER" > '<absolute private scratch path>/received.json'
+  --recipient claude-cto --worker-id "$LU_INBOX_WORKER" --lease-seconds 900 > '<absolute private scratch path>/received.json'
 ```
 
 `count: 0` means nothing is claimable now. Otherwise read **every** body in full, never a preview:
@@ -144,7 +144,7 @@ jq -r '.deliveries[] | "== \(.delivery_id):\(.fence_token) \(.kind) from \(.send
 ```
 
 Require `state: acknowledged` for each and `errors: 0`, then receive again until `count: 0`. A refused one did not
-stop the others. The leases last 15 minutes: mail you did not settle by then comes back, also after a crash.
+stop the others. With this command the leases last 15 minutes: mail you did not settle by then comes back, also after a crash.
 After lost output, receive again and reconcile before repeating an effect. Leave unread, refused or uncertain work
 unacknowledged: record its ID, owner and next action, and resolve it before retrying that inbox.
 
