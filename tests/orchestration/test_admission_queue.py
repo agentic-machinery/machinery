@@ -464,6 +464,44 @@ def test_the_queue_is_off_unless_the_setting_is_true(waiting, monkeypatch, tmp_p
     assert queue.submission(["dispatch"]) is not None
 
 
+def test_a_start_for_a_caller_that_collects_no_later_one_is_never_queued(waiting):
+    """Defect class: a caller that plans on an immediate start is told "started" and its job runs hours later."""
+    with pytest.raises(host_admission.Refused):
+        _submit("now", "--no-queue", refusal=_refusal("memory_pressure"))
+    assert queue.tickets() == [] and [record["status"] for record in store.list_tasks()] == ["failed"]
+
+
+def test_programs_that_cannot_follow_a_queued_start_ask_for_none(tmp_path):
+    """Defect class (F11, F16): a canary, evaluation or ledger entry names a run that waits, joined another or runs unseen."""
+    from lu_machinery.agent_runtime.retired_seat_admission import REVIEW_MODE
+    from lu_machinery.agent_runtime.target_admission import resolve_and_admit
+    from lu_machinery.ai_agent_bridge import _dispatch_wrappers
+    from lu_machinery.bakeoff import review_eval
+    from lu_machinery.ops import tool_readiness
+    from lu_machinery.orchestration import orchestrator_control
+    from lu_machinery.review.planted_defects import runner
+
+    brief, seat = tmp_path / "brief.md", SimpleNamespace(agent="codex", model="m", effort="high")
+    case = SimpleNamespace(task_family="code", risk="low")
+    config = tool_readiness.load_config()
+    plan = {"agent": "codex", "model": "m", "effort": "high", "review_role": True}
+    evalset = SimpleNamespace(protocol={"seats": {"s": plan}, "repositories": {"r": "machinery"},
+                                        "limits": {"review_hard_timeout_s": 600, "judge_hard_timeout_s": 600}})
+    item = SimpleNamespace(seat="s", entry={"head_sha": "a" * 40, "repository": "r"})
+    (asked,) = resolve_and_admit(("agy",), mode=REVIEW_MODE, review=True)
+    ledger = orchestrator_control.build_parser().parse_args(
+        ["dispatch", "--run-id", "r", "--task-id", "t", "--agent", "codex", "--model", "m"])
+    commands = [
+        tool_readiness._launch_args(config, config.seats[0], "main", "t", brief, (1, None)),
+        runner.dispatch_argv(seat, case, brief, "t", hard_timeout=600), runner.judge_argv(seat, brief, "t", hard_timeout=600),
+        review_eval.review_argv(evalset, item, brief, "t"), review_eval.judge_argv(evalset, plan, "t", brief),
+        _dispatch_wrappers.build_ask_review_dispatch_command(asked, "t", brief, effort=None),
+        orchestrator_control.build_dispatch_command(ledger, brief),
+    ]
+    parser = cli.build_parser()
+    assert all(parser.parse_args(argv[argv.index("dispatch"):]).no_queue for argv in commands)
+
+
 def test_a_start_left_from_before_the_queue_was_turned_off_is_not_run_twice(waiting, monkeypatch):
     """Defect class: turning the queue off hides the waiting starts, and a repeated brief runs beside them."""
     _submit("waits", refusal=_refusal())

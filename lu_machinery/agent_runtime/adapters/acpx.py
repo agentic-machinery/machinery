@@ -186,8 +186,10 @@ CLAUDE_ACP_MODELS = frozenset({CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL})
 # The ACP Claude seat launches the host Claude Code executable (#10500). This is
 # the single per-model floor table: a pinned executable below its model's floor
 # is refused before prompt delivery. Models without an entry use the global
-# CLAUDE_MIN_SUPPORTED_CLI_VERSION; Opus 5.5 needs Claude Code 2.1.280+.
-CLAUDE_ACP_MIN_CLAUDE_CODE_VERSIONS: dict[str, tuple[int, int, int]] = {CLAUDE_ACP_OPUS_MODEL: (2, 1, 280)}
+# CLAUDE_MIN_SUPPORTED_CLI_VERSION. Opus 5.5 needs Claude Code 2.1.280+, and
+# claude-agent-acp 0.117.1 needs 2.1.328+: it sends MCP servers and settings
+# over stdin, and an older executable fails the session at startup.
+CLAUDE_ACP_MIN_CLAUDE_CODE_VERSIONS: dict[str, tuple[int, int, int]] = {CLAUDE_ACP_OPUS_MODEL: (2, 1, 328)}
 # Cursor ACP asks never run Auto (operator decision 2026-09-30, #9274).
 # An omitted model uses this exact Cursor CLI pin. The bare catalog id is
 # not on the allowlist and is refused before spawn (C-5307).
@@ -817,9 +819,13 @@ ACPX_EXIT_PERMISSION_DENIED = 5
 # - codex: ``data.codexErrorInfo`` is ``usageLimitExceeded`` or
 #   ``rateLimitExceeded``, or a structured value whose first entry has
 #   numeric ``httpStatusCode == 429``
-#   (@agentclientprotocol/codex-acp ``createTurnErrorData`` /
+#   (@agentclientprotocol/codex-acp 2.12.1 ``createTurnErrorData`` /
 #   ``getHttpStatusCode``; acpx does not advertise JetBrains AIR session
 #   failures, so the legacy error-object path is the one that arrives)
+# - any agent: ``code == -32003``, "Quota exceeded" in the unstable ACP schema.
+#   codex-acp 2.15.0 sends it for usage and spend limits, without
+#   ``codexErrorInfo`` and sometimes without its own data; claude-agent-acp
+#   0.117.1 keeps ``errorKind`` beside it
 #
 # Unmapped — the ACP error payload acpx forwards has no typed rate-limit
 # field, so these stay generic transport failures (owner: claude-infra):
@@ -835,6 +841,7 @@ ACPX_EXIT_PERMISSION_DENIED = 5
 # - grok: internal kinds such as ``rate_limited`` are not a proven field
 #   on the JSON-RPC error object
 # - pool: no installed agent schema exposes a typed field
+_ACP_QUOTA_EXCEEDED_CODE = -32003
 _CLAUDE_RATE_LIMIT_ERROR_KIND = "rate_limit"
 _CODEX_RATE_LIMIT_ERROR_INFO = frozenset({"usageLimitExceeded", "rateLimitExceeded"})
 
@@ -857,7 +864,9 @@ def _codex_structured_http_status(info: Mapping[str, Any]) -> int | None:
 
 
 def _acp_error_is_rate_limited(error: Mapping[str, Any]) -> bool:
-    """True when ``error`` carries a mapped provider's typed rate-limit field."""
+    """True when ``error`` carries ACP's quota code or a mapped provider's typed rate-limit field."""
+    if error.get("code") == _ACP_QUOTA_EXCEEDED_CODE:
+        return True
     data = error.get("data")
     if not isinstance(data, dict):
         return False

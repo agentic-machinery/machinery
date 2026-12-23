@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery.config_layer import load_config_data
-from lu_machinery.dispatcher import brief_gate, checks, cli, git, store, worker
+from lu_machinery.dispatcher import brief_gate, checks, cli, git, queue, store, worker
 from lu_machinery.review import record_cf_verdict as recorder
 from tests.dispatcher.conftest import run_git
 from tests.helpers import current_sol
@@ -587,11 +587,32 @@ def test_advisory_binding_covers_the_delivery_taken_from_the_card(admission_disp
     assert bound[0] == Path(record["prompt_file"]).read_bytes()
 
 
+def test_a_waiting_start_keeps_the_delivery_it_was_submitted_with(admission_dispatch, tmp_path, monkeypatch, capsys):
+    """Defect class: a start that waits for capacity gets full-send because its card changed from ready to merge."""
+    card = tmp_path / "card.md"
+    flags = ("--owned-path", SOURCE, "--task-card", str(card))
+    kept = []
+    bind, start = queue.Submission.bind, cli._dispatch
+    # Only the executable entry queues; an in-process call gets its submission here.
+    monkeypatch.setattr(cli, "_dispatch", lambda args: start(args, queue.Submission(["dispatch"])))
+    monkeypatch.setattr(queue.Submission, "bind", lambda self, *args: kept.append(args[-1]) or bind(self, *args))
+    brief = "Card: #2984\nX-Agent: codex/adm-worker\nFix the reader."
+    # A waiting start dispatches the brief it kept again. A delivery in it wins over the card of that moment.
+    card.write_text("## Dependencies\nNone.\n\n## Terminal goal\nmerge\n", encoding="utf-8")
+    assert admission_dispatch.dispatch("--prompt", f"{brief}\n\nDelivery: full-stop\n", *flags, "--dry-run") == 0
+    assert "delivery" not in json.loads(capsys.readouterr().out)["brief_gate"].get("derived", {})
+
+    card.write_text("## Dependencies\nNone.\n\n## Terminal goal\nready\n", encoding="utf-8")
+    assert admission_dispatch.dispatch("--prompt", brief, *flags) == 0
+    assert kept == [f"{brief}\n\nDelivery: full-stop\n".encode()]
+
+
 @pytest.mark.parametrize("section", [
     "## **Terminal goal**\nmerge\n",
     "##  Terminal   goal: ##\n\n<!-- one of: merge, pr -->\nmerge\n",
     "Terminal goal\n---\n- [x] `merge`.\n",
     "## Terminal goal\n<!-- one of:\nmerge, pr -->\n\nmerge\n",
+    "## Terminal goal\n<!-- one --> <!-- two --><!---->\nmerge\n",
     "# Terminal goal\n**merge**\n\n## Next\nText with a merge.\n",
 ])
 def test_delivery_is_read_from_any_valid_spelling_of_one_goal_section(section):

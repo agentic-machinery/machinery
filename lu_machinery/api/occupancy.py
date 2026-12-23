@@ -328,11 +328,6 @@ def _read_occupants_from_registry(
     return occupants, True
 
 
-def _occupants_from_registry(canonical: str) -> list[dict[str, str | None]]:
-    """Compatibility list-only view of the Atlas registry source."""
-    return _read_occupants_from_registry(canonical)[0]
-
-
 def _occupants_from_job_unit(canonical: str, load_entry: dict[str, Any]) -> list[dict[str, str | None]]:
     del canonical
     job_unit = load_entry.get("job_unit")

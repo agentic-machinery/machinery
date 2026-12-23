@@ -206,13 +206,6 @@ def argparse_lineage_id(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def argparse_rollover_id(value: str) -> str:
-    try:
-        return normalize_rollover_id(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-
-
 def lineage_id_for(agent: str, active_thread_id: str) -> str:
     """Derive a stable, path-safe lineage for one active runtime thread."""
     digest = hashlib.sha256(f"{agent}\0{active_thread_id.strip()}".encode()).hexdigest()

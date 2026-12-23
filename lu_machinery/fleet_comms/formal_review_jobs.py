@@ -57,10 +57,6 @@ class FormalReviewJob:
     def unique_key(self) -> tuple[str, int, str, str]:
         return (self.repository, self.pr_number, self.head_sha, self.gate_kind)
 
-    @property
-    def has_sealed_verdict(self) -> bool:
-        return self.sealed_verdict_artifact_id is not None
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "review_id": self.review_id,
@@ -269,8 +265,3 @@ class FormalReviewJobService:
         if number < 1:
             raise FormalReviewJobsError(f"pr must be a positive integer, got {number}")
         return number
-
-
-def open_formal_review_jobs(root: Path | None = None) -> FormalReviewJobService:
-    """Factory for read-only historical formal review job inspection."""
-    return FormalReviewJobService(root=root)

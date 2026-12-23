@@ -1570,15 +1570,6 @@ def carrier_projection(payload: Mapping[str, Any], *, state_file: str | None = N
     }
 
 
-def render_carrier_prompt(carrier: Mapping[str, Any]) -> str:
-    return (
-        "\n[task lifecycle — authoritative carrier]\n"
-        "This task is bound to the following shared lifecycle ledger. Preserve it through "
-        "delegation and final receipts; do not infer completion from worker status alone.\n"
-        f"{json.dumps(dict(carrier), ensure_ascii=False, sort_keys=True)}\n"
-    )
-
-
 def _run_git(repo_root: Path, args: list[str]) -> str:
     try:
         completed = subprocess.run(

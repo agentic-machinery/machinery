@@ -1479,22 +1479,6 @@ class AuthorityService:
             deadline_at=deadline_at,
         )
 
-    def redrive_job(
-        self,
-        job_id: str,
-        *,
-        now: str | None = None,
-        deadline_at: str | None = None,
-    ) -> AuthorityJob:
-        """Explicitly redrive a dead-lettered job while retaining its DLQ receipt."""
-        return self._requeue_terminal_job(
-            job_id,
-            allowed_states=frozenset({"dead_lettered"}),
-            event_type="redriven",
-            now=now,
-            deadline_at=deadline_at,
-        )
-
     def finish_job(
         self,
         job_id: str,

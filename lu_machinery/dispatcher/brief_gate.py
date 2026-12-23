@@ -219,7 +219,13 @@ def _rendered(inline: Token) -> str:
 
 
 def _is_comment(html: str) -> bool:
-    return html.startswith("<!--") and html.endswith("-->") and html.count("-->") == 1
+    """Whether *html* holds complete comments and white space only."""
+    while html.startswith("<!--"):
+        _, closed, html = html[4:].partition("-->")
+        if not closed:
+            return False
+        html = html.lstrip()
+    return not html
 
 
 def derive_delivery(card_text: str) -> tuple[str, str] | None:

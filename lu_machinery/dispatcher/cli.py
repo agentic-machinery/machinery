@@ -116,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} grant-paths TASK --run-nonce NONCE --owned-path tests/fix.py "
         "--reason 'Approved fixture change' --approval-ref message-id\n"
         f"  .venv/bin/python {_DISPATCH} retain-worktree TASK --set\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-5 --mode orchestrator "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode orchestrator "
         "--stream epic:1122 --initiator claude-cto --prompt-file turn.md --worktree\n"
         "Outputs: task JSON, prompt, result and logs; new branch/worktree on dispatch.\n"
         "Exit codes: 0 success, 1 terminal failure, 2 invalid/refused request,\n"
@@ -133,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model muse-wonder-full-1.0 "
         "--prompt 'Explain X' --contributor-mode on --dry-run\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent grok --model grok-4.7 --effort high --prompt 'Explain X'\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-5 --mode workspace-write "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
         "Outputs: task ID and nonce; task JSON, prompt, result, logs and dispatch worktree.\n"
@@ -222,7 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--advisor",
         choices=("opus",),
-        help="Ask for the Opus 5.5 advisor on a workspace-write Claude Haiku 5.5 run; "
+        help="Ask for the Opus 5.6 advisor on a workspace-write Claude Haiku 5.5 run; "
         "any other run never gets it (default: omitted)",
     )
     dispatch.add_argument(
@@ -300,6 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--force-admission", metavar="REASON",
         help="Override host admission with a recorded non-empty reason. Disk and subscription meter limits still apply.",
+    )
+    # Absent unless given (SUPPRESS), so every other dispatch's advisory binding stays unchanged.
+    dispatch.add_argument(
+        "--no-queue", action="store_true", default=argparse.SUPPRESS,
+        help="Refuse at once when the host is full instead of waiting in the queue; for a caller that does not collect a "
+             "later start (default: wait, if admission.queue_starts is true)",
     )
     dispatch.add_argument(
         "--task-card", metavar="CARD",
@@ -1129,6 +1135,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     # resume, which reads the started task's record at once and would cancel a queued one as unproven).
     if (submission is not None and orchestrator is None and expected_head is None
             and not (args.dry_run or args.print_advisory_binding)):
+        # A waiting start keeps the delivery it was submitted with: its card may change before a slot frees.
+        if (delivery := report.derived.get("delivery")) is not None:
+            brief = brief.rstrip("\r\n") + f"\n\nDelivery: {delivery['value']}\n"
         submission.bind(args, agent, info["key"], task_id, brief.encode())
     raw_owned_paths = list(args.owned_path or ())
     if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
@@ -2471,9 +2480,12 @@ def main(
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
+            own_review = (placed or agy_broker) and (args.pr is not None or args.require_review_verdict)
+            if turn_nonce or own_review:
+                vars(args).pop("no_queue", None)  # the host never queues a relayed start, so no relay carries the flag
             if turn_nonce:
                 return peer_relay.turn_dispatch(args, agy_broker)
-            if (placed or agy_broker) and (args.pr is not None or args.require_review_verdict):
+            if own_review:
                 return _relay_review_dispatch(args, broker=agy_broker)
             if initialize_process:
                 _initialize_process_roots()
