@@ -332,7 +332,7 @@ def test_detached_exact_head_review_launch_settle_and_publication_guards(monkeyp
         current = json.loads(task_path.read_text(encoding="utf-8"))
         current["status"] = "done"
         current["result_file"] = str(task_root / "review-fixture.result")
-        current["resolved_model"] = "claude-opus-5-5"
+        current["resolved_model"] = "claude-opus-5-6"
         task_path.write_text(json.dumps(current), encoding="utf-8")
 
     monkeypatch.setattr(worker.time, "sleep", settle)
