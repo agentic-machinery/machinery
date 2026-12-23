@@ -47,7 +47,7 @@ without a row is not proven: do not rely on it being tool-free.
 
 | Seat | What the asked model gets | Test |
 | --- | --- | --- |
-| `claude` | No tool: the launcher starts Claude Code with an empty tool list and without MCP servers, neither from the user's Claude settings nor from an ACPX config file. Only a sealed review keeps its read tools. | `test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page` |
+| `claude` | No tool: the launcher starts Claude Code with an empty tool list and without MCP servers, neither from the user's Claude settings nor from an ACPX config file. A file or folder mentioned as `@path` in the prompt is not read either. Only a sealed review keeps its read tools. | `test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page` |
 
 ## Codex adapter
 
