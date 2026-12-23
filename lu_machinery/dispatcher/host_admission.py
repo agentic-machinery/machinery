@@ -121,8 +121,10 @@ def _monitor_json(read) -> tuple[Mapping | None, str | None]:
     return data, None
 
 
-def _meter_budget(spec, *, placed=False):
+def _meter_budget(spec, *, placed=False, shared=False):
     """Read the routing budget outside the admission lock for a metered worker.
+
+    ``shared`` takes the short-lived answer dispatch processes share: for the first check only, never to reserve.
 
     A local read-only worker reads it only on a ``READ_ONLY_CONSERVE_METERS`` meter, whose pool's
     drain-plan closure holds it (#2439).
@@ -137,9 +139,9 @@ def _meter_budget(spec, *, placed=False):
         placed or spec.mode in legacy.WRITE_CAPABLE_MODES or meter in legacy.READ_ONLY_CONSERVE_METERS
     ):
         return None, None, None
-    from lu_machinery.dispatcher.pool_selector import read_budget
+    from lu_machinery.dispatcher import pool_selector
 
-    budget, budget_error = _monitor_json(read_budget)
+    budget, budget_error = _monitor_json(pool_selector.shared_budget if shared else pool_selector.read_budget)
     return meter, budget, budget_error
 
 
@@ -306,8 +308,9 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
 
 
 def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False):
+    """The first check: it can only refuse early. ``reserve`` decides again, on Monitor's own answer."""
     try:
-        meter, budget, budget_error = _meter_budget(spec, placed=placed)
+        meter, budget, budget_error = _meter_budget(spec, placed=placed, shared=True)
         resolved_agent = spec.agent if spec is not None else None
         resolved_model = (
             _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None

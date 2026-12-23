@@ -242,6 +242,10 @@ def read_policy(path: Path | None = None) -> Policy:
     return Policy(version, tuple(pools), age, active)
 
 
+def _monitor() -> str:
+    return os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765").rstrip("/")
+
+
 def _shared_budget(base: str) -> Path | None:
     """Where the dispatch processes of this server share the last answer of the Monitor at ``base``."""
     from lu_machinery import state_paths
@@ -263,26 +267,44 @@ def _budget(raw: bytes) -> dict:
 
 
 def read_budget() -> dict:
-    """Reuse Monitor's cache-only reading. No provider probe or refresh is started.
+    """Reuse Monitor's cache-only reading. No provider probe or refresh is started."""
+    base = _monitor()
+    with urllib.request.urlopen(base + "/api/state/routing-budget", timeout=2) as response:
+        return _budget(response.read())
 
-    A start that waits for capacity runs dispatch again after each launch interval and reads this every time, so the
-    processes of one server share one answer for that interval (#3334). An answer is dated by its file; one
-    that is older, from the future or unreadable is asked for again. The account choice and the AGY account hold
-    use this. The usage caps (``model_pause``, ``credit_lane``) ask Monitor themselves.
+
+def shared_budget() -> dict:
+    """:func:`read_budget`, or the answer another dispatch process got within the last launch interval (#3334).
+
+    A start that waits for capacity runs dispatch again after each interval. Its account choice, its first check
+    and its advisory records use this, so the processes of one server share one answer; the file's time dates it.
+    Never decide a launch by it: Monitor may have failed since. The check that reserves the slot
+    (``host_admission.reserve``) and the usage caps (``model_pause``, ``credit_lane``) ask Monitor themselves.
     """
-    base = os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765").rstrip("/")
-    shared = _shared_budget(base)
-    if shared is not None:
-        with contextlib.suppress(OSError, ValueError):
+    from lu_machinery.dispatcher.git import lock_until
+
+    shared = _shared_budget(_monitor())
+    if shared is None:
+        return read_budget()
+
+    def recent() -> dict | None:
+        with contextlib.suppress(OSError, ValueError, RecursionError):  # none yet, or damaged: ask
             if 0 <= time.time() - shared.stat().st_mtime < config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S:
                 return _budget(shared.read_bytes())
-    with urllib.request.urlopen(base + "/api/state/routing-budget", timeout=2) as response:
-        raw = response.read()
-    data = _budget(raw)
-    if shared is not None:
-        with contextlib.suppress(OSError):  # best effort: a sandboxed reader cannot write it
+        return None
+
+    if (data := recent()) is not None:
+        return data
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(OSError):  # best effort: a sandboxed reader cannot write here and asks for itself
+            lock = stack.enter_context(open(shared.with_name(f"{shared.name}.lock"), "ab"))
+            # One process asks for all that wait. Past Monitor's own time limit each asks for itself.
+            if lock_until(lock, time.monotonic() + 2) and (data := recent()) is not None:
+                return data
+        data = read_budget()
+        with contextlib.suppress(OSError):
             staged = shared.with_name(f".{shared.name}.{os.getpid()}")
-            staged.write_bytes(raw)
+            staged.write_text(json.dumps(data), encoding="utf-8")
             staged.replace(shared)
     return data
 
@@ -514,7 +536,7 @@ def shadow_decision(record: dict) -> dict:
         from lu_machinery.dispatcher.store import list_tasks
 
         policy = read_policy()
-        sources = budget_sources(read_budget(), now)
+        sources = budget_sources(shared_budget(), now)
         meters = pool_meters(policy, sources)
         candidates = list_tasks(
             include_archive=True,

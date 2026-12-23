@@ -252,6 +252,8 @@ pytestmark = pytest.mark.usefixtures("configured_roots")
 
 def test_dispatch_processes_share_one_budget_answer_for_a_short_time(monkeypatch, tmp_path):
     """Defect class (#3334): each waiting start asks Monitor on every retry, or a shared answer outlives its time."""
+    from lu_machinery.dispatcher import git
+
     state = tmp_path / "state"
     (state / "batch_state").mkdir(parents=True)
     monkeypatch.setenv("LU_STATE_ROOT", str(state))
@@ -262,12 +264,28 @@ def test_dispatch_processes_share_one_budget_answer_for_a_short_time(monkeypatch
         return io.BytesIO(json.dumps({"answer": len(asked)}).encode())
 
     monkeypatch.setattr(s.urllib.request, "urlopen", answer)
-    assert [s.read_budget()["answer"] for _ in range(3)] == [1, 1, 1]
-    [shared] = (state / "batch_state").iterdir()
+    assert [s.shared_budget()["answer"] for _ in range(3)] == [1, 1, 1]
+    [shared] = (state / "batch_state").glob("*.json")
     for number, offset in ((2, -s.config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S - 1), (3, 60)):  # too old, then dated in the future
         os.utime(shared, (time.time() + offset,) * 2)
-        assert s.read_budget() == {"answer": number}
+        assert s.shared_budget() == {"answer": number}
     shared.write_text("{")  # not readable: ask again, never fail
-    assert s.read_budget() == {"answer": 4}
+    assert s.shared_budget() == {"answer": 4}
+    assert s.read_budget() == {"answer": 5}  # the reservation's own reading ignores the shared one
+    assert s.shared_budget() == {"answer": 4}
+
+    # Starts that find no answer together: one asks, the others wait for its answer instead of asking too.
+    def another_asked_meanwhile(_lock, _deadline):
+        shared.write_text('{"answer": "from the other start"}')
+        return True
+
+    shared.unlink()
+    with monkeypatch.context() as waiting:
+        waiting.setattr(git, "lock_until", another_asked_meanwhile)
+        assert s.shared_budget() == {"answer": "from the other start"}
+        shared.unlink()
+        waiting.setattr(git, "lock_until", lambda _lock, _deadline: False)  # it takes too long: ask
+        assert s.shared_budget() == {"answer": 6}
+
     monkeypatch.setenv("DELEGATE_MONITOR_API", "http://127.0.0.1:1")
-    assert s.read_budget() == {"answer": 5}  # another Monitor has its own answer
+    assert s.shared_budget() == {"answer": 7}  # another Monitor has its own answer

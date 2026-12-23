@@ -171,7 +171,7 @@ def _agy_pool_held(label: str, model: str | None) -> bool:
     from lu_machinery.fleet import credit_lane
 
     try:
-        budget = pool_selector.read_budget()
+        budget = pool_selector.shared_budget()
     except Exception:
         return False
     pools = budget.get("pools")
