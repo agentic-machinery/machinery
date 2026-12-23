@@ -1979,13 +1979,11 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued,
-                placement_decision=placement_decision, placement_config=placement_config, peer_room=peer_room,
+                placement_decision=placement_decision, peer_room=peer_room,
                 review=read_only_review, observation=observation,
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
                 on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
-        if placed:
-            gate_fields["placement"] = hold["placement"]  # with a load refusal that only the last reading showed
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
             if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):

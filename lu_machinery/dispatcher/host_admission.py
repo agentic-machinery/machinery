@@ -401,12 +401,10 @@ def plan_placement(
         covered[name] = index.names(name)
         try:
             snapshot = config.snapshot(hands)
-        except (placement.HandsUnreachable, placement.HandsReplyLost) as exc:
+        except (placement.HandsUnreachable, placement.HandsReplyLost):
             if not dry_run:
                 placement.quarantine(tasks, name)
             if server == name:
-                if isinstance(exc, placement.HandsReplyLost):  # it was reached, so a start that waits for it waits on
-                    raise placement.PlacementError("placement_server_ineligible", f"{name}: reply_lost") from None
                 raise placement.PlacementError("placement_unreachable") from None
             snapshots[name] = None
             continue
@@ -460,15 +458,6 @@ def confirm_placement(
     return placement.Decision(
         placement.MAIN, "main fallback", {name: score for name, score in decision.scores.items() if name != decision.server},
         {**decision.refused, decision.server: reason})
-
-
-def _peer_now(config: placement.PlacementConfiguration, server: str) -> placement.Snapshot:
-    """The peer's own report right before a start is reserved. One that cannot be read says nothing about its load."""
-    asked_at = time.monotonic()
-    try:
-        return config.snapshot(config.hands(server))
-    except (placement.PlacementError, placement.HandsRefused, placement.HandsUnreachable, placement.HandsReplyLost):
-        return placement.Snapshot(server, asked_at, False, 0)
 
 
 def _runs_on(agent: str, model: str | None, account: str | None) -> tuple[str, str | None]:
@@ -1235,7 +1224,7 @@ def refresh_after_settlement(task_id: str, run_nonce: str, *, unused: bool = Fal
 @contextlib.contextmanager
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
             linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
-            placement_decision=None, placement_config=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
+            placement_decision=None, peer_room=(0, frozenset()), review: bool = False, observation=None,
             gate=None, on_published=None):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
@@ -1251,8 +1240,6 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     back as that failed, pid-less launch holding this lease (C-6991). Otherwise only the turn's settlement does. ``linkage`` (the parent fields of a task dispatched from inside another run) is in the hold
     before anything spawns. ``gate`` (``queue.Submission.publishing``) is held, outermost, only while the hold is
     decided and published. ``on_published`` gets the hold right after that, before anything else can wait (#3320).
-    With ``placement_config`` the chosen peer's load is read again here (#2798): the checks since the placement can take
-    longer than its reading is valid. A peer above the aim, or without a usable reading, gets no start without a reason.
     """
     from lu_machinery.orchestration import task_record_store
 
@@ -1268,13 +1255,6 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         if orchestrator is not None:
             turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s,
                                     prompt=spec.prompt_file.read_bytes() if spec is not None else b"")
-        peer = None
-        if placed and placement_config is not None:  # outside the lock: this asks another server
-            peer = _peer_now(placement_config, placement_decision.server)
-            over_aim = placement.load_refusal(peer, legacy.load_thresholds().max_load_per_cpu)
-            if over_aim is not None and force_reason is None:
-                raise placement.PlacementError("placement_server_ineligible", f"{placement_decision.server}: {over_aim}")
-            placement_decision = replace(placement_decision, overridden=placement_decision.overridden or over_aim)
         refusal = None
         locked = None
         locked_eval = None
@@ -1326,35 +1306,18 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     hold["admission"] = current.to_record(force_reason=force_reason)
                     if placement_decision is not None:
                         hold["placement"] = placement_decision.to_record()
-                    path = store.record_path(task_id)
-
-                    def publish_placed(hold=hold, admission=current) -> None:
-                        """Write the hold, then judge the reading's age: nothing that could outlast it comes after."""
-                        def name_override(refusal: str) -> None:
-                            # Main's own check admitted it; the override passed the peer's load.
-                            hold["placement"]["overridden"] = refusal
+                        if placement_decision.overridden is not None:  # main admitted it; the reason passed the peer's load
                             hold["admission"].update(
-                                admitted=False, forced=True, limits_hit=[*admission.limits_hit, "load"],
-                                failures=[*admission.failures, f"{placement_decision.server}: {refusal}"])
-
-                        if placement_decision.overridden is not None:
-                            name_override(placement_decision.overridden)
-                        store._write(path, hold, exclusive=True)
-                        if (peer is None or placement_decision.overridden is not None
-                                or time.monotonic() - peer.taken_at <= placement_config.settings.snapshot_max_age_s):
-                            return
-                        if force_reason is None:  # the charge and this unused hold are removed on the way out
-                            raise placement.PlacementError("placement_server_ineligible", f"{peer.server}: load_unknown")
-                        name_override("load_unknown")
-                        store._write(path, hold)
-
+                                admitted=False, forced=True, limits_hit=[*current.limits_hit, "load"],
+                                failures=[*current.failures, f"{placement_decision.server}: {placement_decision.overridden}"])
+                    path = store.record_path(task_id)
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:
                             raise ValueError(taken)
                         if placed:
                             room, covered = peer_room
                             placement.reserve_slot(path.parent, placement_decision.server, room, task_id, nonce,
-                                                   publish_placed, covered)
+                                                   lambda: store._write(path, hold, exclusive=True), covered)
                         else:
                             store._write(path, hold, exclusive=True)
                 else:

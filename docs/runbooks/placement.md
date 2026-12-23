@@ -100,12 +100,10 @@ server: the one-minute load average per processor (packaged value `1.0`, one per
 thread). Main reads it for itself and for each peer, so set it on main only. A peer above it
 gets no new start (`load_above_aim`), and neither does one that does not report its load
 (`load_unknown`). Automatic work then goes to main when main is below the aim, and otherwise
-[waits](#starts-that-wait-for-capacity) for whichever server falls below it first. Main reads
-the peer's load once more right before it reserves the start, and a start that no longer fits
-waits in the queue. A start that waits for one peer goes on waiting while that peer's load is
-unknown or its reply is lost (`reply_lost`, and the quarantine that sets); a new one pinned to such
-a peer is refused. A peer that cannot be reached, or whose quarantine needs an operator, ends the
-wait. Running work is never stopped.
+[waits](#starts-that-wait-for-capacity) for whichever server falls below it first. The load is
+judged once, at placement: it can rise before the start launches. A start that waits for one named
+peer ends as refused when that peer does not answer, does not report its load or is quarantined.
+Running work is never stopped.
 `--force-admission "<reason>"` lets one start pass the aim on either server; the reason is in
 the task record under `admission.force_reason`, with `admission.forced` true when the start
 needed it (`placement.overridden` names the peer's load refusal). The load counts everything on
