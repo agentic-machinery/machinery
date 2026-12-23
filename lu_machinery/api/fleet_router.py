@@ -26,6 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery import state_paths
+from lu_machinery.ci import cloud_test_run
 from lu_machinery.control_plane import storage
 from lu_machinery.control_plane.health import read_failure_code
 from lu_machinery.fleet_comms import message_plane
@@ -101,6 +102,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 100
+MAX_DETAIL_ROWS = 100
 MAX_ACP_SCAN = 500
 MAX_ACTIVITY_SCAN = 500
 AUTHORITY_HEALTH_WINDOW_HOURS = 24
@@ -637,9 +639,18 @@ def _fleet_panel(payload: dict[str, Any], *, unavailable: bool) -> JSONResponse:
     return JSONResponse(payload, headers=headers)
 
 
+def _cloud_sessions(now: datetime) -> dict[str, Any]:
+    """The cloud sessions that cloud_test_run started on this server. No session is asked; only its files are read."""
+    try:
+        sessions, unreadable = cloud_test_run.recorded_sessions(now)
+    except OSError:
+        return {"availability": "unavailable", "sessions": [], "unreadable": None}
+    return {"availability": "available", "sessions": sessions[:MAX_DETAIL_ROWS], "unreadable": unreadable}
+
+
 @router.get("/seats")
 def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
-    """Project exact recipient backlog and live lease signals for the configured seats."""
+    """Project exact recipient backlog and live lease signals for the configured seats, and our cloud sessions."""
     seats, driver_roster, external_roster = _fleet_seat_roster()
     roster_available = driver_roster == external_roster == "available"
     seat_recipients = {seat.seat: seat.recipients for seat in seats}
@@ -720,6 +731,7 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
             "external_roster": external_roster,
             "lease_availability": lease_availability,
             "seats": items,
+            "cloud_sessions": _cloud_sessions(now),
             "total": len(items) if availability == "available" and roster_available else None,
         },
         unavailable=not roster_available or availability != "available" or lease_availability != "available",

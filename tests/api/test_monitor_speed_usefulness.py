@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import re
 import subprocess
+from html.parser import HTMLParser
 
 import pytest
 from fastapi.testclient import TestClient
@@ -355,17 +356,27 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         assert 'aria-label="Sites"' in page, name
     index_page = (dashboards / "index.html").read_text()
     assert index_page.count('aria-live="polite"') == 8
-    live = {}
-    for tag in re.findall(r"<p\b[^>]*>", index_page):
-        attributes = dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
-        live[attributes.get("id")] = attributes.get("aria-live")
+
+    def live_regions(page: str) -> dict[str | None, str | None]:
+        found: dict[str | None, str | None] = {}
+
+        class Reader(HTMLParser):
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                found[dict(attrs).get("id")] = dict(attrs).get("aria-live")
+
+        Reader().feed(page)
+        return found
+
+    live = live_regions(index_page)
     for panel in ("brief-blocked", "brief-limits", "brief-pace", "brief-delivered", "alerts", "coordinators", "disk", "tools"):
         assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert subs_page.count('aria-live="polite"') == 1
     assert "Which allowance or credit runs out first, what will be left unspent, and whether work can still be sent there now." in subs_page
-    assert (dashboards / "fleet.html").read_text().count('aria-live="polite"') == 5
+    live = live_regions((dashboards / "fleet.html").read_text())
+    for panel in ("workers", "recent", "outside", "decisions", "comms", "seats"):
+        assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "comms.html").read_text().count('aria-live="polite"') == 5
     assert (dashboards / "pull-requests.html").read_text().count('aria-live="polite"') == 1
     assert (dashboards / "journal.html").read_text().count('aria-live="polite"') == 1

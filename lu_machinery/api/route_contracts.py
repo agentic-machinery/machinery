@@ -308,8 +308,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/fleet/seats",
         "exact",
         "http",
-        "Configured Fleet Comms seats with queued delivery counts and last activity.",
-        "Driver and external recipient registries, SQLite Fleet Comms deliveries, and live session-stream leases.",
+        "Configured Fleet Comms seats with queued delivery counts and last activity, and the cloud test sessions of this server.",
+        "Driver and external recipient registries, SQLite Fleet Comms deliveries, live session-stream leases, and the "
+        "records cloud_test_run keeps in the scratch root.",
         "Per-request read-only snapshot. Snapshot headers report unavailable sources.",
         ("fleet.html", "comms.html", "operators", "agents"),
         "Seat ids also filter the Fleet delivery projection.",
@@ -1104,7 +1105,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "/fleet",
         "Fleet: agents at work first (plain-English role, project, model, account, running time, optional open-PR title "
         "and status, and server reporting distinguishing fresh, stale, and missing Infra reports), then "
-        "recently finished dispatches; folded keep/close decisions, Fleet Comms counters, seats, a link to "
+        "recently finished dispatches and the cloud sessions our tools started; folded keep/close decisions, Fleet Comms counters, seats, a link to "
         "/model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only reader "
         "for ACP discussions with best-effort secrets-and-paths redaction.",
         "GET /api/fleet/workers/v1, /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "

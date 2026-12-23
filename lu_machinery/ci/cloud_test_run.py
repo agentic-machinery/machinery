@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import fcntl
 import hashlib
 import itertools
@@ -32,14 +33,15 @@ import termios
 import time
 import zlib
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
 from uuid import uuid4
 
 from lu_machinery.common import json_depth
-from lu_machinery.common.scratch import ensure_scratch_root
+from lu_machinery.common.scratch import ensure_scratch_root, resolve_scratch_root
 from lu_machinery.dispatcher.providers.claude import managed_policy
 
 MODEL = "haiku"  # the CLI's name for its smallest model, which only repeats one command
@@ -58,6 +60,8 @@ SESSION = re.compile(rb"claude\.ai/code/(session_\w+)\W")  # with the character 
 PART = r"tool_result: CLOUD-TESTS {} part (\d+)/(\d+) ([A-Za-z0-9+/=]+)"
 RESULT_KEYS = {"commit", "shard", "shards", "paths", "exit", "counts", "test_seconds", "seconds"}  # what this tool reads
 GONE = re.compile(r"Session not found|is archived")  # the CLI's documented errors; any other one proves nothing
+SESSION_FOLDER = "cloud-test-sessions"  # below the scratch root
+OUTCOMES = ("passed", "failed", "error", "skipped")  # a record may hold other words: they come from the tested branch
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
 
 
@@ -179,7 +183,7 @@ def take_slots(repository: str, count: int) -> list[IO[str]]:
     runs take different slots, and another login has its own. The locks end with this process."""
     login = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
     account = hashlib.sha256(os.fsencode(login)).hexdigest()[:16]
-    folder = ensure_scratch_root() / "cloud-test-sessions" / f"{repository.replace('/', '--')}--{account}"
+    folder = ensure_scratch_root() / SESSION_FOLDER / f"{repository.replace('/', '--')}--{account}"
     folder.mkdir(parents=True, exist_ok=True)
     slots: list[IO[str]] = []
     for number in itertools.count(1):
@@ -201,7 +205,76 @@ def remember(slot: IO[str], session: str) -> None:
     slot.flush()
 
 
-def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path) -> str:
+def replace_file(target: Path, text: str) -> None:
+    new = target.with_suffix(".new")
+    new.write_text(text, encoding="utf-8")
+    new.replace(target)
+
+
+def note(slot: IO[str], session: str, record: Mapping[str, object]) -> None:
+    """Keep the session's newest run for the fleet page, in a file beside the slots. A failure here never stops a run.
+
+    The file is named after the session, not the slot: a slot can get a new session while its old one still works."""
+    try:
+        replace_file(Path(slot.name).with_name(f"{session}.json"), json.dumps(record))
+    except OSError as exc:
+        with contextlib.suppress(OSError):  # the log can be on the same full disk
+            print(f"the fleet page will not show this session ({type(exc).__name__})", file=sys.stderr)
+
+
+def recorded_sessions(now: datetime) -> tuple[list[dict[str, object]], int]:
+    """The newest run of each session started on this server, newest first, and how many records cannot be read.
+
+    Finished means that the tests were seen to have stopped. A run without a result is running until its command
+    would have read the logs for the last time; after that nobody knows. Raises OSError when a folder cannot be read."""
+    rows: list[dict[str, object]] = []
+    unreadable = 0
+    try:
+        folders = list((resolve_scratch_root() / SESSION_FOLDER).iterdir())
+    except FileNotFoundError:
+        return rows, unreadable
+    for path in (path for folder in folders for path in folder.iterdir() if path.suffix == ".json"):
+        try:
+            record = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=JSON_DEPTH)
+            started, until = (datetime.fromisoformat(record[key]).astimezone(UTC) for key in ("started_at", "read_until"))
+            running = "result" not in record and now <= until
+            counts = record.get("counts", {})
+            rows.append({
+                "repository": str(record["repository"]), "commit": str(record["commit"])[:9],
+                "shard": int(record["shard"]), "shards": int(record["shards"]),
+                "started_at": started.isoformat().replace("+00:00", "Z"),
+                "state": "running" if running else "finished" if record.get("stopped") is True else "unknown",
+                "result": None if running else str(record.get("result", "no result")),
+                "counts": {outcome: int(counts[outcome]) for outcome in OUTCOMES if outcome in counts},
+            })
+        except FileNotFoundError:  # the scratch cleanup was faster
+            continue
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+            unreadable += 1
+    return sorted(rows, key=lambda row: str(row["started_at"]), reverse=True), unreadable
+
+
+def note_sending(slot: IO[str], session: str, record: Mapping[str, object]) -> Callable[[], None]:
+    """Note a run whose message is about to go to a used session: from then on its earlier result says nothing. Returns
+    the way back, for a session that is gone and so keeps that result."""
+    target = Path(slot.name).with_name(f"{session}.json")
+    try:
+        earlier = target.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        earlier = None
+    note(slot, session, record)
+
+    def undo() -> None:
+        with contextlib.suppress(OSError):
+            if earlier is None:
+                target.unlink()
+            else:
+                replace_file(target, earlier)
+    return undo
+
+
+def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path,
+                record: Mapping[str, object]) -> str:
     """The slot's session, or a new one. The slot stays empty until the run has its result: a session that failed or
     may still be busy is never used again. While a message is on its way the slot also names its run, so that after an
     unclear answer the next run can look whether that message arrived."""
@@ -215,7 +288,9 @@ def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path
             session = ""
     if session:
         remember(slot, f"{session} {run_id}")
+        undo = note_sending(slot, session, record)
         if not continue_session(prompt, session):
+            undo()
             session = ""
     remember(slot, "")
     return session or start_session(prompt, name, cwd=cwd)
@@ -272,7 +347,8 @@ def checked(result: dict, asked: Mapping[str, object]) -> dict:
     return {"error": "the session ran other tests than it was asked to"}
 
 
-def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quiet: bool = False) -> tuple[dict[str, dict], set[str]]:
+def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quiet: bool = False,
+            on_result: Callable[[str, dict], None] = lambda session, result: None) -> tuple[dict[str, dict], set[str]]:
     """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
     read starts at the deadline.
 
@@ -301,6 +377,7 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quie
                 if result and result.get("stopped") is True:
                     free.add(session)
                 results[session] = result or {"error": "the session ended without a complete result"}
+                on_result(session, results[session])
                 if not quiet:
                     print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
             elif last:
@@ -328,6 +405,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return subprocess.run(["git", *command], capture_output=True, text=True, timeout=COMMAND_TIMEOUT_S, check=True).stdout.strip()
 
     started = time.monotonic()
+    read_until = datetime.now(UTC) + timedelta(minutes=args.timeout_minutes)
     try:
         if not args.out.parent.is_dir():
             raise CloudRunError("the folder of --out does not exist")
@@ -342,13 +420,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         shards = 1 if paths else FULL_SUITE_SHARDS
         run_id = f"run-{uuid4().hex[:12]}"
         slots = take_slots(repository, shards)
+        record = {"repository": repository, "commit": commit, "shards": shards, "read_until": read_until.isoformat(),
+                  "started_at": datetime.now(UTC).replace(microsecond=0).isoformat()}
 
         def start(shard: int) -> dict:
             try:
                 prompt = session_prompt(run_id, runner, commit, shard, shards, paths)
-                session = session_for(slots[shard - 1], run_id, prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
+                session = session_for(slots[shard - 1], run_id, prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root,
+                                      record=record | {"shard": shard})
             except (CloudRunError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return {"shard": shard, "error": f"not started: {exc}"}
+            note(slots[shard - 1], session, record | {"shard": shard})
             return {"shard": shard, "session": session}
 
         with ThreadPoolExecutor(shards) as pool:
@@ -362,8 +444,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"cloud_test_run: {exc}", file=sys.stderr)
         return 2
     sessions = [shard["session"] for shard in runs if "session" in shard]
-    results, free = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs)
     asked = {"commit": commit, "shards": shards, "paths": paths}
+    shard_of = {shard["session"]: shard["shard"] for shard in runs if "session" in shard}
+
+    def finished(session: str, result: dict) -> None:
+        shard = shard_of[session]
+        stopped = result.get("stopped") is True
+        result = checked(result, {**asked, "shard": shard})
+        outcome = "no result" if "error" in result else "failed" if result["exit"] else "passed"
+        note(slots[shard - 1], session,
+             record | {"shard": shard, "stopped": stopped, "result": outcome, "counts": result.get("counts", {})})
+
+    results, free = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs, on_result=finished)
     runs = [shard | checked(results[shard["session"]], {**asked, "shard": shard["shard"]}) if "session" in shard else shard
             for shard in runs]
     counts: Counter[str] = Counter()

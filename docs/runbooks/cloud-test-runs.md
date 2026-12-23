@@ -61,6 +61,15 @@ it gave no whole result, when it could not confirm that its container is gone or
 stopped before it had the result, because its tests may still run. The same holds for one whose file
 the scratch cleanup removed. Archive those by hand at claude.ai/code (their names begin with `tests`).
 
+## On the fleet page
+
+The Monitor's Fleet page lists the newest run of each session under "Outside our servers": what it
+tested, its state, when it started and the result. The command writes this in one more small file per
+session, and the page only reads it; it asks no cloud session. `finished` means that the tests were seen
+to have stopped. A run whose command was stopped, or that gave no result in time, shows as running until
+its time limit and then as `unknown`: its tests may still run. The page shows only sessions started on
+the Monitor's own server, and never one that a person started by hand.
+
 ## When it does not start
 
 | Message | What to do |

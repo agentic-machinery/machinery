@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -278,6 +281,91 @@ def test_shards_that_started_are_reported_when_another_did_not(
     assert [slot.read_text() for slot in slots] == ["session_1", "", "session_3"]  # for the next run
 
 
+def test_fleet_page_record_follows_each_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the fleet page loses a session that may still run, or shows one as finished or passed that was not seen so."""
+    def start(prompt: str, name: str, cwd: Path) -> str:
+        if name.endswith(" 4/4"):
+            raise run.CloudRunError("refused")
+        started.append(f"session_{len(started) + 1}")
+        return started[-1]
+
+    def states(after: timedelta = timedelta()) -> list[tuple[object, object]]:
+        rows, unreadable = run.recorded_sessions(datetime.now(UTC) + after)
+        assert unreadable == 0 and all((row["repository"], row["commit"]) == ("owner/repo", COMMIT[:9]) for row in rows)
+        return sorted((row["state"], row["result"] or "") for row in rows)
+
+    def interrupted(sessions: list[str]) -> dict[str, str]:
+        raise KeyboardInterrupt
+
+    def read(sessions: list[str]) -> dict[str, str]:
+        during.append(states())
+        whole = {**RESULT, "paths": [], "shards": 4, "exit": 0}
+        return {session: _log({**whole, "shard": number, "stopped": number != 2})
+                for number, session in enumerate(started[3:], 1) if number < 3}
+
+    started: list[str] = []
+    during: list[list[tuple[object, object]]] = []
+    monkeypatch.setattr(run, "FULL_SUITE_SHARDS", 4)
+    monkeypatch.setattr(run, "ThreadPoolExecutor", lambda shards: ThreadPoolExecutor(1))  # sessions start in order
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
+    monkeypatch.setattr(run, "managed_policy", lambda env: None)
+    monkeypatch.setattr(run, "start_session", start)
+    monkeypatch.setattr(run, "POLL_S", 0)
+    command = ["--branch", "topic", "--out", str(tmp_path / "result.json"), "--timeout-minutes"]
+    running, lost = ("running", ""), ("unknown", "no result")
+    assert states() == []
+    monkeypatch.setattr(run, "read_logs", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run.main([*command, "60"])
+    assert states() == [running] * 3 and states(timedelta(minutes=61)) == [lost] * 3
+    monkeypatch.setattr(run, "read_logs", read)
+    assert run.main([*command, "0"]) == 3  # one read: a pass, a pass whose tests may still run, and no answer
+    assert during == [[running] * 3 + [lost] * 3]
+    assert states() == [("finished", "passed"), *[running] * 3, ("unknown", "no result"), ("unknown", "passed")]
+
+
+@pytest.mark.parametrize(("sent", "rows"), [
+    (subprocess.TimeoutExpired("claude", 90), {("b" * 9, "unknown", "no result")}),
+    (KeyboardInterrupt(), {("b" * 9, "unknown", "no result")}),
+    (False, {(COMMIT[:9], "finished", "passed"), ("b" * 9, "unknown", "no result")}),  # gone: a new session gets the run
+])
+def test_fleet_page_drops_the_old_result_of_a_session_that_may_have_new_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sent: bool | BaseException, rows: set[tuple[str, str, str]],
+) -> None:
+    """Defect class: after an unclear or interrupted follow-up the page shows the pass of another commit, or a clear refusal erases it."""
+    def follow_up(prompt: str, session: str) -> bool:
+        if isinstance(sent, BaseException):
+            raise sent
+        return sent
+
+    _sessions(monkeypatch)
+    commits = iter([COMMIT, COMMIT, "b" * 40, "b" * 40])
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", next(commits)))
+    monkeypatch.setattr(run, "managed_policy", lambda env: None)
+    monkeypatch.setattr(run, "read_logs", lambda sessions: {"session_1": _log({**RESULT, "exit": 0})})
+    monkeypatch.setattr(run, "POLL_S", 0)
+    command = ["--branch", "topic", "--out", str(tmp_path / "result.json"), "tests/a.py", "--timeout-minutes"]
+    assert run.main([*command, "60"]) == 0
+    monkeypatch.setattr(run, "continue_session", follow_up)
+    with contextlib.suppress(KeyboardInterrupt):
+        run.main([*command, "0"])
+    assert {(row["commit"], row["state"], row["result"]) for row in run.recorded_sessions(datetime.now(UTC))[0]} == rows
+
+
+def test_failed_record_for_the_fleet_page_never_stops_a_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a full disk under the page's record and the log costs the run its result file."""
+    class Full:
+        def write(self, text: str) -> None:
+            raise OSError(28, "No space left on device")
+
+    [slot] = run.take_slots("owner/repo", 1)
+    Path(slot.name).with_name("session_1.new").mkdir()
+    monkeypatch.setattr(sys, "stderr", Full())
+    run.note(slot, "session_1", {})
+    slot.close()
+    assert run.recorded_sessions(datetime.now(UTC)) == ([], 0)
+
+
 def test_only_lines_of_this_run_count(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a session used again hands out its earlier, passing result for the new request."""
     monkeypatch.setattr(run, "POLL_S", 0)
@@ -399,7 +487,7 @@ def _sessions(monkeypatch: pytest.MonkeyPatch, *, gone: bool = False) -> tuple[l
 def _use(tmp_path: Path, *, finish: bool) -> str:
     [slot] = run.take_slots("owner/repo", 1)
     with slot:
-        session = run.session_for(slot, RUN, "prompt", "name", cwd=tmp_path)
+        session = run.session_for(slot, RUN, "prompt", "name", cwd=tmp_path, record={})
         if finish:
             run.remember(slot, session)
     return session
