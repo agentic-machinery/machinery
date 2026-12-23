@@ -1204,3 +1204,57 @@ def test_merge_queue_ejections_removed_with_reason_and_rework_gap_kept(batch_sta
     prom = process_report.render_prometheus(doc)
     assert 'metric="merge_queue_ejections"' not in prom
     assert 'lu_process_metric_value{metric="rework_after_merge"' not in prom
+
+
+def test_daily_false_failures_and_refused_starts_are_counted_by_day(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: merged work recorded as failed goes unseen, or a failure whose work did not land counts as false;
+    a start submitted again and again counts as that many jobs."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    root = tmp_path / "batch_state"
+    root.mkdir()
+    events: list[tuple[datetime, dict[str, Any]]] = []
+    merged = THIS_WEEK + timedelta(hours=2)
+    for pr in (601, 602):
+        events.append((merged, emit_mod.pr_landed_event(
+            repo="pub", visibility="public", pr=pr, head_sha=f"{pr:040x}", merged_at=_gh(merged), timeline=None,
+            attempts=None, now=merged)))
+
+    def settle(task_id: str, status: str, at: datetime, *prs: int, **fields: Any) -> None:
+        record = {"task_id": task_id, "run_nonce": "n1", "status": status, "mode": "workspace-write", "repo": "pub",
+                  "opened_prs": [f"example-org/pub#{pr}" for pr in prs], **fields}
+        events.append((at, emit_mod.settlement_event(record, now=at, repos=REPOS)))
+
+    after, before = merged + timedelta(minutes=5), merged - timedelta(minutes=5)
+    settle("false-failure", "failed", after, 601)
+    settle("false-no-deliverable", "no_deliverable", after, 601, 602)
+    settle("part-merged", "failed", after, 601, 699)
+    settle("merged-by-a-successor", "timeout", before, 602)
+    settle("really-failed", "failed", after, 699)
+    settle("delivered", "done", after, 601)
+    settle("reader", "failed", after, mode="read-only")
+    for attempt in range(3):
+        settle(f"refused-{attempt}", "failed", after, requested_task_id="wants-a-slot",
+               never_started_reason="admission_capacity", refusal_reason="host_capacity")
+    settle("refused-setup", "failed", after, never_started_reason="setup_refusal")
+    settle("today", "failed", NOW, 601)
+    _write(root, events)
+
+    document = _report(root)
+    days = {row["day"]: row for row in document["result"]["daily_outcomes"]}
+    assert len(days) == 7 and max(days) == (NOW - timedelta(days=1)).date().isoformat()  # today is not over
+    assert days.pop(merged.date().isoformat()) == {
+        "day": merged.date().isoformat(), "write_runs": 6, "not_done": 5, "false_failures": 2, "merged_part_or_later": 2,
+        "refused_starts": 4, "refused_jobs": 2, "refused_by_reason": {"host_capacity": 3, "setup_refusal": 1}}
+    assert not any(row["write_runs"] or row["refused_starts"] for row in days.values())
+    assert "2 false failures of 5 not done (6 write runs; 2 more merged in part or later); 4 refused starts of 2 jobs" in (
+        process_report.render_text(document))
+
+
+def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: missing telemetry read as a day with no false failure."""
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    document = _report(tmp_path / "batch_state")
+    assert document["result"]["daily_outcomes"] is None
+    assert "False failures and refused starts per UTC day: unknown" in process_report.render_text(document)

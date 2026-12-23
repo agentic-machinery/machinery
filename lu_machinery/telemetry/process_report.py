@@ -319,6 +319,48 @@ def _stage_complete(read: query._Read, window: tuple[datetime, datetime], share:
     return _block(_rate(complete, delivered), delivered, complete, retained_share=share, detail=detail)
 
 
+def _daily_outcomes(read: query._Read, end: datetime, kept_from: datetime) -> list[dict[str, Any]]:
+    """Per completed UTC day before ``end`` that the log still holds: false failures and refused starts (#3325).
+
+    A false failure is a write run that settled other than ``done`` (or cancelled) although every PR it opened had
+    merged by then. Where only some had, or they merged afterwards, another task may have finished the work: counted
+    apart in ``merged_part_or_later``. A refused start never ran; ``refused_jobs`` counts the task ids its callers
+    asked for, so the difference is repeated submissions.
+    """
+    merged = {(event["repo"], event["pr"]): query._parse_ts(event["merged_at"])
+              for event in read.all_events if event["event_type"] == emit.LANDING_EVENT}
+    midnight = end.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    days: dict[date, dict[str, Any]] = {}
+    for back in range(WEEK.days, 0, -1):
+        start = midnight - timedelta(days=back)
+        if start >= kept_from:
+            days[start.date()] = {
+                "day": start.date().isoformat(), "write_runs": 0, "not_done": 0, "false_failures": 0,
+                "merged_part_or_later": 0, "refused_starts": 0, "refused_jobs": set(), "refused_by_reason": Counter()}
+    for event in read.events:
+        if event["event_type"] != emit.SETTLEMENT_EVENT:
+            continue
+        settled = query._event_time(event)
+        if (row := days.get(settled.date())) is None:
+            continue
+        if reason := event.get("never_started_reason"):
+            row["refused_starts"] += 1
+            row["refused_jobs"].add(event.get("requested_task_id") or event["task_id"])
+            row["refused_by_reason"][event.get("refusal_reason") or reason] += 1
+        elif event.get("mode") == "workspace-write":
+            row["write_runs"] += 1
+            if event["status"] in {"done", "cancelled"}:
+                continue
+            row["not_done"] += 1
+            prs = {*(event.get("opened_prs") or ()), *(event.get("delivery_prs") or ())}
+            landed = [moment for pr in prs if (moment := merged.get((event.get("repo"), pr))) is not None]
+            if landed:
+                whole = len(landed) == len(prs) and max(landed) <= settled
+                row["false_failures" if whole else "merged_part_or_later"] += 1
+    return [{**row, "refused_jobs": len(row["refused_jobs"]),
+             "refused_by_reason": dict(sorted(row["refused_by_reason"].items()))} for row in days.values()]
+
+
 # --- model-stats metrics -------------------------------------------------------------------------------------------
 
 
@@ -577,6 +619,7 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "removed_metrics": dict(REMOVED_METRICS),
         "metrics": metrics,
         "events_by_host": query.event_counts_by_host(report_events),
+        "daily_outcomes": None if log_missing else _daily_outcomes(read, end, kept_from),
         "anomaly": _anomaly(read, trusted, inputs, end, withheld_reason, pool_pace),
         "coordinator_shifts": _coordinator_shifts(
             read,
@@ -677,6 +720,13 @@ def render_text(document: Mapping[str, Any]) -> str:
         lines.append(f"Stage data this week: {stages['complete_splits']} of {stages['classified_tasks']} classified "
                      f"delivered tasks complete, {stages['legacy_unclassified_runs']} runs unclassified; p50 seconds "
                      f"(complete splits only): {stages['stage_p50_s']}.")
+    daily = report["daily_outcomes"]
+    lines.append("False failures and refused starts per UTC day"
+                 + (": unknown (telemetry_log_missing)." if daily is None else ":"))
+    lines += [f"  {row['day']}: {row['false_failures']} false failures of {row['not_done']} not done "
+              f"({row['write_runs']} write runs; {row['merged_part_or_later']} more merged in part or later); "
+              f"{row['refused_starts']} refused starts of {row['refused_jobs']} jobs {row['refused_by_reason']}"
+              for row in daily or ()]
     lines.append("Gaps (no denominator or no recorded source): "
                  + (", ".join(f"{name} ({reason})" for name, reason in report["gaps"].items()) or "none") + ".")
     removed = report.get("removed_metrics")
