@@ -382,8 +382,9 @@ not permanent routing weights and do not override current Monitor pool verdicts.
   prompt delivery. The release provisioner installs the adapter before use.
 - The Claude adapter never runs its bundled Claude Code: each launch pins the
   host `claude` real path, runs it through the repo-owned launcher that
-  `CLAUDE_CODE_EXECUTABLE` names (it adds the headless background denies;
-  see `docs/agent-runtime-guide.md`), and refuses before
+  `CLAUDE_CODE_EXECUTABLE` names (it adds the headless background denies, and
+  starts a text-only ask with no built-in tool and no MCP server; only a sealed
+  review keeps the read tools), and refuses before
   prompt delivery when it is missing, unsafe, unparseable or below the
   per-model floor in `CLAUDE_ACP_MIN_CLAUDE_CODE_VERSIONS` (#10500). The
   executable and every ancestor must not be symlinks, foreign-owned or

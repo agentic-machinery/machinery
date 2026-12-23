@@ -23,7 +23,8 @@ lease=${0%/agent_runtime/claude_acp_exec.sh}/lease.lock
 unset lease
 host=${LU_CLAUDE_ACP_HOST-}
 identity=${LU_CLAUDE_ACP_HOST_IDENTITY-}
-unset LU_CLAUDE_ACP_HOST LU_CLAUDE_ACP_HOST_IDENTITY
+sealed=${LU_CLAUDE_ACP_SEALED_REVIEW-}
+unset LU_CLAUDE_ACP_HOST LU_CLAUDE_ACP_HOST_IDENTITY LU_CLAUDE_ACP_SEALED_REVIEW
 case $host in /*) ;; *) echo "claude_acp_exec: pinned Claude Code path is missing or relative" >&2; exit 126 ;; esac
 case $identity in *:*:*:*:*) ;; *) echo "claude_acp_exec: pinned Claude Code identity is missing" >&2; exit 126 ;; esac
 # Device, inode, size, and mtime and ctime in nanoseconds: an in-place edit after
@@ -34,17 +35,27 @@ stat=/usr/bin/gnustat
 [ "$("$stat" -c %d:%i:%s:%.9Y:%.9Z -- "$host" 2>/dev/null)" = "$identity" ] || { echo "claude_acp_exec: pinned Claude Code changed since its version probe, or this host lacks GNU stat" >&2; exit 126; }
 # Claude Code starts in Manual whatever mode the adapter asks for: since
 # claude-agent-acp 0.101.0 its default is Auto, which approves tools without an
-# ACP permission request. The ACP seat only reads, so its built-in tools are an
-# allowlist, which holds in every mode (an adapter can still switch a running
-# session to Accept edits) and against tools a newer Claude Code adds: Read,
-# Glob and Grep read the worktree; ToolSearch finds the sealed review MCP tool,
-# and --tools leaves MCP tools as they are. The SDK sends --permission-mode=<mode>
+# ACP permission request. So the built-in tools are an allowlist, which holds in
+# every mode (an adapter can still switch a running session to Accept edits) and
+# against tools a newer Claude Code adds. Text-only talk is the default and gets
+# no tool: an empty list, and --strict-mcp-config keeps out the MCP servers of
+# the user's own settings, which --tools leaves as they are (#3410). It does not
+# keep out servers named with --mcp-config, so text-only talk refuses that. Only a
+# sealed review, which the adapter marks, gets Read, Glob and Grep for the
+# worktree and ToolSearch to find its sealed MCP tool. The SDK sends --permission-mode=<mode>
 # and --tools=<list> as one argument each (option values that start with "-" are
 # joined the same way), so both are replaced. Their two-argument forms, which the
 # SDK never sends, are refused, as is --dangerously-skip-permissions.
 # The word list is expanded once, before the loop rebuilds "$@".
 for arg in "$@"; do
     shift
+    case $sealed:$arg in
+        1:*) ;;
+        *:--mcp-config | *:--mcp-config=*)
+            echo "claude_acp_exec: refusing the SDK argument ${arg%%=*} in text-only talk" >&2
+            exit 126
+            ;;
+    esac
     case $arg in
         --permission-mode=* | --tools=*) ;;
         --permission-mode | --tools | --dangerously-skip-permissions | --dangerously-skip-permissions=*)
@@ -54,5 +65,10 @@ for arg in "$@"; do
         *) set -- "$@" "$arg" ;;
     esac
 done
+if [ "$sealed" = 1 ]; then
+    set -- --tools=Read,Glob,Grep,ToolSearch "$@"
+else
+    set -- --tools= --strict-mcp-config "$@"
+fi
 exec "$host" --disallowedTools Monitor,ScheduleWakeup,CronCreate,Workflow \
-    --tools=Read,Glob,Grep,ToolSearch --permission-mode=default "$@"
+    --permission-mode=default "$@"

@@ -38,6 +38,19 @@ Each ACP snapshot probes again, so repaired dependencies can recover without
 waiting for historical failure records to expire. Verify recovery with a bounded
 ordinary ask and inspect its response before claiming the provider works.
 
+## What a text-only discussion can do, by seat
+
+A text-only ask or discussion should give the asked model no command, no web
+page and no file. The ACPX flags (`--deny-all --no-fs --no-terminal`) limit only
+what the client offers; they do not remove the provider's own tools. A seat
+without a row is not proven: do not rely on it being tool-free.
+
+| Seat | What the asked model gets | Test |
+| --- | --- | --- |
+| `claude` | No tool: the launcher starts Claude Code with an empty tool list and without MCP servers, neither from the user's Claude settings nor from an ACPX config file. Only a sealed review keeps its read tools. | `test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page` |
+
+## Codex adapter
+
 The Codex ACP adapter resolves the installed `codex` executable and passes it
 to `codex-acp` through `CODEX_PATH`. Without that selector, `codex-acp` launches
 its bundled Codex, which can lag native dispatch's model support. Invocation
