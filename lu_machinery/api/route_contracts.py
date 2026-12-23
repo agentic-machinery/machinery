@@ -305,19 +305,6 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "keep",
     ),
     RouteContract(
-        "/api/fleet/operations",
-        "exact",
-        "http",
-        "Read-only curriculum batch-progress projection for Fleet Observer operations panels.",
-        "The product's bounded batch/log read models, sanitized into aggregate metadata.",
-        "Generated per request; item lists are capped at 50.",
-        ("operators", "agents"),
-        "Canonical visible home for batch operations; the legacy broker and zombie sections are removed (#515).",
-        "medium if missing stores are mistaken for zero activity or sanitized aggregates are treated as control-plane authority",
-        "keep as the read-only canonical operations projection; do not use it to mutate, clean, expire, or retire routes",
-        locality="mixed",
-    ),
-    RouteContract(
         "/api/fleet/seats",
         "exact",
         "http",
@@ -408,7 +395,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "One background writer waits 5 seconds between collections. Snapshot headers expose age including collection time, a 60-second bound and fresh/stale state. Before the first successful collection: 503, unknown age, Retry-After 2. A read that wakes the writer waits up to 2 seconds for a fresh dispatch inventory, then can return the last observation with its true age.",
         ("index.html", "fleet.html", "agents"),
         "Active view of /api/delegate/tasks. The opt-in view=monitor shows worker activity without repository "
-        "or task identifiers.",
+        "or task identifiers. queued lists the starts that wait for host capacity, in order, with position, age and the "
+        "limit each one hit; only trusted local reads without view=monitor get it, and it is absent while none waits.",
         "Observation can lag by the refresh delay plus collection time; inspect the age header.",
         "keep",
     ),

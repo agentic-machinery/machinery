@@ -8,7 +8,8 @@ data in ``slow`` rather than failing the gate. ``sources`` checks the Sources
 server over loopback (``/health`` and one ``verify_word``) and verifies the
 active store selection. ``host`` requires every unit named by ``Requires=`` in
 the packaged ``lu_machinery/packaging/systemd/learn-ukrainian-loopback.target``
-to report ``active``. ``pages`` runs an opt-in, bounded, loopback-only browser
+to report ``active``, and every checkout on this server whose repository declares
+a worktree registry to have a readable one. ``pages`` runs an opt-in, bounded, loopback-only browser
 check that compares declared source fixtures, actual observed HTTP responses,
 and rendered visible DOM cells (see ``lu_machinery.ops.verify_pages``).
 
@@ -580,10 +581,46 @@ def _loopback_text() -> str:
     return text
 
 
+def _registry_checks() -> list[dict[str, Any]]:
+    """One check per checkout here whose repository declares a worktree registry: ``absent`` or ``damaged`` fails (#3323).
+
+    What cannot be looked up is a failed check too, so the unit checks and the receipt never depend on it."""
+    from lu_machinery.common.git_credentials import repository_registry
+    from lu_machinery.dispatcher import git
+
+    def check(target: str, detail: str) -> dict[str, Any]:
+        return _check(target, ok=not detail, status=None, elapsed=0.0, detail=detail)
+
+    try:
+        repositories = repository_registry(git._fleet_repos_path())
+    except (OSError, ValueError):
+        return [check("worktree_registry", "the fleet catalog cannot be read")]
+    checks = []
+    for key, repository in repositories.items():
+        if not repository.get("worktree_registry"):
+            continue
+        try:
+            checkout, info = git.resolve_repo(key)
+            registry = git.registry_path(checkout, info)
+            if registry is None or not (checkout / ".git").exists():
+                continue  # this server has no checkout of that repository
+        except (OSError, ValueError):
+            checks.append(check(f"worktree_registry:{key}", "the checkout cannot be resolved; check LU_REPOS_ROOT"))
+            continue
+        detail = "" if os.path.lexists(registry) else "absent"
+        try:
+            git.read_registry(registry)
+        except (OSError, ValueError, RecursionError):
+            detail = "damaged"
+        checks.append(check(f"worktree_registry:{key}", detail))
+    return checks
+
+
 def run_host() -> dict[str, Any]:
     from lu_machinery.orchestration.dispatch_isolation import resolve_user_bus
 
     units = pinned_units(_loopback_text())
+    registries = _registry_checks()
     bus = resolve_user_bus(os.environ)
     if bus.unavailable is not None and "XDG_RUNTIME_DIR" not in os.environ:
         checks = [
@@ -592,7 +629,7 @@ def run_host() -> dict[str, Any]:
             )
             for unit in units
         ]
-        return _area("host", checks)
+        return _area("host", [*checks, *registries])
     checks = []
     for unit in units:
         started = time.monotonic()
@@ -631,7 +668,7 @@ def run_host() -> dict[str, Any]:
                     detail=detail,
                 )
             )
-    return _area("host", checks)
+    return _area("host", [*checks, *registries])
 
 
 def _area(name: str, checks: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:

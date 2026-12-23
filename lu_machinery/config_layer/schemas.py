@@ -80,7 +80,11 @@ def _require_number(
     max_val: float | None = None,
     exclusive_min: float | None = None,
 ) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    try:
+        finite = not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    except OverflowError:  # an integer beyond the range of a float
+        finite = False
+    if not finite:
         _fail(file_path, key, f"expected a finite number, got {value!r}")
     num = float(value)
     if exclusive_min is not None and num <= exclusive_min:

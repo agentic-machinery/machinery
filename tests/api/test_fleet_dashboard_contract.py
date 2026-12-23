@@ -9,11 +9,10 @@ from fastapi import FastAPI
 
 from lu_machinery.api.fleet_router import router as fleet_router
 from lu_machinery.api.monitor_context import production_context
-from lu_machinery.api.route_contracts import contract_for_route
 from lu_machinery.common.repo_root import machinery_path
 
 
-def test_fleet_routes_are_registered_get_only_and_contracted() -> None:
+def test_fleet_routes_are_registered_get_only() -> None:
     observer_app = FastAPI()
     observer_app.state.ctx = production_context()
     observer_app.include_router(fleet_router, prefix="/api/fleet")
@@ -22,8 +21,6 @@ def test_fleet_routes_are_registered_get_only_and_contracted() -> None:
 
     expected = {
         "/api/fleet/health",
-        "/api/fleet/overview",
-        "/api/fleet/operations",
         "/api/fleet/seats",
         "/api/fleet/deliveries",
         "/api/fleet/messages/{message_id}/body",
@@ -34,9 +31,6 @@ def test_fleet_routes_are_registered_get_only_and_contracted() -> None:
     }
     assert paths == expected
     assert all(set(openapi[path]) == {"get"} for path in paths)
-    operations_contract = contract_for_route("/api/fleet/operations", "http")
-    assert operations_contract is not None
-    assert operations_contract.pattern == "/api/fleet/operations"
 
 
 def _render_worker_panel(*hosts: dict, snapshot_state: str = "fresh") -> str:
@@ -145,7 +139,11 @@ const active = {tasks: [{
   task_id: "task-review-42-r1", agent: "codex", status: "running", research_role: "reviewer",
   project: "Learn Ukrainian", observed_model: "gpt-6.2-sol", account_pool: "codex-b",
   commits_ahead: 2, push_state: "pushed",
-}]};
+}], queued: [
+  {task_id: "task-waiting", agent: "codex", model: "gpt-6.2-sol", priority: "review", position: 1, age_s: 300,
+   limits: ["load", "write_workers"], waiter_alive: true},
+  {task_id: "task-lost", agent: "codex", model: null, priority: "ordinary", position: 2, age_s: 9, limits: ["load"], waiter_alive: false},
+]};
 const workersHtml = api.renderWorkers(fleet, active, "fresh");
 const missingOnlyHtml = api.renderWorkers({hosts: [{host_id: "host-b", freshness: "unknown", workers_status: "unreported", reason: "worker_report_missing", workers: []}]}, null, "fresh");
 const hiddenRecentHtml = api.renderRecent({tasks: [{task_id: "t-hidden", status: "done", project: null, repo: "hidden-secret-repo", agent: "codex"}]});
@@ -169,6 +167,11 @@ process.stdout.write(JSON.stringify({workersHtml, missingOnlyHtml, hiddenRecentH
     data = json.loads(out)
     assert "Reviewing PR #42, round 1 · 2 commits ahead · pushed" in data["workersHtml"]
     assert '<td data-label="Project">Learn Ukrainian</td>' in data["workersHtml"]
+    # Defect class (#2996): starts waiting for capacity are invisible, or a dead one looks as if it still waits.
+    assert "Waiting for capacity" in data["workersHtml"] and "Waiting for capacity" not in data["missingOnlyHtml"]
+    assert '<td data-label="Limit hit">load, write workers</td>' in data["workersHtml"]
+    assert '<td data-label="Waiting" class="num">5m</td>' in data["workersHtml"]
+    assert '<td data-label="Limit hit" class="bad">Waiting process gone</td>' in data["workersHtml"]
     # F6: observer counts as "other", never as "driver".
     assert "2 agents working now (1 dispatched, 1 other) across 1 reporting server." in data["workersHtml"]
     assert "Missing worker report on host-b — Infrastructure role to check reporter" in data["workersHtml"]

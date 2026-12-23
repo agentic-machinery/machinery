@@ -53,6 +53,9 @@ Dispatch only when the task card and the preflight are both green (`docs/best-pr
 - **Command.** The recipe is `fleet-driver-routing.md` §1b. A write dispatch adds `--mode workspace-write`,
   `--task-id`, `--branch`, repeatable `--owned-path` and the research flags (`--research-role`,
   `--research-task-family`, `--research-track`). `--dry-run` prints the plan and creates no record.
+- **A full host** queues the start instead of dropping it: dispatch exits 0 and prints the task id and the run nonce,
+  and on stderr the queue position. `wait` on that task and do not submit the brief again
+  (`docs/runbooks/placement.md` § Starts that wait for capacity).
 - **An existing PR branch**, a takeover included, takes `--branch <PR head branch>` (read branch and head with
   the [PR metadata recipe](../../cto/references/recipes.md#read-only-pr-metadata)) and `--base origin/main`. Without `--branch`,
   `pr_ownership accept` refuses (`publish_branch_required`). Its owned paths cover the PR's full diff against the pinned

@@ -285,8 +285,8 @@ class SshHands:
                              timeout=timeout, data_max=limit)
         return data
 
-    def release(self, h: str) -> None:
-        self._call("release", {"h": h})
+    def release(self, h: str, *, keep: bool = False) -> None:
+        self._call("retain" if keep else "release", {"h": h})
 
     def list(self) -> Mapping[str, Inventory]:
         reply, _ = self._call("list")

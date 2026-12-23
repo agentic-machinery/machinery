@@ -265,10 +265,6 @@ caller inventory; do not infer inactivity from HTTP route counts or retire them
 from a source search alone. This task does not authorize enabling the old MCP server, or running retention helpers such as `bin/services`
 queue cleanup.
 
-The canonical read-only home for zombie, batch-progress, and broker-health
-diagnostics is `GET /api/fleet/operations`.
-`lu_machinery/api/route_contracts.py` documents both contracts. These diagnostics are
-historical projections, not authority or proof that Fleet is healthy.
 `dashboards/comms.html` and `dashboards/channels.html` retain their compatibility
 redirects; channel/thread/delivery GET projections remain available. A source
 audit or a local API test does not establish deployed browser behavior.

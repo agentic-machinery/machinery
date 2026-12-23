@@ -4190,6 +4190,8 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     tokens = [str(part) for part in argv]
     assert "--mode" in tokens and tokens[tokens.index("--mode") + 1] == "read-only"
     assert "--require-review-verdict" in tokens
+    # Defect class (#2996): a review that waits in the start queue has no record, and release advance stops for good.
+    assert "--no-queue" in tokens
     assert "--account-reason" not in tokens
     assert release_cut._DISPATCH_FORBIDDEN_FLAGS.isdisjoint(tokens)
     assert "pr-merge" not in tokens
