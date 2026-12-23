@@ -1701,7 +1701,7 @@ def pool_status(
         return result
     if result["status"] == "cool" and reset is None and used == 0:
         # An unused week has no target yet, and nothing of it is spent.
-        result["spend_allowed"] = True
+        result["spend_allowed"] = target_reason in {"reset", "plan"}
         return result
     if result["status"] == "unknown" or reset is None or target is None or target <= now or used is None:
         return result

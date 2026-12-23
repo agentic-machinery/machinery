@@ -472,7 +472,7 @@ def test_subscriptions_view_is_cache_only_and_marks_missing_stale_unknown(usage_
     assert (headers["X-Snapshot-State"], headers["X-Snapshot-Age-S"]) == ("unavailable", "unknown")
 
 
-def _agy_group(usage_files, weekly: dict) -> tuple[dict, dict]:
+def _agy_group(usage_files, weekly: dict, plans: dict | None = None) -> tuple[dict, dict]:
     """The Claude/GPT row and its pool verdict when the provider names that group ``Claude``."""
     from datetime import UTC, datetime
 
@@ -485,7 +485,7 @@ def _agy_group(usage_files, weekly: dict) -> tuple[dict, dict]:
     usage_files.cache.write_text(json.dumps(cache))
     now = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)
     row = _accounts(subscriptions.subscriptions_snapshot(now=now))["AGY Claude/GPT"]
-    return row, subscriptions.pool_status(row, now=now, pool="agy:claude_gpt")
+    return row, subscriptions.pool_status(row, now=now, pool="agy:claude_gpt", plans=plans)
 
 
 def test_renamed_group_window_is_still_read(usage_files):
@@ -504,6 +504,12 @@ def test_only_an_unused_week_may_lack_its_reset(usage_files, used, expected):
     used week whose reset time is missing passes as healthy."""
     _, verdict = _agy_group(usage_files, {"usedPercent": used})
     assert (verdict["status"], verdict["pace_reason"], verdict["spend_allowed"]) == expected
+
+
+def test_an_invalid_plan_withholds_spend_from_an_unused_week_too(usage_files):
+    """Defect class: an unused week skips the drain plan's check and allows spend on a plan nobody can read."""
+    _, verdict = _agy_group(usage_files, {"usedPercent": 0}, {"agy:claude_gpt": None})
+    assert (verdict["status"], verdict["target_reason"], verdict["spend_allowed"]) == ("cool", "plan_invalid", False)
 
 
 def _fixture_now():
