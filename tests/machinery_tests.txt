@@ -271,7 +271,7 @@ tests/api/test_goatcounter_prometheus.py
 tests/api/test_host_path_guard.py
 tests/api/test_hramatka_teacher_dashboard_contract.py
 tests/api/test_http_route_metrics.py
-tests/api/test_issues_auth_api.py
+tests/api/test_issues_upkeep_api.py
 tests/api/test_journal_router.py
 tests/api/test_lane_health.py
 tests/api/test_lane_health_redaction.py
