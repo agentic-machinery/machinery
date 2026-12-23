@@ -2238,8 +2238,10 @@ def _lock_difference(worktree: Path, lock: bytes) -> str:
 
     new, old = entries
     names = [name for name in sorted((new.keys() | old.keys()) - {"lu-machinery"}) if new.get(name) != old.get(name)]
-    shown = [f"{name if re.fullmatch(r'[A-Za-z0-9._-]{1,80}', name) else '?'} (reviewed: {versions(new.get(name, []))}; "
-             f"installed: {versions(old.get(name, []))})" for name in names[:20]]
+    shown = []
+    for name in names[:20]:
+        plain = name if re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name) else "?"
+        shown.append(f"{plain} (reviewed: {versions(new.get(name, []))}; installed: {versions(old.get(name, []))})")
     more = [f"and {len(names) - 20} more"] if len(names) > 20 else []
     return ", ".join(shown + more) or "none, but other settings of the lock differ"
 
