@@ -136,6 +136,57 @@ def test_only_the_default_login_folder_is_dropped(tmp_path: Path, monkeypatch: p
     assert run.cli_environment({"CLAUDE_CONFIG_DIR": other})["CLAUDE_CONFIG_DIR"] == other
 
 
+def test_local_files_are_never_uploaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the CLI sends the local repository, with unpublished work, when it cannot clone from GitHub."""
+    tool = tmp_path / "bin" / "claude"
+    tool.parent.mkdir()
+    tool.write_text(f"#!/bin/sh\nenv > {tmp_path}/seen\necho https://claude.ai/code/session_1\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("CCR_FORCE_BUNDLE", "1")
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_FEATURE_FLAGS", "0")
+    run.start_session("prompt", "name", cwd=tmp_path)
+    seen = (tmp_path / "seen").read_text().splitlines()
+    assert {"CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1", "DISABLE_GROWTHBOOK=1"} <= set(seen)
+    assert not any(line.startswith("CCR_FORCE_BUNDLE") for line in seen)
+
+
+def test_a_session_sees_no_path_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: an absolute path given by an editor reaches the cloud prompt."""
+    (tmp_path / "tests").mkdir()
+    monkeypatch.chdir(tmp_path)
+    given = [str(tmp_path / "tests" / "ci"), "tests/a.py", "./tests/"]
+    assert run.manifest_paths(given, root=tmp_path) == ["tests/ci", "tests/a.py", "tests"]
+    monkeypatch.chdir(tmp_path / "tests")
+    assert run.manifest_paths(["a.py"], root=tmp_path) == ["tests/a.py"]
+    for outside in ("/etc/passwd", "../../other/tests", str(tmp_path / "docs")):
+        with pytest.raises(run.CloudRunError, match="below tests/"):
+            run.manifest_paths([outside], root=tmp_path)
+
+
+def test_shards_that_started_are_reported_when_another_did_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: one failed start loses the running sessions and the result file, or hides the missing shard."""
+    def start(prompt: str, name: str, cwd: Path) -> str:
+        if name.endswith(" 2/3"):
+            raise run.CloudRunError("refused")
+        return f"session_{name[-3]}"
+
+    passed = {**RESULT, "exit": 0, "failures": [], "counts": {"passed": 2}}
+    monkeypatch.setattr(run, "FULL_SUITE_SHARDS", 3)
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
+    monkeypatch.setattr(run, "start_session", start)
+    monkeypatch.setattr(run, "read_logs", lambda sessions: {
+        session: _log({**passed, "shard": int(session[-1])}) for session in sessions})
+    monkeypatch.setattr(run, "POLL_S", 0)
+    out = tmp_path / "result.json"
+    assert run.main(["--branch", "topic", "--out", str(out)]) == 3
+    report = json.loads(out.read_text())
+    assert report["counts"] == {"passed": 4}
+    assert [shard.get("error") for shard in report["shards"]] == [None, "not started: refused", None]
+
+
 def test_help_runs() -> None:
     done = subprocess.run([sys.executable, "-m", "lu_machinery.ci.cloud_test_run", "--help"],
                           capture_output=True, text=True, timeout=30, check=False)

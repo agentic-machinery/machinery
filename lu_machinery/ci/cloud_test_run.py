@@ -8,7 +8,7 @@ public repository from GitHub and runs ``cloud_tests.sh``; nothing on this machi
 and a session gets no address or credential of ours. A repository that cannot be read without
 credentials is refused. See docs/runbooks/cloud-test-runs.md.
 
-Exit codes: 0 all passed, 1 a test failed, 2 refused or not started, 3 a session gave no result.
+Exit codes: 0 all passed, 1 a test failed, 2 refused or not started, 3 a session did not start or gave no result.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ POLL_S = 60  # not-a-parameter: small against a run of ten minutes
 REMOTE = re.compile(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?\Z")
 COMMAND_TIMEOUT_S = 60  # not-a-parameter: one Git command, or the CLI's exit
 JSON_DEPTH = 100  # not-a-parameter: far above what the CLI and cloud_tests.sh write
+SESSION_URL = "https://claude.ai/code/"  # not-a-parameter: printed for the reader
 SESSION = re.compile(rb"claude\.ai/code/(session_\w+)")
 PART = re.compile(r"tool_result: CLOUD-TESTS part (\d+)/(\d+) ([A-Za-z0-9+/=]+)")
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
@@ -73,6 +74,14 @@ def public_head(remote: str, branch: str) -> tuple[str, str]:
     return match[1], done.stdout.split()[0]
 
 
+def manifest_paths(paths: Sequence[str], *, root: Path) -> list[str]:
+    """The chosen tests as names inside the repository: a session must never see a path of this machine."""
+    names = [os.path.relpath(os.path.join(Path.cwd(), path), root) for path in paths]
+    if not all(name == "tests" or name.startswith("tests/") for name in names):
+        raise CloudRunError("name test files or folders below tests/ of this checkout")
+    return names
+
+
 def session_prompt(commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
     script = "../cloud_tests.sh"  # not-a-parameter: beside the session's own checkout
     run = shlex.join(["bash", script, commit, str(shard), str(shards), *paths])
@@ -96,13 +105,22 @@ def cli_environment(environ: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
+def cloud_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """``cli_environment`` with the upload of local files switched off. Without it, the CLI sends a copy of the local
+    repository, unpublished work included, when the Claude GitHub App cannot read it. The upload depends on feature
+    flags; the second name is the one older CLI versions read."""
+    env = cli_environment(environ) | {"CLAUDE_CODE_DISABLE_FEATURE_FLAGS": "1", "DISABLE_GROWTHBOOK": "1"}
+    env.pop("CCR_FORCE_BUNDLE", None)
+    return env
+
+
 def start_session(prompt: str, name: str, *, cwd: Path) -> str:
     """Start one cloud session and return its ID. ``claude --cloud`` works only on a terminal, so give it one."""
     controller, terminal = pty.openpty()
     termios.tcsetwinsize(terminal, (50, 200))
     process = subprocess.Popen(
         ["claude", "--cloud", prompt, "--model", MODEL, "--name", name],
-        cwd=cwd, env=cli_environment(os.environ), stdin=terminal, stdout=terminal, stderr=terminal, start_new_session=True,
+        cwd=cwd, env=cloud_environment(os.environ), stdin=terminal, stdout=terminal, stderr=terminal, start_new_session=True,
     )
     os.close(terminal)
     output, deadline = b"", time.monotonic() + START_TIMEOUT_S
@@ -119,7 +137,7 @@ def start_session(prompt: str, name: str, *, cwd: Path) -> str:
                     return match[1].decode()
                 if b"trust" in output.lower():
                     raise CloudRunError("the CLI asks whether to trust this repository; its owner must answer that once")
-        raise CloudRunError("the CLI started no cloud session: check `claude auth status`")
+        raise CloudRunError("the CLI started no cloud session: check `claude auth status` and the Claude GitHub App")
     finally:
         if process.poll() is None:
             process.kill()
@@ -213,37 +231,49 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     started = time.monotonic()
     try:
+        if not args.out.parent.is_dir():
+            raise CloudRunError("the folder of --out does not exist")
         root = Path(git("rev-parse", "--show-toplevel"))
+        paths = manifest_paths(args.paths, root=root)
         branch = args.branch or git("branch", "--show-current")
         repository, commit = public_head(git("remote", "get-url", "origin"), branch)
-        shards = 1 if args.paths else FULL_SUITE_SHARDS
+        shards = 1 if paths else FULL_SUITE_SHARDS
 
-        def start(shard: int) -> str:
-            prompt = session_prompt(commit, shard, shards, args.paths)
-            return start_session(prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
+        def start(shard: int) -> dict:
+            try:
+                prompt = session_prompt(commit, shard, shards, paths)
+                session = start_session(prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
+            except (CloudRunError, OSError, subprocess.SubprocessError) as exc:
+                return {"shard": shard, "error": f"not started: {exc}"}
+            return {"shard": shard, "session": session}
 
         with ThreadPoolExecutor(shards) as pool:
-            sessions = list(pool.map(start, range(1, shards + 1)))
-        for shard, session in enumerate(sessions, 1):
-            print(f"shard {shard}/{shards}: https://claude.ai/code/{session}", flush=True)
+            runs = list(pool.map(start, range(1, shards + 1)))
+        for shard in runs:
+            place = SESSION_URL + shard["session"] if "session" in shard else shard["error"]
+            print(f"shard {shard['shard']}/{shards}: {place}", flush=True)
+        if not any("session" in shard for shard in runs):
+            raise CloudRunError("no session started")
     except (CloudRunError, OSError, subprocess.SubprocessError) as exc:
         print(f"cloud_test_run: {exc}", file=sys.stderr)
         return 2
+    sessions = [shard["session"] for shard in runs if "session" in shard]
     results = collect(sessions, deadline=started + args.timeout_minutes * 60, read=read_logs)
+    runs = [shard | results.get(shard.get("session", ""), {}) for shard in runs]
     counts: Counter[str] = Counter()
-    for result in results.values():
-        counts.update(result.get("counts", {}))
+    for shard in runs:
+        counts.update(shard.get("counts", {}))
     report = {
-        "repository": repository, "branch": branch, "commit": commit, "paths": args.paths,
+        "repository": repository, "branch": branch, "commit": commit, "paths": paths,
         "seconds": round(time.monotonic() - started), "counts": counts,
-        "failures": [failure for session in sessions for failure in results[session].get("failures", [])],
-        "shards": [{"session": session, **results[session]} for session in sessions],
+        "failures": [failure for shard in runs for failure in shard.get("failures", [])],
+        "shards": runs,
     }
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{dict(counts)} in {report['seconds']}s: {args.out}")
-    if any("error" in result for result in results.values()):
+    if any("error" in shard for shard in runs):
         return 3
-    return 1 if any(result["exit"] for result in results.values()) else 0
+    return 1 if any(shard["exit"] for shard in runs) else 0
 
 
 if __name__ == "__main__":

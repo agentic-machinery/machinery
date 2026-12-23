@@ -21,12 +21,15 @@ sessions. It waits, prints one line per finished session and writes one file:
 Two folders take about 5 to 10 minutes, the full suite 10 to 20: a slow session machine can
 double one shard's time.
 
-Exit codes: 0 all passed, 1 a test failed, 2 refused or not started, 3 a session gave no result.
+Exit codes: 0 all passed, 1 a test failed, 2 refused or not started, 3 a session did not start or
+gave no result; the file then holds the results of the others.
 Never read 3 as a pass. A cloud run is evidence for the author. The CI Gate stays the gate.
 
 ## What leaves our machines
 
-Nothing is uploaded. The session clones the public repository from GitHub. The command first
+Nothing is uploaded. The session clones the public repository from GitHub. The CLI could send a
+copy of the local repository when GitHub access is missing; the command switches that off
+(`CLAUDE_CODE_DISABLE_FEATURE_FLAGS`), so such a run fails to start instead. The command first
 reads the branch from GitHub with every credential switched off, and refuses a repository that
 does not answer. Never work around that refusal: a private repository does not go to the cloud.
 A session gets no address, credential or network path to our services, and must not be given one.
@@ -50,7 +53,7 @@ output. The script therefore prints it compressed in short parts, and the tool j
 | `only public repositories run in the cloud` | Use CI. |
 | `branch ... is not on GitHub` | Push the branch. |
 | `the CLI asks whether to trust this repository` | The owner of the machine answers that question once in an interactive `claude` session. The tool never answers it. |
-| `the CLI started no cloud session` | Check `claude auth status`; the account needs cloud sessions and GitHub access. |
+| `the CLI started no cloud session` | Check `claude auth status`; the account needs cloud sessions, and the repository the Claude GitHub App. |
 
 ## Limits
 
