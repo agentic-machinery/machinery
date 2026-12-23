@@ -444,7 +444,7 @@ def headroom_box(tmp_path, monkeypatch, sandbox):
                 },
                 "claude_gpt_windows": windows,
             }
-        monkeypatch.setattr(model_pause.urllib.request, "urlopen", lambda *_a, **_k: io.StringIO(json.dumps(payload)))
+        monkeypatch.setattr(model_pause.urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(json.dumps(payload).encode()))
 
     def set_policy(value):
         policy.write_text(json.dumps(value))
