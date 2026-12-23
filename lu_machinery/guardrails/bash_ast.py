@@ -55,6 +55,8 @@ _MOVERS = frozenset({"cd", "pushd", "popd"})
 # The builtins that change the shell, each with the operands whose whole effect is known: one per line, a word with
 # an expansion as its known start and a NUL. In any other form no variable and no directory is known.
 _ANY = r"(?:.*\n)*"
+# A ``printf`` format whose conversions are all known; ``%n`` sets the variable that its operand names.
+_FORMAT = r"(?!-)(?:[^%\0\n]|%%|%[-+ #'0-9.*]*[hjlLtz]*[aAbcdeEfFgGioqQsuxX]|%[-0-9.*]*\([^()\0\n]*\)T)*\n"
 _FORMS = {
     **dict.fromkeys(("cd", "pushd", "popd"), _ANY),  # ``_move`` decides
     "eval": r"[^\0]*",
@@ -62,7 +64,7 @@ _FORMS = {
     "read": rf"(?:-[aers]+\n|-[aers]*[dinNptu]\n.*\n)*(?:{_NAME.pattern}\n)*",
     **dict.fromkeys(("mapfile", "readarray"), rf"(?:-t\n|-t?[dnOsu]\n.*\n)*(?:{_NAME.pattern}\n)?"),
     "unset": rf"(?:-[fv]\n)?(?:{_NAME.pattern}\n)*",
-    "printf": rf"-v\n{_NAME.pattern}\n{_ANY}|(?:--\n)?(?:[^-\0\n].*)?\n{_ANY}",
+    "printf": rf"(?:-v\n{_NAME.pattern}\n)?(?:--\n)?{_FORMAT}{_ANY}",
     "wait": r"(?:-[fn]+\n)?(?:[^-\n].*\n)*",
     "compgen": r"(?:-[^CFV\0\n]*\n|[^-\0\n].*\n)*",
     "set": rf"(?:[-+][CEaefhuvx]*o\n(?:errexit|noclobber|noglob|nounset|pipefail|verbose|xtrace)\n|[-+][CEaefhuvx]+\n)*(?:--\n{_ANY})?",
@@ -178,19 +180,19 @@ def commands(
     ``inherited`` holds that one.
     """
     tree = parse(command)
-    assigned = _assigned(tree)
-    otherwise = _set_otherwise(tree)
-    start: Env = {name: frozenset({(value,)}) for name, value in inherited.items()}
-    start[_CWD] = HOLE if cwd is None else frozenset({(cwd,)})
-    unset: set[str] = set()
-    if environment is not None:
-        # ``CDPATH`` counts for every ``cd``. Without ``HOME``, ``~`` is the home directory of the account.
-        unset = {n for n in ("CDPATH", *assigned) if n not in environment and n not in inherited and n != "HOME"}
-        start.update(dict.fromkeys(unset, frozenset({("",)})))
-    later = {name for name in assigned if assigned.count(name) > 1 or name in inherited}
-    new_ifs = "IFS" in inherited or "IFS" in otherwise or _assigns_ifs(tree)
-    facts = _Facts(set(otherwise | _SHELL_SETS), opaque=_opens(otherwise.union(assigned)), new_ifs=new_ifs)
     try:
+        assigned = _assigned(tree)
+        otherwise = _set_otherwise(tree)
+        start: Env = {name: frozenset({(value,)}) for name, value in inherited.items()}
+        start[_CWD] = HOLE if cwd is None else frozenset({(cwd,)})
+        unset: set[str] = set()
+        if environment is not None:
+            # ``CDPATH`` counts for every ``cd``. Without ``HOME``, ``~`` is the home directory of the account.
+            unset = {n for n in ("CDPATH", *assigned) if n not in environment and n not in inherited and n != "HOME"}
+            start.update(dict.fromkeys(unset, frozenset({("",)})))
+        later = {name for name in assigned if assigned.count(name) > 1 or name in inherited}
+        new_ifs = "IFS" in inherited or "IFS" in otherwise or _assigns_ifs(tree)
+        facts = _Facts(set(otherwise | _SHELL_SETS), opaque=_opens(otherwise.union(assigned)), new_ifs=new_ifs)
         for attempt in itertools.count(1):
             walk = _Walk(facts, start, later=later, unset=unset)
             walk.statements(tree.get("Stmts"))
@@ -200,6 +202,8 @@ def commands(
             facts.opaque |= attempt >= _MAX_WALKS
     except RecursionError as exc:
         raise BashParseError("the command is nested too deeply to read") from exc
+    except (AttributeError, LookupError, TypeError) as exc:
+        raise ParserUnavailable("shfmt returned a syntax tree of another shape") from exc
     raise AssertionError("unreachable")
 
 
@@ -367,6 +371,12 @@ def _names(texts: Iterable[str]) -> set[str]:
     """The variables these operands may name, as ``NAME``, ``NAME=value``, ``NAME[1]`` or ``-aNAME``."""
     starts = [text[i:] for text in texts for i in range(len(text) if text.startswith("-") else 1)]
     return {match.group() for start in starts if (match := _NAME.match(start))}
+
+
+def _closes(redirection: dict) -> bool:
+    """Whether this may close a descriptor: ``2>&-``, the move ``3>&2-`` or a computed one."""
+    to = _text(redirection.get("Word") or {})
+    return redirection["Op"] in (">&", "<&") and (to is None or to.endswith("-"))
 
 
 def _may_fail(redirection: dict, *, closed: bool) -> bool:
@@ -648,7 +658,7 @@ class _Walk:
             # Redirections and heredoc bodies expand before the command changes anything.
             redirections = statement.get("Redirs") or []
             self.visit(redirections)
-            self.facts.closed |= any(_text(item.get("Word") or {}) in ("-", None) for item in redirections if item["Op"] in (">&", "<&"))
+            self.facts.closed |= any(_closes(item) for item in redirections)
             before = dict(self.env)
             self._command(statement.get("Cmd") or {})
             if any(_may_fail(redirection, closed=self.facts.closed) for redirection in redirections):

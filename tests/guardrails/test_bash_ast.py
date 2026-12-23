@@ -105,6 +105,9 @@ SCRIPTS = {
     "names the shell sets": "PIPESTATUS=5; true; p a $PIPESTATUS; BASH_SUBSHELL=9; (p b $BASH_SUBSHELL); UID=7; p c $UID; A=1; exec {A[0]}>/dev/null; p d $A",
     "declaration with several names": "A=1; export A=2 B=$A; p a $A \"$B\"; export C={a,b}; p b $C; D=1; local D=2; p c $D",
     "redirection that fails": "A=1; { A=2; } < /missing/x; p a $A; A=3 > /missing/x; p b $A",
+    # Review of the third version.
+    "printf that counts": "A=1; printf 'hey%n' A; p a $A",
+    "printf that counts into a computed name": "A=1; printf -v OUT 'hey%n' \"${N:-A}\"; p a $A",
     "posix mode by a variable": "POSIXLY_CORRECT=1; A=1; A=2 :; p a $A of=$A",
 }
 
@@ -148,14 +151,14 @@ def test_values_the_shell_must_hold_are_reported():
 def test_common_script_headers_leave_later_values_known():
     """Defect class: a cleanup trap, a ``read`` loop or a ``.`` operand makes every program of a script unknown."""
     loop = "while IFS= read -r -d '' x; do :; done < f"
-    for header in ("trap 'rm -rf \"$D\"; exit $?' EXIT INT TERM", "set -euo pipefail", loop, '"$(git x)/tool" --repo .', "printf '%s' \"$X\"", "wait $!", "cd / && cd usr", "unset B"):
+    for header in ("trap 'rm -rf \"$D\"; exit $?' EXIT INT TERM", "set -euo pipefail", loop, '"$(git x)/tool" --repo .', "printf '%s' \"$X\"", "printf -v Y '%-5.1f%% %(%F)T n\\n' 1", "wait $!", "cd / && cd usr", "unset B"):
         assert _texts(f"{header}; A=1; export A; p $A")[-1] == ["p", "1"], header
 
 
 def test_a_builtin_in_any_other_form_makes_every_variable_unknown():
     """Defect class: a form nobody thought of is trusted, so an old value or directory is reported as known."""
     for form in (
-        "source .venv/bin/activate", 'eval "$(ssh-agent)"', 'printf "${M:--v}" B x', 'printf -v "$N" x', 'N=B; read "$N"', "read -Z B", "set -k", "set $X", "shopt -s nullglob",
+        "source .venv/bin/activate", 'eval "$(ssh-agent)"', 'printf "${M:--v}" B x', 'printf -v "$N" x', "printf 'x%n' B", "printf -v B '%-3ln' C", 'printf "x$X" B', 'N=B; read "$N"', "read -Z B", "set -k", "set $X", "shopt -s nullglob",
         "wait -p B 1", "mapfile -C f B", "command -h cd /", "command -p cd /", "builtin export B=1", "enable -n cd", "alias b=c", "compgen -V B -W x", "N=B; : ${!N:=2}", 'export "B$N=1"', 'trap "$X"',
     ):
         found = bash_ast.commands(f"A=1; {form}; A=1; p $A", cwd="/", inherited={}, environment=())[-1]
@@ -192,7 +195,7 @@ def test_directory_is_the_one_bash_changes_to(tmp_path: Path):
     (root / "link").symlink_to("a/b")
     steps = ("cd link", "cd link; cd ..", "cd -P link; cd ..", "pushd -n a", "pushd a", "cd a; cd -", "C=cd; f() { $C a; }; f", "eval cd a", "trap 'cd a' USR1; kill -USR1 $$; :", "cd a | :", "cd -- a", "read CDPATH <<< $PWD/a; cd b",
         "mkdir -p b; CDPATH=$PWD/a cd b", "case x in x) cd a;& y) :;; esac", "shopt -s lastpipe; : | cd a", "cd a -- || :", "E=; C=echo; [ -d a ] && C=cd; $E $C a",
-        "command $(echo) cd a", "cd() { :; }; cd a", "command -h cd a || :", "cd a/missing/.. || :", "exec 2>&-; cd a >&2 || :", "mkdir -m 0 closed; cd closed || :; rmdir $OLDPWD/closed closed", "cd a >/missing/x || :", "eval -- cd a", "command -pv cd a", "mapfile -c 1 -C 'cd a #' <<< x")
+        "command $(echo) cd a", "cd() { :; }; cd a", "command -h cd a || :", "cd a/missing/.. || :", "exec 2>&-; cd a >&2 || :", "exec 3>&2-; cd a >&2 || :", "exec 3<&1-; cd a >&1 || :", "mkdir -m 0 closed; cd closed || :; rmdir $OLDPWD/closed closed", "cd a >/missing/x || :", "eval -- cd a", "command -pv cd a", "mapfile -c 1 -C 'cd a #' <<< x")
     known = 0
     for step in steps:
         done = subprocess.run(["bash", "-c", f"{{ {step}; }} >/dev/null; pwd -P"], cwd=root, check=True, capture_output=True, text=True, timeout=20)
@@ -213,6 +216,11 @@ def test_broken_parser_and_broken_text_are_told_apart(tmp_path: Path):
     for text in ("echo \0", "echo \ud800", "echo 'x\r\ny'", "echo x\ry"):  # the parser would drop the ``\r`` that Bash keeps
         with pytest.raises(bash_ast.BashParseError):
             bash_ast.parse(text)
+    odd = tmp_path / "odd"
+    odd.write_text("#!/bin/sh\necho '{\"Type\":\"File\",\"Stmts\":[1]}'\n", encoding="utf-8")
+    odd.chmod(0o755)
+    with patch("machinery_shfmt.shfmt_path", return_value=odd), pytest.raises(bash_ast.ParserUnavailable):
+        bash_ast.commands("echo", cwd="/", inherited={})
     with patch("machinery_shfmt.shfmt_path", return_value=tmp_path / "missing"), pytest.raises(bash_ast.ParserUnavailable):
         bash_ast.parse("echo")
 
