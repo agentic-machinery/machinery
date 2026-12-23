@@ -1501,6 +1501,9 @@ def test_task_projection_preserves_privacy_admission_and_billing_evidence(tmp_pa
         {"options": {"repository": "org/unknown"}}, {"require_review_verdict": True, "review_risk": "critical"},
         {"status": "failed", "never_started_reason": "admission_capacity", "requested_task_id": "requested",
          "launch_mode": "subprocess", "admission": {"admitted": False, "meter_defer": "cadence"}},
+        {"admission": {"admitted": True, "limits_hit": [], "proc_available": True, "load_per_cpu": 0.5}},
+        {"status": "failed", "never_started_reason": "admission_capacity", "requested_task_id": "requested",
+         "admission": {"admitted": False, "limits_hit": ["host_reading"], "load_defer": "unavailable"}},
     ):
         full = {**base, **changes}
         compact = snapshot_collector._project_task(full)

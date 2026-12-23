@@ -14,6 +14,7 @@ from lu_machinery.common import git_credentials
 from lu_machinery.dispatcher import git
 from lu_machinery.fleet import pr_owner_check
 from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.orchestration import dead_worker_state
 from lu_machinery.orchestration import merge_queue_keeper as keeper
 from lu_machinery.orchestration import pr_ownership as own
 from lu_machinery.orchestration.fleet_repos import FleetRepo
@@ -253,7 +254,7 @@ def test_running_task_on_another_branch_is_not_ownerless_when_the_head_names_it(
 
 
 def fake_proc(monkeypatch, files):
-    """Serve /proc reads from ``files``: a string is content, an exception is raised."""
+    """Serve the host's /proc reads from ``files``: a string is content, an exception is raised."""
     real = own.Path.read_text
 
     def read(self, *args, **kwargs):
@@ -265,6 +266,7 @@ def fake_proc(monkeypatch, files):
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(own.Path, "read_text", read)
+    monkeypatch.setattr(dead_worker_state, "_pid_namespace", lambda: dead_worker_state.INITIAL_PID_NAMESPACE)
 
 
 STAT = "7 (python) S" + " 0" * 18 + " 555 0"  # field 22 of proc(5), start ticks, is 555
@@ -919,8 +921,6 @@ def test_unreadable_process_is_unknown_and_blocks_takeover(monkeypatch):
 
 @pytest.mark.parametrize("namespace", [None, "pid:[12345]"])
 def test_unproven_pid_view_cannot_clear_keeper_custody_or_declare_owner_dead(monkeypatch, namespace):
-    from lu_machinery.orchestration import dead_worker_state
-
     data = own._empty()
     pr = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "headRefName": "codex/x",
           "baseRefName": "main", "isCrossRepository": False}
@@ -930,9 +930,9 @@ def test_unproven_pid_view_cannot_clear_keeper_custody_or_declare_owner_dead(mon
     )
     own.mark_keeper_repair(data, repo=REPO, number=42, reason="CI-red", now=at(1), head=HEAD, run_ids=[555])
     before = json.dumps(data)
-    monkeypatch.setattr(dead_worker_state, "_pid_namespace", lambda: namespace)
     # A local PID with matching ticks and a missing PID are both inconclusive in a foreign view.
     fake_proc(monkeypatch, {"/proc/7/stat": STAT, "/proc/sys/kernel/random/boot_id": "boot\n"})
+    monkeypatch.setattr(dead_worker_state, "_pid_namespace", lambda: namespace)
     successor = {**_worker_task("repair", nonce="new-run"), "pid": 7, "process_start": "boot:555"}
     owner = {**_worker_task(), "pid": 8, "process_start": "boot:444"}
     assert own.liveness(owner) is None
