@@ -4,9 +4,10 @@
     python -m lu_machinery.ci.cloud_test_run --out result.json tests/ci tests/review   # one session
 
 It tests the pushed head of ``--branch`` (default: the current branch). Each session clones the
-public repository from GitHub and runs ``cloud_tests.sh``. Nothing on this machine is uploaded, and a
-session gets no address or credential of ours. A repository that cannot be read without credentials
-is refused. See docs/runbooks/cloud-test-runs.md.
+public repository from GitHub and runs ``cloud_tests.sh``. A finished session is used again by the
+next run, so sessions do not pile up on claude.ai. Nothing on this machine is uploaded,
+and a session gets no address or credential of ours. A repository that cannot be read without
+credentials is refused. See docs/runbooks/cloud-test-runs.md.
 
 Exit codes: 0 all passed, 1 a test failed, 2 refused or not started, 3 a session did not start or gave no result.
 """
@@ -15,6 +16,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
+import hashlib
+import itertools
 import json
 import os
 import pty
@@ -31,9 +35,11 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import IO
 from uuid import uuid4
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.dispatcher.providers.claude import managed_policy
 
 MODEL = "haiku"  # the CLI's name for its smallest model, which only repeats one command
@@ -51,6 +57,7 @@ SESSION_URL = "https://claude.ai/code/"  # not-a-parameter: printed for the read
 SESSION = re.compile(rb"claude\.ai/code/(session_\w+)\W")  # with the character after it: an ID can arrive in pieces
 PART = r"tool_result: CLOUD-TESTS {} part (\d+)/(\d+) ([A-Za-z0-9+/=]+)"
 RESULT_KEYS = {"commit", "shard", "shards", "paths", "exit", "counts", "test_seconds", "seconds"}  # what this tool reads
+GONE = re.compile(r"Session not found|is archived")  # the CLI's documented errors; any other one proves nothing
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
 
 
@@ -91,8 +98,8 @@ def manifest_paths(paths: Sequence[str], *, root: Path) -> list[str]:
 
 
 def session_prompt(run_id: str, runner: str, commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
-    # Beside the session's own checkout. The name appears only once the file is complete, so a failed fetch leaves
-    # nothing to run.
+    # Beside the session's own checkout. The name is new in each run and appears only once the file is complete, so a
+    # failed fetch leaves nothing to run, least of all the script of an earlier run.
     script = f"../cloud_tests-{run_id}.sh"
     run = shlex.join(["bash", script, run_id, commit, str(shard), str(shards), *paths])
     return (
@@ -154,6 +161,66 @@ def start_session(prompt: str, name: str, *, cwd: Path) -> str:
         os.close(controller)
 
 
+def continue_session(prompt: str, session: str) -> bool:
+    """Send the prompt to a session of an earlier run; False when it is gone or archived. Raises without a clear answer."""
+    done = subprocess.run(
+        ["claude", "-p", "--cloud", session, "--output-format", "json"],
+        input=prompt, env=cli_environment(os.environ) | NO_UPLOAD, capture_output=True, text=True, timeout=START_TIMEOUT_S, check=False,
+    )
+    if done.returncode == 0 and '"ok":true' in "".join(done.stdout.split()):
+        return True
+    if GONE.search(done.stdout + done.stderr):
+        return False
+    raise CloudRunError(f"no clear answer from session {session}, which is kept: start the run again")
+
+
+def take_slots(repository: str, count: int) -> list[IO[str]]:
+    """Lock ``count`` slots. A slot is a file that names one session of ours which finished its last run. Parallel
+    runs take different slots, and another login has its own. The locks end with this process."""
+    login = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
+    account = hashlib.sha256(os.fsencode(login)).hexdigest()[:16]
+    folder = ensure_scratch_root() / "cloud-test-sessions" / f"{repository.replace('/', '--')}--{account}"
+    folder.mkdir(parents=True, exist_ok=True)
+    slots: list[IO[str]] = []
+    for number in itertools.count(1):
+        if len(slots) == count:
+            break
+        slot = (folder / str(number)).open("a+", encoding="ascii")
+        try:
+            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            slot.close()
+        else:
+            slots.append(slot)
+    return slots
+
+
+def remember(slot: IO[str], session: str) -> None:
+    slot.truncate(0)
+    slot.write(session)
+    slot.flush()
+
+
+def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path) -> str:
+    """The slot's session, or a new one. The slot stays empty until the run has its result: a session that failed or
+    may still be busy is never used again. While a message is on its way the slot also names its run, so that after an
+    unclear answer the next run can look whether that message arrived."""
+    slot.seek(0)
+    session, _, unsure = slot.read().partition(" ")
+    if unsure:
+        log = read_logs([session]).get(session)
+        if log is None or (unsure in log and not ENDED.search(log.rpartition(unsure)[2])):
+            raise CloudRunError(f"session {session} may still work on an earlier request: start the run again later")
+        if unsure in log and not collect([session], unsure, deadline=0, read=lambda _: {session: log}, quiet=True)[1]:
+            session = ""
+    if session:
+        remember(slot, f"{session} {run_id}")
+        if not continue_session(prompt, session):
+            session = ""
+    remember(slot, "")
+    return session or start_session(prompt, name, cwd=cwd)
+
+
 def read_logs(sessions: Sequence[str]) -> dict[str, str]:
     """The newest log page of each session. The CLI's RemoteTrigger tool holds the login; its raw results are used,
     not the model's words.
@@ -205,10 +272,13 @@ def checked(result: dict, asked: Mapping[str, object]) -> dict:
     return {"error": "the session ran other tests than it was asked to"}
 
 
-def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> dict[str, dict]:
+def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quiet: bool = False) -> tuple[dict[str, dict], set[str]]:
     """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
-    read starts at the deadline. Each line of the script names its run; no other line counts."""
-    part = re.compile(PART.format(run_id))
+    read starts at the deadline.
+
+    Also returns the sessions that are free for the next run: they handed out a whole result, be it an error,
+    which says that their container is gone, and their turn has ended. Each line of the script names its run, so an earlier result in the log never counts."""
+    part, free = re.compile(PART.format(run_id)), set()
     parts: dict[str, dict[int, str]] = {session: {} for session in sessions}
     totals = dict.fromkeys(sessions, 0)
     results: dict[str, dict] = {}
@@ -227,11 +297,15 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> d
                 totals[session] = int(total)
             _, seen, rest = log.rpartition(run_id)  # the prompt and every command name the run
             if seen and ENDED.search(rest):
-                results[session] = join_parts(parts[session], totals[session]) or {"error": "the session ended without a complete result"}
-                print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
+                result = join_parts(parts[session], totals[session])
+                if result and result.get("stopped") is True:
+                    free.add(session)
+                results[session] = result or {"error": "the session ended without a complete result"}
+                if not quiet:
+                    print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
             elif last:
                 results[session] = {"error": "no result before the time limit"}
-    return results
+    return results, free
 
 
 def summary(result: Mapping) -> str:
@@ -267,11 +341,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise CloudRunError(f"cannot rule out an upload of local files: {policy}")
         shards = 1 if paths else FULL_SUITE_SHARDS
         run_id = f"run-{uuid4().hex[:12]}"
+        slots = take_slots(repository, shards)
 
         def start(shard: int) -> dict:
             try:
                 prompt = session_prompt(run_id, runner, commit, shard, shards, paths)
-                session = start_session(prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
+                session = session_for(slots[shard - 1], run_id, prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
             except (CloudRunError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return {"shard": shard, "error": f"not started: {exc}"}
             return {"shard": shard, "session": session}
@@ -287,11 +362,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"cloud_test_run: {exc}", file=sys.stderr)
         return 2
     sessions = [shard["session"] for shard in runs if "session" in shard]
-    results = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs)
+    results, free = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs)
     asked = {"commit": commit, "shards": shards, "paths": paths}
     runs = [shard | checked(results[shard["session"]], {**asked, "shard": shard["shard"]}) if "session" in shard else shard
             for shard in runs]
     counts: Counter[str] = Counter()
+    for slot, shard in zip(slots, runs, strict=True):
+        if shard.get("session") in free:
+            remember(slot, shard["session"])
     for shard in runs:
         counts.update(shard.get("counts", {}))
     report = {

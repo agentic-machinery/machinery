@@ -64,7 +64,7 @@ run_host() {
   # folders on a disk that can hold an overlay mount, and as many open files as the session allows.
   mkdir -m 1777 "$state/tmp" "$state/var-tmp"
   local -a temporary=(--volume "$state/tmp:/tmp" --volume "$state/var-tmp:/var/tmp") # not-a-parameter: Linux's own paths
-  docker run --rm --privileged --network host --pid host --ulimit "nofile=$(ulimit -Hn)" "${passed[@]}" \
+  docker run --rm --cidfile "$state/container" --privileged --network host --pid host --ulimit "nofile=$(ulimit -Hn)" "${passed[@]}" \
     "${temporary[@]}" --volume "$browsers:$browsers:ro" \
     --volume "$state:/work" --volume "$self:/cloud_tests.sh:ro" --volume "$ca:/session-ca.crt:ro" \
     "$image" bash /cloud_tests.sh in-container "$@"
@@ -209,9 +209,15 @@ PY
 
 # The detached run: whatever happens, leave a result to report.
 run_detached() {
-  local began=$SECONDS
+  local began=$SECONDS container left stopped=true
   timeout --kill-after=10 "$run_seconds" bash "$self" on-host "$@" > "$state/log" 2>&1 || true
-  python3 - "$state" "$((SECONDS - began))" "$@" <<'PY'
+  # A container outlives its killed client. Only Docker's own answer that it is gone lets the session be used again.
+  if [ -e "$state/container" ]; then
+    container="$(cat "$state/container")"
+    timeout 60 docker rm --force "$container" > /dev/null 2>&1 || true # not-a-parameter: Docker kills after ten seconds
+    left="$(timeout 60 docker ps --all --quiet --filter "id=$container" 2>&1)" && [ -z "$left" ] || stopped=false # not-a-parameter: one local query
+  fi
+  python3 - "$state" "$((SECONDS - began))" "$stopped" "$@" <<'PY'
 import base64
 import json
 import pathlib
@@ -219,13 +225,13 @@ import re
 import sys
 import zlib
 
-state, seconds, commit, shard, shards = pathlib.Path(sys.argv[1]), *sys.argv[2:6]
+state, seconds, stopped, commit, shard, shards = pathlib.Path(sys.argv[1]), *sys.argv[2:7]
 try:
     result = json.loads((state / "runner" / "result.json").read_text())
 except (OSError, ValueError):
     tail = (state / "log").read_text(errors="replace")[-3000:]
     result = {"commit": commit, "shard": int(shard), "shards": int(shards), "error": re.sub(r"//[^@/\s]*@", "//", tail)}
-result["seconds"] = int(seconds)
+result |= {"seconds": int(seconds), "stopped": stopped == "true"}
 while True:
     text = base64.b64encode(zlib.compress(json.dumps(result).encode(), 9)).decode()
     # A session log keeps about 200 events, two for each part, so 40 parts are there even when it is read late.
