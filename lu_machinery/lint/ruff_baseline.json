@@ -1211,13 +1211,6 @@
     },
     {
       "path": "lu_machinery/api/fleet_router.py",
-      "code": "LU001",
-      "scope": "fleet_requests",
-      "line_fingerprint": "13666dcb0fd6471095ce2714b40c6a3fae6a78837e236f2d03e081e6b5108e46",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
       "code": "PLW2901",
       "scope": "fleet_deliveries",
       "line_fingerprint": "4730af7c6df761c2b4f284a67631a59f98acd17fc3ea2ee43fdf92f85dc5fd7f",
@@ -1292,20 +1285,6 @@
       "scope": "fleet_deliveries",
       "line_fingerprint": "462e077624404ddcd9d72a0b43fbeb91540f79cf7ae37b250fbb1ae037539d52",
       "occurrence": 1
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "S608",
-      "scope": "fleet_requests",
-      "line_fingerprint": "f944ff6e8af613fd83ac5a5836ebb53e931a66c32a0e52fd882410a36185e19f",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "S608",
-      "scope": "fleet_requests",
-      "line_fingerprint": "fea9fb15e54c25f79e156198b7265203b299f213e5af2492dcb782beed66d514",
-      "occurrence": 0
     },
     {
       "path": "lu_machinery/api/fleet_workers_collect.py",
@@ -6511,13 +6490,6 @@
     {
       "path": "lu_machinery/ops/verify_pages.py",
       "code": "S101",
-      "scope": "ChromeCdpAdapter._read_devtools_url",
-      "line_fingerprint": "5b29e384b4490d257c250bdedc1cbf92fcdfad2216245feb4343c518738d7772",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/ops/verify_pages.py",
-      "code": "S101",
       "scope": "ChromeCdpAdapter._send",
       "line_fingerprint": "479aa6bc78b3f44a92b2d6badf1b2e23c2a5ea2f15b54a97e94f53a127966ff4",
       "occurrence": 0
@@ -6563,20 +6535,6 @@
       "scope": "run_pages.effective_page_budget",
       "line_fingerprint": "f2d828cd93ec32fdebe3baef1673d27bc7dcea5b0cb8226f2f220b1f1e142c32",
       "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/ops/verify_pages.py",
-      "code": "S108",
-      "scope": "ChromeCdpAdapter.__enter__",
-      "line_fingerprint": "eaff303bd7116fe6d989f2f7af1ba8a4f38972a49e28687e3961b829b672c87b",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/ops/verify_pages.py",
-      "code": "S108",
-      "scope": "ChromeCdpAdapter.__enter__",
-      "line_fingerprint": "eaff303bd7116fe6d989f2f7af1ba8a4f38972a49e28687e3961b829b672c87b",
-      "occurrence": 1
     },
     {
       "path": "lu_machinery/opsec/gh_entry.py",

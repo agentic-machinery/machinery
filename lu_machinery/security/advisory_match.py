@@ -266,6 +266,23 @@ def advisory_affects_package(advisory: Mapping[str, Any], pkg: PackageRecord) ->
     return False
 
 
+def _fixed_version(advisory: Mapping[str, Any], pkg: PackageRecord) -> str | None:
+    """The lowest release above pkg's version that the advisory names as fixed, or None."""
+    best: str | None = None
+    for entry in advisory.get("affected") or ():
+        if not isinstance(entry, Mapping) or not _affected_entry_matches_pkg(entry, pkg):
+            continue
+        for rng in entry.get("ranges") or ():
+            if not isinstance(rng, Mapping) or str(rng.get("type") or "").strip().upper() == "GIT":
+                continue
+            for event in rng.get("events") or ():
+                fixed = event.get("fixed") if isinstance(event, Mapping) else None
+                if (isinstance(fixed, str) and compare_versions(pkg.ecosystem, pkg.version, fixed) == -1
+                        and (best is None or compare_versions(pkg.ecosystem, fixed, best) == -1)):
+                    best = fixed
+    return best
+
+
 def parse_uv_lock(path: Path, project: str, *, source_file: str | None = None) -> list[PackageRecord]:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     label = source_file or path.name
@@ -299,9 +316,13 @@ def parse_package_lock(path: Path, project: str, *, source_file: str | None = No
             if name:
                 seen[(name, meta["version"])] = PackageRecord("npm", name, meta["version"], project, label)
     elif isinstance(data.get("dependencies"), Mapping):
-        for name, meta in data["dependencies"].items():
-            if isinstance(meta, Mapping) and isinstance(meta.get("version"), str):
-                seen[(str(name), meta["version"])] = PackageRecord("npm", str(name), meta["version"], project, label)
+        levels = [data["dependencies"]]  # version 1 nests a package's own dependencies below it
+        while levels:
+            for name, meta in levels.pop().items():
+                if isinstance(meta, Mapping) and isinstance(meta.get("version"), str):
+                    seen[(str(name), meta["version"])] = PackageRecord("npm", str(name), meta["version"], project, label)
+                if isinstance(meta, Mapping) and isinstance(meta.get("dependencies"), Mapping):
+                    levels.append(meta["dependencies"])
     return list(seen.values())
 
 
@@ -1043,7 +1064,7 @@ def run_match(
             f"{pkg.ecosystem} {pkg.name}=={pkg.version} ({pkg.source_file}): {title}"[: news_store.MAX_SUMMARY_LEN],
             field="summary", max_len=news_store.MAX_SUMMARY_LEN, allow_empty=True,
         )
-        pkg_hit = {"ecosystem": pkg.ecosystem, "name": pkg.name, "version": pkg.version, "project": pkg.project, "source_file": pkg.source_file, "is_kernel": pkg.kernel}
+        pkg_hit = {"ecosystem": pkg.ecosystem, "name": pkg.name, "version": pkg.version, "project": pkg.project, "source_file": pkg.source_file, "is_kernel": pkg.kernel, "fixed_version": _fixed_version(adv, pkg)}
         if (existing := by_event.get(event_key)) is None:
             by_event[event_key] = {
                 "event_key": event_key, "advisory_ids": [adv_id], "cves": cves, "title": title,
