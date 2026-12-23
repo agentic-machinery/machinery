@@ -1515,6 +1515,30 @@ _LOOSE_DEPENDENCY = re.compile(
       )(?:\#|/issues/|/pull/)[0-9]""", re.I | re.M | re.X)
 
 
+def _comments_apart(text):
+    """``text`` as it reads without its HTML comments, then those comments: ``<!--`` in code or prose is none."""
+    from markdown_it import MarkdownIt
+
+    from lu_machinery.review.verdict_parser import _commonmark_lines
+
+    text = "\n".join(_commonmark_lines(text))
+    shown, comments, cursor = [], [], 0
+    for block in MarkdownIt("commonmark").parse(text):
+        for part in (block, *(block.children or ())):
+            if part.type not in {"html_block", "html_inline", "code_inline"} or not part.content.strip():
+                continue
+            # The parser drops indents, so its words are found again in order; code is only passed over.
+            if found := re.compile(r"\s+".join(map(re.escape, part.content.split()))).search(text, cursor):
+                source = found[0]
+                if part.type.startswith("html"):
+                    comments += _HTML_COMMENT_RE.findall(source)
+                    source = _HTML_COMMENT_RE.sub("\0", source)
+                shown.append(text[cursor:found.start()] + source)
+                cursor = found.end()
+    visible = re.sub(r"(?m)^[ \t]*(?:\0[ \t]*)+(?:\n|\Z)", "", "".join(shown) + text[cursor:])
+    return "\n\n".join([re.sub(r"[ \t]*(?:\0[ \t]*)+", " ", visible), *comments])
+
+
 def _with_dependencies(body):
     """The issue body with the ``## Dependencies`` section every dispatch reads, ``None.`` unless it names some."""
     from lu_machinery.dispatcher import checks
@@ -1529,9 +1553,7 @@ def _with_dependencies(body):
     # ``None.`` is about to be written: the empty section's own heading is the one label that states nothing.
     section = checks._dependencies_section(body)
     outside = body if section is None else body[:section[0]].rstrip().rpartition("\n")[0] + "\n\n" + body[section[1]:]
-    # Searched with its HTML comments and without them: a false alarm is answered with ``None.``, a miss is not seen.
-    text = _without_code_fences(outside, keep_unclosed=False)
-    if loose := _LOOSE_DEPENDENCY.search(text) or _LOOSE_DEPENDENCY.search(_HTML_COMMENT_RE.sub(" ", text)):
+    if loose := _LOOSE_DEPENDENCY.search(_comments_apart(_without_code_fences(outside, keep_unclosed=False))):
         raise gate.PublishBlocked(
             f"DEPENDENCIES_REFUSED: move {loose[0].strip()[:80]!r} into a `## Dependencies` section, one `#N` or "
             "`owner/repo#N` per line, or write `None.` there if the work can start now. Nothing was created."

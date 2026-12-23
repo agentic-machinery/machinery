@@ -404,6 +404,9 @@ def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tm
     ("Body\n\n<!--\nDepends on #12\n-->\n\n## Dependencies\nNone. An example only.\n", [], "Depends on #12\n-->"),
     ("Fix #12: the page lists its dependencies twice.", [], "twice.\n\n"),
     ("Depends on #12\n\n## Dependencies\nNone. It can start now.\n", [], "Depends on #12\n\n"),
+    ("Lockfile dependencies follow `<!--`.\n\nThey end at `-->`, see #12.", [], "see #12.\n\n"),
+    ("Cards list dependencies after `<!--`. Close with `-->` as in #12.", [], "as in #12.\n\n"),
+    ("Dependencies are pinned. <!-- note --> See #12.", [], "See #12.\n\n"),
     ("## Dependencies\n- #12\n---\n```sh\n# note\n```\n## Notes", ["#12", "---", "sh", "# note"], "## Notes"),
 ])
 def test_issue_create_always_writes_the_dependencies_section_dispatch_reads(body, entries, kept, tmp_path, monkeypatch):
@@ -442,7 +445,9 @@ def test_issue_create_does_not_take_an_example_heading_for_the_section(example):
                                   "Its dependencies, e.g. #12, come first.", "Dependencies include the parser and\n#12.",
                                   "It depends on the parser work\r\nfrom #12.", "Depends on the parser. Tracked in #12.",
                                   "Between `<!--` it depends on #12 and `-->` the text shows.", "<!--\nDepends on #12\n-->",
-                                  "Dependencies <!-- keep current -->:\n- #12", "```text\nleft open"])
+                                  "Dependencies <!-- keep current -->:\n- #12", "It depends <!-- a\nb --> on #12",
+                                  "Write `<!-- x -->`.\n\nDependencies <!-- x -->:\n- #12", "It depends on\n<!-- note -->\n#12.",
+                                  "```text\nleft open"])
 @pytest.mark.parametrize("section", ["", "\n## Dependencies\n\n## Notes\n"], ids=["no-section", "empty-section"])
 def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, section, tmp_path):
     """Defect: the added section says None while the body names an open dependency, and dispatch starts the work early."""
