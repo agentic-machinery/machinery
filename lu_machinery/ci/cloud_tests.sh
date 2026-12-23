@@ -135,13 +135,26 @@ run_tests() {
   mapfile -t files < "$work/files"
   [ "${#files[@]}" -gt 0 ]
 
+  local -a scanners=()
+  if grep -Fxq tests/packaging/test_machinery_prepublication_gate.py "$work/files"; then
+    mkdir "$RUNNER_TEMP/trufflehog"
+    fetch_archive "https://github.com/trufflesecurity/trufflehog/releases/download/v$(pin TRUFFLEHOG_VERSION)/trufflehog_$(pin TRUFFLEHOG_VERSION)_linux_amd64.tar.gz" \
+      "$(pin TRUFFLEHOG_LINUX_AMD64_SHA256)" "$RUNNER_TEMP/trufflehog.tar.gz"
+    tar -xzf "$RUNNER_TEMP/trufflehog.tar.gz" -C "$RUNNER_TEMP/trufflehog" trufflehog
+    UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/semgrep-venv" uv sync --quiet --locked --no-build --only-group semgrep
+    git init --quiet "$RUNNER_TEMP/semgrep-rules"
+    git -C "$RUNNER_TEMP/semgrep-rules" fetch --quiet --depth 1 "$(pin SEMGREP_RULES_REPOSITORY).git" "$(pin SEMGREP_RULES_COMMIT)"
+    git -C "$RUNNER_TEMP/semgrep-rules" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+    scanners=(MACHINERY_GATE_SEMGREP_VENV="$RUNNER_TEMP/semgrep-venv" MACHINERY_GATE_RULES_SOURCE="$RUNNER_TEMP/semgrep-rules")
+  fi
+
   ln -s "$RUNNER_TEMP/node/bin/node" "$RUNNER_TEMP/node/bin/npm" "$local_bin/bwrap" "$work/toolchain/"
   rm -rf lu_machinery "$RUNNER_TEMP/src"
   started=$SECONDS
   local -a limits=(-o timeout=120 -o timeout_method=thread) # not-a-parameter: the values of tests.yml
-  env -i PATH="$work/toolchain:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
+  env -i PATH="$work/toolchain:/usr/bin:/bin:$RUNNER_TEMP/trufflehog" HOME="$work/home" TMPDIR="$work/tmp" \
     LU_TEST_WHEEL="$(echo "$dist"/*.whl)" LEARN_UKRAINIAN_CP_PG_DSN="$LEARN_UKRAINIAN_CP_PG_DSN" \
-    LEARN_UKRAINIAN_PYTHON="$venv/bin/python" \
+    LEARN_UKRAINIAN_PYTHON="$venv/bin/python" "${scanners[@]}" \
     "$venv/bin/python" -I -B -m pytest -n logical --dist=worksteal --max-worker-restart=0 -p no:cacheprovider \
     --rootdir="$PWD" -o addopts= "${limits[@]}" -o faulthandler_timeout=0 \
     -W ignore::DeprecationWarning -q --tb=short --junitxml="$work/pytest.xml" "${files[@]}" || code=$?
