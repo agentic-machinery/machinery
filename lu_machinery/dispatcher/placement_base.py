@@ -25,6 +25,8 @@ _SHA256 = re.compile(r"[a-f0-9]{64}")
 _HOOK = re.compile(r"(?!post-)[a-z][a-z-]{0,31}")
 _JSON_MAX_DEPTH = 64  # not-a-parameter: a parser bound far deeper than any document the protocol writes
 PLACED_MODES = ("read-only", "workspace-write")
+# What a server reports about its test-slot pool to the Monitor (#3227). Placement does not read it.
+SLOT_COUNTS = ("pool_size", "slots_in_use", "queue_depth")
 
 
 def is_push_gate(value: object) -> bool:

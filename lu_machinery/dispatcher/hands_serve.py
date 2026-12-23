@@ -334,6 +334,7 @@ _FIELD: dict[str, Callable[[object], bool]] = {
 }
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
+    "test_slots": frozenset(),
     "can_run": frozenset({"origin_url", "head", "mode", "push_gate", "branch"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
@@ -523,6 +524,18 @@ class Host:
             "repositories": sorted(url for url, path in self.settings.repositories.items() if path.is_dir()),
             **memory_pressure(),
         }
+
+    def test_slots(self) -> dict[str, Any]:
+        """This server's test-slot pool for the Monitor (#3227): counts only, never a holder or a path.
+
+        A request of its own, because an older main refuses a ``hello`` with a field it does not know.
+        """
+        from lu_machinery.common import test_slots
+
+        report = test_slots.status()
+        if report["error"] is not None:
+            raise Refusal("test_slots_unavailable")
+        return {name: report[name] for name in placement_base.SLOT_COUNTS}
 
     def _memory_current(self, cgroup: str) -> int | None:
         """``memory.current`` of a cgroup, or ``None`` when the cgroup does not exist."""
@@ -1612,6 +1625,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         verb = request["verb"]
         if verb == "hello":
             header = host.hello()
+        elif verb == "test_slots":
+            header = host.test_slots()
         elif verb == "can_run":
             header = host.can_run(request["origin_url"], request["head"], request["mode"], request["push_gate"],
                                   request["branch"])

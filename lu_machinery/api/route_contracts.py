@@ -192,7 +192,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Host test-slot pool (#10662): slots in use, holders by task, the FIFO queue with positions, and wait times.",
         "This host's private test-slot pool directory: flock-live holder records and queue tickets "
         f"({_rel('common', 'test_slots.py')}).",
-        "Read live per request; flock decides liveness, so a crashed holder disappears at once. No cache.",
+        "Read live per request; flock decides liveness, so a crashed holder disappears at once. No cache. "
+        "`placement_servers` holds the other servers' counts, cached for 30 seconds.",
         ("operators", "dispatch", "agents"),
         f"Same data as `python -m {_mod('common', 'test_slots')} status --json`; dispatch admission reads the queue depth.",
         "low; read-only and path-free",
