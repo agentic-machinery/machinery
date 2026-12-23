@@ -18,14 +18,13 @@ import zipfile
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from lu_machinery.api.route_contracts import RouteContract
-from lu_machinery.ops import verify_pages, verify_run
+from lu_machinery.ops import page_browser, verify_pages, verify_run
 from lu_machinery.storage import topology
 from tests.helpers.wheel import install_release, release_wheel
 
@@ -616,9 +615,8 @@ def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None
             writer.sendall(f"DevTools listening on {url}\n".encode())
             deadline = time.monotonic() + 2
             if stream == "announcement":
-                adapter = object.__new__(verify_pages.ChromeCdpAdapter)
-                adapter._proc = SimpleNamespace(stderr=high)
-                assert adapter._read_devtools_url(deadline) == url
+                _output, match = page_browser._read_until(high, page_browser._ANNOUNCEMENT, deadline)
+                assert match is not None and match.group(1) == b"/devtools/browser/demo"
             else:
                 ws = object.__new__(verify_pages._LoopbackWebSocket)
                 ws._sock = high
@@ -708,7 +706,7 @@ _FAKE_BROWSER_SCRIPTS = {
     # handshake phase outlives its deadline (the hosted failure in #2734).
     "mute_handshake": (
         "import select, socket, sys\n"
-        "srv = socket.create_server(('127.0.0.1', 0))\n"
+        "srv = socket.create_server(('127.0.0.1', int(sys.argv[-1].split('=')[1])))\n"
         "port = srv.getsockname()[1]\n"
         "sys.stderr.write(f'\\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake\\n')\n"
         "sys.stderr.flush()\n"
@@ -718,7 +716,7 @@ _FAKE_BROWSER_SCRIPTS = {
     # Announces DevTools, then drops the WebSocket before the upgrade answer.
     "dropped_handshake": (
         "import select, socket, sys\n"
-        "srv = socket.create_server(('127.0.0.1', 0))\n"
+        "srv = socket.create_server(('127.0.0.1', int(sys.argv[-1].split('=')[1])))\n"
         "port = srv.getsockname()[1]\n"
         "sys.stderr.write(f'\\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake\\n')\n"
         "sys.stderr.flush()\n"
@@ -734,7 +732,7 @@ _FAKE_BROWSER_SCRIPTS = {
         "import base64, hashlib, select, socket, sys\n"
         "srv = socket.socket()\n"
         "srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)\n"
-        "srv.bind(('127.0.0.1', 0))\n"
+        "srv.bind(('127.0.0.1', int(sys.argv[-1].split('=')[1])))\n"
         "srv.listen(1)\n"
         "port = srv.getsockname()[1]\n"
         "sys.stderr.write(f'\\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake\\n')\n"
@@ -755,7 +753,7 @@ _FAKE_BROWSER_SCRIPTS = {
 
 def _fake_browser(tmp_path: Path, mode: str) -> Path:
     path = tmp_path / f"fake-browser-{mode}"
-    path.write_text(f"#!{sys.executable} -I\n{_FAKE_BROWSER_SCRIPTS[mode]}", encoding="utf-8")
+    path.write_text(f"#!{Path(sys.executable).resolve()} -I\n{_FAKE_BROWSER_SCRIPTS[mode]}", encoding="utf-8")
     path.chmod(0o755)
     return path
 
@@ -781,7 +779,7 @@ def test_pages_browser_startup_failures_are_typed_unobserved_and_never_pass(
 ) -> None:
     """Defect class: a browser that is slow, mute, dropped or absent at startup passes, crashes the run, or is reported as page-budget exhaustion."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
-    monkeypatch.setenv(verify_pages.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, mode)))
+    monkeypatch.setenv(page_browser.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, mode)))
     if mode == "mute_handshake":
         # Start the handshake clock only once the announcement arrived, so a slow
         # child interpreter cannot move the expiry into the announcement phase.
@@ -829,15 +827,15 @@ def test_pages_browser_startup_is_bounded_by_the_declared_total_budget_only(
 ) -> None:
     """Defect class: an undeclared startup constant shorter than the total budget fails slow but healthy browser startups."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
-    monkeypatch.setenv(verify_pages.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, "exits")))
+    monkeypatch.setenv(page_browser.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, "exits")))
     seen: list[float] = []
-    real_read = verify_pages.ChromeCdpAdapter._read_devtools_url
+    real_start = page_browser.HostBrowser.start
 
-    def recording_read(self: verify_pages.ChromeCdpAdapter, deadline: float) -> str:
+    def recording_start(self: page_browser.HostBrowser, deadline: float) -> str:
         seen.append(deadline - time.monotonic())
-        return real_read(self, deadline)
+        return real_start(self, deadline)
 
-    monkeypatch.setattr(verify_pages.ChromeCdpAdapter, "_read_devtools_url", recording_read)
+    monkeypatch.setattr(page_browser.HostBrowser, "start", recording_start)
     receipt = verify_run.run(
         ["pages"],
         base_url="http://127.0.0.1:8765",
@@ -854,8 +852,10 @@ def test_pages_devtools_write_to_a_browser_that_stopped_reading_ends_at_the_phas
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Defect class: a DevTools write blocks past the caller's page or total deadline when the browser stops reading."""
-    monkeypatch.setenv(verify_pages.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, "stalled_reader")))
-    with verify_pages.ChromeCdpAdapter(deadline=time.monotonic() + 60.0) as browser:
+    monkeypatch.setenv(page_browser.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, "stalled_reader")))
+    with verify_pages.ChromeCdpAdapter(
+        deadline=time.monotonic() + 60.0, base_url="http://127.0.0.1:8765"
+    ) as browser:
         started = time.monotonic()
         with pytest.raises(TimeoutError):
             # 4 MiB is several times what a stalled loopback reader absorbs.
@@ -886,7 +886,9 @@ def test_pages_devtools_loss_during_page_observation_is_typed_unobserved(
         ["pages"],
         base_url="http://127.0.0.1:8765",
         pages_manifest=_FIXTURES / "manifest.json",
-        pages_adapter_factory=lambda: _LostConnectionAdapter(deadline=time.monotonic() + 30.0),
+        pages_adapter_factory=lambda: _LostConnectionAdapter(
+            deadline=time.monotonic() + 30.0, base_url="http://127.0.0.1:8765"
+        ),
     )
     assert receipt["ok"] is False
     area = receipt["areas"][0]
@@ -1001,7 +1003,9 @@ def _run_scripted_page(devtools: _ChildTargetDevTools, monkeypatch: pytest.Monke
         base_url="http://127.0.0.1:8765",
         pages_specs=[spec],
         pages_budgets=budgets,
-        pages_adapter_factory=lambda: _ScriptedAdapter(deadline=time.monotonic() + 30.0, browser_bin="unused"),
+        pages_adapter_factory=lambda: _ScriptedAdapter(
+            deadline=time.monotonic() + 30.0, base_url="http://127.0.0.1:8765"
+        ),
     )
 
 
@@ -1308,8 +1312,8 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     subs_json = json.dumps(fixtures["/api/runtime/subscriptions"])
 
     class _ScriptedRefreshTimeoutAdapter(verify_pages.ChromeCdpAdapter):
-        def __init__(self, *, deadline: float, browser_bin: str | None = None) -> None:
-            super().__init__(deadline=deadline, browser_bin=browser_bin)
+        def __init__(self, *, deadline: float, base_url: str) -> None:
+            super().__init__(deadline=deadline, base_url=base_url)
             self._phase = "initial"
 
         def __enter__(self) -> _ScriptedRefreshTimeoutAdapter:
@@ -2004,7 +2008,7 @@ def test_pages_query_specific_refresh_wait_and_ready_selector_through_adapter() 
 
     class _ScriptedQueryRefreshAdapter(verify_pages.ChromeCdpAdapter):
         def __init__(self, *, emit_refreshed_dom: bool, delay_ready_turns: int = 1) -> None:
-            super().__init__(deadline=time.monotonic() + budgets.total_s)
+            super().__init__(deadline=time.monotonic() + budgets.total_s, base_url="http://127.0.0.1:8765")
             self._emit_refreshed_dom = emit_refreshed_dom
             self._delay_ready_turns = delay_ready_turns
             self._phase = "initial"

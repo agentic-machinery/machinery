@@ -1,0 +1,285 @@
+"""The page-check browser: Chrome with its own sandbox, in a namespace that reaches one loopback port (#3154).
+
+Chrome's sandbox needs a user namespace of its own. Below bubblewrap it cannot have one: AppArmor takes the
+capabilities from everything bubblewrap starts. So bubblewrap only holds the namespaces open, and Chrome joins
+them from outside, where its own profile lets it build its sandbox. ``--no-sandbox`` is never an option here.
+
+The namespace has a loopback interface and nothing else. Two relays (``page_relay``) cross it over Unix sockets
+in one exchange directory: the site under test goes in on its own port, DevTools comes out. The browser sees
+system files read-only and a private, empty home; it sees no user files, no checkout and no host environment.
+A step that cannot be set up raises ``PageBrowserError``. Nothing falls back to an unconfined browser.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import IO
+
+from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import machinery_path
+
+BROWSER_BIN_ENV = "LU_VERIFY_BROWSER_BIN"
+_SITE_SOCKET = "site.sock"
+_DEVTOOLS_SOCKET = "devtools.sock"
+_INSIDE = "/run/page"
+_HOME_INSIDE = "/run/browser-home"
+_RELAY_INSIDE = "/run/page-relay.py"
+_NAMESPACES = ("user", "net", "mnt", "pid", "ipc")
+_STOP_GRACE_S = 5.0
+_ANNOUNCEMENT = re.compile(rb"DevTools listening on ws://127\.0\.0\.1:\d+(/devtools/browser/\S+)")
+# Second layer only. The namespace is what keeps the browser on the site's port.
+_EGRESS_FLAGS = (
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1",
+    "--proxy-server=http://127.0.0.1:0",
+    "--proxy-bypass-list=127.0.0.1;localhost;[::1]",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+)
+
+
+class PageBrowserError(RuntimeError):
+    """The browser could not start: a closed ``reason_code`` and a detail without host paths."""
+
+    def __init__(self, reason_code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason_code, self.detail = reason_code, detail
+
+
+def _refused(detail: str) -> PageBrowserError:
+    return PageBrowserError("browser_sandbox_unavailable", detail)
+
+
+def _browser_binary() -> Path:
+    configured = os.environ.get(BROWSER_BIN_ENV, "").strip()
+    names = (configured,) if configured else ("google-chrome", "chromium", "chromium-browser", "/opt/google/chrome/chrome")
+    for name in names:
+        if found := shutil.which(name):
+            return Path(found).resolve()
+    raise PageBrowserError("browser_unavailable", "headless browser binary not found")
+
+
+def _system(name: str) -> Path:
+    from lu_machinery.review.isolation import ReviewIsolationError, _resolve_fixed_system_executable
+
+    try:
+        return _resolve_fixed_system_executable(name, reject_roots=())
+    except ReviewIsolationError:
+        raise _refused(f"{name} is not installed") from None
+
+
+def _read_until(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: float) -> tuple[bytes, re.Match[bytes] | None]:
+    """What the stream sent up to the first match. No match means it ended; ``TimeoutError`` means it did not."""
+    if stream is None:
+        raise _refused("the browser's output is not piped")
+    buffer = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        while (match := done.search(buffer)) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise TimeoutError
+            if not (chunk := os.read(stream.fileno(), 4096)):
+                break
+            buffer += chunk
+    return buffer, match
+
+
+def _drain(stream: IO[bytes] | None) -> None:
+    with contextlib.suppress(OSError, ValueError):
+        while stream is not None and stream.read(4096):
+            pass
+
+
+def _relay(routes: list[str], prefix: list[str], script: str, **options) -> subprocess.Popen[bytes]:
+    interpreter = str(Path(sys.executable).resolve())
+    return subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        [*prefix, interpreter, "-I", script, *routes], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True, **options)
+
+
+def _ports(relay: subprocess.Popen[bytes], deadline: float, detail: str) -> list[int | None]:
+    try:
+        line, match = _read_until(relay.stdout, re.compile(rb"\n"), deadline)
+    except TimeoutError:
+        raise PageBrowserError("browser_startup_timeout", f"{detail} in time") from None
+    if match is None:
+        raise _refused(detail)
+    ports: list[int | None] = json_depth.loads(line, max_depth=4)
+    return ports
+
+
+def _end(process: subprocess.Popen[bytes] | None, grace: float) -> None:
+    if process is None:
+        return
+    if process.stdin is not None:
+        with contextlib.suppress(OSError):
+            process.stdin.close()
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            stream.close()
+
+
+class HostBrowser:
+    """Chrome and its namespaces, on the side of the boundary that may create them."""
+
+    def __init__(self, exchange: Path, port: int) -> None:
+        self.exchange, self.port = exchange, port
+        self.devtools_port = 9222 if port != 9222 else 9223
+        self.holder: subprocess.Popen[bytes] | None = None
+        self.browser: subprocess.Popen[bytes] | None = None
+        self.init: int | None = None
+
+    def start(self, deadline: float) -> str:
+        """Start the browser and return its DevTools path once it answers there."""
+        try:
+            binary, nsenter = _browser_binary(), _system("nsenter")
+            pid = self._hold(binary, deadline)
+            return self._launch(binary, nsenter, pid, deadline)
+        except OSError as exc:
+            self.stop()
+            raise _refused(f"the browser namespaces failed: {type(exc).__name__}") from exc
+        except BaseException:
+            self.stop()
+            raise
+
+    def _hold(self, binary: Path, deadline: float) -> int:
+        """Start bubblewrap around the inner relay and return the pid of the namespaces' init."""
+        argv = [str(_system("bwrap")), "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+                "--unshare-uts", "--new-session", "--clearenv", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr"]
+        for name in ("bin", "sbin", "lib", "lib32", "lib64"):
+            if (path := Path("/", name)).is_symlink():
+                argv += ["--symlink", os.readlink(path), str(path)]
+            elif path.is_dir():
+                argv += ["--ro-bind", str(path), str(path)]
+        argv += ["--ro-bind-try", "/etc/fonts", "/etc/fonts", "--proc", "/proc", "--tmpfs", _HOME_INSIDE]
+        # Not ``--dev``: its devpts adds a second user namespace, and nobody outside can then join the others.
+        for name in ("null", "zero", "full", "random", "urandom"):
+            argv += ["--dev-bind", f"/dev/{name}", f"/dev/{name}"]
+        argv += ["--symlink", "/proc/self/fd", "/dev/fd"]
+        for path in (binary.parent, Path(sys.base_prefix).resolve()):
+            if not path.is_relative_to("/usr"):
+                argv += ["--ro-bind", str(path), str(path)]
+        argv += ["--ro-bind", str(machinery_path("ops/page_relay.py")), _RELAY_INSIDE,
+                 "--ro-bind", str(self.exchange), _INSIDE]
+        info_read, info_write = os.pipe()
+        with os.fdopen(info_read, "rb") as info, socket.socket(socket.AF_UNIX) as devtools:
+            try:
+                directory = os.open(self.exchange, os.O_RDONLY | os.O_DIRECTORY)
+                try:  # the descriptor path avoids the sockaddr_un length limit
+                    devtools.bind(f"/proc/self/fd/{directory}/{_DEVTOOLS_SOCKET}")
+                finally:
+                    os.close(directory)
+                devtools.listen(16)
+                site = f"unix:{_INSIDE}/{_SITE_SOCKET}"
+                self.holder = _relay(
+                    [f"tcp:127.0.0.1:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:127.0.0.1:{self.devtools_port}"],
+                    [*argv, "--info-fd", str(info_write), "--"], _RELAY_INSIDE,
+                    pass_fds=(info_write, devtools.fileno()), cwd="/")
+            finally:
+                os.close(info_write)
+            _ports(self.holder, deadline, "bubblewrap did not start the browser's namespace")
+            pid: int = json_depth.loads(info.read(), max_depth=4)["child-pid"]
+        self.init = os.pidfd_open(pid)
+        # Checked after the pidfd is open, so a reused number is refused.
+        if int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]) != self.holder.pid:
+            os.close(self.init)
+            self.init = None
+            raise _refused("the browser's namespace is not bubblewrap's child")
+        return pid
+
+    def _launch(self, binary: Path, nsenter: Path, pid: int, deadline: float) -> str:
+        joined: list[int] = []
+        try:
+            options = []
+            for name in _NAMESPACES:
+                joined.append(os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY))
+                if os.fstat(joined[-1]).st_ino == os.stat(f"/proc/self/ns/{name}").st_ino:
+                    raise _refused(f"the browser would share the host's {name} namespace")
+                options.append(f"--{ {'mnt': 'mount'}.get(name, name) }=/proc/self/fd/{joined[-1]}")
+            self.browser = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                [str(nsenter), *options, "--preserve-credentials", "--", str(binary),
+                 "--headless=new", "--disable-gpu", "--disable-dev-shm-usage",
+                 "--disable-background-networking", "--disable-component-update", "--disable-sync",
+                 "--no-first-run", "--no-default-browser-check", *_EGRESS_FLAGS,
+                 f"--user-data-dir={_HOME_INSIDE}/profile", f"--remote-debugging-port={self.devtools_port}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd="/",
+                env={"PATH": "/usr/bin:/bin", "HOME": _HOME_INSIDE, "TMPDIR": _HOME_INSIDE, "LANG": "C.UTF-8"},
+                pass_fds=joined, start_new_session=True)
+        finally:
+            for descriptor in joined:
+                os.close(descriptor)
+        try:
+            _output, match = _read_until(self.browser.stderr, _ANNOUNCEMENT, deadline)
+        except TimeoutError:
+            raise PageBrowserError(
+                "browser_startup_timeout", "total budget expired waiting for the browser DevTools announcement") from None
+        if match is None:
+            raise PageBrowserError("browser_unavailable", "sandboxed headless browser exited before exposing DevTools")
+        threading.Thread(target=_drain, args=(self.browser.stderr,), daemon=True).start()
+        return match.group(1).decode("ascii")
+
+    def stop(self) -> None:
+        """End every process in the namespace. Its init takes the browser with it."""
+        if self.init is not None:
+            with contextlib.suppress(OSError):
+                signal.pidfd_send_signal(self.init, signal.SIGKILL)
+            os.close(self.init)
+            self.init = None
+        _end(self.holder, _STOP_GRACE_S)
+        _end(self.browser, _STOP_GRACE_S)
+        self.holder = self.browser = None
+        with contextlib.suppress(OSError):
+            (self.exchange / _DEVTOOLS_SOCKET).unlink()
+
+
+class PageBrowser:
+    """A sandboxed browser for one loopback site, used from the process that checks the page."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self.site = f"tcp:{host}:{port}"
+        self.port = port
+        self._scratch: tempfile.TemporaryDirectory[str] | None = None
+        self._relay: subprocess.Popen[bytes] | None = None
+        self._host: HostBrowser | None = None
+
+    def start(self, deadline: float) -> str:
+        """Start the browser and return its DevTools WebSocket URL on this side's loopback."""
+        try:
+            self._scratch = tempfile.TemporaryDirectory(dir="/tmp", prefix="lu_vp_")
+            exchange = Path(self._scratch.name)
+            self._relay = _relay(
+                [f"unix:{exchange / _SITE_SOCKET}={self.site}", f"tcp:127.0.0.1:0=unix:{exchange / _DEVTOOLS_SOCKET}"],
+                [], str(machinery_path("ops/page_relay.py")))
+            port = _ports(self._relay, deadline, "the page relay did not start")[1]
+            self._host = HostBrowser(exchange, self.port)
+            return f"ws://127.0.0.1:{port}{self._host.start(deadline)}"
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        if self._host is not None:
+            self._host.stop()
+            self._host = None
+        _end(self._relay, _STOP_GRACE_S)
+        self._relay = None
+        if self._scratch is not None:
+            self._scratch.cleanup()
+            self._scratch = None
