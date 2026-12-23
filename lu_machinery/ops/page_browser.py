@@ -15,7 +15,6 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import select
 import selectors
 import shutil
 import signal
@@ -98,6 +97,12 @@ def _read_until(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: flo
                 break
             buffer += chunk
     return buffer, match
+
+
+def _ended(pidfd: int) -> bool:
+    with selectors.DefaultSelector() as selector:  # select() takes no descriptor above 1023
+        selector.register(pidfd, selectors.EVENT_READ)
+        return bool(selector.select(0))
 
 
 def _drain(stream: IO[bytes] | None) -> None:
@@ -226,7 +231,7 @@ class HostBrowser:
                     raise _refused(f"the browser would share the host's {name} namespace")
                 options.append(f"--{ {'mnt': 'mount'}.get(name, name) }=/proc/self/fd/{joined[-1]}")
             # A pidfd is readable once its process ends. This one still runs, so the number was its own at every open.
-            if self.init is None or select.select([self.init], [], [], 0)[0]:
+            if self.init is None or _ended(self.init):
                 raise _refused("the browser's namespace ended before the browser joined it")
             self.browser = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 [str(nsenter), *options, "--preserve-credentials", "--", str(binary),
@@ -252,15 +257,16 @@ class HostBrowser:
 
     def stop(self) -> None:
         """End every process in the namespace. Its init takes the browser with it."""
+        init, holder, browser = self.init, self.holder, self.browser
+        self.init = self.holder = self.browser = None
         with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
             steps.callback((self.exchange / _DEVTOOLS_SOCKET).unlink, missing_ok=True)
-            steps.callback(_end, self.browser, _STOP_GRACE_S)
-            steps.callback(_end, self.holder, _STOP_GRACE_S)
-            if self.init is not None:
-                steps.callback(os.close, self.init)
+            steps.callback(_end, browser, _STOP_GRACE_S)
+            steps.callback(_end, holder, _STOP_GRACE_S)
+            if init is not None:
+                steps.callback(os.close, init)
                 with contextlib.suppress(OSError):
-                    signal.pidfd_send_signal(self.init, signal.SIGKILL)
-        self.holder = self.browser = self.init = None
+                    signal.pidfd_send_signal(init, signal.SIGKILL)
 
 
 class PageBrowser:
@@ -284,15 +290,19 @@ class PageBrowser:
             port = _ports(self._relay, deadline, "the page relay did not start")[1]
             self._host = HostBrowser(exchange, self.port)
             return f"ws://{_LOOPBACK}:{port}{self._host.start(deadline)}"
+        except OSError as exc:
+            self.stop()
+            raise _refused(f"the browser could not be set up: {type(exc).__name__}") from exc
         except BaseException:
             self.stop()
             raise
 
     def stop(self) -> None:
-        with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
-            if self._scratch is not None:
-                steps.callback(self._scratch.cleanup)
-            steps.callback(_end, self._relay, _STOP_GRACE_S)
-            if self._host is not None:
-                steps.callback(self._host.stop)
+        host, relay, scratch = self._host, self._relay, self._scratch
         self._host = self._relay = self._scratch = None
+        with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
+            if scratch is not None:
+                steps.callback(scratch.cleanup)
+            steps.callback(_end, relay, _STOP_GRACE_S)
+            if host is not None:
+                steps.callback(host.stop)
