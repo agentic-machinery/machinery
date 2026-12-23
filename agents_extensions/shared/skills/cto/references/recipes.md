@@ -199,7 +199,7 @@ To give an open PR to a write task that already runs:
 It grants the task the PR's changed files, records the old and the new holder and prints the reviews of the head.
 It refuses while another task that may own the PR still runs, because nothing can stop a push already under way: wait
 for that task to end or cancel it, then run the move again. The same holds for an ended task whose processes are not
-proven stopped. A review still in the queue is refused at its start; the
+proven stopped. A move cut off halfway leaves the PR with you (`unfinished move to <task>`): run it again. A review still in the queue is refused at its start; the
 new owner orders it again. Tell the new owner through Fleet Comms.
 
 Read `pr_ownership status` before using custody:

@@ -2300,9 +2300,13 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         if held not in (expected, tip) and not published:
             raise refuse("remote_moved")
         if held != tip and not published:
-            # Work on top of a given pull request belongs to that one, even when its head has moved on since.
-            if set(ownership.inherited_heads(record)).intersection(run("rev-list", tip, "--not", start).split()):
+            # Work on top of a given pull request belongs to that one. Its head may have moved on since, and it may
+            # have merged with this tip in it: settlement then finds the same merge.
+            given_work = set(ownership.inherited_heads(record)).intersection(run("rev-list", tip, "--not", start).split())
+            published = bool(given_work) and merged_delivery(dict(record, head_sha=tip, commits_ahead=1)) is not None
+            if given_work and not published:
                 raise refuse("given_pr_differs")
+        if held != tip and not published:
             try:
                 _require_public_push(tree, remote, ref, tip)
             except _Kept:

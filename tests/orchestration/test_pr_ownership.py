@@ -943,14 +943,14 @@ def move_world(world, tmp_path, monkeypatch):
         return dict(pr)
 
     def grant(*args, dry_run=False):
-        if not dry_run:  # the ledger decides first: a refused move leaves no files behind
-            assert own.load(world)["handoffs"][KEY]["successor"] == args[0]
+        if not dry_run:  # no task owns the PR while its files are not granted yet
+            assert own.decision_custody(own.load(world)["handoffs"][KEY])
             world_.grants.append(args)
         return {"grant_id": "g1"}
 
     save()
     monkeypatch.setattr(worker, "_provider_alive", lambda record: False)
-    monkeypatch.setattr(store, "list_tasks", lambda *a, **k: records)
+    monkeypatch.setattr(store, "list_tasks", lambda *a, **k: list(records))
     monkeypatch.setattr(own, "_gh_pr", gh_pr)
     monkeypatch.setattr(GitHubAdapter, "pr_files", lambda self, repo, number: ["old.py", "new.py"])
     monkeypatch.setattr(store, "grant_paths", grant)
@@ -987,9 +987,10 @@ def test_one_move_gives_an_ended_holders_pr_to_a_running_task(move_world, monkey
 @pytest.mark.parametrize(("defect", "reason"), [
     ("holder", "waiter may still own this PR"), ("caller", "coordinator's order"), ("dead", "not live"),
     ("other-repo", "not a task of"), ("fork", "fork"), ("merged", "not open"), ("pushed", "changed while"),
-    ("rebased", "changed while"), ("stop-unproven", "waiter has ended, but its processes are not proven stopped"),
-    ("earlier-stop-unproven", "earlier has ended, but its processes are not proven stopped"),
-    ("trailer-stop-unproven", "split has ended, but its processes are not proven stopped"),
+    ("rebased", "changed while"), ("stop-unproven", "waiter worked on this PR and is not proven stopped"),
+    ("earlier-stop-unproven", "earlier worked on this PR and is not proven stopped"),
+    ("accepted-meanwhile", "one owner at a time: late may still own this PR"),
+    ("trailer-stop-unproven", "split worked on this PR and is not proven stopped"),
     ("keeper", "active keeper custody"), ("grant", "sealed"), ("unknown-task", "task not found"),
 ])
 def test_a_refused_move_leaves_the_owner_in_place(move_world, monkeypatch, capsys, defect, reason):
@@ -1020,9 +1021,22 @@ def test_a_refused_move_leaves_the_owner_in_place(move_world, monkeypatch, capsy
         monkeypatch.setattr(GitHubAdapter, "pr_files", lambda *_: move_world.pr.update(baseRefOid="b" * 40) or ["old.py"])
     elif defect == "stop-unproven":  # a cancel whose stop was never acknowledged keeps the peer's charge
         monkeypatch.setattr(worker, "_placement_released", lambda record: record["task_id"] != "waiter")
-    elif defect == "trailer-stop-unproven":  # it wrote the PR's head from another branch than its own
+    elif defect == "accepted-meanwhile":  # a worker dispatched on the branch accepts while the move reads the PR
+        def second_read(*_args, **_kwargs):
+            move_world.reads.append(1)
+            if len(move_world.reads) == 2:
+                late = {**holder, "task_id": "late", "status": "running"}
+                move_world.records.append(late)
+                with own.locked(move_world.path) as data:
+                    own.accept(data, repo=REPO, number=42, pr=move_world.pr, successor="late", records=[late], now=T0,
+                               predecessor=None, custody=False, rerun="unspent", repos=fleet_repos.load_fleet_repos())
+                before.update(own.load(move_world.path)["handoffs"])
+            return dict(move_world.pr)
+        monkeypatch.setattr(own, "_gh_pr", second_read)
+    elif defect == "trailer-stop-unproven":  # it wrote for the PR from another branch than its own
         move_world.records.append({**holder, "task_id": "split", "publish_branch": "claude/split"})
-        move_world.pr["commits"] = [{"oid": HEAD, "messageHeadline": "Fix", "messageBody": "X-Agent: claude/split"}]
+        move_world.pr["commits"] = [{"oid": "1" * 40, "messageHeadline": "Fix", "messageBody": "X-Agent: claude/split"},
+                                    {"oid": HEAD, "messageHeadline": "Merge branch 'main' into codex/x", "messageBody": ""}]
         monkeypatch.setattr(worker, "_placement_released", lambda record: record["task_id"] != "split")
     elif defect == "earlier-stop-unproven":  # it held the PR by a move, on a branch of its own
         move_world.records.append({**holder, "task_id": "earlier", "publish_branch": "claude/earlier"})
@@ -1061,6 +1075,8 @@ def test_a_move_cut_off_before_its_grant_is_completed_by_the_same_move(move_worl
 
     monkeypatch.setattr(store, "grant_paths", cut_off)
     assert own.main(MOVE) == 2 and move_world.grants == []
+    # Review and settlement ask the ledger: neither finds a task that owns the PR.
+    assert own.accepted_handoffs(move_world.path) == {}
     capsys.readouterr()
     monkeypatch.setattr(store, "grant_paths", grant)
     assert own.main(MOVE) == 0 and len(move_world.grants) == 1

@@ -776,8 +776,10 @@ def _head_commit(pr: Mapping[str, Any]) -> Mapping[str, Any] | None:
 def _head_task_ids(pr: Mapping[str, Any]) -> list[str]:
     """Task ids from well-formed ``X-Agent`` trailers on the PR head commit."""
     commit = _head_commit(pr)
-    if commit is None:
-        return []
+    return [] if commit is None else _commit_task_ids(commit)
+
+
+def _commit_task_ids(commit: Mapping[str, Any]) -> list[str]:
     parts = []
     for name in ("messageHeadline", "messageBody"):
         value = commit.get(name)
@@ -1372,7 +1374,7 @@ def _rerun_allowance(repo: str, number: int, head: str) -> str:
 
 def _past_holders(data: Mapping[str, Any], records: list[dict[str, Any]], repo: str, number: int,
                   pr: Mapping[str, Any]) -> set[str]:
-    """The tasks that held the PR: those the ledger ever accepted for it, the writer its head commit names and the
+    """The tasks that held the PR: those the ledger ever accepted for it, the writers its commits name and the
     writers dispatched on its branch.
 
     A decision owner is a person or a seat, not a holder. A task that hands over to the keeper is one of these.
@@ -1381,7 +1383,10 @@ def _past_holders(data: Mapping[str, Any], records: list[dict[str, Any]], repo: 
     return {
         entry["successor"] for entry in data["history"]
         if entry["event"] == "accepted" and entry.get("pr") == key and not decision_custody(entry)
-    } | set(_head_task_ids(pr)) | {
+    } | {
+        # Every commit, not the head alone: GitHub's branch update puts an unsigned merge on top.
+        task_id for commit in pr.get("commits") or [] for task_id in _commit_task_ids(commit)
+    } | {
         record["task_id"] for record in records
         if record.get("mode") != "read-only" and same_repository(record.get("repository"), repo)
         and pr.get("headRefName") in (record.get("publish_branch"), record.get("worktree_branch"))
@@ -2409,26 +2414,33 @@ def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
     store.read(to)  # an unknown task never creates a lock file
     # The task's lock keeps it out of settlement until it owns the PR. The relay takes the two locks in this order too.
     with store.task_state_lock(store.record_path(to)):
-        records = store.list_tasks(strict=True)
-        target = next((record for record in records if record.get("task_id") == to), None)
-        if target is None or not same_repository(target.get("repository"), repo):
-            raise OwnershipError(f"{to} is not a task of {repo}")
         again = _gh_pr(repo, number, fields=fields)
         if any(again.get(name) != pr.get(name) for name in ("state", "headRefOid", "headRefName", "baseRefName", "baseRefOid")):
             raise OwnershipError("the PR changed while it was read; run the move again")
-        grant = partial(store.grant_paths, to, target["run_nonce"], files, reason, f"move of {pr_key(repo, number)}",
-                        {"number": number, "branch": pr["headRefName"], "head": pr["headRefOid"]})
-        grant(dry_run=True)  # a target that cannot take the files gets no PR
         with locked(state_path()) as data:
+            records = store.list_tasks(strict=True)  # under the lock, so whoever the ledger names is among them
+            target = next((record for record in records if record.get("task_id") == to), None)
+            if target is None or not same_repository(target.get("repository"), repo):
+                raise OwnershipError(f"{to} is not a task of {repo}")
+            moved, now = copy.deepcopy(data), datetime.now(UTC)
+            handoff = accept(moved, repo=repo, number=number, pr=pr, successor=to, records=records, predecessor=None,
+                             custody=False, now=now, rerun=rerun, repos=repos, order=reason)
             holders = _past_holders(data, records, repo, number, pr) - {to}
-            handoff = accept(data, repo=repo, number=number, pr=pr, successor=to, records=records, predecessor=None,
-                             custody=False, now=datetime.now(UTC), rerun=rerun, repos=repos, order=reason)
             for past in records:
                 # An ended record is no proof that a process or a peer stopped: a lost stop leaves both open.
                 if past.get("task_id") in holders and worker._terminal_child_unsettled_state(past) is not None:
-                    raise OwnershipError(f"{past['task_id']} has ended, but its processes are not proven stopped")
-        # The ledger decides first: a run stopped here owns the PR without its files, and the same move completes it.
-        grant_id = grant()["grant_id"]
+                    raise OwnershipError(f"{past['task_id']} worked on this PR and is not proven stopped")
+            grant = partial(store.grant_paths, to, target["run_nonce"], files, reason, f"move of {pr_key(repo, number)}",
+                            {"number": number, "branch": pr["headRefName"], "head": pr["headRefOid"]})
+            grant(dry_run=True)  # a target that cannot take the files gets no PR
+            # No task owns the PR until the grant is durable: a move cut off here leaves it with the coordinator, and
+            # the same command completes it.
+            _put_decision_custody(data, repo=repo, number=number, head=pr["headRefOid"], reason=f"unfinished move to {to}",
+                                  decision_owner=CTO_INBOX, now=now, rerun=rerun)
+            _save(state_path(), data)
+            grant_id = grant()["grant_id"]
+            data.clear()
+            data.update(moved)
     reviews = [
         {name: row.get(name) for name in ("task_id", "run_nonce", "status")} for row in records
         if row.get("pr") == number and row.get("pinned_head") == pr["headRefOid"]

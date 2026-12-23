@@ -2160,7 +2160,7 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "opsec_refused", "artifact_directory_refused", "report_missing",
                                   "merged_then_new_main", "unmerged_on_new_main", "merged_then_start",
                                   "advanced_scratch_lost", "moved_pr", "moved_pr_outside", "moved_pr_merged",
-                                  "moved_pr_unchanged", "moved_pr_differs"])
+                                  "moved_pr_unchanged", "moved_pr_differs", "moved_pr_updated"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
@@ -2178,7 +2178,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                       "advanced_wrong_head", "advanced_wrong_base", "advanced_missing_pr", "advanced_lookup_error",
                       "advanced_stale_pr", "advanced_wrong_merge", "advanced_live_merge",
                       "stacked_retargeted", "fast_forward_outside", "merged_then_new_main", "unmerged_on_new_main",
-                      "merged_then_start", "moved_pr_merged"}
+                      "merged_then_start", "moved_pr_merged", "moved_pr_updated"}
     identity = ("-c", "user.name=Other", "-c", "user.email=other@example.invalid")
     # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
     # this test reads no host binding and restores whatever the process had.
@@ -2304,7 +2304,9 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
             if merged:  # GitHub keeps the PR head even when closeout deletes the branch.
                 tip = published[0][1]
-                parents = [] if case in {"worker_merged", "advanced_squash", "stacked_retargeted", "merged_then_new_main",
+                if case == "moved_pr_updated":  # GitHub updates the branch after the push; that head merges
+                    tip = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", tip, "-m", "Update branch")
+                parents = [] if case in {"moved_pr_updated", "worker_merged", "advanced_squash", "stacked_retargeted", "merged_then_new_main",
                                          "unmerged_on_new_main"} else ["-p", tip]
                 commit = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", *parents, "-m", "Land")
                 run_git(remote, "update-ref", "refs/heads/main", tip if case == "fast_forward_outside" else commit)
@@ -2330,7 +2332,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         slug = "agentic-machinery/machinery"
         monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, record["worktree_base_ref"].split("/", 1)[1]))
         # A move writes the ledger's acceptance together with the grant.
-        monkeypatch.setattr(git, "_accepted_prs", lambda *_: [8] if case == "moved_pr_merged" else [])
+        monkeypatch.setattr(git, "_accepted_prs", lambda *_: [8] if case in {"moved_pr_merged", "moved_pr_updated"} else [])
 
         def github(*args, missing_commit=False):  # the branch's own pull requests, every state
             (branch, tip), = published
@@ -2343,6 +2345,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                                        mergedAt=None, mergeCommit=None, isCrossRepository=False))
             base = "other" if case == "advanced_wrong_base" else "main"
             head = start if case == "advanced_wrong_head" else tip
+            if case == "moved_pr_updated":
+                head = run_git(remote, "rev-parse", "refs/pull/8/head")
             commit = "f" * 40 if case == "advanced_wrong_merge" else run_git(remote, "rev-parse", "main")
             when = "2001-01-01T00:00:00Z" if case == "advanced_stale_pr" else store.read(TASK)["started_at"]
             if missing_commit:
@@ -2354,6 +2358,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 return json.dumps(dict(state="MERGED", baseRefName=base, headRefOid=head, headRefName=branch,
                                        mergedAt=when, mergeCommit={"oid": commit}, isCrossRepository=False))
             assert args[-1].startswith(f"repos/{slug}/pulls?") and "state=all" in args[-1] and not missing_commit
+            if case == "moved_pr_updated" and "moved" not in args[-1]:
+                return "[[]]"  # the dispatch branch has no pull request
             side, fork = {"repo": {"full_name": slug}}, {"repo": {"full_name": "someone/machinery"}}
             return json.dumps([[{"number": 7, "head": {"ref": branch, "sha": tip, **fork}, "base": side},
                                 {"number": 8, "head": {"ref": branch, "sha": head, **side}, "base": {"ref": base, **side},
@@ -2453,12 +2459,13 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert run_git(remote, "log", "-1", "--format=%P %s", attempted["tip"]) == f"{start} Placed change"
         return
     if case in {"worker_pushed", "takeover_pushed", "worker_merged", "advanced_live", "advanced_squash", "advanced_merge",
-                "advanced_live_merge", "stacked_live", "stacked_retargeted", "moved_pr", "moved_pr_merged"}:
+                "advanced_live_merge", "stacked_live", "stacked_retargeted", "moved_pr", "moved_pr_merged",
+                "moved_pr_updated"}:
         assert (record["status"], record["error"]) == ("done", None), record.get("placement_landing_refusal")
         assert not gated and not pushes
         (branch, tip), = published
         assert record["placement_landed_commit"] == record["head_sha"] == tip
-        if case in {"advanced_live", "advanced_merge", "moved_pr", "moved_pr_merged"}:
+        if case in {"advanced_live", "advanced_merge", "moved_pr", "moved_pr_merged", "moved_pr_updated"}:
             assert record["change_audit"]["actual"]["files"] == ["placed.txt"]
             assert not record["change_audit"]["unreported"]
         assert record["result_sha256"] == store.digest(Path(record["result_file"]).read_bytes())
