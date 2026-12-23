@@ -1069,7 +1069,7 @@ def test_artifacts_belong_only_to_the_verified_commit(world: World, case: str, m
     assert not world.fleet.messages
 
 
-@pytest.mark.parametrize("case", ["digest", "disk", "escape", "unanswered"])
+@pytest.mark.parametrize("case", ["digest", "disk", "escape", "negative", "hash", "unanswered"])
 def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#3362): the server deletes the only copy although main has none, or has other bytes. A definite
     failure is recorded as ``kept``; an unanswered call records nothing, so the next pass copies the files."""
@@ -1077,6 +1077,10 @@ def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, mo
 
     world.provider.files.update({pl.ARTIFACT_MANIFEST: _manifest("../out" if case == "escape" else "handoff.md"),
                                  "artifact-0": b"other" if case == "digest" else b"proof"})
+    if case in {"negative", "hash"}:  # a negative size would cancel another file's size out of the import budget
+        rows = json.loads(_manifest("handoff.md", "other"))
+        rows[1].update({"size": -5} if case == "negative" else {"sha256": "no digest"})
+        world.provider.files.update({pl.ARTIFACT_MANIFEST: json.dumps(rows).encode(), "artifact-1": b"proof"})
     child = world.run.start(1, "inputs")
     assert child is not None and world.run.cancel("client-1") == "cancel_marked"  # over, and nothing was imported
     with monkeypatch.context() as fault:
@@ -1092,7 +1096,7 @@ def test_a_failed_artifact_copy_never_counts_as_done(world: World, case: str, mo
     if case == "unanswered":
         assert outcome["state"] == "promoted" and copied.read_bytes() == b"proof"
     else:
-        reason = {"digest": "digest_mismatch", "disk": "import_disk_floor", "escape": "artifacts_invalid"}[case]
+        reason = {"digest": "digest_mismatch", "disk": "import_disk_floor"}.get(case, "artifacts_invalid")
         assert (outcome["state"], outcome["error"]) == ("kept", f"placement_import_refused:{reason}")
         assert not copied.exists() and not (world.state / "out").exists()
     assert world.run.collect_artifacts() == outcome == world.record()["artifacts"]  # decided once

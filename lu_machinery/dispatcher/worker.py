@@ -345,6 +345,9 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 return record  # An observer without a peer binding cannot prove it is quiet.
             if placed_run is not None:
                 placed_run.recover_after_supervisor_death()
+                # As in ``_supervise``: the files first, then the record that says the run is over.
+                with contextlib.suppress(Exception):
+                    _collect_placed_artifacts(placed_run)
                 recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):

@@ -166,7 +166,8 @@ links) and the import budget (512 MiB). A tree outside them is `kept`, never cut
 `trash/<run>` directory. Nothing else deletes it.
 
 A peer that does not answer keeps the run and its charge, and the next dispatch or
-settlement that reaches the peer copies the files.
+settlement that reaches the peer copies the files. The task record was then written before the
+copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
 
 ## Fleet Comms from a peer
 

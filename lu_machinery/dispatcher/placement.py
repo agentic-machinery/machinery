@@ -682,7 +682,8 @@ def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) ->
     for index, row in enumerate(manifest):
         blob = files.get(f"artifact-{index}")
         if (not blob or not isinstance(row, dict) or not _safe_relative(path := row.get("path"))
-                or type(row.get("size")) is not int
+                or type(row.get("size")) is not int or row["size"] < 0
+                or not isinstance(row.get("sha256"), str) or not _SHA256.fullmatch(row["sha256"])
                 or row != {"path": path, "size": blob["size"], "sha256": blob["sha256"]}):
             raise PlacementImportRefused("artifacts_invalid")
         paths.append(path)

@@ -1050,6 +1050,27 @@ def test_a_stopped_run_still_serves_its_artifacts_and_a_retained_run_stays_on_di
     assert peer.call("release", h=H)[0] == {"ok": True} and not kept.exists()
 
 
+def test_a_power_loss_never_turns_artifact_files_into_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3362): the peer lost blobs it had not synced and answers ``not_listed``, so main records that
+    there was no file and releases the run directory that still holds the worker's own copy."""
+    host = _bare_host(tmp_path / "peer", monkeypatch)
+    host.prepare(H, TASK, NONCE, _BARE_SPEC)
+    disk = Disk()
+    monkeypatch.setattr(os, "fsync", disk.fsync)
+    launch = host.launch_dir(H, 1)
+    source = launch / "out" / ".task" / f"{TASK}.artifacts"
+    source.mkdir(parents=True)
+    (source / "handoff.md").write_bytes(b"resume here")
+    manifest = host.get(H, 1, pl.ARTIFACT_MANIFEST, 0, 1 << 20)[1]
+    exported = launch / "artifacts"
+    assert disk.durable_size(launch, exported / pl.ARTIFACT_MANIFEST) == len(manifest)
+    assert disk.durable_size(launch, exported / "artifact-0") == len(b"resume here")
+
+    (launch / "seal").write_text(json.dumps({"files": {pl.ARTIFACT_MANIFEST: {}}}))  # sealed, and its blob is gone
+    with pytest.raises(hs.Refusal, match="sealed_file_missing"):
+        host.get(H, 1, pl.ARTIFACT_MANIFEST, 0, 1 << 20)
+
+
 class Killed(BaseException):
     """The serving process died here: no handler of the code under test runs."""
 

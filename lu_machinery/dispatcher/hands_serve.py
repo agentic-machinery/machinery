@@ -809,7 +809,10 @@ class Host:
                 seal = _read_doc(seal_path) if _synced(seal_path) else None
                 files = seal.get("files") if seal is not None else None
                 if isinstance(files, dict) and name in files:
-                    fd = _open_regular(launch / "out", name)
+                    try:
+                        fd = _open_regular(launch / "out", name)
+                    except Refusal:  # a power loss can take a sealed file: never "this launch has no such file"
+                        raise Refusal("sealed_file_missing") from None
                 elif name.startswith("artifact-"):
                     fd = _open_regular(self._exported_artifacts(h, launch), name)
                 else:
@@ -835,6 +838,13 @@ class Host:
                 staged.mkdir(mode=0o700)
                 if os.path.lexists(source):
                     placement.export_artifacts(source, staged)
+                for name in os.listdir(staged):  # durable before the name is: a missing manifest means "no file"
+                    fd = os.open(staged / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                placement_base._fsync_dir(staged)
                 os.rename(staged, exported)
                 placement_base._fsync_dir(launch)
             except placement_base.PlacementError as exc:

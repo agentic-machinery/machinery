@@ -1641,8 +1641,7 @@ def test_a_placed_write_runs_artifacts_reach_main_however_it_ends(world, local_o
     peer_state = world.hands.peer.root
     summary = worker._open_placed_run(store.record_path(TASK), record).read()["artifacts"]
     assert world.index.count(PEER) == 0 and not world.hands.peer.run_dir(h).exists()
-    if ending != "supervisor_killed":  # copied before the terminal record, so its reader finds the files
-        assert record["placement"]["artifacts"] == summary
+    assert record["placement"]["artifacts"] == summary  # copied before the terminal record: its reader finds the files
     root = world.tasks / f"{TASK}.artifacts"
     if ending == "copy_failed":
         assert (summary["state"], summary["error"]) == ("kept", "placement_import_refused:get_placement_artifacts_invalid")
