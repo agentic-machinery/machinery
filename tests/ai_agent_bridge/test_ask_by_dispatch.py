@@ -22,17 +22,21 @@ DISPATCH_SEATS = {"codex": "gpt-6.2-sol", "agy": "gemini-4-neon-high"}
 
 @pytest.fixture
 def dispatcher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
-    """A dispatcher that records its starts, refuses a used id and answers; ACP must stay untouched."""
-    seen = SimpleNamespace(starts=[], prompts=[], waits=[], refusal=None, status="done")
+    """A dispatcher that records its starts, refuses a used id and answers; ACP must stay untouched.
+
+    Like the real one, its record names the answer file from the start, whether or not the run wrote it.
+    """
+    seen = SimpleNamespace(starts=[], prompts=[], waits=[], refusal=None, status="done", code=0, answer="four\n")
     answer = tmp_path / "answer.md"
-    answer.write_text("four\n", encoding="utf-8")
 
     def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         verb = command[4]
         if verb == "wait":
             seen.waits.append(command[5])
-            state = {"status": seen.status, "result_file": str(answer) if seen.status == "done" else None}
-            return subprocess.CompletedProcess(command, 0 if seen.status == "done" else 1, stdout=json.dumps(state))
+            if seen.answer is not None:
+                answer.write_text(seen.answer, encoding="utf-8")
+            state = {"status": seen.status, "result_file": str(answer)}
+            return subprocess.CompletedProcess(command, seen.code, stdout=json.dumps(state))
         assert verb == "dispatch"
         args = build_parser().parse_args(command[4:])
         if seen.refusal:
@@ -101,17 +105,26 @@ def test_same_question_joins_its_first_run_and_another_question_starts_its_own(
 
 
 @pytest.mark.parametrize(
-    ("refusal", "status", "reason"),
-    [("dispatcher: host is full", "done", "host is full"), (None, "failed", "ended as failed")],
-    ids=["not-started", "run-failed"],
+    ("run", "reason"),
+    [
+        ({"refusal": "dispatcher: host is full"}, "ended as not_started: .*host is full"),
+        ({"status": "failed", "code": 1, "answer": None}, "ended as failed"),
+        ({"status": "failed", "code": 1, "answer": "half an ans"}, "ended as failed"),
+        ({"status": "running", "code": 124, "answer": None}, "ended as running: it still runs"),
+        ({"answer": None}, "ended as no_answer: its answer cannot be read"),
+        ({"answer": " \n"}, "ended as no_answer"),
+    ],
+    ids=["not-started", "failed", "failed-with-partial-text", "still-running", "answer-file-missing", "answer-empty"],
 )
-def test_ask_without_an_answer_exits_with_the_reason(
-    refusal: str | None, status: str, reason: str, dispatcher: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+def test_ask_without_an_answer_exits_with_the_reason_and_prints_nothing(
+    run: dict[str, object], reason: str, dispatcher: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Fails when a refused or failed dispatch looks like an answered question."""
-    dispatcher.refusal, dispatcher.status = refusal, status
+    """Fails when a dispatch without a complete answer looks answered, crashes, or its partial text is printed."""
+    vars(dispatcher).update(run)
     with pytest.raises(SystemExit, match=reason):
         _ask(monkeypatch, "codex")
+    assert capsys.readouterr().out == ""
 
 
 def test_ask_cursor_is_refused_with_the_commands_that_work(

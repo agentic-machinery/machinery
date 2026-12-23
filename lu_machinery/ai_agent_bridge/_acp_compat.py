@@ -687,16 +687,17 @@ def _ask_by_dispatch(target: AdmittedTarget, prompt: str, *, task_id: str, effor
     try:
         state = run_ask_question_dispatch(target, prompt, task_id=dispatch_id, effort=effort, timeout=timeout)
     except RuntimeError as exc:
-        state = {"ok": False, "status": "not_started", "stderr_excerpt": str(exc)}
+        state = {"ok": False, "status": "not_started", "error": str(exc)}
     status = str(state.get("status") or "unknown")
     ok = bool(state["ok"])
+    reason = f"dispatch {dispatch_id} ended as {status}" + (f": {state['error']}" if state.get("error") else "")
     return Result(
         ok=ok,
         agent=seat,
         model=str(state.get("model") or target.model or "unknown"),
         mode="read-only",
         response=str(state.get("response") or ""),
-        stderr_excerpt=None if ok else str(state.get("stderr_excerpt") or f"dispatch {dispatch_id} ended as {status}"),
+        stderr_excerpt=None if ok else reason,
         duration_s=float(state.get("duration_s") or 0.0),
         session_id=None,
         rate_limited=status == "rate_limited",

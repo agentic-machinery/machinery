@@ -493,11 +493,20 @@ def run_ask_question_dispatch(
         state = _dispatch_state(waited)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"dispatch {task_id} gave no readable end state: {(waited.stderr or '').strip()}") from exc
-    result_file = state.get("result_file")
-    state["response"] = Path(result_file).read_text(encoding="utf-8") if result_file else ""
     state["model"] = state.get("model") or model
-    state["ok"] = state.get("status") == "done" and waited.returncode == 0
-    return cast("dict[str, Any]", state)
+    state["response"] = ""
+    # The record names its answer file from the start, so only a finished run has one to read.
+    if state.get("status") == "done" and waited.returncode == 0:
+        try:
+            state["response"] = Path(str(state.get("result_file"))).read_text(encoding="utf-8")
+        except OSError as exc:
+            state["error"] = f"its answer cannot be read ({type(exc).__name__})"
+        if not state["response"].strip():
+            state["status"], state["response"] = "no_answer", ""
+    elif waited.returncode == 124:  # the wait ran out of time, not the run
+        state["error"] = "it still runs; the same question under the same --task-id gets its answer"
+    state["ok"] = bool(state["response"])
+    return state
 
 
 def run_ask_review_dispatch(
