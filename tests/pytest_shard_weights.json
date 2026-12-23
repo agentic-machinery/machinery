@@ -610,7 +610,6 @@
   "tests/orchestration/test_run_scheduled_backup.py": 5.524,
   "tests/orchestration/test_safe_git_context.py": 2.403,
   "tests/orchestration/test_scheduled_worktree_cleanup.py": 38.522,
-  "tests/orchestration/test_session_markers.py": 0.062,
   "tests/orchestration/test_settle_public_causes.py": 0.461,
   "tests/orchestration/test_stale_task_records.py": 11.424,
   "tests/orchestration/test_stalled_work.py": 3.367,
