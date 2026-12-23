@@ -16,11 +16,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime import codex_accounts
+from lu_machinery.common.task_scratch import TaskScratchError
 from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, queue, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
@@ -1635,7 +1637,8 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "advanced_unregistered", "advanced_wrong_merge", "advanced_live_merge",
                                   "stacked_unpublished", "stacked_live", "stacked_retargeted", "fast_forward_outside",
                                   "opsec_refused", "artifact_directory_refused", "report_missing",
-                                  "merged_then_new_main", "unmerged_on_new_main", "merged_then_start"])
+                                  "merged_then_new_main", "unmerged_on_new_main", "merged_then_start",
+                                  "advanced_scratch_lost"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
@@ -1729,6 +1732,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 run_git(cwd, *identity, "commit", "-qm", "Merge upstream")
             else:
                 run_git(cwd, "merge", "--ff-only", "main")
+            if case == "advanced_scratch_lost":  # nothing was pushed: the refusal stays typed, never unknown
+                monkeypatch.setattr(git, "remote_default", Mock(side_effect=TaskScratchError("no scratch")))
             if case == "advanced_missing_main":
                 run_git(remote, "update-ref", "-d", "refs/heads/main")
             if case == "advanced_wrong_default":

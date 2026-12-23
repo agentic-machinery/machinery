@@ -3312,7 +3312,7 @@ def _merged_and_moved_on(record: dict, tree: Path, bundle: Path) -> bool:
         git._verification_git(tree, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote, upstream,
                               credential_remote=remote, timeout=git.VERIFICATION_FETCH_TIMEOUT)
         git._verification_git(tree, "merge-base", "--is-ancestor", tip, upstream)
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+    except (OSError, ValueError, IndexError, TaskScratchError, subprocess.SubprocessError):
         return False  # own commits, or no proof that there are none: the refusal stands
     return _merged_without_commits(record)
 
@@ -3648,8 +3648,9 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     if "orchestrator" not in record and spec.mode == "workspace-write":
         if run.imported_output(n, placement.COMMITS_BLOB) is None:
             # Only a peer still at its start head has nothing unpublished: a bundle can also be missing by failure.
-            peer = run.read()["launches"][str(n)].get("change_capture") or {}
-            if (head := peer.get("head")) and head == record.get("worktree_start_sha") and _merged_without_commits(record):
+            peer = run.read()["launches"][str(n)].get("change_capture")
+            head = peer.get("head") if isinstance(peer, dict) else None
+            if head and head == record.get("worktree_start_sha") and _merged_without_commits(record):
                 run.commit(spec.final_file, response=text.encode())
                 return
             run.abandon("no_deliverable", "placement_commits_missing")
