@@ -63,7 +63,8 @@ Main verifies the open PR, its repository, publish branch and exact head,
 then checks the successor and competing owners against its live task records
 and writes the shared handoff. A refusal stops the takeover. After a coordinator's
 `pr_ownership move` on main, the task it names may accept, push and review that PR
-although its dispatch named another branch. Coordinator and
+although its dispatch named another branch. A dispatch with `--pr-scope` allows the
+same for each PR it names, without a move. Coordinator and
 queue custody do not use this relay. A read-only review can still name its
 branch and PR.
 

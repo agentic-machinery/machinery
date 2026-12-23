@@ -917,6 +917,7 @@ def _login_bin_path() -> Iterator[None]:
 def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str, *,
                       local_brief: tuple[str, str] | None = None) -> int:
     from lu_machinery.dispatcher import store
+    from lu_machinery.dispatcher.ownership import in_pr_scope
     from lu_machinery.orchestration import pr_ownership
     from lu_machinery.orchestration.fleet_repos import (
         FleetRepoError,
@@ -991,7 +992,7 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if branch == recorded and not held and record.get("pr") not in (None, number):
         raise Refused("relay_review_pr_mismatch")
     if verb == "pr-accept":
-        allowed = held or branch == recorded
+        allowed = held or branch == recorded or in_pr_scope(record, number)
     elif owner:
         allowed = held or (own and verb == "review-wait")  # a run may always read the review it ordered
     elif own:

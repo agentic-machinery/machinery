@@ -944,7 +944,7 @@ def move_world(world, tmp_path, monkeypatch):
 
     def grant(*args, dry_run=False):
         if not dry_run:  # no task owns the PR while its files are not granted yet
-            assert own.decision_custody(own.load(world)["handoffs"][KEY])
+            assert own.accepted_handoffs(world) == {} and own.load(world)["handoffs"][KEY]
             world_.grants.append(args)
         return {"grant_id": "g1"}
 
@@ -1062,10 +1062,23 @@ def test_a_refused_move_leaves_the_owner_in_place(move_world, monkeypatch, capsy
     assert own.load(move_world.path)["handoffs"] == before and move_world.grants == []
 
 
-def test_a_move_cut_off_before_its_grant_is_completed_by_the_same_move(move_world, monkeypatch, capsys):
-    """Defect class: files without the PR, or a PR whose half-made move can never be finished."""
+@pytest.mark.parametrize("repair", [False, True])
+def test_a_move_cut_off_before_its_grant_is_completed_by_the_same_move(move_world, monkeypatch, capsys, repair):
+    """Defect class: files without the PR, a PR whose half-made move can never be finished, or a keeper's repair
+    custody that ends without its release."""
     from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import fleet_repos
 
+    if repair:
+        holder, taker, _ = move_world.records
+        holder["status"], taker["initiator"] = "running", own.CTO_INBOX
+        with own.locked(move_world.path) as data:
+            own.transfer_to_keeper(data, repo=REPO, number=42, pr=move_world.pr, worker_task="waiter",
+                                   worker_nonce=holder["run_nonce"], records=move_world.records, now=T0, rerun="unspent",
+                                   repos=fleet_repos.load_fleet_repos(), trivial=True)
+            own.mark_keeper_repair(data, repo=REPO, number=42, reason="CI-red", now=T0, head=HEAD, run_ids=[555])
+        holder["status"] = "done"
+        move_world.save()
     grant = store.grant_paths
 
     def cut_off(*args, dry_run=False):
@@ -1077,9 +1090,12 @@ def test_a_move_cut_off_before_its_grant_is_completed_by_the_same_move(move_worl
     assert own.main(MOVE) == 2 and move_world.grants == []
     # Review and settlement ask the ledger: neither finds a task that owns the PR.
     assert own.accepted_handoffs(move_world.path) == {}
+    assert own.keeper_custody(own.load(move_world.path)["handoffs"][KEY]) is repair
     capsys.readouterr()
     monkeypatch.setattr(store, "grant_paths", grant)
     assert own.main(MOVE) == 0 and len(move_world.grants) == 1
+    released = [entry for entry in own.load(move_world.path)["history"] if entry["event"] == "repair_custody_released"]
+    assert len(released) == repair
     assert json.loads(capsys.readouterr().out)["moved_from"] == ["waiter"]
 
 

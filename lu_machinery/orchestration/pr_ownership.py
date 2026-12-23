@@ -156,7 +156,8 @@ class PublishBranchRequired(OwnershipError):
 
     def __init__(self, head: str) -> None:
         self.head = head
-        super().__init__("publish_branch is not the PR head branch; re-dispatch with --branch " + head)
+        super().__init__("publish_branch is not the PR head branch and the PR is outside the task's --pr-scope; "
+                         "ask the coordinator for pr_ownership move, or re-dispatch with --branch " + head)
 
 
 def state_path() -> Path:
@@ -196,6 +197,13 @@ def _single_line(value: object) -> TypeGuard[str]:
         and value == value.strip()
         and all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
     )
+
+
+def _in_scope(record: Mapping[str, Any] | None, repo: str, number: int) -> bool:
+    """Whether the task's dispatch put this PR in its scope (``--pr-scope``)."""
+    from lu_machinery.dispatcher.ownership import in_pr_scope
+
+    return record is not None and in_pr_scope(record, number) and same_repository(record.get("repository"), repo)
 
 
 def _require_publish_branch(record: Mapping[str, Any] | None, pr: Mapping[str, Any]) -> None:
@@ -1430,7 +1438,8 @@ def accept(
     task_id = os.environ.get(TASK_ENV)
     key = pr_key(repo, number)
     previous = data["handoffs"].get(key)
-    if task_id and not order and not (previous and previous["successor"] == task_id):
+    if (task_id and not order and not (previous and previous["successor"] == task_id)
+            and not _in_scope(by_id.get(task_id), repo, number)):
         _require_publish_branch(by_id.get(task_id), pr)
     if predecessor and not custody:
         raise OwnershipError("--from names a live predecessor and needs --custody")
@@ -2380,9 +2389,17 @@ def accept_task_pr(
     predecessor: str | None = None, custody: bool = False,
 ) -> dict[str, Any]:
     """Apply the same live-owner check and ledger update for local and relayed task acceptances."""
-    from lu_machinery.dispatcher import store
+    from lu_machinery.dispatcher import ownership, store
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
+    task = store.read(successor, missing_ok=True)
+    if (task is not None and not custody and not predecessor and _in_scope(task, repo, number)
+            and number not in [given["number"] for given in ownership.given_prs(task)]):
+        try:
+            receipt, _ = _give_pr(repo, number, successor, head=pr["headRefOid"])
+        except ValueError as exc:
+            raise OwnershipError(str(exc)) from None
+        return {"accepted": True, **receipt}
     records = store.list_tasks(strict=True)
     rerun = _rerun_allowance(repo, number, pr["headRefOid"])
     with locked(state_path()) as data:
@@ -2394,21 +2411,21 @@ def accept_task_pr(
             "review_budget": "carried by the PR's review ledger; read it before acting"}
 
 
-def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
-    """The coordinator's order: ``to`` gets the PR's files and becomes its one owner, once every other owner ended."""
+def _give_pr(
+    repo: str, number: int, to: str, *, order: str | None = None, head: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Record ``to`` as the PR's one owner and grant it the PR's files, once every other owner has ended."""
     from lu_machinery.dispatcher import store, worker
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
     from lu_machinery.orchestration.integration_sweep import GitHubAdapter
 
-    if not _single_line(reason):
-        raise OwnershipError("a move needs a one-line --reason")
-    if (caller := os.environ.get(TASK_ENV)) and "orchestrator" not in (store.read(caller) or {}):
-        raise OwnershipError("a move is the coordinator's order; a dispatched worker cannot give it")
     # The files are GitHub's comparison of these two commits, so both are read before and after it.
     fields = "state,isDraft,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,commits"
     pr = _gh_pr(repo, number, fields=fields)
     if pr.get("isCrossRepository") is not False:
         raise OwnershipError("a fork's PR cannot move")
+    if head is not None and pr["headRefOid"] != head:
+        raise OwnershipError("the PR changed while it was read; run the command again")
     files = GitHubAdapter(Path.cwd()).pr_files(repo, number)
     rerun, repos = _rerun_allowance(repo, number, pr["headRefOid"]), load_fleet_repos()
     store.read(to)  # an unknown task never creates a lock file
@@ -2416,7 +2433,7 @@ def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
     with store.task_state_lock(store.record_path(to)):
         again = _gh_pr(repo, number, fields=fields)
         if any(again.get(name) != pr.get(name) for name in ("state", "headRefOid", "headRefName", "baseRefName", "baseRefOid")):
-            raise OwnershipError("the PR changed while it was read; run the move again")
+            raise OwnershipError("the PR changed while it was read; run the command again")
         with locked(state_path()) as data:
             records = store.list_tasks(strict=True)  # under the lock, so whoever the ledger names is among them
             target = next((record for record in records if record.get("task_id") == to), None)
@@ -2424,30 +2441,44 @@ def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
                 raise OwnershipError(f"{to} is not a task of {repo}")
             moved, now = copy.deepcopy(data), datetime.now(UTC)
             handoff = accept(moved, repo=repo, number=number, pr=pr, successor=to, records=records, predecessor=None,
-                             custody=False, now=now, rerun=rerun, repos=repos, order=reason)
+                             custody=False, now=now, rerun=rerun, repos=repos, order=order)
             holders = _past_holders(data, records, repo, number, pr) - {to}
             for past in records:
                 # An ended record is no proof that a process or a peer stopped: a lost stop leaves both open.
                 if past.get("task_id") in holders and worker._terminal_child_unsettled_state(past) is not None:
                     raise OwnershipError(f"{past['task_id']} worked on this PR and is not proven stopped")
-            grant = partial(store.grant_paths, to, target["run_nonce"], files, reason, f"move of {pr_key(repo, number)}",
+            grant = partial(store.grant_paths, to, target["run_nonce"], files,
+                            order or "accepted from the dispatched PR scope", f"{'move of' if order else 'pr-scope'} {pr_key(repo, number)}",
                             {"number": number, "branch": pr["headRefName"], "head": pr["headRefOid"]})
             grant(dry_run=True)  # a target that cannot take the files gets no PR
-            # No task owns the PR until the grant is durable: a move cut off here leaves it with the coordinator, and
-            # the same command completes it.
-            _put_decision_custody(data, repo=repo, number=number, head=pr["headRefOid"], reason=f"unfinished move to {to}",
-                                  decision_owner=CTO_INBOX, now=now, rerun=rerun)
-            _save(state_path(), data)
+            # No task owns the PR until the grant is durable: a move cut off here leaves it with the coordinator, or in
+            # the keeper's repair custody, and the same command completes it.
+            if not keeper_custody(data["handoffs"].get(pr_key(repo, number))):
+                _put_decision_custody(data, repo=repo, number=number, head=pr["headRefOid"],
+                                      reason=f"unfinished move to {to}", decision_owner=CTO_INBOX, now=now, rerun=rerun)
+                _save(state_path(), data)
             grant_id = grant()["grant_id"]
             data.clear()
             data.update(moved)
+    return {"pr": pr_key(repo, number), **handoff, "grant_id": grant_id,
+            "review_budget": "carried by the PR's review ledger; read it before acting"}, records
+
+
+def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
+    """The coordinator's order: ``to`` becomes the PR's one owner; it needs no branch or scope of its own for it."""
+    from lu_machinery.dispatcher import store
+
+    if not _single_line(reason):
+        raise OwnershipError("a move needs a one-line --reason")
+    if (caller := os.environ.get(TASK_ENV)) and "orchestrator" not in (store.read(caller) or {}):
+        raise OwnershipError("a move is the coordinator's order; a dispatched worker cannot give it")
+    receipt, records = _give_pr(repo, number, to, order=reason)
     reviews = [
         {name: row.get(name) for name in ("task_id", "run_nonce", "status")} for row in records
-        if row.get("pr") == number and row.get("pinned_head") == pr["headRefOid"]
+        if row.get("pr") == number and row.get("pinned_head") == receipt["head"]
         and same_repository(row.get("repository"), repo)
     ]
-    return {"moved": True, "pr": pr_key(repo, number), **handoff, "grant_id": grant_id, "reviews": reviews,
-            "review_budget": "carried by the PR's review ledger; read it before acting"}
+    return {"moved": True, **receipt, "reviews": reviews}
 
 
 def main(argv: list[str] | None = None) -> int:

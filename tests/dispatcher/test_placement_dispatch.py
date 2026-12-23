@@ -2160,7 +2160,8 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "opsec_refused", "artifact_directory_refused", "report_missing",
                                   "merged_then_new_main", "unmerged_on_new_main", "merged_then_start",
                                   "advanced_scratch_lost", "moved_pr", "moved_pr_outside", "moved_pr_merged",
-                                  "moved_pr_unchanged", "moved_pr_differs", "moved_pr_updated"])
+                                  "moved_pr_unchanged", "moved_pr_differs", "moved_pr_updated",
+                                  "own_work_after_given_pr"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
@@ -2172,7 +2173,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     merge SHA, while the same tip without a merged pull request of the task stays refused.
     A worker that got another task's pull request (#3414) publishes on that branch, not on a second one; the history it
     took over is not its own work, and what it adds outside its paths still is. That holds after the merge deleted that
-    branch, and a run that only checked out the history it got delivered nothing."""
+    branch, and a run that only checked out the history it got delivered nothing. Its own later
+    work, on a main that has that pull request, goes to its own branch."""
     remote = local_origin
     merged = case in {"worker_merged", "advanced_squash", "advanced_merge", "advanced_merged_outside",
                       "advanced_wrong_head", "advanced_wrong_base", "advanced_missing_pr", "advanced_lookup_error",
@@ -2269,13 +2271,15 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         if case in {"advanced_outside", "advanced_merged_outside"}:
             (cwd / "unowned.txt").write_text("authored after the advance\n")
             run_git(cwd, "add", "unowned.txt")
-        if case.startswith("moved_pr"):  # the ended holder's head: an edit outside our paths, reverted, so no PR file
+        if case.startswith("moved_pr") or case == "own_work_after_given_pr":  # the ended holder's head: an edit outside our paths, reverted, so no PR file
             (cwd / "unowned.txt").write_text("the holder's\n")
             run_git(cwd, "add", "unowned.txt")
             run_git(cwd, *identity, "commit", "-qm", "Holder edit")
             run_git(cwd, "rm", "-q", "unowned.txt")
             run_git(cwd, *identity, "commit", "-qm", "Holder revert")
             given.append({"number": 8, "branch": "moved", "head": run_git(cwd, "rev-parse", "HEAD")})
+            if case == "own_work_after_given_pr":  # that PR is on main; what follows belongs on the task's own branch
+                real_git(cwd, "push", "--quiet", "--", str(remote), "HEAD:refs/heads/main")
             if case == "moved_pr_outside":
                 (cwd / "unowned.txt").write_text("ours\n")
                 run_git(cwd, "add", "unowned.txt")
@@ -2491,7 +2495,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert record["change_audit"]["actual"]["files"] == ["placed.txt"] and not record["change_audit"]["unreported"]
         return
     landed = case in {"lands", "granted_during_run", "cancel_during_landing", "advanced_unpublished", "stacked_unpublished",
-                      "report_missing"}
+                      "report_missing", "own_work_after_given_pr"}
     if not landed:  # every refusal leaves nothing pushed and the task tree clean at its start head
         assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
         assert not run_git(Path(record["worktree_path"]), "status", "--porcelain") and not gated
@@ -2523,7 +2527,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert record["change_audit"]["actual"]["files"] == ["placed.txt"]
     tip = record["placement_landed_commit"]
     assert advertised == [tip, f"refs/heads/{branch}"] and gated == [(f"refs/heads/{branch}", tip)]
-    parent = run_git(remote, "rev-parse", "main") if case == "advanced_unpublished" else start
+    parent = run_git(remote, "rev-parse", "main") if case in {"advanced_unpublished", "own_work_after_given_pr"} else start
     assert run_git(world.repo, "log", "-1", "--format=%P", tip) == parent
     assert record["push_state"] == "pushed" and record["commits_ahead"] == (2 if case == "advanced_unpublished" else 1)
     assert too_late == (["cancel_too_late"] if case == "cancel_during_landing" else [])
@@ -2534,6 +2538,33 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     assert Path(record["result_file"]).read_text() == "Placed write complete."
     assert record.get("changes_report_warning") == ("changes_report_missing_or_invalid" if case == "report_missing" else None)
     assert world.hands.provider_execs == 1 and world.index.count(PEER) == 0
+
+
+def test_a_brief_names_the_prs_a_write_task_may_take(world, local_origin, monkeypatch):
+    """Defect class (#3414): the PR scope of a brief is lost at dispatch, or a worker gives one to its own child."""
+    world.enable(("codex:workspace-write",))
+    flags = ("--server", PEER, "--base", "origin/main", "--owned-path", "docs/")
+    for refused, reason in (
+        (("--mode", "read-only", "--pr-scope", "all"), "pr_scope_refused"),
+        (("--mode", "workspace-write", "--pr-scope", "0"), "pr_scope_invalid"),
+        (("--mode", "workspace-write", "--pr-scope", "All"), "pr_scope_invalid"),
+    ):
+        code, output = world.dispatch(*flags, *refused)
+        assert code != 0 and reason in output.err
+    with monkeypatch.context() as worker_env:
+        worker_env.setenv(worker.ownership.TASK_ID_ENV, "some-worker")
+        read = store.read
+        for caller, value, reason in (
+            (None, "all", "pr_scope_refused"), ({}, "all", "pr_scope_refused"),
+            ({"orchestrator": {}}, "0", "pr_scope_invalid"),  # a coordinator's turn may give one, but only a valid one
+        ):
+            worker_env.setattr(store, "read", lambda task, *a, _row=caller, **k: _row if task == "some-worker" else read(task, *a, **k))
+            code, output = world.dispatch(*flags, "--mode", "workspace-write", "--pr-scope", value)
+            assert code != 0 and reason in output.err
+    code, output = world.dispatch(*flags, "--mode", "workspace-write", "--pr-scope", "12", "--pr-scope", "12", "--pr-scope", "7")
+    assert code == 0, output.err
+    record = store.read(TASK)
+    assert record["pr_scope"] == ["12", "7"] and "pr_scope" not in record["options"]
 
 
 def test_placed_write_launch_runs_under_the_full_host_binding(tmp_path, monkeypatch):

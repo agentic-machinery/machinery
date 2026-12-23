@@ -58,8 +58,8 @@ Dispatch only when the task card and the preflight are both green (`docs/best-pr
   (`docs/runbooks/placement.md` § Starts that wait for capacity).
 - **An existing PR branch**, a takeover included, takes `--branch <PR head branch>` (read branch and head with
   the [PR metadata recipe](../../cto/references/recipes.md#read-only-pr-metadata)) and `--base origin/main`. Without `--branch`,
-  `pr_ownership accept` refuses (`publish_branch_required`) unless the coordinator moves the PR to the running task
-  ([recipe](../../cto/references/recipes.md#queue-and-ownership)). Its owned paths cover the PR's full diff against the pinned
+  `pr_ownership accept` refuses (`publish_branch_required`) unless the PR is in the task's `--pr-scope` or the
+  coordinator moves it to the running task ([recipe](../../cto/references/recipes.md#queue-and-ownership)). Its owned paths cover the PR's full diff against the pinned
   main, because `delivered_paths` (`lu_machinery/dispatcher/ownership.py`) counts inherited commits. Dispatch refuses a
   write `--base` that settlement cannot verify, a commit SHA included, or that equals `--branch`; read-only dispatches
   accept a SHA.

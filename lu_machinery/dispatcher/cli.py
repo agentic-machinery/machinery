@@ -285,6 +285,12 @@ def build_parser() -> argparse.ArgumentParser:
                                "Use main for workspace writes with --branch or --pr "
                                "(default: placement policy, manual-only peers require a name)")
     dispatch.add_argument("--pr", type=int, help="Reviewed PR number, e.g. 42 (read-only requires --repo; default: none)")
+    dispatch.add_argument(
+        "--pr-scope", action="append", metavar="N|all", default=argparse.SUPPRESS,
+        help="Open PR of --repo that this write task may take over with 'pr_ownership accept' once its holder has "
+             "ended, e.g. --pr-scope 42 --pr-scope 57, or all; accepting one also grants its changed files "
+             "(repeatable; default: none)",
+    )
     for flag in ("subject-seat", "subject-family"):
         dispatch.add_argument(f"--{flag}", action="append", default=[],
                               help="Excluded review subject, e.g. grok or xai (repeatable; default: none)")
@@ -615,8 +621,8 @@ def _seat_only_review(args) -> bool:
 # What an orchestrator turn never takes: product scope, a branch or tree to write, review typing,
 # advisory envelopes and inputs mounted for other modes (DRIVERS-1122).
 _ORCHESTRATOR_REFUSED = (
-    "owned_path", "research_owned_path", "branch", "pinned_head", "expected_head", "cwd", "pr", "review_author_model",
-    "review_profile", "risk", "review_mode", "language_lane", "require_review_verdict", "subject_seat",
+    "owned_path", "research_owned_path", "branch", "pinned_head", "expected_head", "cwd", "pr", "pr_scope",
+    "review_author_model", "review_profile", "risk", "review_mode", "language_lane", "require_review_verdict", "subject_seat",
     "subject_family", "review_id", "attempt_id", "review_attempt", "review_access", "advisory_task", "advisory_role",
     "advisory_binding", "verify_command", "trial_role", "trial_qualified_task", "input", "read_path", "output_schema",
     "print_advisory_binding",
@@ -1141,6 +1147,14 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             raise ValueError("expected_head_requires_branch: --expected-head requires --branch")
         if args.cwd or args.pinned_head:
             raise ValueError("expected_head_conflict: --expected-head cannot be combined with --cwd or --pinned-head")
+    if pr_scope := getattr(args, "pr_scope", None):
+        caller = os.environ.get(ownership.TASK_ID_ENV)
+        if (args.mode != "workspace-write" or not args.owned_path
+                or (caller and "orchestrator" not in (store.read(caller, missing_ok=True) or {}))):
+            raise ValueError("pr_scope_refused: --pr-scope is the coordinator's grant to a write task with --owned-path; "
+                             "a dispatched worker cannot give it")
+        if any(item != "all" and not re.fullmatch(r"[1-9][0-9]{0,8}", item) for item in pr_scope):
+            raise ValueError("pr_scope_invalid: --pr-scope takes a PR number or all")
     task_id = args.task_id or uuid.uuid4().hex
     path = store.record_path(task_id)
     if verified_task_inputs and any(item.source_task_id == task_id for item in verified_task_inputs):
@@ -1675,7 +1689,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
     options = {key: str(value) for key, value in vars(args).items()
-               if value is not None and key not in {"prompt", "input", "input_from_task", "read_path"}}
+               if value is not None and key not in {"prompt", "input", "input_from_task", "read_path", "pr_scope"}}
     turn_run_nonce = uuid.uuid4().hex if orchestrator is not None else None
     if orchestrator is not None and turn_run_nonce is not None:
         options["orchestrator_stream"] = orchestrator["stream"]

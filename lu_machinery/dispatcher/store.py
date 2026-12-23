@@ -226,6 +226,8 @@ def new_record(
     ):
         if metadata.get(source) is not None and metadata[source] != []:
             record[target] = metadata[source]
+    if metadata.get("pr_scope"):
+        record["pr_scope"] = list(dict.fromkeys(metadata["pr_scope"]))
     record.update(schema_version=2, run_nonce=uuid.uuid4().hex, status="spawning", started_at=now())
     record.update(repo=repository["key"], repository_id=repository["github"], repository=repository["github"])
     if repository.get("alternate_github") is not None:
@@ -1269,7 +1271,8 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
                 pull_request: dict | None = None, *, dry_run: bool = False) -> dict:
     """Append attributable approval for an honest worker; caller identity is unauthenticated.
 
-    ``pull_request`` (number, branch, head) is an open one the run gets with its files (``pr_ownership move``).
+    ``pull_request`` (number, branch, head) is an open one the run gets with its files (``pr_ownership``). The task
+    may take one itself when its dispatch put it in its scope (``--pr-scope``).
     ``dry_run`` makes every check and writes nothing.
     """
     from lu_machinery.dispatcher import ownership
@@ -1277,7 +1280,8 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
     if not reason.strip() or not approval_ref.strip() or not paths:
         raise ValueError("paths, reason and approval-ref must be nonempty")
     caller = os.environ.get(ownership.TASK_ID_ENV)
-    ancestor, seen = caller, set()
+    in_scope = pull_request is not None and ownership.in_pr_scope(read(task_id, run_nonce), pull_request["number"])
+    ancestor, seen = None if in_scope else caller, set()
     while ancestor:
         if ancestor == task_id:
             raise ValueError("self or descendant task cannot grant its own scope")

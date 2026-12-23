@@ -118,8 +118,14 @@ def effective_scope(record: dict) -> list[str]:
     return list(dict.fromkeys(owned)) if record.get("owned_paths") else []
 
 
+def in_pr_scope(record: object, number: int) -> bool:
+    """Whether the coordinator's dispatch (``--pr-scope``) lets this write task take over the PR of its repository."""
+    scope = record.get("pr_scope") if isinstance(record, dict) and record.get("mode") == "workspace-write" else None
+    return isinstance(scope, list) and ("all" in scope or str(number) in scope)
+
+
 def given_prs(record: dict) -> list[dict]:
-    """The open pull requests main gave this run (``pr_ownership move``): number, branch and head at that moment."""
+    """The open pull requests main gave this run (``pr_ownership``): number, branch and head at that moment."""
     return [grant["pull_request"] for grant in record.get("owned_path_grants") or [] if grant.get("pull_request")]
 
 
