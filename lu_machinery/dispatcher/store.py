@@ -1191,8 +1191,8 @@ def publish_failed_record(record: dict, path: Path) -> None:
 
 
 def _grant_paths_validated(record: dict, paths: list[str]) -> tuple[Path, list[str]]:
-    """Return the worktree and the literal grant paths it can already accommodate."""
-    from lu_machinery.dispatcher import ownership, scope
+    """Return the worktree and the literal grant paths the task's own checkout can already accommodate."""
+    from lu_machinery.dispatcher import ownership, placement_base, scope
 
     root = _grant_worktree(record)
 
@@ -1214,6 +1214,11 @@ def _grant_paths_validated(record: dict, paths: list[str]) -> tuple[Path, list[s
     paths = sorted(set(validate(path) for path in paths))
     expanded, _ = scope.with_generated_outputs(paths, record.get("repo"))
     paths = list(dict.fromkeys(validate(path) for path in expanded))
+    placed = record.get("placement")
+    if isinstance(placed, dict) and placed.get("server") not in (None, placement_base.MAIN):
+        # The worker edits the peer's checkout, which ``hands_serve.Host.prepare`` makes without sparse rules.
+        # The rules of main's worktree, where its commits only land, say nothing about it (#2950).
+        return root, paths
     run = ownership._local_git(root)
     sparse = subprocess.run(["git", "-C", str(root), "config", "--bool", "core.sparseCheckout"],
                             capture_output=True, text=True, check=False, timeout=30)
