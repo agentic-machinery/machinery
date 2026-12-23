@@ -25,9 +25,7 @@ def test_fleet_routes_are_registered_get_only() -> None:
         "/api/fleet/deliveries",
         "/api/fleet/messages/{message_id}/body",
         "/api/fleet/messages/{message_id}/thread",
-        "/api/fleet/authority/jobs",
         "/api/fleet/acp/conversations",
-        "/api/fleet/acp/conversations/{conversation_id}",
     }
     assert paths == expected
     assert all(set(openapi[path]) == {"get"} for path in paths)

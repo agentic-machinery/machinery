@@ -26,7 +26,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery import state_paths
-from lu_machinery.common import json_depth
 from lu_machinery.control_plane import storage
 from lu_machinery.control_plane.health import read_failure_code
 from lu_machinery.fleet_comms import message_plane
@@ -74,7 +73,6 @@ from .runtime_router import (
     _AcpBodyEncodingError,
     _AcpRedactionDepthExceeded,
     _redact_and_sanitize_text,
-    get_acp_conversation,
     list_acp_conversations,
     local_body_read_refusal_response,
     recent_runtime_records,
@@ -116,52 +114,6 @@ _DELIVERY_KINDS = frozenset({
     "discussion-root", "discussion-result", "ownership_requeue",
     "note", "status", "decision", "report", "question", "reply", "handoff", "task",
 })
-
-_SAFE_FAILURE_PHASES = frozenset(
-    {"admission", "transport", "provider", "result_parse", "postprocess"}
-)
-_SAFE_FAILURE_CODES = frozenset(
-    {
-        "adapter_refused",
-        "conversation_state_missing",
-        "primary_cwd_rejected",
-        "protocol_output_limit",
-        "provider_unavailable",
-        "rate_limited",
-        "result_invalid",
-        "route_effort_conflict",
-        "route_model_conflict",
-        "timeout",
-        "transport_error",
-        "unknown",
-    }
-)
-
-_SAFE_METADATA_KEYS = frozenset(
-    {
-        "agent",
-        "completion_state",
-        "harness",
-        "legacy_message_id",
-        "model",
-        "plane_mode",
-        "pr_number",
-        "source",
-        "source_agent",
-        "stream_epic",
-        "task_family",
-        "task_id",
-        "transport",
-        "transport_mode",
-        "via",
-    }
-)
-_PROVENANCE_KEY_ALIASES = {"source": "Source", "agent": "Agent", "via": "Via"}
-_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b(api[_-]?key|authorization|password|secret|token)\b(\s*[:=]\s*)([^,;\s]+)"
-)
-_BEARER_TOKEN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
-_TOKEN_LITERAL = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})\b")
 
 
 def _plane_root(ctx: MonitorContext | None = None) -> Path:
@@ -285,64 +237,6 @@ def _safe_text(value: Any, *, limit: int = 160, fallback: str = "unknown") -> st
     if not text:
         return fallback
     return text[:limit]
-
-
-def _safe_metadata(value: Any) -> dict[str, Any]:
-    """Allowlist terse metadata fields rather than exposing arbitrary JSON."""
-    if not isinstance(value, str) or not value:
-        return {}
-    try:
-        raw = json_depth.loads(value, max_depth=512)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-
-    metadata: dict[str, Any] = {}
-    for key in sorted(_SAFE_METADATA_KEYS):
-        alias = _PROVENANCE_KEY_ALIASES.get(key)
-        item = raw.get(alias) if alias in raw else raw.get(key)
-        if isinstance(item, str):
-            metadata[key] = _safe_text(item, limit=120, fallback="")
-        elif isinstance(item, (int, bool)):
-            metadata[key] = item
-    return metadata
-
-
-def _first_label(*values: Any, fallback: str) -> str:
-    for value in values:
-        text = _safe_text(value, fallback="")
-        if text:
-            return text
-    return fallback
-
-
-def _provenance(
-    *,
-    metadata: dict[str, Any] | None = None,
-    source: Any = None,
-    agent: Any = None,
-    via: Any = None,
-) -> dict[str, str]:
-    """Normalize the Source / Agent / Via triplet used throughout the observer."""
-    metadata = metadata or {}
-    return {
-        "source": _first_label(
-            source,
-            metadata.get("source"),
-            metadata.get("source_agent"),
-            fallback="fleet-comms",
-        ),
-        "agent": _first_label(metadata.get("agent"), agent, fallback="unknown"),
-        "via": _first_label(
-            metadata.get("via"),
-            metadata.get("transport_mode"),
-            metadata.get("transport"),
-            metadata.get("harness"),
-            via,
-            fallback="fleet-comms",
-        ),
-    }
 
 
 def _collection(
@@ -1125,254 +1019,6 @@ def fleet_deliveries(
     return _fleet_panel(payload, unavailable=not roster_available or availability != "available")
 
 
-def _authority_job_item(row: sqlite3.Row) -> dict[str, Any]:
-    """Project a durable authority job without its payload or result artifacts."""
-    data = dict(row)
-    metadata = _safe_metadata(data.get("authority_provenance_json"))
-    job_kind = _safe_text(data.get("job_kind"), fallback="unknown")
-    default_source = {
-        "request": "authority",
-        "discussion": "authority-discussion",
-        "formal_review": "formal-review",
-    }.get(job_kind, "authority")
-    default_agent = "review-gate" if job_kind == "formal_review" else "authority-service"
-    conversation_id = data.get("conversation_id")
-    if conversation_id is None and job_kind == "discussion":
-        conversation_id = data.get("subject_id")
-    provenance = _provenance(
-        metadata=metadata,
-        source=metadata.get("source") or data.get("conversation_source") or default_source,
-        agent=data.get("message_sender") or default_agent,
-        via="queue",
-    )
-    failure = _safe_authority_failure(data.get("terminal_event_metadata_json"))
-    return {
-        "job_id": data["job_id"],
-        "kind": job_kind,
-        "subject_id": data["subject_id"],
-        "conversation_id": conversation_id,
-        "review_id": data.get("review_id"),
-        "pr_number": data.get("pr_number"),
-        "state": data["state"],
-        "deadline_at": data.get("deadline_at"),
-        "attempt_count": int(data.get("attempt_count") or 0),
-        "task_id": metadata.get("task_id"),
-        "failure": failure,
-        "created_at": data["created_at"],
-        "updated_at": data["updated_at"],
-        "completed_at": data.get("completed_at"),
-        "payload_content": "omitted",
-        "result_content": "omitted",
-        "read_only": True,
-        **provenance,
-    }
-
-
-def _safe_authority_failure(value: Any) -> dict[str, Any] | None:
-    """Project only the closed body-free failure record from a terminal event."""
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        event_metadata = json_depth.loads(value, max_depth=512)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(event_metadata, dict):
-        return None
-    failure = event_metadata.get("failure")
-    if not isinstance(failure, dict) or set(failure) != {"phase", "code", "retryable"}:
-        return None
-    phase = failure.get("phase")
-    code = failure.get("code")
-    retryable = failure.get("retryable")
-    if (
-        phase not in _SAFE_FAILURE_PHASES
-        or code not in _SAFE_FAILURE_CODES
-        or not isinstance(retryable, bool)
-    ):
-        return None
-    return {"phase": phase, "code": code, "retryable": retryable}
-
-
-@router.get("/authority/jobs")
-def fleet_authority_jobs(
-    kind: str | None = Query(default=None),
-    state: str | None = Query(default=None),
-    agent: str | None = Query(default=None),
-    source: str | None = Query(default=None),
-    pr: int | None = Query(default=None, ge=1),
-    conversation: str | None = Query(default=None),
-    since: str | None = Query(default=None),
-    until: str | None = Query(default=None),
-    limit: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
-    offset: int = Query(default=0, ge=0),
-    ctx: MonitorContext = Depends(get_ctx),
-) -> dict[str, Any]:
-    """Read-only authority queue projection; payload and result blobs remain sealed."""
-    since_value = _normalize_time(since, "since")
-    until_value = _normalize_time(until, "until")
-    filters = {
-        "kind": kind,
-        "state": state,
-        "agent": agent,
-        "source": source,
-        "pr": pr,
-        "conversation": conversation,
-        "since": since_value,
-        "until": until_value,
-    }
-    with _read_connection(ctx) as (connection, availability):
-        if connection is None:
-            return _empty_collection(
-                "jobs", limit=limit, offset=offset, availability=availability, filters=filters
-            )
-        if not _table_exists(connection, "authority_jobs"):
-            return _empty_collection(
-                "jobs", limit=limit, offset=offset, availability="table_missing", filters=filters
-            )
-        has_messages = _table_exists(connection, "comms_messages")
-        has_metadata = _table_exists(connection, "authority_message_metadata")
-        has_conversations = _table_exists(connection, "conversations")
-        has_reviews = _table_exists(connection, "formal_review_jobs")
-        has_job_events = _table_exists(connection, "authority_job_events")
-        from_sql = " FROM authority_jobs AS job"
-        message_sender_select = "NULL AS message_sender"
-        conversation_select = "NULL AS conversation_id"
-        conversation_source_select = "NULL AS conversation_source"
-        provenance_select = "NULL AS authority_provenance_json"
-        review_select = "NULL AS review_id, NULL AS pr_number"
-        terminal_metadata_select = "NULL AS terminal_event_metadata_json"
-        if has_messages:
-            from_sql += (
-                " LEFT JOIN comms_messages AS message"
-                " ON (job.job_kind = 'request' AND message.message_id = job.subject_id)"
-                " OR (job.job_kind = 'discussion'"
-                " AND message.conversation_id = job.subject_id"
-                " AND message.kind = 'discussion')"
-            )
-            message_sender_select = "message.sender AS message_sender"
-            conversation_select = "message.conversation_id AS conversation_id"
-        if has_metadata and has_messages:
-            from_sql += (
-                " LEFT JOIN authority_message_metadata AS authority_meta"
-                " ON authority_meta.message_id = message.message_id"
-            )
-            provenance_select = "authority_meta.provenance_json AS authority_provenance_json"
-        if has_conversations:
-            conversation_join = "(job.job_kind = 'discussion' AND conversation.conversation_id = job.subject_id)"
-            if has_messages:
-                conversation_join = (
-                    "conversation.conversation_id = message.conversation_id OR "
-                    "(job.job_kind = 'discussion' AND conversation.conversation_id = job.subject_id)"
-                )
-            from_sql += (
-                " LEFT JOIN conversations AS conversation ON " + conversation_join
-            )
-            conversation_select = "conversation.conversation_id AS conversation_id"
-            if has_messages:
-                conversation_select = (
-                    "COALESCE(message.conversation_id, conversation.conversation_id) AS conversation_id"
-                )
-            conversation_source_select = "conversation.source AS conversation_source"
-        if has_reviews:
-            from_sql += (
-                " LEFT JOIN formal_review_jobs AS review"
-                " ON job.job_kind = 'formal_review' AND review.review_id = job.subject_id"
-            )
-            review_select = "review.review_id AS review_id, review.pr_number AS pr_number"
-        if has_job_events:
-            terminal_metadata_select = (
-                "(SELECT event.metadata_json FROM authority_job_events AS event "
-                "WHERE event.job_id = job.job_id AND event.event_type = 'finished' "
-                "ORDER BY event.created_at DESC, event.rowid DESC LIMIT 1) "
-                "AS terminal_event_metadata_json"
-            )
-        clauses: list[str] = []
-        params: list[Any] = []
-        if kind is not None:
-            clauses.append("job.job_kind = ?")
-            params.append(kind)
-        if state is not None:
-            clauses.append("job.state = ?")
-            params.append(state)
-        if agent is not None:
-            default_agent = (
-                "CASE WHEN job.job_kind = 'formal_review' THEN 'review-gate' "
-                "ELSE 'authority-service' END"
-            )
-            agent_expression = default_agent
-            if has_messages:
-                agent_expression = f"COALESCE(message.sender, {default_agent})"
-            if has_metadata and has_messages:
-                agent_expression = (
-                    "COALESCE(json_extract(authority_meta.provenance_json, '$.Agent'), "
-                    f"{agent_expression})"
-                )
-            agent_clause = f"{agent_expression} = ?"
-            params.append(agent)
-            if has_messages:
-                agent_clause += " OR message.recipient = ?"
-                params.append(agent)
-            clauses.append(f"({agent_clause})")
-        if source is not None:
-            default_source = (
-                "CASE WHEN job.job_kind = 'formal_review' THEN 'formal-review' "
-                "WHEN job.job_kind = 'discussion' THEN 'authority-discussion' ELSE 'authority' END"
-            )
-            source_expression = default_source
-            if has_conversations:
-                source_expression = f"COALESCE(conversation.source, {default_source})"
-            if has_metadata and has_messages:
-                source_expression = (
-                    "COALESCE(json_extract(authority_meta.provenance_json, '$.Source'), "
-                    f"{source_expression})"
-                )
-            clauses.append(f"{source_expression} = ?")
-            params.append(source)
-        if pr is not None:
-            if has_reviews:
-                clauses.append("review.pr_number = ?")
-                params.append(pr)
-            else:
-                clauses.append("1 = 0")
-        if conversation is not None:
-            if has_conversations:
-                conversation_expression = "conversation.conversation_id"
-                if has_messages:
-                    conversation_expression = "COALESCE(message.conversation_id, conversation.conversation_id)"
-                clauses.append(f"{conversation_expression} = ?")
-                params.append(conversation)
-            elif has_messages:
-                clauses.append("message.conversation_id = ?")
-                params.append(conversation)
-            else:
-                clauses.append("1 = 0")
-        _time_clauses(
-            "job.created_at",
-            since=since_value,
-            until=until_value,
-            clauses=clauses,
-            params=params,
-        )
-        return _paged_query(
-            connection,
-            key="jobs",
-            select_sql=(
-                "SELECT job.job_id, job.job_kind, job.subject_id, job.state, job.deadline_at, "
-                "job.attempt_count, job.created_at, job.updated_at, job.completed_at, "
-                f"{message_sender_select}, {conversation_select}, {conversation_source_select}, "
-                f"{provenance_select}, {review_select}, {terminal_metadata_select}"
-            ),
-            from_sql=from_sql,
-            clauses=clauses,
-            params=params,
-            order_sql="job.created_at DESC, job.job_id ASC",
-            limit=limit,
-            offset=offset,
-            filters=filters,
-            transform=_authority_job_item,
-        )
-
-
 def _review_item(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     return {
@@ -1567,25 +1213,6 @@ def fleet_acp_conversations(
         offset=offset,
         availability=availability,
         filters=filters,
-    )
-
-
-@router.get("/acp/conversations/{conversation_id}")
-def fleet_acp_conversation_detail(
-    conversation_id: str,
-    ctx: MonitorContext = Depends(get_ctx),
-) -> JSONResponse:
-    """Reuse the existing body-free ACP event timeline for one conversation."""
-    record = get_acp_conversation(conversation_id, ctx=ctx)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    return JSONResponse(
-        content={
-            "read_only": True,
-            "body_policy": "events_only_no_transcript_or_artifact_content",
-            "conversation": _acp_item(record),
-        },
-        headers={"Cache-Control": "no-store"},
     )
 
 
