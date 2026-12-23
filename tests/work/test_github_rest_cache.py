@@ -481,6 +481,38 @@ def test_open_pr_detail_is_conditional_and_bounded_to_open_pulls(make_cache):
     assert all(etag for _, etag in calls[7:])
 
 
+def test_idle_pr_reads_no_details_for_a_pull_without_a_passing_review_comment(make_cache):
+    """Catch the idle-PR refresh going back to six reads for every open pull, or losing the details it needs."""
+    from lu_machinery.api import main as api_main
+
+    resources = _scripted_repo()
+    pull_list = f"repos/{REPO}/pulls?state=open&per_page=100&sort=created&direction=desc"
+    etag, pulls = resources[pull_list]
+    resources[pull_list] = (etag, [pulls[0], {**pulls[0], "number": 78}])
+    resources[f"repos/{REPO}/issues/77/comments?per_page=100"] = (
+        '"passed"', [{"body": f"### Cross-family review\nhead: {SHA}\nVERDICT: APPROVED", "created_at": "2026-08-13T08:00:00Z"}],
+    )
+    resources[f"repos/{REPO}/issues/78/comments?per_page=100"] = ('"none"', [])
+    calls: list[str] = []
+
+    def transport(path, headers, timeout):
+        calls.append(path)
+        etag, body = resources[path]
+        return 200, {"etag": etag}, json.dumps(body).encode()
+
+    def read(**options):
+        return github_rest.list_open_prs(
+            REPO, limit=10, timeout=2.0, cache=make_cache(transport), include_comments=True, **options,
+        )
+
+    passed, refused = read(detail_if=api_main._idle_pr_has_review_gate)
+    assert [path for path in calls if "/78" in path] == [f"repos/{REPO}/issues/78/comments?per_page=100"]
+    assert refused["number"] == 78 and refused["detailReadComplete"] is False
+    assert refused["statusCheckRollup"] is None and refused["mergeStateStatus"] is None
+    resources[pull_list] = (etag, pulls)
+    assert passed["detailReadComplete"] is True and passed == read()[0]
+
+
 def test_check_run_error_keeps_pr_membership_with_unknown_details(make_cache):
     resources = _scripted_repo()
 
