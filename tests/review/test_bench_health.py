@@ -15,8 +15,9 @@ from lu_machinery.review.reviewer_resolver import (
     resolve_reviewer,
 )
 from tests.claude_route_accounts import HOST_ACCOUNT
-from tests.helpers import current_sol
+from tests.helpers import current_opus, current_sol
 
+CURRENT_OPUS = current_opus()
 CURRENT_SOL = current_sol()
 
 
@@ -29,12 +30,12 @@ GROK = "grok-4.7-native"
 DEFAULT_COUNTS = {
     "anthropic": [GROK, "openai_frontier"],
     # C-10093: Sol never reviews Google-authored code or infra.
-    "google": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy"],
-    "openai": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy"],
-    "moonshot": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy"],
-    "zhipu": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy"],
-    "xai": ["openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy"],
-    "deepseek": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy"],
+    "google": [GROK, CURRENT_OPUS],
+    "openai": [GROK, CURRENT_OPUS],
+    "moonshot": [GROK, "openai_frontier", CURRENT_OPUS],
+    "zhipu": [GROK, "openai_frontier", CURRENT_OPUS],
+    "xai": ["openai_frontier", CURRENT_OPUS],
+    "deepseek": [GROK, "openai_frontier", CURRENT_OPUS],
 }
 
 
@@ -110,13 +111,13 @@ def test_bench_exclusions_match_automatic_resolver(risk, profile, capsys):
     if risk in {"high", "critical"}:
         assert {family: results[family] for family in ("anthropic", "openai")} == {
             "anthropic": [GROK, "openai_frontier", *neon],
-            "openai": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy", *neon],
+            "openai": [GROK, CURRENT_OPUS, *neon],
         }
         for family in set(AUTHOR_FAMILIES) - {"anthropic", "openai"}:
             grok_seat = [] if family == "xai" else [GROK]  # Moonshot shared only Cursor's harness (#2133)
             own = [] if family == "google" else neon
             sol = [] if family == "google" else ["openai_frontier"]  # C-10093
-            assert results[family] == [*grok_seat, *sol, "claude-opus-5-5", "claude-opus-5-5-agy", *own]
+            assert results[family] == [*grok_seat, *sol, CURRENT_OPUS, *own]
     if risk == "critical":
         assert set(exclusions["anthropic"]) == set(REVIEW_CANDIDATES) - set(results["anthropic"])
         assert not {"glm-5.3", "composer-2.5", "pool", "pool-xs"} & set(exclusions["anthropic"])
@@ -241,7 +242,7 @@ def test_bench_health_preserves_egress_gate(policy, monkeypatch):
     "route,names",
     [
         ("codex", {"openai_frontier"}),
-        ("claude", {"claude-opus-5-5"}),
+        ("claude", {CURRENT_OPUS}),
     ],
 )
 def test_bench_health_preserves_capacity_gate(status, reason, route, names, capsys):
@@ -254,7 +255,10 @@ def test_bench_health_preserves_capacity_gate(status, reason, route, names, caps
     else:
         assert results == DEFAULT_COUNTS
     # REVIEW-ROTATION-GROK-1127: without Codex, Grok + Neon keep Anthropic at 2 seats (pass).
-    assert main([], routing_snapshot=data) == 0
+    # #3160: Opus has no second seat on AGY, so without Claude only Grok reviews Google-authored work.
+    short = {"google": [GROK]} if route == "claude" else {}
+    assert {family: seats for family, seats in results.items() if len(seats) < 2} == short
+    assert main([], routing_snapshot=data) == (1 if short else 0)
     def reviews(name, family):  # cross-family, and not a catalog author-family exclusion (C-10093)
         candidate = REVIEW_CANDIDATES[name]
         return candidate.family != family and ("code", family) not in candidate.excluded_profile_author_families
@@ -297,7 +301,8 @@ def test_accepted_single_seat_still_requires_available_reviewer(risk, status, ro
         data["agents"]["agy"] = {"status": "unhealthy"}
     # Neon on AGY still reviews Anthropic-authored high and critical work when Codex is out (NEON-SOLTIER-1120).
     neon_fills = route == "codex"
-    expected_exit = 0 if neon_fills else 1
+    # #3160: with Codex and Grok out, Google-authored work has only Opus, which has no second seat on AGY.
+    expected_exit = 0 if neon_fills and status == "near_cap" else 1
     assert main(["--risk", risk], routing_snapshot=data) == expected_exit
     captured = capsys.readouterr()
     neon = ["gemini-4-neon-high"] if neon_fills else []
@@ -315,7 +320,7 @@ def test_accepted_single_seat_still_requires_available_reviewer(risk, status, ro
             assert {finding["author_family"] for finding in findings} == set(counted)
             for finding in findings:
                 assert (finding["minimum"], finding["counted_seats"]) == (2, counted[finding["author_family"]])
-                assert finding["excluded_seats"]["claude-opus-5-5"] == (
+                assert finding["excluded_seats"][CURRENT_OPUS] == (
                     "quota bucket is near cap — automatic assignments are prohibited"
                 )
             assert "BENCH HEALTH FAIL" in captured.err

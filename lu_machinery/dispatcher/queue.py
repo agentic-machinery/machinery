@@ -3,7 +3,7 @@
 ``admission.queue_starts`` in ``admission_limits.json`` turns this off.
 
 A start the admission checks refuse for host capacity becomes a ticket: one JSON file in the task store's
-``admission-queue`` directory, named by its brief and route, so a repeated submission joins the first. The ticket
+``admission-queue`` directory, named by its brief and request, so a repeated submission joins the first. The ticket
 fixes the task id and run nonce the task will have. One small detached process per ticket keeps the submitted
 command, brief and environment in memory only, and runs that same dispatch again until it is not refused for
 capacity. Placement and every admission check run again on each try.
@@ -72,6 +72,11 @@ _NO_ANSWER = frozenset({"can_run_unknown", "can_run_timeout"})
 # What writers and readers both need on main; a peer has no other room. A writer that waits only for a writer's slot
 # on main holds back no reader there.
 _SHARED_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool"})
+# The options that do not say what runs: names, reasons and how to start. A repeat that differs in one of these joins the
+# first start; in any other option, also one added later, it is another job. ``bind`` adds account and brief as resolved.
+_NOT_THE_JOB = frozenset({"command", "task_id", "prompt", "prompt_file", "initiator", "account_reason", "model_reason",
+                          "force_admission", "no_queue", "dry_run", "print_advisory_binding",
+                          "claude_account", "codex_account", "agy_account"})
 
 _GONE = "queue_ticket_gone: this queued start was cancelled or already ran"
 _CANCELLED = "cancelled while queued for host capacity"
@@ -412,8 +417,12 @@ class Submission:
                 raise Queued(self.ticket, again=True) from None
             raise
 
-    def bind(self, args: argparse.Namespace, agent: str, repo: str, task_id: str, brief: bytes) -> None:
-        """Name the job by what it resolves to. A repeat of a queued one joins it; one id cannot name two jobs."""
+    def bind(self, args: argparse.Namespace, agent: str, repo: str, task_id: str, brief: bytes,
+             account: str | None = None) -> None:
+        """Name the job by what it resolves to. A repeat of a queued one joins it; one id cannot name two jobs.
+
+        ``account``: the one the caller pinned, None for one that dispatch chose, which may choose another next time.
+        """
         from lu_machinery.dispatcher.ownership import TASK_ID_ENV
         from lu_machinery.dispatcher.providers.claude import model_id
         from lu_machinery.orchestration import dispatch_admission
@@ -424,7 +433,11 @@ class Submission:
         brief_sha256 = store.digest(brief)
         route = {"agent": agent, "model": args.model, "mode": args.mode, "repo": repo, "pr": args.pr, "branch": args.branch,
                  "pinned_head": (args.pinned_head or "").lower() or None}
-        named = {**route, "model": model_id(args.model) or args.model}  # an alias is the model it runs
+        asked = {name: value for name, value in vars(args).items() if name not in _NOT_THE_JOB}
+        # One spelling for each job: an alias is the model it runs, and a path does not depend on the caller's directory.
+        named = {**asked, **route, "model": model_id(args.model) or args.model, "account": account,
+                 "hard_timeout": float(args.hard_timeout), "input": [os.path.abspath(path) for path in args.input],
+                 **{name: path and os.path.abspath(path) for name, path in (("cwd", args.cwd), ("worktree", args.worktree))}}
         key = store.digest(json.dumps([brief_sha256, named], sort_keys=True).encode())
         server = getattr(args, "server", None)  # absent unless given
         self.request = self.ticket or {

@@ -1173,7 +1173,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     # resume, which reads the started task's record at once and would cancel a queued one as unproven).
     if (submission is not None and orchestrator is None and expected_head is None
             and not (args.dry_run or args.print_advisory_binding)):
-        submission.bind(args, agent, info["key"], task_id, brief.encode())
+        pin = account_choice["chosen"] if account_choice and account_choice["source"] == "explicit" else None
+        submission.bind(args, agent, info["key"], task_id, brief.encode(), pin)
     raw_owned_paths = list(args.owned_path or ())
     if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
         raise ValueError("external repository writes require --owned-path")

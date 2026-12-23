@@ -145,6 +145,30 @@ supervisor and recovery commands use the recorded path even if the override is u
 in the shell running them. Keep that file available while any task that uses it can
 still need recovery.
 
+## Artifact files of a placed run
+
+A worker on a peer writes its artifact files (a hand-off, a patch, a PR body) to
+`$LU_TASKS_DIR/<task-id>.artifacts/`, which is inside the run directory on that peer. Main
+copies them when the run is over, whether it succeeded, failed, timed out or was cancelled,
+and checks each file against the digest the peer listed. Only then does the peer delete the
+run directory. The task record says where the files are, under `placement.artifacts`:
+
+| `state` | Meaning |
+| --- | --- |
+| `promoted` | The files are on main. After a successful read-only run they are directly in `<task-id>.artifacts/`. After any other run they are in the directory that `path` names, `<task-id>.artifacts/placed-<run nonce>/`. |
+| `none` | The worker left no file. |
+| `kept` | The copy failed, and `error` says why. The peer keeps the whole run directory as `trash/<run>` in its state root, and `claude-cto` gets one message. |
+
+The limits are those of staged inputs (128 regular single-link files, 256 directories, no
+links) and the import budget (512 MiB). A tree outside them is `kept`, never cut down. For a
+`kept` run, copy the files by hand from
+`trash/<run>/launches/1/out/.task/<task-id>.artifacts/` on the named peer, then delete that
+`trash/<run>` directory. Nothing else deletes it.
+
+A peer that does not answer keeps the run and its charge, and the next dispatch or
+settlement that reaches the peer copies the files. The task record was then written before the
+copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
+
 ## Fleet Comms from a peer
 
 The Fleet Comms authority store and the task store live on main. A write worker placed on a
@@ -278,8 +302,10 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
   start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, relayed or in-process calls and starts with
   `--expected-head` never wait; their callers retry by their own rules.
-- **Same job twice:** the key is the brief's SHA-256 with the agent, model, mode, repository, PR, branch and pinned
-  head, as resolved. A second submission joins the queued one and prints the same task id and nonce.
+- **Same job twice:** the key is the brief's SHA-256 with every option that says what runs: agent, model, effort, mode,
+  repository, PR, branch, pinned head, pinned account, server, owned paths, time limits and the rest. A second submission
+  joins the queued one and prints the same task id and nonce. Task id, initiator, the reasons for a pin, `--no-queue`
+  and `--force-admission` do not count.
 - **Order:** reviews first, then the oldest, among starts that wait for the same capacity on the same server. Load,
   memory and a peer's room are shared by readers and writers; the write cap and test slots concern writers only. A new
   start that would pass an earlier one waits too (`limit hit: queue_order`). Starts that

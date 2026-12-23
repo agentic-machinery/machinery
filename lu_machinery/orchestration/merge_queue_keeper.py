@@ -120,6 +120,13 @@ EJECTED_NOTE = (
     " A failure with no failing test node is re-enqueued once by the owner, with the recovery"
     " evidence recorded on the PR first."
 )
+# An exit with no failed merge_group run on record proves no ejection (#3149).
+EXIT_UNKNOWN = "queue-exit-unknown"
+EXIT_UNKNOWN_NOTE = (
+    " The keeper has no failed merge_group run on record for this exit, so its cause is unknown: a run may still be"
+    " finishing, or the pull request was taken out by hand or by GitHub. The keeper does not enqueue it again."
+    " The owner reads the queue events and merge_group runs of the pull request before the next pr-merge."
+)
 # Job and check names and failed-test identifiers come from workflow files and CI
 # logs, so any PR author controls them; gate reasons embed check names, and
 # GitHub error text is unvetted. They reach public issue titles, issue bodies and
@@ -1993,7 +2000,10 @@ def _comment_once(
     if any(marker in str(row.get("body", "")) and _author_login(row, rest_only=True) == login for row in comments):
         return
     shown = display_text(reason, DISPLAY_REASON_LIMIT)
-    message = "was previously removed from the queue" if reason == "queue-drop" else f"was not queued because {shown}"
+    message = {
+        "queue-drop": "was previously removed from the queue",
+        EXIT_UNKNOWN: "left the merge queue, cause unknown",
+    }.get(reason, f"was not queued because {shown}")
     gh.comment(number, f"Merge queue keeper: #{number} {message}.{detail}\n\n{marker}")
     comments.append({"body": marker, "user": {"login": login}})
 
@@ -2003,12 +2013,21 @@ def _run_ids(runs: Sequence[int]) -> str:
 
 
 def _queue_cto_alert(previous: dict[str, Any], number: int, head: str, runs: Sequence[int]) -> None:
-    """Freeze one CTO inbox request for an ejection of ``head`` in the keeper state.
+    """Freeze one CTO inbox request for a queue exit of ``head`` in the keeper state.
+
+    Without a failed merge_group run the cause is unknown, and the request says so instead of
+    naming an ejection.
 
     ``_deliver_alerts`` sends it after the queue pass through the ownership alert's
     ``pr_ownership.deliver``. The key is minted only here, from the PR and head, so a
     retry is the same request and is never a second alert.
     """
+    if not runs:
+        _queue_cto_report(
+            previous, EXIT_UNKNOWN, f"merge-queue-keeper:{EXIT_UNKNOWN}:{number}:{head}",
+            f"Merge queue keeper: #{number} head {head[:12]} left the merge queue, cause unknown.{EXIT_UNKNOWN_NOTE}",
+        )
+        return
     key = f"merge-queue-keeper:ejected:{number}:{head}"
     body = (
         f"Merge queue keeper: #{number} head {head[:12]} left the merge queue without merging "
@@ -4221,7 +4240,7 @@ def run(
                     lines.append(f"#{number} enqueued" + (" at the front (priority)" if jumped else ""))
                 estimated_remaining -= 30
             _flush_pending_comments(gh, number, comments, login, previous, comment_safe=can_comment)
-            # An ejection is announced once, whatever else holds the head, while the PR is out
+            # A queue exit is announced once, whatever else holds the head, while the PR is out
             # of the queue, with the runs found by then. GitHub does not link a removal to its
             # run, so a run still finishing is named as possibly missing, never awaited. An unread
             # PR may have merged, so its exit waits for the next pass.
@@ -4234,10 +4253,11 @@ def run(
                 and drop_key not in previous.get("ejection_alerts", {})
             ):
                 runs = previous.get("ejections", {}).get(drop_key, [])
-                _comment_once(gh, number, head, "ejected", comments, login, (
+                exit_reason = "ejected" if runs else EXIT_UNKNOWN
+                _comment_once(gh, number, head, exit_reason, comments, login, (
                     f" Merge_group runs found for its removals: {_run_ids(runs)} (a run still finishing may be"
                     " missing)." + EJECTED_NOTE
-                ))
+                ) if runs else EXIT_UNKNOWN_NOTE)
                 _queue_cto_alert(previous, number, head, runs)
                 if ownership_path is not None and ownership_path.exists():
                     try:
@@ -4245,7 +4265,7 @@ def run(
                             ownership_path,
                             repo=canonical_repo,
                             number=number,
-                            reason="ejected",
+                            reason=exit_reason,
                             head=head,
                             run_ids=list(runs),
                         )
@@ -4253,7 +4273,10 @@ def run(
                         failed = True
                         lines.append(f"#{number} FAILED: custody-unknown ({display_text(str(exc), DISPLAY_REASON_LIMIT)})")
                 previous.setdefault("ejection_alerts", {})[drop_key] = observed
-                lines.append(f"#{number} ejection alerted to the CTO: runs={_run_ids(runs)}")
+                lines.append(
+                    f"#{number} ejection alerted to the CTO: runs={_run_ids(runs)}" if runs
+                    else f"#{number} queue exit alerted to the CTO: cause unknown"
+                )
             if (
                 reason not in {
                     "ready", "ejected", "needs-CF", "CF-unknown", "fresh-evidence-unknown", "fresh-read-unknown",

@@ -304,9 +304,9 @@ def test_meter_exhaustion_defers_and_unknown_usage_keeps_fixed_cap(tmp_path, pro
 
     # AGY Monitor runtime vetoes require attributable single-group model membership within 300s (F5).
     for agy_models, expected_cg, expected_gem in (
-        (["claude-opus-5-5"], adm.MeterDefer.RATE_LIMITED, None),
+        (["claude-opus-5-6"], adm.MeterDefer.RATE_LIMITED, None),
         (["gemini-4-neon-high"], None, adm.MeterDefer.RATE_LIMITED),
-        (["claude-opus-5-5", "gemini-4-neon-high"], None, None),
+        (["claude-opus-5-6", "gemini-4-neon-high"], None, None),
         ([], None, None),
         ([None], None, None),
     ):
@@ -987,7 +987,7 @@ def test_exhausted_codex_review_and_dispatch_agree_on_credit_evidence(
         meter=meter, meter_budget=budget, agent="codex", model=model, now=now,
     )
     inputs = ResolverInputs(
-        author_model="claude-opus-5-5", risk="medium", review_profile="code",
+        author_model="claude-opus-5-6", risk="medium", review_profile="code",
         routing_snapshot=budget, claude_account=HOST_ACCOUNT,
     )
     ladder = ((candidate,),)
@@ -3834,7 +3834,7 @@ def _v2_policy_doc(*, seats: list[dict] | None = None) -> dict:
             {
                 "route": "claude",
                 "family": "anthropic",
-                "model": "claude-opus-5-5",
+                "model": "claude-opus-5-6",
                 "transport": "native_claude",
                 "requires_sources": True,
             },
@@ -3859,7 +3859,7 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
     assert v1_policy.is_ukrainian_review_seat("claude", "anthropic") is False
     assert (
         v1_policy.is_ukrainian_review_seat(
-            "claude", "anthropic", model="claude-opus-5-5", transport="native_claude", sources_available=True
+            "claude", "anthropic", model="claude-opus-5-6", transport="native_claude", sources_available=True
         )
         is False
     )
@@ -3892,7 +3892,7 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
     assert loaded.origin == product_policy.POLICY_REL_V2
     assert (
         adm.is_ukrainian_review_seat(
-            "claude", "anthropic", model="claude-opus-5-5", transport="native_claude", sources_available=True
+            "claude", "anthropic", model="claude-opus-5-6", transport="native_claude", sources_available=True
         )
         is True
     )
@@ -3918,21 +3918,21 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
     )
     assert (
         adm.is_ukrainian_review_seat(
-            "claude", "anthropic", model="claude-opus-5-5", transport="agy", sources_available=True
+            "claude", "anthropic", model="claude-opus-5-6", transport="agy", sources_available=True
         )
         is False
     )
     assert (
         adm.is_ukrainian_review_seat(
-            "claude", "anthropic", model="claude-opus-5-5", transport="native_claude", sources_available=False
+            "claude", "anthropic", model="claude-opus-5-6", transport="native_claude", sources_available=False
         )
         is False
     )
     assert (
-        adm.is_ukrainian_review_seat("claude", "anthropic", model="claude-opus-5-5", transport="native_claude") is False
+        adm.is_ukrainian_review_seat("claude", "anthropic", model="claude-opus-5-6", transport="native_claude") is False
     )
     for bad_codex_model in (
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5-5",
         "gemini-4-neon-high",
         "grok-4.7-high",
@@ -3949,7 +3949,7 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
             )
             is False
         )
-    for bad_agy_model in ("gpt-6.2-sol", "claude-opus-5-5", "claude-sonnet-5-5", "grok-4.7-high", "agy", "google"):
+    for bad_agy_model in ("gpt-6.2-sol", "claude-opus-5-6", "claude-sonnet-5-5", "grok-4.7-high", "agy", "google"):
         assert adm.is_ukrainian_review_seat("agy", "google", model=bad_agy_model, transport="agy", sources_available=True) is False
     assert v1_policy.is_ukrainian_review_seat("codex", "openai", model="claude-sonnet-5-5") is False
     assert v1_policy.is_ukrainian_review_seat("agy", "google", model="gpt-6.2-sol") is False
@@ -3957,15 +3957,15 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
 
     # Lookalike model/transport and invalid sources_available fail closed with typed errors.
     for call_kwargs in (
-        {"model": "Claude-Opus-5-5", "transport": "native_claude", "sources_available": True},
-        {"model": "claude-opus-5-5", "transport": "native-claude", "sources_available": True},
+        {"model": "Claude-Opus-5-6", "transport": "native_claude", "sources_available": True},
+        {"model": "claude-opus-5-6", "transport": "native-claude", "sources_available": True},
     ):
         with pytest.raises(product_policy.ProductPolicyError) as lookalike_exc:
             loaded.is_ukrainian_review_seat("claude", "anthropic", **call_kwargs)
         assert lookalike_exc.value.code == "lookalike_seat_name"
     with pytest.raises(product_policy.ProductPolicyError) as bad_sources_exc:
         loaded.is_ukrainian_review_seat(
-            "claude", "anthropic", model="claude-opus-5-5", transport="native_claude", sources_available="yes"  # type: ignore[arg-type]
+            "claude", "anthropic", model="claude-opus-5-6", transport="native_claude", sources_available="yes"  # type: ignore[arg-type]
         )
     assert bad_sources_exc.value.code == "decision_input_invalid"
 
@@ -4019,6 +4019,22 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
     assert amb_exc.value.code == "policy_ambiguous"
 
 
+def test_a_v2_policy_written_for_opus_55_still_loads_and_names_the_current_seat():
+    """Defect class: moving the Claude seat makes a product's valid v2 file unreadable, which stops all its dispatches."""
+    from lu_machinery.orchestration import product_policy
+
+    seats = _v2_policy_doc()["seats"]["ukrainian_review_seats"]
+    earlier = [{**seat, "model": "claude-opus-5-5"} if seat["route"] == "claude" else seat for seat in seats]
+    policy = product_policy.parse_policy(_v2_policy_doc(seats=earlier), file_name="admission_policy.v2.json")
+    admitted = {
+        model: policy.is_ukrainian_review_seat(
+            "claude", "anthropic", model=model, transport="native_claude", sources_available=True
+        )
+        for model in ("claude-opus-5-6", "claude-opus-5-5")
+    }
+    assert admitted == {"claude-opus-5-6": True, "claude-opus-5-5": False}
+
+
 def test_a_v2_policy_with_any_other_new_seat_is_refused():
     """Defect class: schema v2 widens the safety envelope beyond the single operator-ordered Opus seat."""
     from lu_machinery.orchestration import product_policy
@@ -4029,13 +4045,13 @@ def test_a_v2_policy_with_any_other_new_seat_is_refused():
     ]
 
     # Positive tightening control: v2 with only the v1 seats (without anthropic) is admitted,
-    # and still rejects cross-family models (including claude-opus-5-5) supplied to unpinned seats.
+    # and still rejects cross-family models (including claude-opus-5-6) supplied to unpinned seats.
     tight_v2 = product_policy.parse_policy(_v2_policy_doc(seats=base_v1_seats_in_v2), file_name="admission_policy.v2.json")
     assert tight_v2.schema_version == 2
     assert not any(seat.family == "anthropic" for seat in tight_v2.ukrainian_review_seats)
     assert (
         tight_v2.is_ukrainian_review_seat(
-            "codex", "openai", model="claude-opus-5-5", transport="native_codex", sources_available=True
+            "codex", "openai", model="claude-opus-5-6", transport="native_codex", sources_available=True
         )
         is False
     )
@@ -4058,9 +4074,9 @@ def test_a_v2_policy_with_any_other_new_seat_is_refused():
         {"route": "claude", "family": "anthropic", "model": "claude-haiku-5-5", "transport": "native_claude", "requires_sources": True},
         {"route": "claude", "family": "anthropic", "model": "claude-fable-5-1", "transport": "native_claude", "requires_sources": True},
         {"route": "claude", "family": "anthropic", "model": None, "transport": "native_claude", "requires_sources": True},
-        {"route": "claude", "family": "anthropic", "model": "claude-opus-5-5", "transport": "agy", "requires_sources": True},
-        {"route": "claude", "family": "anthropic", "model": "claude-opus-5-5", "transport": "native_claude", "requires_sources": False},
-        {"route": "opencode", "family": "anthropic", "model": "claude-opus-5-5", "transport": "opencode", "requires_sources": True},
+        {"route": "claude", "family": "anthropic", "model": "claude-opus-5-6", "transport": "agy", "requires_sources": True},
+        {"route": "claude", "family": "anthropic", "model": "claude-opus-5-6", "transport": "native_claude", "requires_sources": False},
+        {"route": "opencode", "family": "anthropic", "model": "claude-opus-5-6", "transport": "opencode", "requires_sources": True},
         {"route": "opencode", "family": "google", "model": None, "transport": "opencode", "requires_sources": True},
         {"route": "cursor", "family": "openai", "model": None, "transport": "cursor", "requires_sources": True},
     ]

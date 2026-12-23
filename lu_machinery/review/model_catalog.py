@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ if __name__ == "__main__":
 if TYPE_CHECKING:
     from lu_machinery.review.role_resolution import RoleResolution
 
+_LOG = logging.getLogger(__name__)
 CATALOG_PATH = Path(__file__).resolve().parents[1] / "config" / "model_catalog.yaml"
 PROJECT_ROOT = CATALOG_PATH.parents[2]
 CATALOG_SCHEMA_VERSIONS = {"legacy": "model-catalog.v1", "routing": "model-catalog.v1.1"}
@@ -770,6 +772,46 @@ def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
         )
 
 
+def narrow_overridden_ukrainian_seats(
+    catalog: dict[str, Any], packaged: dict[str, Any], sources: dict[str, str], override: str,
+    check: Callable[[dict[str, Any]], None],
+) -> None:
+    """Take ``ukrainian`` off a seat route whose model lost ``ukrainian_review`` to a host override, in place.
+
+    The override replaces the whole ``roles`` list. One written before the seat moved to its model lacks the role,
+    and that may cost the host this one review route, not every dispatch (#3160). Only that is excused: ``check``,
+    the file's registered schema, first gets the catalog with the role put back and raises on any other fault.
+    """
+    models, shipped, seats = catalog.get("models"), packaged.get("models"), catalog.get("seats")
+    if not isinstance(models, dict) or not isinstance(shipped, dict) or not isinstance(seats, dict):
+        return
+    restored: dict[str, Any] = {}
+    for model_id, model in models.items():
+        held = shipped[model_id].get("roles", ()) if model_id in shipped else ()
+        roles = model.get("roles") if isinstance(model, dict) else None
+        if "ukrainian_review" in held and isinstance(roles, list) and "ukrainian_review" not in roles:
+            restored[model_id] = {**model, "roles": [*roles, "ukrainian_review"]}
+    if not restored:
+        return
+    check({**catalog, "models": {**models, **restored}})
+    for seat_name, seat in seats.items():
+        model_id = seat["model_id"]
+        if model_id not in restored:
+            continue
+        for route_name, route in seat["routes"].items():
+            field = f"seats.{seat_name}.routes.{route_name}.review_profiles"
+            profiles = route.get("review_profiles", [])
+            if "ukrainian" not in profiles or sources[field] == override:
+                continue
+            route["review_profiles"] = [profile for profile in profiles if profile != "ukrainian"]
+            sources[field] = override
+            _LOG.warning(
+                "model_catalog.yaml: models.%s.roles has no ukrainian_review, so seats.%s.%s takes no Ukrainian review. "
+                "Remove the models.%s block from the host override, or add ukrainian_review to its roles.",
+                model_id, seat_name, route_name, model_id,
+            )
+
+
 def validate_catalog(data: Any) -> dict[str, Any]:
     """Validate the catalog structure without enforcing wall-clock freshness."""
     # Normalize the top-level date without mutating the caller's object. This
@@ -1219,7 +1261,7 @@ def canonical_model_id(model: Any, catalog: dict[str, Any] | None = None) -> str
 
     Matches case-insensitively through catalog aliases and harness prefixes
     (``codex:gpt-6-luna``, ``openai/gpt-6-luna``), drops a bracketed context
-    suffix (``claude-opus-5-5[1m]``), and resolves a provider variant such as
+    suffix (``claude-opus-5-6[1m]``), and resolves a provider variant such as
     ``gpt-6-luna-high`` to the longest catalog id it extends. A variant names
     that model only when everything after the id is one effort or thinking
     suffix (``VARIANT_SUFFIX``); ``claude-opus-5-6`` is an unknown model, not

@@ -91,14 +91,14 @@ def _paced(tmp_path, defer="cadence", *, cap=1, release_hold=False):
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
             decision=None, confirmed=None, head="a", meanwhile=None, early=None, paced=False,
-            stopped=None, meter=None):
+            stopped=None, meter=None, account=None):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
     args = cli.build_parser().parse_args(argv)
     submission = queue.Submission(argv)
     try:
-        submission.bind(args, "codex", repo, task_id, brief)
+        submission.bind(args, "codex", repo, task_id, brief, account)
         with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
                                       refusal_reason=store.RefusalReason.HOST_PREFLIGHT):
             submission.arrive(args, "codex", decision)
@@ -275,6 +275,33 @@ def test_another_spelling_of_the_same_job_joins_it(waiting):
     _submit("plain", "--pinned-head", "AB" * 20, model="opus", refusal=_refusal())
     assert _submit("spelled", "--pinned-head", "ab" * 20, model=newest, refusal=_refusal()).joined
     assert not _submit("elsewhere", "--pinned-head", "ab" * 20, model=newest, repo="other", refusal=_refusal()).joined
+
+
+def test_a_start_that_asks_for_anything_else_is_another_job(waiting, tmp_path, monkeypatch):
+    """Defect class (F5 of #3346): the second caller gets the first run's id, and what it asked for never runs."""
+    _submit("paced", refusal=_paced(tmp_path), account="b-sub")
+    assert isinstance(_submit("other-subscription", account="sub", meter="codex:a"), queue.Submission)
+    store.record_path("other-subscription").unlink()
+
+    def job(*flags, account=None):
+        argv = ["dispatch", "--agent", "codex", "--model", "m", "--prompt", "x", *flags]
+        submission = queue.Submission(argv)
+        submission.bind(cli.build_parser().parse_args(argv), "codex", "public", "id", b"x", account)
+        return submission.request["file"]
+
+    # Every option of dispatch, so that one added later is asked about too.
+    takes_no_part = queue._NOT_THE_JOB | {"help", "agent", "model", "mode", "repo", "conflicting_account", "job_kind"}
+    [commands] = [action for action in cli.build_parser()._actions if action.dest == "command"]
+    options = [action for action in commands.choices["dispatch"]._actions if action.dest not in takes_no_part]
+    asked = {action.dest: job(action.option_strings[0], *(
+        [] if action.nargs == 0 else [str(next(iter(action.choices or ["7"])))])) for action in options}
+    asked.update(plain=job(), mode=job("--mode", "workspace-write"), sub=job(account="sub"), b_sub=job(account="b-sub"))
+    assert {"effort", "server", "branch", "pinned_head", "owned_path"} < asked.keys()
+    assert len(set(asked.values())) == len(asked)
+    # The same job again: another name, reason or spelling.
+    assert job("--task-id", "again", "--initiator", "me", "--no-queue", "--hard-timeout", "7200") == asked["plain"]
+    monkeypatch.chdir(tmp_path)
+    assert job("--cwd", "tree") == job("--cwd", str(tmp_path / "tree"))
 
 
 def test_a_try_that_is_refused_again_keeps_waiting_and_a_final_refusal_is_recorded_once(waiting, monkeypatch):

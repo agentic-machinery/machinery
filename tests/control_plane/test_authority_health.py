@@ -418,18 +418,17 @@ def test_api_and_cli_status_fail_closed_without_driver_details(monkeypatch, tmp_
     monkeypatch.setattr(fleet_router, "recent_runtime_records", lambda **kwargs: {"records": []})
     with TestClient(app) as client:
         health = client.get("/api/fleet/health").json()
-        overview = client.get("/api/fleet/overview").json()
     assert health["ok"] is False
     monkeypatch.setattr(fleet_overview, "build_fleet_overview", lambda **kwargs: {"available": False})
     assert cli.main(["fleet", "status", "--root", str(tmp_path / "absent")]) == cli.EXIT_OK
     captured = capsys.readouterr()
     cli_result = json.loads(captured.out)
     assert cli_result["health"]["healthy"] is False
-    for status in (health, overview["health"], cli_result["plane_status"]):
+    for status in (health, cli_result["plane_status"]):
         assert status["schema"]["db_error"] == expected
         assert status["store"]["reachable"] is False
         assert status["schema"]["store"]["reachable"] is False
         assert "authority_unsupported_component" not in json.dumps(status)
-    public_output = json.dumps([health, overview, cli_result]) + captured.err + caplog.text
+    public_output = json.dumps([health, cli_result]) + captured.err + caplog.text
     assert marker not in public_output
     assert "Traceback" not in public_output

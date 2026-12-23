@@ -24,8 +24,8 @@ Designed cleanup dead letters (`EXPECTED_CLEANUP_REASONS`: `expired_by_cleanup`
 from deliberate `deliveries expire-stale --apply` runs, and `recipient_settled`
 from expected cleanup of mail to a settled task) are not unresolved faults. No
 recent failure window total, `by_cause` count, `failure_lifetime.dead_letters`
-total, alert gauge or fleet authority-health window (`/api/fleet/health` and
-`/api/fleet/overview`) counts them. Instead, each `dead_letters` window reports
+total, alert gauge or fleet authority-health window (`/api/fleet/health`)
+counts them. Instead, each `dead_letters` window reports
 them explicitly under `excluded_cleanup` (`total` and `by_reason`), and
 `failure_lifetime.dead_letters_excluded_cleanup` reports their lifetime total;
 the raw compatibility `dead_letters` total still includes both reasons. A

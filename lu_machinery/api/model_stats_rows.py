@@ -708,7 +708,7 @@ retired_subscription_model = _RetiredSubscriptionModelCache()
 
 
 def _spelling(raw: object) -> str:
-    """A model spelling without its bracketed context suffix (``claude-opus-5-5[1m]``)."""
+    """A model spelling without its bracketed context suffix (``claude-opus-5-6[1m]``)."""
     return raw.split("[", 1)[0].strip() if isinstance(raw, str) else ""
 
 
