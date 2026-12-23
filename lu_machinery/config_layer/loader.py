@@ -668,10 +668,6 @@ def _resolve(
                         override_source=override_source,
                         sources=sources,
                     )
-                    if safe_name == "model_catalog.yaml":
-                        from lu_machinery.review.model_catalog import narrow_overridden_ukrainian_seats
-
-                        narrow_overridden_ukrainian_seats(merged_data, base_data, sources, override_source)
             else:
                 merge_mode = "replace"
                 merged_data = override_data
@@ -689,6 +685,13 @@ def _resolve(
     if apply_registered_schema:
         from lu_machinery.config_layer.schemas import validate_config
 
+        if safe_name == "model_catalog.yaml" and override_path is not None and merge_mode == "merge":
+            from lu_machinery.review.model_catalog import narrow_overridden_ukrainian_seats
+
+            narrow_overridden_ukrainian_seats(
+                merged_data, base_data, sources, f"override:{override_path.name}",
+                lambda restored: validate_config(safe_name, restored, report_path),
+            )
         validate_config(safe_name, merged_data, report_path)
     if override_path is not None:
         if safe_name in NON_LIVE_CONFIGS:

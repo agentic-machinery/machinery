@@ -7,7 +7,7 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -774,12 +774,13 @@ def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
 
 def narrow_overridden_ukrainian_seats(
     catalog: dict[str, Any], packaged: dict[str, Any], sources: dict[str, str], override: str,
+    check: Callable[[dict[str, Any]], None],
 ) -> None:
     """Take ``ukrainian`` off a seat route whose model lost ``ukrainian_review`` to a host override, in place.
 
     The override replaces the whole ``roles`` list. One written before the seat moved to its model lacks the role,
-    and that may cost the host this one review route, not every dispatch (#3160). Only that is excused: the catalog
-    must pass validation with the role put back, so any other fault in the override is still refused.
+    and that may cost the host this one review route, not every dispatch (#3160). Only that is excused: ``check``,
+    the file's registered schema, first gets the catalog with the role put back and raises on any other fault.
     """
     models, shipped, seats = catalog.get("models"), packaged.get("models"), catalog.get("seats")
     if not isinstance(models, dict) or not isinstance(shipped, dict) or not isinstance(seats, dict):
@@ -792,10 +793,7 @@ def narrow_overridden_ukrainian_seats(
             restored[model_id] = {**model, "roles": [*roles, "ukrainian_review"]}
     if not restored:
         return
-    try:
-        validate_catalog({**catalog, "models": {**models, **restored}})
-    except ModelCatalogError:
-        return
+    check({**catalog, "models": {**models, **restored}})
     for seat_name, seat in seats.items():
         model_id = seat["model_id"]
         if model_id not in restored:

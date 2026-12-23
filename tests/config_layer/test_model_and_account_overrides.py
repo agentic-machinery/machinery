@@ -38,6 +38,7 @@ from lu_machinery.fleet import routing_policy
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount
 from lu_machinery.lint import lint_model_catalog
 from lu_machinery.review import reviewer_scheduler, ukrainian_seats
+from lu_machinery.review.model_catalog import load_model_catalog
 from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, resolve_reviewer
 
 
@@ -156,6 +157,22 @@ def test_the_old_roles_exception_hides_no_other_fault_of_the_override(tmp_path: 
     path = _write_override(_make_override_dir(tmp_path), "model_catalog.yaml", yaml.safe_dump(fault))
     with pytest.raises(ConfigOverrideError, match="not an eligible Ukrainian review route"):
         load_config("model_catalog.yaml", override_dir=path.parent)
+
+
+def test_a_bad_account_edit_beside_the_old_roles_keeps_the_last_valid_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the old-roles exception raises an untyped refusal, and a warm reader loses its valid catalog."""
+    override: dict[str, Any] = {"models": {"claude-opus-5-6": {"roles": [
+        "orchestration", "architecture", "agentic_coding", "standard_review", "critical_review", "security_review",
+    ]}}}
+    path = _write_override(_make_override_dir(tmp_path), "model_catalog.yaml", yaml.safe_dump(override))
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(path.parent))
+    warm = load_model_catalog()
+    invocation = "python -m lu_machinery.dispatch dispatch --agent agy --agy-account nobody --model {wire_id} --effort high"
+    override["seats"] = {"google_bounded": {"routes": {"native_b": {"invocation": invocation}}}}
+    path.write_text(yaml.safe_dump(override), encoding="utf-8")
+    with pytest.raises(ConfigOverrideError, match="agy_account_unknown"):
+        load_config("model_catalog.yaml")
+    assert load_model_catalog()["seats"] == warm["seats"]
 
 
 def test_model_catalog_override_updates_agy_wire_model_and_model_families(
