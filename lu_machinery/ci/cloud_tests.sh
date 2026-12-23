@@ -61,9 +61,9 @@ run_host() {
     [ -z "${!variable:-}" ] || passed+=(--env "$variable")
   done
   # As on a runner: the first PID namespace (process liveness is proven only there), temporary
-  # folders on a disk that can hold an overlay mount, and room for open files.
+  # folders on a disk that can hold an overlay mount, and as many open files as the session allows.
   mkdir -m 1777 "$state/tmp" "$state/var-tmp"
-  docker run --rm --privileged --network host --pid host --ulimit nofile=65536 "${passed[@]}" \
+  docker run --rm --privileged --network host --pid host --ulimit "nofile=$(ulimit -Hn)" "${passed[@]}" \
     --volume "$state/tmp:/tmp" --volume "$state/var-tmp:/var/tmp" --volume "$browsers:$browsers:ro" \
     --volume "$state:/work" --volume "$self:/cloud_tests.sh:ro" --volume "$ca:/session-ca.crt:ro" \
     "$image" bash /cloud_tests.sh in-container "$@"
