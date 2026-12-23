@@ -13,7 +13,8 @@ requires the adopted product ``uv.lock`` to pin that wheel.
 
 Every gate calls the existing machinery implementation rather than copying gate logic.
 Any ambiguity, moved head, rejected or unreadable review, red check, or queue ejection stops
-advancement for that release version and sends one message.
+advancement for that release version and sends one message. A review start that admission defers, or a
+review checkout that cannot be read, is tried again on the next runs first, up to a limit.
 """
 
 from __future__ import annotations
@@ -92,6 +93,8 @@ _ACTIVE_REVIEW_STATUSES = frozenset({"spawning", "running"})
 _SUPPORTED_TIERS = frozenset({"trivial", "low", "medium", "high", "critical"})
 _READY_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 _PR_HEAD_KEYS = ("head", "review_dispatched_head", "review_retry_head", "queued_head", "merge_state_waiting_head")
+# record_cf_verdict's refusal when it cannot read the reviewed repository's checkout.
+_CHECKOUT_UNREADABLE = "review repository checkout unavailable"
 _REQUIRED_ENV_CHECK = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 
 
@@ -119,6 +122,14 @@ class AdvanceStopError(AdvanceError):
         self.step = step
         self.reason = reason
         self.rollback_status = rollback_status
+
+
+class AdvanceRetryError(AdvanceStopError):
+    """A stop that may clear by itself: nothing was started or recorded, so the next run may try the step again."""
+
+    def __init__(self, step: str, reason: str, *, cause: str) -> None:
+        super().__init__(step, reason)
+        self.cause = cause  # admission | checkout
 
 
 @dataclass(frozen=True)
@@ -1497,6 +1508,31 @@ def release_ci_wait(
     return None
 
 
+def _refused(step: str, reason: str, proc: subprocess.CompletedProcess[str]) -> AdvanceStopError:
+    """The stop for a refused review command, or a retryable one when it was deferred or could not read its checkout."""
+    if proc.returncode == os.EX_TEMPFAIL:
+        return AdvanceRetryError(step, reason, cause="admission")
+    if _CHECKOUT_UNREADABLE in f"{proc.stdout}\n{proc.stderr}":
+        return AdvanceRetryError(step, reason, cause="checkout")
+    return AdvanceStopError(step, reason)
+
+
+def _retry_record(exc: AdvanceRetryError, pending: object, now: dt.datetime) -> dict[str, str] | None:
+    """What to keep in the state while the next run tries again, or ``None`` once the limit is used up.
+
+    An unreadable checkout gets one more run. A deferred admission gets ``admission.release_wait_s`` of
+    ``admission_limits.json`` from its first deferral.
+    """
+    from lu_machinery.orchestration.dispatch_admission import limits_section
+
+    if not isinstance(pending, dict) or (pending.get("step"), pending.get("cause")) != (exc.step, exc.cause):
+        return {"step": exc.step, "cause": exc.cause, "since": now.isoformat()}
+    waited = now - dt.datetime.fromisoformat(pending["since"])
+    if exc.cause == "admission" and waited.total_seconds() < limits_section(None)["release_wait_s"]:
+        return pending
+    return None
+
+
 def _advance_pr(
     ports: AdvancePorts,
     state_dir: Path,
@@ -1740,7 +1776,12 @@ def _advance_pr_review(
             return waiting
         pr_state[marker] = head_sha
         _save_state(state_dir, state)
-        if not ports.dispatch_review(fleet_repo, pr_number, kind, head_sha):
+        try:
+            dispatched = ports.dispatch_review(fleet_repo, pr_number, kind, head_sha)
+        except AdvanceRetryError:
+            pr_state.pop(marker)  # no review started, so the next run may dispatch it
+            raise
+        if not dispatched:
             # A rerun began between the tick and the dispatcher's fresh CI read.
             pr_state.pop(marker)
             _save_state(state_dir, state)
@@ -1828,7 +1869,8 @@ def _advance_pr_review(
             else None,
         )
     except AdvanceStopError as exc:
-        raise AdvanceStopError(f"{step_prefix}_record_review", exc.reason) from None
+        exc.step = f"{step_prefix}_record_review"
+        raise
     if (
         not isinstance(receipt, dict)
         or receipt.get("task") != selected_run.task_id
@@ -1976,6 +2018,8 @@ def advance_release(
                     rollback_status=str(halted["rollback_status"]) if halted.get("rollback_status") else None,
                 )
 
+        # Any other outcome that saves the state forgets the wait.
+        pending_retry = rel_state.pop("retry", None)
         try:
             # Release provenance: no review, enqueue or ready message for an unproven tag.
             digests = extract_release_digests(release, ports.release_tag_commit(release.tag))
@@ -2162,6 +2206,16 @@ def advance_release(
                 notified=True,
             )
         except AdvanceStopError as exc:
+            reason = exc.reason
+            if isinstance(exc, AdvanceRetryError):
+                retry = _retry_record(exc, pending_retry, effective_now)
+                if retry is not None:
+                    rel_state["retry"] = retry
+                    _save_state(resolved_state_dir, state)
+                    return AdvanceReport(
+                        status="waiting", step=exc.step, detail=f"trying again on the next run: {reason}", version=version,
+                    )
+                reason = f"still refused since {pending_retry['since']}: {reason}"
             return _halt_and_notify(
                 ports,
                 resolved_state_dir,
@@ -2169,7 +2223,7 @@ def advance_release(
                 rel_state,
                 version=version,
                 step=exc.step,
-                reason=exc.reason,
+                reason=reason,
                 rollback_status=exc.rollback_status,
             )
 
@@ -2513,9 +2567,10 @@ class LiveAdvancePorts:
         )
         proc = self._run(argv, cwd=self.primary, env=env, timeout=300)
         if proc.returncode != 0:
-            raise AdvanceStopError(
+            raise _refused(
                 f"{kind.replace('-', '_')}_dispatch_review",
                 f"dispatch-review refused: {_single_line(proc.stderr or proc.stdout)}",
+                proc,
             )
 
         try:
@@ -2574,9 +2629,10 @@ class LiveAdvancePorts:
                 timeout=600,
             )
         if proc.returncode != 0:
-            raise AdvanceStopError(
+            raise _refused(
                 "record_review",
                 f"record_cf_verdict refused {task_id}: {_single_line(proc.stderr or proc.stdout)}",
+                proc,
             )
         try:
             receipt = json_depth.loads(proc.stdout, max_depth=128)
