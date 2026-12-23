@@ -1,7 +1,8 @@
 """Stdlib-only byte relay on both sides of the page-check browser's network boundary (#3154).
 
 Each route is ``LISTEN=CONNECT``. An end is ``tcp:HOST:PORT``, ``unix:PATH``, or ``fd:N`` for a listening
-Unix socket the parent already bound. The relay prints one JSON list with each route's TCP port (null for the
+Unix socket the parent already bound. A listening HOST may name several addresses, with commas; one whose
+address family this network does not have is left out. The relay prints one JSON list with each route's TCP port (null for the
 others) once it listens, and ends when its stdin closes, so it never outlives the process that started it.
 """
 
@@ -21,7 +22,7 @@ async def _listen(end: str, handler) -> asyncio.Server:
     if kind == "unix":
         return await asyncio.start_unix_server(handler, value)
     host, _, port = value.rpartition(":")
-    return await asyncio.start_server(handler, host, int(port))
+    return await asyncio.start_server(handler, host.split(","), int(port))
 
 
 async def _connect(end: str):
@@ -33,11 +34,10 @@ async def _connect(end: str):
 
 
 async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    with contextlib.suppress(OSError):
-        while data := await reader.read(65536):
-            writer.write(data)
-            await writer.drain()
-        writer.write_eof()
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
+    writer.write_eof()
 
 
 def _handler(connect: str):
@@ -47,6 +47,7 @@ def _handler(connect: str):
             with contextlib.suppress(OSError):
                 far_reader, far_writer = await _connect(connect)
                 writers.append(far_writer)
+                # A reset on either side ends the gather, so the other side is closed too instead of waiting.
                 await asyncio.gather(_pump(reader, far_writer), _pump(far_reader, writer))
         finally:
             for stream in writers:

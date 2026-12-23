@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import select
+import signal
 import socket
+import struct
 import threading
 import time
 from collections.abc import Iterator
@@ -55,8 +59,8 @@ def outside() -> Iterator[tuple[str, int, list[str]]]:
             thread.join()
 
 
-@pytest.fixture
-def site() -> Iterator[int]:
+@pytest.fixture(params=["127.0.0.1"])
+def site(request: pytest.FixtureRequest) -> Iterator[int]:
     class _Page(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             body = b"<!doctype html><title>site</title><p>built page</p>"
@@ -69,7 +73,10 @@ def site() -> Iterator[int]:
         def log_message(self, fmt: str, *args: object) -> None:
             return
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), _Page) as server:
+    class _Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if request.param == "::1" else socket.AF_INET
+
+    with _Server((request.param, 0), _Page) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         yield server.server_port
         server.shutdown()
@@ -191,3 +198,66 @@ def test_a_host_that_cannot_isolate_the_browser_gets_a_typed_failure(
         ).__enter__()
     assert failure.value.reason_code == "browser_sandbox_unavailable"
     assert not started.exists()
+
+
+@pytest.mark.parametrize("site", ["::1"], indirect=True)
+def test_a_site_on_ipv6_loopback_loads(site: int) -> None:
+    """Defect class: verify_run accepts a loopback address that the browser's namespace does not serve."""
+    deadline = time.monotonic() + 60
+    with verify_pages.ChromeCdpAdapter(deadline=deadline, base_url=f"http://[::1]:{site}") as browser:
+        browser._send("Target.createTarget", {"url": f"http://[::1]:{site}/"}, deadline=deadline)
+        wait_until(lambda: "site" in [target["title"] for target in browser._send(
+            "Target.getTargets", {}, deadline=deadline)["targetInfos"]], interval=0.05, message="the site is loaded")
+
+
+def test_a_start_that_times_out_leaves_no_namespace_behind(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Defect class: the boundary's processes outlive a start that ran out of time."""
+    stalled = tmp_path / "stalled.py"
+    stalled.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    monkeypatch.setattr(page_browser, "machinery_path", lambda _name: stalled)
+    with pytest.raises(page_browser.PageBrowserError) as failure:
+        page_browser.HostBrowser(tmp_path, 4321).start(time.monotonic() + 2)
+    assert failure.value.reason_code == "browser_startup_timeout"
+    left = []
+    for process in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            if bytes(stalled) in (process / "cmdline").read_bytes():  # bubblewrap's, its init's included
+                left.append(process)
+    assert not left
+
+
+def test_the_browser_never_joins_a_namespace_that_took_over_the_process_number(tmp_path: Path) -> None:
+    """Defect class: the holder ends, its number is reused, and Chrome joins another sandbox."""
+    ended, other = (page_browser.HostBrowser(tmp_path / name, 4321) for name in ("ended", "other"))
+    deadline = time.monotonic() + 60
+    try:
+        for host in (ended, other):
+            host.exchange.mkdir()
+            pid = host._hold(Path("/usr/bin/true"), deadline)
+        assert ended.init is not None
+        signal.pidfd_send_signal(ended.init, signal.SIGKILL)
+        wait_until(lambda: select.select([ended.init], [], [], 0)[0], timeout=10, message="the first holder ended")
+        with pytest.raises(page_browser.PageBrowserError, match="ended before the browser joined it"):
+            ended._launch(Path("/usr/bin/true"), page_browser._system("nsenter"), pid, deadline)
+    finally:
+        ended.stop()
+        other.stop()
+
+
+def test_a_reset_by_the_site_closes_the_browsers_connection() -> None:
+    """Defect class: a relay hides a crash or a reset, and the check waits for its whole budget instead."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        relay = page_browser._relay([f"tcp:127.0.0.1:0=tcp:127.0.0.1:{server.getsockname()[1]}"], [],
+                                    str(page_browser.machinery_path("ops/page_relay.py")))
+        try:
+            port = page_browser._ports(relay, time.monotonic() + 30, "the relay did not start")[0]
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+                client.sendall(b"request")
+                far = server.accept()[0]
+                assert far.recv(16) == b"request"
+                far.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                far.close()  # a reset, not an orderly end
+                assert client.recv(1) == b""
+        finally:
+            page_browser._end(relay, 5)
