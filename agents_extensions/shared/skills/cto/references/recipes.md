@@ -194,6 +194,13 @@ before you act on it. Assign a successor this cycle to each PR confirmed ownerle
 mode the integration owner takes queue work), and begin its brief with
 `lu_machinery.orchestration.pr_ownership accept --pr <N> --repo <owner/name>`.
 
+To give an open PR to a write task that already runs:
+`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.pr_ownership move --pr <N> --repo <owner/name> --to <task> --reason <text>`.
+It grants the task the PR's changed files, records the old and the new holder and prints the reviews of the head.
+It refuses while another task that may own the PR still runs, because nothing can stop a push already under way: wait
+for that task to end or cancel it, then run the move again. A review still in the queue is refused at its start; the
+new owner orders it again. Tell the new owner through Fleet Comms.
+
 Read `pr_ownership status` before using custody:
 
 - The prior worker is live and waits in the merge queue: the successor runs

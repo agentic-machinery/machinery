@@ -1265,8 +1265,12 @@ def _grant_worktree(record: dict) -> Path:
     return Path(record["worktree_path"]).resolve(strict=True)
 
 
-def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, approval_ref: str) -> dict:
-    """Append attributable approval for an honest worker; caller identity is unauthenticated."""
+def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, approval_ref: str,
+                pull_request: dict | None = None) -> dict:
+    """Append attributable approval for an honest worker; caller identity is unauthenticated.
+
+    ``pull_request`` (number, branch, head) is an open one the run gets with its files (``pr_ownership move``).
+    """
     from lu_machinery.dispatcher import ownership
 
     if not reason.strip() or not approval_ref.strip() or not paths:
@@ -1291,7 +1295,8 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
             raise ValueError("task worktree changed during grant validation")
         ownership.effective_scope(record)
         request = dict(task_id=task_id, run_nonce=run_nonce, owned_paths=normalized,
-                       reason=reason, approval_ref=approval_ref)
+                       reason=reason, approval_ref=approval_ref,
+                       **({"pull_request": pull_request} if pull_request else {}))
         grant = next((old for old in record.get("owned_path_grants", [])
                       if all(old.get(key) == value for key, value in request.items())), None)
         if grant is None:

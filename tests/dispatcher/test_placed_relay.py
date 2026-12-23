@@ -240,6 +240,35 @@ def test_takeover_checks_the_live_successor_and_persists_only_on_authority(place
         assert receipt["successor"] == TASK and receipt["head"] == placed.pr["headRefOid"]
 
 
+def test_a_moved_pr_reaches_the_placed_task_with_its_files_branch_and_history(placed, monkeypatch, capsys):
+    """Defect class (#3414): the task a coordinator gave a PR to is refused on the peer: another branch in its dispatch,
+    files outside its paths, or the last holder's commits counted as its own."""
+    from lu_machinery.orchestration.integration_sweep import GitHubAdapter
+
+    monkeypatch.setattr(pr_ownership, "_rerun_allowance", lambda *args: "unspent")
+    monkeypatch.setattr(pr_ownership, "liveness", lambda row: bool(row) and row["status"] == "running")
+    monkeypatch.setattr(GitHubAdapter, "pr_files", lambda self, repo, number: ["theirs.py"])
+    record = json.loads(placed.path.read_text())
+    del record["publish_branch"]
+    placed.path.write_text(json.dumps(record))
+    accept = ["accept", "--repo", REPO, "--pr", "17"]
+    assert pr_ownership.main(accept) != 0
+    move = ["move", "--repo", REPO, "--pr", "17", "--to", TASK, "--reason", "holder ended"]
+    assert pr_ownership.main(move) == 1  # the peer's worker cannot give the order
+    with monkeypatch.context() as coordinator:
+        for name in (ownership.TASK_ID_ENV, ownership.PLACED_WORKTREE_ENV, peer_relay.RELAY_ENV):
+            coordinator.delenv(name)
+        coordinator.setenv("LU_TASKS_DIR", str(placed.tasks))
+        capsys.readouterr()
+        assert pr_ownership.main(move) == 0, capsys.readouterr().out
+        main_record = {**store.read(TASK), "worktree_branch": "codex/successor"}
+        assert git._delivery_refs(main_record) == ["refs/heads/codex/successor", f"refs/heads/{BRANCH}"]
+    assert pr_ownership.main(accept) == 0
+    scope = ownership._load_record(TASK)
+    assert ownership.effective_scope(scope) == ["original.py", "theirs.py"]
+    assert ownership.inherited_heads(scope) == ["b" * 40]
+
+
 def test_placed_accept_never_drops_an_explicit_empty_predecessor(placed, monkeypatch):
     """An empty queue-custody argument must not silently become an ordinary ownership transfer."""
     monkeypatch.setattr(pr_ownership, "liveness", bool)

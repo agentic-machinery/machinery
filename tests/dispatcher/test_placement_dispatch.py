@@ -2125,7 +2125,7 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "stacked_unpublished", "stacked_live", "stacked_retargeted", "fast_forward_outside",
                                   "opsec_refused", "artifact_directory_refused", "report_missing",
                                   "merged_then_new_main", "unmerged_on_new_main", "merged_then_start",
-                                  "advanced_scratch_lost"])
+                                  "advanced_scratch_lost", "moved_pr", "moved_pr_outside"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
@@ -2134,7 +2134,9 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     Main advancing after dispatch must neither count as outside work nor hide edits already merged into main.
     A reply without its changes line lands like any other: refusing it threw the run's finished commits away.
     A worker whose pull request merged and who then moved to new main, or back to its start, has nothing left to land: it is done with the
-    merge SHA, while the same tip without a merged pull request of the task stays refused."""
+    merge SHA, while the same tip without a merged pull request of the task stays refused.
+    A worker that got another task's pull request (#3414) publishes on that branch, not on a second one; the history it
+    took over is not its own work, and what it adds outside its paths still is."""
     remote = local_origin
     merged = case in {"worker_merged", "advanced_squash", "advanced_merge", "advanced_merged_outside",
                       "advanced_wrong_head", "advanced_wrong_base", "advanced_missing_pr", "advanced_lookup_error",
@@ -2155,7 +2157,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)  # the test base is longer
     (tmp_path / "var-tmp").mkdir()
-    gated, too_late, pushes = [], [], []
+    gated, too_late, pushes, given = [], [], [], []
 
     class SupervisorDied(BaseException):
         pass
@@ -2231,6 +2233,16 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         if case in {"advanced_outside", "advanced_merged_outside"}:
             (cwd / "unowned.txt").write_text("authored after the advance\n")
             run_git(cwd, "add", "unowned.txt")
+        if case.startswith("moved_pr"):  # the ended holder's head: an edit outside our paths, reverted, so no PR file
+            (cwd / "unowned.txt").write_text("the holder's\n")
+            run_git(cwd, "add", "unowned.txt")
+            run_git(cwd, *identity, "commit", "-qm", "Holder edit")
+            run_git(cwd, "rm", "-q", "unowned.txt")
+            run_git(cwd, *identity, "commit", "-qm", "Holder revert")
+            given.append({"number": 9, "branch": "moved", "head": run_git(cwd, "rev-parse", "HEAD")})
+            if case == "moved_pr_outside":
+                (cwd / "unowned.txt").write_text("ours\n")
+                run_git(cwd, "add", "unowned.txt")
         if case in {"reverted_outside_owned_paths", "fast_forward_outside"}:  # an earlier edit still counts
             (cwd / "unowned.txt").write_text("outside the owned paths\n")
             run_git(cwd, "add", "unowned.txt")
@@ -2248,8 +2260,9 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         run_git(cwd, "add", "placed.txt")
         run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
                 f"Placed change\n\nX-Agent: codex/{TASK}")
-        if merged or case in {"worker_pushed", "takeover_pushed", "advanced_live", "stacked_live"}:
-            branch = "pr-head" if case == "takeover_pushed" else store.read(TASK)["worktree_branch"]
+        if merged or case in {"worker_pushed", "takeover_pushed", "advanced_live", "stacked_live", "moved_pr",
+                              "moved_pr_outside"}:
+            branch = "pr-head" if case == "takeover_pushed" else "moved" if case.startswith("moved_pr") else store.read(TASK)["worktree_branch"]
             real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch}")
             published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
             if merged:  # GitHub keeps the PR head even when closeout deletes the branch.
@@ -2312,10 +2325,11 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     real_communicate = worker.communicate
 
     def running(*args, **kwargs):  # main waits on the running unit: the run is live, so grants are admitted
-        if case == "granted_during_run" and not store.read(TASK).get("owned_path_grants"):
+        if (case == "granted_during_run" or given) and not store.read(TASK).get("owned_path_grants"):
             with pytest.MonkeyPatch.context() as coordinator:
                 coordinator.delenv(worker.ownership.TASK_ID_ENV, raising=False)
-                store.grant_paths(TASK, store.read(TASK)["run_nonce"], list(GRANTED), "test grant", "test-ref")
+                store.grant_paths(TASK, store.read(TASK)["run_nonce"], ["placed.txt"] if given else list(GRANTED),
+                                  "test grant", "test-ref", *given)
         return real_communicate(*args, **kwargs)
 
     monkeypatch.setattr(worker, "communicate", running)
@@ -2363,7 +2377,13 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         elsewhere.mkdir()
         (world.tasks / f"{TASK}.artifacts").symlink_to(elsewhere, target_is_directory=True)
     record = world.supervise()
+    if case.startswith("moved_pr"):
+        assert run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}") == ""
+        branch = "moved"
     advertised = run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}").split()
+    if case == "moved_pr_outside":
+        assert record["placement_landing_refusal"] == "outside_owned_paths: unowned.txt" and record["status"] == "failed"
+        return
     if case in {"opsec_refused", "artifact_directory_refused"}:
         assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:opsec")
         assert not advertised and world.index.count(PEER) == 0
@@ -2389,12 +2409,12 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert run_git(remote, "log", "-1", "--format=%P %s", attempted["tip"]) == f"{start} Placed change"
         return
     if case in {"worker_pushed", "takeover_pushed", "worker_merged", "advanced_live", "advanced_squash", "advanced_merge",
-                "advanced_live_merge", "stacked_live", "stacked_retargeted"}:
+                "advanced_live_merge", "stacked_live", "stacked_retargeted", "moved_pr"}:
         assert (record["status"], record["error"]) == ("done", None), record.get("placement_landing_refusal")
         assert not gated and not pushes
         (branch, tip), = published
         assert record["placement_landed_commit"] == record["head_sha"] == tip
-        if case in {"advanced_live", "advanced_merge"}:
+        if case in {"advanced_live", "advanced_merge", "moved_pr"}:
             assert record["change_audit"]["actual"]["files"] == ["placed.txt"]
             assert not record["change_audit"]["unreported"]
         assert record["result_sha256"] == store.digest(Path(record["result_file"]).read_bytes())
