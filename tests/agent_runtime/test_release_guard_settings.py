@@ -404,7 +404,7 @@ def test_install_twice_byte_equal_preserves_user_and_driver_hooks(tmp_path):
     config.install_worktree_guard(cwd)
     assert path.read_bytes() == first
     result = json.loads(first)
-    assert {key: value for key, value in result.items() if key != config.GUARD_NAME} == original
+    assert result == original | config._agy_guard_pair(config.native_hook_command)
     assert list(result).count(config.GUARD_NAME) == 1
     assert path.stat().st_mode & 0o777 == 0o600
     assert config.check_hook_config((path,)).passed
@@ -412,20 +412,27 @@ def test_install_twice_byte_equal_preserves_user_and_driver_hooks(tmp_path):
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("edited", [False, True])
-def test_provision_replaces_only_the_generated_separate_pair(tmp_path, edited):
+@pytest.mark.parametrize("written", ["installer", "primary first", "primary only", "deployer", "edited"])
+def test_provision_replaces_only_the_generated_separate_pair(tmp_path, written):
     """Defect class: a reused workspace that keeps two processes for each command, or loses an operator's edit."""
     separate = {config.GUARD_NAME: config.guard_registration(),
                 config.PRIMARY_GUARD_NAME: config.primary_guard_registration()}
-    if edited:
+    if written == "primary first":  # The installer added a missing guard after the existing members.
+        separate = dict(reversed(separate.items()))
+    if written == "primary only":
+        del separate[config.GUARD_NAME]
+    if written == "edited":
         separate[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = 30
     path = tmp_path / ".agents/hooks.json"
     path.parent.mkdir()
-    user = '{"user-hook" : { "Stop": [] }'
-    path.write_text(f"{user},{json.dumps(separate, indent=2)[1:-1]}}}")  # As earlier releases inserted it.
+    user = {"user-hook": {"Stop": [], "note": "\u0457\ud83d"}}
+    path.write_text(json.dumps(user | separate, sort_keys=written == "deployer", indent=2))
+    before = path.read_bytes()
     config.provision_workspace_guard(tmp_path)
-    expected = separate if edited else config._agy_guard_pair(config.native_hook_command)
-    assert path.read_text() == f"{user},{json.dumps(expected, indent=2)[1:-1]}}}"
+    if written == "edited":
+        assert path.read_bytes() == before
+    else:
+        assert json.loads(path.read_bytes()) == user | config._agy_guard_pair(config.native_hook_command)
     assert config.check_hook_config((path,)).passed
 
 

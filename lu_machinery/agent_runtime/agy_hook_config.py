@@ -32,6 +32,7 @@ import os
 import re
 import runpy
 import shlex
+import signal
 import sys
 import time
 import uuid
@@ -41,7 +42,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, deadline, run_guard, run_guards
+from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, run_guard, run_guards
 from lu_machinery.common import json_depth
 from lu_machinery.common.acp_runtime_lock import process_start_time
 from lu_machinery.common.repo_root import (
@@ -81,11 +82,11 @@ AGY_PROVIDER_SECONDS = {
 AGY_ANSWER_MARGIN = 2
 # Starts an AGY guard entry on the admitted release. The timer of the first interpreter survives exec
 # without its handler, so an alarm while this one starts ends it, and the registered shell command denies.
-# It stops once the hook is loaded: a newer release sets its own timer there, and an older one starts a
-# guard process that an alarm would leave behind.
+# ``run_native_hook`` then takes the timer over. An older release, which has no such limits, would start a
+# guard process that an alarm leaves behind, so its timer stops here.
 _AGY_RE_ENTRY = (
     "import signal; from lu_machinery.agent_runtime import agy_hook_config as hook; "
-    "signal.setitimer(signal.ITIMER_REAL, 0); raise SystemExit(hook.main())"
+    "hasattr(hook, 'AGY_PROVIDER_SECONDS') or signal.setitimer(signal.ITIMER_REAL, 0); raise SystemExit(hook.main())"
 )
 # Claude's Python guard delegators, by mode: ``claude-<stem>`` runs the installed
 # ``agents_extensions.shared.hooks.<stem>`` under the resolved interpreter.
@@ -272,9 +273,16 @@ def run_native_hook(mode: str) -> int:
     seconds = _agy_seconds_left(mode)
     if seconds is None:
         return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
+    # A timer that a re-entry left running stays on until this one replaces it, and it may end first.
+    seconds = min(seconds, signal.getitimer(signal.ITIMER_REAL)[0] or seconds)
+    previous = signal.signal(signal.SIGALRM, lambda *_: end_agy_denied(overdue))
     # A run that is already late still needs a positive time: zero would switch the timer off.
-    with deadline(max(seconds, 0.001), lambda *_: end_agy_denied(overdue)):
+    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
+    try:
         return _run_native_hook(mode)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _run_native_hook(mode: str) -> int:
@@ -674,8 +682,9 @@ def provision_workspace_guard(cwd: Path) -> None:
 
     The caller owns the directory and its lifecycle; never use an ordinary HOME.
     Walk real directories and atomically merge missing guards, retaining existing
-    keys (including disabled guards) and unrelated bytes. Published files have
-    mode 0600.
+    keys (including disabled guards) and unrelated bytes. The separate pair that
+    earlier releases generated becomes the combined one; that rewrites the file
+    with the same other values. Published files have mode 0600.
     """
     if ".." in cwd.parts:
         raise AgyHookConfigError("unsafe_install_path")
@@ -708,17 +717,14 @@ def provision_workspace_guard(cwd: Path) -> None:
         if not isinstance(data, dict):
             raise AgyHookConfigError("invalid_json")
         pair = _agy_guard_pair(native_hook_command)
-        # Earlier releases wrote exactly these bytes for two processes for each shell command.
-        separate = json.dumps({GUARD_NAME: guard_registration(), PRIMARY_GUARD_NAME: primary_guard_registration()}, indent=2)
-        missing = pair if not {GUARD_NAME, PRIMARY_GUARD_NAME} & data.keys() else {
-            name: register()
-            for name, register in ((GUARD_NAME, guard_registration), (PRIMARY_GUARD_NAME, primary_guard_registration))
-            if name not in data  # Preserve explicitly disabled or invalid user wiring.
-        }
-        # Replace or insert only the generated members, keeping unrelated hook bytes unchanged.
-        if separate[1:-1] in original:
-            payload = original.replace(separate[1:-1], json.dumps(pair, indent=2)[1:-1], 1)
+        separate = {GUARD_NAME: guard_registration(), PRIMARY_GUARD_NAME: primary_guard_registration()}
+        # Preserve edited, explicitly disabled or invalid user wiring.
+        generated = all(data.get(name, guard) == guard for name, guard in separate.items())
+        missing = {name: guard for name, guard in (pair if generated else separate).items() if name not in data}
+        if generated and separate.keys() & data.keys():
+            payload = json.dumps({**data, **pair}, indent=2) + "\n"
         elif missing:
+            # Insert only missing members, keeping unrelated hook bytes unchanged.
             end = original.rindex("}")
             member = json.dumps(missing, indent=2)[1:-1]
             payload = original[:end] + ("," if data else "") + member + original[end:]
