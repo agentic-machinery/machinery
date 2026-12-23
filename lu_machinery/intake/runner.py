@@ -265,7 +265,9 @@ def run_intake(
         alert = {"sent": False, "reason": f"alert_state_failed:{exc.reason}", "high_count": 0}
 
     site_updates = (
-        site_updates_fn(all_items, checkouts=advisories_repo_dirs or {}, dry_run=dry_run, now=current_now)
+        site_updates_fn(
+            all_items, checkouts=advisories_repo_dirs or {}, dry_run=dry_run, now=current_now, state_dir=state_dir,
+        )
         if site_updates_fn is not None
         else {"issues": [], "undecided": [], "errors": []}
     )

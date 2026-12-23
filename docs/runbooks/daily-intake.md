@@ -151,8 +151,9 @@ that changes what a site teaches as one issue in that site's repository.
 - **No duplicates:** the body has an update key (``Update key: `site-update:kubernetes-1.38` ``) and a hidden
   marker for each source. Later news with the same key is added to the open issue. After the issue is closed,
   only an urgent item (a release or an exam change) opens a new one. To make the intake use an issue that
-  you filed by hand, add the update key line to its body.
-- **Failures:** the step keeps no state. It looks at all collected items on every run, so the next run repairs
+  you filed by hand, add the update key line to its body. It then gets the sources, and a dated criterion if
+  none has that date. A run waits for another run through `site_updates.lock` in the state directory.
+- **Failures:** the step keeps no other state. It looks at all collected items on every run, so the next run repairs
   a failed write while the item is still in the feed (30 days for most sources). An error is listed under
   `site_updates` in the report and the run exits 1.
 - **Preview:** `.venv/bin/python -I -m lu_machinery.intake run --collectors kubedojo --no-llm --dry-run --json`

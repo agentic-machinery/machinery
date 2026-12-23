@@ -1,6 +1,6 @@
 """Turn intake news that changes what a site teaches into one tracked issue in that site's repository.
 
-GitHub is the only record. Every run looks at all collected items, not only the unseen ones, and an
+GitHub is the only record; a lock file lets one run write at a time. Every run looks at all collected items, not only the unseen ones, and an
 issue body names the change (``Update key``) and each source item it covers. So a repeated run writes
 nothing, and a failed write is repaired by the next run while the item is still in the feed.
 
@@ -11,9 +11,11 @@ a code span, and a link only inside an autolink that it cannot close.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import re
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -32,8 +34,9 @@ from lu_machinery.intake.kubedojo import (
     KUBEDOJO_PROJECT_KEY,
 )
 from lu_machinery.intake.models import IntakeItem
-from lu_machinery.intake.persist import publish_fleet_message
+from lu_machinery.intake.persist import default_state_dir, publish_fleet_message
 from lu_machinery.orchestration import fleet_repos, issue_stream_audit
+from lu_machinery.orchestration.postmerge_criteria import acceptance_items, item_assignment
 from lu_machinery.orchestration.validate_fleet_taxonomy import load_validated_assignments
 from lu_machinery.publish import github as publisher
 
@@ -105,6 +108,10 @@ class _Group:
     site: Site
     subject: Subject
     items: list[IntakeItem] = field(default_factory=list)
+    dues: dict[str, date] = field(default_factory=dict)  # event key -> date, for the items that have one
+
+    def due(self, items: Sequence[IntakeItem]) -> date | None:
+        return min((self.dues[item.event_key] for item in items if item.event_key in self.dues), default=None)
 
 
 def _next_date(text: str, today: date) -> date | None:
@@ -252,11 +259,12 @@ def _key_line(subject: Subject) -> str:
     return f"Update key: `site-update:{subject.key}`"
 
 
-def build_issue(group: _Group, pages: Sequence[str], today: date) -> tuple[str, str]:
+def build_issue(
+    site: Site, subject: Subject, items: Sequence[IntakeItem], pages: Sequence[str], *, due: date | None, today: date,
+) -> tuple[str, str]:
     """Return the title and body of a new issue."""
-    subject = group.subject
-    before = f" before {subject.due.isoformat()}" if subject.due else ""
-    due = f"; due: {subject.due.isoformat()}" if subject.due else ""
+    before = f" before {due.isoformat()}" if due else ""
+    due_mark = f"; due: {due.isoformat()}" if due else ""
     listed = [f"- `{page}`" for page in pages[:_LISTED_PAGES]]
     if len(pages) > _LISTED_PAGES:
         more = len(pages) - _LISTED_PAGES
@@ -264,8 +272,8 @@ def build_issue(group: _Group, pages: Sequence[str], today: date) -> tuple[str, 
     count = f"{len(pages)} page(s) or pin file(s) name the subject. Each is a page to check, not a proven error."
     if not pages:
         count = "No page names the subject yet. Start from this page:"
-        listed = [f"- `{group.site.hub}`"]
-    sources = "\n".join(_source_line(item, today) for item in group.items)
+        listed = [f"- `{site.hub}`"]
+    sources = "\n".join(_source_line(item, today) for item in items)
     page_list = "\n".join(listed)
     body = f"""## Outcome
 The pages agree with the news on {subject.name}{before}, so learners are not taught the old state.
@@ -283,7 +291,7 @@ The pages agree with the news on {subject.name}{before}, so learners are not tau
 
 ## Acceptance criteria
 - [ ] **AC-01** — every affected page is checked against the sources under Evidence, and this issue says which pages change.
-- [ ] **AC-02** — the changed pages are live{due}
+- [ ] **AC-02** — the changed pages are live{due_mark}
 
 {_key_line(subject)}
 
@@ -292,11 +300,19 @@ Filed by the daily news intake. Later news on the same change is added under Evi
     return f"{subject.name}: check and update the affected pages", body
 
 
-def add_sources(body: str, items: Sequence[IntakeItem], today: date) -> str:
-    """Add source lines after the last recorded one, or at the end of the body."""
+def add_sources(body: str, items: Sequence[IntakeItem], *, due: date | None, today: date) -> str:
+    """Add source lines after the last recorded one, or at the end of the body.
+
+    A date that no criterion of the issue carries yet gets its own criterion. Nothing else changes.
+    """
     lines = body.splitlines()
     last = max((i for i, line in enumerate(lines) if "<!-- intake:" in line), default=len(lines) - 1)
     lines[last + 1:last + 1] = [_source_line(item, today) for item in items]
+    criteria = acceptance_items(body)
+    if due and due.isoformat() not in {item_assignment(row["text"])[1] for row in criteria}:
+        taken = {row["id"] for row in criteria}
+        free = next(name for n in range(1, len(taken) + 2) if (name := f"AC-{n:02d}") not in taken)
+        lines += ["", f"- [ ] **{free}** — the pages agree with the news sources added here; due: {due.isoformat()}"]
     return "\n".join(lines) + "\n"
 
 
@@ -320,10 +336,10 @@ def _read_api(path: str, *fields: str) -> Any:
 def _find_issues(slug: str, subject: Subject) -> list[dict[str, Any]]:
     """Return the issues, open and closed, whose body carries the update key."""
     found = _read_api("search/issues", "-f", f'q=repo:{slug} is:issue in:body "site-update:{subject.key}"')
-    if found["incomplete_results"]:
-        raise ValueError("issue search is incomplete")
     # The search index lags, so an immediate second run also needs the newest issues.
     newest = _read_api(f"repos/{slug}/issues", "-f", "state=all")
+    if not isinstance(found, dict) or found.get("incomplete_results") is not False or not isinstance(newest, list):
+        raise ValueError("GitHub returned an incomplete or unexpected issue list")
     rows = {issue["number"]: issue for issue in (*found["items"], *newest) if "pull_request" not in issue}
     # The search ignores punctuation, so confirm the exact key.
     return [issue for issue in rows.values() if _key_line(subject) in (issue["body"] or "")]
@@ -370,9 +386,10 @@ def _file_group(
     if known and not still_open:
         # The change was handled. Only a release or an exam change opens it again, not another article.
         unrecorded = [item for item in unrecorded if item.urgency == "urgent"]
+    due = group.due(unrecorded)
     report: dict[str, Any] = {
         "repo": site.repo, "key": subject.key, "event_keys": [item.event_key for item in unrecorded],
-        "due": subject.due.isoformat() if subject.due else None,
+        "due": due.isoformat() if due else None,
     }
     epic = issue_stream_audit.load_registry(audit_only=True)[site.stream][-1]
     if still_open:
@@ -382,12 +399,13 @@ def _file_group(
         if dry_run:
             return report
         if unrecorded:
-            _publish("issue-edit", repo=slug, number=number, body=add_sources(issue["body"], unrecorded, today))
+            body = add_sources(issue["body"], unrecorded, due=due, today=today)
+            _publish("issue-edit", repo=slug, number=number, body=body)
         if not issue.get("parent_issue_url"):
             _link(slug, number, epic)
     elif unrecorded:
         pages = affected_pages(site, subject, checkout)
-        title, body = build_issue(_Group(site, subject, unrecorded), pages, today)
+        title, body = build_issue(site, subject, unrecorded, pages, due=due, today=today)
         report |= {"action": "created", "pages": len(pages), "title": title}
         if dry_run:
             return report | {"body": body}
@@ -405,12 +423,22 @@ def _file_group(
     return report
 
 
+@contextlib.contextmanager
+def _one_writer(state_dir: Path) -> Iterator[None]:
+    """Make a second run wait, so that it reads the issues that the first one filed."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with (state_dir / "site_updates.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def file_site_updates(
     items: Sequence[IntakeItem],
     *,
     checkouts: Mapping[str, Path],
     dry_run: bool = False,
     now: datetime | None = None,
+    state_dir: Path | None = None,
     notify: Callable[..., Any] = publish_fleet_message,
 ) -> dict[str, Any]:
     """File or update one issue per change, and report what was done. One failure stops only its own change."""
@@ -428,12 +456,24 @@ def file_site_updates(
             continue
         group = groups.setdefault((site.repo, subject.key), _Group(site, subject))
         group.items.append(item)
-        if subject.due and (group.subject.due is None or subject.due < group.subject.due):
-            group.subject = subject
+        if subject.due:
+            group.dues[item.event_key] = subject.due
 
     report: dict[str, Any] = {"issues": [], "undecided": [item.event_key for _, item in undecided], "errors": []}
+    try:
+        with contextlib.nullcontext() if dry_run else _one_writer(state_dir or default_state_dir()):
+            _file_all(list(groups.values()), undecided, report, checkouts, dry_run=dry_run, today=today, notify=notify)
+    except OSError as exc:
+        report["errors"].append(f"site_updates:lock:{type(exc).__name__}")
+    return report
+
+
+def _file_all(
+    groups: Sequence[_Group], undecided: Sequence[tuple[Site, IntakeItem]], report: dict[str, Any],
+    checkouts: Mapping[str, Path], *, dry_run: bool, today: date, notify: Callable[..., Any],
+) -> None:
     failures = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
-    for group in groups.values():
+    for group in groups:
         checkout = checkouts.get(group.site.repo)
         try:
             if checkout is None:
@@ -451,4 +491,3 @@ def file_site_updates(
             )
         except failures as exc:
             report["errors"].append(f"site_updates:{item.event_key}:{type(exc).__name__}")
-    return report

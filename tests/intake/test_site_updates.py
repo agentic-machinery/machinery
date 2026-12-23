@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -12,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from lu_machinery.intake import kubedojo, runner, site_updates
+from lu_machinery.intake import kubedojo, persist, runner, site_updates
 from lu_machinery.intake.models import CollectorResult, IntakeItem
 from lu_machinery.orchestration import task_lifecycle
 from lu_machinery.orchestration.postmerge_criteria import item_assignment
@@ -70,6 +72,7 @@ class FakeGitHub:
         self.writes: list[tuple[str, dict[str, Any]]] = []
         self.fail_link = False
         self.index_lags = False
+        self.after_read: Callable[[], None] | None = None
 
     def run(self, argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         reply: Any
@@ -82,7 +85,11 @@ class FakeGitHub:
         else:
             repo = next(arg for arg in argv if arg.startswith("repos/")).removeprefix("repos/").removesuffix("/issues")
             reply = [issue for issue in self.issues if issue["repo"] == repo][-1:]
-        return subprocess.CompletedProcess(argv, 0, json.dumps(reply), "")
+        text = json.dumps(reply)
+        if "search/issues" not in argv and self.after_read:
+            hook, self.after_read = self.after_read, None
+            hook()
+        return subprocess.CompletedProcess(argv, 0, text, "")
 
     def read(self, _operation: str, *, repo: str, number: int, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess([], 0, json.dumps({"node_id": f"{repo}#{number}"}), "")
@@ -110,8 +117,9 @@ class FakeGitHub:
 
 
 @pytest.fixture
-def github(monkeypatch: pytest.MonkeyPatch) -> FakeGitHub:
+def github(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeGitHub:
     fake = FakeGitHub()
+    monkeypatch.setenv(persist.INTAKE_STATE_DIR_ENV, str(tmp_path / "state"))
     monkeypatch.setattr(site_updates, "github_client", SimpleNamespace(run=fake.run))
     monkeypatch.setattr(site_updates, "publisher", SimpleNamespace(publish=fake.publish, read=fake.read))
     return fake
@@ -235,6 +243,51 @@ def test_immediate_second_run_finds_the_issue_before_the_search_index_does(
     assert github.verbs().count("issue-create") == 1
 
 
+def test_overlapping_run_waits_and_files_no_second_issue(github: FakeGitHub, checkouts: dict[str, Path]) -> None:
+    """Defect class: a manual run beside the timer reads before the timer writes, and both file the release."""
+    second = threading.Thread(target=_run, args=([RELEASE], checkouts))
+
+    def overlap() -> None:
+        second.start()
+        second.join(timeout=0.5)  # without the lock, the second run finishes here and files its own issue
+
+    github.after_read = overlap
+    _run([RELEASE], checkouts)
+    second.join(timeout=30)
+    assert not second.is_alive()
+    assert github.verbs().count("issue-create") == 1
+
+
+def test_reused_issue_gets_a_due_date_once_and_keeps_its_own_text(
+    github: FakeGitHub, checkouts: dict[str, Path],
+) -> None:
+    """Defect class: a card that a person filed gets the sources of an exam change without a date (AC-03)."""
+    own = (
+        "## Acceptance criteria\n- [x] **AC-01** — research\n- [ ] **AC-04** — first part live before 2027-02-15.\n"
+        "\nUpdate key: `site-update:kubestronaut`\n"
+    )
+    github.issues.append({
+        "number": 1, "state": "open", "repo": KD, "body": own, "html_url": "https://github.com/x/1",
+        "parent_issue_url": "epic",
+    })
+
+    def dues() -> dict[str, str | None]:
+        rows = task_lifecycle.parse_issue_acceptance_criteria(github.issues[0]["body"])
+        return {row["id"]: item_assignment(row["text"])[1] for row in rows}
+
+    report, _ = _run([CKNE, GOLDEN], checkouts)
+    assert report["issues"][0]["due"] == "2027-02-14"
+    assert github.issues[0]["body"].startswith(own)
+    assert dues() == {"AC-01": None, "AC-04": None, "AC-02": "2027-02-14"}
+    _run([CKNE, GOLDEN], checkouts)
+    assert github.verbs() == ["issue-edit"]
+
+    # A second change with its own later date is not hidden by the first date.
+    later = replace(CKNE, event_key="kubedojo:kubestronaut:9", summary="", title="Kubestronaut requires X from June 1, 2027")
+    _run([CKNE, GOLDEN, later], checkouts)
+    assert dues()["AC-03"] == "2027-06-01"
+
+
 def test_dry_run_and_missing_checkout_write_nothing(github: FakeGitHub, checkouts: dict[str, Path]) -> None:
     """Defect class: a preview publishes, or an issue is filed with no idea of the affected pages."""
     report, sent = _run([RELEASE, MERGE_COMMIT], checkouts, dry_run=True)
@@ -338,8 +391,8 @@ def test_run_command_files_site_updates_and_fails_loudly(
     """Defect class: the scheduled command never calls the step, or hides its failure behind exit 0."""
     seen: list[Any] = []
 
-    def failing(items: list[IntakeItem], *, checkouts: dict[str, Path], dry_run: bool, now: datetime) -> dict[str, Any]:
-        seen.append(([item.event_key for item in items], checkouts["kube-dojo"], dry_run))
+    def failing(items: list[IntakeItem], *, checkouts: dict[str, Path], **options: Any) -> dict[str, Any]:
+        seen.append(([item.event_key for item in items], checkouts["kube-dojo"], options["dry_run"], options["state_dir"]))
         return {"issues": [], "undecided": [], "errors": ["site_updates:kubernetes-1.38:RuntimeError"]}
 
     monkeypatch.setattr(runner, "file_site_updates", failing)
@@ -353,6 +406,6 @@ def test_run_command_files_site_updates_and_fails_loudly(
         "run", "--collectors", "kubedojo", "--no-llm", "--json",
         "--kubedojo-repo", str(tmp_path), "--state-dir", str(tmp_path / "state"),
     ])
-    assert seen == [([RELEASE.event_key], tmp_path, False)]
+    assert seen == [([RELEASE.event_key], tmp_path, False, tmp_path / "state")]
     assert code == 1
     assert json.loads(capsys.readouterr().out)["errors"] == ["site_updates:kubernetes-1.38:RuntimeError"]
