@@ -3965,6 +3965,9 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         from .retired_seat_admission import is_kimi_seat
 
         default_model = entry.get("default_model") if entry is not None else None
+        if entry is not None and not default_model and entry.get("direct_only") is True:
+            # The registry names no default for an ACP seat; its adapter does.
+            default_model = _load_adapter(canonical_agent, allow_direct_only=True).default_model
         if not default_model or not (is_kimi_seat(canonical_agent, model=default_model) or _closed(default_model)):
             return
         effective_model = default_model

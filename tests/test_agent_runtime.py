@@ -63,6 +63,7 @@ from lu_machinery.agent_runtime.runner import (
     _load_adapter,
     _raise_for_kill_reason,
     invoke,
+    invoke_inter_agent,
 )
 from lu_machinery.agent_runtime.usage import _reset_rate_limit_cache_for_tests
 from lu_machinery.agent_runtime.watchdog import (
@@ -1180,6 +1181,16 @@ def test_invoke_refuses_the_closed_grok_model(tmp_path, agent, model):
     """Defect class: a closed model runs through the runtime, by name or as an adapter's default."""
     with patch("lu_machinery.agent_runtime.runner.has_headroom") as headroom, pytest.raises(ValueError, match="is closed"):
         invoke(agent, "hello", mode="read-only", cwd=tmp_path, model=model)
+    headroom.assert_not_called()
+
+
+@pytest.mark.parametrize("agent", ["grok", "cursor"])
+def test_an_acp_ask_without_a_model_refuses_the_closed_adapter_default(tmp_path, monkeypatch, agent):
+    """Defect class: an ACP seat, whose default model only its adapter names, launches a closed model."""
+    monkeypatch.setenv("LU_ACPX_TRANSPORT", "active")
+    with patch("lu_machinery.agent_runtime.runner.has_headroom") as headroom, pytest.raises(ValueError, match="is closed"):
+        invoke_inter_agent(agent, "hello", cwd=tmp_path, task_id="ask", correlation_id="ask", idempotency_key="ask",
+                           source="codex")
     headroom.assert_not_called()
 
 
