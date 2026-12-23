@@ -32,7 +32,6 @@ import os
 import re
 import runpy
 import shlex
-import signal
 import sys
 import time
 import uuid
@@ -80,6 +79,14 @@ AGY_PROVIDER_SECONDS = {
 }
 # Time that a hook run keeps for its denial, and for the shell that AGY starts before it.
 AGY_ANSWER_MARGIN = 2
+# Starts an AGY guard entry on the admitted release. The timer of the first interpreter survives exec
+# without its handler, so an alarm while this one starts ends it, and the registered shell command denies.
+# It stops once the hook is loaded: a newer release sets its own timer there, and an older one starts a
+# guard process that an alarm would leave behind.
+_AGY_RE_ENTRY = (
+    "import signal; from lu_machinery.agent_runtime import agy_hook_config as hook; "
+    "signal.setitimer(signal.ITIMER_REAL, 0); raise SystemExit(hook.main())"
+)
 # Claude's Python guard delegators, by mode: ``claude-<stem>`` runs the installed
 # ``agents_extensions.shared.hooks.<stem>`` under the resolved interpreter.
 CLAUDE_GUARD_MODES = (
@@ -278,15 +285,14 @@ def _run_native_hook(mode: str) -> int:
         if (pinned := worker_hook_environment()) is not None:
             # Re-enter once on the admitted release, including its policy and shell resources.
             python = pinned["LU_PYTHON"]
-            # A timer survives exec without its handler, and its alarm could end the admitted release's hook
-            # but not a guard process that an older release starts. The admitted release sets its own timer.
-            signal.setitimer(signal.ITIMER_REAL, 0)
+            entry = ["-m", "lu_machinery.agent_runtime.agy_hook_config"]
+            if mode in AGY_PROVIDER_SECONDS:
+                entry = ["-c", _AGY_RE_ENTRY]
             try:
                 # The dispatcher checked this absolute interpreter at admission. Its digest-bound
                 # projection is verified above. Only a registered mode varies in the isolated argv.
                 # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit
-                os.execve(python, [python, "-I", "-B", "-m", "lu_machinery.agent_runtime.agy_hook_config",
-                                   "--run-hook", mode], pinned)
+                os.execve(python, [python, "-I", "-B", *entry, "--run-hook", mode], pinned)
             except OSError:
                 return _refuse_hook(mode, "hook_exec_failed", "admitted interpreter could not run the hook")
         if mode == GUARD_MODE:
@@ -701,17 +707,23 @@ def provision_workspace_guard(cwd: Path) -> None:
             raise AgyHookConfigError("invalid_json") from None
         if not isinstance(data, dict):
             raise AgyHookConfigError("invalid_json")
-        missing = _agy_guard_pair(native_hook_command) if not {GUARD_NAME, PRIMARY_GUARD_NAME} & data.keys() else {
+        pair = _agy_guard_pair(native_hook_command)
+        # Earlier releases wrote exactly these bytes for two processes for each shell command.
+        separate = json.dumps({GUARD_NAME: guard_registration(), PRIMARY_GUARD_NAME: primary_guard_registration()}, indent=2)
+        missing = pair if not {GUARD_NAME, PRIMARY_GUARD_NAME} & data.keys() else {
             name: register()
             for name, register in ((GUARD_NAME, guard_registration), (PRIMARY_GUARD_NAME, primary_guard_registration))
             if name not in data  # Preserve explicitly disabled or invalid user wiring.
         }
-        if not missing:
+        # Replace or insert only the generated members, keeping unrelated hook bytes unchanged.
+        if separate[1:-1] in original:
+            payload = original.replace(separate[1:-1], json.dumps(pair, indent=2)[1:-1], 1)
+        elif missing:
+            end = original.rindex("}")
+            member = json.dumps(missing, indent=2)[1:-1]
+            payload = original[:end] + ("," if data else "") + member + original[end:]
+        else:
             return
-        # Insert only missing members, keeping unrelated hook bytes unchanged.
-        end = original.rindex("}")
-        member = json.dumps(missing, indent=2)[1:-1]
-        payload = original[:end] + ("," if data else "") + member + original[end:]
         temporary = f".hooks-{uuid.uuid4().hex}.tmp"
         fd = safe_open_below(directory_fd, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:

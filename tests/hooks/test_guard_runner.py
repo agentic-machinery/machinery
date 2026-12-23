@@ -289,38 +289,53 @@ def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, ha
             stream.close()
 
 
-def re_enter(tmp_path, admitted_code, mode):
-    """Run the hook entry with a worker binding whose admitted interpreter runs ``admitted_code``."""
-    admitted = tmp_path / "python"
-    admitted.write_text(f"#!{sys.executable} -I\n{admitted_code}")
-    admitted.chmod(0o700)
-    code = ("import os, sys, threading; sys.path.insert(0, sys.argv[1])\n"
-            "from lu_machinery.agent_runtime import agy_hook_config as config\n"
-            "def bind():\n"
-            "    threading.Event().wait(2)\n"  # The host check that a slow server delays.
-            "    return {**os.environ, 'LU_PYTHON': sys.argv[2]}\n"
-            "config.worker_hook_environment = bind\n"
-            "config.run_native_hook(sys.argv[3])")
-    return subprocess.run([sys.executable, "-c", code, str(Path(config.__file__).parents[2]), str(admitted), mode],
+SOURCE = f"import sys, threading\nsys.path.insert(0, {str(Path(config.__file__).parents[2])!r})\n"
+# What an interpreter does with its -c argument.
+RUN_ENTRY = "at = sys.argv.index('-c')\ncode = sys.argv[at + 1]\ndel sys.argv[:at], sys.argv[1]\nexec(code)\n"
+
+
+def re_enter(tmp_path, admitted_code, mode, wait=0.0):
+    """Run the registered command with a worker binding whose admitted interpreter runs ``admitted_code``."""
+    entry, admitted = tmp_path / "entry", tmp_path / "admitted"
+    admitted.write_text(f"#!{sys.executable} -I\n{SOURCE}{admitted_code}")
+    entry.write_text(f"#!{sys.executable} -I\n{SOURCE}"
+                     "import os\nfrom lu_machinery.agent_runtime import agy_hook_config as config\n"
+                     "def bind():\n"
+                     f"    threading.Event().wait({wait})\n"  # The host check that a slow server delays.
+                     f"    return {{**os.environ, 'LU_PYTHON': {str(admitted)!r}}}\n"
+                     "config.worker_hook_environment = bind\n"
+                     "config.run_native_hook(sys.argv[-1])\n")
+    for script in (entry, admitted):
+        script.chmod(0o700)
+    return subprocess.run(["/bin/bash", "-c", config.native_hook_command(mode, python=entry)],
                           capture_output=True, text=True, check=False, timeout=60)
 
 
 def test_agy_re_entry_leaves_the_admitted_release_its_own_limit(tmp_path):
     """Defect class: an alarm that survives exec ending an older release's hook while its guard still runs."""
-    done = re_enter(tmp_path, "import signal\nprint(signal.getitimer(signal.ITIMER_REAL))\n", config.AGY_BASH_MODE)
-    assert done.stdout == "(0.0, 0.0)\n", done.stderr
+    older = ("import signal, types\n"
+             "hook = types.ModuleType('agy_hook_config')\n"
+             "hook.main = lambda: print(starting > 0, signal.getitimer(signal.ITIMER_REAL)[0])\n"
+             "runtime = types.ModuleType('lu_machinery.agent_runtime')\n"
+             "runtime.agy_hook_config = sys.modules['lu_machinery.agent_runtime.agy_hook_config'] = hook\n"
+             "sys.modules['lu_machinery.agent_runtime'] = runtime\n"
+             "starting = signal.getitimer(signal.ITIMER_REAL)[0]\n" + RUN_ENTRY)
+    done = re_enter(tmp_path, older, config.GUARD_MODE)
+    assert done.stdout == "True 0.0\n", done.stderr
 
 
-def test_agy_denies_before_the_provider_limit_across_a_re_entry(tmp_path):
-    """Defect class: a re-entry that starts a fresh deadline, so AGY's own cutoff comes before the denial."""
-    stalled = (f"import sys, threading\nsys.path.insert(0, {str(Path(config.__file__).parents[2])!r})\n"
-               "from lu_machinery.agent_runtime import agy_hook_config as config\n"
-               "config.worker_hook_environment = lambda: threading.Event().wait(60)\n"
-               "config.run_native_hook(sys.argv[-1])\n")
+@pytest.mark.parametrize(("stalled", "reason"), [
+    ("from lu_machinery.agent_runtime import agy_hook_config as config\n"
+     "config.worker_hook_environment = lambda: threading.Event().wait(60)\n" + RUN_ENTRY, HOOK_OVERDUE),
+    ("threading.Event().wait(60)\n" + RUN_ENTRY,
+     "HOOK-BOOTSTRAP-FAILED: [hook_exec_failed] machinery interpreter could not run the hook"),
+], ids=["check", "start"])
+def test_agy_denies_before_the_provider_limit_across_a_re_entry(tmp_path, stalled, reason):
+    """Defect class: a stall in or before the admitted release's hook that lets AGY's own cutoff come first."""
     started = time.monotonic()
-    done = re_enter(tmp_path, stalled, config.PRIMARY_GUARD_MODE)
+    done = re_enter(tmp_path, stalled, config.PRIMARY_GUARD_MODE, wait=2)
     assert time.monotonic() - started < config.AGY_PROVIDER_SECONDS[config.PRIMARY_GUARD_MODE] == 10
-    assert json.loads(done.stdout) == {"decision": "deny", "reason": HOOK_OVERDUE}, done.stderr
+    assert json.loads(done.stdout) == {"decision": "deny", "reason": reason}, done.stderr
 
 
 @pytest.mark.parametrize("mode", config.AGY_PROVIDER_SECONDS)

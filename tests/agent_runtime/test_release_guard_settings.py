@@ -412,6 +412,24 @@ def test_install_twice_byte_equal_preserves_user_and_driver_hooks(tmp_path):
 
 
 @pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize("edited", [False, True])
+def test_provision_replaces_only_the_generated_separate_pair(tmp_path, edited):
+    """Defect class: a reused workspace that keeps two processes for each command, or loses an operator's edit."""
+    separate = {config.GUARD_NAME: config.guard_registration(),
+                config.PRIMARY_GUARD_NAME: config.primary_guard_registration()}
+    if edited:
+        separate[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = 30
+    path = tmp_path / ".agents/hooks.json"
+    path.parent.mkdir()
+    user = '{"user-hook" : { "Stop": [] }'
+    path.write_text(f"{user},{json.dumps(separate, indent=2)[1:-1]}}}")  # As earlier releases inserted it.
+    config.provision_workspace_guard(tmp_path)
+    expected = separate if edited else config._agy_guard_pair(config.native_hook_command)
+    assert path.read_text() == f"{user},{json.dumps(expected, indent=2)[1:-1]}}}"
+    assert config.check_hook_config((path,)).passed
+
+
+@pytest.mark.usefixtures('configured_roots')
 def test_scratch_provision_refuses_foreign_workspace_without_writing(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
