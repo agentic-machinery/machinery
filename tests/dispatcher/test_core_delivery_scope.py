@@ -324,10 +324,38 @@ def test_bad_change_report_never_fails_a_verified_deliverable(sandbox, model, mo
 
 
 BAD_REPORTS = [
-    "none", '"none"\nmore', '{"files":[]}', '{"files":[],"outside":[]}', '{"files":["../x"],"outside":[]}',
-    '{"files":["a"],"outside":["/private"]}', '{"files":["a"],"outside":[],"outside":[]}',
+    "none", '"none"\nmore', '{"files":[]}', '{"files":["../x"],"outside":[]}',
+    '{"files":["a"],"outside":[""]}', '{"files":["a"],"outside":[],"outside":[]}',
     '"none"\nchanges: "none"',
 ]
+
+
+@pytest.mark.parametrize("line,report", [
+    ('{"files":[],"outside":[]}', {"files": [], "outside": []}),
+    ('{"files":["a"],"outside":["pr:12","github:owner/repo#12"]}',
+     {"files": ["a"], "outside": [change_capture.outside_id("github:owner/repo#12"), "pr:12"]}),
+])
+def test_report_in_the_form_the_instruction_allows_is_accepted(line, report):
+    """Defect class: the parser refused two empty arrays and IDs whose characters the instruction never limited."""
+    row = {"status": "done"}
+    assert change_report.extract(row, "result\nchanges: " + line) == "result"
+    assert row["changes_report"] == report
+    assert "letters, digits and _ . : - only" in change_report.TEXT
+
+
+def test_outside_path_in_a_report_is_opaque_and_never_hides_an_undeclared_change(checkout):
+    """Defect class: accepting a loose outside name leaks a host path or silences what the task left out."""
+    root, host_file, alerts = checkout
+    row = task(root, {"files": ["new"], "outside": [str(host_file)]})
+    (root / "new").write_text("declared")
+    (root / "folder").mkdir()
+    (root / "folder" / "a").write_text("undeclared")
+    change_audit.settle(row, root, placed=False)
+    audit = row["change_audit"]
+    assert audit["reported"]["outside"] == audit["out_of_scope"] == [change_capture.outside_id(str(host_file))]
+    assert audit["unreported"] == ["folder/a"]
+    assert len(alerts) == 1
+    assert str(host_file) not in json.dumps([alerts, row])
 
 
 @pytest.mark.parametrize("line", BAD_REPORTS)

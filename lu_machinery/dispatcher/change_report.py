@@ -7,11 +7,13 @@ import re
 from pathlib import PurePosixPath
 
 from lu_machinery.common import json_depth
+from lu_machinery.dispatcher.change_capture import outside_id
 
 INSTRUCTION = (
     "Dispatch change-report-v1. Report persistent changes, including committed and untracked files "
     "(both paths for a rename). Use checkout-relative files and opaque outside resource IDs for host "
-    "data, other checkouts, settings or services. Exclude task scratch and dispatcher bookkeeping. "
+    "data, other checkouts, settings or services (letters, digits and _ . : - only, at most 128). "
+    "Exclude task scratch and dispatcher bookkeeping. "
     "Never report host paths or secrets. "
 )
 TEXT = (
@@ -97,16 +99,18 @@ def filename(value: object) -> bool:
 
 
 def normalize(value: object) -> dict:
+    """Two empty lists say "none". An outside name in another form is kept as its opaque ID, never in clear."""
     if value == "none":
         return {"files": [], "outside": []}
     if not isinstance(value, dict) or set(value) != {"files", "outside"}:
         raise ValueError(MISSING)
     files, outside = value["files"], value["outside"]
-    if (not isinstance(files, list) or not isinstance(outside, list) or not (files or outside)
+    if (not isinstance(files, list) or not isinstance(outside, list)
             or not all(filename(name) for name in files)
-            or not all(isinstance(name, str) and OUTSIDE.fullmatch(name) for name in outside)):
+            or not all(isinstance(name, str) and name.strip() for name in outside)):
         raise ValueError(MISSING)
-    return {"files": sorted(set(files)), "outside": sorted(set(outside))}
+    return {"files": sorted(set(files)),
+            "outside": sorted({name if OUTSIDE.fullmatch(name) else outside_id(name) for name in outside})}
 
 
 def _unique(items):
@@ -160,8 +164,6 @@ def enforce(record: dict) -> None:
     """Warn on a delivered record without a valid report. The deliverable alone decides the status (#3167)."""
     audit = record.get("change_audit")
     report = audit.get("reported") if isinstance(audit, dict) else None
-    if report == {"files": [], "outside": []}:
-        return
     try:
         if isinstance(report, dict) and normalize(report) == report:
             return
