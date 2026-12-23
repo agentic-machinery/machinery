@@ -326,6 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
         "A path with *, ? or [ on either side is listed as not checked (pattern) and never refuses (default: off)",
     )
     dispatch.add_argument("--dry-run", action="store_true", help="Print plan; create nothing (default: off)")
+    dispatch.add_argument("--brief-sha256", default=argparse.SUPPRESS, metavar="HEX",
+                          help="Require this SHA-256 of the submitted prompt bytes before processing (default: unset)")
+    dispatch.add_argument("--worklist-intake", action="store_true", default=argparse.SUPPRESS,
+                          help="With --dry-run, --task-card and --brief-sha256, validate future work even on a "
+                               "busy host and print a digest receipt (default: off). See docs/runbooks/account-watch.md.")
     dispatch.add_argument("--print-advisory-binding", action="store_true",
                           help="Print this request's envelope binding; needs --task-id, creates nothing (default: off)")
     dispatch.add_argument(
@@ -942,6 +947,15 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     from lu_machinery.review.language_lane import is_ukrainian_review
     from lu_machinery.telemetry import emit
 
+    intake = vars(args).pop("worklist_intake", False)
+    expected_digest = vars(args).pop("brief_sha256", None)
+    if intake and (not args.dry_run or not args.task_card or not expected_digest or args.allow_open_dependency
+                   or args.force_admission is not None or args.print_advisory_binding
+                   or any(pin is not None for pin in (args.codex_account, args.claude_account, args.agy_account))):
+        raise ValueError("--worklist-intake requires --dry-run, --task-card, --brief-sha256, "
+                         "--job-kind and no overrides")
+    if intake:
+        checks.check_worklist_job(args.agent, args.model, args.mode, getattr(args, "job_kind", None), args.owned_path)
     trace = emit.mint_trace()
     # Keep runtime telemetry out of args, which is hashed by the advisory binding.
     refusal_context: dict = {**trace, "requested_at": store.now()}
@@ -1005,10 +1019,15 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         if source == "-" or (submission is not None and submission.ticket is not None)
         else (args.prompt.encode() if args.prompt is not None else Path(source).read_bytes())
     )
+    # Bind the actual buffer, before the brief gate adds headers and clauses.
+    if expected_digest is not None and store.digest(prompt) != expected_digest:
+        raise ValueError("brief_sha256_mismatch")
     try:
         brief = prompt.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("brief_text_invalid: prompt must be UTF-8") from None
+    if intake and not brief.strip():
+        raise ValueError("brief_text_invalid: empty worklist brief")
     # Freeze the selection before side effects. A peer and a correction run must
     # use the same release text even if the rollout switch has since changed.
     agent = aliases_map.get(args.agent, args.agent)
@@ -1447,7 +1466,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         gate_fields["placement"] = placement_decision.to_record()
     if args.task_card:
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
-            gate_fields["task_card"] = checks.check_task_card(args.task_card, args.allow_open_dependency, info.get("github"))
+            gate_fields["task_card"] = checks.check_task_card(
+                args.task_card, args.allow_open_dependency, info.get("github"), require_open_issue=intake,
+            )
     if args.mode != "read-only" and args.owned_path:
         overlap, not_checked = checks.owned_path_overlap(args.owned_path, task_id, info["key"])
         if not_checked:
@@ -1460,7 +1481,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
         if submission is not None:
             submission.arrive(args, agent, placement_decision)
-        if submission is None or not submission.skips_early_checks:
+        # Intake needs the full decision below, even when the cheap load/memory probe would stop here.
+        if not intake and (submission is None or not submission.skips_early_checks):
             host_admission.precheck(
                 args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
             )
@@ -1810,6 +1832,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
             force_reason=force_reason,
             spec=spec, orchestrator=orchestrator,
+            **({"intake": True} if intake else {}),
             **({"placed": True} if placed else {}),
         )
     if orchestrator is not None:
@@ -1935,6 +1958,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 run_nonce=previous["run_nonce"], status=previous["status"],
                 reason=previous.get("returncode_reason") or previous.get("never_started_reason"),
                 worktree_path=previous.get("worktree_path"), worktree_disposition=previous.get("worktree_disposition"))
+        if intake:
+            print(json.dumps({"worklist_brief_sha256": expected_digest, "deferred_limits": decision.limits_hit}))
+            return 0
         print(json.dumps(plan, indent=2))
         return 0
     from lu_machinery.dispatcher import pool_selector, worker

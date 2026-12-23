@@ -10,18 +10,38 @@ readings and local history only.
 Set `account_watch.enabled: false` in `pool_pace.yaml` (or its runtime override) to stop all
 automatic starts on the next timer tick with no restart.
 
-## Standby queue
+## Add future work
+
+Enqueue briefs in the order you want them considered. Each successful command appends one job to
+the same list. Use an open issue with a `## Dependencies` section. Give each dependency as `#N` or
+`owner/repo#N` on its own line, or write `None.` if there are none. All dependencies must be closed.
+
+Choose a job and mode from `lu_machinery/config/job_routing.yaml` and a track from `machinery`,
+`A1`, `history`, `biography` or `KubeDojo`. The job label keeps your explicit agent and model.
+Leave account selection to dispatch. For example, with an absolute path in `$BRIEF`, an open
+issue reference in `$CARD` and a future ISO timestamp with offset in `$EXPIRES`:
 
 ```bash
 .venv/bin/python -m lu_machinery.fleet.account_watch enqueue \
-  --item-id audit-docs-01 --repo machinery --agent agy --model gemini-4-neon-high \
-  --brief-path /path/to/brief.md --owner-coordinator claude-cto \
-  --issue-ref agentic-machinery/machinery#2906 --max-duration-s 1200 \
-  --expires-at 2026-12-20T00:00:00Z
+  --item-id guide-01 --repo machinery --agent codex --model gpt-6.2-sol \
+  --mode workspace-write --job-kind everyday_code --track machinery \
+  --owned-path docs/runbooks/account-watch.md --brief-path "$BRIEF" \
+  --owner-coordinator claude-cto --issue-ref "$CARD" --max-duration-s 3600 \
+  --expires-at "$EXPIRES"
 .venv/bin/python -m lu_machinery.fleet.account_watch list --json
-.venv/bin/python -m lu_machinery.fleet.account_watch remove --item-id audit-docs-01
+.venv/bin/python -m lu_machinery.fleet.account_watch remove --item-id guide-01
 .venv/bin/python -m lu_machinery.fleet.account_watch status --json
 ```
+
+Writers need a delivery instruction in the brief and one literal repository-relative
+`--owned-path` per file or directory. The timer skips writers. For a read-only audit use
+`--mode read-only --job-kind fact_gathering` without owned paths. Older entries remain read-only.
+
+Intake runs dispatch with `--dry-run --worklist-intake` before appending. A busy host can defer
+capacity checks until launch. A failed check or missing digest receipt leaves the list unchanged.
+Keep the brief file unchanged. Supply `--brief-sha256` to require a known digest, or let enqueue
+compute it. Dispatch checks the submitted bytes again at launch. Remove and enqueue a revised job
+to validate it again.
 
 ## Limits
 

@@ -896,7 +896,31 @@ def _active_issue_slug(slug: str) -> str:
     return resolve_payload_fleet_repo(slug).active_github if len(repository_slugs(slug)) > 1 else slug
 
 
-def check_task_card(card: str, allowed: list[str], repo: str | None) -> dict:
+def check_worklist_job(agent: str, model: str, mode: str, kind: object, paths: object) -> None:
+    """Check queue metadata on both sides of the CLI boundary without selecting a route."""
+    from lu_machinery.dispatcher import brief_gate, job_routing
+
+    if agent not in {"agy", "claude", "codex"} or mode not in {"read-only", "workspace-write"}:
+        raise ValueError("invalid_worklist_route")
+    if (not isinstance(paths, list) or bool(paths) != (mode == "workspace-write")
+            or any(not isinstance(p, str) or not brief_gate._literal(p) or "[" in p or "]" in p for p in paths)
+            or len(paths) != len(set(paths))):
+        raise ValueError("invalid_owned_paths")
+    try:
+        jobs = job_routing.load_table()["jobs"]
+        catalog = load_model_catalog()
+    except (OSError, KeyError, ValueError) as exc:
+        raise ValueError("catalog_unavailable") from exc
+    if not isinstance(kind, str) or mode not in jobs.get(kind, {}).get("modes", ()):
+        raise ValueError("invalid_job_kind_for_mode")
+    # Job preferences are shadow-only. Check the requested transport without choosing a model.
+    identity = canonical_model_id(model, catalog)
+    transport = "agy" if agent == "agy" else f"native_{agent}"
+    if not identity or transport not in catalog["models"][identity]["transports"]:
+        raise ValueError("invalid_agent_model")
+
+
+def check_task_card(card: str, allowed: list[str], repo: str | None, *, require_open_issue: bool = False) -> dict:
     """Refuse a dispatch whose task card names a dependency that is not closed, unless allowed (#583).
 
     ``card`` is ``#N`` or ``owner/repo#N`` (the issue body is the card) or a card file. Each entry of its
@@ -906,13 +930,21 @@ def check_task_card(card: str, allowed: list[str], repo: str | None) -> dict:
     (``--allow-open-dependency``) names it. Returns the ``task_card`` record field.
     """
     match = _ISSUE_REF.fullmatch(card.strip())
+    if require_open_issue and (not match or allowed):
+        raise ValueError("worklist requires a GitHub issue without dependency overrides")
     try:
         if match:
             repo = match.group(1) or repo
             if not (repo and _SLUG.fullmatch(repo)):
                 raise ValueError("no GitHub repository")
             endpoint = f"repos/{_active_issue_slug(repo)}/issues/{match.group(2)}"
-            text = json_depth.loads(git._gh("api", endpoint), max_depth=512)["body"] or ""
+            issue = json_depth.loads(git._gh("api", endpoint), max_depth=512)
+            # GitHub's issues endpoint returns pull requests too.
+            if require_open_issue and (issue["state"] != "open" or "pull_request" in issue):
+                raise ValueError("worklist requires an open issue")
+            text = issue["body"] or ""
+            if not isinstance(text, str):
+                raise ValueError("invalid issue body")
         else:
             text = Path(card).read_text(encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError) as exc:

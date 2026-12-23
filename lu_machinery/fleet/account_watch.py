@@ -62,18 +62,20 @@ _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISSUE_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*$")
-_ALLOWED_AGENTS = frozenset({"agy", "claude", "codex", "grok"})
+_ALLOWED_AGENTS = frozenset({"agy", "claude", "codex"})
+_TRACKS = ("machinery", "A1", "history", "biography", "KubeDojo")
+_WORK_FIELDS = {"mode", "job_kind", "track", "owned_paths"}
 _API_KEY_LABELS = frozenset({"kk", "szb", "api", "openai-a", "openai-b", "gemini-a", "gemini-b"})
 POOL_HISTORY_SLOT: dict[str, str] = {
     "agy:gemini": "antigravity", "agy:gemini:b": "agy:gemini:b",
     "agy:claude_gpt": "agy:claude_gpt", "agy:claude_gpt:b": "agy:claude_gpt:b",
     "claude:a": "claude:a", "claude:b": "claude:b", "codex:a": "codex:a", "codex:b": "codex:b", "grok": "grok",
 }
-POOL_ACCOUNT_FLAGS: dict[str, tuple[str, str] | None] = {
+POOL_ACCOUNT_FLAGS: dict[str, tuple[str, str]] = {
     "agy:gemini": ("--agy-account", "a"), "agy:gemini:b": ("--agy-account", "b"),
     "agy:claude_gpt": ("--agy-account", "a"), "agy:claude_gpt:b": ("--agy-account", "b"),
     "claude:a": ("--claude-account", "a"), "claude:b": ("--claude-account", "b"),
-    "codex:a": ("--codex-account", "sub"), "codex:b": ("--codex-account", "b-sub"), "grok": None,
+    "codex:a": ("--codex-account", "sub"), "codex:b": ("--codex-account", "b-sub"),
 }
 DispatchFn = Callable[[list[str]], tuple[int, str]]
 NotifyFn = Callable[[str, str, str], bool]
@@ -172,19 +174,35 @@ def sha256_file(path: Path) -> str:
     if not path.is_absolute():
         raise AccountWatchError("brief_path_must_be_absolute")
     try:
-        fd = os.open(os.fspath(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as exc:
+        fd = os.open(os.fspath(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except (OSError, ValueError) as exc:
         raise AccountWatchError(f"brief_unreadable: {exc.__class__.__name__}") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise AccountWatchError("brief_not_regular_file")
     with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise AccountWatchError("brief_not_regular_file")
         digest = hashlib.sha256()
         while chunk := handle.read(65536):
             digest.update(chunk)
         return digest.hexdigest()
 
 
-def validate_queue_item(raw: Mapping[str, Any], *, check_brief: bool = True) -> dict[str, Any]:
+def _work_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
+    from lu_machinery.dispatcher.checks import check_worklist_job
+
+    mode, kind, paths = raw.get("mode"), raw.get("job_kind"), raw.get("owned_paths")
+    if not isinstance(mode, str) or raw.get("track") not in _TRACKS:
+        raise AccountWatchError("invalid_mode_or_track")
+    if not isinstance(paths, list):
+        raise AccountWatchError("invalid_owned_paths")
+    try:
+        check_worklist_job(raw["agent"], raw["model"], mode, kind, paths)
+    except ValueError as exc:
+        raise AccountWatchError(str(exc)) from exc
+    return {"mode": mode, "track": raw["track"], "job_kind": kind, "owned_paths": list(paths)}
+
+
+def validate_queue_item(raw: Mapping[str, Any], *, check_brief: bool = True, legacy: bool = False) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise AccountWatchError("invalid_queue_item")
     item_id, repo, agent, model = raw.get("item_id"), raw.get("repo"), raw.get("agent"), raw.get("model")
@@ -207,27 +225,49 @@ def validate_queue_item(raw: Mapping[str, Any], *, check_brief: bool = True) -> 
     assert isinstance(brief_path, str) and expires_at is not None
     if check_brief and sha256_file(Path(brief_path)) != brief_sha256:
         raise AccountWatchError("brief_sha256_mismatch")
-    return {
+    item = {
         "item_id": item_id, "repo": repo, "agent": agent, "model": model, "brief_path": brief_path,
         "brief_sha256": brief_sha256, "owner_coordinator": owner, "issue_ref": issue_ref, "max_duration_s": max_duration_s,
         "expires_at": _utc(expires_at), "created_at": _utc(_moment(raw.get("created_at")) or dt.datetime.now(dt.UTC)),
     }
+    if raw.keys() - item.keys() - _WORK_FIELDS:
+        raise AccountWatchError("unexpected_queue_field")
+    # Only a stored row with *none* of these fields predates intake. Partial rows fail closed.
+    if not legacy or _WORK_FIELDS.intersection(raw):
+        item.update(_work_fields(raw))
+    return item
 
 
 def load_queue(state_dir: Path) -> list[dict[str, Any]]:
-    items = _read_json(state_dir, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": []}).get("items")
-    return [dict(item) for item in items if isinstance(item, Mapping)] if isinstance(items, list) else []
+    data = _read_json(state_dir, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": []}, strict=True)
+    items = data.get("items")
+    if data.get("schema_version") != QUEUE_SCHEMA or not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise AccountWatchError("invalid_queue")
+    return items
 
 
 def enqueue_item(state_dir: Path, raw: Mapping[str, Any], *, now: dt.datetime | None = None) -> dict[str, Any]:
-    now = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     item = validate_queue_item(raw, check_brief=True)
-    if (expires := _moment(item["expires_at"])) is None or expires <= now:
+    if (expires := _moment(item["expires_at"])) is None or expires <= (now or dt.datetime.now(dt.UTC)):
         raise AccountWatchError("item_already_expired")
+    cmd = _build_dispatch_command(None, item, f"aw-intake-{item['item_id']}", sys.executable)
+    code, detail = _default_dispatch(cmd)
+    if code:
+        raise AccountWatchError(f"intake_dry_run_failed_exit_{code}")
+    try:
+        receipt = json_depth.loads(detail, max_depth=_JSON_MAX_DEPTH)
+    except ValueError:
+        receipt = None
+    if not isinstance(receipt, dict) or receipt.get("worklist_brief_sha256") != item["brief_sha256"]:
+        raise AccountWatchError("intake_receipt_invalid")
     with _state_lock(state_dir):
         items = load_queue(state_dir)
         if any(existing.get("item_id") == item["item_id"] for existing in items):
             raise AccountWatchError("duplicate_item_id")
+        if sha256_file(Path(item["brief_path"])) != item["brief_sha256"]:
+            raise AccountWatchError("brief_sha256_mismatch")
+        if expires <= (now or dt.datetime.now(dt.UTC)):
+            raise AccountWatchError("item_already_expired")
         items.append(item)
         _write_json(state_dir, "account_watch_queue.json", {"schema_version": QUEUE_SCHEMA, "items": items})
     return item
@@ -245,14 +285,14 @@ def remove_item(state_dir: Path, item_id: str) -> bool:
 
 def pool_matches_item(pool: str, item: Mapping[str, Any]) -> bool:
     agent, model = item.get("agent"), item.get("model")
-    if not isinstance(agent, str) or not isinstance(model, str):
+    if pool not in POOL_ACCOUNT_FLAGS or not isinstance(agent, str) or not isinstance(model, str):
         return False
     if pool in {"agy:gemini", "agy:gemini:b"}:
         return agent == "agy" and not is_claude_gpt_model(model)
     if pool in {"agy:claude_gpt", "agy:claude_gpt:b"}:
         return agent == "agy" and is_claude_gpt_model(model)
     return (pool.startswith("claude:") and agent == "claude") or (
-        pool.startswith("codex:") and agent == "codex") or (pool == "grok" and agent == "grok")
+        pool.startswith("codex:") and agent == "codex")
 
 
 def credit_pool_auto_drain_allowed(pool_id: str, config: Mapping[str, Any] | None) -> tuple[bool, str]:
@@ -455,15 +495,23 @@ def _default_notify(recipient: str, body: str, idempotency_key: str) -> bool:
         return False
 
 
-def _build_dispatch_command(pool: str, item: Mapping[str, Any], task_id: str, python_bin: str) -> list[str]:
-    flag_pair = POOL_ACCOUNT_FLAGS.get(pool)
-    if flag_pair is not None and flag_pair[1] in _API_KEY_LABELS:
-        raise AccountWatchError("api_key_label_refused")
+def _build_dispatch_command(pool: str | None, item: Mapping[str, Any], task_id: str, python_bin: str) -> list[str]:
+    mode = item.get("mode", "read-only")
     cmd = [python_bin, "-I", "-m", "lu_machinery.dispatch", "dispatch",
-           "--agent", str(item["agent"]), "--model", str(item["model"]), "--mode", "read-only",
+           "--agent", str(item["agent"]), "--model", str(item["model"]), "--mode", mode,
            "--repo", str(item["repo"]), "--worktree", "--hard-timeout", str(item["max_duration_s"]),
-           "--task-id", task_id, "--prompt-file", str(item["brief_path"]), "--no-queue"]
-    if flag_pair is not None:
+           "--task-id", task_id, "--prompt-file", str(item["brief_path"]), "--brief-sha256", item["brief_sha256"], "--no-queue"]
+    if "job_kind" in item:
+        cmd.extend(["--task-card", item["issue_ref"], "--job-kind", item["job_kind"]])
+        cmd.extend(f"--owned-path={path}" for path in item["owned_paths"])
+    if pool is None:
+        cmd.extend(["--dry-run", "--worklist-intake"])
+    else:
+        if mode != "read-only" or not pool_matches_item(pool, item):
+            raise AccountWatchError("ineligible_standby_job")
+        flag_pair = POOL_ACCOUNT_FLAGS[pool]
+        if flag_pair[1] in _API_KEY_LABELS:
+            raise AccountWatchError("api_key_label_refused")
         cmd.extend([flag_pair[0], flag_pair[1], "--account-reason", f"account-watch expiring {pool}"])
     return cmd
 
@@ -524,13 +572,15 @@ def _send_once(state: dict[str, Any], key: str, rcpts: list[str], body: str, not
 
 def _select_standby(pool: str, queue: list[dict[str, Any]], *, now: dt.datetime, available_s: float, short_only: bool) -> tuple[int | None, dict[str, Any] | None]:
     for idx, item in enumerate(queue):
+        if item.get("mode", "read-only") != "read-only":
+            continue
         exp, dur = _moment(item.get("expires_at")), item.get("max_duration_s")
         if not pool_matches_item(pool, item) or exp is None or exp <= now or not isinstance(dur, int) or dur >= available_s:
             continue
         if short_only and dur > FINAL_MAX_DURATION_S:
             continue
         try:
-            return idx, validate_queue_item(item, check_brief=True)
+            return idx, validate_queue_item(item, legacy=True)
         except AccountWatchError:
             continue
     return None, None
@@ -757,24 +807,40 @@ def prometheus_metrics(state_dir: Path | None = None, *, now: dt.datetime | None
 
 def _parser() -> argparse.ArgumentParser:
     entry = f"-m {__spec__.name}" if __spec__ is not None else os.fspath(__file__)
-    parser = argparse.ArgumentParser(prog=f"python {entry}", description=(__doc__ or "").split("\n")[0])
+    parser = argparse.ArgumentParser(
+        prog=f"python {entry}", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Prepare future work and monitor subscription allowance. Only the timer starts read-only jobs.",
+        epilog=f"Examples:\n  .venv/bin/python {entry} enqueue --help\n  .venv/bin/python {entry} list --json\n"
+               "Outputs: queue JSON, timer state and notices.\nExit codes: 0 success, 1 refusal, 2 usage error.\n"
+               "Related: docs/runbooks/account-watch.md",
+    )
     parser.add_argument("--state-dir", type=Path, help=f"state directory (default: ${STATE_DIR_ENV})")
     sub = parser.add_subparsers(dest="command", required=True)
     tk = sub.add_parser("tick", help="evaluate cached readings and act once (timer entrypoint)")
-    tk.add_argument("--monitor-url", default=os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765"))
-    for opt in ("--config", "--history-file"):
-        tk.add_argument(opt, type=Path)
-    for flag in ("--dry-run", "--json"):
-        tk.add_argument(flag, action="store_true")
-    enq = sub.add_parser("enqueue", help="add one prepared read-only job to the standby queue")
-    for flag in ("--item-id", "--repo", "--model", "--brief-path", "--owner-coordinator", "--issue-ref", "--expires-at"):
-        enq.add_argument(flag, required=True)
-    enq.add_argument("--agent", required=True, choices=sorted(_ALLOWED_AGENTS))
-    enq.add_argument("--brief-sha256")
-    enq.add_argument("--max-duration-s", type=int, required=True)
-    sub.add_parser("list", help="list standby queue items").add_argument("--json", action="store_true")
-    sub.add_parser("remove", help="remove one standby queue item by id").add_argument("--item-id", required=True)
-    sub.add_parser("status", help="show current account watch state and queue depth").add_argument("--json", action="store_true")
+    tk.add_argument("--monitor-url", default=os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765"),
+                    help="Monitor base URL (default: DELEGATE_MONITOR_API or loopback)")
+    tk.add_argument("--config", type=Path, help="pace settings (default: pool_pace.yaml)")
+    tk.add_argument("--history-file", type=Path, help="quota history JSONL (default: configured history)")
+    tk.add_argument("--dry-run", action="store_true", help="preview without starts or notices (default: off)")
+    enq = sub.add_parser("enqueue", help="dry-run and append a future job",
+                         description="Validate one brief and append it in coordinator order. Writers stay queued.")
+    for flag, help_text in {
+        "item-id": "unique queue ID, e.g. audit-01", "repo": "fleet repository key, e.g. machinery",
+        "model": "exact model ID from model_catalog.yaml for this agent", "brief-path": "absolute path to the UTF-8 brief",
+        "owner-coordinator": "coordinator ID, e.g. claude-cto", "issue-ref": "open issue, #N or owner/repo#N",
+        "expires-at": "future ISO timestamp with offset", "job-kind": "job_routing.yaml job, e.g. everyday_code",
+    }.items():
+        enq.add_argument(f"--{flag}", required=True, help=help_text)
+    enq.add_argument("--agent", required=True, choices=sorted(_ALLOWED_AGENTS), help="subscription provider")
+    enq.add_argument("--mode", required=True, choices=("read-only", "workspace-write"), help="dispatch mode")
+    enq.add_argument("--track", required=True, choices=_TRACKS, help="work track")
+    enq.add_argument("--owned-path", action="append", default=[], help="literal repo-relative path, repeat for writers only")
+    enq.add_argument("--brief-sha256", help="expected lowercase SHA-256 (default: hash the file)")
+    enq.add_argument("--max-duration-s", type=int, required=True, help=f"hard timeout, {MIN_DURATION_S} to {MAX_DURATION_S} seconds")
+    for command in (tk, sub.add_parser("list", help="list work in queue order")):
+        command.add_argument("--json", action="store_true", help="emit JSON (default: text)")
+    sub.add_parser("remove", help="remove a job").add_argument("--item-id", required=True, help="queued ID")
+    sub.add_parser("status", help="show state and queue depth").add_argument("--json", action="store_true", help="emit JSON (default)")
     return parser
 
 
@@ -785,7 +851,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             item = enqueue_item(state_dir, {
                 "item_id": args.item_id, "repo": args.repo, "agent": args.agent, "model": args.model,
-                "brief_path": args.brief_path, "brief_sha256": args.brief_sha256 or sha256_file(Path(args.brief_path)),
+                "brief_path": args.brief_path,
+                "brief_sha256": sha256_file(Path(args.brief_path)) if args.brief_sha256 is None else args.brief_sha256,
+                "mode": args.mode, "job_kind": args.job_kind, "track": args.track, "owned_paths": args.owned_path,
                 "owner_coordinator": args.owner_coordinator, "issue_ref": args.issue_ref,
                 "max_duration_s": args.max_duration_s, "expires_at": args.expires_at,
             })
