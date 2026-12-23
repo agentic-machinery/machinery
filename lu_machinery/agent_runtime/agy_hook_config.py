@@ -34,6 +34,7 @@ import runpy
 import shlex
 import signal
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
@@ -43,6 +44,7 @@ from pathlib import Path
 
 from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, deadline, run_guard, run_guards
 from lu_machinery.common import json_depth
+from lu_machinery.common.acp_runtime_lock import process_start_time
 from lu_machinery.common.repo_root import (
     configured_interpreter,
     machinery_path,
@@ -68,13 +70,16 @@ PRIMARY_GUARD_NAME = "primary-checkout-write-guard"
 PRIMARY_GUARD_ENTRY = "agents_extensions/shared/hooks/guard-primary-checkout-write.py"
 GUARD_MODE = "agy-secret-print"
 PRIMARY_GUARD_MODE = "agy-primary-write"
-# For one AGY event: host validation, reading the event and every guard that its entry runs.
-AGY_GUARD_SECONDS = GUARD_TIMEOUT_FLOOR - 1
-# AGY's own limit, whose outcome is unknown, also counts the interpreter start and a re-entry's second deadline.
-AGY_PROVIDER_SECONDS = 2 * GUARD_TIMEOUT_FLOOR
 # One process that runs both guards for a ``run_command`` event. The primary guard's own entry
 # then covers only the file tools.
 AGY_BASH_MODE = "agy-bash-guards"
+# The shortest limit that AGY may put on each entry. What AGY does with a call at that limit is
+# unknown, so the hook must have answered by then.
+AGY_PROVIDER_SECONDS = {
+    GUARD_MODE: GUARD_TIMEOUT_FLOOR, PRIMARY_GUARD_MODE: GUARD_TIMEOUT_FLOOR, AGY_BASH_MODE: 2 * GUARD_TIMEOUT_FLOOR,
+}
+# Time that a hook run keeps for its denial, and for the shell that AGY starts before it.
+AGY_ANSWER_MARGIN = 2
 # Claude's Python guard delegators, by mode: ``claude-<stem>`` runs the installed
 # ``agents_extensions.shared.hooks.<stem>`` under the resolved interpreter.
 CLAUDE_GUARD_MODES = (
@@ -182,7 +187,7 @@ def _run_agy_guards(mode: str, context: HostContext) -> int:
             return secret_print_hook.emit_decision("agy", False, message)
     if mode != GUARD_MODE:
         try:
-            code, answer, notes = run_guard("guard-primary-checkout-write", raw, AGY_GUARD_SECONDS)
+            code, answer, notes = run_guard("guard-primary-checkout-write", raw, AGY_PROVIDER_SECONDS[mode])
         except GuardFailure as exc:
             code, answer, notes = 2, "", str(exc)
         sys.stderr.write(notes)
@@ -224,14 +229,44 @@ def _run_projected_secret_guard(context: SandboxStateContext) -> int:
     return emit_decision("agy", allowed, message)
 
 
+def _run_codex_policy(context: HostContext) -> int:
+    """Run the Codex PreToolUse policy here; anything but a clean allow is exit 2."""
+    from lu_machinery.agent_runtime import codex_hook_policy
+
+    os.environ.update(hook_environment(context))
+    code = codex_hook_policy.main([
+        "--python-bin", os.fspath(context.runtime.python),
+        "--hooks-dir", os.fspath(machinery_path("agents_extensions/shared/hooks")),
+        "--canonical-root", os.fspath(context.repos["machinery"]),
+    ])
+    return 2 if code else 0
+
+
+def _agy_seconds_left(mode: str) -> float | None:
+    """Return the time in which this AGY hook run must answer, or None when its start is unknown.
+
+    It counts from the start of the process. An exec keeps that start, so a re-entry on the
+    admitted release gets only what is left.
+    """
+    started = process_start_time("self")
+    if started is None:
+        return None
+    age = time.clock_gettime(time.CLOCK_BOOTTIME) - started / os.sysconf("SC_CLK_TCK")
+    return AGY_PROVIDER_SECONDS[mode] - AGY_ANSWER_MARGIN - max(age, 0)
+
+
 def run_native_hook(mode: str) -> int:
     """Run a registered hook; an AGY guard mode answers within its deadline, whatever the hook waits for."""
-    if mode not in {GUARD_MODE, PRIMARY_GUARD_MODE, AGY_BASH_MODE}:
+    if mode not in AGY_PROVIDER_SECONDS:
         return _run_native_hook(mode)
     from lu_machinery.agent_runtime.secret_print_hook import end_agy_denied
 
     overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
-    with deadline(AGY_GUARD_SECONDS, lambda *_: end_agy_denied(overdue)):
+    seconds = _agy_seconds_left(mode)
+    if seconds is None:
+        return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
+    # A run that is already late still needs a positive time: zero would switch the timer off.
+    with deadline(max(seconds, 0.001), lambda *_: end_agy_denied(overdue)):
         return _run_native_hook(mode)
 
 
@@ -243,8 +278,8 @@ def _run_native_hook(mode: str) -> int:
         if (pinned := worker_hook_environment()) is not None:
             # Re-enter once on the admitted release, including its policy and shell resources.
             python = pinned["LU_PYTHON"]
-            # A timer survives exec without its handler. The admitted release sets its own limit, and an
-            # alarm there could end its hook but not the guard that the hook started.
+            # A timer survives exec without its handler, and its alarm could end the admitted release's hook
+            # but not a guard process that an older release starts. The admitted release sets its own timer.
             signal.setitimer(signal.ITIMER_REAL, 0)
             try:
                 # The dispatcher checked this absolute interpreter at admission. Its digest-bound
@@ -268,7 +303,7 @@ def _run_native_hook(mode: str) -> int:
 
     env = {**os.environ, **hook_environment(context)}
     python = os.fspath(context.runtime.python)
-    if mode in {GUARD_MODE, PRIMARY_GUARD_MODE, AGY_BASH_MODE}:
+    if mode in AGY_PROVIDER_SECONDS:
         try:
             return _run_agy_guards(mode, context)
         except OSError:
@@ -279,6 +314,11 @@ def _run_native_hook(mode: str) -> int:
             return run_guards(CLAUDE_BASH_GUARDS, sys.stdin.buffer.read())
         except OSError:
             return _refuse_hook(mode, "hook_exec_failed", "installed guards could not be started")
+    if mode == "codex-pre-tool-use" and not (
+        os.environ.get("SESSION_SEAT") == "cto" and os.environ.get("CODEX_SESSION") == "1"
+    ):
+        # The shell entry repeats the binding check and adds only the CTO seat's identity check.
+        return _run_codex_policy(context)
     if mode in CLAUDE_GUARD_MODES:
         argv = [python, "-I", "-m", f"agents_extensions.shared.hooks.{mode.removeprefix('claude-')}"]
     elif mode == "claude-audit-hook":
@@ -469,7 +509,7 @@ def native_hook_command(mode: str, *, python: Path | None = None) -> str:
     return f"({command}) || {report}"
 
 
-def _check_file(path: Path, commands: tuple[str, ...]) -> None:
+def _check_file(path: Path, commands: dict[str, int]) -> None:
     guard = _read_config(path).get(GUARD_NAME)
     if not isinstance(guard, dict):
         raise AgyHookConfigError("missing_guard")
@@ -500,8 +540,11 @@ def _check_file(path: Path, commands: tuple[str, ...]) -> None:
     if any(item.get("enabled", True) is not True or item.get("disabled", False) is not False for item in (group, hook)):
         raise AgyHookConfigError("disabled")
     # Byte equality: a differently quoted equivalent could expand before argv forms.
-    if hook.get("type") != "command" or hook.get("command") not in commands:
+    command = hook.get("command")
+    if hook.get("type") != "command" or not isinstance(command, str) or command not in commands:
         raise AgyHookConfigError("invalid_command")
+    if timeout < commands[command]:
+        raise AgyHookConfigError("invalid_timeout")
 
 
 def check_hook_config(locations: tuple[Path, ...]) -> HookConfigResult:
@@ -521,7 +564,7 @@ def check_hook_config(locations: tuple[Path, ...]) -> HookConfigResult:
     UNKNOWN. It can only fire on ``run_command``, which the settings deny.
     """
     try:
-        commands = (native_hook_command(GUARD_MODE), native_hook_command(AGY_BASH_MODE))
+        commands = {native_hook_command(mode): AGY_PROVIDER_SECONDS[mode] for mode in (GUARD_MODE, AGY_BASH_MODE)}
         checked = 0
         for path in locations:
             try:
@@ -555,14 +598,15 @@ def guard_registration() -> dict:
 def primary_guard_registration() -> dict:
     """Register the installed primary-write guard using the native hook contract."""
     return {"PreToolUse": [{"matcher": "write_file|edit_file|run_command", "hooks": [
-        {"type": "command", "command": native_hook_command(PRIMARY_GUARD_MODE), "timeout": 10}
+        {"type": "command", "command": native_hook_command(PRIMARY_GUARD_MODE),
+         "timeout": AGY_PROVIDER_SECONDS[PRIMARY_GUARD_MODE]}
     ]}]}
 
 
 def _agy_guard_pair(command: Callable[[str], str]) -> dict[str, dict]:
     """Both guards with one process for each event, spelled by ``command``."""
     return {name: {"PreToolUse": [{"matcher": matcher, "hooks": [
-        {"type": "command", "command": command(mode), "timeout": AGY_PROVIDER_SECONDS}
+        {"type": "command", "command": command(mode), "timeout": AGY_PROVIDER_SECONDS[mode]}
     ]}]} for name, matcher, mode in (
         (GUARD_NAME, "run_command", AGY_BASH_MODE),
         (PRIMARY_GUARD_NAME, "write_file|edit_file", PRIMARY_GUARD_MODE),

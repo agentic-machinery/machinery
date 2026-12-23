@@ -8,10 +8,10 @@ argument-hint: "<pr <number> | branch <name> | area <paths> <outcome>> [then ful
 
 Modernize the idea, not only the branch. A clean rebase does not prove that the change still belongs.
 
-For a driver, or a worker whose brief names the target. It authorizes rebasing and updating this task's
-branch, not closing a PR, changing its base or widening scope. `modernize <target> then full-send` (or
-`full-stop`) continues into delivery; without a chain, stop after the hand-off record. Work in a dispatch
-worktree, and leave another worktree's changes to their owner.
+For a driver, or a worker whose brief names the target. It authorizes rebasing and updating this task's branch, not
+closing a PR, changing its base or widening scope. `modernize <target> then full-send` (or `full-stop`) continues into
+delivery; without a chain, stop after the hand-off record. Work in a dispatch worktree, and leave
+another worktree's changes to their owner.
 
 ## An old PR or branch
 
@@ -52,13 +52,12 @@ worktree, and leave another worktree's changes to their owner.
 
 ## A bounded area
 
-Owned paths and one outcome, never an open-ended cleanup. Check the paths' callers and rules on the fetched
-base, name the non-goals and write the hand-off record.
+Owned paths and one outcome, never an open-ended cleanup. Check the paths' callers and rules on the fetched base and
+name the non-goals, then write the hand-off record.
 
-## Hand-off and report
+## Report
 
-On MODERNIZE or REWORK, write the [hand-off record](../full-send/references/delivery.md#hand-off-record).
-Report the verdict and reason first, then base changes that matter, conceptual conflicts or "none found", checks
-and the open decision.
+On MODERNIZE or REWORK, write the [hand-off record](../full-send/references/delivery.md#hand-off-record). Report the
+verdict and reason, base changes that matter, conceptual conflicts or "none found", checks and the open decision.
 
 [Credit](../pstack-provenance.md).

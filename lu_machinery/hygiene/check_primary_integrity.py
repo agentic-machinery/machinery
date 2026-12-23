@@ -476,7 +476,7 @@ def worktree_origin_points_at_remote(worktree: Path) -> tuple[bool, str]:
         return False, (
             f"remote.origin.url resolves to a LOCAL path ({url!r}) — fetches would bind to "
             "the primary checkout instead of the canonical remote; point it at "
-            "github.com:learn-ukrainian/learn-ukrainian.github.io"
+            "its GitHub URL (`github` in fleet_repos.yaml)"
         )
     return True, f"origin → {url}"
 

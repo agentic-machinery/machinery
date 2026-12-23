@@ -9,6 +9,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -251,12 +252,12 @@ HOOK_OVERDUE = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded i
 ])
 def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, hanging, reason):
     """Defect class: a stalled event, validation or guard leaving no decision, or one that names a wrong cause."""
-    seconds = (60, 0.5) if reason == SECRET_OVERDUE else (1, 60)
+    seconds = (60, 0.5) if reason == SECRET_OVERDUE else (config.AGY_ANSWER_MARGIN + 2, 60)
     entry = tmp_path / "entry.py"  # The real entry with shorter deadlines and one guard that never ends.
     entry.write_text(
         "import runpy, sys, threading\n"
         "from lu_machinery.agent_runtime import agy_hook_config as config, secret_print_hook\n"
-        f"config.AGY_GUARD_SECONDS, secret_print_hook.DEFAULT_TIMEOUT = {seconds}\n"
+        f"config.AGY_PROVIDER_SECONDS[{mode!r}], secret_print_hook.DEFAULT_TIMEOUT = {seconds}\n"
         "real = runpy.run_module\n"
         "def run(module, **options):\n"
         f"    while module.endswith({hanging!r}):\n"
@@ -288,18 +289,56 @@ def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, ha
             stream.close()
 
 
+def re_enter(tmp_path, admitted_code, mode):
+    """Run the hook entry with a worker binding whose admitted interpreter runs ``admitted_code``."""
+    admitted = tmp_path / "python"
+    admitted.write_text(f"#!{sys.executable} -I\n{admitted_code}")
+    admitted.chmod(0o700)
+    code = ("import os, sys, threading; sys.path.insert(0, sys.argv[1])\n"
+            "from lu_machinery.agent_runtime import agy_hook_config as config\n"
+            "def bind():\n"
+            "    threading.Event().wait(2)\n"  # The host check that a slow server delays.
+            "    return {**os.environ, 'LU_PYTHON': sys.argv[2]}\n"
+            "config.worker_hook_environment = bind\n"
+            "config.run_native_hook(sys.argv[3])")
+    return subprocess.run([sys.executable, "-c", code, str(Path(config.__file__).parents[2]), str(admitted), mode],
+                          capture_output=True, text=True, check=False, timeout=60)
+
+
 def test_agy_re_entry_leaves_the_admitted_release_its_own_limit(tmp_path):
     """Defect class: an alarm that survives exec ending an older release's hook while its guard still runs."""
-    admitted = tmp_path / "python"
-    admitted.write_text(f"#!{sys.executable} -I\nimport signal\nprint(signal.getitimer(signal.ITIMER_REAL))\n")
-    admitted.chmod(0o700)
-    code = ("import os, sys; sys.path.insert(0, sys.argv[1])\n"
-            "from lu_machinery.agent_runtime import agy_hook_config as config\n"
-            "config.worker_hook_environment = lambda: {**os.environ, 'LU_PYTHON': sys.argv[2]}\n"
-            "config.run_native_hook(config.AGY_BASH_MODE)")
-    done = subprocess.run([sys.executable, "-c", code, str(Path(config.__file__).parents[2]), str(admitted)],
-                          capture_output=True, text=True, check=False, timeout=60)
+    done = re_enter(tmp_path, "import signal\nprint(signal.getitimer(signal.ITIMER_REAL))\n", config.AGY_BASH_MODE)
     assert done.stdout == "(0.0, 0.0)\n", done.stderr
+
+
+def test_agy_denies_before_the_provider_limit_across_a_re_entry(tmp_path):
+    """Defect class: a re-entry that starts a fresh deadline, so AGY's own cutoff comes before the denial."""
+    stalled = (f"import sys, threading\nsys.path.insert(0, {str(Path(config.__file__).parents[2])!r})\n"
+               "from lu_machinery.agent_runtime import agy_hook_config as config\n"
+               "config.worker_hook_environment = lambda: threading.Event().wait(60)\n"
+               "config.run_native_hook(sys.argv[-1])\n")
+    started = time.monotonic()
+    done = re_enter(tmp_path, stalled, config.PRIMARY_GUARD_MODE)
+    assert time.monotonic() - started < config.AGY_PROVIDER_SECONDS[config.PRIMARY_GUARD_MODE] == 10
+    assert json.loads(done.stdout) == {"decision": "deny", "reason": HOOK_OVERDUE}, done.stderr
+
+
+@pytest.mark.parametrize("mode", config.AGY_PROVIDER_SECONDS)
+@pytest.mark.parametrize("age", [-5, 0, 3, 100])
+def test_a_process_age_only_shortens_the_agy_deadline(monkeypatch, mode, age):
+    """Defect class: a start time in the future that moves the denial past the provider's cutoff."""
+    ticks = os.sysconf("SC_CLK_TCK")
+    monkeypatch.setattr(config.time, "clock_gettime", lambda clock: 1000)
+    monkeypatch.setattr(config, "process_start_time", lambda pid: (1000 - age) * ticks)
+    assert config._agy_seconds_left(mode) == config.AGY_PROVIDER_SECONDS[mode] - 2 - max(age, 0)
+
+
+def test_agy_hook_with_an_unknown_start_denies(monkeypatch, capsys):
+    """Defect class: a hook that runs without a deadline because it cannot read its own start."""
+    monkeypatch.setattr(config, "process_start_time", lambda pid: None)
+    assert config.run_native_hook(config.AGY_BASH_MODE) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["decision"] == "deny" and "hook_start_unknown" in answer["reason"]
 
 
 def test_an_inner_deadline_gives_the_enclosing_one_back():
@@ -338,3 +377,35 @@ def test_an_error_outside_the_guards_still_refuses(tmp_path):
     done = subprocess.run([sys.executable, "-I", guard_runner.__file__, "worker"], stdin=None, capture_output=True,
                           check=False, cwd=tmp_path, env={}, timeout=60, preexec_fn=lambda: os.close(0))
     assert done.returncode == 2
+
+
+@pytest.mark.parametrize(("command", "refusing"), [
+    ("git status", None),
+    ("python3 -c 1", "Unqualified interpreter blocked"),
+    ("git checkout -b topic", "main worktree"),
+    ("printenv", "BLOCKED by guard-secret-print"),
+    ("echo x > notes.txt", "BLOCKED by guard-primary-checkout-write"),
+    ("gh pr merge 1 --admin", "BLOCKED by guard-admin-merge"),
+    ("gh pr merge 1 --auto", "BLOCKED by guard-pr-merge"),
+])
+def test_codex_hook_runs_every_guard_without_guard_processes(host_layout, tmp_path, command, refusing):
+    """Defect class: a Codex call passing a guard that the shell entry's policy ran, or stdout on allow."""
+    env = {**host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PYTHON": str(host_layout.python)}
+    done = subprocess.run(["/bin/bash", "-c", config.native_hook_command("codex-pre-tool-use", python=host_layout.python)],
+                          input=payload(command), capture_output=True, check=False, env=env, timeout=120,
+                          cwd=host_layout.data["repos"]["public"])
+    assert (done.returncode, done.stdout) == (2 if refusing else 0, b""), done.stderr
+    assert (refusing or "") in done.stderr.decode()
+
+
+@pytest.mark.parametrize(("overdue_status", "text"), [(2, "BLOCKED: guard hang exceeded"), (0, "")])
+def test_only_a_deciding_guard_refuses_when_overdue(tmp_path, overdue_status, text):
+    """Defect class: the Codex dirt snapshot refusing a slow call, or a deciding guard passing one."""
+    (tmp_path / "slow_guards").mkdir()
+    (tmp_path / "slow_guards/hang.py").write_text("import threading\nthreading.Event().wait(60)\n")
+    code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from lu_machinery.agent_runtime import guard_runner as r\n"
+            "r.GUARD_PACKAGE = 'slow_guards'; r.run_guard('hang', b'{}', 0.2, overdue_status=int(sys.argv[2]))")
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path), str(overdue_status)], capture_output=True,
+                          text=True, check=False, timeout=30, cwd=Path(guard_runner.__file__).parents[2])
+    assert done.returncode == overdue_status and done.stderr.startswith(text) and done.stdout == ""

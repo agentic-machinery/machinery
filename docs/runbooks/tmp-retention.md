@@ -379,19 +379,21 @@ nothing.
 
 The installed timer configures the read-only holder helper through
 `LU_TMP_SWEEP_HOLDER_PROBE`. A successful helper run augments the sweep's
-process view for `/tmp`, `/var/tmp` and `/dev/shm`. The output is a stream
-of NUL-terminated PID, kind and path records. The sweep validates the whole
-stream and uses the paths inside those areas. Newer helpers also emit valid
-paths elsewhere, including process roots and executables.
+process view. The output is a stream of NUL-terminated PID, kind and path
+records, and the sweep validates the whole stream. The first helper version
+printed only paths in `/tmp`, `/var/tmp` and `/dev/shm`; the current one prints
+every held path, including process roots and executables. For a location
+outside those three areas, such as `--batch-state`, the sweep accepts the run
+only when the output holds at least one path outside them. Otherwise it reports
+`out_of_scope` / `location_outside_probe_areas`.
 
 An interactive dry run needs the same helper binding (`LU_TMP_SWEEP_HOLDER_PROBE`)
 to reproduce the timer's coverage. Without it, `holder_probe.outcome` is `unset`
 and `process_probe_complete` stays `false` on any host with other users' or
 non-dumpable processes. Check `process_probe_complete` and `holder_probe.reason`
 in the summary. A failed helper run, malformed records or a location outside
-the helper's coverage (such as `--batch-state`, which reports `out_of_scope` /
-`location_outside_probe_areas`) leaves the sweep dependent on the invoking
-user's process view.
+the helper's coverage leaves the sweep dependent on the invoking user's process
+view.
 
 If `process_probe_complete` is `true` and `bytes_reclaimable` is zero, check
 `by_reason` and `bytes_by_reason` for the retention decisions. `unattributed`
@@ -564,8 +566,11 @@ equal to its recorded manifest with no change time after the `quarantined`
 record. The system's own temp cleaner also ages files out of the quarantine:
 it deletes them and puts their directory's mtime back. So a missing node, and
 a later change time on an unchanged directory that lost a child, do not count
-as a write. The manifest records no extended attributes, so such a directory
-that has any is kept. Only then is
+as a write. Nor does a later change time on a file whose bytes still hash to
+its record: `uv` links its cache files into environments, and each link added
+or removed elsewhere moves the change time of the shared file. The manifest
+records no extended attributes, so such a directory or file that has any is
+kept, and so is a changed file without a recorded hash. Only then is
 a `purge` record written, the common reaper deletes it, and a `purged`
 record follows. Anything else keeps it with a typed reason
 (`purge_live_process`, `purge_liveness_unknown`, `purge_task_reference`,

@@ -819,7 +819,7 @@ def process_snapshot(proc_root: Path = Path("/proc")) -> tuple[list[tuple[int, P
 HOLDER_PROBE_ENV = "LU_TMP_SWEEP_HOLDER_PROBE"
 # The helper stops itself after 60 seconds; the margin lets it report that itself.
 HOLDER_PROBE_TIMEOUT_S = 90.0
-# Keep the sweep's coverage within the areas supported by both helper versions.
+# The first helper version printed paths in these areas only; the current one prints every held path.
 HOLDER_PROBE_AREAS = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))
 HOLDER_KINDS = frozenset({b"cwd", b"root", b"exe", b"fd", b"map"})
 
@@ -857,9 +857,8 @@ def _holder_records(stdout: bytes) -> tuple[tuple[int, Path], ...] | None:
 
     A record splits on its first two tabs only, since a path may hold tabs and
     newlines. The pid is a positive decimal, the kind a known one and the path
-    absolute and normalized. The helper can also report paths outside the
-    sweep's coverage. Validate those records before discarding them. A path
-    the kernel shows as deleted is held both as printed and without the marker.
+    absolute and normalized. A path the kernel shows as deleted is held both as
+    printed and without the marker.
     """
     if not stdout:
         return ()
@@ -880,10 +879,7 @@ def _holder_records(stdout: bytes) -> tuple[tuple[int, Path], ...] | None:
         text = os.fsdecode(raw)
         if pid <= 0 or not text.startswith("/") or text.startswith("//") or os.path.normpath(text) != text:
             return None
-        path = Path(text)
-        if not any(path == area or area in path.parents for area in HOLDER_PROBE_AREAS):
-            continue
-        references.append((pid, path))
+        references.append((pid, Path(text)))
         if text.endswith(" (deleted)"):
             references.append((pid, Path(text.removesuffix(" (deleted)"))))
     return tuple(references)
@@ -894,13 +890,13 @@ def holder_probe(location: Path) -> HolderProbe:
 
     The command comes from ``LU_TMP_SWEEP_HOLDER_PROBE``, split like a shell
     word list and run without a shell, with no input, under a timeout. Only
-    exit status 0 with well-formed output is ``complete``.
+    exit status 0 with well-formed output is ``complete``. Outside the helper's
+    first areas the output must also hold a path outside them, as every
+    whole-host scan does; without one the helper may not have looked there.
     """
     command = os.environ.get(HOLDER_PROBE_ENV)
     if command is None:
         return HolderProbe("unset")
-    if not _probe_covers(location):
-        return HolderProbe("out_of_scope", "location_outside_probe_areas")
     try:
         argv = shlex.split(command)
     except ValueError:
@@ -926,6 +922,10 @@ def holder_probe(location: Path) -> HolderProbe:
     references = _holder_records(result.stdout)
     if references is None:
         return HolderProbe("failed", "malformed_output")
+    if not _probe_covers(location) and all(
+        any(path == area or area in path.parents for area in HOLDER_PROBE_AREAS) for _, path in references
+    ):
+        return HolderProbe("out_of_scope", "location_outside_probe_areas")
     return HolderProbe("complete", references=references, records=result.stdout.count(b"\0"))
 
 
@@ -1713,7 +1713,9 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     back, which moves only that directory's ctime. So a missing node is not a
     write, and neither is a later ctime on a directory that lost a child and
     still equals its record; reading them as one kept such entries forever
-    (#3080). An interrupted purge (``purging``) is retried only
+    (#3080). A file whose bytes still hash to its record was not written
+    either: linking or unlinking another name of it, as uv does with its
+    cache, moves its ctime (#3169). An interrupted purge (``purging``) is retried only
     when ``purge_retry_problem`` proves its tree untouched.
     """
     location = entry.location
@@ -1765,7 +1767,8 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     for item in current["manifest"]:
         late = item["ctime_ns"] / 1e9 > confirmed
         as_recorded = recorded.get(item["path"]) == {key: value for key, value in item.items() if key != "ctime_ns"}
-        if late and not (as_recorded and item["path"] in thinned and not _has_xattrs(location / item["path"])):
+        explained = item["path"] in thinned or "sha256" in item
+        if late and not (as_recorded and explained and not _has_xattrs(location / item["path"])):
             return "purge_recent_write"
         altered = altered or not as_recorded
     return "purge_manifest_changed" if altered else None

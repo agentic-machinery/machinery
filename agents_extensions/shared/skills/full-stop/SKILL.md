@@ -12,9 +12,9 @@ with `--terminal ready`.
 
 ## Never merge
 
-Never merge, enqueue, arm auto-merge, push to `main` or bypass protection, and never ask another agent
-to. You may commit, push and rebase this task's own branch. Everything before the landing, review included,
-is yours; the rest belongs to the receiving driver.
+Never merge, enqueue, arm auto-merge, push to `main` or bypass protection, and never ask another agent to. You may
+commit, push and rebase this task's own branch. Everything before the landing is yours, review included; the
+rest belongs to the receiving driver.
 
 ## Protect the PR before any work
 

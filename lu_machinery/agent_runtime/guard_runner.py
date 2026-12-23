@@ -112,13 +112,14 @@ def deadline(seconds: float, overdue: Callable[[int, FrameType | None], NoReturn
 
 
 @contextmanager
-def _isolated(name: str, raw: bytes, seconds: float) -> Iterator[None]:
+def _isolated(name: str, raw: bytes, seconds: float, overdue_status: int) -> Iterator[None]:
     """Give one guard its own stdin and deadline, and undo its process-wide changes."""
     env, path, argv, cwd, stdin = dict(os.environ), sys.path[:], sys.argv[:], os.getcwd(), sys.stdin
 
     def overdue(_signum: int, _frame: object) -> NoReturn:
-        os.write(2, _refuse(name, f"exceeded {seconds:g}s").encode())
-        os._exit(2)
+        if overdue_status:
+            os.write(2, _refuse(name, f"exceeded {seconds:g}s").encode())
+        os._exit(overdue_status)
 
     sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding=stdin.encoding, errors=stdin.errors)
     try:
@@ -132,15 +133,18 @@ def _isolated(name: str, raw: bytes, seconds: float) -> Iterator[None]:
         os.chdir(cwd)
 
 
-def run_guard(name: str, raw: bytes, seconds: float) -> tuple[int, str, str]:
-    """Return one guard's exit status, stdout and stderr; raise ``GuardFailure`` when it crashes."""
+def run_guard(name: str, raw: bytes, seconds: float, *, overdue_status: int = 2) -> tuple[int, str, str]:
+    """Return one guard's exit status, stdout and stderr; raise ``GuardFailure`` when it crashes.
+
+    ``overdue_status`` 0 is only for a last step that decides nothing: it lets the call through.
+    """
     module = f"{GUARD_PACKAGE}.{name}"
     out, err = io.StringIO(), io.StringIO()
     code: object = 0
     try:
         if name == VENV_GUARD:
             return _venv_guard(raw, seconds)
-        with _isolated(name, raw, seconds), redirect_stdout(out), redirect_stderr(err):
+        with _isolated(name, raw, seconds, overdue_status), redirect_stdout(out), redirect_stderr(err):
             if importlib.util.find_spec(module) is None:
                 return 2, "", _refuse(name, "is not installed")
             sys.argv[:] = [module]

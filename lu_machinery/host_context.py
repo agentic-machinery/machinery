@@ -544,16 +544,35 @@ _VERSION_PROBE = (
 )
 
 
+def _own_version() -> str:
+    """What ``_VERSION_PROBE`` prints, read in this process."""
+    from importlib import metadata
+
+    import lu_machinery
+
+    distribution = metadata.distribution("lu-machinery")
+    package = Path(str(lu_machinery.__file__)).resolve()
+    if package != Path(str(distribution.locate_file("lu_machinery/__init__.py"))).resolve():
+        raise OSError("lu_machinery was not imported from its installed distribution")
+    return distribution.version
+
+
 def _check_python(path: Path, version: str) -> None:
     if not path.is_file() or not os.access(path, os.X_OK):
         raise HostContextError("invalid_interpreter", "configured Python must be an executable file")
     try:
+        if sys.flags.isolated and path == Path(sys.executable) and path.parents[1] == Path(sys.prefix):
+            # This process already is the probe: the same interpreter, isolated the same way.
+            # The prefix is fixed at start and proves it; the executable's name alone does not.
+            if _own_version() != version:
+                raise HostContextError("interpreter_version_mismatch", "configured Python reports a different machinery version")
+            return
         # The protected binding names the interpreter. Its flags and probe are constants and use no shell.
         result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             [path, "-I", "-B", "-c", _VERSION_PROBE],
             cwd="/", env={}, stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=True,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ImportError, KeyError, subprocess.SubprocessError):
         raise HostContextError("invalid_interpreter", "configured Python cannot import its installed machinery distribution") from None
     if result.stdout != (version + "\n").encode("utf-8"):
         raise HostContextError("interpreter_version_mismatch", "configured Python reports a different machinery version")

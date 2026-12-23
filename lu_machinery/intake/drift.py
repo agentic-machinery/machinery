@@ -20,13 +20,11 @@ from lu_machinery.intake.models import (
     safe_title,
     sanitize_event_key,
 )
+from lu_machinery.orchestration.fleet_repos import registered_repo
 
 DEFAULT_MONITOR_URL = "http://127.0.0.1:8765"
-DEFAULT_TRACKED_REPOS: tuple[tuple[str, str], ...] = (
-    ("machinery", "agentic-machinery/machinery"),
-    ("public", "learn-ukrainian/learn-ukrainian.github.io"),
-    ("kube-dojo", "kube-dojo/kube-dojo.github.io"),
-)
+# fleet_repos.yaml rows whose open PRs and milestones are checked.
+TRACKED_REPO_KEYS = ("machinery", "public", "kube-dojo")
 # Held A1 PRs that must not trigger stale-PR drift alerts.
 A1_HELD_PR_NUMBERS: frozenset[int] = frozenset({13700, 13688, 13693, 13696})
 STALE_PR_DAYS = 3
@@ -216,7 +214,7 @@ def collect_drift(
     alerts_reader: MonitorAlertsReader | None = None,
     journal_reader: JournalReader | None = None,
     gh_runner: GhCommandRunner | None = None,
-    tracked_repos: Sequence[tuple[str, str]] = DEFAULT_TRACKED_REPOS,
+    tracked_repos: Sequence[tuple[str, str]] | None = None,
     held_pr_numbers: frozenset[int] = A1_HELD_PR_NUMBERS,
     stale_pr_days: int = STALE_PR_DAYS,
     now: datetime | None = None,
@@ -228,6 +226,11 @@ def collect_drift(
     read_alerts = alerts_reader or _default_monitor_alerts
     read_journal = journal_reader or _default_journal_reader
     run_gh = gh_runner or _default_gh_runner
+    if tracked_repos is None:
+        tracked_repos = [(key, registered_repo(key).github) for key in TRACKED_REPO_KEYS]
+    machinery = registered_repo("machinery")
+    machinery_link = f"https://github.com/{machinery.github}"
+    tracker_link = f"{machinery_link}/issues/{machinery.tracker('drift')}"
 
     items: list[IntakeItem] = []
     errors: list[str] = []
@@ -249,7 +252,7 @@ def collect_drift(
                 kind="monitor-unavailable",
                 title="Drift: Monitor /api/orient unavailable",
                 summary="Monitor API /api/orient?lean=true did not return HTTP 200 JSON during daily drift check.",
-                link="https://github.com/agentic-machinery/machinery/issues/3019",
+                link=tracker_link,
                 projects=("fleet",),
                 urgency="urgent",
                 severity="high",
@@ -288,7 +291,7 @@ def collect_drift(
                             f"Monitor /api/orient git reported primary checkout dirty "
                             f"({count_label}, branch={branch or 'unknown'}, head={head or 'unknown'})."
                         ),
-                        link="https://github.com/agentic-machinery/machinery/issues/3019",
+                        link=tracker_link,
                         projects=("fleet",),
                         urgency="daily",
                         severity="medium",
@@ -305,7 +308,7 @@ def collect_drift(
                             f"Monitor /api/orient git reported primary checkout off clean main "
                             f"(branch={branch or 'detached'}, head={head or 'unknown'}, ahead_of_origin={ahead_int})."
                         ),
-                        link="https://github.com/agentic-machinery/machinery/issues/3019",
+                        link=tracker_link,
                         projects=("fleet",),
                         urgency="daily",
                         severity="medium",
@@ -348,7 +351,7 @@ def collect_drift(
                         kind="monitor-health-degraded",
                         title=f"Drift: Monitor health degraded ({len(all_degraded)} check(s))",
                         summary="Monitor /api/orient health reported degraded checks: " + ", ".join(all_degraded),
-                        link="https://github.com/agentic-machinery/machinery/issues/3019",
+                        link=tracker_link,
                         projects=("fleet",),
                         urgency="urgent" if is_critical else "daily",
                         severity="high" if is_critical else "medium",
@@ -376,7 +379,7 @@ def collect_drift(
                             f"Monitor /api/orient runtime reported installed version "
                             f"{meta.get('runtime_installed_version', 'unknown')} behind main."
                         ),
-                        link="https://github.com/agentic-machinery/machinery/releases",
+                        link=f"{machinery_link}/releases",
                         projects=("machinery",),
                         urgency="daily",
                         severity="medium",
@@ -392,7 +395,7 @@ def collect_drift(
                         title="Drift: zero agents report runtime headroom",
                         summary="Monitor /api/orient runtime.headroom is false for all tracked agents: "
                         + ", ".join(sorted(str(k) for k in headroom)),
-                        link="https://github.com/agentic-machinery/machinery/issues/3019",
+                        link=tracker_link,
                         projects=("fleet",),
                         urgency="urgent",
                         severity="high",
@@ -414,7 +417,7 @@ def collect_drift(
                                 f"Monitor /api/orient runtime.unreadable reported "
                                 f"files={bad_files}, records={bad_records}."
                             ),
-                            link="https://github.com/agentic-machinery/machinery/issues/3019",
+                            link=tracker_link,
                             projects=("machinery",),
                             urgency="daily",
                             severity="medium",
@@ -433,7 +436,7 @@ def collect_drift(
                     kind="monitor-alerts-unavailable",
                     title="Drift: Monitor /api/ops/v1/alerts unavailable",
                     summary="Monitor /api/ops/v1/alerts did not return HTTP 200 JSON during daily drift check.",
-                    link="https://github.com/agentic-machinery/machinery/issues/3019",
+                    link=tracker_link,
                     projects=("fleet",),
                     urgency="daily",
                     severity="medium",
@@ -451,7 +454,7 @@ def collect_drift(
                     kind="monitor-alerts-unknown",
                     title=f"Drift: Alertmanager alerts status {alert_status} ({reason})",
                     summary=f"Monitor /api/ops/v1/alerts returned status={alert_status}, reason_code={reason}.",
-                    link="https://github.com/agentic-machinery/machinery/issues/3019",
+                    link=tracker_link,
                     projects=("fleet",),
                     urgency="daily",
                     severity="medium",
@@ -476,7 +479,7 @@ def collect_drift(
                         title=f"Drift: {len(active_alerts)} active Alertmanager alert(s)",
                         summary=f"Monitor /api/ops/v1/alerts reported {len(active_alerts)} firing alert(s): "
                         + ", ".join(labels),
-                        link="https://github.com/agentic-machinery/machinery/issues/3019",
+                        link=tracker_link,
                         projects=("fleet",),
                         urgency="urgent" if urgent_alert else "daily",
                         severity="high" if urgent_alert else "medium",
@@ -491,7 +494,7 @@ def collect_drift(
                         kind="monitor-alerts-no-heartbeat",
                         title="Drift: Alertmanager heartbeat missing",
                         summary="Monitor /api/ops/v1/alerts reported heartbeat=false (watchdog alert not firing).",
-                        link="https://github.com/agentic-machinery/machinery/issues/3019",
+                        link=tracker_link,
                         projects=("fleet",),
                         urgency="urgent",
                         severity="high",
@@ -521,7 +524,7 @@ def collect_drift(
                     kind="journal-incidents",
                     title=f"Drift: {len(incident_entries)} incident/escalation journal entry(s) in last 7d",
                     summary="Recent driver journal incidents/escalations: " + "; ".join(excerpts),
-                    link="https://github.com/agentic-machinery/machinery/issues/3019",
+                    link=tracker_link,
                     projects=("fleet",),
                     urgency="daily",
                     severity="medium",

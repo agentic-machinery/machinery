@@ -178,6 +178,44 @@ def test_interpreter_version_mismatch_refused(host_layout):
     assert_refused(host_layout.check(), "interpreter_version_mismatch")
 
 
+@pytest.mark.parametrize("damage", [None, "version", "metadata", "package"])
+def test_an_isolated_entry_checks_its_own_interpreter_like_the_probe(host_layout, tmp_path, damage):
+    """Defect class: an entry on the bound interpreter that trusts itself where the separate probe refuses."""
+    site = next((host_layout.python.parents[1] / "lib").glob("python3*")) / "site-packages"
+    metadata = next(site.glob("lu_machinery-*.dist-info"))
+    if damage == "version":
+        (metadata / "METADATA").write_text("Name: lu-machinery\nVersion: 99.2.0\n")
+    elif damage == "metadata":
+        metadata.rename(tmp_path / "metadata")
+    elif damage == "package":
+        (tmp_path / "other").mkdir()
+        (site / "lu_machinery").rename(tmp_path / "other/lu_machinery")
+        (site / "0-other.pth").write_text(f"{tmp_path / 'other'}\n")
+    version = host_layout.data["runtime"]["lu_machinery"]
+    script = ("import subprocess, sys\nfrom pathlib import Path\nfrom lu_machinery import host_context\n"
+              "if sys.flags.isolated:\n    subprocess.run = lambda *a, **k: sys.exit('started a probe')\n"
+              "try:\n    host_context._check_python(Path(sys.executable), sys.argv[1])\n"
+              "except host_context.HostContextError as exc:\n    print(exc.code)\n")
+    codes = []
+    for flags in (["-I"], []):
+        done = subprocess.run([host_layout.python, *flags, "-c", script, version], capture_output=True, text=True,
+                              check=False, cwd="/", env={}, timeout=60)
+        assert done.returncode == 0, done.stderr
+        codes.append(done.stdout.strip())
+    assert codes[0] == codes[1] and bool(codes[0]) == bool(damage), codes
+
+
+def test_a_process_that_only_names_the_bound_interpreter_starts_the_probe(host_layout):
+    """Defect class: an isolated process on another interpreter vouching for the bound one."""
+    script = ("import subprocess, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
+              "from lu_machinery import host_context\n"
+              "subprocess.run = lambda *a, **k: sys.exit('started a probe')\n"
+              "sys.executable = sys.argv[2]\nhost_context._check_python(Path(sys.executable), 'any')\n")
+    done = subprocess.run([sys.executable, "-I", "-c", script, str(Path(host_context.__file__).parents[1]), host_layout.python],
+                          capture_output=True, text=True, check=False, cwd="/", env={}, timeout=60)
+    assert (done.returncode, done.stderr.strip()) == (1, "started a probe")
+
+
 def _check_delegators(consumer, worker, python, release, *, legacy):
     """Cover shared installation, old shell exports and pre-commit's nested post-checkout."""
     hooks = consumer / ".githooks"

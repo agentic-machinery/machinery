@@ -47,7 +47,13 @@ from lu_machinery.opsec.prepublish import (
     catalog as prepublish_catalog,
 )
 from lu_machinery.orchestration import pr_ownership
-from lu_machinery.orchestration.fleet_repos import ascii_repo_slug, parse_ascii_positive_int, same_repository
+from lu_machinery.orchestration.fleet_repos import (
+    ascii_repo_slug,
+    learn_ukrainian_slug,
+    parse_ascii_positive_int,
+    registered_repo,
+    same_repository,
+)
 from lu_machinery.orchestration.integration_sweep import (
     COMMENTS_UNAVAILABLE,
     NEEDS_COVERAGE,
@@ -3824,6 +3830,11 @@ def run(
                 current = gh.current(number)
             except KeeperError:
                 current = {}
+            if current.get("state") == "MERGED":
+                # GitHub takes a merged PR out of the queue: the exit is the landing, not an ejection.
+                queued_now.pop(key, None)
+                lines.append(f"#{number} merged since the snapshot")
+                continue
             current_head = current.get("headRefOid")
             if not current:
                 reason = "fresh-read-unknown"
@@ -4212,9 +4223,11 @@ def run(
             _flush_pending_comments(gh, number, comments, login, previous, comment_safe=can_comment)
             # An ejection is announced once, whatever else holds the head, while the PR is out
             # of the queue, with the runs found by then. GitHub does not link a removal to its
-            # run, so a run still finishing is named as possibly missing, never awaited.
+            # run, so a run still finishing is named as possibly missing, never awaited. An unread
+            # PR may have merged, so its exit waits for the next pass.
             if (
                 exited
+                and current
                 and queued is False
                 and key not in queued_now
                 and comment_safe
@@ -4251,7 +4264,7 @@ def run(
                 _comment_once(
                     gh, number, head, reason, comments, login, detail + (EJECTED_NOTE if reason == "queued-before" else "")
                 )
-            elif dropped and dropped_head == head and detail and comment_safe:
+            elif dropped and current and dropped_head == head and detail and comment_safe:
                 _comment_once(gh, number, head, "queue-drop", comments, login, detail)
             for job in failed_jobs:
                 if job in AGGREGATE_JOBS:
@@ -4407,8 +4420,8 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--apply", action="store_true", help="Enqueue, revoke, comment, and persist state.")
     parser.add_argument(
         "--repo",
-        default=_DEFAULT_REPO,
-        help="GitHub owner/repository (default: project repository).",
+        default=registered_repo().github,
+        help="GitHub owner/repository (default: %(default)s).",
     )
     parser.add_argument(
         "--repo-root", type=Path, default=Path.cwd(), help="Checkout root (default: current directory)."
@@ -4488,13 +4501,16 @@ def _direct_config_from_args(args: argparse.Namespace) -> DirectLandingConfig | 
     )
 
 
-_DEFAULT_REPO = "learn-ukrainian/learn-ukrainian.github.io"
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 
 def _is_default_repo(repo: str) -> bool:
+    """Whether *repo* keeps the unsuffixed state and lock, which hold its queue history.
+
+    That is Learn Ukrainian and the configured product. A registry default does not claim them.
+    """
     norm = normalize_repository(repo)
-    if norm == normalize_repository(_DEFAULT_REPO):
+    if norm == normalize_repository(learn_ukrainian_slug()):
         return True
     try:
         configured_slug = configured_github_slug()
@@ -4503,10 +4519,10 @@ def _is_default_repo(repo: str) -> bool:
     return configured_slug is not None and norm == normalize_repository(configured_slug)
 
 
-def default_keeper_paths(repo_root: Path, repo: str = _DEFAULT_REPO) -> tuple[Path, Path]:
+def default_keeper_paths(repo_root: Path, repo: str | None = None) -> tuple[Path, Path]:
     """Keep repository-specific queue locks and state under the durable root."""
     resolved_state = state_root().resolve()
-    if _is_default_repo(repo):
+    if repo is None or _is_default_repo(repo):
         return state_paths.merge_queue_keeper_paths(resolved_state)
     norm = normalize_repository(repo)
     repo_part = norm.removeprefix("github.com/")

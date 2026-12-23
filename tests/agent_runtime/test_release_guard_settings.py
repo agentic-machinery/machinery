@@ -463,7 +463,7 @@ def test_dispatch_requires_the_primary_guard_on_shell_commands(tmp_path, shell, 
     pair = config._agy_guard_pair(config.native_hook_command)
     data = {config.GUARD_NAME: config.guard_registration() if shell == "separate" else pair[config.GUARD_NAME]}
     if shell == "short":
-        data[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = config.GUARD_TIMEOUT_FLOOR - 1
+        data[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = config.GUARD_TIMEOUT_FLOOR
     if primary != "absent":  # A missing entry is provisioned with the wide matcher.
         data[config.PRIMARY_GUARD_NAME] = (
             pair[config.PRIMARY_GUARD_NAME] if primary == "narrow" else config.primary_guard_registration())
