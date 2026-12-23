@@ -3,8 +3,9 @@
 Unified daily on-server intake job (`agentic-machinery/machinery#3019`, epic `#2862`).
 Replaces the external security-news and drift-check routines with deterministic
 collection, bounded impact triage, idempotent persistence into `news_store`
-(`/api/news`), and a single concise Fleet Comms alert to `claude-cto` on `HIGH`
-impact items.
+(`/api/news`), a single concise Fleet Comms alert to `claude-cto` on `HIGH`
+impact items, and one tracked issue for news that changes a site's pages
+([Site updates](#site-updates)).
 
 ## Commands
 
@@ -128,6 +129,38 @@ enforces this guard automatically in CI on `machinery`.
 - Pending HIGH alert payloads are durably written to `<state-dir>/alerted_keys.json` before
   publishing and marked alerted only **after** publish succeeds, so publish failures are
   retried cleanly on the next run without duplicating already-alerted items.
+
+## Site updates
+
+`lu_machinery/intake/site_updates.py` (`#3098`) runs as the last step of every `intake run`. It files news
+that changes what a site teaches as one issue in that site's repository.
+
+| Site | What matches | Issue |
+| --- | --- | --- |
+| KubeDojo | A new Kubernetes minor version, from its release or a blog title | one per minor version |
+| KubeDojo | A named exam or a new certification, with a word for a change in the title; a dated Kubestronaut notice | one per exam set, one for Kubestronaut |
+| KubeDojo | A new minor version of a tool with a file in `docs/pins/`; the deprecation or retirement of a watched tool | one per tool and version |
+| Learn Ukrainian | НМТ or ЗНО in the title. No collector reads a Ukrainian exam source yet | one for the exam |
+
+- **The rest:** patch releases, unpinned tools and security news file nothing. If the rules cannot decide on
+  a curriculum commit or an announcement, the stream coordinator gets a message with the link. No model runs.
+- **The issue** has the sources with dates, the pages and pin files that name the subject, a proposed change,
+  and criteria. An exam change has a `due: YYYY-MM-DD` on its last criterion. The issue is linked under the
+  newest epic of the stream in `issue_streams.yaml`, and the first slot of the area in
+  `area_assignments.yaml` gets one message.
+- **No duplicates:** the body has an update key (``Update key: `site-update:kubernetes-1.38` ``) and a hidden
+  marker for each source. Later news with the same key is added to the open issue. After the issue is closed,
+  only an urgent item (a release or an exam change) opens a new one. To make the intake use an issue that
+  you filed by hand, add the update key line to its body. It then gets the sources, and a dated criterion if
+  none has that date. A run waits for another run through `site_updates.lock` in the state directory.
+- **Failures:** the step keeps no other state. It looks at all collected items on every run, so the next run repairs
+  a failed write while the item is still in the feed (30 days for most sources). An error is listed under
+  `site_updates` in the report and the run exits 1.
+- **Preview:** `.venv/bin/python -I -m lu_machinery.intake run --collectors kubedojo --no-llm --dry-run --json`
+  prints each planned issue under `site_updates.issues`. It reads GitHub and writes nothing.
+
+To add a site or a rule, edit `Site` and `match_item` in that module, and add the case to
+`tests/intake/test_site_updates.py`.
 
 ## Scheduling
 

@@ -141,9 +141,9 @@ def build_parser() -> argparse.ArgumentParser:
         "  Muse task JSON records the effective contributor_mode. --dry-run prints a plan and creates nothing.\n"
         "Exit codes: 0 task started or plan printed, 1 hold publication failed, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full.\n"
-        "Write briefs: use Card: or X-Agent: and name Delivery: PR, Full-send, Full-stop or --branch.\n"
-        "  Repeat --owned-path for each literal path. Declare intentional additions with New path: PATH,\n"
-        "  removals with Delete path: PATH and test edits with Test path: PATH (one per line).\n"
+        "Write briefs: use Card: and name Delivery: PR, Full-send, Full-stop or --branch.\n"
+        "  Repeat --owned-path for each literal path. Declare removals with Delete path: PATH and test edits\n"
+        "  with Test path: PATH (one per line). The dispatcher writes X-Agent:, Task-ID: and New path: itself.\n"
         "  The dispatcher supplies standard clauses. --dry-run shows clause names or all brief errors.\n"
         "Related: docs/design/dispatch-v2.md, docs/runbooks/write-worker-boundary.md.",
     )
@@ -155,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
          "requires a regular brief directly in the calling task's artifacts directory."),
         ("prompt", None, "Literal prompt; '-' reads stdin (one source required)"),
         ("effort", None, "Provider effort, e.g. high (default: high for Savant, otherwise provider default)"),
-        ("repo", None, "Fleet registry key, e.g. machinery. Required for read-only --pr, otherwise defaults to public primary. External writes require --owned-path."),
+        ("repo", None, "Fleet registry key or GitHub owner/name, e.g. machinery. Required for read-only --pr, otherwise defaults to public primary. External writes require --owned-path."),
         ("base", "origin/main", "Starting Git ref (default: origin/main)"),
         ("branch", None, "Review source or publish branch; unpinned writes require a remote tip, e.g. codex/fix (default: base)"),
         ("pinned-head", None, "Exact review commit (default: branch or base)"),
@@ -394,6 +394,34 @@ def build_parser() -> argparse.ArgumentParser:
     grant.add_argument("--reason", required=True, help="Nonempty reason for the approved scope addition")
     grant.add_argument("--approval-ref", required=True,
                        help="Fleet Comms message ID or comment URL; stored as given, never fetched")
+    request = subs.add_parser(
+        "request-paths", help="Get harmless extra owned paths for your own running task at once",
+        description="Ask the dispatcher for extra owned paths by the rule in config/path_grants.yaml.\n"
+        "For the running write task itself. A refused path needs the coordinator's grant-paths.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} request-paths \"$LEARN_UKRAINIAN_DISPATCH_TASK_ID\" "
+        "--run-nonce NONCE --owned-path tests/api/test_news_router.py --reason 'Pins the renamed field'\n"
+        "Outputs: JSON receipt with task, nonce, grant id, paths, rule per path and effective scope.\n"
+        "Side effects: appends an automatic grant to the task record; all paths are granted or none.\n"
+        "Exit codes: 0 durable grant or identical retry; 1 operational failure; 2 refused, with\n"
+        "  path_grant_needs_coordinator and the reason when the coordinator can still grant it.\n"
+        "Related: grant-paths; path-grants; lu_machinery/config/path_grants.yaml.",
+    )
+    request.add_argument("task_id", help="Your own dispatch task ID, e.g. worker-42")
+    request.add_argument("--run-nonce", required=True, help="Exact run nonce of this run")
+    request.add_argument("--owned-path", action="append", required=True,
+                         help="Literal file, e.g. tests/api/test_news_router.py (repeatable; no directories)")
+    request.add_argument("--reason", required=True, help="Why the task needs the path; the reviewer reads it")
+    audit = subs.add_parser(
+        "path-grants", help="Audit owned-path grants per day",
+        description="Count owned-path grants per day and list every path granted without the coordinator.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} path-grants --days 7\n"
+        "Outputs: JSON with grants_per_day (automatic, coordinator) and automatic_paths. No side effects.\n"
+        "Exit codes: 0 printed; 2 invalid request.\n"
+        "Related: request-paths; grant-paths; lu_machinery/config/path_grants.yaml.",
+    )
+    audit.add_argument("--days", type=int, default=1, help="UTC days to cover, today included (default: 1)")
     handoff = subs.add_parser(
         "handoff-receipt", help="Record a running orchestrator turn's one handoff receipt",
         description="Record the handoff receipt an orchestrator turn needs to settle done.\n"
@@ -1074,7 +1102,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     planned_write = None
     target = None
     publish_remote = None
-    if (report.structured_write or short) and args.owned_path and not args.print_advisory_binding:
+    # The advisory binding hashes the prompt the dispatch sends, so it needs the same tree-derived header.
+    if (report.structured_write or short) and args.owned_path:
         target = git.resolve_repo(args.repo)
         repo, info = target
         planned_write, publish_remote = _write_plan(args, repo, info, agent, task_id)
@@ -1103,10 +1132,16 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 and any(code in {"brief_input_unreadable", "brief_path_invalid"} for code, _ in report.refusals)):
             raise placement.PlacementError("placement_request_invalid", str(exc)) from exc
         raise
+    for change in report.header_changes:
+        print(f"dispatcher: brief header: {brief_gate.sanitize_for_display(change)}", file=sys.stderr)
     prompt_text = report.prompt
     if verified_task_inputs:
         manifest = task_inputs.format_prompt_manifest(task_id, verified_task_inputs)
         prompt_text = prompt_text.rstrip("\r\n") + "\n\n" + manifest
+    if args.mode == "read-only" and args.pr is not None and not args.review_attempt:
+        from lu_machinery.dispatcher import path_grants
+
+        prompt_text += path_grants.review_note(os.environ.get(ownership.TASK_ID_ENV), args.branch, args.repo)
     prompt = prompt_text.encode()
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
         account_choice = choose_account(args, agent, "orchestrator" if orchestrator_requested else None)
@@ -1768,7 +1803,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         if orchestrator is not None:
             preview_hold["orchestrator"] = orchestrator
         plan["pacing"] = host_admission.pace_decision(spec, preview_hold, review=read_only_review, preview=True)
-        plan["brief_gate"] = {"refusals": [], "appended_clauses": report.appended}
+        plan["brief_gate"] = {"refusals": [], "appended_clauses": report.appended, "header_changes": report.header_changes}
         if spec.claude_account is not None:
             plan["claude_account"] = spec.claude_account
             if "claude_account_source" in account_fields:
@@ -2446,6 +2481,11 @@ def main(
     from lu_machinery.fleet_comms import peer_relay
 
     try:
+        if "/" in (getattr(args, "repo", None) or ""):
+            from lu_machinery.dispatcher import git
+
+            # Records, routing and relays compare fleet keys, so a GitHub name becomes its key before any of them.
+            args.repo = git.repository_key(args.repo)
         placed = peer_relay.placed_review()
         # A checkout CLI can load an older runtime that predates the launcher's broker constant.
         agy_broker = None if placed else (os.environ.get("LU_AGY_REVIEW_BROKER") or None)
@@ -2533,6 +2573,25 @@ def main(
                 print(f"dispatcher: grant failed ({type(exc).__name__})", file=sys.stderr)
                 return 1
             print(json.dumps(result, indent=2))
+            return 0
+        if args.command == "request-paths":
+            from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+
+            if placed or agy_broker:
+                raise ValueError("path_grant_needs_coordinator: this task cannot reach the task store yet")
+            if os.environ.get(TASK_ID_ENV) != args.task_id:
+                raise ValueError("request-paths serves only the running task itself; a coordinator uses grant-paths")
+            try:
+                result = store.auto_grant_paths(args.task_id, args.run_nonce, args.owned_path, args.reason)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"dispatcher: path request failed ({type(exc).__name__})", file=sys.stderr)
+                return 1
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == "path-grants":
+            from lu_machinery.dispatcher import path_grants
+
+            print(json.dumps(path_grants.report(args.days), indent=2))
             return 0
         if args.command == "handoff-receipt":
             receipt = store.record_handoff_receipt(

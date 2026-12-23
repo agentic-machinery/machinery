@@ -50,9 +50,11 @@ tests/control_plane/test_news_store.py
 tests/intake/test_cli_kubedojo_drift.py
 tests/intake/test_http_safe.py
 tests/intake/test_secnews_and_advisories.py
+tests/intake/test_site_updates.py
 tests/intake/test_stack_coverage.py
 tests/intake/test_triage_and_alerts.py
 tests/security/test_advisory_match.py
+tests/security/test_advisory_watch.py
 tests/test_installed_shell_product_roots.py
 tests/repo_contracts/test_catalog_retirement_11327.py
 tests/repo_contracts/test_deploy_codex_home.py
@@ -291,6 +293,7 @@ tests/api/test_orient_idle_prs.py
 tests/api/test_orient_runtime_cards.py
 tests/api/test_ops_incidents_route.py
 tests/api/test_tool_readiness_route.py
+tests/ops/test_page_browser.py
 tests/ops/test_tool_readiness.py
 tests/api/test_orient_runtime_corrupt_usage.py
 tests/api/test_orient_steering.py
@@ -737,6 +740,7 @@ tests/dispatcher/test_opencode_provider.py
 tests/dispatcher/test_orchestrator_mode.py
 tests/dispatcher/test_placed_coordinator_relay.py
 tests/dispatcher/test_placed_github_read.py
+tests/dispatcher/test_path_grants.py
 tests/dispatcher/test_placed_relay.py
 tests/dispatcher/test_placed_sources.py
 tests/dispatcher/test_placement_dispatch.py
