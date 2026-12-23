@@ -5108,13 +5108,12 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
             f"q{i}:mergeQueue(branch:{json.dumps(branch)}){{url}}"
             for i, branch in enumerate(sorted(fields["branches"]))
         )
+        facts = "isInMergeQueue mergeStateStatus autoMergeRequest{enabledAt}"
         repository = {}
         for start in range(0, len(rows) or 1, SNAPSHOT_BATCH):
             batch = rows[start : start + SNAPSHOT_BATCH]
             selections = " ".join(
-                f"p{r['number']}:pullRequest(number:{r['number']})"
-                "{isInMergeQueue mergeStateStatus autoMergeRequest{enabledAt}}"
-                for r in batch
+                f"p{r['number']}:pullRequest(number:{r['number']}){{{facts}}}" for r in batch
             )
             query = (
                 "query($owner:String!,$name:String!){rateLimit{remaining cost resetAt} "
