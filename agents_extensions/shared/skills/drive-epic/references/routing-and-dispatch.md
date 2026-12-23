@@ -29,13 +29,15 @@ curl -sS --max-time 3 "http://127.0.0.1:8765/api/state/pace/v1"   # pace per acc
 
 ## §3-routing. Mandatory ROUTING_CARD_V1 + breadth (operator GO 2026-08-06)
 
-Binding text: `agents_extensions/shared/rules/fleet-driver-routing.md`.
+Binding text: `fleet-driver-routing.md`.
 
-1. **No card, no dispatch.** Before every implement dispatch, record its §3 **ROUTING_CARD_V1**, with
-   `routing_budget_primary` and `capacity_pick_order` quoted from tools. Dispatch does not check the card; you do.
+1. **No card, no dispatch.** Before every implement dispatch, record its §3 **ROUTING_CARD_V1**, with at
+   least two `alternatives_considered`, and `routing_budget_primary` and `capacity_pick_order` quoted from tools.
+   Dispatch does not check the card; you do.
 2. Worker, advisory, Luna and Flash admission and the Cursor and Gemini overflow follow rules core P2, §2 of that
    page and `model-assignment.md`.
-3. Its §4 sets the breadth floor after three implement dispatches. Attach its report before handoff, with
+3. After three implement dispatches in a session, use at least two agents and two tiers, or write
+   `NOTE: fleet_breadth` with tool-backed blockers. Attach the §4 report before handoff, with
    `--initiator "$SESSION_HANDOFF_AGENT"`.
 
 ## §3a. Pre-dispatch outcome adequacy (before substantive phase or epic kickoff)
