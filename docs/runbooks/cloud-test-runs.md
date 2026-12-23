@@ -15,8 +15,11 @@ session. Without them it runs every `[run]` file of `tests/machinery_tests.txt` 
 sessions. It waits, prints one line per finished session and writes one file:
 
 - `commit`, `seconds`, `counts` (passed, failed, error, skipped)
-- `failures`: test, outcome and the first line of the reason
+- `failures`: test, outcome and the shortened reason
 - `shards`: per session its ID, times, tool versions, or an `error` with the end of the setup log
+
+Two folders take about 5 to 10 minutes, the full suite 10 to 20: a slow session machine can
+double one shard's time.
 
 Exit codes: 0 all passed, 1 a test failed, 2 refused or not started, 3 a session gave no result.
 Never read 3 as a pass. A cloud run is evidence for the author. The CI Gate stays the gate.

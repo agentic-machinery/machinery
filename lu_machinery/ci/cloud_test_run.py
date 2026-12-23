@@ -35,7 +35,7 @@ from pathlib import Path
 from lu_machinery.common import json_depth
 
 MODEL = "haiku"  # the CLI's name for its smallest model, which only repeats one command
-FULL_SUITE_SHARDS = 8  # each then ends within one nine-minute call of cloud_tests.sh
+FULL_SUITE_SHARDS = 8  # each then takes about ten minutes, of which two are setup
 START_TIMEOUT_S = 90  # not-a-parameter: a session starts in about four seconds
 READ_TIMEOUT_S = 120  # not-a-parameter: a log is read in about three seconds
 POLL_S = 60  # not-a-parameter: small against a run of ten minutes
@@ -205,7 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("paths", nargs="*", help="test files or folders (default: the full suite)")
     parser.add_argument("--branch", help="a pushed branch (default: the current one)")
     parser.add_argument("--out", type=Path, required=True, help="result file (JSON)")
-    parser.add_argument("--timeout-minutes", type=int, default=60)  # not-a-parameter: the full suite takes a quarter
+    parser.add_argument("--timeout-minutes", type=int, default=60)  # not-a-parameter: the full suite took at most 21
     args = parser.parse_args(argv)
 
     def git(*command: str) -> str:

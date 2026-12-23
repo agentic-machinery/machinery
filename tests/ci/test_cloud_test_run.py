@@ -161,3 +161,25 @@ def test_script_refuses_an_inexact_target(arguments: tuple[str, ...]) -> None:
     """Defect class: a run is reported for a branch name that moved, or for no shard."""
     done = _script(*arguments, remote="true")
     assert done.returncode == 2 and "usage:" in done.stderr
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ('<testcase classname="tests.test_a.PlainName" name="test_b"/>', 0),
+    ('<testcase classname="tests.test_a" name="test_b"><skipped message="no tool"/></testcase>', 1),
+    ('<testcase classname="tests.test_c" name="test_b"/>', 1),
+])
+def test_file_without_a_passing_test_fails_the_run(tmp_path: Path, case: str, code: int) -> None:
+    """Defect class: a file whose tests all skipped, or never ran, is reported as passed because pytest exits 0."""
+    writer = machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8").split("result.json\" <<'PY'\n")[1].split("\nPY\n")[0]
+    (tmp_path / "files").write_text("tests/test_a.py\n")
+    (tmp_path / "junit.xml").write_text(f"<testsuites><testsuite>{case}</testsuite></testsuites>")
+    (tmp_path / "psql").write_text("#!/bin/sh\n")
+    (tmp_path / "psql").chmod(0o755)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, timeout=30)
+    done = subprocess.run(
+        [sys.executable, "-c", writer, COMMIT, "1", "1", "0", "5", str(tmp_path / "files"), str(tmp_path / "junit.xml"), "true"],
+        cwd=tmp_path, env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    result = json.loads(done.stdout)
+    assert result["exit"] == code and [f["test"] for f in result["failures"]] == ["tests/test_a.py"] * code
