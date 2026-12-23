@@ -167,7 +167,7 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
     rule_names = (Path(__file__).parent / "fixtures" / "alert_rule_names.txt").read_text(
         encoding="utf-8"
     ).splitlines()
-    assert len(rule_names) == len(set(rule_names)) == 132
+    assert len(rule_names) == len(set(rule_names)) == 145
     names = [name.replace("*", "Example") for name in rule_names]
     names.append("StateRootDiskGrowthPrivateSuffix")
     alerts[:] = [

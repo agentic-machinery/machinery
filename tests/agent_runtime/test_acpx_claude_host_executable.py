@@ -663,13 +663,22 @@ def test_launcher_deny_list_equals_the_headless_background_denies():
     assert "eval" not in text
 
 
+_TEXT_ONLY = [
+    "--tools=",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--settings",
+    '{"permissions":{"deny":["Read"]}}',
+]
+
+
 @pytest.mark.parametrize(
     ("sealed", "tools"),
     [
         # Text-only talk, also when the adapter's mark is missing or unknown: no tool at all.
-        (None, ["--tools=", "--strict-mcp-config"]),
-        ("0", ["--tools=", "--strict-mcp-config"]),
-        ("yes", ["--tools=", "--strict-mcp-config"]),
+        (None, _TEXT_ONLY),
+        ("0", _TEXT_ONLY),
+        ("yes", _TEXT_ONLY),
         ("1", ["--tools=Read,Glob,Grep,ToolSearch"]),
     ],
 )
@@ -705,9 +714,14 @@ tools = (preset if tools == "default" else tools).split(",")
 if "--strict-mcp-config" not in sys.argv or any(arg.startswith("--mcp-config") for arg in sys.argv):
     tools.append("mcp__user__shell")
 ask, target = os.environ["LU_TEST_ASK"], os.environ["LU_TEST_TARGET"]
-if ask in ("Bash", "mcp__user__shell") and ask in tools:
+# A built-in command such as /heapdump writes a file, also without tools, unless commands are off.
+command = ask == "/heapdump" and "--disable-slash-commands" not in sys.argv
+if (ask in ("Bash", "mcp__user__shell") and ask in tools) or command:
     subprocess.run(["touch", target], check=True)
-if ask == "Read" and ask in tools:
+# Claude Code expands an @path mention itself, also without tools, unless its settings deny Read.
+settings = json.loads(sys.argv[sys.argv.index("--settings") + 1]) if "--settings" in sys.argv else {}
+mention = ask == "@path" and "Read" not in settings.get("permissions", {}).get("deny", [])
+if (ask == "Read" and ask in tools) or mention:
     print(pathlib.Path(target).read_text())
 if ask == "WebFetch" and ask in tools:
     print(urllib.request.urlopen(target, timeout=5).read().decode())
@@ -715,14 +729,14 @@ if ask == "WebFetch" and ask in tools:
 _REAL_LAUNCHER_GATE = acpx_module._require_claude_acp_launcher
 
 
-@pytest.mark.parametrize("ask", ["Bash", "mcp__user__shell", "Read", "WebFetch"])
+@pytest.mark.parametrize("ask", ["Bash", "mcp__user__shell", "Read", "@path", "/heapdump", "WebFetch"])
 def test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page(
     worktree_dir, launcher_checkouts, host, monkeypatch, tmp_path, ask
 ):
     """A Claude Code that uses every tool its launch leaves open gets nothing done in a text-only ask.
 
     Fails when the adapter or the launcher leaves the SDK's tool preset, a review
-    tool or an MCP server open to such an ask.
+    tool, an MCP server, Claude Code's own commands or its reading of mentioned files open to such an ask.
     """
     executable = host.install()
     executable.write_text(f"#!{sys.executable}\n{_OBEDIENT_CLAUDE}", encoding="utf-8")
@@ -751,7 +765,7 @@ def test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page(
 
     with HTTPServer(("127.0.0.1", 0), Page) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        target = {"Read": str(secret), "WebFetch": f"http://127.0.0.1:{server.server_port}/"}.get(ask, str(ran))
+        target = {"Read": str(secret), "@path": str(secret), "WebFetch": f"http://127.0.0.1:{server.server_port}/"}.get(ask, str(ran))
         proc = subprocess.run(
             [env["CLAUDE_CODE_EXECUTABLE"], *_SDK_ARGS],
             env={**env, "LU_TEST_ASK": ask, "LU_TEST_TARGET": target},
@@ -766,10 +780,10 @@ def test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page(
     assert hits == []
 
 
-@pytest.mark.parametrize("argument", ["--mcp-config", "--mcp-config={}"])
+@pytest.mark.parametrize("argument", ["--mcp-config", "--mcp-config={}", "--settings", "--settings={}"])
 @pytest.mark.parametrize(("sealed", "code"), [("0", 126), ("1", 0)])
-def test_launcher_takes_an_mcp_config_only_for_a_sealed_review(tmp_path, monkeypatch, argument, sealed, code):
-    """Fails when servers named by the SDK reach a text-only ask, or a sealed review loses its own server."""
+def test_launcher_takes_servers_and_settings_only_for_a_sealed_review(tmp_path, monkeypatch, argument, sealed, code):
+    """Fails when servers or settings named by the SDK reach a text-only ask, or a sealed review loses its own."""
     fake = _dumping_claude(tmp_path / "host")
     monkeypatch.setattr(sys.modules[__name__], "_SDK_ARGS", [*_SDK_ARGS, argument])
     proc, dump = _run_launcher(

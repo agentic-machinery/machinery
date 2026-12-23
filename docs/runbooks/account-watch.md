@@ -1,7 +1,7 @@
 # Account Watch Runbook
 
 `lu_machinery.fleet.account_watch` monitors every subscription pool in the routing budget and
-starts prepared read-only work before weekly allowance expires. It runs every ten minutes from
+starts prepared readers and writers throughout the week. It runs every ten minutes from
 `learn-ukrainian-quota-history.timer` right after `quota_history collect`, using cached Monitor
 readings and local history only.
 
@@ -34,7 +34,7 @@ issue reference in `$CARD` and a future ISO timestamp with offset in `$EXPIRES`:
 ```
 
 Writers need a delivery instruction in the brief and one literal repository-relative
-`--owned-path` per file or directory. The timer skips writers. For a read-only audit use
+`--owned-path` per file or directory. For a read-only audit use
 `--mode read-only --job-kind fact_gathering` without owned paths. Older entries remain read-only.
 
 Intake runs dispatch with `--dry-run --worklist-intake` before appending. A busy host can defer
@@ -43,16 +43,45 @@ Keep the brief file unchanged. Supply `--brief-sha256` to require a known digest
 compute it. Dispatch checks the submitted bytes again at launch. Remove and enqueue a revised job
 to validate it again.
 
+## What a tick does
+
+The watch walks the list in coordinator order. It passes over expired, changed, blocked or
+oversized jobs. For each job it tries compatible accounts in pace order, giving priority to
+windows in their last day, earliest reset first. Dispatch checks the open issue and dependencies
+again with `--worklist-start`. It chooses the server, honors earlier admission tickets and applies
+the load limit. With `--no-queue`, a refusal leaves the job on this list alone. A proven refusal
+leaves room for later jobs on the same tick.
+
+The watch reserves each attempt before invoking dispatch. A writer reserves its paths and generated
+companions. Another writer in the same repository must avoid those paths, their parents and their
+descendants. Dispatch also checks other live writers at admission.
+
+Use `status --json` to inspect the last attempt per pool. A `launching` or `timeout_uncertain`
+entry still holds the job, pool and paths across restarts and resets. A later tick checks the
+dispatcher record by task ID and run nonce when known. Only a provider start counts. The
+`dispatched` receipt includes the server, measured load per CPU and its limit. A pending queue
+removal is replayed against the exact entry without counting it again. A proven refusal releases
+the reservation and keeps the entry. If evidence is missing, reconcile the exact task with the
+coordinator before resubmitting any work. Use
+`"$LU_PYTHON" -I -m lu_machinery.dispatch wait TASK --run-nonce NONCE --timeout 30`
+when the receipt has a nonce. The next tick reconciles recovered records, including older readers.
+A local cancellation with an explicit no-child record can release a hold. A missing record,
+elapsed time or a peer's lack of a local process cannot prove that a provider never started.
+Removing a queued job does not cancel a running task or release an uncertain reservation.
+
 ## Limits
 
 - Warns `claude-cto` once at 48h (>=5% projected left).
-- In the last 24h before a reset, starts pinned read-only jobs while more than 5% of the window would be left.
+- At most two confirmed or uncertain starts per tick. The watch budgets five minutes, allowing
+  two minutes per dispatch attempt. The packaged unit allows eight minutes including collection.
+- Ordinary jobs must fit above the protected balance. In the last 24h before a reset, jobs must
+  leave more than 5% of the window after projected burn. Only in that final day does the watch
+  skip an account whose current workers could use all its spendable balance before reset.
   In the last 2h only a job of at most 20 minutes may start, while more than 3% would be left. Nothing starts in
   the last 20 minutes. A job is passed over unless its own estimated use (1.5 points per hour, Codex 2) leaves
   more than that 5% or 3%. A reserve larger than 1% raises both limits by the difference.
-- The pool that resets first is served first. Each pool has at most one automatic job at a time: the next can
-  start once the last one's maximum duration plus 20 minutes has passed. A launch that was never confirmed holds
-  the pool until the reset.
+- Each pool has at most one automatic job at a time. A confirmed start holds the pool for the
+  job's maximum duration plus 20 minutes.
 - Stops on `owner_reserve_pct`, `cto_reserve_pct`, `conserve: true`, stale/unknown/corrupt state,
   5h session >=85%, and the 1% floor. Paid credits stay refused unless `credit_auto_drain` sets
   `enabled: true`, `daily_usd_cap > 0`, and `owner_approval_ref`.

@@ -1,10 +1,15 @@
+AccessEndsNow
+AccessEndsSoon
 AlloyScrapeDown
 BackupSuccessOverdue
+BotGatewayDeliveryUnwaked
+BotGatewayWakeProbeFailed
 CappedScopeOomKill
 CertExpirySoon
 CfRunnerStuck
 CgroupCapOomKill
 CiRecoveriesOver3PerDay
+CleanupJobStale
 CliHealthBehind
 CliHealthCheckFailed
 CliHealthSignedOut
@@ -17,6 +22,8 @@ ControlPlanePgRepoUnhealthy
 ControlPlanePgWalArchiveFailing
 ControlPlanePgWalArchiveLagging
 CtoNoLiveCli
+CtoWatchCheckFailing
+CtoWatchDown
 DiskAlmostFull
 DiskCensusCategoryGrowth
 DiskCensusCategoryOverLimit
@@ -42,6 +49,8 @@ FleetCommsNewFailedDeliveries
 FleetCommsNewFailedJobs
 GitHubActionsRunQueuedTooLong
 GoatCounterExporterStale
+GoatCounterHistoryDown
+GoatCounterHistoryStale
 GoatCounterSiteZeroVisits
 GoatCounterSourceDown
 HostCpuPressure
@@ -49,6 +58,7 @@ HostMemoryPressure
 HostOomKill
 ListenerEvidenceUnavailable
 LitestreamReplicaLag
+LitestreamRestoreUnproven
 LokiDailyIntakeNearCap
 LokiDiskUsageOverBudget
 LokiDiskUsageTelemetryStale
@@ -123,9 +133,12 @@ TeacherApiScrapeDown
 TempHygieneStale
 TempHygieneUnreadable
 TempRootBytesHigh
+TempoDiskUsageOverBudget
+TempoScrapeDown
 ThroughputReportTimerMissed
 TokenDataStale
 TokenWasteShareHigh
+TraceArrivalStalled
 UsageCacheStale
 UsageFleetAvailabilityLow
 UsagePoolReadingStale

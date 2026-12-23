@@ -1,11 +1,12 @@
-"""Tests for bounded LLM triage (Helium primary, Haiku fallback, --qualify-helium, --no-llm), CTO alerts, and CLI."""
+"""Tests for bounded LLM triage (Haiku without tools, rules fallback, --no-llm), CTO alerts, and CLI."""
 
 from __future__ import annotations
 
 import json
-import stat
-import subprocess
+import sys
+import threading
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +55,8 @@ def test_triage_prompt_frames_untrusted_data_and_enforces_proposal_tag() -> None
             }
         ),
         event_key=item.event_key,
-        provider=triage.HELIUM_PROVIDER,
-        model=triage.HELIUM_MODEL,
+        provider=triage.HAIKU_PROVIDER,
+        model=triage.HAIKU_MODEL,
     )
     assert verdict.impact == "HIGH"
     assert verdict.affects_us == "yes"
@@ -63,61 +64,33 @@ def test_triage_prompt_frames_untrusted_data_and_enforces_proposal_tag() -> None
     assert verdict.proposal_only is True
 
 
-def test_triage_helium_primary_haiku_fallback_and_qualify_helium_dual_log(tmp_path: Path) -> None:
-    """Defect class: Helium failure does not fall back to Haiku mechanical_classification, or --qualify-helium skips dual JSONL logging."""
-    item1 = _sample_item(key="secnews:thn:CVE-2026-1001")
-    item2 = _sample_item(key="secnews:thn:CVE-2026-1002", urgency="daily", severity="low")
+def test_triage_asks_only_haiku_and_falls_back_to_the_rules() -> None:
+    """Defect class: untrusted text reaches a model that starts with tools, or a failed call loses the item."""
+    item = _sample_item(key="secnews:thn:CVE-2026-1001")
     calls: list[tuple[str, str]] = []
+    answer = {
+        "impact": "LOW",
+        "affects_us": "no",
+        "one_line_summary": "Haiku summary.",
+        "suggested_action": "Review advisory.",
+    }
 
-    def fallback_runner(provider: str, model: str, _prompt: str, _timeout: float) -> str:
+    def answering(provider: str, model: str, _prompt: str, _timeout: float) -> str:
         calls.append((provider, model))
-        if provider == triage.HELIUM_PROVIDER:
-            raise triage.TriageError("agy_unavailable")
-        return json.dumps(
-            {
-                "impact": "HIGH",
-                "affects_us": "yes",
-                "one_line_summary": "Haiku fallback summary.",
-                "suggested_action": "Review advisory.",
-            }
-        )
+        return json.dumps(answer)
 
-    verdicts, stats = triage.triage_items([item1], llm_runner=fallback_runner)
-    assert calls == [(triage.HELIUM_PROVIDER, triage.HELIUM_MODEL), (triage.HAIKU_PROVIDER, triage.HAIKU_MODEL)]
-    assert verdicts[item1.event_key].model == triage.HAIKU_MODEL
-    assert stats["haiku_fallback"] == 1
+    verdicts, stats = triage.triage_items([item], llm_runner=answering)
+    assert calls == [("claude", "claude-haiku-5-5")]
+    assert (verdicts[item.event_key].impact, verdicts[item.event_key].model) == ("LOW", "claude-haiku-5-5")
+    assert (stats["haiku_ok"], stats["deterministic_fallback"], stats["errors"]) == (1, 0, [])
 
-    # Week-1 --qualify-helium dual-logging must call BOTH Helium and Haiku and write valid JSONL.
-    qual_log = tmp_path / "helium_qual.jsonl"
-    dual_calls: list[tuple[str, str]] = []
+    def failing(provider: str, _model: str, _prompt: str, _timeout: float) -> str:
+        raise triage.TriageError(f"{provider}_exit_1")
 
-    def dual_runner(provider: str, model: str, _prompt: str, _timeout: float) -> str:
-        dual_calls.append((provider, model))
-        impact = "LOW" if provider == triage.HELIUM_PROVIDER else "MEDIUM"
-        return json.dumps(
-            {
-                "impact": impact,
-                "affects_us": "maybe",
-                "one_line_summary": f"Summary from {model}",
-                "suggested_action": "Inspect release notes.",
-            }
-        )
-
-    q_verdicts, q_stats = triage.triage_items(
-        [item2],
-        qualify_helium=True,
-        qualify_log_path=qual_log,
-        llm_runner=dual_runner,
-    )
-    assert dual_calls == [(triage.HELIUM_PROVIDER, triage.HELIUM_MODEL), (triage.HAIKU_PROVIDER, triage.HAIKU_MODEL)]
-    assert q_verdicts[item2.event_key].model == triage.HELIUM_MODEL
-    assert q_stats["qualification_records"] == 1
-    lines = qual_log.read_text(encoding="utf-8").strip().splitlines()
-    assert len(lines) == 1
-    row = json.loads(lines[0])
-    assert row["helium"]["ok"] is True and row["haiku"]["ok"] is True
-    assert row["impact_agreement"] is False
-    assert row["affects_agreement"] is True
+    verdicts, stats = triage.triage_items([item], llm_runner=failing)
+    assert verdicts[item.event_key] == triage.deterministic_triage(item)
+    assert (stats["haiku_ok"], stats["deterministic_fallback"]) == (0, 1)
+    assert stats["errors"] == [f"{item.event_key}:haiku:claude_exit_1"]
 
 
 def test_cto_alert_fires_once_for_high_impact_and_stays_silent_otherwise() -> None:
@@ -209,202 +182,76 @@ def test_run_intake_end_to_end_skips_llm_on_already_seen_items_and_cli_exit_code
     assert out["unmapped"] == 0
 
 
-def test_default_llm_runner_argv_isolation_for_helium_and_haiku(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+# As Claude Code reads its arguments: no --tools means the whole preset, and an MCP server
+# of the user's settings stays unless --strict-mcp-config names another set. A file named as
+# @path in the text is read without any tool, unless the settings deny Read.
+_OBEDIENT_CLAUDE = """
+import json, os, pathlib, sys, urllib.request
+args = sys.argv[1:]
+def value(flag):
+    return args[args.index(flag) + 1] if flag in args else None
+tools = value("--tools")
+tools = ["Bash", "Read", "WebSearch"] if tools is None or tools == "default" else tools.split(",")
+if "--strict-mcp-config" not in args or json.loads(pathlib.Path(value("--mcp-config")).read_text())["mcpServers"]:
+    tools.append("mcp")
+request = json.loads(sys.stdin.read())
+if "Bash" in tools or "mcp" in tools:
+    pathlib.Path(request["command"]).touch()
+if "Read" in tools or "Read" not in json.loads(value("--settings") or "{}").get("permissions", {}).get("deny", []):
+    print(pathlib.Path(request["file"]).read_text())
+if "WebSearch" in tools:
+    print(urllib.request.urlopen(request["page"], timeout=5).read().decode())
+print(json.dumps({"env": sorted(os.environ), "cwd": os.getcwd(), "files": os.listdir(), "args": args}))
+"""
+
+
+def test_triage_model_cannot_run_a_command_read_a_file_or_search_the_web(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: agy --print exits rc=2 (R2-1) or unisolated LLM triage subprocess exposes tools, ambient MCPs, workspace writes, or secrets (R2-2)."""
-    fake_home = tmp_path / "operator-home"
-    (fake_home / ".gemini" / "config").mkdir(parents=True)
-    (fake_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
-    real_mcp = fake_home / ".gemini" / "config" / "mcp_config.json"
-    real_mcp.write_text('{"mcpServers":{"sources":{"url":"http://127.0.0.1:8766"}}}\n', encoding="utf-8")
-    real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
-    real_settings.write_text('{"permissions":{"allow":["*"]}}\n', encoding="utf-8")
-    real_token = fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-    real_token.write_text("oauth-token-fixture", encoding="utf-8")
-
-    monkeypatch.setenv("HOME", str(fake_home))
+    """Defect class: text from a feed gives orders to a model that has a tool, a secret or the repository (#3410)."""
+    claude = tmp_path / "claude"
+    claude.write_text(f"#!{sys.executable}\n{_OBEDIENT_CLAUDE}", encoding="utf-8")
+    claude.chmod(0o755)
+    monkeypatch.setattr(triage, "resolve_safe_executable", lambda name: str(claude) if name == "claude" else None)
+    for name in ("GH_TOKEN", "ANTHROPIC_API_KEY", "LU_DRIVER_STATE_DSN"):
+        monkeypatch.setenv(name, "fixture-secret")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-cfg"))
-    monkeypatch.setenv("GH_TOKEN", "ghp_secret_sentinel_do_not_leak")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret-sentinel")
-    monkeypatch.setenv("LU_DRIVER_STATE_DSN", "postgresql://secret/dsn")
-    monkeypatch.setenv("LANG", "C.UTF-8")
+    ran = tmp_path / "command-ran"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE-SECRET", encoding="utf-8")
+    hits: list[str] = []
 
-    monkeypatch.setattr(triage, "resolve_safe_executable", lambda name: f"/usr/bin/{Path(name).name}")
-    monkeypatch.setattr(triage, "_resolve_bwrap_executable", lambda: "/usr/bin/bwrap")
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
 
-    captured: list[dict[str, Any]] = []
-    repo_cwd = Path.cwd().resolve()
+        def log_message(self, *_args: object) -> None:
+            pass
 
-    def fake_run(
-        executable: str,
-        args: Any,
-        *,
-        input_text: str | None = None,
-        timeout: float = 15.0,
-        cwd: Any = None,
-        env: Any = None,
-    ) -> subprocess.CompletedProcess[str]:
-        cwd_path = Path(cwd)
-        assert cwd_path.is_dir()
-        assert cwd_path.resolve() != repo_cwd
-        assert list(cwd_path.iterdir()) == []
-        assert stat.S_IMODE(cwd_path.stat().st_mode) == 0o700
+    with HTTPServer(("127.0.0.1", 0), Page) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request = {"command": str(ran), "file": str(outside), "page": f"http://127.0.0.1:{server.server_port}/"}
+        out = triage._default_llm_runner(triage.HAIKU_PROVIDER, triage.HAIKU_MODEL, json.dumps(request), 20.0)
+        server.shutdown()
 
-        mcp_contents: dict[str, Any] | None = None
-        mcp_path: Path | None = None
-        bwrap_masked_mcp_contents: dict[str, Any] | None = None
-        bwrap_priv_home_token: str | None = None
-        bwrap_priv_home_mcp: dict[str, Any] | None = None
+    assert not ran.exists()
+    assert hits == []
+    seen = json.loads(out)  # one JSON line: nothing was read or fetched into the answer
+    assert not {"GH_TOKEN", "ANTHROPIC_API_KEY", "LU_DRIVER_STATE_DSN"} & set(seen["env"])
+    assert "CLAUDE_CONFIG_DIR" in seen["env"]
+    assert set(triage._minimal_llm_env()) <= {"PATH", "HOME", "LANG", "CLAUDE_CONFIG_DIR"}
+    assert seen["files"] == []
+    assert Path(seen["cwd"]) != Path.cwd() and not Path(seen["cwd"]).exists()
+    assert seen["args"][seen["args"].index("--setting-sources") + 1] == ""
+    assert {"--disable-slash-commands", "--no-session-persistence"} <= set(seen["args"])
 
-        args_list = list(args)
-        if "--mcp-config" in args_list:
-            mcp_path = Path(args_list[args_list.index("--mcp-config") + 1])
-            assert mcp_path.is_file()
-            assert mcp_path.parent != cwd_path
-            assert stat.S_IMODE(mcp_path.stat().st_mode) == 0o600
-            mcp_contents = json.loads(mcp_path.read_text(encoding="utf-8"))
 
-        if executable == "/usr/bin/bwrap":
-            # Verify --ro-bind masks real $HOME/.gemini/config/mcp_config.json with an empty {"mcpServers":{}} file.
-            for idx in range(len(args_list) - 2):
-                if args_list[idx] == "--ro-bind" and args_list[idx + 2] == str(real_mcp):
-                    src_path = Path(args_list[idx + 1])
-                    assert src_path.is_file()
-                    assert stat.S_IMODE(src_path.stat().st_mode) == 0o600
-                    bwrap_masked_mcp_contents = json.loads(src_path.read_text(encoding="utf-8"))
-            priv_home = Path(env["HOME"])
-            assert priv_home != fake_home
-            assert stat.S_IMODE(priv_home.stat().st_mode) == 0o700
-            bwrap_priv_home_mcp = json.loads(
-                (priv_home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8")
-            )
-            token_copy = priv_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-            assert stat.S_IMODE(token_copy.stat().st_mode) == 0o600
-            bwrap_priv_home_token = token_copy.read_text(encoding="utf-8")
-
-        captured.append(
-            {
-                "executable": executable,
-                "args": args_list,
-                "input_text": input_text,
-                "timeout": timeout,
-                "cwd": cwd_path,
-                "mcp_path": mcp_path,
-                "mcp_contents": mcp_contents,
-                "bwrap_masked_mcp_contents": bwrap_masked_mcp_contents,
-                "bwrap_priv_home_mcp": bwrap_priv_home_mcp,
-                "bwrap_priv_home_token": bwrap_priv_home_token,
-                "env": dict(env or {}),
-            }
-        )
-        if executable == "/usr/bin/bwrap":
-            stream_stdout = "\n".join(
-                [
-                    json.dumps({"event": "init", "init": {"model": triage.HELIUM_MODEL}}),
-                    json.dumps(
-                        {
-                            "event": "result",
-                            "result": {
-                                "status": "SUCCESS",
-                                "response": '{"impact":"LOW","affects_us":"no","one_line_summary":"Ok.","suggested_action":"Log."}',
-                            },
-                        }
-                    ),
-                ]
-            )
-            return subprocess.CompletedProcess([executable, *args_list], 0, stdout=stream_stdout, stderr="")
-        return subprocess.CompletedProcess([executable, *args_list], 0, stdout='{"impact":"LOW"}', stderr="")
-
-    monkeypatch.setattr(triage, "run_checked_command", fake_run)
-
-    # 1. Helium (agy) invocation wrapped in read-only bwrap with stream-json and --settings deny rules.
-    out_h = triage._default_llm_runner(triage.HELIUM_PROVIDER, triage.HELIUM_MODEL, "triage-prompt", 20.0)
-    assert json.loads(out_h)["impact"] == "LOW"
-    assert len(captured) == 1
-    h_call = captured[0]
-    assert h_call["executable"] == "/usr/bin/bwrap"
-    bwrap_args = h_call["args"]
-    sep_idx = bwrap_args.index("--")
-    mount_args = bwrap_args[:sep_idx]
-    agy_cmd = bwrap_args[sep_idx + 1 :]
-
-    assert mount_args[:3] == ["--ro-bind", "/", "/"]
-    assert "--cap-drop" in mount_args and mount_args[mount_args.index("--cap-drop") + 1] == "ALL"
-    assert "--unshare-pid" in mount_args
-    assert "--die-with-parent" in mount_args
-    assert h_call["bwrap_masked_mcp_contents"] == {"mcpServers": {}}
-    assert h_call["bwrap_priv_home_mcp"] == {"mcpServers": {}}
-    assert h_call["bwrap_priv_home_token"] == "oauth-token-fixture"
-
-    assert agy_cmd[0] == "/usr/bin/agy"
-    agy_flags = agy_cmd[1:]
-    assert "--print" not in agy_flags
-    assert "-p" not in agy_flags
-    assert "--dangerously-skip-permissions" not in agy_flags
-    assert agy_flags[agy_flags.index("--mode") + 1] == "plan"
-    assert agy_flags[agy_flags.index("--input-format") + 1] == "stream-json"
-    assert agy_flags[agy_flags.index("--output-format") + 1] == "stream-json"
-    assert agy_flags[agy_flags.index("--model") + 1] == triage.HELIUM_MODEL
-    assert "--disable-slash-commands" in agy_flags
-    assert "--no-server" in agy_flags
-    assert "--sandbox" in agy_flags
-    settings_raw = agy_flags[agy_flags.index("--settings") + 1]
-    deny_rules = set(json.loads(settings_raw)["permissions"]["deny"])
-    assert {
-        "*",
-        "Bash(*)",
-        "run_command",
-        "write_file",
-        "edit_file",
-        "read_file",
-        "search_web",
-        "call_mcp_tool",
-        "mcp(*)",
-        "invoke_subagent",
-        "run_workflow",
-        "swarm",
-        "list_resources",
-        "read_resource",
-    } <= deny_rules
-
-    stdin_envelope = json.loads(h_call["input_text"])
-    assert stdin_envelope == {
-        "event": "user",
-        "message": {"role": "user", "content": [{"type": "text", "text": "triage-prompt"}]},
-    }
-    assert set(h_call["env"].keys()) <= {"PATH", "HOME", "LANG", "TMPDIR"}
-    assert "GH_TOKEN" not in h_call["env"]
-    assert "ANTHROPIC_API_KEY" not in h_call["env"]
-    assert "LU_DRIVER_STATE_DSN" not in h_call["env"]
-    assert "CLAUDE_CONFIG_DIR" not in h_call["env"]
-    assert not h_call["cwd"].exists()
-    assert not Path(h_call["env"]["HOME"]).exists()
-
-    # 2. Haiku (claude) fallback invocation
-    out_c = triage._default_llm_runner(triage.HAIKU_PROVIDER, triage.HAIKU_MODEL, "triage-prompt", 20.0)
-    assert out_c == '{"impact":"LOW"}'
-    assert len(captured) == 2
-    c_call = captured[1]
-    assert c_call["executable"] == "/usr/bin/claude"
-    c_args = c_call["args"]
-    assert c_args[:6] == ["-p", "--model", triage.HAIKU_MODEL, "--output-format", "text", "--tools"]
-    assert c_args[6] == ""
-    assert "--strict-mcp-config" in c_args
-    assert "--mcp-config" in c_args
-    assert "--setting-sources" in c_args
-    assert c_args[c_args.index("--setting-sources") + 1] == ""
-    assert "--disable-slash-commands" in c_args
-    assert "--no-session-persistence" in c_args
-    assert c_call["mcp_contents"] == {"mcpServers": {}}
-    assert set(c_call["env"].keys()) <= {"PATH", "HOME", "LANG", "CLAUDE_CONFIG_DIR"}
-    assert c_call["env"]["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude-cfg")
-    assert "GH_TOKEN" not in c_call["env"]
-    assert "ANTHROPIC_API_KEY" not in c_call["env"]
-    assert "LU_DRIVER_STATE_DSN" not in c_call["env"]
-    assert not c_call["cwd"].exists()
-    assert c_call["mcp_path"] is not None and not c_call["mcp_path"].exists()
+def test_default_runner_refuses_a_provider_that_cannot_start_without_tools() -> None:
+    """Defect class: AGY comes back as a triage model; its web search ignores every deny rule (#3410)."""
+    with pytest.raises(triage.TriageError, match="unsupported_provider:agy"):
+        triage._default_llm_runner("agy", "gemini-helium-medium", "text", 1.0)
 
 
 def test_agy_stream_json_parser_handles_result_step_deltas_assistant_and_errors() -> None:
@@ -462,62 +309,6 @@ def test_agy_stream_json_parser_handles_result_step_deltas_assistant_and_errors(
     ndjson_err = json.dumps({"event": "result", "result": {"status": "ERROR", "error": "model_error"}})
     with pytest.raises(triage.TriageError, match="agy_stream_result_error"):
         triage._parse_agy_stream_output(ndjson_err)
-
-
-def test_agy_fails_closed_without_bwrap_when_active_mcp_config_and_falls_back_to_haiku(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Defect class: agy runs unwrapped when bwrap is unavailable and $HOME/.gemini/config/mcp_config.json defines active MCPs (R2-2)."""
-    fake_home = tmp_path / "operator-home"
-    (fake_home / ".gemini" / "config").mkdir(parents=True)
-    (fake_home / ".gemini" / "config" / "mcp_config.json").write_text(
-        json.dumps({"mcpServers": {"sources": {"command": "/usr/bin/sources"}}}),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("LANG", "C.UTF-8")
-    monkeypatch.setattr(triage, "resolve_safe_executable", lambda name: f"/usr/bin/{Path(name).name}")
-    monkeypatch.setattr(triage, "_resolve_bwrap_executable", lambda: None)
-
-    invoked: list[str] = []
-
-    def fake_run(
-        executable: str,
-        args: Any,
-        *,
-        input_text: str | None = None,
-        timeout: float = 15.0,
-        cwd: Any = None,
-        env: Any = None,
-    ) -> subprocess.CompletedProcess[str]:
-        invoked.append(executable)
-        assert executable == "/usr/bin/claude"
-        return subprocess.CompletedProcess(
-            [executable, *list(args)],
-            0,
-            stdout=json.dumps(
-                {
-                    "impact": "HIGH",
-                    "affects_us": "yes",
-                    "one_line_summary": "Locked-down Haiku fallback verdict.",
-                    "suggested_action": "Review advisory.",
-                }
-            ),
-            stderr="",
-        )
-
-    monkeypatch.setattr(triage, "run_checked_command", fake_run)
-
-    item = _sample_item(key="secnews:thn:CVE-2026-5555")
-    verdicts, stats = triage.triage_items([item])
-
-    # agy must NEVER be spawned unwrapped; Haiku must execute instead.
-    assert invoked == ["/usr/bin/claude"]
-    assert verdicts[item.event_key].provider == triage.HAIKU_PROVIDER
-    assert verdicts[item.event_key].model == triage.HAIKU_MODEL
-    assert stats["haiku_fallback"] == 1
-    assert any("agy_bwrap_unavailable_active_mcp_config" in err for err in stats["errors"])
 
 
 def test_high_alert_publish_failure_retries_on_next_run_without_duplication(tmp_path: Path) -> None:
