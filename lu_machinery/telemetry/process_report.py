@@ -853,7 +853,14 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(json.dumps({"detail": "prom_out_unwritable", "reason": type(exc).__name__}))
         return 4
-    print(json.dumps(document, indent=2, sort_keys=True) if args.as_json else render_text(document))
+    if args.as_json:
+        print(json.dumps(document, indent=2, sort_keys=True))
+        return 0
+    if args.scope == "all" and args.host_id is None:
+        from lu_machinery.ops import health_round  # lazy-ok: production delivery only
+
+        print(health_round.section() + "\n")
+    print(render_text(document))
     return 0
 
 
