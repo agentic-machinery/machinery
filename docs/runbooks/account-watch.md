@@ -77,8 +77,8 @@ Each confirmed start advances its track by the reciprocal of its weight. The nex
 with the lowest share-adjusted service goes first. Ties and jobs within a track follow the coordinator's
 list order. A track that becomes eligible joins at the current service floor, so idle time creates
 no catch-up demand. An absent or empty `track_shares` mapping preserves list order across tracks.
-Pending launches reserve share during selection. The watch charges each confirmed launch once, using
-the advance set at selection so that provider receipt order cannot change the charge.
+Pending launches reserve share during selection. The watch charges each confirmed launch once. A
+selection can move the service floor once confirmed if it was made without pending share reservations.
 
 ## Limits
 

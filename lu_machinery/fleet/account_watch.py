@@ -697,9 +697,13 @@ def _validate_track_service(state: dict) -> None:
                 debit = attempt["share_debit"]
                 track = attempt.get("track")
                 if (not isinstance(track, str) or (track and track not in WORKLIST_TRACKS)
-                        or not isinstance(debit, list) or len(debit) != 2):
+                        or not isinstance(debit, list) or len(debit) != 3):
                     raise ValueError("invalid share debit")
-                values.extend(debit)
+                if not isinstance(debit[1], str) or Fraction(debit[1]) <= 0:
+                    raise ValueError("invalid share advance")
+                values.extend(debit[:2])
+                if debit[2] is not None:
+                    values.append(debit[2])
         if any(not isinstance(value, str) or Fraction(value) < 0 for value in values):
             raise ValueError("invalid service counter")
     except (ValueError, ZeroDivisionError) as exc:
@@ -711,7 +715,7 @@ def _track_pass(state: dict, track: str) -> Fraction:
     return max(Fraction(service.get("floor", "0")), Fraction(service.get("passes", {}).get(track, "0")))
 
 
-def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> Iterator[tuple[dict, list[str]]]:
+def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> Iterator[tuple[dict, list[str | None]]]:
     if not shares:
         yield from ((row, []) for row in queue.copy())
         return
@@ -725,29 +729,31 @@ def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> It
         # service for selection without persisting a charge before confirmation.
         service = state.get("track_service", {"floor": "0", "passes": {}})
         projected = {"track_service": copy.deepcopy(service)}
-        for attempt in state.get("dispatches", {}).values():
-            if attempt["status"] != "dispatched":
-                _charge_track(projected, attempt)
+        pending = [attempt for attempt in state.get("dispatches", {}).values()
+                   if attempt["status"] != "dispatched" and "share_debit" in attempt]
+        for attempt in pending:
+            _charge_track(projected, attempt, confirmed=False)
         # A track returning to eligibility starts at the current floor. Its
         # former position never gives it credit for time spent out of rotation.
         selected = min(tracks, key=lambda track: (_track_pass(projected, track), tracks[track][0][0]))
         _, row = tracks[selected].popleft()
         if not tracks[selected]:
             del tracks[selected]
-        current = _track_pass(projected, selected)
-        previous = Fraction(projected["track_service"]["passes"].get(selected, "0"))
-        yield row, [str(current), str(current - previous + Fraction(1, shares.get(selected, 1)))]
+        # A choice affected by tentative reservations cannot set the global
+        # floor. A refusal must be able to remove every effect of that reservation.
+        anchor = None if pending else str(_track_pass(state, selected))
+        yield row, [service["floor"], str(Fraction(1, shares.get(selected, 1))), anchor]
 
 
-def _charge_track(state: dict, attempt: dict) -> None:
+def _charge_track(state: dict, attempt: dict, *, confirmed: bool = True) -> None:
     if "share_debit" in attempt:
-        # Freeze the virtual start and advance at selection. Confirmation order
-        # must not raise another launch's start or its track's service.
         track = attempt["track"]
-        start, advance = map(Fraction, attempt["share_debit"])
+        floor, advance, anchor = attempt["share_debit"]
         service = state.setdefault("track_service", {"floor": "0", "passes": {}})
-        service["floor"] = str(max(start, Fraction(service["floor"])))
-        service["passes"][track] = str(Fraction(service["passes"].get(track, "0")) + advance)
+        previous = max(Fraction(floor), Fraction(service["passes"].get(track, "0")))
+        service["passes"][track] = str(previous + Fraction(advance))
+        if confirmed and anchor is not None:
+            service["floor"] = str(max(Fraction(anchor), Fraction(service["floor"])))
 
 
 def _settle(state_dir: Path, state: dict, pool: str, queue: list[dict], reply: tuple[int, str] | None = None) -> str:

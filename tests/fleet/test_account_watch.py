@@ -1221,9 +1221,11 @@ def test_track_shares_preserve_fifo_without_debt_for_an_unavailable_track(tmp_pa
     assert results == expected
 
 
-@pytest.mark.parametrize(("history_weight", "first_pool", "expected"), [(3, "codex:a", 18), (2, "codex:b", 16)])
+@pytest.mark.parametrize(("history_weight", "first_pool", "expected"), [
+    (3, "codex:a", 18), (2, "codex:b", 16), (1, "codex:a", None), (1, "codex:b", None),
+])
 def test_track_shares_hold_when_provider_confirmation_arrives_after_dispatch(tmp_path, history_weight, first_pool, expected):
-    """Delayed and reordered confirmations must preserve unequal shares across two-start ticks."""
+    """Late or unordered receipts, including refusals, must preserve two-start shares."""
     now = dt.datetime.now(dt.UTC)
     state = tmp_path / "state"
     writer = _writer(tmp_path)
@@ -1234,6 +1236,7 @@ def test_track_shares_hold_when_provider_confirmation_arrives_after_dispatch(tmp
             aw.enqueue_item(state, {**writer, "item_id": name, "track": track, "owned_paths": [f"docs/{name}"]})
 
     starts = []
+    biography_attempts = refused = 0
     for cycle in range(12):
         at = now + dt.timedelta(hours=cycle)
         pools = {p: _pool_row(at, hours_left=48, used_pct=30) for p in ("codex:a", "codex:b")}
@@ -1247,11 +1250,23 @@ def test_track_shares_hold_when_provider_confirmation_arrives_after_dispatch(tmp
 
         assert not _cycle(tmp_path, pools, detach, at, shares=shares)["dispatches"]
         for cmd in calls:
+            path = next(arg for arg in cmd if arg.startswith("--owned-path="))
+            if expected is None and path.startswith("--owned-path=docs/biography-"):
+                biography_attempts += 1
+                if biography_attempts % 3 == 0:
+                    _record(cmd, at, status="failed", provider_started_at=None, never_started_reason="capacity")
+                    refused += 1
+                    continue
             _record(cmd, at)
-            starts.append(next(arg for arg in cmd if arg.startswith("--owned-path=")))
+            starts.append(path)
     _cycle(tmp_path, {}, pytest.fail, now + dt.timedelta(hours=12), shares=shares)
-    assert sum(_state(tmp_path)["totals"].values()) == 24
-    assert sum(path.startswith("--owned-path=docs/history-") for path in starts) == expected
+    assert sum(_state(tmp_path)["totals"].values()) == len(starts) == 24 - refused
+    history = sum(path.startswith("--owned-path=docs/history-") for path in starts)
+    if expected is None:
+        assert refused > 0
+        assert abs(history - (len(starts) - history)) <= 1
+    else:
+        assert history == expected
 
 
 @pytest.mark.parametrize("other", ["site/src/components/button", "site/src/components", "site/src",
