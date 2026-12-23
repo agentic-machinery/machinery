@@ -114,44 +114,52 @@ jq -ecs 'select(length == 1) | .[0] |
 ### Drain ordinary deliveries
 
 Use your [session worker ID](startup.md#4-identity-and-inbox) for the whole drain and a fresh scratch file for
-each receipt.
+each receipt. One call claims and reads all waiting mail, questions first; one call settles it. Both run on the main
+server.
 
 ```bash
-/absolute/bound/python -I -m lu_machinery.fleet_comms deliveries receive \
+/absolute/bound/python -I -m lu_machinery.fleet_comms deliveries receive-all \
   --recipient claude-cto --worker-id "$LU_INBOX_WORKER" > '<absolute private scratch path>/received.json'
 ```
 
-On exit 0, `delivery: null` means nothing is claimable now. Otherwise read **all** of `delivery.body`, never a
-preview, and check it against `delivery.content_sha256`:
+`count: 0` means nothing is claimable now. Otherwise read **every** body in full, never a preview:
 
 ```bash
-jq -ej '.delivery.body | select(type == "string")' '<absolute private scratch path>/received.json' > '<absolute private scratch path>/body.txt'
+jq -r '.deliveries[] | "== \(.delivery_id):\(.fence_token) \(.kind) from \(.sender) \(.message_id) effect=\(.effect_sha256)\n\(.body // .error)\n"' '<absolute private scratch path>/received.json'
 ```
 
-1. Reconcile earlier effects by message ID. If `delivery.effect_sha256` is set, an earlier session recorded an
+1. Reconcile earlier effects by message ID. If `effect_sha256` is set, an earlier session recorded an
    outcome: verify that outcome instead of repeating the work.
 2. Apply the instruction and record its outcome, with any [relay confirmation](#publish-orders). An instruction
    you must hold counts as applied once its issue records it with an owner and a next action and an open
    tracker item links that issue. Your successor finds held work through `render`, which lists only some kinds.
    Give the item one of these: `operator_order`, `standing_order`, `goal`, `inflight`, `blocker` or `owner_wait`.
-3. For a `claude-cto` delivery without `delivery.effect_sha256`, bind the `sha256sum` of the recorded outcome with
-   `deliveries effect` before you acknowledge, so a successor sees it if you stop here. Other inboxes refuse this command.
+3. Settle the deliveries you read and applied, and only those, at least 15 seconds after the claim. Name each as
+   `<delivery-id>:<fence-token>`. `--sha256` takes the `sha256sum` of the one record that holds their outcomes and
+   binds it to each before it is acknowledged; leave it out for an inbox other than `claude-cto`.
+
+```bash
+/absolute/bound/python -I -m lu_machinery.fleet_comms deliveries settle '<delivery-id>:<fence-token>' \
+  --worker-id "$LU_INBOX_WORKER" --sha256 '<outcome digest>'
+```
+
+Require `state: acknowledged` for each and `errors: 0`, then receive again until `count: 0`. A refused one did not
+stop the others. The leases last 15 minutes: mail you did not settle by then comes back, also after a crash.
+After lost output, receive again and reconcile before repeating an effect. Leave unread, refused or uncertain work
+unacknowledged: record its ID, owner and next action, and resolve it before retrying that inbox.
+
+For one delivery whose work takes longer, bind its outcome as soon as you have it, so a successor sees it if you
+stop here, and acknowledge it by itself. Inboxes other than `claude-cto` refuse `effect`.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms deliveries effect '<delivery-id>' \
   --worker-id "$LU_INBOX_WORKER" --fence-token '<fence-token>' --sha256 '<outcome digest>'
 ```
 
-4. Acknowledge that one delivery, never a batch or with a stale fence, at least 15 seconds after the claim:
-
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms deliveries ack '<delivery-id>' \
   --worker-id "$LU_INBOX_WORKER" --fence-token '<fence-token>'
 ```
-
-Require `state: acknowledged` and the same delivery ID, then receive again until null. After lost output,
-receive again and reconcile before repeating an effect. Leave unread, refused or uncertain work unacknowledged:
-record its ID, owner and next action, and resolve it before retrying that inbox.
 
 ### Inbox ownership
 

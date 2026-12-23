@@ -1611,7 +1611,7 @@ class AuthorityService:
         resume_owned: bool = False,
         now: str | None = None,
     ) -> AuthorityDeliveryLease | None:
-        """Claim one recipient delivery; a stale worker cannot later acknowledge it.
+        """Claim one recipient delivery, questions first; a stale worker cannot later acknowledge it.
 
         The claim's reclaim pass requeues or dead-letters expired leases of
         this recipient only, under this caller's ``max_attempts``: another
@@ -1640,7 +1640,7 @@ class AuthorityService:
                     f"""SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
                        WHERE d.recipient = ? AND d.state = 'running' AND d.lease_owner = ?
                          AND {_SUPERVISORY_CLAIM_PREDICATE}
-                       ORDER BY d.created_at ASC, d.delivery_id ASC""",
+                       ORDER BY m.kind <> 'question', d.created_at ASC, d.delivery_id ASC""",
                     (recipient_name, worker, supervisory_inbox, _SUPERVISORY_REQUEST_KIND),
                 ).fetchall()
                 for current in held:
@@ -1657,31 +1657,13 @@ class AuthorityService:
                      AND d.attempt_count < ?
                      AND (d.deadline_at IS NULL OR d.deadline_at > ?)
                      AND {_SUPERVISORY_CLAIM_PREDICATE}
-                   ORDER BY d.created_at ASC, d.delivery_id ASC""",
+                   ORDER BY m.kind <> 'question', d.created_at ASC, d.delivery_id ASC""",
                 (recipient_name, max_attempts, now_value, supervisory_inbox, _SUPERVISORY_REQUEST_KIND),
             )
             row = next((item for item in candidates if not self._stored_kimi_delivery(item)), None)
             if row is None:
                 return None
-            token = int(row["fence_token"]) + 1
-            cursor = self._conn.execute(
-                """UPDATE authority_deliveries
-                   SET state = 'running', lease_owner = ?, lease_expires_at = ?,
-                       fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
-                   WHERE delivery_id = ? AND state = 'queued' AND fence_token = ?""",
-                (worker, lease_until, token, now_value, str(row["delivery_id"]), int(row["fence_token"])),
-            )
-            if cursor.rowcount != 1:
-                raise AuthorityStaleLeaseError("delivery_claim_raced")
-            self._conn.execute(
-                """INSERT INTO authority_delivery_attempts(
-                    attempt_id, delivery_id, fence_token, state, started_at
-                ) VALUES (?, ?, ?, 'running', ?)""",
-                (new_id("authority-delivery-attempt"), str(row["delivery_id"]), token, now_value),
-            )
-            self._record_wake_receipt_tx(
-                str(row["delivery_id"]), recipient_name, token, state="received", now=now_value
-            )
+            self._lease_delivery_tx(row, worker, lease_until, now_value)
             claimed = self._conn.execute(
                 """SELECT d.*, m.body_artifact_id, m.content_sha256
                    FROM authority_deliveries d
@@ -1696,6 +1678,79 @@ class AuthorityService:
                 body_artifact_id=str(claimed["body_artifact_id"]),
                 content_sha256=str(claimed["content_sha256"]),
             )
+
+    def claim_deliveries(
+        self,
+        recipient: str,
+        worker_id: str,
+        *,
+        limit: int,
+        lease_seconds: int,
+        max_attempts: int = 3,
+        now: str | None = None,
+    ) -> list[AuthorityDeliveryLease]:
+        """Claim up to ``limit`` deliveries in one transaction, by the rules of ``claim_next_delivery``.
+
+        Each delivery gets its own lease, fence token and attempt row. The worker's current
+        leases are returned too, with their fence and expiry unchanged. A question comes
+        first: its sender gave it that kind, and no body is inspected.
+        """
+        (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE, claiming=True)
+        recipient_name = _nonempty(target.recipient, field="recipient")
+        worker = _nonempty(worker_id, field="worker_id")
+        if limit <= 0:
+            raise AuthorityServiceError("claim_limit_must_be_positive")
+        if lease_seconds <= 0 or max_attempts <= 0:
+            raise AuthorityServiceError("lease_and_max_attempts_must_be_positive")
+        now_value = self._now_string(now)
+        lease_until = _iso(_parse_iso(now_value, field="now") + timedelta(seconds=lease_seconds))
+        leases: list[AuthorityDeliveryLease] = []
+        with self._write_transaction():
+            self._reclaim_expired_deliveries_tx(now_value, stale_leases=(recipient_name, max_attempts))
+            rows = self._conn.execute(
+                """SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
+                   WHERE d.recipient = ? AND (? OR m.kind <> ?)
+                     AND ((d.state = 'running' AND d.lease_owner = ?)
+                          OR (d.state = 'queued' AND d.attempt_count < ?
+                              AND (d.deadline_at IS NULL OR d.deadline_at > ?)))
+                   ORDER BY m.kind <> 'question', d.created_at ASC, d.delivery_id ASC""",
+                (recipient_name, bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient_name)), _SUPERVISORY_REQUEST_KIND,
+                 worker, max_attempts, now_value),
+            ).fetchall()
+            for row in rows:
+                if len(leases) == limit:
+                    break
+                if self._stored_kimi_delivery(row):
+                    continue
+                if row["state"] == "queued":
+                    self._lease_delivery_tx(row, worker, lease_until, now_value)
+                message = self.get_message(str(row["message_id"]))
+                leases.append(AuthorityDeliveryLease(
+                    delivery=self.get_delivery(str(row["delivery_id"])),
+                    body_artifact_id=message.body_artifact_id,
+                    content_sha256=message.content_sha256,
+                ))
+        return leases
+
+    def _lease_delivery_tx(self, row: sqlite3.Row, worker: str, lease_until: str, now: str) -> None:
+        """Lease one queued delivery to ``worker`` under a new fence, with its attempt and wake rows."""
+        delivery_id, token = str(row["delivery_id"]), int(row["fence_token"]) + 1
+        cursor = self._conn.execute(
+            """UPDATE authority_deliveries
+               SET state = 'running', lease_owner = ?, lease_expires_at = ?,
+                   fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
+               WHERE delivery_id = ? AND state = 'queued' AND fence_token = ?""",
+            (worker, lease_until, token, now, delivery_id, int(row["fence_token"])),
+        )
+        if cursor.rowcount != 1:
+            raise AuthorityStaleLeaseError("delivery_claim_raced")
+        self._conn.execute(
+            """INSERT INTO authority_delivery_attempts(
+                attempt_id, delivery_id, fence_token, state, started_at
+            ) VALUES (?, ?, ?, 'running', ?)""",
+            (new_id("authority-delivery-attempt"), delivery_id, token, now),
+        )
+        self._record_wake_receipt_tx(delivery_id, str(row["recipient"]), token, state="received", now=now)
 
     def read_delivery_body(self, delivery_id: str, *, worker_id: str, fence_token: int) -> str:
         """Read only under a current lease; report unreadable coordinator replies to both parties."""

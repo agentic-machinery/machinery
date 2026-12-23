@@ -45,7 +45,7 @@ It finds live CTO workers in the task store, including ones started later, files
 deliveries this seat already holds. When it ends, act on its JSON result, run the [cycle](cycle.md) steps it affects, and start it
 again before the turn ends:
 
-- `event: "mail"`: drain now with `deliveries receive`.
+- `event: "mail"`: drain now with `deliveries receive-all`.
 - `event: "workers"`: reconcile each ended worker (`task_id`, `run_nonce`, `status`).
 - `event: "timeout"`: run the full cycle.
 - Nonzero exit (`event: "unknown"`): the inbox, config or task-store state is unknown. Report the reason and restore the wait.

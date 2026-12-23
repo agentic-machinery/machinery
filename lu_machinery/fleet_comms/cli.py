@@ -54,7 +54,6 @@ from lu_machinery.fleet_comms.efficiency_metrics import (
     collect_stream_bottleneck_metrics,
 )
 from lu_machinery.fleet_comms.fleet_overview import OMITTED
-from lu_machinery.fleet_comms.github_pr_metrics import collect_github_pr_metrics
 from lu_machinery.fleet_comms.message_plane import default_plane_root, read_plane_status
 from lu_machinery.fleet_comms.opsec_store import (
     COMMS_RESPONSE_SCHEMA_VERSION,
@@ -1007,6 +1006,78 @@ def cmd_coordinator_watch(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_ERROR
 
 
+def _settle_item(value: str) -> tuple[str, int]:
+    delivery_id, _, fence = value.rpartition(":")
+    if not delivery_id or not re.fullmatch(r"[1-9][0-9]{0,15}", fence):
+        raise argparse.ArgumentTypeError("each item is DELIVERY_ID:FENCE_TOKEN, both from receive-all")
+    return delivery_id, int(fence)
+
+
+def _received_delivery(service: Any, lease: Any, worker_id: str, *, body: bool) -> dict[str, Any]:
+    """The metadata of one claimed delivery and, with ``body``, its text, sender and kind."""
+    delivery = lease.delivery
+    payload = {**asdict(delivery), "body_artifact_id": lease.body_artifact_id, "content_sha256": lease.content_sha256}
+    if delivery.recipient == "claude-cto":
+        effect = service.cto_effect(delivery.delivery_id, worker_id=worker_id, fence_token=lease.fence_token)
+        if effect is not None:
+            payload["effect_sha256"] = effect
+    if body:
+        text = service.read_delivery_body(delivery.delivery_id, worker_id=worker_id, fence_token=lease.fence_token)
+        message = service.get_message(delivery.message_id)
+        payload.update(body=text, sender=message.sender, kind=message.kind)
+    return payload
+
+
+def _receive_all(service: Any, args: argparse.Namespace) -> int:
+    """Claim and print every waiting delivery; an unreadable one is named and hides no other."""
+    from lu_machinery.fleet_comms.artifacts import ArtifactStoreError
+    from lu_machinery.fleet_comms.authority import AuthorityServiceError
+
+    rows: list[dict[str, Any]] = []
+    errors = 0
+    for lease in service.claim_deliveries(
+        args.recipient, args.worker_id, limit=args.limit,
+        lease_seconds=args.lease_seconds, max_attempts=args.max_attempts,
+    ):
+        try:
+            rows.append(_received_delivery(service, lease, args.worker_id, body=True))
+        except (AuthorityServiceError, ArtifactStoreError, OSError) as exc:
+            # No fence token: a message nobody could read must not reach a settle list.
+            errors += 1
+            reason = str(exc) if isinstance(exc, AuthorityServiceError) else "delivery_body_unavailable"
+            rows.append({"delivery_id": lease.delivery.delivery_id, "error": reason})
+    sys.stdout.write(_json_dump({
+        "deliveries": rows, "count": len(rows), "errors": errors, "content_included": bool(rows),
+    }))
+    return EXIT_ERROR if errors else EXIT_OK
+
+
+def _settle(service: Any, args: argparse.Namespace) -> int:
+    """Acknowledge each listed delivery under its own fence; a refused one stops no other."""
+    from lu_machinery.fleet_comms.authority import AuthorityServiceError
+
+    rows: list[dict[str, Any]] = []
+    errors = 0
+    for delivery_id, fence in args.items:
+        lease = {"worker_id": args.worker_id, "fence_token": fence}
+        row: dict[str, Any] = {"delivery_id": delivery_id}
+        try:
+            delivery = service.get_delivery(delivery_id)
+            if args.sha256 is not None and delivery.state == "running":
+                # An outcome an earlier session recorded stands; this call never replaces it.
+                row["effect_sha256"] = (service.cto_effect(delivery_id, **lease)
+                                        or service.cto_effect(delivery_id, **lease, digest=args.sha256))
+            row["state"] = service.acknowledge_delivery(delivery_id, **lease).state
+        except AuthorityServiceError as exc:
+            errors += 1
+            row["error"] = str(exc)
+        rows.append(row)
+    sys.stdout.write(_json_dump({
+        "settled": rows, "count": len(rows) - errors, "errors": errors, "content_included": False,
+    }))
+    return EXIT_ERROR if errors else EXIT_OK
+
+
 def cmd_deliveries(args: argparse.Namespace) -> int:
     """Expose fenced delivery operations; read and receive return bodies to the lease holder."""
     from lu_machinery.control_plane.storage import ControlPlaneError
@@ -1016,6 +1087,8 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
     broker = os.environ.get("LU_WRITE_BOUNDARY_BROKER")
     if broker and (args.root is not None or args.deliveries_command not in {"receive", "ack"}):
         raise FleetCommsCliError("read-only workers may only receive and ack their own deliveries without --root")
+    if args.deliveries_command in {"receive-all", "settle"} and _peer_relay(args) is not None:
+        raise FleetCommsCliError("receive-all and settle run on the main server; here use receive and ack")
     if args.deliveries_command == "wait":
         payload = _wait_for_delivery(args.recipient, _authority_root(args), args.timeout)
         sys.stdout.write(_json_dump(payload))
@@ -1065,7 +1138,7 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
         if alias is not None and not broker:
             return peer_relay.forward(alias, request)
         return _through_broker("fleet-deliveries", request)
-    if args.deliveries_command in {"claim", "receive"}:
+    if args.deliveries_command in {"claim", "receive", "receive-all"}:
         _refuse_kimi_recipients((args.recipient,))
         refused = _refuse_unreadable_recipient(args)
         if refused is not None:
@@ -1081,27 +1154,17 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
                 if lease is None:
                     sys.stdout.write(_json_dump({"delivery": None, "content_included": False}))
                     return EXIT_OK
-                payload = asdict(lease.delivery)
-                payload.update(
-                    body_artifact_id=lease.body_artifact_id,
-                    content_sha256=lease.content_sha256,
-                )
-                if lease.delivery.recipient == "claude-cto":
-                    effect = service.cto_effect(lease.delivery.delivery_id, worker_id=args.worker_id,
-                                                fence_token=lease.fence_token)
-                    if effect is not None:
-                        payload["effect_sha256"] = effect
-                if args.deliveries_command == "receive":
-                    body = service.read_delivery_body(
-                        lease.delivery.delivery_id, worker_id=args.worker_id,
-                        fence_token=lease.fence_token,
-                    )
-                    message = service.get_message(lease.delivery.message_id)
-                    payload.update(body=body, sender=message.sender, kind=message.kind)
+                with_body = args.deliveries_command == "receive"
+                payload = _received_delivery(service, lease, args.worker_id, body=with_body)
+                if with_body:
                     sys.stdout.write(_json_dump({
                         "delivery": payload, "content_included": True,
                     }))
                     return EXIT_OK
+            elif args.deliveries_command == "receive-all":
+                return _receive_all(service, args)
+            elif args.deliveries_command == "settle":
+                return _settle(service, args)
             elif args.deliveries_command == "effect":
                 payload = {"delivery_id": args.delivery_id, "effect_sha256": service.cto_effect(
                     args.delivery_id, worker_id=args.worker_id, fence_token=args.fence_token, digest=args.sha256,
@@ -1172,10 +1235,18 @@ def _add_deliveries_parser(sub: Any) -> None:
         "Examples:\n"
         f"  <project python> -I -m {_PACKAGE} deliveries claim --recipient claude-cto --worker-id seat-1\n"
         f"  <project python> -I -m {_PACKAGE} deliveries receive --recipient <task-id> --worker-id <task-id>\n"
+        f"  <project python> -I -m {_PACKAGE} deliveries receive-all --recipient claude-cto --worker-id seat-1\n"
+        f"  <project python> -I -m {_PACKAGE} deliveries settle DELIVERY:1 DELIVERY:2 --worker-id seat-1 --sha256 DIGEST\n"
         f"  <project python> -I -m {_PACKAGE} deliveries consume DELIVERY --worker-id seat-1 --fence-token 1 --driver-generation gen-1\n"
         f"  <project python> -I -m {_PACKAGE} deliveries ack DELIVERY --worker-id seat-1 --fence-token 1\n"
         f"  <project python> -I -m {_PACKAGE} deliveries read DELIVERY --worker-id seat-1 --fence-token 1\n"
-        "Outputs: JSON on stdout; message bodies only from read and receive.\n"
+        "Outputs: JSON on stdout; message bodies only from read, receive and receive-all.\n"
+        "  Receive-all claims and reads all waiting mail, messages of kind question first:\n"
+        "  {deliveries: [...], count, errors}. Each keeps its own lease and fence. An entry with error could\n"
+        "  not be read and has no fence. Mail you do not settle comes back when its lease ends.\n"
+        "  Settle acknowledges each DELIVERY:FENCE by itself and answers {settled: [...], count, errors}.\n"
+        "  Name only mail whose body you read and applied. For CTO mail, --sha256 first records the\n"
+        "  digest of the one record that holds these outcomes; an outcome recorded earlier stays.\n"
         "  Receive claims and reads in one call: {delivery: {delivery_id, fence_token, sender, body, ...},\n"
         "  content_included: true}.\n"
         "  It reuses your current lease after lost output. Apply the body, then ack delivery.delivery_id\n"
@@ -1247,6 +1318,8 @@ def _add_deliveries_parser(sub: Any) -> None:
     for name, summary in (
         ("claim", "Lease the next eligible delivery for a recipient"),
         ("receive", "Claim and read a reply, recovering your existing lease if present"),
+        ("receive-all", "Claim and read all waiting mail of a recipient, questions first"),
+        ("settle", "Acknowledge a list of deliveries, each under its own fence"),
         ("status", "Read one delivery's current metadata"),
         ("read", "Read the body of a delivery you hold a lease on"),
         ("effect", "Bind an ordinary CTO outcome digest to its delivery before acknowledgment"),
@@ -1265,13 +1338,23 @@ def _add_deliveries_parser(sub: Any) -> None:
                 "--root", default=None,
                 help="Authority storage directory (default: FLEET_COMMS_ROOT or shared plane root; e.g. /tmp/test-plane)",
             )
-        if name in {"claim", "receive"}:
+        if name in {"claim", "receive", "receive-all"}:
             operation.add_argument(
                 "--recipient", required=True,
                 help="Exact recipient: a registered slot (e.g. claude-cto) or a live task id",
             )
-            operation.add_argument("--lease-seconds", type=int, default=300, help="Positive lease duration in seconds (default: 300)")
+            # A whole inbox takes longer to read and apply than one message.
+            lease = 900 if name == "receive-all" else 300
+            operation.add_argument("--lease-seconds", type=int, default=lease,
+                                   help=f"Positive lease duration in seconds (default: {lease})")
             operation.add_argument("--max-attempts", type=int, default=3, help="Positive delivery attempt limit (default: 3)")
+            if name == "receive-all":
+                operation.add_argument("--limit", type=int, default=100, help="Most deliveries to return (default: 100)")
+        elif name == "settle":
+            operation.add_argument("items", nargs="+", type=_settle_item, metavar="DELIVERY:FENCE",
+                                   help="delivery_id and fence_token of one received delivery, joined by a colon")
+            operation.add_argument("--sha256", default=None,
+                                   help="For CTO mail: SHA-256 of the record that holds these outcomes (default: none)")
         else:
             operation.add_argument("delivery_id", help="Exact delivery_id returned by claim")
         if name != "status":
@@ -1456,6 +1539,9 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
 
 def cmd_github_metrics(args: argparse.Namespace) -> int:
     """PR open→merge latency from GitHub (metadata only; Sol PR-M residual)."""
+    # Loading it takes most of a second, which no other command needs to spend.
+    from lu_machinery.fleet_comms.github_pr_metrics import collect_github_pr_metrics
+
     payload = collect_github_pr_metrics(
         repo=args.repo,
         search=args.search,
@@ -2127,7 +2213,8 @@ def build_parser() -> argparse.ArgumentParser:
     channel_publish.add_argument("--sender", required=True)
     channel_publish.add_argument("--source", default="operator")
     channel_publish.add_argument("--recipient", action="append", default=[])
-    channel_publish.add_argument("--kind", default="message")
+    channel_publish.add_argument("--kind", default="message",
+                                 help="Kind the sender gives it (default: message); a question is read before other mail")
     channel_publish.add_argument("--conversation-id")
     channel_publish.add_argument("--in-reply-to")
     channel_publish.add_argument("--correlation-id")
