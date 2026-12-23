@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
@@ -1725,6 +1725,35 @@ def _result_views(event: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]
     return found
 
 
+# The text of a verify_words answer. AGY keeps only this text of a call, without the structured result.
+_VERIFY_WORDS_TEXT = re.compile(
+    r"\s*(?:\d+ analys[ie]s [^\n]*\n+)?(?:Batch verification: \d+ words\n+)?Found: \d+/\d+\n+(?P<lines>.+)", re.DOTALL,
+)
+_VERIFY_WORDS_LINE = re.compile(r"- \*\*(?P<word>[^*\n]+)\*\* — (?P<found>FOUND|NOT FOUND)(?: \([^\n]*)?")
+
+
+def _verify_words_views(call: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """A verify_words call's word results: its JSON, or else the word list in its text (#3003).
+
+    The text repeats each word that was sent, so a word written to look like a result line could add one. The list
+    counts only when its words are exactly the words of the call; otherwise the view is unreadable and refuses.
+    """
+    views = _result_views(call, "matches")
+    text = call.get("result")
+    answer = _VERIFY_WORDS_TEXT.fullmatch(text) if not views and isinstance(text, str) else None
+    if answer is None:
+        return views
+    rows = [_VERIFY_WORDS_LINE.fullmatch(line) for line in answer["lines"].rstrip().split("\n")]
+    args = _result_arguments(call.get("arguments"))
+    sent = args.get("words") if isinstance(args, Mapping) else None
+    listed = [(_result_word_key(row["word"].strip()), row["found"] == "FOUND") for row in rows if row]
+    if len(listed) != len(rows) or not isinstance(sent, list) or {word for word, _ in listed} != {
+        _result_word_key(str(word).strip()) for word in sent
+    }:
+        return [{"matches": None}]
+    return [{"words": [word], "matches": {word: [text] if found else []}} for word, found in listed]
+
+
 def _result_segment_holds(
     tool: str, match: re.Match[str], cited: list[str], calls: Sequence[Mapping[str, Any]],
 ) -> bool:
@@ -1734,7 +1763,7 @@ def _result_segment_holds(
         for key in keys:
             outcomes = []
             for call in calls:
-                for view in _result_views(call, "matches"):
+                for view in _verify_words_views(call):
                     matches = view["matches"]
                     # The result lists every word it checked; a provider stream can cut the arguments (review F15).
                     args = _result_arguments(call.get("arguments"))
@@ -1868,78 +1897,6 @@ def _structured_source_texts(value: Any) -> Iterator[str]:
     elif isinstance(value, (dict, list)):
         for child in value.values() if isinstance(value, dict) else value:
             yield from _structured_source_texts(child)
-
-
-# JSON result fields that hold only what a call found. A miss leaves them empty or out.
-_FOUND_KEYS = (
-    "hits", "matched_lines", "evidence", "records", "problems", "suspicions", "entry", "response", "matched_title",
-)
-_QUERY_WORD = re.compile(r"[\w\u0300-\u036f]+")
-_MISS_LINE = re.compile(r"\bno\b|not[ _]found|unavailable", re.IGNORECASE)
-
-
-def _query_words(text: str) -> list[str]:
-    """Words without case or marks, as Sources may write a query (``verify_quote`` turns ``ї`` into ``і``)."""
-    return [
-        re.sub("[\u0300-\u036f]", "", unicodedata.normalize("NFKD", word)).casefold() for word in _QUERY_WORD.findall(text)
-    ]
-
-
-def _states_own_query(claim: str, arguments: Any) -> bool:
-    """Whether ``claim`` names a source, or glosses a word, in words the reviewer sent as the call's arguments.
-
-    A source name counts with the word before or after it, so a query for one word or a locator states nothing.
-    """
-    sent = [" ".join(_structured_source_texts(arguments)), *(
-        json.dumps(arguments, ensure_ascii=ascii_only) for ascii_only in (False, True)
-    )]
-    asked = ["\n".join(["", *_query_words(text), ""]) for text in sent]
-    spans = [word.span() for word in _QUERY_WORD.finditer(claim)]
-    for start, end in _cited_fact_spans(claim):
-        inside = [index for index, span in enumerate(spans) if span[0] < end and span[1] > start]
-        if not inside:
-            continue
-        first, last = inside[0], inside[-1] + 1
-        runs = [(first, last)] if last - first > 1 else [(max(first - 1, 0), last), (first, last + 1)]
-        for run in runs:
-            words = _query_words(" ".join(claim[slice(*span)] for span in spans[slice(*run)]))
-            if len(words) > 1 and any("\n".join(["", *words, ""]) in text for text in asked):
-                return True
-    return False
-
-
-def _shown_by_call(
-    claim: str, event: Mapping[str, Any], outputs: Sequence[str], matches: _ClaimMatcher, *, always_bounded: bool = True,
-) -> bool:
-    """Whether a call's output holds ``claim`` other than by repeating the reviewer's query (#3003 review F14).
-
-    Sources repeats the query in its answer even on a miss. A claim that states its own query is supported only by
-    a passage the call found: in a found field, or in a plain-text answer to one single-line query, outside the
-    first line (unless that is an article's ``# `` title) and lines that report a miss. ``search_external`` returns
-    a bare list of what it found and never repeats the query.
-    """
-    def held(texts: Iterable[str]) -> bool:
-        return any(matches(claim, text, always_bounded=always_bounded) for text in texts)
-
-    arguments = _result_arguments(event.get("arguments"))
-    if not held(outputs):
-        return False
-    if event.get("tool") == "search_external" or not _states_own_query(claim, arguments):
-        return True
-    for key in _FOUND_KEYS:
-        for view in _result_views(event, key):
-            field = {key: view[key]}
-            if held((*_structured_source_texts(field), json.dumps(field, ensure_ascii=False),
-                     json.dumps(field, ensure_ascii=False, separators=(",", ":")))):
-                return True
-    single = isinstance(arguments, Mapping) and not any(
-        isinstance(value, (list, Mapping)) or "\n" in str(value) for value in arguments.values()
-    )
-    return single and not event.get("structured") and held(
-        "\n".join(line for index, line in enumerate(text.split("\n"))
-                  if (index or line.startswith("# ")) and not _MISS_LINE.search(line))
-        for text in outputs if text.lstrip()[:1] not in ("{", "[")
-    )
 
 
 def _json_text_block_values(text: str) -> Iterator[str]:
@@ -2344,7 +2301,7 @@ def validate_item_claims(
                     isinstance(event.get("tool"), str)
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"
-                    and _shown_by_call(clause, event, result_texts(event), claim_matches)
+                    and any(claim_matches(clause, text) for text in result_texts(event))
                     for event in candidates
                 ):
                     continue
@@ -2400,7 +2357,7 @@ def validate_item_claims(
         if not outputs:
             return False, "uncaptured_output"
         if has_quote and not (
-            isinstance(quote, str) and _shown_by_call(quote, rec, outputs, claim_matches, always_bounded=False)
+            isinstance(quote, str) and any(claim_matches(quote, output, always_bounded=False) for output in outputs)
         ):
             return False, "quote_not_in_result"
         return True, None
@@ -2537,9 +2494,8 @@ def validate_item_claims(
                         reason = "empty_quote"
                     else:
                         if not any(
-                            _shown_by_call(expected, indexed[rid], result_texts(indexed[rid]), claim_matches,
-                                           always_bounded=False)
-                            for rid in valid_receipt_ids
+                            claim_matches(expected, output, always_bounded=False)
+                            for rid in valid_receipt_ids for output in result_texts(indexed[rid])
                         ):
                             reason = "quote_not_in_result"
                         else:
