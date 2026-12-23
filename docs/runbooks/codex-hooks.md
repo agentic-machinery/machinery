@@ -347,6 +347,25 @@ exits 2 and tells the agent to create/`cd` into
   `git checkout -- <path>` and plain `git restore <path>` remain allowed.
   One-shot escape: `LEARN_UK_ALLOW_PRIMARY_GIT_WRITE=1`.
 
+### Programs named by a variable
+
+A real Bash parser (the pinned `machinery-shfmt` package) reads every Bash command that contains
+`$` or a backtick. The guard then treats a program held in a variable like this (#2506):
+
+| Command | Decision |
+| --- | --- |
+| `T=tee; $T AGENTS.md`: the value is known at that point | Judged as `tee AGENTS.md` |
+| `"$LU_PYTHON" -m tool docs`, `"$LEARN_UKRAINIAN_PYTHON" …`, not set by the command | Judged as that interpreter |
+| `$UNSET AGENTS.md`: unknown program, an operand names a primary path | Refused, `unresolved_program` |
+| `"$TOOL" --version`, `"$TOOL" "$FILE"`: no operand is known to name a primary path | Allowed |
+| Not valid Bash, and it may run a program named by a variable | Refused, `bash_syntax` |
+| Any command with `$` or a backtick while the parser is missing or broken | Refused, `parser_unavailable` |
+
+The refusal names the variable and the operand. To pass, set the variable to a literal value in the
+same command, write the program's name, or work in a dispatch worktree. On `parser_unavailable`,
+repair the installation (`uv sync` in a checkout, a new release on a host). A command without `$` or
+a backtick still runs.
+
 ### Quoted briefs and the merge guard
 
 Claude and Codex both check the shell command that prepares a brief. With a

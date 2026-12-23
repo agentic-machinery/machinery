@@ -103,6 +103,17 @@ directories and git pathspecs follow the same rule. Inherited variables that the
 command never assigns (other than ``HOME``, ``TMPDIR`` and ``LU_TASK_SCRATCH``) are
 unknown too.
 
+Programs named by a variable (issue #2506)
+------------------------------------------
+A command with ``$`` or a backtick is first read by a real Bash parser
+(``lu_machinery.guardrails.bash_ast``). Where every path to a command gives its program the same
+value, that value is written into the text (``T=tee; $T x`` is judged as ``tee x``), and so is a
+known ``bash -c "$S"`` script. ``$LU_PYTHON`` and ``$LEARN_UKRAINIAN_PYTHON`` have the hook's own
+value while the command does not set them. A program that stays unknown may be any writer, so it
+is BLOCKED as ``unresolved_program`` when one of its operands names a protected primary path.
+Without a working parser such a command is BLOCKED as ``parser_unavailable``. Text that is not
+valid Bash is BLOCKED as ``bash_syntax`` only when it may run a program named by a variable.
+
 ANSI-C quoting is refused, not decoded (#10633). This guard does not model how
 Bash expands ``$'...'`` escapes, so a Bash command holding an unquoted marker
 ``$'`` — raw, or after backslash-newline removal (Bash joins ``$\\<newline>'``
@@ -142,7 +153,9 @@ binaries that write without path arguments. Long-tail writers conservatively
 classify every path-like argument, including read-only inputs such as
 ``sort PRIMARY/file -o /tmp/out``. Unknown ``--name=value`` options are not
 assumed to name output paths; newly added output options need explicit table
-entries. ``zsh --emulate sh -c`` is not modeled. Targets supplied only through
+entries. ``zsh --emulate sh -c`` is not modeled. An unknown program is not checked for operands that are
+unknown from their start (``$TOOL "$FILE"``) or for paths inside a script operand
+(``$UNSET -c 'echo x > f'``), and it is not assumed to be ``source``. Targets supplied only through
 stdin or an external file list with unknown contents remain invisible: for
 example, ``find -files0-from /tmp/list -delete`` and
 ``cat /tmp/list | xargs -I{} sh -c 'echo x > {}'`` are allowed from a dispatch
@@ -175,6 +188,7 @@ import re
 import shlex
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -202,6 +216,11 @@ try:
     from lu_machinery.common import json_depth
 except Exception as exc:
     print(f"guard dependency unavailable: json_depth ({exc})", file=sys.stderr)
+    raise SystemExit(2) from exc
+try:
+    from lu_machinery.guardrails import bash_ast
+except Exception as exc:
+    print(f"guard dependency unavailable: bash_ast ({exc})", file=sys.stderr)
     raise SystemExit(2) from exc
 # Hook payloads carry free-form tool input; deeper JSON is refused, not parsed (json_depth).
 _PAYLOAD_MAX_DEPTH = 512
@@ -2947,6 +2966,169 @@ def bash_write_targets(
 
 
 # ---------------------------------------------------------------------------
+# programs named by a variable (issue #2506)
+# ---------------------------------------------------------------------------
+
+# Interpreters whose documented variables workers run; the hook's own shell passes them on.
+_INTERPRETER_VARIABLES = ("LU_PYTHON", "LEARN_UKRAINIAN_PYTHON")
+
+
+class _UnresolvedProgram(Exception):
+    """A program the guard cannot name gets an operand that names a primary path."""
+
+
+def _name_programs(
+    command: str,
+    cwd: str | None,
+    names_primary: Callable[[ShellWord, str | None], bool],
+    inherited: dict[str, str] | None = None,
+) -> str:
+    """``command`` with every variable program the syntax tree resolves written out.
+
+    The rest of the guard then judges ``T=tee; $T x`` as ``tee x``, and ``bash -c "$S"`` with the
+    script's known text. A program that stays unknown may be any writer, so the first one with an
+    operand in the primary raises ``_UnresolvedProgram``.
+    """
+    environment = None
+    if inherited is None:
+        environment = os.environ
+        names = (*_INHERITED_VARIABLES, *_INTERPRETER_VARIABLES)
+        inherited = {name: value for name in names if (value := os.environ.get(name))}
+        inherited = {name: value for name, value in inherited.items() if name == "HOME" or os.path.isabs(value)}
+        inherited["CDPATH"] = os.environ.get("CDPATH", "")
+    # A nested script may receive another value when this command does more with the name than ``$NAME``.
+    other_uses = re.sub(r"\$(\w+|\{\w+\})", " ", command)
+    passed_on = {name: value for name, value in inherited.items() if not re.search(rf"\b{name}\b", other_uses)}
+    source = command.encode()
+    edits: dict[tuple[int, int], list[str]] = {}
+    others: list[str] = []
+    for found in bash_ast.commands(command, cwd=cwd, inherited=inherited, environment=environment):
+        segment = [_shell_word(word, source) for word in found.words]
+        # ``for f in A B; do $T "$f"; done``: an operand names each of its values.
+        values = [_shell_word(replace(word, values=frozenset({v})), source) for word in found.words for v in word.values if len(word.values) > 1]
+        _judge_program([*segment, *values], found.cwd, names_primary)
+        for other in found.others:
+            # Bash runs ``$P tee x`` as ``tee x`` when P is empty: judge each other reading as one more command.
+            reading = [_shell_word(word, source) for word in other]
+            _judge_program([*reading, *values], found.cwd, names_primary)
+            words = [shlex.quote(word) if word.unresolved_at is None else word.raw for word in reading]
+            others.append(f"(cd {shlex.quote(found.cwd or cwd or '.')} && {' '.join(words)})" if words else ":")
+        first = found.words[0].start if found.words else 0
+        # Bash runs the word after an empty program: ``$E A=1`` starts a program named ``A=1``.
+        edits.update({span: ["command"] if span[0] < first else [] for span in found.empty})
+        index = _command_walk(segment).index
+        program_start = found.words[index].start if index < len(segment) else len(source)
+        script = _nested_script(segment[index:])
+        for word, text in zip(found.words, segment, strict=True):
+            if text.unresolved_at is not None or (word.start > program_start and text is not script):
+                continue
+            written = _name_programs(text, found.cwd, names_primary, passed_on) if text is script else str(text)
+            if written != text or not word.literal:
+                edits.setdefault((word.start, word.end), []).append(shlex.quote(written))
+    end = len(source)
+    for (start, stop), words in sorted(edits.items(), key=lambda edit: (-edit[0][1], edit[0][0])):
+        if stop <= end:  # else it lies inside a word already written out
+            source = source[:start] + " ".join(words).encode() + source[stop:]
+            end = start
+    return "\n\n".join([source.decode(), *others])
+
+
+def _shell_word(word: bash_ast.Word, source: bytes) -> ShellWord:
+    """A parsed word as the rest of this guard reads words; ``$?`` stands for the unknown part."""
+    raw = source[word.start : word.end].decode()
+    value = next(iter(word.values)) if len(word.values) == 1 else (None,)
+    if word.pattern and None not in value and (glob := bash_ast.pattern_start("".join(value))) is not None:
+        known = "".join(value)[:glob]
+        value = (known if "/" in known else "./", None)  # it names files beside the known part
+    if None not in value:
+        return ShellWord("".join(value), None, raw)
+    known, unknown = value[0] or "", value.index(None)
+    # Keep a known file name: ``"$VENV/bin/python"`` is python wherever it stands.
+    tail = value[-1] if unknown == len(value) - 2 and "/" in (value[-1] or "") else ""
+    return ShellWord(f"{known}$?{tail}", len(known), raw)
+
+
+def _nested_script(argv: list[ShellWord]) -> ShellWord | None:
+    """The known script text that ``bash -c`` or a one-word ``eval`` runs."""
+    name, script = Path(argv[0]).name if argv else "", None
+    if name in {"sh", "bash", "zsh", "dash"}:
+        script = _shell_command_script(argv[1:])
+    elif name == "eval" and len(argv) == 2:
+        script = argv[1]
+    return script if script is not None and script.unresolved_at is None else None
+
+
+def _may_hide_program(command: str) -> bool:
+    """Whether text the parser rejects may still run a program named by a variable.
+
+    The parser rejects broken arithmetic, which Bash reports only when it gets there, and
+    ``((a); b)``. This guard's own tokenizer splits such text too often, never too rarely.
+    """
+    try:
+        for segment in _expanded_segments(command):
+            index = _command_position(segment)[0]
+            if index < len(segment) and _DYNAMIC_NAME_RE.search(Path(segment[index]).name):
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _names_primary(operand: ShellWord, cwd: str, roots: list[Path], wc) -> bool:
+    """Whether an unknown program's operand names a protected path as far as its text is known.
+
+    ``--out=PATH``, ``of=PATH`` and ``-oPATH`` name ``PATH``. A plain word names a path when it holds a ``/``,
+    starts with ``.`` or is an existing file. An operand that is unknown from its start names none.
+    """
+    known = str(operand)[: operand.unresolved_at]
+    if match := re.match(r"(?:-[^/=]*|[A-Za-z_][A-Za-z0-9_-]*)=", known):
+        known = known[match.end() :]
+    elif known.startswith("--"):
+        return False
+    elif known.startswith("-"):
+        known = known[2:]  # ``-oPATH``; a bundle of flags names no existing file
+    if operand.unresolved_at is not None:
+        if "/" not in known:
+            return False
+        known = known[: known.rindex("/") + 1] + "__guard_probe__"
+    if not known or "://" in known:
+        return False
+    path = Path(cwd, known)
+    if not ("/" in known or known.startswith(".") or os.path.lexists(path)):
+        return False
+    resolved = Path(os.path.realpath(path))
+    return any(resolved.is_relative_to(root) and not _evaluate_write(resolved, wc, root).allowed for root in roots)
+
+
+def _judge_program(segment: list[ShellWord], cwd: str | None, names_primary: Callable) -> None:
+    """Refuse a segment whose own, ``xargs`` or ``find -exec`` program is unknown and names the primary."""
+    walk = _command_walk(segment)
+    index = walk.index
+    if walk.undecidable is not None:
+        # The wrapper check may still know this word, from an assignment before a sourced file.
+        index = next((i for i, word in enumerate(segment) if word.unresolved_at is not None), len(segment))
+    if index >= len(segment):
+        return  # no program, or one that the wrapper check refuses
+    program, operands = segment[index], segment[index + 1 :]
+    name = Path(program).name
+    if program.unresolved_at is not None and "$?" in name:
+        for operand in operands:
+            if names_primary(operand, cwd):
+                raise _UnresolvedProgram(program.raw, operand.raw)
+    templates = [_xargs_template(segment)]
+    if name == "find":
+        starts = _find_start_paths(operands)
+        for i, operand in enumerate(operands):
+            if operand in {"-exec", "-execdir", "-ok", "-okdir"}:
+                templates.append([new for word in operands[i + 1 :] for new in (starts if word == "{}" else [word])])
+    for template in templates:
+        if template:
+            _judge_program(template, cwd, names_primary)
+            if (script := _nested_script(template[_command_walk(template).index :])) is not None:
+                _name_programs(script, cwd, names_primary)
+
+
+# ---------------------------------------------------------------------------
 # git-mediated working-tree writes (issue #5396)
 # ---------------------------------------------------------------------------
 
@@ -3654,6 +3836,33 @@ def _block_wrapper_option(word: str) -> int:
     return 2
 
 
+def _block_unread_command(problem: Exception) -> int:
+    if isinstance(problem, bash_ast.ParserUnavailable):
+        reason = "parser_unavailable"
+        advice = (
+            "The Bash parser this guard needs (the machinery-shfmt package) is missing or broken in this "
+            "installation. A command without $ or a backtick still runs. Report this to claude-cto."
+        )
+    else:
+        reason = "bash_syntax"
+        advice = "Correct the quoting or the syntax. Write a subshell inside a subshell with a space: ( (a); b )."
+    sys.stderr.write(f"BLOCKED by guard-primary-checkout-write: cannot read the command [{reason}]: {problem}.\n\n{advice}\n")
+    return 2
+
+
+def _block_unresolved_program(program: str, operand: str) -> int:
+    sys.stderr.write(
+        f"BLOCKED by guard-primary-checkout-write: cannot resolve the program {program!r}, and its "
+        f"operand {operand!r} names a path in a protected primary checkout [unresolved_program].\n\n"
+        "The program may write that path. Set the variable to a literal value earlier in the same "
+        "command (T=/usr/bin/cat; $T FILE), write the program's name, or work on the file in a "
+        "dispatch worktree. $LU_PYTHON and $LEARN_UKRAINIAN_PYTHON are known while the command does "
+        "not set them.\n"
+        "Hook source: agents_extensions/shared/hooks/guard-primary-checkout-write.py\n"
+    )
+    return 2
+
+
 def _block_ansi_c_quoting() -> int:
     sys.stderr.write(
         "BLOCKED by guard-primary-checkout-write: Bash ANSI-C quoting ($'...') is refused "
@@ -3843,14 +4052,6 @@ def _main(payload: dict | None) -> int:
     # Git commands mutate outside shell redirections/write-tool payloads, so
     # retain their parsed intents for the primary-checkout containment pass.
     git_intents: list[dict[str, object]] = []
-    if is_shell_tool(tool_name) and command:
-        try:
-            git_intents = bash_git_write_intents(command, cwd=cwd)
-        except _AnsiCQuotingRefused:
-            return _block_ansi_c_quoting()
-        except Exception:
-            return _block_uncertain("undecidable_git_command")
-
     wc = _load_containment()
 
     if wc is None:
@@ -3860,6 +4061,25 @@ def _main(payload: dict | None) -> int:
         protected_roots = _protected_repo_roots(wc)
     except Exception:
         return _block_uncertain("product_root_unavailable")
+
+    judged = command
+    if is_shell_tool(tool_name) and ("$" in command or "`" in command):
+        try:
+            judged = _name_programs(command, cwd, lambda word, at: _names_primary(word, at or cwd, protected_roots, wc))
+        except _UnresolvedProgram as exc:
+            return _block_unresolved_program(*exc.args)
+        except bash_ast.ParserUnavailable as exc:
+            return _block_unread_command(exc)
+        except bash_ast.BashParseError as exc:
+            if _may_hide_program(command):
+                return _block_unread_command(exc)
+    if is_shell_tool(tool_name) and command:
+        try:
+            git_intents = bash_git_write_intents(judged, cwd=cwd)
+        except _AnsiCQuotingRefused:
+            return _block_ansi_c_quoting()
+        except Exception:
+            return _block_uncertain("undecidable_git_command")
 
     if is_shell_tool(tool_name) and any(
         words[i : i + 2] == ["-m", _SIBLING_GIT_MODULE] for i in range(len(words) - 1)
@@ -3878,7 +4098,7 @@ def _main(payload: dict | None) -> int:
                 if wc.is_protected_branch(cwd_root) and cwd_root not in parse_roots:
                     parse_roots.append(cwd_root)
             for root in parse_roots:
-                raw_targets.extend(bash_write_targets(command, cwd=cwd, main_root=root))
+                raw_targets.extend(bash_write_targets(judged, cwd=cwd, main_root=root))
         except ShellPreprocessLimit:
             return _block_uncertain("nested_shell_command")
         except _AnsiCQuotingRefused:
