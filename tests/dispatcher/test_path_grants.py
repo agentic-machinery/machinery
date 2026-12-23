@@ -2,7 +2,6 @@
 
 import concurrent.futures
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -218,9 +217,9 @@ def test_no_tracked_guard_or_protected_file_is_on_this_repository_list():
     root = Path(__file__).parents[2]
     rule = load_config("path_grants.yaml").data
     machinery = rule["repositories"]["machinery"]
-    guards = {line.split("::")[0] for line in (root / machinery["guard_list"]).read_text().split()}
-    tracked = subprocess.run(["git", "-C", str(root), "ls-files"], capture_output=True, text=True, check=True,
-                             timeout=30).stdout.split("\n")
+    # From Git: CI tests the installed wheel and removes the source package from the checkout.
+    guards = {line.split("::")[0] for line in run_git(root, "show", f"HEAD:{machinery['guard_list']}").split()}
+    tracked = run_git(root, "ls-files").split("\n")
     granted = set()
     for path in filter(None, tracked):
         try:
