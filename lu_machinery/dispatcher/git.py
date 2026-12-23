@@ -915,49 +915,53 @@ def push_gate_refusal(checkout: Path, gate: Mapping[str, str], commit: str | Non
     """Why a push from ``checkout`` would not run the hooks its repository requires, or ``None`` (#2883).
 
     ``gate`` maps each required hook to the SHA-256 of its file; an empty one requires none. ``commit`` and ``branch``
-    are the start of a worktree that does not exist yet. Its configuration can depend on its branch, and Git can
-    convert a tracked hook on checkout, so Git makes that worktree here, with no files but the hooks, for this check.
+    are the start of a worktree that does not exist yet. Its configuration can depend on its branch and its place, and
+    Git can convert a tracked hook on checkout. So Git answers from a private directory made like that worktree's own.
     """
     if not gate:
         return None
     if commit is None:
         return _hooks_refusal(checkout, gate)
     try:
-        common = _git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir", isolate=True)
-        # Inside the repository's own directory: the same filesystem, and never part of a checkout.
-        with tempfile.TemporaryDirectory(dir=common, prefix="push-gate-") as temp:
-            probe = Path(temp, "checkout")
-            try:
-                _git(checkout, "worktree", "add", "--no-checkout", "--detach", str(probe), commit, isolate=True)
-                if branch:  # the name alone: the branch itself is created with the real worktree
-                    _git(probe, "symbolic-ref", "HEAD", f"refs/heads/{branch}", isolate=True)
-                return _hooks_refusal(probe, gate, commit)
-            finally:
-                with suppress(OSError, subprocess.SubprocessError):
-                    _git(checkout, "worktree", "remove", "--force", str(probe), isolate=True)
+        def where(*args: str) -> Path:
+            return Path(_git(checkout, "rev-parse", "--path-format=absolute", *args, isolate=True))
+
+        common, own_config = where("--git-common-dir"), where("--git-path", "config.worktree")
+        (common / "worktrees").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=common / "worktrees", prefix="push-gate-") as temp:
+            private, top = Path(temp), Path(temp, "checkout")
+            (private / "locked").write_text("push gate check")  # against a concurrent ``git worktree prune``
+            # Without a ``gitdir`` file this is no registered worktree: Git lists none and holds no branch for it.
+            (private / "commondir").write_text(f"{common}\n")
+            (private / "HEAD").write_text(f"ref: refs/heads/{branch}\n" if branch else f"{commit}\n")
+            if own_config.is_file():  # ``git worktree add`` copies it too
+                shutil.copyfile(own_config, private / "config.worktree")
+            top.mkdir()
+            return _hooks_refusal(top, gate, commit, {"GIT_DIR": temp, "GIT_WORK_TREE": str(top)})
     except (OSError, ValueError, subprocess.SubprocessError):
         return "push_gate_unreadable: hooks path"
 
 
-def _hooks_refusal(checkout: Path, gate: Mapping[str, str], commit: str | None = None) -> str | None:
+def _hooks_refusal(checkout: Path, gate: Mapping[str, str], commit: str | None = None,
+                   env: dict[str, str] | None = None) -> str | None:
     """Compare the hook files Git would run in ``checkout`` with ``gate``; with ``commit``, write its hooks first."""
     try:
-        top = Path(_git(checkout, "rev-parse", "--show-toplevel", isolate=True))
+        top = Path(_git(checkout, "rev-parse", "--show-toplevel", isolate=True, env=env))
         try:
-            configured = _git(top, "config", "--type=path", "--get", "core.hooksPath", isolate=True)
+            configured = _git(top, "config", "--type=path", "--get", "core.hooksPath", isolate=True, env=env)
         except subprocess.CalledProcessError as exc:
             if exc.returncode != 1:  # 1: the key is not set, so all worktrees share the repository's own directory
                 raise
-            hooks = Path(_git(top, "rev-parse", "--git-common-dir", isolate=True), "hooks")
+            hooks = Path(_git(top, "rev-parse", "--git-common-dir", isolate=True, env=env), "hooks")
         else:
             if not configured:
                 return "push_gate_missing: hooks path"  # an empty value turns every hook off
             hooks = Path(configured)
             if commit is not None and not hooks.is_absolute():
-                _git(top, "-c", "core.hooksPath=/dev/null", "read-tree", commit, isolate=True)
+                _git(top, "-c", "core.hooksPath=/dev/null", "read-tree", commit, isolate=True, env=env)
                 for hook in gate:
                     with suppress(subprocess.CalledProcessError):  # not in the commit: the file is missing below
-                        _git(top, "checkout-index", "--", os.path.normpath(hooks / hook), isolate=True)
+                        _git(top, "checkout-index", "--", os.path.normpath(hooks / hook), isolate=True, env=env)
     except (OSError, ValueError, subprocess.SubprocessError):
         return "push_gate_unreadable: hooks path"
     for hook, expected in sorted(gate.items()):

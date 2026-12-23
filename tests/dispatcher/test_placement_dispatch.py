@@ -1256,7 +1256,10 @@ def test_a_write_is_judged_by_its_own_repositorys_gate(world, local_origin, serv
     (None, ".git/hooks", None), (".githooks", "commit", None), ("ABSOLUTE", ".githooks", None),
     (".githooks", ".githooks", "push_gate_missing: pre-push"), (".git/hooks", ".git/hooks", "push_gate_missing: pre-push"),
     ("./.git/hooks", ".git/hooks", "push_gate_missing: pre-push"), ("", ".git/hooks", "push_gate_missing: hooks path"),
-    ("ON BRANCH", ".git/hooks", "push_gate_missing: pre-push"), ("CONVERTED", "commit", "push_gate_differs: pre-push"),
+    ("onbranch:topic", ".git/hooks", "push_gate_missing: pre-push"),
+    ("gitdir:**/.git/worktrees/**", ".git/hooks", "push_gate_missing: pre-push"),
+    ("gitdir:**/.git", ".git/hooks", None), ("worktree", ".git/hooks", "push_gate_missing: pre-push"),
+    ("CONVERTED", "commit", "push_gate_differs: pre-push"),
 ])
 def test_the_push_gate_check_agrees_with_what_git_runs(world, tmp_path, hooks_path, installed, reason):
     """Defect class: the check looks at a hook that a push from the new worktree does not run, or blocks a repository
@@ -1273,15 +1276,18 @@ def test_the_push_gate_check_agrees_with_what_git_runs(world, tmp_path, hooks_pa
         run_git(repo, "add", ".githooks")
         run_git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qnm", "Add hook")
         install_hook(directory, b"changed after the commit")
-    if hooks_path == "ON BRANCH":  # the primary checkout is on another branch and runs the hook
-        (tmp_path / "topic").write_text("[core]\n\thooksPath = /dev/null\n")
-        run_git(repo, "config", "includeIf.onbranch:topic.path", str(tmp_path / "topic"))
+    if hooks_path and ":" in hooks_path:  # a condition that differs between the primary checkout and the worktree
+        (tmp_path / "off").write_text("[core]\n\thooksPath = /dev/null\n")
+        run_git(repo, "config", f"includeIf.{hooks_path}.path", str(tmp_path / "off"))
+    elif hooks_path == "worktree":  # a value of the primary checkout alone, which Git copies to a new worktree
+        run_git(repo, "config", "extensions.worktreeConfig", "true")
+        run_git(repo, "config", "--worktree", "core.hooksPath", "/dev/null")
     elif hooks_path is not None:
         run_git(repo, "config", "core.hooksPath", {"ABSOLUTE": str(directory), "CONVERTED": ".githooks"}.get(hooks_path, hooks_path))
     start = run_git(repo, "rev-parse", "HEAD").strip()
 
     def traces():  # nothing of the check's own worktree may stay behind
-        return run_git(repo, "worktree", "list"), run_git(repo, "for-each-ref"), list((repo / ".git").glob("push-gate-*"))
+        return run_git(repo, "worktree", "list"), run_git(repo, "for-each-ref"), list((repo / ".git").glob("worktrees/*"))
 
     before = traces()
     assert git.push_gate_refusal(repo, gate, start, "topic") == reason
