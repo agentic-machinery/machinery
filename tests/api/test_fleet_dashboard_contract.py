@@ -102,12 +102,12 @@ def _cells(html: str) -> dict[str, list[tuple[str, str]]]:
 
 
 def test_external_coordinators_show_contact_silence_and_waiting_messages() -> None:
-    """Defect class: a silent coordinator looks connected, or one without mail is called silent on acknowledgements alone."""
+    """Defect class: a silent coordinator looks connected, or one whose silence is unknown is called silent."""
     def row(seat: str, at: str | None, source: str | None, silent: bool | None, queued: int | None = 0) -> dict:
         return {"seat": seat, "kind": "external", "queued": queued, "last_activity_at": at, "last_activity_source": source, "silent": silent}
 
     payload = {
-        "driver_roster": "available", "external_roster": "available", "external_silence_hours": 24, "contact_log": "available",
+        "driver_roster": "available", "external_roster": "available", "external_silence_hours": 24,
         "seats": [row("heard", "2026-12-23T10:00:00Z", "contact", False, 2), row("silent", "2026-12-01T10:00:00Z", "ack", True),
                   row("never", None, None, True), row("unread", None, None, None, None), {"seat": "own", "kind": "driver"}]}
     html = _render_outside(payload)
@@ -116,8 +116,6 @@ def test_external_coordinators_show_contact_silence_and_waiting_messages() -> No
     assert cells["heard"][2][0] == "2" and "warn" in cells["unread"][2][1]
     assert "acknowledged" in cells["silent"][1][0] and "acknowledged" not in cells["heard"][1][0]
     assert "unavailable" in html  # the cloud half; it does not hide this one
-    cells = _cells(_render_outside({**payload, "contact_log": "unavailable"}))
-    assert {name: state[1] for name, (state, *_) in cells.items()} == {"heard": "ok", "silent": "warn", "never": "warn", "unread": "warn"}
     cloud = {"availability": "available", "unreadable": 0, "sessions": [{
         "repository": "owner/repo", "commit": "a" * 9, "shard": 1, "shards": 1, "started_at": "2026-12-23T10:00:00Z",
         "state": "running", "result": None, "counts": {}}]}

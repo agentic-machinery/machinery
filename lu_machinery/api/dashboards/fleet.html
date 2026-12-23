@@ -521,21 +521,19 @@ function cloudResultCell(row) {
 }
 
 // Without the gateway's contact time the last acknowledged message is all we know, and the row says so.
-// It cannot show silence then: a coordinator without mail has nothing to acknowledge.
-function contactCells(row, hours, logged) {
+function contactCells(row, hours) {
   const at = typeof row.last_activity_at === "string" ? row.last_activity_at : null;
   const acked = row.last_activity_source === "ack";
   const last = at ? text(`${relative(at)}${acked ? " · last acknowledged message" : ""}`) : text("No contact recorded", "warn");
-  if (typeof row.silent !== "boolean") return [last, text("?", "warn")];
+  if (typeof row.silent !== "boolean") return [last, text("Unknown", "warn")];
   if (!row.silent) return [last, text(`Heard in the last ${hours} h`, "ok")];
-  if (!logged) return [last, text(`Unknown: no message acknowledged in the last ${hours} h`, "warn")];
   return [last, text(at ? `Silent for more than ${hours} h` : "Never heard", "bad")];
 }
 
 function renderCoordinators(payload) {
   if (!rosterReady(payload)) return notice("Coordinator list unavailable", "outside", "Outside our servers");
   const rows = payload.seats.filter(row => row?.kind === "external").map(row => {
-    const [last, state] = contactCells(row, payload.external_silence_hours, payload.contact_log === "available");
+    const [last, state] = contactCells(row, payload.external_silence_hours);
     return [text(row.seat), state, last, queuedCell(row)];
   });
   return "<h3>External coordinators</h3>" + (rows.length

@@ -653,7 +653,7 @@ def _fleet_panel(payload: dict[str, Any], *, unavailable: bool) -> JSONResponse:
 
 
 def _external_contacts(ctx: MonitorContext) -> dict[str, datetime] | None:
-    """The last contact of each external coordinator, as the message gateway writes it, or ``None`` without its file."""
+    """The last contact of each external coordinator, as the message gateway writes it, or ``None`` without a sound file."""
     try:
         text = (_plane_root(ctx) / "external-contacts.json").read_text(encoding="utf-8")
         data = json_depth.loads(text, max_depth=5)
@@ -662,7 +662,7 @@ def _external_contacts(ctx: MonitorContext) -> dict[str, datetime] | None:
         contacts = {name: _panel_datetime(value) for name, value in data["contacts"].items()}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, PlaneRootAnchorError):
         return None
-    return {name: at for name, at in contacts.items() if at is not None}
+    return None if None in contacts.values() else contacts
 
 
 def _cloud_sessions(now: datetime) -> dict[str, Any]:
@@ -754,10 +754,10 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
             "lease_reason": lease_reason,
         })
         if seat.kind == "external":
-            # Without the plane an unknown last contact is no silence.
-            known = last_activity_at is not None or availability == "available"
-            silent = last_activity_at is None or now - last_activity_at > timedelta(hours=EXTERNAL_SILENCE_HOURS)
-            items[-1]["silent"] = silent if known else None
+            # Acknowledgements alone never show silence: a coordinator without mail has nothing to acknowledge.
+            heard = last_activity_at is not None and now - last_activity_at <= timedelta(hours=EXTERNAL_SILENCE_HOURS)
+            known = heard or (contacts is not None and (last_activity_at is not None or availability == "available"))
+            items[-1]["silent"] = not heard if known else None
     return _fleet_panel(
         {
             "read_only": True,
@@ -766,7 +766,6 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
             "external_roster": external_roster,
             "lease_availability": lease_availability,
             "seats": items,
-            "contact_log": "unavailable" if contacts is None else "available",
             "external_silence_hours": EXTERNAL_SILENCE_HOURS,
             "cloud_sessions": _cloud_sessions(now),
             "total": len(items) if availability == "available" and roster_available else None,
