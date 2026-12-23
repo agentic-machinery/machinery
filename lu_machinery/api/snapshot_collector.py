@@ -430,6 +430,7 @@ class _AnalyticsBatch:
     keys: tuple[str, ...]
     proof: VisibilityProof | None
     readings: telemetry_router.MonitorReadings | None
+    tasks: dict[Path, Any] | None = None  # the parent's last inventory; the child stats it and parses only changes
 
     def check(self, reader: SnapshotStoreReader) -> None:
         for key in self.keys:
@@ -517,6 +518,7 @@ def _analytics_child(output: Connection) -> None:
     with output:
         batch: _AnalyticsBatch = output.recv()
         index = CollectorTaskIndex(batch.roots["batch_state_dir"] / "tasks", _project_task)
+        index._previous = batch.tasks or {}
         try:
             with CollectorTaskBatch(index).use():
                 asyncio.run(_render_analytics(batch, output))
@@ -1397,7 +1399,10 @@ class SnapshotCollector:
                     readings = await asyncio.wait_for(
                         asyncio.to_thread(telemetry_router.monitor_readings, self.ctx, public), 15.0,
                     )
-            batch = _AnalyticsBatch(roots, self.ctx.root, self.db_path, tuple(pending), proof, readings)
+            # Only the trusted process report reads the task store; private records never reach a public child.
+            tasks = None if public or not any(k.startswith("telemetry:process-report:") for k in pending) else (
+                self._task_index._previous)
+            batch = _AnalyticsBatch(roots, self.ctx.root, self.db_path, tuple(pending), proof, readings, tasks)
             async with _analytics_pipe(batch) as incoming:
                 while True:
                     key, observed, value = await asyncio.to_thread(incoming.recv)
