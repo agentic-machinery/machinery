@@ -171,9 +171,9 @@ class Hands(placement.InProcessHands):
             **self.capabilities,
         }
 
-    def can_run(self, origin_url, head, mode, push_gate=None):
+    def can_run(self, origin_url, head, mode, push_gate=None, branch=None):
         self.asked.append((origin_url, head, mode))
-        self.push_gate = push_gate
+        self.push_gate, self.branch = push_gate, branch
         if isinstance(self.cannot_run, Exception):
             raise self.cannot_run
         return self.cannot_run
@@ -1219,7 +1219,9 @@ def test_a_write_skips_a_peer_without_the_push_gate(world, local_origin):
     declare_push_gate(world, {"machinery": GATE})
     write = ("--mode", "workspace-write", "--base", "origin/main", "--dry-run")
     code, output = world.dispatch(*write)  # main has no gate either, and is not asked
-    assert code == 0 and json.loads(output.out)["server"] == PEER and world.hands.push_gate == GATE, output.err
+    plan = json.loads(output.out)
+    assert code == 0 and plan["server"] == PEER and world.hands.push_gate == GATE, output.err
+    assert world.hands.branch == f"codex/{TASK}"
     world.hands.cannot_run = missing = "push_gate_missing: pre-push"
     code, output = world.dispatch(*write, "--server", PEER)
     assert code == 2 and f"placement_server_ineligible: {PEER}: {missing}" in output.err
@@ -1234,34 +1236,63 @@ def test_a_write_skips_a_peer_without_the_push_gate(world, local_origin):
     assert code == 0 and json.loads(output.out)["server"] == PEER and world.hands.push_gate is None, output.err
 
 
+@pytest.mark.parametrize("server", ["main", PEER])
+def test_a_write_is_judged_by_its_own_repositorys_gate(world, local_origin, server):
+    """Defect class: a repository is held to the gate that the settings declare for another one (#2883)."""
+    other = {"pre-push": "0" * 64}
+    declare_push_gate(world, {"machinery": GATE, "other": other})
+    install_hook(world.repo / ".git/hooks")
+    write = ("--mode", "workspace-write", "--base", "origin/main", "--server", server, "--dry-run")
+    assert world.dispatch(*write)[0] == 0
+    world.metadata["key"] = "other"
+    code, output = world.dispatch(*write)
+    if server == PEER:
+        assert code == 0 and world.hands.push_gate == other, output.err
+    else:
+        assert code == 2 and "push_gate_differs: pre-push" in output.err
+
+
 @pytest.mark.parametrize(("hooks_path", "installed", "reason"), [
     (None, ".git/hooks", None), (".githooks", "commit", None), ("ABSOLUTE", ".githooks", None),
     (".githooks", ".githooks", "push_gate_missing: pre-push"), (".git/hooks", ".git/hooks", "push_gate_missing: pre-push"),
     ("./.git/hooks", ".git/hooks", "push_gate_missing: pre-push"), ("", ".git/hooks", "push_gate_missing: hooks path"),
+    ("ON BRANCH", ".git/hooks", "push_gate_missing: pre-push"), ("CONVERTED", "commit", "push_gate_differs: pre-push"),
 ])
 def test_the_push_gate_check_agrees_with_what_git_runs(world, tmp_path, hooks_path, installed, reason):
     """Defect class: the check looks at a hook that a push from the new worktree does not run, or blocks a repository
     whose correct gate is not the usual one (#2883). A real push from a real worktree decides."""
     repo, tracked = world.repo, installed == "commit"
-    body = f"#!/bin/sh\ntouch {tmp_path}/ran\n".encode()
+    body = f"#!/bin/sh\n# $Id$\ntouch {tmp_path}/ran\n".encode()
     gate = {"pre-push": store.digest(body)}
     directory = repo / (".githooks" if tracked else installed)
     install_hook(directory, body)
     if tracked:
+        if hooks_path == "CONVERTED":  # the checkout's file is not the committed one
+            (repo / ".gitattributes").write_text("pre-push ident\n")
+            run_git(repo, "add", ".gitattributes")
         run_git(repo, "add", ".githooks")
         run_git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qnm", "Add hook")
         install_hook(directory, b"changed after the commit")
-    if hooks_path is not None:
-        run_git(repo, "config", "core.hooksPath", str(directory) if hooks_path == "ABSOLUTE" else hooks_path)
+    if hooks_path == "ON BRANCH":  # the primary checkout is on another branch and runs the hook
+        (tmp_path / "topic").write_text("[core]\n\thooksPath = /dev/null\n")
+        run_git(repo, "config", "includeIf.onbranch:topic.path", str(tmp_path / "topic"))
+    elif hooks_path is not None:
+        run_git(repo, "config", "core.hooksPath", {"ABSOLUTE": str(directory), "CONVERTED": ".githooks"}.get(hooks_path, hooks_path))
     start = run_git(repo, "rev-parse", "HEAD").strip()
-    assert git.push_gate_refusal(repo, gate, start) == reason
+
+    def traces():  # nothing of the check's own worktree may stay behind
+        return run_git(repo, "worktree", "list"), run_git(repo, "for-each-ref"), list((repo / ".git").glob("push-gate-*"))
+
+    before = traces()
+    assert git.push_gate_refusal(repo, gate, start, "topic") == reason
+    assert traces() == before
 
     worktree, remote = tmp_path / "worktree", tmp_path / "remote.git"
     run_git(tmp_path, "init", "-q", "--bare", str(remote))
-    run_git(repo, "worktree", "add", "-q", "--detach", str(worktree), start)
+    run_git(repo, "worktree", "add", "-q", "-b", "topic", str(worktree), start)
     subprocess.run([git.GIT_BINARY, "-C", str(worktree), "push", "-q", str(remote), "HEAD:refs/heads/x"], check=True)
-    assert (tmp_path / "ran").exists() is (reason is None)
-    assert (git.push_gate_refusal(worktree, gate) is None) is (reason is None)  # the same answer for that worktree
+    assert (tmp_path / "ran").exists() is (reason is None or "differs" in reason)
+    assert (git.push_gate_refusal(worktree, gate) or "").partition(":")[0] == (reason or "").partition(":")[0]
 
 
 def test_a_repository_that_declares_no_hook_starts_without_one(world):

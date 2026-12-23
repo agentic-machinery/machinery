@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -909,52 +910,69 @@ def refresh_worktree(registry: Path, path: Path, pr: int | None = None) -> bool:
 REFRESH_LOCK_WAIT = 10.0  # seconds; a refresh never stalls a commit or settlement behind a held registry lock
 
 
-def push_gate_refusal(checkout: Path, gate: Mapping[str, str], commit: str | None = None) -> str | None:
+def push_gate_refusal(checkout: Path, gate: Mapping[str, str], commit: str | None = None,
+                      branch: str | None = None) -> str | None:
     """Why a push from ``checkout`` would not run the hooks its repository requires, or ``None`` (#2883).
 
-    ``gate`` maps each required hook to the SHA-256 of its file; an empty one requires none. The file is the one Git
-    itself would run there. ``commit`` is the start of a worktree that does not exist yet. Git resolves a relative
-    ``core.hooksPath`` against that worktree, so its hooks are read from this commit, not from ``checkout``'s files.
+    ``gate`` maps each required hook to the SHA-256 of its file; an empty one requires none. ``commit`` and ``branch``
+    are the start of a worktree that does not exist yet. Its configuration can depend on its branch, and Git can
+    convert a tracked hook on checkout, so Git makes that worktree here, with no files but the hooks, for this check.
     """
-    def read(directory: Path, *args: str, strip: bool = True) -> str:
-        return _git(directory, "--no-replace-objects", *args, isolate=True, strip=strip)
-
     if not gate:
         return None
+    if commit is None:
+        return _hooks_refusal(checkout, gate)
     try:
-        top = Path(read(checkout, "rev-parse", "--show-toplevel"))
+        common = _git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir", isolate=True)
+        # Inside the repository's own directory: the same filesystem, and never part of a checkout.
+        with tempfile.TemporaryDirectory(dir=common, prefix="push-gate-") as temp:
+            probe = Path(temp, "checkout")
+            try:
+                _git(checkout, "worktree", "add", "--no-checkout", "--detach", str(probe), commit, isolate=True)
+                if branch:  # the name alone: the branch itself is created with the real worktree
+                    _git(probe, "symbolic-ref", "HEAD", f"refs/heads/{branch}", isolate=True)
+                return _hooks_refusal(probe, gate, commit)
+            finally:
+                with suppress(OSError, subprocess.SubprocessError):
+                    _git(checkout, "worktree", "remove", "--force", str(probe), isolate=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "push_gate_unreadable: hooks path"
+
+
+def _hooks_refusal(checkout: Path, gate: Mapping[str, str], commit: str | None = None) -> str | None:
+    """Compare the hook files Git would run in ``checkout`` with ``gate``; with ``commit``, write its hooks first."""
+    try:
+        top = Path(_git(checkout, "rev-parse", "--show-toplevel", isolate=True))
         try:
-            configured = read(top, "config", "--type=path", "--get", "core.hooksPath")
-            if not configured:
-                return "push_gate_missing: hooks path"  # an empty value turns every hook off
-            hooks, tracked = Path(configured), commit is not None and not Path(configured).is_absolute()
+            configured = _git(top, "config", "--type=path", "--get", "core.hooksPath", isolate=True)
         except subprocess.CalledProcessError as exc:
             if exc.returncode != 1:  # 1: the key is not set, so all worktrees share the repository's own directory
                 raise
-            hooks, tracked = Path(read(top, "rev-parse", "--git-common-dir"), "hooks"), False
+            hooks = Path(_git(top, "rev-parse", "--git-common-dir", isolate=True), "hooks")
+        else:
+            if not configured:
+                return "push_gate_missing: hooks path"  # an empty value turns every hook off
+            hooks = Path(configured)
+            if commit is not None and not hooks.is_absolute():
+                _git(top, "-c", "core.hooksPath=/dev/null", "read-tree", commit, isolate=True)
+                for hook in gate:
+                    with suppress(subprocess.CalledProcessError):  # not in the commit: the file is missing below
+                        _git(top, "checkout-index", "--", os.path.normpath(hooks / hook), isolate=True)
     except (OSError, ValueError, subprocess.SubprocessError):
         return "push_gate_unreadable: hooks path"
     for hook, expected in sorted(gate.items()):
+        path = top / hooks / hook
         try:
-            if tracked:
-                entry = read(top, "ls-tree", "--full-tree", str(commit), "--", os.path.normpath(hooks / hook)).split()
-                if not entry:
-                    return f"push_gate_missing: {hook}"
-                executable = entry[0] == "100755"
-                content = read(top, "cat-file", "blob", entry[2], strip=False).encode()
-            else:
-                path = top / hooks / hook
-                if not stat.S_ISREG(path.stat().st_mode):
-                    return f"push_gate_unreadable: {hook}"
-                executable, content = os.access(path, os.X_OK), path.read_bytes()
-        except FileNotFoundError:
+            if not stat.S_ISREG(path.stat().st_mode):
+                return f"push_gate_unreadable: {hook}"
+            if not os.access(path, os.X_OK):
+                return f"push_gate_not_executable: {hook}"
+            if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                return f"push_gate_differs: {hook}"
+        except (FileNotFoundError, NotADirectoryError):
             return f"push_gate_missing: {hook}"
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except OSError:
             return f"push_gate_unreadable: {hook}"
-        if not executable:
-            return f"push_gate_not_executable: {hook}"
-        if hashlib.sha256(content).hexdigest() != expected:
-            return f"push_gate_differs: {hook}"
     return None
 
 

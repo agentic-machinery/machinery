@@ -303,11 +303,19 @@ def _is_launch(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_LAUNCH
 
 
+def _is_branch(value: object) -> bool:
+    return (isinstance(value, str) and bool(_BRANCH.fullmatch(value)) and len(value) <= 200
+            and ".." not in value and not value.endswith((".lock", ".")))
+
+
+def _is_optional_branch(value: object) -> bool:
+    return value is None or _is_branch(value)
+
+
 def _is_spec(value: object) -> bool:
     return (isinstance(value, dict) and set(value) == {"branch", "origin_url", "head", "base"}
             and all(isinstance(item, str) for item in value.values())
-            and bool(_BRANCH.fullmatch(value["branch"])) and len(value["branch"]) <= 200
-            and ".." not in value["branch"] and not value["branch"].endswith((".lock", "."))
+            and _is_branch(value["branch"])
             and bool(_URL.fullmatch(value["origin_url"]))
             and bool(_COMMIT.fullmatch(value["head"])) and bool(_COMMIT.fullmatch(value["base"])))
 
@@ -322,11 +330,11 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "launch_digest": _matches(placement_base._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
     "origin_url": _matches(_URL), "head": _matches(_COMMIT),
-    "mode": _is_mode, "push_gate": _is_push_gate,
+    "mode": _is_mode, "push_gate": _is_push_gate, "branch": _is_optional_branch,
 }
 SCHEMA: dict[str, frozenset[str]] = {
     "hello": frozenset(),
-    "can_run": frozenset({"origin_url", "head", "mode", "push_gate"}),
+    "can_run": frozenset({"origin_url", "head", "mode", "push_gate", "branch"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
     "start": frozenset({"h", "n", "launch_digest"}),
@@ -522,7 +530,7 @@ class Host:
             return None
 
     def can_run(self, origin_url: str, head: str, mode: str,
-                push_gate: Mapping[str, str] | None = None) -> dict[str, Any]:
+                push_gate: Mapping[str, str] | None = None, branch: str | None = None) -> dict[str, Any]:
         """Whether a worker here could prepare commit ``head`` of ``origin_url``: ``reason`` is ``None`` or the
         refusal ``exec`` would end with (#3162).
 
@@ -539,7 +547,8 @@ class Host:
             done = self._systemd(
                 "systemd-run", "--collect", "--quiet", "--wait", "--pipe", f"--property=RuntimeMaxSec={limit}",
                 "--", python, "-I", "-m", _UNIT_SELF, "--settings", str(self.settings_path), "can_run",
-                stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode, "push_gate": push_gate}))
+                stdin=json.dumps({"origin_url": origin_url, "head": head, "mode": mode, "push_gate": push_gate,
+                                  "branch": branch}))
         except NoAnswer:  # systemd took longer to stop the unit than this call may wait
             return {"reason": "can_run_timeout"}
         try:
@@ -879,9 +888,9 @@ class Host:
     # -- inside the unit
 
     def check_can_run(self, origin_url: str, head: str, mode: str,
-                      push_gate: Mapping[str, str] | None = None) -> str | None:
+                      push_gate: Mapping[str, str] | None = None, branch: str | None = None) -> str | None:
         """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``, and
-        look for the push gate a write needs in the clone its checkout will share hooks with (#2883)."""
+        look for the push gate a write needs in a checkout of ``branch`` like the one ``prepare`` makes (#2883)."""
         from lu_machinery.dispatcher import agy_sandbox, git, site_deps
 
         # The downloads share this time. What is left of the unit's limit is for the local checks between them.
@@ -891,7 +900,7 @@ class Host:
             result = _fetch_commits(primary, origin_url, [head], min(timeout, deadline - time.monotonic()))
             if result != "fetched":
                 return result
-        if push_gate is not None and (refusal := git.push_gate_refusal(primary, push_gate, head)):
+        if push_gate is not None and (refusal := git.push_gate_refusal(primary, push_gate, head, branch)):
             return refusal
         probes = self.root / "probes"
         probes.mkdir(mode=0o700, exist_ok=True)
@@ -1562,7 +1571,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         if verb == "hello":
             header = host.hello()
         elif verb == "can_run":
-            header = host.can_run(request["origin_url"], request["head"], request["mode"], request["push_gate"])
+            header = host.can_run(request["origin_url"], request["head"], request["mode"], request["push_gate"],
+                                  request["branch"])
         elif verb == "prepare":
             header = host.prepare(request["h"], request["task_id"], request["nonce"], request["spec"])
         elif verb == "put":
