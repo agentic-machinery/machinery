@@ -197,11 +197,9 @@ def _write_header(result: Result, facts: dict[str, list[str]]) -> None:
             kept.append(line[:match.start(2)] + value + line[len(line.rstrip("\r\n")):])
         else:
             kept.append(line)
-    prompt = "".join(kept)
     missing = [f"{name}: {value}\n" for name, values in facts.items() for value in values if (name, value) not in stated]
-    if missing:
-        prompt = "".join(missing) + ("" if _HEADER.match(prompt) else "\n") + prompt
-    result.prompt = prompt
+    # The blank line keeps an indented example at the start of the brief a quote instead of a paragraph continuation.
+    result.prompt = "".join([*missing, "\n", *kept] if missing else kept)
 
 
 def _review_words(result: Result, args: Namespace) -> None:
@@ -365,7 +363,8 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
             result.refuse("brief_path_missing", f"{path} absent at start, so it cannot be deleted")
         elif path not in modes and path not in new:
             new.add(path)
-            result.header_changes.append(f"added New path: {path} (absent at the start commit; check its spelling)")
+            if result.structured_write:
+                result.header_changes.append(f"added New path: {path} (absent at the start commit; check its spelling)")
         elif path in modes:
             new.discard(path)
     if result.structured_write:

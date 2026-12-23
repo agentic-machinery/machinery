@@ -176,13 +176,27 @@ def test_x_agent_or_task_id_drift_cannot_misattribute_commits(tmp_path, line):
     assert bool(result.header_changes) is ("wrong" in line or "other" in line or line == "X-Agent: adm-worker")
 
 
-def test_quoted_header_example_is_left_as_written(tmp_path):
-    """Defect: correcting the header rewrites an example the brief quotes, or takes it for the header."""
-    quoted = "```text\nX-Agent: codex/other\nTask-ID: other\n```\n> X-Agent: codex/quoted\n"
-    _, result = inspect(tmp_path, f"Full-send.\n\n{quoted}", "--owned-path", SOURCE)
-    assert result.refusals == [] and result.header_changes == []
-    assert quoted in result.prompt
-    assert result.prompt.startswith("X-Agent: codex/adm-worker\nTask-ID: adm-worker\n\nFull-send.")
+@pytest.mark.parametrize("quoted", [
+    "```text\nX-Agent: codex/other\nNew path: MANIFEST.in\n```\n", "> X-Agent: codex/other\n> New path: MANIFEST.in\n",
+    "    X-Agent: codex/other\n    New path: MANIFEST.in\n", "\tX-Agent: codex/other\n",
+])
+@pytest.mark.parametrize("brief", ["Full-send.\n\n{}", "{}\nFull-send."])
+def test_quoted_header_example_is_left_as_written(tree, brief, quoted):
+    """Defect: writing the header rewrites an example the brief quotes, or turns it into a second, wrong header."""
+    text = brief.format(quoted)
+    report = scoped(tree, text, SOURCE, "added.py")
+    assert report.refusals == [] and len(report.header_changes) == 1
+    assert report.prompt.partition("\n- ")[0].endswith(text.rstrip("\n") + "\n")
+    visible = brief_gate._without_code_fences(report.prompt, keep_unclosed=False)
+    assert {(key, value) for key, value in brief_gate._HEADER.findall(visible)} == {
+        ("X-Agent", "codex/adm-worker"), ("Task-ID", "adm-worker"), ("New path", "added.py")}
+
+
+def test_a_brief_sent_without_a_header_reports_no_header_change(tree):
+    """Defect: a freeform short-rules start says it added a line that its prompt does not have."""
+    args, report = inspect(tree[0], "Create the reader.", "--owned-path", "added.py", "--rules", "short")
+    brief_gate.check_scope(report, args, *tree)
+    assert report.refusals == [] and report.header_changes == [] and "New path" not in report.prompt
 
 
 def test_structured_write_without_delivery_or_scope_and_an_unsafe_prompt_refuse_together(tmp_path):
@@ -529,22 +543,22 @@ def test_job_shadow_cannot_turn_a_capacity_refusal_into_a_launch(admission_dispa
 
 
 @pytest.mark.usefixtures("fixed_pool")
-def test_a_start_that_states_each_fact_once_is_admitted_with_the_header_it_needs(admission_dispatch, tree, capsys):
+def test_a_start_that_states_each_fact_once_is_admitted_with_the_header_it_needs(admission_dispatch, monkeypatch, capsys):
     """Defect: dispatch refuses a start whose brief leaves the header out or copied it from another task, or the
     advisory binding hashes a different prompt from the one the dispatch sends."""
     brief = "Card: example/project#42\nX-Agent: codex/another-task\nFull-send. Add the example.\n"
     flags = ("--prompt", brief, "--owned-path", "docs/added.md")
-    bindings = []
-    for text in (brief, brief.replace("codex/another-task", "codex/adm-worker")):
-        assert admission_dispatch.dispatch("--prompt", text, *flags[2:], "--print-advisory-binding") == 0
-        bindings.append(capsys.readouterr().out)
-    assert bindings[0] != bindings[1]  # the binding also covers the submitted --prompt argument
+    bound, binding = [], checks.advisory_binding
+    monkeypatch.setattr(checks, "advisory_binding", lambda args, prompt: bound.append(prompt) or binding(args, prompt))
+    assert admission_dispatch.dispatch(*flags, "--print-advisory-binding") == 0
+    capsys.readouterr()
     assert admission_dispatch.dispatch(*flags, "--dry-run") == 0
     changes = json.loads(capsys.readouterr().out)["brief_gate"]["header_changes"]
     assert admission_dispatch.dispatch(*flags) == 0
     error = capsys.readouterr().err
     assert len(changes) == 2 and all(f"dispatcher: brief header: {change}" in error for change in changes)
     record, = admission_dispatch.spawned
+    assert Path(record["prompt_file"]).read_bytes() == bound[0]
     header = brief_gate._HEADER.findall(Path(record["prompt_file"]).read_text())
     assert header == [("New path", "docs/added.md"), ("Task-ID", "adm-worker"), ("Card", "example/project#42"),
                       ("X-Agent", "codex/adm-worker")]
