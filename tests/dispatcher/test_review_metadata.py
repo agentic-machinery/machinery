@@ -353,10 +353,19 @@ def test_reviewer_excludes_every_branch_author_family(dispatch, monkeypatch, tmp
 
 
 @pytest.mark.usefixtures("neon_code_review_on")
-@pytest.mark.parametrize("ranges,absorbed,recorded", [
-    (("base",), False, True), (("base",), True, False), (("base", "shared"), True, False), ((), False, False),
+@pytest.mark.parametrize("targets,ranges,absorbed,recorded", [
+    (("base",), (), False, True),
+    (("base",), ("base",), False, True),
+    (("base",), (), True, False),
+    (("base",), ("shared",), True, False),
+    (("shared",), ("base",), True, False),
+    (("base", "shared"), (), True, False),
+    ((), ("shared",), True, False),  # the target names its base in prose, the later checklist a narrower range
+    ((), ("base",), False, False),
 ])
-def test_the_recorded_review_base_is_the_one_in_the_brief(dispatch, monkeypatch, tmp_path, ranges, absorbed, recorded):
+def test_the_recorded_review_base_is_the_target_of_the_brief(
+    dispatch, monkeypatch, tmp_path, targets, ranges, absorbed, recorded,
+):
     """Defect class: main absorbs a part of the reviewed range after the brief, and the record names a later base."""
     repo, origin = tmp_path / "repo", tmp_path / "origin.git"
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -384,7 +393,11 @@ def test_the_recorded_review_base_is_the_one_in_the_brief(dispatch, monkeypatch,
     monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head)
     monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "agy/branch", head))
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
-    brief = " ".join(["Review this change", *(f"Matched against `{commits[name]}..{head}`" for name in ranges)])
+    brief = "\n".join([
+        f"Review this change. Head {head}, merge base {commits['base']}.",
+        *(f"Review target: {commits[name]}..{head}" for name in targets),
+        *(f"Matched against `{commits[name]}..{head}`; checklist" for name in ranges),
+    ])
     record = dispatch("--mode", "read-only", "--branch", "review/target", "--prompt", brief,
                       agent="agy", model="gemini-4-neon-high")
     assert record.get("review_base_sha") == (commits["base"] if recorded else None)
