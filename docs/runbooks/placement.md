@@ -188,6 +188,11 @@ selection, budget and dispatch. A Ukrainian second seat can supply
 `--first-seat-model`. Use `dispatch wait TASK --run-nonce NONCE` for the
 review status and add `--reply` to read the sealed result.
 
+A worker can also finish a review of its own PR that another session dispatched: record the sealed
+verdict, or label a finding `fixed`. The verdict always comes from the sealed reply. Any other label
+stays with the session that ordered the review (`relay_review_label_not_owned`), and a task that does
+not own the PR branch is refused with `relay_review_branch_mismatch`.
+
 For review, the relay verifies the live task, repository and PR on main before
 loading the checkout settings from main's host binding. This covers the default
 product and registered sibling checkouts even when the command starts without

@@ -705,8 +705,12 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
         raise Refused("relay_review_pr_unavailable") from None
 
 
-def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any]:
-    """This run's own review: ``review-dispatch`` checked the branch before naming this parent and run nonce."""
+def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """A review in the parent's repository, and whether this run dispatched it.
+
+    ``review-dispatch`` checked the branch before naming this parent and run nonce. The caller must check who owns
+    the PR of a review that another session dispatched, and only its finished verdict and labels are open to it.
+    """
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.fleet_repos import same_repository
 
@@ -714,16 +718,17 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict
         child = store.read(request["review_task"], request.get("review_nonce"))
     except (OSError, ValueError):
         child = None
-    if (child is None or child.get("schema_version") != 2 or child.get("mode") != "read-only"
+    own = (child is not None and child.get("parent_task_id") == parent["task_id"]
+           and child.get("parent_run_nonce") == parent["run_nonce"])
+    if (child is None or (request["verb"] == "review-wait" and not own)
+            or child.get("schema_version") != 2 or child.get("mode") != "read-only"
             or child.get("require_review_verdict") is not True
             or child.get("review_mode", "cross_family") != "cross_family"
             or child.get("task_id") != request["review_task"]
-            or child.get("parent_task_id") != parent["task_id"]
-            or child.get("parent_run_nonce") != parent["run_nonce"]
             or not same_repository(child.get("repository"), parent.get("repository"))
             or not child.get("review_branch")):
         raise Refused("relay_review_child_not_owned")
-    return child
+    return child, own
 
 
 def _review_receipt(record: Mapping[str, Any], verb: str, pr: int, head: str, **evidence: Any) -> None:
@@ -783,9 +788,9 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_parent_mismatch")
     if not repository or not isinstance(repo, str) or not repo or not isinstance(recorded, str) or not recorded:
         raise Refused("relay_review_parent_unbound")
-    child = None
+    child, own = None, False
     if verb in {"review-wait", "review-record", "review-finding"}:
-        child = _review_child(request, record)
+        child, own = _review_child(request, record)
     number, head = (child.get("pr"), child.get("pinned_head")) if child else (request.get("pr"), request["head"])
     if number is None and child is None and verb == "review-resolve":
         try:
@@ -832,8 +837,11 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if branch == recorded:
         if record.get("pr") is not None and record["pr"] != number:
             raise Refused("relay_review_pr_mismatch")
-    elif child is None and (verb == "pr-accept" or not _owns_branch(record, repository, number, head, branch)):
+    elif not own and (verb == "pr-accept" or not _owns_branch(record, repository, number, pr["headRefOid"], branch)):
         raise Refused("relay_review_branch_mismatch")
+    # The other labels dispute the reviewer's finding: they stay with the session that ordered the review.
+    if verb == "review-finding" and not own and request["label"] != "fixed":
+        raise Refused("relay_review_label_not_owned")
 
     if local_brief is None and verb != "review-wait":
         # SSH can read task state without a shell's product and sibling checkout settings.

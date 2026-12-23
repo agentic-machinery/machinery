@@ -170,6 +170,65 @@ def test_a_writers_second_pr_is_reviewed_and_recorded_at_its_exact_head(second_p
     assert _serve(capsys, "review-record", **child, pr=18)[1]["error"] == "relay_review_head_moved"
 
 
+@pytest.fixture
+def coordinator_review(second_pr, monkeypatch):
+    """A finished, sealed review of the writer's PR that the coordinator's session dispatched."""
+    def write(**changes):
+        reply = b"VERDICT: CHANGES_REQUESTED\n"
+        child = {
+            "schema_version": 2, "mode": "read-only", "require_review_verdict": True, "status": "done",
+            "task_id": "ordered-review", "run_nonce": "e" * 32, "repository": REPO, "pr": second_pr.pr["number"],
+            "parent_task_id": "claude-cto", "review_branch": second_pr.pr["headRefName"], "pinned_head": HEAD,
+            "result_sha256": hashlib.sha256(reply).hexdigest(), **changes,
+        }
+        (second_pr.tasks / "ordered-review.json").write_text(json.dumps(child))
+        (second_pr.tasks / "ordered-review.result").write_bytes(reply)
+
+    calls = []
+    monkeypatch.setattr(record_cf_verdict, "main", lambda argv: calls.append(argv) or 0)
+    return SimpleNamespace(write=write, calls=calls, pr=second_pr.pr, commits=second_pr.commits)
+
+
+ORDERED = {"review_task": "ordered-review"}
+
+
+@pytest.mark.parametrize(("number", "branch"), [(17, BRANCH), (18, f"{BRANCH}-2")])
+def test_branch_owner_finishes_a_review_another_session_ordered(coordinator_review, capsys, number, branch):
+    """Defect class: a worker waits for the coordinator to record a verdict or label a fix on the worker's own PR."""
+    coordinator_review.pr.update(number=number, headRefName=branch)
+    coordinator_review.write()
+    assert _serve(capsys, "review-record", **ORDERED, pr=number) == (0, None)
+    coordinator_review.pr["headRefOid"] = "c" * 40  # the fix is pushed, then the finding is labelled
+    coordinator_review.commits.append(_commit(OWN, "c" * 40))
+    assert _serve(capsys, "review-finding", **ORDERED, pr=number, finding="F1", label="fixed") == (0, None)
+    target = ["--task-id=ordered-review", f"--pr={number}"]
+    assert coordinator_review.calls == [
+        [*target, "--review-mode=cross_family"],
+        ["finding-outcome", *target, "--label=fixed", "--finding=F1", "--evidence=Review brief"],
+    ]
+
+
+@pytest.mark.parametrize(("verb", "fields", "child", "branch", "error"), [
+    ("review-record", {}, {}, "codex/another-writer", "relay_review_branch_mismatch"),
+    ("review-finding", {"label": "fixed"}, {}, "codex/another-writer", "relay_review_branch_mismatch"),
+    ("review-finding", {"label": "wrong"}, {}, BRANCH, "relay_review_label_not_owned"),
+    ("review-record", {}, {"status": "running"}, BRANCH, "relay_review_reply_unsealed"),
+    ("review-record", {}, {"result_sha256": None}, BRANCH, "relay_review_reply_unsealed"),
+    ("review-record", {}, {"pinned_head": "c" * 40}, BRANCH, "relay_review_head_moved"),
+    ("review-record", {}, {"repository": "example/other"}, BRANCH, "relay_review_child_not_owned"),
+    ("review-record", {}, {"require_review_verdict": False}, BRANCH, "relay_review_child_not_owned"),
+    ("review-wait", {"review_nonce": "e" * 32}, {}, BRANCH, "relay_review_child_not_owned"),
+])
+def test_a_review_another_session_ordered_stays_closed_beyond_the_owners_step(
+    coordinator_review, capsys, verb, fields, child, branch, error,
+):
+    """Defect class: a task without the PR branch acts on its review, or the owner disputes, forges or reads one."""
+    coordinator_review.pr.update(number=17, headRefName=branch)
+    coordinator_review.write(**child)
+    assert _serve(capsys, verb, **ORDERED, **fields)[1]["error"] == error
+    assert not coordinator_review.calls
+
+
 def _writer(task, **fields):
     return {"task_id": task, "mode": "workspace-write", "repository": REPO, "worktree_branch": f"codex/{task}", **fields}
 
