@@ -1472,8 +1472,11 @@ def cmd_acp_discuss(args: argparse.Namespace) -> int:
         AcpxDiscussionError,
         run_discussion,
     )
+    from lu_machinery.agent_runtime.attribution import resolve_invocation_attribution
 
     prompt = sys.stdin.read()
+    # Each leg refuses an unknown Source; a shell without agent identity is the operator, as in `ab discuss`.
+    caller = resolve_invocation_attribution().initiator
     try:
         with _active_acpx_transport():
             payload = run_discussion(
@@ -1483,6 +1486,7 @@ def cmd_acp_discuss(args: argparse.Namespace) -> int:
                 correlation_id=args.correlation_id,
                 idempotency_key=args.idempotency_key,
                 rounds=args.rounds,
+                initiator="operator" if caller == "unknown" else caller,
                 **({"participants": tuple(args.with_agents.split(","))} if args.with_agents else {}),
                 root=Path(args.root).expanduser() if args.root else None,
             )

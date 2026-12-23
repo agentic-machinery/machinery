@@ -66,8 +66,8 @@ reason. Name other seats with `--with`.
 | `codex` | Nothing: refused before the prompt is sent. `ask-codex` uses a read-only dispatch instead. | `test_codex_ordinary_ask_or_discussion_never_delivers_prompt_to_toolful_bridge` |
 
 A refusal has the code `acp_adapter_incompatible` in the adapter and in the
-runner's telemetry, and the seat shows as `eligible: false` with that code in the
-ACP routing snapshot.
+runner's telemetry. The seat shows as `eligible: false` in the ACP routing
+snapshot, with that code when the shared ACP checks (Node, ACPX) pass.
 
 ## Codex adapter
 

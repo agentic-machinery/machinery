@@ -575,8 +575,8 @@ participants to succeed in every requested round, successful native synthesis,
 terminal `COMPLETE`, and an observed replay. It never authorizes a retry.
 
 Participants are 2 to 4 distinct enabled seats from the supported set in
-[Selecting the ACP panel](#selecting-the-acp-panel). `codex,grok` is an example
-pair, not the only pair. Two rounds are the default and three is the hard
+[Selecting the ACP panel](#selecting-the-acp-panel). `claude,deepseek` is an
+example pair, not the only pair. Two rounds are the default and three is the hard
 maximum: parallel initial participant calls, a bounded peer
 cross-response, then authoritative native-Codex synthesis. Each round calls
 every participant once. The default two-seat, two-round panel is five model
@@ -644,20 +644,20 @@ independence. Sealed review commands remain retired.
 #### Explicit comparison pilot
 
 Run the dedicated pilot only from a dispatch/registered worktree. The prompt
-arrives on stdin rather than argv. Codex additionally requires its non-secret
-ChatGPT auth-method selector:
+arrives on stdin rather than argv:
 
 ```bash
 printf '%s\n' 'Reply with exactly READY.' |
-  ACPX_AUTH_CHAT_GPT=1 LU_ACPX_TRANSPORT=shadow \
+  LU_ACPX_TRANSPORT=shadow \
   .venv/bin/python -m lu_machinery.agent_runtime.acpx_pilot \
-  --target codex --cwd . --task-id pilot-6063 \
-  --correlation-id pilot-6063-codex-v1 \
-  --idempotency-key pilot-6063-codex-v1
+  --target grok --cwd . --task-id pilot-6063 \
+  --correlation-id pilot-6063-grok-v1 \
+  --idempotency-key pilot-6063-grok-v1
 ```
 
-For Grok, use the same command with `--target grok` and omit
-`ACPX_AUTH_CHAT_GPT=1`; the adapter selects the existing cached Grok login.
+No target is open today. `--target codex` is refused before the native call,
+because that ACP seat [cannot be started without tools](acp-capability-refusals.md#codex-adapter).
+Grok, whose adapter selects the existing cached login, is closed for the fleet.
 
 This surface calls the native seat first and exactly one ACPX shadow second.
 The native outcome and exit disposition remain authoritative even when the
@@ -698,7 +698,7 @@ counts and outcomes.
 | `AUTH_REQUIRED` with an existing ChatGPT Codex login | Verify `codex login status`, then set the non-secret per-process selector `ACPX_AUTH_CHAT_GPT=1`; `--auth-policy fail` deliberately refuses implicit method selection |
 | `AUTH_REQUIRED` on the Grok shadow seat | Establish the native Grok CLI's cached login outside this adapter; the Grok adapter automatically sets the non-secret per-process selector `ACPX_AUTH_CACHED_TOKEN=1` and scrubs ambient XAI API-key auth selectors so cached native login is the only accepted path |
 | Other auth failure | Fail closed; do not retry in-adapter; fix credentials outside the adapter and never store or log API keys in the repository |
-| `acp_adapter_missing` / `acp_adapter_incompatible` | Follow the [shared ACPX install and verification procedure](#shared-acpx-install-and-e2ereplay-verification) to provision the sealed release prefix and check the installed adapter version |
+| `acp_adapter_missing` / `acp_adapter_incompatible` | When the message says that text-only talk or a discussion was refused, the seat keeps its tools: name another one from the [seat table](acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat). Otherwise follow the [shared ACPX install and verification procedure](#shared-acpx-install-and-e2ereplay-verification) to provision the sealed release prefix and check the installed adapter version |
 | `acp_agent_startup` / `acp_agent_disconnected` | Inspect the provider and adapter installation outside the privacy-limited runtime record; the persisted code deliberately contains no stderr or transcript body |
 | `acp_session_create_timeout` | Treat as a terminal Claude adapter session-creation failure for that call; do not retry or bridge-fallback automatically |
 | `acp_turn_limit` | Ordinary no-tool calls remain capped at one turn. Prompt retries stay at zero; tree review uses the direct toolful route |
