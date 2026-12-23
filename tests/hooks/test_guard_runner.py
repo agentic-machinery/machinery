@@ -198,3 +198,35 @@ def test_an_error_outside_the_guards_still_refuses(tmp_path):
     done = subprocess.run([sys.executable, "-I", guard_runner.__file__, "worker"], stdin=None, capture_output=True,
                           check=False, cwd=tmp_path, env={}, timeout=60, preexec_fn=lambda: os.close(0))
     assert done.returncode == 2
+
+
+@pytest.mark.parametrize(("command", "refusing"), [
+    ("git status", None),
+    ("python3 -c 1", "Unqualified interpreter blocked"),
+    ("git checkout -b topic", "main worktree"),
+    ("printenv", "BLOCKED by guard-secret-print"),
+    ("echo x > notes.txt", "BLOCKED by guard-primary-checkout-write"),
+    ("gh pr merge 1 --admin", "BLOCKED by guard-admin-merge"),
+    ("gh pr merge 1 --auto", "BLOCKED by guard-pr-merge"),
+])
+def test_codex_hook_runs_every_guard_without_guard_processes(host_layout, tmp_path, command, refusing):
+    """Defect class: a Codex call passing a guard that the shell entry's policy ran, or stdout on allow."""
+    env = {**host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PYTHON": str(host_layout.python)}
+    done = subprocess.run(["/bin/bash", "-c", config.native_hook_command("codex-pre-tool-use", python=host_layout.python)],
+                          input=payload(command), capture_output=True, check=False, env=env, timeout=120,
+                          cwd=host_layout.data["repos"]["public"])
+    assert (done.returncode, done.stdout) == (2 if refusing else 0, b""), done.stderr
+    assert (refusing or "") in done.stderr.decode()
+
+
+@pytest.mark.parametrize(("overdue_status", "text"), [(2, "BLOCKED: guard hang exceeded"), (0, "")])
+def test_only_a_deciding_guard_refuses_when_overdue(tmp_path, overdue_status, text):
+    """Defect class: the Codex dirt snapshot refusing a slow call, or a deciding guard passing one."""
+    (tmp_path / "slow_guards").mkdir()
+    (tmp_path / "slow_guards/hang.py").write_text("import threading\nthreading.Event().wait(60)\n")
+    code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from lu_machinery.agent_runtime import guard_runner as r\n"
+            "r.GUARD_PACKAGE = 'slow_guards'; r.run_guard('hang', b'{}', 0.2, overdue_status=int(sys.argv[2]))")
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path), str(overdue_status)], capture_output=True,
+                          text=True, check=False, timeout=30, cwd=Path(guard_runner.__file__).parents[2])
+    assert done.returncode == overdue_status and done.stderr.startswith(text) and done.stdout == ""

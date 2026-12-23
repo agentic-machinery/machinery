@@ -35,7 +35,7 @@
         "hooks": [
           {
             "command": "lu-machinery-hook-v2 codex-pre-tool-use",
-            "timeout": 35,
+            "timeout": 50,
             "type": "command"
           }
         ]

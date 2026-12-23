@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Run Codex PreToolUse guards with isolated, fail-closed deadlines."""
+"""Run Codex PreToolUse guards in one process with fail-closed deadlines.
+
+Only a command that may merge a pull request starts guard processes: its two network
+guards run concurrently, so one slow lookup cannot use up the other's time.
+"""
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import contextlib
 import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from lu_machinery.agent_runtime import guard_runner
 
 LOCAL_BASH_GUARDS = (
     ("heal-core-bare.py", 3),
@@ -100,13 +106,15 @@ def _tool_name(payload: str) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _run_specs(
-    python_bin: Path,
-    hooks_dir: Path,
-    payload: str,
-    specs: tuple[tuple[str, int], ...],
-) -> list[GuardResult]:
-    return [run_guard(python_bin, hooks_dir / name, payload, timeout) for name, timeout in specs]
+def _run_here(name: str, payload: str, timeout_seconds: float, *, overdue_status: int = 2) -> GuardResult:
+    """Run one guard in this process; a crash becomes a blocking result."""
+    module = name if name == guard_runner.VENV_GUARD else name.removesuffix(".py")
+    try:
+        code, stdout, stderr = guard_runner.run_guard(
+            module, payload.encode("utf-8", "surrogateescape"), timeout_seconds, overdue_status=overdue_status)
+    except guard_runner.GuardFailure as exc:
+        code, stdout, stderr = 2, "", str(exc)
+    return GuardResult(name=name, returncode=code, stdout=stdout, stderr=stderr)
 
 
 def _run_merge_guards(
@@ -122,55 +130,14 @@ def _run_merge_guards(
         return [future.result() for future in futures]
 
 
-def _run_enforce_venv(
-    hooks_dir: Path,
-    canonical_root: Path,
-    payload: str,
-) -> GuardResult:
-    environment = os.environ.copy()
-    environment["LEARN_UK_CANONICAL_ROOT"] = str(canonical_root)
-    guard = hooks_dir / "enforce-venv.sh"
-    try:
-        completed = subprocess.run(
-            ["/bin/bash", str(guard)],
-            input=payload,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=ENFORCE_VENV_TIMEOUT,
-            env=environment,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return GuardResult(
-            name=guard.name,
-            returncode=2,
-            stdout=_timeout_text(exc.stdout),
-            stderr=(
-                _timeout_text(exc.stderr) + f"Codex hook guard {guard.name} exceeded "
-                f"{ENFORCE_VENV_TIMEOUT}s; blocking the tool call fail-closed.\n"
-            ),
-            timed_out=True,
-        )
-    return GuardResult(
-        name=guard.name,
-        returncode=completed.returncode,
-        stdout=completed.stdout,
-        stderr=completed.stderr,
-    )
-
-
-def _snapshot_primary_dirt(python_bin: Path, hooks_dir: Path, payload: str) -> None:
-    """Take the fail-open pre-call snapshot; its output never reaches the JSON channel."""
-    name, timeout = DIRT_AUDIT_SNAPSHOT
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run(
-            [str(python_bin), "-I", str(hooks_dir / name)],
-            input=payload,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-        )
+def _run_ordinary_merge_guards(payload: str) -> list[GuardResult]:
+    """Judge a command that names no merge, inside the time the concurrent guards would take."""
+    results = []
+    deadline = time.monotonic() + max(timeout for _, timeout in MERGE_GUARDS)
+    for name, timeout in MERGE_GUARDS:
+        left = max(0.001, min(timeout, deadline - time.monotonic()))  # not-a-parameter: a zero timer never fires
+        results.append(_run_here(name, payload, left))
+    return results
 
 
 def _result_code(results: list[GuardResult]) -> int:
@@ -194,12 +161,12 @@ def _result_code(results: list[GuardResult]) -> int:
     return next((result.returncode for result in normalized if result.returncode), 0)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--python-bin", type=Path, required=True)
     parser.add_argument("--hooks-dir", type=Path, required=True)
     parser.add_argument("--canonical-root", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     payload = sys.stdin.read()
     try:
         tool_name = _tool_name(payload)
@@ -207,31 +174,28 @@ def main() -> int:
         print(f"Codex hook input refused: {type(exc).__name__}", file=sys.stderr)
         return 2
     if tool_name == "Bash":
-        venv_result = _run_enforce_venv(
-            args.hooks_dir,
-            args.canonical_root,
-            payload,
-        )
+        os.environ["LEARN_UK_CANONICAL_ROOT"] = str(args.canonical_root)
+        venv_result = _run_here(guard_runner.VENV_GUARD, payload, ENFORCE_VENV_TIMEOUT)
         if venv_result.returncode:
             _emit(venv_result)
             return venv_result.returncode
 
     local_specs = LOCAL_BASH_GUARDS if tool_name == "Bash" else ()
-    local_results = _run_specs(
-        args.python_bin,
-        args.hooks_dir,
-        payload,
-        (*local_specs, PRIMARY_WRITE_GUARD),
-    )
+    local_results = [_run_here(name, payload, timeout) for name, timeout in (*local_specs, PRIMARY_WRITE_GUARD)]
     local_code = _result_code(local_results)
     if local_code:
         return local_code
 
     if tool_name == "Bash":
-        merge_code = _result_code(_run_merge_guards(args.python_bin, args.hooks_dir, payload))
+        merge_code = _result_code(_run_merge_guards(args.python_bin, args.hooks_dir, payload) if "merge" in payload
+                                  else _run_ordinary_merge_guards(payload))
         if merge_code:
             return merge_code
-        _snapshot_primary_dirt(args.python_bin, args.hooks_dir, payload)
+        # The snapshot refuses nothing, and its output never reaches the JSON channel. When overdue it
+        # ends the process at once, so the guards' own output must be out first.
+        sys.stdout.flush()
+        name, timeout = DIRT_AUDIT_SNAPSHOT
+        _run_here(name, payload, timeout, overdue_status=0)
     return 0
 
 
