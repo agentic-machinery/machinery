@@ -56,6 +56,7 @@ JSON_DEPTH = 100  # not-a-parameter: far above what the CLI and cloud_tests.sh w
 SESSION_URL = "https://claude.ai/code/"  # not-a-parameter: printed for the reader
 SESSION = re.compile(rb"claude\.ai/code/(session_\w+)\W")  # with the character after it: an ID can arrive in pieces
 PART = r"tool_result: CLOUD-TESTS {} part (\d+)/(\d+) ([A-Za-z0-9+/=]+)"
+GONE = re.compile(r"Session not found|is archived")  # the CLI's documented errors; any other one proves nothing
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
 
 
@@ -160,12 +161,16 @@ def start_session(prompt: str, name: str, *, cwd: Path) -> str:
 
 
 def continue_session(prompt: str, session: str) -> bool:
-    """Send the prompt to a session of an earlier run; False when it is gone or archived."""
+    """Send the prompt to a session of an earlier run; False when it is gone or archived. Raises without a clear answer."""
     done = subprocess.run(
         ["claude", "-p", "--cloud", session, "--output-format", "json"],
         input=prompt, env=cli_environment(os.environ) | NO_UPLOAD, capture_output=True, text=True, timeout=START_TIMEOUT_S, check=False,
     )
-    return done.returncode == 0 and '"ok":true' in "".join(done.stdout.split())
+    if done.returncode == 0 and '"ok":true' in "".join(done.stdout.split()):
+        return True
+    if GONE.search(done.stdout + done.stderr):
+        return False
+    raise CloudRunError(f"no clear answer from session {session}, which is kept: start the run again")
 
 
 def take_slots(repository: str, count: int) -> list[IO[str]]:
@@ -195,15 +200,24 @@ def remember(slot: IO[str], session: str) -> None:
     slot.flush()
 
 
-def session_for(slot: IO[str], prompt: str, name: str, *, cwd: Path) -> str:
+def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path) -> str:
     """The slot's session, or a new one. The slot stays empty until the run has its result: a session that failed or
-    may still be busy is never used again."""
+    may still be busy is never used again. While a message is on its way the slot also names its run, so that after an
+    unclear answer the next run can look whether that message arrived."""
     slot.seek(0)
-    session = slot.read()
+    session, _, unsure = slot.read().partition(" ")
+    if unsure:
+        log = read_logs([session]).get(session)
+        if log is None or (unsure in log and not ENDED.search(log.rpartition(unsure)[2])):
+            raise CloudRunError(f"session {session} may still work on an earlier request: start the run again later")
+        if unsure in log and not collect([session], unsure, deadline=0, read=lambda _: {session: log}, quiet=True)[1]:
+            session = ""
+    if session:
+        remember(slot, f"{session} {run_id}")
+        if not continue_session(prompt, session):
+            session = ""
     remember(slot, "")
-    if session and continue_session(prompt, session):
-        return session
-    return start_session(prompt, name, cwd=cwd)
+    return session or start_session(prompt, name, cwd=cwd)
 
 
 def read_logs(sessions: Sequence[str]) -> dict[str, str]:
@@ -254,7 +268,7 @@ def checked(result: dict, asked: Mapping[str, object]) -> dict:
     return {"error": "the session ran other tests than it was asked to"}
 
 
-def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> tuple[dict[str, dict], set[str]]:
+def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quiet: bool = False) -> tuple[dict[str, dict], set[str]]:
     """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
     read starts at the deadline.
 
@@ -283,7 +297,8 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> t
                 if result and result.get("stopped") is True:
                     free.add(session)
                 results[session] = result or {"error": "the session ended without a complete result"}
-                print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
+                if not quiet:
+                    print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
             elif last:
                 results[session] = {"error": "no result before the time limit"}
     return results, free
@@ -327,8 +342,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         def start(shard: int) -> dict:
             try:
                 prompt = session_prompt(run_id, runner, commit, shard, shards, paths)
-                session = session_for(slots[shard - 1], prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
-            except (CloudRunError, OSError, subprocess.SubprocessError) as exc:
+                session = session_for(slots[shard - 1], run_id, prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
+            except (CloudRunError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return {"shard": shard, "error": f"not started: {exc}"}
             return {"shard": shard, "session": session}
 

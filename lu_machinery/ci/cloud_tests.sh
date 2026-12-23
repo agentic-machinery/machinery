@@ -232,7 +232,13 @@ except (OSError, ValueError):
     tail = (state / "log").read_text(errors="replace")[-3000:]
     result = {"commit": commit, "shard": int(shard), "shards": int(shards), "error": re.sub(r"//[^@/\s]*@", "//", tail)}
 result |= {"seconds": int(seconds), "stopped": stopped == "true"}
-text = base64.b64encode(zlib.compress(json.dumps(result).encode(), 9)).decode()
+while True:
+    text = base64.b64encode(zlib.compress(json.dumps(result).encode(), 9)).decode()
+    # A session log keeps about 200 events, two for each part, so 40 parts are there even when it is read late.
+    if len(text) <= 40 * 300 or not result.get("failures"):
+        break
+    del result["failures"][-1]
+    result["failures_omitted"] += 1
 parts = [text[i:i + 300] for i in range(0, len(text), 300)]
 (state / "parts.new").write_text("".join(f"part {n}/{len(parts)} {p}\n" for n, p in enumerate(parts, 1)))
 (state / "parts.new").rename(state / "parts")

@@ -319,6 +319,23 @@ def test_session_with_a_container_left_is_not_free(
     assert "error" in results["s"] and results["s"]["stopped"] is stopped and free == ({"s"} if stopped else set())
 
 
+def test_result_with_many_failures_fits_the_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a shard with many failures is reported as "no result", because the log dropped its first parts."""
+    state, text, start = tmp_path / "state", machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8"), 'bash "$self" on-host "$@"'
+    (state / "runner").mkdir(parents=True)
+    rows = [{"test": f"tests/a.py::test_{n}", "outcome": "failed", "reason": os.urandom(120).hex()} for n in range(150)]
+    (state / "runner" / "result.json").write_text(json.dumps({**RESULT, "failures": rows, "failures_omitted": 5}))
+    assert text.count("state=/tmp/cloud-tests ") == 1 and text.count(start) == 1
+    (tmp_path / "script.sh").write_text(text.replace("state=/tmp/cloud-tests ", f"state={state} ").replace(start, "true"))
+    subprocess.run(["bash", str(tmp_path / "script.sh"), "detached", COMMIT, "1", "1"], check=True, timeout=30)
+    events = [f"[t] event {RUN}\n[t] tool_result: CLOUD-TESTS {RUN} {line}" for line in (state / "parts").read_text().splitlines()]
+    log = "\n".join(["\n".join(events), "[t] result: x"]).splitlines()[-200:]
+    results, free = run.collect(["s"], RUN, deadline=0, read=lambda sessions: {"s": "\n".join(log)})
+    result = results["s"]
+    assert free and result["counts"] == RESULT["counts"] and result["exit"] == 1 and result["failures"] == rows[:len(result["failures"])]
+    assert len(result["failures"]) + result["failures_omitted"] == 155
+
+
 def test_failed_fetch_never_runs_the_script_of_an_earlier_run(tmp_path: Path, fake_git) -> None:
     """Defect class: a used session tests with the previous script and the result counts for the new one."""
     checkout, steps = tmp_path / "checkout", []
@@ -377,7 +394,7 @@ def _sessions(monkeypatch: pytest.MonkeyPatch, *, gone: bool = False) -> tuple[l
 def _use(tmp_path: Path, *, finish: bool) -> str:
     [slot] = run.take_slots("owner/repo", 1)
     with slot:
-        session = run.session_for(slot, "prompt", "name", cwd=tmp_path)
+        session = run.session_for(slot, RUN, "prompt", "name", cwd=tmp_path)
         if finish:
             run.remember(slot, session)
     return session
@@ -411,17 +428,47 @@ def test_parallel_runs_and_other_logins_take_different_sessions(monkeypatch: pyt
     assert len({slot.name for slot in slots}) == 5 and len({Path(slot.name).parent for slot in slots}) == 3
 
 
+@pytest.mark.parametrize(("log", "sessions"), [
+    ("", ["session_1"]),  # the message never arrived
+    (_log(RESULT), ["session_1"]),  # it arrived and its run is over
+    (_log({**RESULT, "stopped": False}), ["session_1", "session_2"]),
+    (_log(RESULT, ended=False), None),  # its run may still work
+])
+def test_unclear_answer_does_not_lose_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log: str, sessions: list[str] | None,
+) -> None:
+    """Defect class: each interrupted follow-up leaves one more finished session behind."""
+    started, _ = _sessions(monkeypatch)
+    _use(tmp_path, finish=True)
+    answer = run.continue_session
+    monkeypatch.setattr(run, "continue_session", lambda *_: (_ for _ in ()).throw(subprocess.TimeoutExpired("claude", 90)))
+    with pytest.raises(subprocess.TimeoutExpired):
+        _use(tmp_path, finish=True)
+    monkeypatch.setattr(run, "continue_session", answer)
+    monkeypatch.setattr(run, "read_logs", lambda sessions: {"session_1": log})
+    if sessions is None:
+        with pytest.raises(run.CloudRunError, match="may still work"):
+            _use(tmp_path, finish=True)
+    else:
+        assert _use(tmp_path, finish=True) == sessions[-1] and started == sessions
+
+
 @pytest.mark.parametrize(("answer", "code", "sent"), [
-    ('{"ok": true}', 0, True), ('{"ok":false,"error":"archived"}', 1, False), ("", 1, False), ("no JSON", 0, False)])
+    ('{"ok": true}', 0, True), ("Error: Session not found: session_7", 1, False),
+    ("Error: cloud session session_7 is archived and cannot accept new messages", 1, False), ("", 1, None), ("no JSON", 0, None)])
 def test_follow_up_is_sent_to_the_named_session_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, code: int, sent: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, code: int, sent: bool | None,
 ) -> None:
     tool = tmp_path / "bin" / "claude"
     tool.parent.mkdir()
     tool.write_text(f"#!/bin/sh\necho \"$@\" > {tmp_path}/seen\ncat >> {tmp_path}/seen\necho '{answer}'\nexit {code}\n")
     tool.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
-    assert run.continue_session("the prompt", "session_7") is sent
+    if sent is None:
+        with pytest.raises(run.CloudRunError, match="no clear answer"):
+            run.continue_session("the prompt", "session_7")
+    else:
+        assert run.continue_session("the prompt", "session_7") is sent
     assert (tmp_path / "seen").read_text() == "-p --cloud session_7 --output-format json\nthe prompt"
 
 
