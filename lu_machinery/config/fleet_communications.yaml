@@ -25,8 +25,7 @@ formal_review_eligibility_source: scripts/config/model_catalog.yaml#review_sched
 #   GLM, Pool/Laguna, Composer and Qwen are retired, not subscribed (2026-10-23).
 #   Gemma is live for hramatka only, through OpenCode, and is not a review,
 #   consultation or Ukrainian-language seat (operator 2026-11-07).
-#   grok → daily driver and regular code/infra reviewer at every risk with runtime
-#     attestation, native CLI or Cursor (operator decision 2026-10-05, #9769)
+#   grok → closed for the fleet: no dispatch, ask or review (learn-ukrainian #14207, rule 5)
 #   agy uses Hydrogen Medium for work and Neon High for native review and ACP consultation.
 # Codex advisory escalation: gpt-6.3-astra @ high (#2542; fallback gpt-6.2-sol @ high when unavailable, never gpt-6.2-astra); routine reviewer stays gpt-6.2-sol @ high.
 # Automatic authority Opus 5.6/Sol 6.2 selection stays on the critical ladder;
@@ -36,7 +35,7 @@ formal_review_eligibility_source: scripts/config/model_catalog.yaml#review_sched
 #
 # Orchestrator seats for this stream (model_catalog.orchestrator_seats):
 #   claude(claude-opus-5-6 @ high)
-#   · codex(gpt-6.2-sol @ high) · grok(daily driver)
+#   · codex(gpt-6.2-sol @ high)
 #   (codex was dropped as a driver on 2026-07-22, then re-added on 2026-07-23 because
 #    HydrationCapsuleV1 reduces rollover overhead; formal-CF eligibility is unchanged.)
 # AGY drivers use the certified Hydrogen Medium pin. The AGY endpoint below

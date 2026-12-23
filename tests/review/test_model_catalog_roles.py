@@ -689,10 +689,10 @@ def test_risk_roles_use_existing_hard_gate_evidence():
 
 
 def test_role_evidence_uses_supplied_catalog_and_egress_policy(catalog):
-    catalog["review_scheduler"]["profile_risk_role_order"]["code"]["low"] = ["ukrainian_review"]
+    catalog["review_scheduler"]["profile_risk_role_order"]["code"]["low"] = ["security_review"]
     result = resolve_role("code_review_low", catalog=catalog, purpose="inspect")
-    grok = next(row for row in result.candidates if row.seat == "xai_reviewer")
-    assert "review_role_suitability_missing" in grok.exclusion_reasons
+    neon = next(row for row in result.candidates if row.seat == "google_bounded")
+    assert "review_role_suitability_missing" in neon.exclusion_reasons
     unknown = resolve_role("legacy_reviewers", purpose="inspect")
     admitted = resolve_role("legacy_reviewers", purpose="inspect", context={"data_egress_policy": "local_interactive"})
     for selection in (unknown, admitted):

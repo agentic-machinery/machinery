@@ -50,7 +50,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# Grok runs through xAI's own CLI: --agent grok --model grok-4.7 --effort high (#2133).
 ALIASES = dict(sol="codex", gemini="agy", deepseek="opencode")
 
 
@@ -132,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Examples:\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model muse-wonder-full-1.0 "
         "--prompt 'Explain X' --contributor-mode on --dry-run\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent grok --model grok-4.7 --effort high --prompt 'Explain X'\n"
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent codex --model gpt-6.2-sol --effort high --prompt 'Explain X'\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
@@ -148,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Related: docs/design/dispatch-v2.md, docs/runbooks/write-worker-boundary.md.",
     )
     for flag, default, help_text in (
-        ("agent", None, "Provider or alias, e.g. sol; Grok is grok with --model grok-4.7 (required)"),
+        ("agent", None, "Provider or alias, e.g. sol (required)"),
         ("model", None, "Exact provider model, e.g. gpt-6.2-sol (required)"),
         ("task-id", None, "Unique safe task ID (default: random UUID)"),
         ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required). An AGY brokered PR review "
@@ -1035,7 +1034,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if agent not in providers.PROVIDERS:
         aliases = ", ".join(f"{name}={target}" for name, target in aliases_map.items())
         raise ValueError(f"unknown agent {args.agent!r}; supported agents: {', '.join(providers.PROVIDERS)} "
-                         f"(aliases: {aliases}); dispatch Grok as --agent grok --model grok-4.7")
+                         f"(aliases: {aliases})")
     if agent == "muse" and args.mode != "read-only":
         raise ValueError("muse_worker_mode_refused")
     if args.contributor_mode is not None and agent != "muse":
@@ -1173,7 +1172,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     # resume, which reads the started task's record at once and would cancel a queued one as unproven).
     if (submission is not None and orchestrator is None and expected_head is None
             and not (args.dry_run or args.print_advisory_binding)):
-        submission.bind(args, agent, info["key"], task_id, brief.encode())
+        pin = account_choice["chosen"] if account_choice and account_choice["source"] == "explicit" else None
+        submission.bind(args, agent, info["key"], task_id, brief.encode(), pin)
     raw_owned_paths = list(args.owned_path or ())
     if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
         raise ValueError("external repository writes require --owned-path")
@@ -1891,7 +1891,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
-                else submission.publishing(str(gate_fields["server"])))
+                else submission.publishing(str(gate_fields["server"]),
+                                           None if decision is None or decision.meter is None else decision.meter.meter))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:
