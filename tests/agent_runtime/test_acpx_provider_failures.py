@@ -347,6 +347,7 @@ def test_provider_failure_terminalizes_and_replays_through_real_store(tmp_path, 
         yield tmp_path
 
     monkeypatch.setattr("lu_machinery.ai_agent_bridge._acp_execution.acp_execution_cwd", execution_cwd)
+    monkeypatch.setattr(_acp_compat, "ASK_SEATS_BY_DISPATCH", frozenset())  # this test covers the ACP job
     for _ in range(2):
         returned = _acp_compat._run_compat_ask_impl(
             "codex",

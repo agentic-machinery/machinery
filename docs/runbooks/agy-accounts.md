@@ -67,7 +67,7 @@ applied.
     - an account a dispatch (a review, a bound attempt, a native write);
     - staging a's login into a review home, a bound attempt or a read-only sandbox;
     - any runner session or `ab check-model` (the AGY adapter);
-    - the bridge's `ab ask-agy` (the ACP AGY adapter) and `ab send-agy-ui`;
+    - the bridge's `ab ask-agy` (a read-only dispatch) and `ab send-agy-ui`;
     - account a's `/usage` reading, which would otherwise record b's usage as a's.
 
     The check reads the process's mount table for a mount at the user's AGY state directory.

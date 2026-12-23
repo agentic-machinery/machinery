@@ -1,7 +1,8 @@
 """Thin compatibility shims from legacy ``ask-*`` names to ACP transport.
 
-Provider execution is deliberately absent.  The command name selects only a
-registered ACP participant; the runner seals Source/Agent/Via and refuses any
+Provider execution is deliberately absent.  A seat in ``ASK_SEATS_BY_DISPATCH``
+gets its question as a read-only dispatch.  Otherwise the command name selects
+only a registered ACP participant; the runner seals Source/Agent/Via and refuses any
 unknown route before spawning.  Fleet-comms persistence is layered by the
 authority controller, never by a provider-specific bridge module.
 """
@@ -28,8 +29,16 @@ from . import _config
 from ._config import DISPATCH_ENTRY
 
 if TYPE_CHECKING:
+    from lu_machinery.agent_runtime.result import Result
     from lu_machinery.agent_runtime.target_admission import AdmittedTarget
 
+# Seats that ACP cannot start without tools (#3410): their questions run as a read-only dispatch.
+ASK_SEATS_BY_DISPATCH = frozenset({"codex", "agy"})
+# Seats that take no question on any path, and what the asker is told.
+ASK_REFUSALS = {
+    "cursor": "ask-cursor is refused: Grok is closed for the fleet and Cursor has no other model for questions; "
+    "use ask-codex or ask-agy",
+}
 
 def admit_compat_target(command_target: str, *, model: str | None = None, data: object = None) -> AdmittedTarget:
     """Resolve a legacy command name to its ACP participant and admit it, before any sender or payload work.
@@ -660,6 +669,45 @@ def run_compat_ask(
             signal.signal(signal.SIGTERM, previous_sigterm)
 
 
+def _ask_by_dispatch(target: AdmittedTarget, prompt: str, *, task_id: str, effort: str | None, timeout: int) -> Result:
+    """Run one question on a toolful seat as a read-only dispatch, which says so in one line."""
+    from lu_machinery.agent_runtime.result import Result
+
+    from ._dispatch_wrappers import run_ask_question_dispatch
+
+    seat = target.recipient
+    # The same question under the same task id names the same run, as the ACP jobs do.
+    key = _idempotency_key(participant=seat, task_id=task_id, content=prompt, model=target.model, effort=effort)
+    dispatch_id = f"ask-{seat}-{key.removeprefix('ask-acp:')[:16]}"
+    print(
+        f"{seat} cannot start without tools over ACP: the question runs as the read-only dispatch {dispatch_id}.",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        state = run_ask_question_dispatch(target, prompt, task_id=dispatch_id, effort=effort, timeout=timeout)
+    except RuntimeError as exc:
+        state = {"ok": False, "status": "not_started", "stderr_excerpt": str(exc)}
+    status = str(state.get("status") or "unknown")
+    ok = bool(state["ok"])
+    return Result(
+        ok=ok,
+        agent=seat,
+        model=str(state.get("model") or target.model or "unknown"),
+        mode="read-only",
+        response=str(state.get("response") or ""),
+        stderr_excerpt=None if ok else str(state.get("stderr_excerpt") or f"dispatch {dispatch_id} ended as {status}"),
+        duration_s=float(state.get("duration_s") or 0.0),
+        session_id=None,
+        rate_limited=status == "rate_limited",
+        stalled=False,
+        returncode=0 if ok else 1,
+        effort=str(state.get("effort") or effort or "unknown"),
+        usage_record={"transport": "dispatch", "dispatch_task_id": dispatch_id},
+        transport_outcome="replied" if ok else status,
+    )
+
+
 def _run_compat_ask_impl(
     command_target: str,
     content: str,
@@ -698,8 +746,13 @@ def _run_compat_ask_impl(
     terminalized durably before the substitute runs; a substitute that is
     itself out of quota fails loudly with no second hop. Every other failure
     class is unchanged.
+
+    A seat in ``ASK_SEATS_BY_DISPATCH``, asked directly or as the substitute,
+    runs as a read-only dispatch instead of an ACP job (#3410).
     """
     target = admit_compat_target(command_target, model=model, data=data)
+    if target.recipient in ASK_REFUSALS:
+        raise ValueError(ASK_REFUSALS[target.recipient])
     if not task_id or not task_id.strip():
         raise ValueError("ACP ask requires a non-empty task_id")
     from lu_machinery.agent_runtime.runner import validate_inter_agent_effort
@@ -739,6 +792,13 @@ def _run_compat_ask_impl(
     seat_effort = effort
     substitution: dict[str, str] | None = None
     while True:
+        if seat.recipient in ASK_SEATS_BY_DISPATCH:
+            # The dispatcher owns this run and its record; no quota hop follows it.
+            result: object = _ask_by_dispatch(
+                seat, prompt, task_id=task_id, effort=seat_effort, timeout=hard_timeout
+            )
+            terminalization_error = None
+            break
         try:
             result, terminalization_error, decision = _run_single_acp_job(
                 seat,
@@ -778,7 +838,8 @@ def _run_compat_ask_impl(
     if stdout_only or response:
         print(response)
     print(
-        f"deprecated ask-{command_target}: ACP transport; "
+        f"deprecated ask-{command_target}: "
+        f"{'read-only dispatch' if seat.recipient in ASK_SEATS_BY_DISPATCH else 'ACP transport'}; "
         f"outcome={getattr(result, 'transport_outcome', None) or 'error'}",
         file=sys.stderr,
     )

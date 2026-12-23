@@ -200,6 +200,7 @@ tests/ai_agent_bridge/test_acp_execution.py
 tests/ai_agent_bridge/test_acp_quota_substitution.py
 tests/ai_agent_bridge/test_agent_env.py
 tests/ai_agent_bridge/test_agy_integration.py
+tests/ai_agent_bridge/test_ask_by_dispatch.py
 tests/ai_agent_bridge/test_ask_contract.py
 tests/ai_agent_bridge/test_ask_gemma.py
 tests/ai_agent_bridge/test_ask_opencode.py

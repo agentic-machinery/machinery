@@ -35,3 +35,14 @@ def acp_runs_in_product(configured_roots: SimpleNamespace, monkeypatch: pytest.M
     checkout, so the real helper would refuse it before the stubbed ACP call.
     """
     monkeypatch.setenv("LU_TEST_ACP_PRIMARY_ROOT", str(configured_roots.product))
+
+
+@pytest.fixture
+def every_seat_asked_over_acp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the ACP job on every seat, for tests of that job which use ``codex`` or ``cursor`` as a stand-in.
+
+    In production Codex gets its question as a read-only dispatch and Cursor gets none
+    (``test_ask_by_dispatch.py``).
+    """
+    monkeypatch.setattr("lu_machinery.ai_agent_bridge._acp_compat.ASK_SEATS_BY_DISPATCH", frozenset())
+    monkeypatch.setattr("lu_machinery.ai_agent_bridge._acp_compat.ASK_REFUSALS", {})

@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from lu_machinery import state_paths
 from lu_machinery.common import github_client, json_depth
@@ -442,6 +442,57 @@ pinned head for committed reviews), compare every character and inclusive span,
 and check the target diff for present anchors. Return the findings JSON yourself;
 the existing strict verifier remains authoritative.
 """
+
+
+def run_ask_question_dispatch(
+    target: AdmittedTarget, prompt: str, *, task_id: str, effort: str | None, timeout: int
+) -> dict[str, Any]:
+    """Send one ordinary question as a read-only dispatch and return its terminal state with ``response`` and ``ok``.
+
+    For a seat that ACP cannot start without tools (#3410). ``task_id`` names the
+    question, so the same question asked again gets the answer of its first run.
+    Raises ``RuntimeError`` when the dispatch does not start or its end stays unknown.
+    """
+    from lu_machinery.agent_runtime.target_admission import ask_default_model, require_admitted
+
+    target = require_admitted(target)
+    model = target.model or ask_default_model(target.recipient)
+    if not model:
+        raise ValueError(f"no default dispatch model for {target.recipient!r}")
+
+    def run(command: list[str], seconds: float) -> subprocess.CompletedProcess[str]:
+        try:
+            return cast(
+                "subprocess.CompletedProcess[str]",
+                github_client.run(command, cwd=state_root(), capture_output=True, text=True, timeout=seconds),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"dispatch {command[4]} {task_id} did not return within {seconds:g}s") from exc
+
+    with _prompt_directory() as prompt_directory:
+        prompt_path = prompt_directory / f"{_safe_path_component(task_id)}.md"
+        prompt_path.write_text(prompt, encoding="utf-8")
+        command = [
+            sys.executable, "-I", "-m", f"{MACHINERY_PACKAGE}.dispatch", "dispatch",
+            "--agent", target.recipient, "--model", model, "--mode", "read-only", "--worktree",
+            "--task-id", task_id, "--prompt-file", str(prompt_path), "--no-queue",
+        ]
+        if effort:
+            command += ["--effort", effort]
+        started = run(command, DISPATCH_COMMAND_TIMEOUT_SECONDS)
+        said = (started.stderr or started.stdout or "").strip()
+        if started.returncode != 0 and "task id already exists" not in said:
+            raise RuntimeError(f"dispatch {task_id} did not start: {said}")
+        waited = run(build_ask_review_wait_command(task_id, timeout=timeout), timeout + ASK_REVIEW_WAIT_GRACE_SECONDS)
+    try:
+        state = json_depth.loads(waited.stdout or "{}", max_depth=512)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"dispatch {task_id} gave no readable end state: {(waited.stderr or '').strip()}") from exc
+    result_file = state.get("result_file")
+    state["response"] = Path(result_file).read_text(encoding="utf-8") if result_file else ""
+    state["model"] = state.get("model") or model
+    state["ok"] = state.get("status") == "done" and waited.returncode == 0
+    return cast("dict[str, Any]", state)
 
 
 def run_ask_review_dispatch(

@@ -1,8 +1,13 @@
 # ACP capability refusals
 
-Ordinary `ask-*` calls use ACP shadow adapters. Native implementation dispatch
-and toolful review calls use separate adapters. A failed ACP prerequisite does
-not establish that native dispatch is unavailable.
+Ordinary `ask-*` calls use ACP shadow adapters, except `ask-codex` and
+`ask-agy`: ACP cannot start those seats without tools, so the command sends the
+question as a read-only dispatch, says so in one line on stderr and prints the
+answer. The same question under the same `--task-id` returns the answer of its
+first run. `ask-cursor` is refused, because Cursor has no open model for
+questions. Native implementation dispatch and toolful review calls use separate
+adapters. A failed ACP prerequisite does not establish that native dispatch is
+unavailable.
 
 Before choosing an ordinary ask lane, request the ACP routing snapshot:
 

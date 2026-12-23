@@ -25,7 +25,9 @@ from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 CURRENT_SOL = current_sol()
 
-pytestmark = pytest.mark.usefixtures("configured_roots", "bridge_wake_dir", "acp_runs_in_product")
+pytestmark = pytest.mark.usefixtures(
+    "configured_roots", "bridge_wake_dir", "acp_runs_in_product", "every_seat_asked_over_acp"
+)
 
 ASK_SEATS = (
     ("ask-claude", "high"),
