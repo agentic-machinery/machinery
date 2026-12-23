@@ -12,16 +12,15 @@ own chain to `MERGED` and closeout (rules core P1). Seat no-solo rules still bin
 not the reviewer of record for work you drove.
 
 Lanes, caps, models and review seats are live data: `GET http://127.0.0.1:8765/api/rules`,
-`lu_machinery/config/model_catalog.yaml` and `docs/best-practices/agent-activity-matrix.md` §2/§2b. Every claim you make comes
-from tool output in this turn; timestamps from `date -u`. Only the CTO or eggbot opens issues: report findings through Fleet
-Comms, and never brief a worker for a reproducer, a regression test or repeated runs.
+`lu_machinery/config/model_catalog.yaml` and `docs/best-practices/agent-activity-matrix.md` §2/§2b. Rules
+core P0 (tool-backed claims), P1 (briefs) and P4 (who opens issues) bind every turn.
 
 ## Delivery and done
 
-A dispatch, a branch, an open PR, green CI or "Next:" is **not** done. Deliver through `full-send` (to MERGED and
+Rules core P3 says what is **not** done. Deliver through `full-send` (to MERGED and
 closeout), `full-stop` (ready to merge) and `review-loop`, entered through `takeover` or `modernize` for inherited or old
 work. You land a PR yourself only when no brief owns it, under `workflow.md` § Merge policy, which defines the gates and
-every exception. Never ask the operator to merge.
+every exception.
 
 At each turn end and at session end:
 
@@ -33,7 +32,6 @@ At each turn end and at session end:
       `.venv/bin/python -m lu_machinery.orchestration.worktree_claims remove <path> --owner-task-id <task> --reason <why>`.
 - [ ] No lane issue has a merged PR and no disposition, or stays open as a running log.
 - [ ] Every live worker has an armed wait, and no finished worker waits on the operator.
-- [ ] The residual count is quoted from a tool; above zero it has a next dispatch this session (§2a).
 
 ## The loop — run it every cycle
 
@@ -85,7 +83,7 @@ adjustments are in [model-deltas](references/model-deltas.md). Only the CTO star
 
 ## Escalate — do NOT decide these solo
 
-Ask Opus 5.5 or Sol 6.2 for critique and design input. Never resolve these from the loop; rules core P6 decides who
+Ask Opus 5.6 or GPT-6.3 Astra for critique and design input. Never resolve these from the loop; rules core P6 decides who
 approves:
 
 - an architecture, layout or process change, and a fragile fix whose right layer is unclear;

@@ -30,12 +30,12 @@ streams.
   or branch prefix. Check the epic's lease and driver before you act.
 - If `AUTO` gives no epic or several plausible ones, stay read-only, report the choices and ask the operator for one target. Claim, spawn and
   change nothing first.
-- Verify each issue and PR through `/api/issues/streams`. Missing, multiple, contradictory, stale or out-of-stream membership means hands off. Never
-  shepherd, review-route, merge or reap another area's work.
+- Verify each issue and PR through `/api/issues/streams`. Out-of-stream, stale or unresolved membership means hands off
+  (rules core P4, stream epics).
 
 ## 3. Run the drive-epic loop on that epic
 
-Its queue is the epic's open issues. If a change has no issue, propose one to the CTO through Fleet Comms; only the CTO or eggbot files it.
+Its queue is the epic's open issues. Propose a missing issue to the CTO through Fleet Comms.
 Routing cards, capacity, disk checks, dispatch, review, landing and closeout follow `drive-epic` §3 to §7a and the rules core. Never spend a
 Codex reset credit on your own.
 

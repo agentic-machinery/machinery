@@ -6,6 +6,7 @@ probe, never from allocating memory or generating load.
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import math
@@ -20,8 +21,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery import config_layer
 from lu_machinery.common import json_depth
-from lu_machinery.dispatcher import host_admission, pool_selector
+from lu_machinery.dispatcher import admission as dispatcher_admission
+from lu_machinery.dispatcher import host_admission, pool_selector, queue
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration import worktree_prep
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -1573,6 +1576,76 @@ def test_every_failed_check_is_named_in_one_refusal_line(tmp_path, probe):
     assert len(decision.failures) == 3
     for name in (adm.ENV_MAX_LIVE_WRITE_WORKERS, adm.ENV_MIN_MEM_AVAILABLE_GIB, adm.ENV_MAX_LOAD_PER_CPU):
         assert name in line
+
+
+@pytest.mark.parametrize("broken", ["{", '{"admission": {"max_load_per_cpu": "high"}}', '{"admission": {"max_lod": 1}}'])
+def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monkeypatch, broken):
+    """Defect class: a typo in the limits file stops every dispatch, or quietly restores the packaged limits."""
+    alerts: list[str] = []
+    monkeypatch.setattr(adm, "post_disk_alert", lambda body, _key: alerts.append(body))
+
+    def override(name: str, text: str) -> tuple[Path, dict[str, str]]:
+        folder = tmp_path / name
+        folder.mkdir(mode=0o755)
+        path = folder / "admission_limits.json"
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o644)
+        return path, {"LU_CONFIG_DIR": str(folder), "LU_STATE_ROOT": os.environ["LU_STATE_ROOT"]}
+
+    def in_force() -> tuple[float, bool, float]:  # every reader of the file in one dispatch
+        caps = dispatcher_admission.load_worker_memory_caps_gib(env)
+        return adm.config_defaults(env).max_load_per_cpu, queue.enabled(), caps["read-only"]
+
+    path, env = override(
+        "settings", '{"admission": {"max_load_per_cpu": 0.5, "queue_starts": true, "worker_mem_cap_gib": {"read-only": 3}}}')
+    monkeypatch.setenv("LU_CONFIG_DIR", env["LU_CONFIG_DIR"])
+    assert in_force() == (0.5, True, 3.0)
+
+    path.write_text(broken, encoding="utf-8")
+    config_layer.loader.clear_runtime_cache("admission_limits.json")  # the next decision is another process
+    for _ in range(2):
+        assert in_force() == (0.5, True, 3.0)
+    assert len(alerts) == 1 and str(tmp_path) not in alerts[0]
+
+    path.write_text('{"admission": {"max_load_per_cpu": 0.75}}', encoding="utf-8")
+    assert adm.config_defaults(env).max_load_per_cpu == 0.75  # a repaired file wins over the kept limits
+
+    _other, other_env = override("other", broken)  # these last good limits belong to another settings directory
+    with pytest.raises(ValueError, match=r"admission_limits\.json"):
+        adm.config_defaults(other_env)
+
+
+def test_limits_need_no_state_directory(tmp_path):
+    """Defect class: a caller without a usable state root loses valid limits with the place to keep them."""
+    for environ in ({}, {"LU_STATE_ROOT": str(tmp_path / "missing")}):
+        assert adm.config_defaults(environ).max_load_per_cpu == 1.0
+
+
+def test_a_rejected_settings_alert_survives_a_kill_a_failure_and_a_race(tmp_path, monkeypatch):
+    """Defect class: an interrupted post silences the alert for good, or a failing one delays every admission."""
+    marker, posts, errors = tmp_path / "limits.rejected", [], [KeyboardInterrupt(), RuntimeError("down")]
+
+    def post(body: str, _key: str) -> None:
+        posts.append(body)
+        if errors:
+            raise errors.pop(0)
+
+    monkeypatch.setattr(adm, "post_disk_alert", post)
+    with pytest.raises(KeyboardInterrupt):
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    with marker.open("rb") as other:  # another admission is alerting
+        fcntl.flock(other, fcntl.LOCK_EX)
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    assert len(posts) == 1
+    for _ in range(2):
+        adm.alert_rejected_settings(marker, b"bad", "one")  # fails once, then waits for the retry time
+    assert len(posts) == 2
+    monkeypatch.setattr(adm, "DISK_ALERT_RETRY_S", 0.0)
+    for _ in range(2):
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    assert len(posts) == 3
+    adm.alert_rejected_settings(marker, b"worse", "two")  # another rejected version
+    assert len(posts) == 4
 
 
 @pytest.mark.parametrize("mode", ["read-only", "research"])
@@ -5808,3 +5881,21 @@ def test_read_only_review_slot_classification_and_turn_child_counting_fail_close
     for review_flag in (False, True, None):
         with pytest.raises(ValueError, match="cannot verify turn child count"):
             adm.count_turn_children(tasks, parent_id, parent_nonce, review=review_flag)
+
+
+def test_a_published_hold_is_announced_before_pacing_can_wait(tmp_path, probe, monkeypatch):
+    """Defect class (#3320): a caller whose shell ends while pacing waits never gets the nonce of a record that exists."""
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(host_admission, "_meter_budget", lambda *_a, **_k: (None, None, None))
+    seen = []
+    monkeypatch.setattr(host_admission, "pace_decision",
+                        lambda *_a, **_k: seen.append("pacing") or {"mode": "observe", "admit": True})
+    spec = SimpleNamespace(mode="read-only", agent="codex", model="gpt-6.2-sol", claude_account=None, codex_account="sub")
+    initial = host_admission.check(spec.mode, dry_run=True, disk_guard=False)
+    with host_admission.reserve(
+        "announced", spec.mode, initial, agent="codex", disk_guard=lambda: False, spec=spec,
+        on_published=lambda hold: seen.append(host_admission.store.read("announced", hold["run_nonce"])["status"]),
+    ):
+        assert seen == ["spawning", "pacing"]

@@ -30,14 +30,16 @@ For example, a write with `--task-id example`,
 
 ```text
 Card: #42
-X-Agent: codex/example
 Full-send. Fix the reader and cover the malformed record.
-New path: tests/test_reader.py
 Test path: tests/test_reader.py
 ```
 
+* Leave out `X-Agent`, `Task-ID` and `New path`. The dispatcher writes them from its own
+  flags and the planned Git tree: an owned path absent there is a new path. It corrects a
+  line that disagrees and names each change on stderr, so check that output for a
+  misspelled path. Only an added file name with brackets still needs its `New path` line.
 * Give every file or directory as a literal repository-relative `--owned-path`. Declare
-  additions with `New path` and removals with `Delete path`. A rename takes both. The
+  removals with `Delete path`. The
   dispatcher checks the planned Git tree, including symlinks and submodules. Include
   matching tests, generated outputs, the test manifest for test additions or removals,
   and the packaging and release registries for shared resources. Tracked route names
