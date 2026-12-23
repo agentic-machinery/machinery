@@ -3824,6 +3824,11 @@ def run(
                 current = gh.current(number)
             except KeeperError:
                 current = {}
+            if current.get("state") == "MERGED":
+                # GitHub takes a merged PR out of the queue: the exit is the landing, not an ejection.
+                queued_now.pop(key, None)
+                lines.append(f"#{number} merged since the snapshot")
+                continue
             current_head = current.get("headRefOid")
             if not current:
                 reason = "fresh-read-unknown"
@@ -4212,9 +4217,11 @@ def run(
             _flush_pending_comments(gh, number, comments, login, previous, comment_safe=can_comment)
             # An ejection is announced once, whatever else holds the head, while the PR is out
             # of the queue, with the runs found by then. GitHub does not link a removal to its
-            # run, so a run still finishing is named as possibly missing, never awaited.
+            # run, so a run still finishing is named as possibly missing, never awaited. An unread
+            # PR may have merged, so its exit waits for the next pass.
             if (
                 exited
+                and current
                 and queued is False
                 and key not in queued_now
                 and comment_safe
@@ -4251,7 +4258,7 @@ def run(
                 _comment_once(
                     gh, number, head, reason, comments, login, detail + (EJECTED_NOTE if reason == "queued-before" else "")
                 )
-            elif dropped and dropped_head == head and detail and comment_safe:
+            elif dropped and current and dropped_head == head and detail and comment_safe:
                 _comment_once(gh, number, head, "queue-drop", comments, login, detail)
             for job in failed_jobs:
                 if job in AGGREGATE_JOBS:
