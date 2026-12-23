@@ -444,6 +444,11 @@ the existing strict verifier remains authoritative.
 """
 
 
+def _dispatch_state(waited: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    """The state that ``dispatch wait`` printed; raises ``json.JSONDecodeError`` when it printed something else."""
+    return json_depth.loads(waited.stdout or "{}", max_depth=512)
+
+
 def run_ask_question_dispatch(
     target: AdmittedTarget, prompt: str, *, task_id: str, effort: str | None, timeout: int
 ) -> dict[str, Any]:
@@ -485,7 +490,7 @@ def run_ask_question_dispatch(
             raise RuntimeError(f"dispatch {task_id} did not start: {said}")
         waited = run(build_ask_review_wait_command(task_id, timeout=timeout), timeout + ASK_REVIEW_WAIT_GRACE_SECONDS)
     try:
-        state = json_depth.loads(waited.stdout or "{}", max_depth=512)
+        state = _dispatch_state(waited)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"dispatch {task_id} gave no readable end state: {(waited.stderr or '').strip()}") from exc
     result_file = state.get("result_file")
@@ -587,7 +592,7 @@ def run_ask_review_dispatch(
                 f"Command: {' '.join(wait_command)}"
             ) from exc
         try:
-            state = json_depth.loads(wait_proc.stdout or "{}", max_depth=512)
+            state = _dispatch_state(wait_proc)
         except json.JSONDecodeError as exc:
             raise RuntimeError(
                 f"dispatch.py wait produced non-JSON output (rc={wait_proc.returncode}): "
