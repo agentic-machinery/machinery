@@ -694,7 +694,7 @@ def hook_interpreter() -> Path:
     _worker_hook_path(env)
     source, override = _original_hook_binding(env)
     live = _parse(_read(source, env, override=override))
-    _check_worker_binding(live, context)
+    _check_worker_binding(live, context, env[_HOOK_DIGEST])
     return live.runtime.python
 
 
@@ -723,11 +723,40 @@ def project_worker_hook_context(env: dict[str, str]) -> None:
     content = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode()
     if len(content) > _MAX_BYTES:
         raise HostContextError("invalid_schema", "projected host context exceeds 64 KiB")
+    digest = hashlib.sha256(content).hexdigest()
+    _record_admission(context.state_root, digest, content)
     scratch = _path(env.get("LU_TASK_SCRATCH"), "LU_TASK_SCRATCH")
     with tempfile.NamedTemporaryFile(dir=scratch, prefix=".worker-hook-", suffix=".json", delete=False) as binding:
         binding.write(content)
     env[_HOOK_CONTEXT] = binding.name
-    env[_HOOK_DIGEST] = hashlib.sha256(content).hexdigest()
+    env[_HOOK_DIGEST] = digest
+
+
+def _admission_record(state_root: Path, digest: str) -> Path:
+    """Where admission keeps a projection's bytes, outside every task's scratch. Equal projections share one file."""
+    return batch_state_dir(state_root) / "worker-hook-bindings" / f"{digest}.json"
+
+
+def _record_admission(state_root: Path, digest: str, content: bytes) -> None:
+    record = _admission_record(state_root, digest)
+    try:
+        record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=record.parent, prefix=".admission-", delete=False) as staged:
+            staged.write(content)
+        os.replace(staged.name, record)
+    except OSError:
+        raise HostContextError("admission_unrecorded", "cannot record the worker's admitted host binding") from None
+
+
+def _was_admitted(state_root: Path, digest: str) -> bool:
+    """Whether admission recorded these exact bytes. ``digest`` is one that ``_read`` has checked."""
+    try:
+        content = _read_bytes(_admission_record(state_root, digest), override=True)
+    except HostContextError as exc:
+        if exc.code == "missing_context":
+            return False
+        raise
+    return hashlib.sha256(content).hexdigest() == digest
 
 
 def _check_hook_release(entry: Path, pinned: Runtime) -> None:
@@ -773,37 +802,50 @@ def _original_hook_binding(env: Mapping[str, str]) -> tuple[Path, bool]:
     return source, override
 
 
-def _check_worker_binding(live: HostContext, pinned: HostContext) -> None:
+def _check_worker_binding(live: HostContext, pinned: HostContext, digest: str) -> None:
+    """Judge a worker by the binding it was admitted with. The live one may have changed since (#3370).
+
+    The projection lies in the worker's scratch, so it needs an authority outside it: the copy that admission
+    recorded or, without one, the live binding. ``private_tools`` may differ there. No hook reads it, and its
+    paths carry a digest that an install can change; it stopped the workers in #3370.
+    """
+    registration = pinned.runtime.registration_python
     # Older projections lack the registration entry. They still need to run
     # their admitted hooks when a newer bootstrap takes over.
-    registration = pinned.runtime.registration_python
-    if (replace(pinned, runtime=live.runtime) != live
+    if ((replace(pinned, runtime=live.runtime, private_tools=live.private_tools) != live
+            and not _was_admitted(live.state_root, digest))
             or (registration is not None and registration != live.runtime.python)):
         raise HostContextError("interpreter_binding_mismatch", "Worker hook host binding changed since admission")
     _check_hook_release(live.runtime.python, pinned.runtime)
 
 
 def worker_hook_environment() -> dict[str, str] | None:
-    """Check the deployed entry and the admission snapshot before switching to the pinned release."""
+    """Check the deployed entry and the admission snapshot before switching to the pinned release.
+
+    The admitted release then checks the whole environment against the admission snapshot. Here the live
+    binding supplies only the entry and the place of the admission records.
+    """
     env = os.environ.copy()
     if _HOOK_CONTEXT not in env and _HOOK_DIGEST not in env:
         return None
     path = _worker_hook_path(env)
     source, override = _binding_source(env)
     entry = Path(sys.executable)
-    if source == path:
+    nested = source == path
+    if nested:
         # A physical child validates its projection in load_hook_context. A nested Git
         # delegator instead starts on the host pointer with its parent's exports.
         if entry.parent.resolve(strict=True) == entry.parent:
             return None
         source, override = _original_hook_binding(env)
-        # Validate inherited aliases against the projection before restoring the entry's
-        # aliases. The same host, digest and release checks below apply at every depth.
-        _load_binding(_read(path, env, override=True), env)
-        env.update(LU_PYTHON=str(entry), LEARN_UKRAINIAN_PYTHON=str(entry))
-    live, _ = _load_binding(_read(source, env, override=override), env, running_python=entry)
+    live = _parse(_read(source, env, override=override))
     pinned = _parse(_read(path, env, override=True))
-    _check_worker_binding(live, pinned)
+    # Check the two aliases that are replaced below: a nested delegator inherits the admitted interpreter.
+    inherited = (pinned if nested else live).runtime.python
+    _check_assertions({"LU_PYTHON": inherited, "LEARN_UKRAINIAN_PYTHON": inherited}, env)
+    if entry != live.runtime.python:
+        raise HostContextError("interpreter_binding_mismatch", "entry must use the bound machinery interpreter")
+    _check_worker_binding(live, pinned, env[_HOOK_DIGEST])
     python = str(pinned.runtime.python)
     env[_HOOK_ORIGIN] = str(source) if override else ""
     env[CONTEXT_ENV] = str(path)
