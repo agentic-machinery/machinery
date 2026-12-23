@@ -1713,7 +1713,9 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     back, which moves only that directory's ctime. So a missing node is not a
     write, and neither is a later ctime on a directory that lost a child and
     still equals its record; reading them as one kept such entries forever
-    (#3080). An interrupted purge (``purging``) is retried only
+    (#3080). A file whose bytes still hash to its record was not written
+    either: linking or unlinking another name of it, as uv does with its
+    cache, moves its ctime (#3169). An interrupted purge (``purging``) is retried only
     when ``purge_retry_problem`` proves its tree untouched.
     """
     location = entry.location
@@ -1765,7 +1767,8 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     for item in current["manifest"]:
         late = item["ctime_ns"] / 1e9 > confirmed
         as_recorded = recorded.get(item["path"]) == {key: value for key, value in item.items() if key != "ctime_ns"}
-        if late and not (as_recorded and item["path"] in thinned and not _has_xattrs(location / item["path"])):
+        explained = item["path"] in thinned or "sha256" in item
+        if late and not (as_recorded and explained and not _has_xattrs(location / item["path"])):
             return "purge_recent_write"
         altered = altered or not as_recorded
     return "purge_manifest_changed" if altered else None
