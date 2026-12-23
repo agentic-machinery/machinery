@@ -742,13 +742,18 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> tupl
     return child, own
 
 
-def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any] | None:
-    """This task's own review while it waits for capacity, or once it ended there. None after it started.
+# What a refusal's text starts with: its bucket, the program, then the code itself. The rest is free text.
+_REFUSAL_LEAD = re.compile(r"(?:[a-z_]+: )?(?:dispatcher: )?([a-z]+(?:_[a-z0-9]+)+): ")
 
-    Its record names no parent run yet, so the writer's run that the queue kept decides, and the reply holds only the
-    start's own state. ``_review_child`` checks everything else once the review runs.
+
+def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any] | None:
+    """This task's own review while it waits for capacity, or once it ended without a worker. None after it started.
+
+    The queue keeps the writer's run, and so does the hold of a start that failed before its worker. The reply holds
+    only the start's own state. ``_review_child`` checks everything else once the review runs.
     """
     from lu_machinery.dispatcher import queue, store
+    from lu_machinery.orchestration.dispatch_admission import is_unspawned_terminal_record
 
     task, nonce = request["review_task"], request.get("review_nonce")
     try:
@@ -758,7 +763,16 @@ def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dic
             found = {**found, **(found.get("admission_queue") or {})}
     except (OSError, ValueError):
         return None
-    return found if found.get("writer_run") == parent["run_nonce"] else None
+    own = found.get("writer_run") == parent["run_nonce"] or (
+        is_unspawned_terminal_record(found) and found.get("parent_task_id") == parent["task_id"]
+        and found.get("parent_run_nonce") == parent["run_nonce"])
+    if not own:
+        return None
+    if found["status"] == "failed":
+        # ``refusal_reason`` is the last try's: what ended the wait, such as ``queue_waiter_lost``, comes before it.
+        bucket, lead = found.get("never_started_reason"), _REFUSAL_LEAD.match(str(found.get("error") or ""))
+        found["refusal_reason"] = lead[1] if lead and lead[1] != bucket else found.get("refusal_reason") or bucket
+    return found
 
 
 def check_queued_writer(ticket: Mapping[str, Any]) -> None:

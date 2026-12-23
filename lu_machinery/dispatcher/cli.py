@@ -1875,6 +1875,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     with contextlib.ExitStack() as stack:
         if takeover_grant is not None:
             stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))
+        if submission is not None:
+            with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
+                stack.enter_context(submission.writer_held())
         if args.mode == "read-only" and (args.pr or args.branch) and not args.advisory_role and (
             admission.review_typed(vars(args)) or args.risk or args.review_mode
         ) and not _seat_only_review(args):
@@ -1888,9 +1891,6 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
-        if submission is not None:
-            with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
-                submission.check_writer()
         # A queued start (never a turn) keeps the run nonce its submitter was given.
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
                 else submission.publishing(str(gate_fields["server"])))

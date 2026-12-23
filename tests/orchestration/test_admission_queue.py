@@ -246,6 +246,15 @@ def test_one_task_id_cannot_name_two_queued_jobs(waiting):
         _submit("first", brief=b"another job", refusal=_refusal())
 
 
+def test_a_task_id_taken_during_the_checks_is_named_as_the_reason(waiting):
+    """Defect class (#3325): two starts ask for one id at once, and the second hears "no capacity" and tries again."""
+    def another_job_takes_it():
+        _submit("same", brief=b"first job", refusal=_refusal())
+
+    with pytest.raises(queue.Conflict, match=r"^task_id_queued"):
+        _submit("same", brief=b"second job", meanwhile=another_job_takes_it, refusal=_refusal())
+
+
 def test_another_spelling_of_the_same_job_joins_it(waiting):
     """Defect class: a job repeated with a model alias or an upper-case head waits, and later runs, twice."""
     newest = model_id("opus")

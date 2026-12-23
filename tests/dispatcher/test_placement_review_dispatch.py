@@ -1,5 +1,6 @@
 """A placed worker can spend review rounds only on its own pinned pull request."""
 
+import fcntl
 import hashlib
 import io
 import json
@@ -721,9 +722,22 @@ def test_a_queued_review_starts_only_while_its_writer_may_still_ask_for_it(
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Round 2 review brief.")))
     monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
     monkeypatch.chdir(round_two.repo_root)
+    lock_file = path.with_suffix(".json.lock")
+
+    def can_settle():  # as ``store.begin_settlement`` of the writer's own supervisor must
+        with lock_file.open("a") as other_process:
+            try:
+                fcntl.flock(other_process, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    reserve, settled = host_admission.reserve, []
+    monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: settled.append(can_settle()) or reserve(*a, **k))
     code = real_main(commands[0], initialize_process=True)
+    assert can_settle()
     if answer is None:
-        assert (code, len(round_two.started)) == (0, 1)
+        assert (code, len(round_two.started), settled) == (0, 1, [False])
     else:
         assert code not in (0, os.EX_TEMPFAIL) and round_two.started == []  # it ends, and does not wait on
         assert answer in capsys.readouterr().err
@@ -1022,13 +1036,45 @@ def test_a_relayed_review_waits_for_capacity_and_its_writer_can_follow_it(author
     # A start that failed in the queue frees its ID. Used again, the first run's end stays readable under its own nonce.
     code, out = serve("review-dispatch", **review, review_task="again")
     lost = out.split()[1]
+    queue._save({**queue._find("again", lost), "refusal_reason": "host_capacity"})  # what its last try ran into
     with monkeypatch.context() as gone:
         gone.setattr(queue, "_alive", lambda _ticket: False)
-        assert serve("review-wait", review_task="again", review_nonce=lost)[0] == 1
+        code, out = serve("review-wait", review_task="again", review_nonce=lost)
+    assert (code, json.loads(out)["refusal_reason"]) == (1, "queue_waiter_lost")
     code, out = serve("review-dispatch", **review, review_task="again")
     assert code == 0 and out.split()[1] != lost and store.read("again", missing_ok=True) is None
     code, out = serve("review-wait", review_task="again", review_nonce=lost)
     assert (code, json.loads(out)["status"], json.loads(out)["run_nonce"]) == (1, "failed", lost)
+
+
+@pytest.mark.parametrize("detail, reason", [
+    ("dispatcher: worktree_add_failed: /home/fixture/tree", "worktree_add_failed"), ("no such file", "setup_refusal")])
+def test_a_writer_sees_that_its_review_failed_before_its_worker_started(
+    authority, tmp_path, monkeypatch, capsys, detail, reason,
+):
+    """Defect class (#3325): the checkout of a review fails after its hold, and its writer hears that the review is
+    not its own."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration import dispatch_admission
+
+    (tree := tmp_path / "partial-tree").mkdir()
+    owner = dispatch_admission.new_admission_hold(CHILD_NONCE)
+    hold = {"schema_version": 2, "task_id": "review", "run_nonce": CHILD_NONCE, "status": "spawning", "agent": "codex",
+            "mode": "read-only", "repo": "machinery", "pid": None, "started_at": owner["admitted_at"], "finished_at": None,
+            "admission_hold": owner, "parent_task_id": TASK, "parent_run_nonce": NONCE, "worktree_path": str(tree)}
+    store._write(store.record_path("review"), hold, exclusive=True)
+    store.record_admission_refusal("review", "codex", {"mode": "read-only", "repo": "machinery"}, StartRefusal.SETUP,
+                                   hold=hold, detail=detail)
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE}
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"")) == 1
+    out = capsys.readouterr().out
+    assert (json.loads(out)["status"], json.loads(out)["refusal_reason"]) == ("failed", reason)
+    assert "/home/fixture" not in out
+    path = store.record_path("review")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "parent_run_nonce": "f" * 32}))
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"")) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_review_child_not_owned"
 
 
 def test_a_wait_for_a_queued_review_has_one_time_limit(authority, monkeypatch, capsys):

@@ -76,6 +76,10 @@ _ID_TAKEN = "task_id_queued: task id already queued for another job; choose a ne
 Ticket = dict[str, Any]
 
 
+class Conflict(ValueError):
+    """Another job has this task id, or this job is queued already: the submitter must hear that, and not "no capacity"."""
+
+
 class Queued(Exception):
     """This start waits. Not a ``ValueError``: no refusal handler may record or reword it."""
 
@@ -403,12 +407,12 @@ class Submission:
         for ticket in _sweep():
             if ticket["file"] == request["file"]:
                 if ticket["cancelling"]:
-                    raise ValueError(f"start_already_queued: {ticket['task_id']} is being cancelled; dispatch again once it ended")
+                    raise Conflict(f"start_already_queued: {ticket['task_id']} is being cancelled; dispatch again once it ended")
                 if self.at_once:
-                    raise ValueError(f"start_already_queued: cancel {ticket['task_id']} before starting the same job at once")
+                    raise Conflict(f"start_already_queued: cancel {ticket['task_id']} before starting the same job at once")
                 raise Queued(ticket, joined=True)
             if ticket["task_id"] == request["task_id"]:
-                raise ValueError(_ID_TAKEN)
+                raise Conflict(_ID_TAKEN)
 
     def _own(self) -> None:
         """Refuse a try whose run already has a record, or whose ticket ended or is cancelled."""
@@ -441,12 +445,21 @@ class Submission:
             if not now.admitted:
                 host_admission.report(now)
 
-    def check_writer(self) -> None:
-        """Last before a start: a review that waited starts only while the writer that asked for it still may ask."""
-        if self.ticket is not None and self.ticket.get("writer_run") is not None:
-            from lu_machinery.fleet_comms import peer_relay
+    @contextlib.contextmanager
+    def writer_held(self) -> Iterator[None]:
+        """Around a start: a review that waited starts only while the writer that asked for it still may ask.
 
+        The relay holds the writer's record lock around the first try. So does this, first of all locks as there: the
+        writer cannot begin to settle between the check and the start.
+        """
+        if self.ticket is None or self.ticket.get("writer_run") is None:
+            yield
+            return
+        from lu_machinery.fleet_comms import peer_relay
+
+        with store.task_state_lock(store.record_path(self.ticket["submitter"])):
             peer_relay.check_queued_writer(self.ticket)
+            yield
 
     @property
     def skips_early_checks(self) -> bool:
@@ -528,6 +541,8 @@ class Submission:
             try:
                 ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "waits_for": waits_for,
                                          "holds_back": holds_back})
+            except Conflict:
+                raise
             except (OSError, RuntimeError, ValueError) as failure:
                 print(f"dispatcher: could not queue this start: {type(failure).__name__}", file=sys.stderr)
                 return False
