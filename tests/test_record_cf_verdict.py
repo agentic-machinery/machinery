@@ -3001,6 +3001,35 @@ def test_signoff_published_by_the_model_that_left_the_seat_still_counts(monkeypa
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("case", ["posted", "never-posted", "edited", "outside-login", "other-run"])
+def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(monkeypatch, tmp_path, case):
+    """Defect class: after a seat move an interrupted publication cannot restore its commit status or receipt,
+    or the exception for it admits a first publication by the former seat."""
+    tasks, comments, calls, statuses = _security_rounds(monkeypatch, tmp_path)
+    path = tasks / "critical-review.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "model": "claude-opus-5-5"}))
+    comment = comments[-1]
+    comment["body"] = comment["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    if case == "never-posted":
+        comments.pop()
+    elif case == "edited":
+        comment["updated_at"] = "2026-09-23T12:30:00Z"
+    elif case == "outside-login":
+        comment["user"] = {"login": "someone-else"}
+    elif case == "other-run":
+        comment["body"] = comment["body"].replace("11:40:00", "11:41:00")
+    statuses.clear()
+    if case != "posted":
+        with pytest.raises(recorder.RecordError, match="claude/claude-opus-5-5 is not a catalog review candidate"):
+            recorder.record("critical-review", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls["posts"] == 1 and not statuses
+        return
+    result = recorder.record("critical-review", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert (result["comment"], result["publication_marker"], calls["posts"]) == ("existing", "stored", 1)
+    assert [row["state"] for row in statuses] == ["success"]
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 def test_critical_signoff_does_not_fill_a_missing_ukrainian_seat(monkeypatch, tmp_path):
     tasks, comments, _, statuses = _security_rounds(monkeypatch, tmp_path, author="xai")
     recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")

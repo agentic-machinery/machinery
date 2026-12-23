@@ -593,6 +593,7 @@ def _validate_recordable_reviewer_seat(
     agy_account: object = None,
     review_mode: str = "cross_family",
     low_tier: bool = False,
+    published: bool = False,
 ) -> tuple[str, str]:
     """Fail closed unless ``record_cf_verdict`` accepts this reviewer seat on its harness.
 
@@ -682,7 +683,7 @@ def _validate_recordable_reviewer_seat(
     if agy_account is not None:
         task_stub[AGY_ACCOUNT_KEY] = agy_account
     try:
-        candidates = _review_candidates(task_stub, canonical_model)
+        candidates = _review_candidates(task_stub, canonical_model, published=published)
     except RecordError as exc:
         raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {exc}") from None
     if not candidates:
@@ -705,7 +706,7 @@ def _validate_recordable_reviewer_seat(
         raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {agent_norm}/{canonical_model}: {reasons}")
     if (
         risk == "critical" or is_security_sensitive_change(changed_paths)
-    ) and not _critical_review_seat(task_stub, canonical_model):
+    ) and not _critical_review_seat(task_stub, canonical_model, published=published):
         raise CutError(
             f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {agent_norm}/{canonical_model} lacks the catalog critical_review role"
         )
@@ -830,6 +831,7 @@ def _existing_head_review(
         _repair_receipts,
         _require_security_approval,
         _task_verdict,
+        _verdict_already_posted,
         require_no_same_head_rejection,
     )
     from lu_machinery.review.repair_round import receipt_at, require_repair_verified
@@ -957,6 +959,9 @@ def _existing_head_review(
                 raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
             except RecordError:
                 continue
+        published = login is not None and _verdict_already_posted(
+            comments, login, sha=verdict.sha, task_id=run.task_id, started=verdict.started, model=verdict.model,
+        )
         inherited: tuple[str, ...] = ()
         if verdict.verdict == "APPROVED":
             if (
@@ -985,7 +990,7 @@ def _existing_head_review(
                 _require_security_approval(
                     run.reply,
                     critical=(seat_risk == "critical" or run_profile == "security"),
-                    critical_seat=_critical_review_seat(run.record, verdict.model),
+                    critical_seat=_critical_review_seat(run.record, verdict.model, published=published),
                     inherited=inherited,
                 )
                 repaired = receipt_at(
@@ -1017,6 +1022,7 @@ def _existing_head_review(
                 agy_account=run.record.get(AGY_ACCOUNT_KEY),
                 review_mode=run_mode,
                 low_tier=low_tier,
+                published=published,
             )
         except CutError:
             continue

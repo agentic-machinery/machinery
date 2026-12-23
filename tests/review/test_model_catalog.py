@@ -1016,8 +1016,9 @@ def test_hook_failure_overlay_changes_only_worker_guard_settings(configuration):
 
 
 @pytest.mark.usefixtures("configured_roots")
-def test_catalog_authorizes_no_claude_review_through_cursor():
+def test_catalog_authorizes_no_claude_review_through_cursor(monkeypatch, tmp_path):
     """#10464 AC-01/AC-02: no Claude review seat on Cursor; #2643: retired Sonnet on no ladder or transport."""
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))  # the packaged catalog, without a host's override
     catalog = load_model_catalog()
     candidates = catalog["review_candidates"]
     family = {name: catalog["models"][row["model_id"]]["family"] for name, row in candidates.items()}

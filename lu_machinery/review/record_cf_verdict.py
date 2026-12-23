@@ -2332,6 +2332,17 @@ def _requires_code_profile(facts: BranchReviewFacts) -> bool:
     return bool(facts.subject_seats or facts.subject_families or is_security_sensitive_change(facts.changed_paths))
 
 
+def _verdict_already_posted(
+    comments: Sequence[Mapping[str, Any]], login: str, *, sha: str, task_id: str, started: str, model: str,
+) -> bool:
+    """Whether the publisher's own, unedited comment already holds this exact review's verdict (#3160)."""
+    return any(
+        (marker["sha"], marker["task"], marker["started"], marker["model"]) == (sha, task_id, started, model)
+        and comments[index].get("created_at") == comments[index].get("updated_at")
+        for index, marker in _trusted_markers(comments, login)
+    )
+
+
 def _require_qualified_reviewer(
     facts: BranchReviewFacts, *, task: dict[str, Any], model: str, family: str, review_mode: str = "cross_family",
     low_tier: bool = False, published: bool = False,
@@ -5544,11 +5555,20 @@ def record(
     require_resolved_branch_authors(facts)
     if review_mode != "red_team" and not low_tier and family in scope.excluded_families:
         raise RecordError("reviewer family equals an author family")
-    _require_qualified_reviewer(
-        facts, task=task, model=model, family=family, review_mode=review_mode, low_tier=low_tier,
-    )
     adapter = GitHubAdapter(Path.cwd())
     login = adapter.identity()
+    # A retry may finish a verdict that was posted before its model left the seat; a first publication may not.
+    published = False
+    if not _review_candidates(task, model):
+        try:
+            published = _verdict_already_posted(
+                adapter.comments(github.active, number), login, sha=sha, task_id=task_id, started=started, model=model,
+            )
+        except SweepError as exc:
+            raise RecordError(f"comment lookup failed: {exc}") from exc
+    _require_qualified_reviewer(
+        facts, task=task, model=model, family=family, review_mode=review_mode, low_tier=low_tier, published=published,
+    )
     reply = repository_relative_reply(reply, task=task, primary_root=review_root)
     chunk = _item_chunk(task, reply, verdict, source_claims_validated=ukrainian and verdict == "APPROVED")
     scope_commits = tuple(commit.sha for commit in scope.commits) if mixed_pair else None
@@ -5659,6 +5679,8 @@ def record(
                         raise RecordError("existing verdict marker was edited or conflicts with task")
                     existing = item
                     break
+        if published and existing is None:
+            raise RecordError("the published verdict of a former seat is no longer on the PR")
         if existing_verdict in REJECTED:
             # A rejection already on the PR (an earlier recorder, or an approval gate that refused) is kept on retry.
             publish_p3_approval = False
@@ -5682,7 +5704,7 @@ def record(
                     )
                 else:
                     _require_security_approval(
-                        reply, critical=critical, critical_seat=_critical_review_seat(task, model),
+                        reply, critical=critical, critical_seat=_critical_review_seat(task, model, published=published),
                         inherited=tuple(dict.fromkeys(name for name, _ in inherited)),
                     )
                 if repaired is not None:
