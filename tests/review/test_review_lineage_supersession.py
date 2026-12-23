@@ -33,7 +33,7 @@ CURRENT_SOL = current_sol()
 EARLY = "1" * 40
 APPROVED = "2" * 40
 CANDIDATE = "3" * 40
-SEATS = {"openai": (CURRENT_SOL, "codex"), "anthropic": ("claude-opus-5-5", "claude")}
+SEATS = {"openai": (CURRENT_SOL, "codex"), "anthropic": ("claude-opus-5-6", "claude")}
 
 
 def started(minute):
@@ -95,6 +95,33 @@ def report(*pairs, exclude_head=None):
 
 
 ORPHAN_REJECTION = "VERDICT: REQUEST_CHANGES\nF1 [P1] scripts/unit.py:1 the guard drops a case."
+
+
+@pytest.mark.parametrize("agent,old_model", [("claude", "claude-opus-5-5"), ("agy", "claude-opus-5-5-high")])
+def test_published_opus_55_round_keeps_its_identity_after_opus_56_takes_the_seat(agent, old_model):
+    """Defect class: moving the Claude seat invalidates an already published Opus 5.5 round."""
+    old_run, old_comment = review(
+        "opus-55-r1", EARLY, ORPHAN_REJECTION, minute=1, family="anthropic", model=old_model,
+    )
+    old_run = ReviewRun(old_run.task_id, {**old_run.record, "model": old_model, "agent": agent, "pr": 42}, old_run.reply)
+    current = review("opus-56-r2", APPROVED, "VERDICT: APPROVE", minute=2, family="anthropic")
+
+    assert lineage((old_run, old_comment), current) == (["anthropic"], [])
+
+
+@pytest.mark.parametrize("old_model,counts", [("claude-opus-5-5", ["anthropic"]), ("claude-haiku-5-5", None)])
+def test_published_opus_55_ukrainian_approval_still_counts_for_its_family(old_model, counts):
+    """Defect class: moving the Ukrainian seat drops its published approvals, or lets a model without a review role in."""
+    old_run, old_comment = review(
+        "opus-55-ukrainian", APPROVED, "VERDICT: APPROVE", minute=1, family="anthropic",
+        profile="ukrainian", model=old_model, author_models=[CURRENT_SOL, "gemini-4-neon-high"],
+    )
+    old_run = ReviewRun(old_run.task_id, {**old_run.record, "model": old_model}, old_run.reply)
+    if counts is None:
+        with pytest.raises(LineageRefused):
+            lineage((old_run, old_comment))
+    else:
+        assert lineage((old_run, old_comment)) == (counts, [])
 
 
 class UnhashableString(str):

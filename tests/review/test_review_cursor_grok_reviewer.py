@@ -37,13 +37,13 @@ CURRENT_SOL = current_sol()
 GROK_SEAT = "grok-4.7-native"
 GROK_SEATS = (GROK_SEAT,)
 RISKS = ("critical", "high", "medium", "low")
-AUTHORS = ("claude-opus-5-5", CURRENT_SOL, "grok-4.7", "cursor:auto")
+AUTHORS = ("claude-opus-5-6", CURRENT_SOL, "grok-4.7", "cursor:auto")
 SOL_STATES = {"healthy": None, "unavailable": {"codex": "unhealthy"}}
 
 
 @pytest.mark.parametrize("profile", ["code", "infra"])
 @pytest.mark.parametrize("risk", RISKS)
-@pytest.mark.parametrize("author", ["claude-opus-5-5", CURRENT_SOL, "grok-4.7", "cursor:grok-4.7-high", "composer-2.5",
+@pytest.mark.parametrize("author", ["claude-opus-5-6", CURRENT_SOL, "grok-4.7", "cursor:grok-4.7-high", "composer-2.5",
                                     "cursor:auto"])
 @pytest.mark.parametrize("health", ["healthy", "grok_dark"])
 def test_denominator_admission_and_independence(profile, risk, author, health):
@@ -104,7 +104,7 @@ def test_grok_never_reviews_its_own_adapter(path):
             author_model=CURRENT_SOL, risk=risk, owned_paths=(path,), claude_account=HOST_ACCOUNT,
         ))
         assert result.resolved_risk == "critical"
-        assert result.selected.name == "claude-opus-5-5"
+        assert result.selected.name == "claude-opus-5-6"
         grok = next(item for item in result.trace if item.name == GROK_SEAT)
         assert grok.status == "excluded"
         assert "subject exclusion" in grok.reason
@@ -149,7 +149,7 @@ def test_catalog_lists_native_grok_in_the_first_rung(risk):
     catalog = load_model_catalog()
     first_rung = catalog["review_ladders"][risk][0]
     peers = [
-        "openai_frontier_b", "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "gemini-4-neon-high",
+        "openai_frontier_b", "openai_frontier", "claude-opus-5-6", "gemini-4-neon-high",
         "gemini-4-neon-high-b",
     ]
     assert first_rung == [*peers, GROK_SEAT]
@@ -314,7 +314,7 @@ def test_a_grok_verdict_on_a_grok_authored_change_is_refused(monkeypatch, tmp_pa
         "grok-4.7-high",  # the dispatch slug is not the runtime's report
         "composer-2.5",
         "Composer 2.5",
-        "claude-opus-5-5",  # Cursor-routed Claude is not a pinned formal seat
+        "claude-opus-5-6",  # Cursor-routed Claude is not a pinned formal seat
     ],
 )
 def test_a_runtime_attested_cursor_identity_the_resolver_never_selects_is_refused(
@@ -344,7 +344,7 @@ def test_a_grok_or_kimi_verdict_through_any_other_harness_is_refused(monkeypatch
 
 
 @pytest.mark.usefixtures("_publishing")
-@pytest.mark.parametrize("model,family", [(CURRENT_SOL, "openai"), ("claude-opus-5-5", "anthropic")])
+@pytest.mark.parametrize("model,family", [(CURRENT_SOL, "openai"), ("claude-opus-5-6", "anthropic")])
 def test_native_primary_reviewers_are_still_recorded(monkeypatch, tmp_path, model, family):
     agent = "codex" if family == "openai" else "claude"
     result, comments = _record(monkeypatch, tmp_path, resolved_model=model, agent=agent, families=frozenset({"xai"}))

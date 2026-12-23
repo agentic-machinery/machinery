@@ -24,10 +24,13 @@ import pytest
 from lu_machinery import host_context
 from lu_machinery.common import test_slots
 from lu_machinery.dispatcher import write_boundary
+from lu_machinery.ops import page_browser
 from tests.dispatcher.test_placement_dispatch import protocol_server as protocol_server
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import host_layout as host_layout
+from tests.ops.test_page_browser import calling
 from tests.opsec.test_git_push_scan import push_sandbox  # noqa: F401
+from tests.wait_helpers import wait_until
 
 _ALL_DATA_ROOTS = write_boundary._DATA_ROOTS
 # One of GitHub's published address ranges; the launcher reads the real ones on the host.
@@ -2970,3 +2973,186 @@ def test_shared_review_does_not_substitute_launcher_for_repository_test_dependen
     assert code == 0, (receipt.get("reason"), output.out, output.err)
     assert "1 passed" in output.out
     assert not os.path.lexists(worktree / ".venv")
+
+
+_PAGE_CHECK = """
+import json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+from lu_machinery.ops.verify_pages import _LoopbackWebSocket
+
+deadline = time.monotonic() + 60
+socket = _LoopbackWebSocket(os.environ["LU_PAGE_BROWSER_CDP"], deadline=deadline)
+
+def call(method, params, session=None):
+    socket.send_text(json.dumps({"id": 1, "method": method, "params": params, **({"sessionId": session} if session else {})}),
+                     deadline=deadline)
+    while (reply := json.loads(socket.recv_text(deadline=deadline))).get("id") != 1:
+        pass
+    return reply["result"]
+
+def read(url, width, expression, ready):
+    target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
+    session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+    call("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+    call("Page.navigate", {"url": url}, session)
+    value = None
+    while not ready(value):
+        assert time.monotonic() < deadline, value
+        value = call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, session)["result"].get("value")
+    return value
+
+site = os.environ["LU_PAGE_BROWSER_URL"]
+print("PAGES", json.dumps({
+    "titles": [read(site, width, "document.title", lambda value: str(value).startswith("built-")) for width in (390, 1440)],
+    "private": [read("file://" + path, 800, "document.body && document.body.innerText", bool) for path in sys.argv[2:]],
+}))
+"""
+# System paths that every review sandbox hides: local installations and the host's own configuration.
+_HIDDEN_SYSTEM = ("/usr/local", "/etc/fonts/conf.d", "/etc/hostname")
+
+
+def test_read_only_worker_checks_a_built_page_at_both_widths_in_the_sandboxed_browser(primary, tmp_path, capfd):
+    """Defect class: no browser starts for a read-only worker, or the one it gets shows it files its view hides (#3154)."""
+    _, worktree, _ = primary
+    root = Path(write_boundary.__file__).resolve().parents[2]
+    private = tmp_path / "home" / "login.txt"
+    private.write_text("private\n", encoding="utf-8")
+    site = worktree / "dist"
+    site.mkdir()
+    (site / "index.html").write_text("<script>document.title = 'built-' + innerWidth</script>", encoding="utf-8")
+    (worktree / "check.py").write_text(_PAGE_CHECK, encoding="utf-8")
+    start = f"import sys; sys.path.insert(0, {str(root)!r}); from lu_machinery.ops.page_browser import main; raise SystemExit(main())"
+    code, receipt = _run(primary, shlex.join([
+        sys.executable, "-c", start, "--directory", str(site), "--", sys.executable, str(worktree / "check.py"), str(root),
+        str(private), *_HIDDEN_SYSTEM]))
+    output = capfd.readouterr()
+    assert code == 0, output.err[-2000:]
+    pages = json.loads(next(line for line in output.out.splitlines() if line.startswith("PAGES")).removeprefix("PAGES "))
+    assert pages["titles"] == ["built-390", "built-1440"]
+    assert ["ERR_FILE_NOT_FOUND" in text for text in pages["private"]] == [True] * (1 + len(_HIDDEN_SYSTEM)), pages["private"]
+    assert [(entry["verb"], entry["returncode"]) for entry in receipt["broker"]] == [("page-browser", 0)] * 2
+
+
+def test_page_browser_verb_survives_a_name_the_worker_took(broker, tmp_path):
+    """Defect class: what a worker leaves in its writable directory breaks the broker's own cleanup."""
+    (tmp_path / f"{'a' * 32}.devtools").mkdir()
+    broker.page_exchange = tmp_path
+    reply = broker._page_browser(_start())
+    assert (reply["returncode"], json.loads(reply["stdout"])["reason_code"]) == (1, "browser_sandbox_unavailable")
+    assert broker.page_browser is None
+
+
+def _start(name: str = "a", wait: float = 30, port: int = 4321) -> dict:
+    return {"action": "start", "browser": name * 32, "port": port, "deadline": time.monotonic() + wait}
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"action": "start"}, {"action": "stop"}, {**_start(), "port": 80}, {**_start(), "port": True},
+    {**_start(), "deadline": "soon"}, {**_start(), "browser": "../x"}, {**_start(), "binary": "/bin/sh"},
+    {"action": "stop", "browser": "a" * 32, "port": 4321}])
+def test_page_browser_verb_takes_only_a_port_and_a_deadline(broker, payload):
+    """Defect class: a read-only worker chooses what the host-side starter runs or mounts."""
+    assert "takes start with a port" in _refused(lambda: broker._page_browser(payload))
+
+
+def test_page_browser_requests_that_outlive_their_caller_leave_a_retry_alone(broker, tmp_path, monkeypatch):
+    """Defect class: the queued start or stop of a timed-out page check closes the browser of the next one."""
+    ended = []
+
+    class _Browser:
+        def __init__(self, exchange, port, name):
+            self.name = name
+
+        def start(self, deadline):
+            return "/devtools/browser/x"
+
+        def stop(self):
+            ended.append(self.name[0])
+
+    monkeypatch.setattr(write_boundary, "HostBrowser", _Browser)
+    broker.page_exchange = tmp_path
+    assert broker._page_browser(_start("b"))["returncode"] == 0
+    late = broker._page_browser(_start("a", wait=-1))
+    assert json.loads(late["stdout"])["reason_code"] == "browser_startup_timeout"
+    broker._page_browser({"action": "stop", "browser": "a" * 32})
+    broker.caller, killed = socket.socketpair()
+    killed.shutdown(socket.SHUT_WR)
+    killed.close()
+    with broker.caller:
+        assert json.loads(broker._page_browser(_start("d"))["stdout"])["reason_code"] == "browser_startup_timeout"
+    broker.caller, waiting = socket.socketpair()
+    waiting.shutdown(socket.SHUT_WR)  # as broker_call does before it waits for the reply
+    assert ended == [] and broker.page_browser.name == "b" * 32
+    broker._page_browser(_start("c"))  # a new check of the same run takes over
+    broker._page_browser({"action": "stop", "browser": "c" * 32})
+    assert ended == ["b", "c"] and broker.page_browser is None
+    broker.caller.close()
+    waiting.close()
+
+
+def test_a_page_check_that_is_never_admitted_leaves_the_running_one_its_site(tmp_path, monkeypatch):
+    """Defect class: an overlapping check takes the socket of the running one, which then sees the wrong site or none."""
+    monkeypatch.chdir(tmp_path)  # short names, for the socket path limit
+    monkeypatch.setattr(write_boundary, "PAGE_BROWSER_INSIDE", Path("."))
+    monkeypatch.setenv(write_boundary.BROKER_ENV, "absent.sock")
+    with socket.create_server(("127.0.0.1", 0)) as site, socket.create_server(("127.0.0.1", 0)) as other:
+        site.settimeout(10)
+        other.settimeout(0.2)
+        running, late = (page_browser.PageBrowser("127.0.0.1", server.getsockname()[1]) for server in (site, other))
+        with monkeypatch.context() as admitted:
+            admitted.setattr(page_browser._BrokerBrowser, "start", lambda self, deadline: "/devtools/browser/x")
+            running.start(time.monotonic() + 30)
+        try:
+            with pytest.raises(page_browser.PageBrowserError):  # the broker does not answer this one
+                late.start(time.monotonic() + 30)
+            with socket.socket(socket.AF_UNIX) as browser:
+                browser.connect(str(next(tmp_path.glob(f"{running.name}.site")).relative_to(tmp_path)))
+                site.accept()[0].close()
+            with pytest.raises(TimeoutError):
+                other.accept()
+        finally:
+            running.stop()
+
+
+def test_page_browser_start_ends_with_the_callers_time(tmp_path, monkeypatch):
+    """Defect class: a page check outlives its own budget because the launcher's queue or its cleanup takes longer."""
+    monkeypatch.chdir(tmp_path)  # short names, for the socket path limit
+    monkeypatch.setattr(write_boundary, "PAGE_BROWSER_INSIDE", Path("."))
+    with socket.socket(socket.AF_UNIX) as busy:  # it accepts each request and never answers
+        busy.bind("busy.sock")
+        busy.listen(4)
+        monkeypatch.setenv(write_boundary.BROKER_ENV, "busy.sock")
+        deadline = time.monotonic() + 3
+        with pytest.raises(page_browser.PageBrowserError) as failure:
+            page_browser.PageBrowser("127.0.0.1", 4321).start(deadline)
+        assert time.monotonic() < deadline + 2
+    assert failure.value.reason_code == "browser_startup_timeout"
+
+
+@pytest.mark.parametrize("cancelled", ["run", "page check"])
+def test_a_page_browser_that_is_still_starting_ends_with_whoever_asked(broker, tmp_path, monkeypatch, cancelled):
+    """Defect class: a cancelled run or page check leaves the browser that was starting on the host."""
+    fake = tmp_path / "bin" / "browser"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\nexec sleep 60\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv(page_browser.BROWSER_BIN_ENV, str(fake))
+    broker.page_exchange = tmp_path / "exchange"
+    broker.page_exchange.mkdir()
+    replies = []
+    request = threading.Thread(target=lambda: replies.append(broker._page_browser(_start(wait=40))))
+    with calling(broker.page_exchange, "a" * 32) as end_check:
+        request.start()
+        wait_until(lambda: broker.page_browser is not None and broker.page_browser.browser is not None, timeout=30,
+                   message="the browser waits for its announcement")
+        started = [broker.page_browser.browser, broker.page_browser.holder]
+        broker.server, broker.thread, broker.connections = socket.socket(), request, {request}
+        if cancelled == "run":
+            broker.cleanup()
+        else:
+            end_check()
+        request.join(timeout=15)
+    assert [process.returncode is not None for process in started] == [True, True]
+    assert not request.is_alive() and broker.page_browser is None
+    assert replies[0]["returncode"] == 1 and json.loads(replies[0]["stdout"])["reason_code"].startswith("browser_")
+    broker.server.close()

@@ -276,7 +276,7 @@ def test_same_family_refused(monkeypatch, low_review, tmp_path):
     assert comments == [] and statuses == []
 
 
-@pytest.mark.parametrize("model,family", [("claude-opus-5-5", "anthropic"), (CURRENT_SOL, "openai")])
+@pytest.mark.parametrize("model,family", [("claude-opus-5-6", "anthropic"), (CURRENT_SOL, "openai")])
 def test_formal_reviewer_still_admits_opus_and_sol(model, family):
     recorder._require_formal_reviewer(cursor=False, reported=model, model=model, family=family)
 
@@ -310,7 +310,7 @@ def test_head_and_branch_mismatch_refused(monkeypatch, low_review, tmp_path):
                  {"filename": "curriculum/l2-uk-en/a1/example.md", "status": "modified"}]
     marker_fields = dict(sha=task["worktree_base_sha"], task_id="review-one", started=task["started_at"],
                          verdict="APPROVED", model=task["model"], family="google", reply="VERDICT: APPROVE",
-                         author_models=["claude-opus-5-5"])
+                         author_models=["claude-opus-5-6"])
     stamp = "2026-09-23T13:00:00Z"
     comments.append({"body": recorder.build_comment(**marker_fields), "user": {"login": "fleet"},
                      "author_association": "MEMBER", "created_at": stamp, "updated_at": stamp})
@@ -921,7 +921,7 @@ def test_marker_attests_author_families():
     line = "Author families: openai, xai\n"
     fields = dict(
         sha=SHA, task_id="review-one", started="2026-09-23T12:00:00.000001+00:00", verdict="APPROVED",
-        model="claude-opus-5-5", family="anthropic", reply="VERDICT: APPROVE",
+        model="claude-opus-5-6", family="anthropic", reply="VERDICT: APPROVE",
         author_models=(CURRENT_SOL, "grok-4.7-high"),
     )
     for legacy in (recorder.build_comment(**fields), recorder.build_comment(**fields, withheld_findings=0)):
@@ -1044,7 +1044,7 @@ def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatc
     write_task(
         tasks, task_id="branch-review", schema_version=2, mode="read-only", status="running",
         review_branch=BRANCH, pinned_head=staging[0], worktree_base_sha=staging[0],
-        review_profile="code", review_author_model="claude-opus-5-5", review_risk="high", reply="",
+        review_profile="code", review_author_model="claude-opus-5-6", review_risk="high", reply="",
     )
     charged = recorder.budget_check(REPOSITORY, 42, task_root=tasks)
     assert charged["unrecorded_rounds"] == [{"head": staging[0], "tasks": ["branch-review"]}]
@@ -1447,7 +1447,7 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
         head = f"{round_number:040x}"
         task_id = f"previous-{round_number}"
         write_task(tasks, task_id=task_id, pr=42, worktree_base_sha=head, review_risk=risk,
-                   agent="claude", model="claude-opus-5-5", reply="VERDICT: REQUEST_CHANGES")
+                   agent="claude", model="claude-opus-5-6", reply="VERDICT: REQUEST_CHANGES")
         comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=task_id))
 
     args = SimpleNamespace(pr=42, branch=BRANCH)
@@ -2392,7 +2392,7 @@ def test_import_publications_keeps_only_trusted_unedited_verdicts_of_record(tmp_
                                                   if task_id == "write-task" else {})})
     other_head = "c" * 40
     written = recorded_verdict(SHA, "CHANGES_REQUESTED", task_id="p3-review")
-    started = {"sha": SHA, "started": "2026-09-23T11:00:00.000001+00:00", "model": "claude-opus-5-5",
+    started = {"sha": SHA, "started": "2026-09-23T11:00:00.000001+00:00", "model": "claude-opus-5-6",
                "family": "anthropic"}
     comments = [
         recorded_verdict(SHA, "CHANGES_REQUESTED", task_id="fresh-review"),
@@ -2855,7 +2855,7 @@ def test_inherited_security_finding_omitted_from_the_latest_reply_blocks(monkeyp
         marker = prior["body"].rsplit("\n", 1)[1]
         prior["body"] = recorder.build_comment(
             sha=OTHER, task_id="review-zero", started="2026-09-23T11:00:00.000001+00:00",
-            verdict="CHANGES_REQUESTED", model="claude-opus-5-5", family="anthropic", reply="",
+            verdict="CHANGES_REQUESTED", model="claude-opus-5-6", family="anthropic", reply="",
             withheld_findings=1,
         )
         assert prior["body"].endswith(marker)
@@ -2889,7 +2889,7 @@ def _security_rounds(monkeypatch, tmp_path, *, author="google", path="lu_machine
     prior = recorded_verdict(OTHER, "CHANGES_REQUESTED", task_id="origin-review")
     comments.append(prior)
     common = dict(schema_version=2, pr=42, review_branch=BRANCH, review_mode="cross_family",
-                  mode="read-only", agent="claude", model="claude-opus-5-5", review_profile="infra")
+                  mode="read-only", agent="claude", model="claude-opus-5-6", review_profile="infra")
     finding = security_reply("incorrect")
     write_task(tasks, task_id="origin-review", **common, worktree_base_sha=OTHER, pinned_head=OTHER,
                reply=finding, result_sha256=hashlib.sha256(finding.encode()).hexdigest(), run_nonce="1" * 32,
@@ -2977,6 +2977,102 @@ def test_inherited_signal_does_not_force_ukrainian_reviewer_to_repeat_security_s
     marker = sweep.parse_marker(comments[-1]["body"])
     assert marker["review_profile"] == "ukrainian" and marker["sources_calls"] == 3
     assert sweep.lookup_verdict(comments, SHA, "fleet").ukrainian_seats == ("openai",)
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("governed", [False, True], ids=["independent", "governs-its-harness"])
+@pytest.mark.parametrize("agent", ["claude", "agy"])
+def test_signoff_published_by_the_model_that_left_the_seat_still_counts(monkeypatch, tmp_path, agent, governed):
+    """Defect class: moving the Claude seat voids a sign-off Opus 5.5 published, which blocks every later approval."""
+    tasks, comments, calls, _ = _security_rounds(monkeypatch, tmp_path)
+    comments[-1]["body"] = comments[-1]["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    path = tasks / "critical-review.json"
+    task = {**json.loads(path.read_text()), "agent": agent, "model": "claude-opus-5-5"}
+    if governed:
+        task["review_subject_seats"] = [agent]
+    path.write_text(json.dumps(task))
+    if governed:
+        with pytest.raises(recorder.RecordError, match=rf"subject exclusion: .*\(subject seat {agent}\)"):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls["posts"] == 1
+        return
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == "APPROVED" and calls["posts"] == 2
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("case", ["posted", "never-posted", "edited", "outside-login", "other-run"])
+def test_retry_finishes_only_a_verdict_posted_before_its_model_left_the_seat(monkeypatch, tmp_path, case):
+    """Defect class: after a seat move an interrupted publication cannot restore its commit status or receipt,
+    or the exception for it admits a first publication by the former seat."""
+    tasks, comments, calls, statuses = _security_rounds(monkeypatch, tmp_path)
+    path = tasks / "critical-review.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "model": "claude-opus-5-5"}))
+    comment = comments[-1]
+    comment["body"] = comment["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    if case == "never-posted":
+        comments.pop()
+    elif case == "edited":
+        comment["updated_at"] = "2026-09-23T12:30:00Z"
+    elif case == "outside-login":
+        comment["user"] = {"login": "someone-else"}
+    elif case == "other-run":
+        comment["body"] = comment["body"].replace("11:40:00", "11:41:00")
+    statuses.clear()
+    if case != "posted":
+        with pytest.raises(recorder.RecordError, match="claude/claude-opus-5-5 is not a catalog review candidate"):
+            recorder.record("critical-review", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls["posts"] == 1 and not statuses
+        return
+    result = recorder.record("critical-review", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert (result["comment"], result["publication_marker"], calls["posts"]) == ("existing", "stored", 1)
+    assert [row["state"] for row in statuses] == ["success"]
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("classification", [
+    {"review_profile": "ukrainian"},
+    {"review_profile": "infra", "review_language_lane": True},
+], ids=["profile", "language-lane"])
+@pytest.mark.parametrize("case, refusal", [
+    ("posted", None),
+    ("never-posted", "needs an eligible Sources-enabled seat"),
+    ("edited", "needs an eligible Sources-enabled seat"),
+    ("other-route", "needs an eligible Sources-enabled seat"),
+    ("no-sources", "Sources"),
+])
+def test_retry_finishes_only_a_posted_ukrainian_verdict_of_the_former_seat(
+    monkeypatch, tmp_path, classification, case, refusal,
+):
+    """Defect class: the Ukrainian seat allowlist refuses to finish a verdict Opus 5.5 posted before the seat moved,
+    or the exception for it admits an unposted verdict, another route or a review without Sources calls."""
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path, families={"openai"})
+    statuses = _recording_statuses(monkeypatch)
+    write_task(tasks, task_id="review-opus", agent="claude", model="claude-opus-5-6", sources_mcp_call_count=3,
+               **classification)
+    recorder.record("review-opus", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    path = tasks / "review-opus.json"
+    task = {**json.loads(path.read_text()), "model": "claude-opus-5-5"}
+    [comment] = comments
+    comment["body"] = comment["body"].replace("claude-opus-5-6", "claude-opus-5-5")
+    if case == "never-posted":
+        comments.clear()
+    elif case == "edited":
+        comment["updated_at"] = "2026-09-23T14:00:00Z"
+    elif case == "other-route":
+        task["agent"] = "agy"
+    elif case == "no-sources":
+        task["sources_mcp_call_count"] = 0
+    path.write_text(json.dumps(task))
+    statuses.clear()
+    if refusal:
+        with pytest.raises(recorder.RecordError, match=refusal):
+            recorder.record("review-opus", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert calls["posts"] == 1 and not statuses
+        return
+    result = recorder.record("review-opus", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert (result["comment"], result["publication_marker"], calls["posts"]) == ("existing", "stored", 1)
+    assert [row["state"] for row in statuses] == ["success"]
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
@@ -3084,7 +3180,7 @@ def test_split_approval_never_substitutes_for_either_required_review(monkeypatch
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize("changes, refusal", [
-    (dict(review_profile="code", agent="claude", model="claude-opus-5-5"), "SECURITY_APPROVAL_REFUSED"),
+    (dict(review_profile="code", agent="claude", model="claude-opus-5-6"), "SECURITY_APPROVAL_REFUSED"),
     (dict(sources_mcp_call_count=0), "zero Sources MCP calls"),
     (dict(reply=approve_envelope(attested_payload(attestation=None, findings=(security_finding(),)))),
      "contradicting a verdict line|SECURITY_APPROVAL_REFUSED"),
@@ -3672,7 +3768,7 @@ def test_metadata_only_release_manifest_merges_without_a_ukrainian_seat(monkeypa
         "tests/test_generate_search_index.py",
     ]
     tasks, comments, _ = setup_record(monkeypatch, tmp_path, families={"openai"})
-    write_task(tasks, agent="claude", model="claude-opus-5-5", review_profile="infra", review_risk="critical",
+    write_task(tasks, agent="claude", model="claude-opus-5-6", review_profile="infra", review_risk="critical",
                reply=attested_approval())
     recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert sweep.lookup_verdict(comments, SHA, "fleet").ukrainian_seats == ()
@@ -3731,7 +3827,7 @@ def test_code_approval_of_google_authored_learner_content_counts_one_missing_sea
     comments.append({**recorded_verdict(SHA, "APPROVED", task_id="legacy-review"), "id": 0})
     statuses = []
     monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
-    write_task(tasks, agent="claude", model="claude-opus-5-5", review_profile="infra", review_risk="critical",
+    write_task(tasks, agent="claude", model="claude-opus-5-6", review_profile="infra", review_risk="critical",
                reply=attested_approval())
     recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert statuses[-1]["state"] == "pending"
@@ -3790,11 +3886,11 @@ def test_sol_authored_opus_approval_passes_and_gemini_author_needs_an_independen
     tasks, comments, _ = setup_record(monkeypatch, sol_root, families={"openai"})
     statuses = []
     monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
-    record_seat(tasks, sol_root, "review-opus", agent="claude", model="claude-opus-5-5")
+    record_seat(tasks, sol_root, "review-opus", agent="claude", model="claude-opus-5-6")
     assert statuses[-1]["state"] == "success"
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
     [opus_comment] = comments
-    ineligible = {**opus_comment, "body": opus_comment["body"].replace("claude-opus-5-5", "claude-sonnet-5-5")}
+    ineligible = {**opus_comment, "body": opus_comment["body"].replace("claude-opus-5-6", "claude-sonnet-5-5")}
     assert sweep.lookup_verdict([ineligible], SHA, "fleet", learner_content=True).state != "APPROVED"
     assert len(merge(monkeypatch, comments)) == 1
 
@@ -3845,13 +3941,13 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
 
     bare = recorder.build_comment(
         sha=SHA, task_id="review-bare", started="2026-09-23T12:00:00.000001+00:00",
-        verdict="APPROVED", model="claude-opus-5-5", family="anthropic", reply="VERDICT: APPROVE",
+        verdict="APPROVED", model="claude-opus-5-6", family="anthropic", reply="VERDICT: APPROVE",
         review_profile="ukrainian", sources_mcp_call_count=3,
     )
     named = recorder.build_comment(
         sha=SHA, task_id="review-named", started="2026-09-23T12:00:01.000001+00:00",
         verdict="APPROVED", model="gemini-4-neon-high", family="google", reply="VERDICT: APPROVE",
-        review_profile="ukrainian", sources_mcp_call_count=3, author_models=("claude-opus-5-5",),
+        review_profile="ukrainian", sources_mcp_call_count=3, author_models=("claude-opus-5-6",),
     )
     alone = sweep.lookup_verdict([comment(bare, 1)], SHA, "fleet")
     assert alone.state == sweep.NEEDS_SEAT
@@ -3927,9 +4023,9 @@ def test_ukrainian_quorum_denominator_and_multifamily_pairs():
 @pytest.mark.parametrize(
     ("author_models", "remaining_family", "remaining_model", "author_family", "author_model"),
     [
-        (("gpt-6.2-sol", "gemini-4-neon-high"), "anthropic", "claude-opus-5-5", "openai", CURRENT_SOL),
-        (("gpt-6.2-sol", "claude-opus-5-5"), "google", "gemini-4-neon-high", "openai", CURRENT_SOL),
-        (("gemini-4-neon-high", "claude-opus-5-5"), "openai", CURRENT_SOL, "google", "gemini-4-neon-high"),
+        (("gpt-6.2-sol", "gemini-4-neon-high"), "anthropic", "claude-opus-5-6", "openai", CURRENT_SOL),
+        (("gpt-6.2-sol", "claude-opus-5-6"), "google", "gemini-4-neon-high", "openai", CURRENT_SOL),
+        (("gemini-4-neon-high", "claude-opus-5-6"), "openai", CURRENT_SOL, "google", "gemini-4-neon-high"),
     ],
 )
 def test_publisher_verdict_reader_multifamily_ukrainian_quorum(
@@ -4033,13 +4129,13 @@ def test_publisher_verdict_reader_all_three_authors_fails_closed_with_reason(mon
     from lu_machinery.opsec import prepublish as gate
 
     stamp = "2026-09-23T13:00:00Z"
-    all_three_models = ("gpt-6.2-sol", "gemini-4-neon-high", "claude-opus-5-5")
+    all_three_models = ("gpt-6.2-sol", "gemini-4-neon-high", "claude-opus-5-6")
     body = recorder.build_comment(
         sha=SHA,
         task_id="review-all-three",
         started="2026-09-23T12:00:00.000001+00:00",
         verdict="APPROVED",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         family="anthropic",
         reply="VERDICT: APPROVE",
         review_profile="ukrainian",
@@ -4808,7 +4904,7 @@ def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp
     reply = "VERDICT: APPROVE\n```json\n" + json.dumps({"summary": "Looks sound.", "sources": excerpt}) + "\n```\n"
     write_task(
         tasks, reply=reply, review_profile="ukrainian", sources_mcp_call_count=1, run_nonce=nonce,
-        agent="claude", model="claude-opus-5-5", write_boundary={
+        agent="claude", model="claude-opus-5-6", write_boundary={
             "status": "ran", "canary_passed": True,
             "sources": {"completed": 1, "capture_sha256": hashlib.sha256(capture).hexdigest()},
         },
@@ -4984,7 +5080,7 @@ def test_mixed_family_branch_resolves_one_seat_per_family(tmp_path, monkeypatch)
     assert len(payload["quorum"]) == 2
     seats = {seat["family"]: seat for seat in payload["quorum"]}
     assert set(seats) == {"anthropic", "openai"}
-    assert {seat["concrete_model"] for seat in seats.values()} == {"claude-opus-5-5", CURRENT_SOL}
+    assert {seat["concrete_model"] for seat in seats.values()} == {"claude-opus-5-6", CURRENT_SOL}
     assert seats["anthropic"]["scope"] == {
         "reviewer_family": "anthropic", "author_family": "openai", "commits": [openai], "context_head": openai,
     }
@@ -5050,7 +5146,7 @@ def test_mixed_family_head_needs_both_family_approvals(tmp_path, monkeypatch):
     )["comment"] == "posted"
     assert sweep.parse_marker(comments[1]["body"]) == marker
     assert statuses == ["pending"] and sweep.lookup_verdict(comments, head, "fleet").state == sweep.NEEDS_SEAT
-    write_task(tasks, task_id="review-two", agent="claude", model="claude-opus-5-5",
+    write_task(tasks, task_id="review-two", agent="claude", model="claude-opus-5-6",
                worktree_base_sha=head, review_risk="critical", reply=attested_approval())
     recorder.record("review-two", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert statuses == ["pending", "success"] and calls["posts"] == 3
@@ -5067,7 +5163,7 @@ def test_mixed_family_head_needs_both_family_approvals(tmp_path, monkeypatch):
         github._refuse_incomplete_seats(REPOSITORY, 42, moved, None, tmp_path, {})
 
     approved = list(comments)
-    for agent, model in (("claude", "claude-opus-5-5"), ("codex", CURRENT_SOL)):
+    for agent, model in (("claude", "claude-opus-5-6"), ("codex", CURRENT_SOL)):
         comments[:] = approved
         write_task(tasks, task_id="review-reject", agent=agent, model=model, worktree_base_sha=head,
                    review_risk="critical", reply="VERDICT: REQUEST_CHANGES\nA blocking defect remains.")
@@ -5188,7 +5284,7 @@ def test_three_family_head_needs_an_outside_approval_for_every_family(tmp_path, 
     assert statuses == ["pending"] and sweep.lookup_verdict(comments, head, "fleet").state == sweep.NEEDS_SEAT
     with pytest.raises(github.gate.PublishBlocked):
         github._refuse_incomplete_seats(REPOSITORY, 42, head, None, tmp_path, {})
-    write_task(tasks, task_id="review-two", agent="claude", model="claude-opus-5-5",
+    write_task(tasks, task_id="review-two", agent="claude", model="claude-opus-5-6",
                worktree_base_sha=head, review_risk="critical", reply=attested_approval())
     recorder.record("review-two", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     scoped = ",".join(sorted((openai, head)))
@@ -5255,7 +5351,7 @@ def test_single_family_branch_resolution_unchanged(tmp_path, monkeypatch):
     from tests.agent_runtime.test_authoring_review_feasibility import OPUS, REPOSITORY, SOL, mini_repo
     from tests.claude_route_accounts import HOST_ACCOUNT
 
-    for trailer, model, expected in ((OPUS, "claude-opus-5-5", "openai"), (SOL, CURRENT_SOL, "anthropic")):
+    for trailer, model, expected in ((OPUS, "claude-opus-5-6", "openai"), (SOL, CURRENT_SOL, "anthropic")):
         directory = tmp_path / expected
         directory.mkdir()
         repo = mini_repo(directory, monkeypatch)
@@ -5303,7 +5399,7 @@ def test_author_task_under_either_baked_slug_binds_to_the_review_repository(tmp_
     repository's task once the review names the other slug, so every review across the transfer refuses."""
     _transferred(monkeypatch, active)
     (tmp_path / "author-one.json").write_text(json.dumps(
-        {"task_id": "author-one", "repository": stored, "agent": "claude", "model": "claude-opus-5-5"},
+        {"task_id": "author-one", "repository": stored, "agent": "claude", "model": "claude-opus-5-6"},
     ))
 
     def attribute():

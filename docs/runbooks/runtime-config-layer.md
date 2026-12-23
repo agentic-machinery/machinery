@@ -25,6 +25,7 @@ Operational configuration shipped in `lu_machinery/config/` can be adjusted at r
 - **YAML and JSON mappings (default `merge_mode: merge`):** nested mappings deep-merge over the packaged file in `lu_machinery/config/`; scalars and lists replace; explicit `null` clears optional keys.
 - **Full-file replacement:** include top-level `merge_mode: replace` in a YAML/JSON override (stripped before schema validation), or place a TSV/text override file (e.g. `launcher_stream_aliases.tsv`).
 - **Loud validation:** every merged document is validated against its schema before use. Malformed syntax, duplicate keys, non-finite numbers, wrong types, out-of-range values, or unknown keys raise `ConfigOverrideError` naming the exact file and dotted key path. Malformed overrides never silently fall back to defaults.
+- **Roles that lag a seat move:** a `roles` list in a `model_catalog.yaml` override replaces the packaged list. If it lacks `ukrainian_review` for the model that holds a Ukrainian review seat, the catalog still loads. That seat then takes no Ukrainian review, and each load and `check` logs a warning that names the block to remove. Only the missing role is excused: any other fault in the override gets the same refusal as with complete roles, and the same gap in the packaged catalog is refused.
 - **Live reads:** files are read fresh from disk on each call so edits take effect immediately.
 
 ## What changes on the next decision

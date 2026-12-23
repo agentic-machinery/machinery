@@ -142,7 +142,7 @@ def test_qwen_agent_refused_and_override_env_allows(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setenv("LU_ROUTING_GUARD_OVERRIDE", "1")
     assert_agent_routing_allowed("qwen", context="test")
-    assert_model_routing_allowed("openrouter/anthropic/claude-opus-5-5", context="test")
+    assert_model_routing_allowed("openrouter/anthropic/claude-opus-5-6", context="test")
 
 
 def test_opencode_transport_is_wired() -> None:

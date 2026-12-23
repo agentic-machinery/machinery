@@ -177,7 +177,7 @@ def recorded_verdict(sha, verdict, *, task_id="prior-review", mode="cross_family
         task_id=task_id,
         started="2026-09-23T11:00:00.000001+00:00",
         verdict=verdict,
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         family="anthropic",
         reply=f"VERDICT: {verdict}",
         review_mode=mode,

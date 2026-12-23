@@ -233,7 +233,7 @@ def test_cto_epics_refusal_gates_execute_without_dry_run(
 
 @pytest.mark.parametrize(
     "name, model",
-    ((WRAPPERS[0], "claude-opus-5-6"), (WRAPPERS[0], "claude-opus-5-5[1m]"), (WRAPPERS[1], CURRENT_SOL)),
+    ((WRAPPERS[0], "claude-opus-5-6"), (WRAPPERS[0], "claude-opus-5-6[1m]"), (WRAPPERS[1], CURRENT_SOL)),
 )
 def test_scope_reentry_preserves_cto_defaults_and_explicit_opus(tmp_path: Path, name: str, model: str) -> None:
     root, env = _runtime_checkout(tmp_path)
@@ -1260,7 +1260,7 @@ def test_cto_pointer_names_cto_lane_and_operator_escalation(
 def test_cto_prompt_does_not_rearm_wakes_after_restart(tmp_path):
     """A CTO inheriting ordinary driver instructions would start worker waits after requesting a restart."""
     log = tmp_path / "launch"
-    result = run_launcher("start-claude-cto.sh", "--epic", "epics", "--model", "claude-opus-5-5", "KICK",
+    result = run_launcher("start-claude-cto.sh", "--epic", "epics", "--model", "claude-opus-5-6", "KICK",
                           env={"LAUNCHER_DRY_RUN_ARGV_FILE": str(log)})
     assert result.returncode == 0, result.stderr
     prompt = log.read_bytes().decode().removesuffix("\0").split("\0")[-1]

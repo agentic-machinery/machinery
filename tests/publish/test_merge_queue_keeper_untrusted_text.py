@@ -94,13 +94,13 @@ class Transport:
         raise AssertionError(f"unexpected gh operation: {verb}")
 
     def comments(self, *, ejection: bool = False) -> list[str]:
-        """Published PR comments: the reason comments, or with ``ejection`` the one ejection alert.
+        """Published PR comments: the reason comments, or with ``ejection`` the one queue-exit alert.
 
-        Every ejected PR also gets the alert, which carries only the PR number and run IDs.
+        Every PR that left the queue also gets the alert, which carries only the PR number and run IDs.
         """
         return [
             body for verb, _, body in self.sent
-            if verb == "pr comment" and ("reason=ejected -->" in body) is ejection
+            if verb == "pr comment" and any(f"reason={reason} -->" in body for reason in ("ejected", keeper.EXIT_UNKNOWN)) is ejection
         ]
 
 

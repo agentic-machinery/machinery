@@ -9,11 +9,10 @@ from fastapi import FastAPI
 
 from lu_machinery.api.fleet_router import router as fleet_router
 from lu_machinery.api.monitor_context import production_context
-from lu_machinery.api.route_contracts import contract_for_route
 from lu_machinery.common.repo_root import machinery_path
 
 
-def test_fleet_routes_are_registered_get_only_and_contracted() -> None:
+def test_fleet_routes_are_registered_get_only() -> None:
     observer_app = FastAPI()
     observer_app.state.ctx = production_context()
     observer_app.include_router(fleet_router, prefix="/api/fleet")
@@ -22,21 +21,14 @@ def test_fleet_routes_are_registered_get_only_and_contracted() -> None:
 
     expected = {
         "/api/fleet/health",
-        "/api/fleet/overview",
-        "/api/fleet/operations",
         "/api/fleet/seats",
         "/api/fleet/deliveries",
         "/api/fleet/messages/{message_id}/body",
         "/api/fleet/messages/{message_id}/thread",
-        "/api/fleet/authority/jobs",
         "/api/fleet/acp/conversations",
-        "/api/fleet/acp/conversations/{conversation_id}",
     }
     assert paths == expected
     assert all(set(openapi[path]) == {"get"} for path in paths)
-    operations_contract = contract_for_route("/api/fleet/operations", "http")
-    assert operations_contract is not None
-    assert operations_contract.pattern == "/api/fleet/operations"
 
 
 def _render_worker_panel(*hosts: dict, snapshot_state: str = "fresh") -> str:

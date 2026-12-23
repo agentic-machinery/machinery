@@ -408,7 +408,7 @@ def test_review_launch_cannot_lose_protections_or_repeat_core(
     switch.parent.mkdir(exist_ok=True)
     switch.touch()
 
-    models = {"codex": MODEL, "claude": "claude-opus-5-5", "agy": "gemini-4-neon-high"}
+    models = {"codex": MODEL, "claude": "claude-opus-5-6", "agy": "gemini-4-neon-high"}
     code, output = world.dispatch("--agent", agent, "--model", models[agent], "--review-profile", profile,
                                   "--risk", risk, "--require-review-verdict")
     assert code == 0, output.err
@@ -522,7 +522,7 @@ def test_welcome_cannot_drop_protections_or_mistake_a_turn_for_a_writer(
     switch = tmp_path / "machinery/start-pages"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     switch.parent.mkdir(exist_ok=True)
-    models = {"codex": MODEL, "claude": "claude-opus-5-5", "agy": "gemini-4-neon-high"}
+    models = {"codex": MODEL, "claude": "claude-opus-5-6", "agy": "gemini-4-neon-high"}
     flags = ["--agent", agent, "--model", models[agent], "--base", "origin/main"]
     task = "turn-example" if role == "coordinator" else "task-example"
     if role == "coordinator":

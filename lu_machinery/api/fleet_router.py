@@ -1,17 +1,15 @@
 """Unified, read-only observer for the durable fleet communications plane.
 
-Health and overview read the resolved authority through read-only storage
-handles. SQLite-shaped detail routes refuse PostgreSQL explicitly. Only the
-guarded message body route reads artifacts. No read initializes schema, writes
-a receipt or invokes an agent.
+Health reads the resolved authority through read-only storage handles.
+SQLite-shaped detail routes refuse PostgreSQL explicitly. Only the guarded
+message body route reads artifacts. No read initializes schema, writes a
+receipt or invokes an agent.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import math
 import os
 import re
 import sqlite3
@@ -28,10 +26,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery import state_paths
-from lu_machinery.common import json_depth
 from lu_machinery.control_plane import storage
 from lu_machinery.control_plane.health import read_failure_code
-from lu_machinery.fleet_comms import message_plane, migrations
+from lu_machinery.fleet_comms import message_plane
 from lu_machinery.fleet_comms.artifacts import (
     ArtifactExpiredError,
     ArtifactStoreError,
@@ -55,7 +52,6 @@ from lu_machinery.fleet_comms.efficiency_metrics import (
     recipient_seat_map,
 )
 from lu_machinery.fleet_comms.message_plane import read_plane_status
-from lu_machinery.fleet_comms.opsec_store import COMMS_RESPONSE_SCHEMA_VERSION, store_descriptor
 from lu_machinery.fleet_comms.paths import (
     RETIRED_LOCAL_PLANE_MESSAGE,
     PlaneRootAnchorError,
@@ -73,12 +69,10 @@ from lu_machinery.session_streams.model import STREAM_ID_RE, parse_timestamp
 
 from . import fleet_workers_collect, panel_values
 from .monitor_context import MonitorContext, get_ctx, resolve_context
-from .product_contribution import fleet_batches
 from .runtime_router import (
     _AcpBodyEncodingError,
     _AcpRedactionDepthExceeded,
     _redact_and_sanitize_text,
-    get_acp_conversation,
     list_acp_conversations,
     local_body_read_refusal_response,
     recent_runtime_records,
@@ -93,7 +87,6 @@ except ModuleNotFoundError as exc:
         raise
 else:
     _DATABASE_ERRORS += (PostgresError,)
-_OVERVIEW_ERRORS: tuple[type[Exception], ...] = (*_DATABASE_ERRORS, storage.ControlPlaneError)
 
 router = APIRouter(tags=["fleet"])
 # Fleet read models served stale-while-revalidate (``state_helpers.swr_route``):
@@ -111,7 +104,6 @@ MAX_PAGE_SIZE = 100
 MAX_DETAIL_ROWS = 100
 MAX_ACP_SCAN = 500
 MAX_ACTIVITY_SCAN = 500
-MAX_OPERATIONS_ITEMS = 50
 AUTHORITY_HEALTH_WINDOW_HOURS = 24
 
 _DELIVERY_STATES = frozenset(get_args(AuthorityDeliveryState))
@@ -122,57 +114,6 @@ _DELIVERY_KINDS = frozenset({
     "discussion-root", "discussion-result", "ownership_requeue",
     "note", "status", "decision", "report", "question", "reply", "handoff", "task",
 })
-
-_BATCH_HEALTH = frozenset({"complete", "healthy", "stalled", "dead", "unknown"})
-_TRACK_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
-_PROBE_ERROR = re.compile(r"^ps: [A-Za-z][A-Za-z0-9_]{0,63}(?: \d{1,6})?$")
-_SAFE_FAILURE_PHASES = frozenset(
-    {"admission", "transport", "provider", "result_parse", "postprocess"}
-)
-_SAFE_FAILURE_CODES = frozenset(
-    {
-        "adapter_refused",
-        "conversation_state_missing",
-        "primary_cwd_rejected",
-        "protocol_output_limit",
-        "provider_unavailable",
-        "rate_limited",
-        "result_invalid",
-        "route_effort_conflict",
-        "route_model_conflict",
-        "timeout",
-        "transport_error",
-        "unknown",
-    }
-)
-
-_SAFE_METADATA_KEYS = frozenset(
-    {
-        "agent",
-        "completion_state",
-        "harness",
-        "legacy_message_id",
-        "model",
-        "plane_mode",
-        "pr_number",
-        "source",
-        "source_agent",
-        "stream_epic",
-        "task_family",
-        "task_id",
-        "transport",
-        "transport_mode",
-        "via",
-    }
-)
-_PROVENANCE_KEY_ALIASES = {"source": "Source", "agent": "Agent", "via": "Via"}
-_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b(api[_-]?key|authorization|password|secret|token)\b(\s*[:=]\s*)([^,;\s]+)"
-)
-_BEARER_TOKEN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
-_TOKEN_LITERAL = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})\b")
-
-
 
 
 def _plane_root(ctx: MonitorContext | None = None) -> Path:
@@ -298,66 +239,6 @@ def _safe_text(value: Any, *, limit: int = 160, fallback: str = "unknown") -> st
     return text[:limit]
 
 
-
-
-def _safe_metadata(value: Any) -> dict[str, Any]:
-    """Allowlist terse metadata fields rather than exposing arbitrary JSON."""
-    if not isinstance(value, str) or not value:
-        return {}
-    try:
-        raw = json_depth.loads(value, max_depth=512)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-
-    metadata: dict[str, Any] = {}
-    for key in sorted(_SAFE_METADATA_KEYS):
-        alias = _PROVENANCE_KEY_ALIASES.get(key)
-        item = raw.get(alias) if alias in raw else raw.get(key)
-        if isinstance(item, str):
-            metadata[key] = _safe_text(item, limit=120, fallback="")
-        elif isinstance(item, (int, bool)):
-            metadata[key] = item
-    return metadata
-
-
-def _first_label(*values: Any, fallback: str) -> str:
-    for value in values:
-        text = _safe_text(value, fallback="")
-        if text:
-            return text
-    return fallback
-
-
-def _provenance(
-    *,
-    metadata: dict[str, Any] | None = None,
-    source: Any = None,
-    agent: Any = None,
-    via: Any = None,
-) -> dict[str, str]:
-    """Normalize the Source / Agent / Via triplet used throughout the observer."""
-    metadata = metadata or {}
-    return {
-        "source": _first_label(
-            source,
-            metadata.get("source"),
-            metadata.get("source_agent"),
-            fallback="fleet-comms",
-        ),
-        "agent": _first_label(metadata.get("agent"), agent, fallback="unknown"),
-        "via": _first_label(
-            metadata.get("via"),
-            metadata.get("transport_mode"),
-            metadata.get("transport"),
-            metadata.get("harness"),
-            via,
-            fallback="fleet-comms",
-        ),
-    }
-
-
 def _collection(
     key: str,
     items: list[dict[str, Any]],
@@ -445,18 +326,10 @@ def _paged_query(
     )
 
 
-def _safe_plane_status(
-    ctx: MonitorContext | None = None,
-    *,
-    plane_root: Path | None = None,
-) -> dict[str, Any]:
+def _safe_plane_status(ctx: MonitorContext | None = None) -> dict[str, Any]:
     """Project the existing plane read model without paths or raw telemetry rows."""
     resolved_ctx = resolve_context(ctx)
-    status = (
-        read_plane_status(root=plane_root, recent_limit=0)
-        if plane_root is not None
-        else read_plane_status(repo_root=resolved_ctx.roots.state_root, recent_limit=0)
-    )
+    status = read_plane_status(repo_root=resolved_ctx.roots.state_root, recent_limit=0)
     mode = _safe_text(status.get("mode"), fallback="invalid")
     authority_active = mode == "authority"
     schema = status.get("schema") if isinstance(status.get("schema"), dict) else {}
@@ -494,12 +367,6 @@ def _safe_plane_status(
     }
 
 
-
-
-
-
-
-
 # The bottleneck slice is lifecycle statistics over every task record: a few seconds
 # old is fine, and a cold scan of today's ledger outlasts the request timeout. Serve it
 # stale-while-revalidate; the stored copy is refreshed by one background flight.
@@ -510,28 +377,10 @@ BOARD_BOTTLENECK_WAIT_S = 2.0
 BOARD_PR_LIST_TTL_S = 30.0
 
 
-
-
-
-
-
-
 # Dead letters the authority writes while cleaning up as designed (an operator's expire-stale
-# run, or mail to a task that has settled) are not faults. Both health projections skip them.
+# run, or mail to a task that has settled) are not faults. The health projection skips them.
 _EXPECTED_CLEANUP_REASONS = EXPECTED_CLEANUP_REASONS
 _TERMINAL_FAILURE_STATES = frozenset({"dead_lettered", "failed", "expired"})
-
-
-def _count_by_state(connection: Any, table: str, column: str) -> dict[str, int]:
-    if not _table_exists(connection, table):
-        return {}
-    try:
-        rows = connection.execute(
-            f"SELECT {column}, COUNT(*) FROM {table} GROUP BY {column} ORDER BY {column}"
-        ).fetchall()
-    except sqlite3.Error:
-        return {}
-    return {_safe_text(row[0], fallback="unknown"): int(row[1]) for row in rows}
 
 
 def _count_by_state_where(
@@ -679,133 +528,6 @@ def _runtime_activity_snapshot(since: str, ctx: MonitorContext | None = None) ->
     }
 
 
-def _non_negative_int(value: Any) -> int:
-    """Normalize legacy numeric fields without reflecting arbitrary values."""
-    if isinstance(value, bool):
-        return int(value)
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
-def _non_negative_float(value: Any) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    if not math.isfinite(number):
-        return 0.0
-    return max(0.0, round(number, 1))
-
-
-def _safe_probe_errors(raw: Any) -> list[str]:
-    """Keep process-probe failures that name the failure class, not a path or secret."""
-    if not isinstance(raw, list):
-        return []
-    errors: list[str] = []
-    for item in raw[:8]:
-        if not isinstance(item, str):
-            continue
-        text = " ".join(item.split())
-        if _PROBE_ERROR.fullmatch(text):
-            errors.append(text)
-    return errors
-
-
-def _safe_batch_projection(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        return {
-            "availability": "unavailable",
-            "total": 0,
-            "returned": 0,
-            "limit": MAX_OPERATIONS_ITEMS,
-            "truncated": False,
-            "running_processes": 0,
-            "by_health": {},
-            "tracks": [],
-        }
-
-    source = raw.get("tracks")
-    source_tracks = source if isinstance(source, dict) else {}
-    tracks: list[dict[str, Any]] = []
-    by_health: Counter[str] = Counter()
-    for raw_track, entry in sorted(source_tracks.items(), key=lambda item: str(item[0])):
-        if not isinstance(entry, dict):
-            continue
-        track = str(raw_track)
-        if not _TRACK_LABEL.fullmatch(track):
-            track = "unknown"
-        health = entry.get("health")
-        if health not in _BATCH_HEALTH:
-            health = "unknown"
-        by_health[health] += 1
-        if len(tracks) >= MAX_OPERATIONS_ITEMS:
-            continue
-        tracks.append(
-            {
-                "track": track,
-                "health": health,
-                "total_expected": _non_negative_int(entry.get("total_expected")),
-                "research_done": _non_negative_int(entry.get("research_done")),
-                "remaining": _non_negative_int(entry.get("remaining")),
-                "recent_30min": _non_negative_int(entry.get("recent_30min")),
-                "throughput_per_hour": _non_negative_float(
-                    entry.get("throughput_per_hour")
-                ),
-            }
-        )
-
-    errors = _safe_probe_errors(raw.get("errors"))
-    probe_failed = raw.get("running_processes", 0) is None or bool(errors)
-    projected = {
-        "availability": "degraded" if probe_failed else "available",
-        "total": sum(by_health.values()),
-        "returned": len(tracks),
-        "limit": MAX_OPERATIONS_ITEMS,
-        "truncated": sum(by_health.values()) > len(tracks),
-        "running_processes": (
-            None
-            if raw.get("running_processes", 0) is None
-            else _non_negative_int(raw.get("running_processes"))
-        ),
-        "by_health": dict(sorted(by_health.items())),
-        "tracks": tracks,
-    }
-    if errors:
-        projected["errors"] = errors
-    return projected
-
-
-async def _product_batch_snapshot(ctx: MonitorContext) -> dict[str, Any] | None:
-    """The product's raw curriculum batch snapshot, or ``None`` when no product supplies one."""
-    collect = fleet_batches()
-    if collect is None:
-        return None
-    return await asyncio.to_thread(collect, ctx)
-
-
-@router.get("/operations")
-async def fleet_operations(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
-    """Sanitized curriculum batch operations projection.
-
-    The legacy broker and zombie sections are removed with the legacy store (#515).
-    """
-    try:
-        batch_result = await _product_batch_snapshot(ctx)
-    except Exception:  # a failed product collector reads as unavailable, never a 500
-        logger.warning("Fleet operations could not collect the product batch snapshot")
-        batch_result = None
-    batches = _safe_batch_projection(batch_result)
-    return {
-        "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "read_only": True,
-        "writes_enabled": False,
-        "availability": batches["availability"],
-        "batches": batches,
-    }
-
-
 @router.get("/health")
 def fleet_health(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
     """Read-only health, mode, schema, and current authority posture."""
@@ -844,411 +566,6 @@ def fleet_health(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
         "runtime_activity": runtime_activity,
         **status,
     }
-
-
-_SQLITE_OVERVIEW_REQUIRED_TABLE_COUNT = 8
-_SQLITE_OVERVIEW_TABLES_SQL = """
-SELECT COUNT(*) FROM sqlite_master
-WHERE type = 'table' AND name IN (
-    'comms_schema_migrations',
-    'requests',
-    'comms_messages',
-    'formal_review_jobs',
-    'authority_jobs',
-    'authority_dead_letters',
-    'dead_letters',
-    'acp_conversations'
-)
-"""
-_SQLITE_OVERVIEW_SNAPSHOT_SQL = """
-SELECT
-    (SELECT CASE
-        WHEN MAX(
-            typeof(version) <> 'integer'
-            OR typeof(name) <> 'text'
-            OR typeof(checksum) <> 'text'
-        ) THEN NULL
-        ELSE json_group_array(json_array(version, name, checksum))
-     END
-     FROM (SELECT version, name, checksum FROM comms_schema_migrations ORDER BY version LIMIT ?)),
-    (SELECT CASE
-        WHEN MAX(typeof(k) NOT IN ('text', 'null')) THEN NULL
-        ELSE json_group_array(json_array(k, c))
-     END
-     FROM (SELECT state AS k, COUNT(*) AS c FROM requests GROUP BY state ORDER BY state)),
-    (SELECT CASE
-        WHEN MAX(typeof(k) NOT IN ('text', 'null')) THEN NULL
-        ELSE json_group_array(json_array(k, c))
-     END
-     FROM (SELECT state AS k, COUNT(*) AS c FROM authority_jobs WHERE job_kind = 'request' GROUP BY state ORDER BY state)),
-    (SELECT CASE
-        WHEN MAX(typeof(k) NOT IN ('text', 'null')) THEN NULL
-        ELSE json_group_array(json_array(k, c))
-     END
-     FROM (SELECT kind AS k, COUNT(*) AS c FROM comms_messages GROUP BY kind ORDER BY kind)),
-    (SELECT CASE
-        WHEN MAX(typeof(k) NOT IN ('text', 'null')) THEN NULL
-        ELSE json_group_array(json_array(k, c))
-     END
-     FROM (SELECT state AS k, COUNT(*) AS c FROM formal_review_jobs GROUP BY state ORDER BY state)),
-    (SELECT CASE
-        WHEN MAX(typeof(k) NOT IN ('text', 'null')) THEN NULL
-        ELSE json_group_array(json_array(k, c))
-     END
-     FROM (SELECT state AS k, COUNT(*) AS c FROM authority_jobs GROUP BY state ORDER BY state)),
-    (SELECT COUNT(*) FROM authority_dead_letters),
-    (SELECT COUNT(*) FROM dead_letters),
-    (SELECT COUNT(*) FROM acp_conversations),
-    (SELECT CASE
-        WHEN MAX(typeof(k) NOT IN ('text', 'null')) THEN NULL
-        ELSE json_group_array(json_array(k, c))
-     END
-     FROM (SELECT state AS k, COUNT(*) AS c FROM authority_jobs WHERE updated_at >= ? GROUP BY state ORDER BY state)),
-    (SELECT COUNT(*) FROM authority_jobs
-     WHERE state IN ('queued', 'running') AND deadline_at IS NOT NULL AND deadline_at < ?),
-    (SELECT COUNT(*) FROM authority_dead_letters
-     WHERE created_at >= ? AND reason_code NOT IN (?, ?))
-"""
-
-
-def _decode_json_counts(raw: Any) -> dict[str, int]:
-    if not isinstance(raw, str) or not raw:
-        raise ValueError("overview count payload is missing")
-    pairs = json_depth.loads(raw, max_depth=8)
-    if not isinstance(pairs, list):
-        raise ValueError("overview count payload is not a JSON list")
-    counts: dict[str, int] = {}
-    for pair in pairs:
-        if not isinstance(pair, list) or len(pair) != 2:
-            raise ValueError("overview count entry is not a key/count pair")
-        key, count = pair
-        if (key is not None and not isinstance(key, str)) or type(count) is not int:
-            raise ValueError("overview count entry has non-canonical types")
-        counts[_safe_text(key, fallback="unknown")] = count
-    return counts
-
-
-def _decode_json_migrations(raw: Any) -> list[tuple[int, str, str]]:
-    if not isinstance(raw, str) or not raw:
-        raise ValueError("overview migration payload is missing")
-    entries = json_depth.loads(raw, max_depth=8)
-    if not isinstance(entries, list):
-        raise ValueError("overview migration payload is not a JSON list")
-    decoded: list[tuple[int, str, str]] = []
-    for entry in entries:
-        if not isinstance(entry, list) or len(entry) != 3:
-            raise ValueError("overview migration entry is not a version/name/checksum triple")
-        entry_version, entry_name, entry_checksum = entry
-        if (
-            type(entry_version) is not int
-            or not isinstance(entry_name, str)
-            or not isinstance(entry_checksum, str)
-        ):
-            raise ValueError("overview migration entry has non-canonical types")
-        decoded.append((entry_version, entry_name, entry_checksum))
-    return decoded
-
-
-def _empty_overview_result(status: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "read_only": True,
-        "authority": status["authority"],
-        "cutover": status["cutover"],
-        "health": status,
-        "counts": {
-            "requests": {"total": 0, "by_state": {}},
-            "legacy_requests": {"total": 0, "by_state": {}},
-            "messages": {"total": 0, "by_kind": {}},
-            "reviews": {"total": 0, "by_state": {}},
-            "dead_letters": {"total": 0},
-            "acp_conversations": {"total": 0},
-            "authority_jobs": {"total": 0, "by_state": {}},
-        },
-        "availability": "db_missing",
-    }
-
-
-def _assign_overview_counts(
-    result: dict[str, Any],
-    *,
-    request_states: dict[str, int],
-    request_source: str,
-    legacy_request_states: dict[str, int],
-    message_kinds: dict[str, int],
-    review_states: dict[str, int],
-    authority_job_states: dict[str, int],
-    dead_letters_total: int,
-    acp_conversations_total: int,
-    authority_health: dict[str, Any] | None,
-) -> dict[str, Any]:
-    counts = {key: dict(value) for key, value in result["counts"].items()}
-    counts["requests"] = {
-        "total": sum(request_states.values()),
-        "by_state": request_states,
-        "source": request_source,
-    }
-    counts["legacy_requests"] = {
-        "total": sum(legacy_request_states.values()),
-        "by_state": legacy_request_states,
-        "excluded_from_authority_health": True,
-    }
-    counts["messages"] = {"total": sum(message_kinds.values()), "by_kind": message_kinds}
-    counts["reviews"] = {"total": sum(review_states.values()), "by_state": review_states}
-    counts["authority_jobs"] = {
-        "total": sum(authority_job_states.values()),
-        "by_state": authority_job_states,
-    }
-    counts["dead_letters"]["total"] = dead_letters_total
-    counts["acp_conversations"]["total"] = acp_conversations_total
-    result["counts"] = counts
-    result["availability"] = "available" if any(
-        section["total"] for section in counts.values()
-    ) else "empty"
-    result["authority_health"] = authority_health
-    return result
-
-
-def _sqlite_overview_snapshot(plane_root: Path) -> dict[str, Any] | None:
-    """Single-open, single-row SQLite overview avoiding per-row GIL handoffs."""
-    if read_plane_status is not message_plane.read_plane_status:
-        return None
-    authority = storage.resolve_authority(storage.StoreId.FLEET_COMMS)
-    if authority is storage.Authority.PG:
-        return None
-    try:
-        storage.assert_component_supported(storage.StoreId.FLEET_COMMS, "plane_status")
-    except storage.ControlPlaneError:
-        return None
-    db_path = plane_root / "comms.sqlite3"
-    if not db_path.is_file():
-        return None
-
-    known = {migration.version: migration for migration in migrations.MIGRATIONS}
-    version = max(known, default=0)
-    window = _authority_health_window()
-
-    connection = None
-    close_failed = False
-    try:
-        connection = open_readonly(db_path, timeout=0.25)
-        table_count_row = connection.execute(_SQLITE_OVERVIEW_TABLES_SQL).fetchone()
-        if (
-            table_count_row is None
-            or int(table_count_row[0]) != _SQLITE_OVERVIEW_REQUIRED_TABLE_COUNT
-        ):
-            return None
-        row = connection.execute(
-            _SQLITE_OVERVIEW_SNAPSHOT_SQL,
-            (
-                len(known) + 1,
-                window["since"],
-                window["until"],
-                window["since"],
-                *_EXPECTED_CLEANUP_REASONS,
-            ),
-        ).fetchone()
-        if row is None:
-            return None
-    except (sqlite3.Error, OSError, RuntimeError):
-        return None
-    finally:
-        if connection is not None:
-            try:
-                connection.close()
-            except Exception:
-                close_failed = True
-                logger.warning("Fleet observer read-only connection close failed")
-    if close_failed:
-        return None
-
-    if any(row[idx] is None for idx in (0, 1, 2, 3, 4, 5, 9)):
-        return None
-    try:
-        migration_entries = _decode_json_migrations(row[0])
-        legacy_request_states = _decode_json_counts(row[1])
-        authority_request_states = _decode_json_counts(row[2])
-        message_kinds = _decode_json_counts(row[3])
-        review_states = _decode_json_counts(row[4])
-        authority_job_states = _decode_json_counts(row[5])
-        authority_dead_letters_total = int(row[6] or 0)
-        legacy_dead_letters_total = int(row[7] or 0)
-        acp_conversations_total = int(row[8] or 0)
-        authority_window_states = _decode_json_counts(row[9])
-        authority_overdue = int(row[10] or 0)
-        authority_window_dead_letters = int(row[11] or 0)
-    except (ValueError, TypeError, OverflowError, json.JSONDecodeError):
-        return None
-
-    applied_version: int | None = None
-    applied_name: str | None = None
-    db_error: str | None = None
-    try:
-        applied = {
-            int(entry_version): (str(entry_name), str(entry_checksum))
-            for entry_version, entry_name, entry_checksum in migration_entries
-        }
-        migrations._validate_applied_migrations(applied, known)
-        if set(applied) != set(known) or len(migration_entries) != len(known):
-            db_error = "schema_incompatible"
-        else:
-            applied_version = version
-            applied_name = known[version].name if known else None
-    except (migrations.CommsMigrationError, ValueError, TypeError, OverflowError):
-        db_error = "schema_incompatible"
-
-    try:
-        raw_mode: str = message_plane.resolve_plane_mode()
-    except ValueError as exc:
-        logger.warning(message_plane.plane_mode_failure(exc))
-        raw_mode = "invalid"
-
-    mode = _safe_text(raw_mode, fallback="invalid")
-    authority_active = mode == "authority"
-    store = {
-        **store_descriptor(
-            kind="comms-plane",
-            reachable=True,
-            schema_versions={"known": version, "applied": applied_version},
-        ),
-        "authority": authority.value,
-    }
-    telemetry = message_plane._summarize_parity_telemetry(
-        message_plane.default_parity_telemetry_path(plane_root),
-        limit=0,
-    )
-    status: dict[str, Any] = {
-        "mode": mode,
-        "enabled": raw_mode not in {"off", "invalid"},
-        "read_only": True,
-        "response_schema_version": COMMS_RESPONSE_SCHEMA_VERSION,
-        "store": store,
-        "authority": (
-            "fleet_comms_authoritative" if authority_active else "file_handoffs_authoritative"
-        ),
-        "cutover": "authority_active" if authority_active else "pre_flip_operator_gated",
-        "schema": {
-            "known_version": version,
-            "applied_version": applied_version,
-            "applied_name": applied_name,
-            "db_exists": True,
-            "authority": authority.value,
-            "db_error": db_error,
-            "store": store,
-        },
-        "parity_telemetry": {
-            "store": telemetry.get("store"),
-            "exists": bool(telemetry.get("exists")),
-            "event_count": int(telemetry.get("event_count") or 0),
-            "parity_ok_count": int(telemetry.get("parity_ok_count") or 0),
-            "parity_fail_count": int(telemetry.get("parity_fail_count") or 0),
-        },
-    }
-
-    if authority_active:
-        request_states = authority_request_states
-        request_source = "authority_jobs"
-        dead_letters_total = authority_dead_letters_total
-        authority_health: dict[str, Any] | None = _authority_health_payload(
-            authority_window_states,
-            overdue=authority_overdue,
-            dead_letters=authority_window_dead_letters,
-            window=window,
-        )
-    else:
-        request_states = legacy_request_states
-        request_source = "legacy_requests"
-        dead_letters_total = legacy_dead_letters_total
-        authority_health = None
-
-    return _assign_overview_counts(
-        _empty_overview_result(status),
-        request_states=request_states,
-        request_source=request_source,
-        legacy_request_states=legacy_request_states,
-        message_kinds=message_kinds,
-        review_states=review_states,
-        authority_job_states=authority_job_states,
-        dead_letters_total=dead_letters_total,
-        acp_conversations_total=acp_conversations_total,
-        authority_health=authority_health,
-    )
-
-
-@router.get("/overview")
-def fleet_overview(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
-    """Compact durable-plane counts for the consolidated fleet dashboard."""
-    resolved_ctx = resolve_context(ctx)
-    plane_root = _plane_root(resolved_ctx)
-    snapshot = _sqlite_overview_snapshot(plane_root)
-    if snapshot is not None:
-        return snapshot
-
-    status = _safe_plane_status(resolved_ctx, plane_root=plane_root)
-    result = _empty_overview_result(status)
-    try:
-        return _populate_fleet_overview(result, status, resolved_ctx, plane_root=plane_root)
-    except _OVERVIEW_ERRORS:
-        # Never expose a driver exception or leave partial counts looking complete.
-        result["availability"] = "schema_read_failed"
-        return result
-
-
-def _populate_fleet_overview(
-    result: dict[str, Any],
-    status: dict[str, Any],
-    ctx: MonitorContext,
-    *,
-    plane_root: Path | None = None,
-) -> dict[str, Any]:
-    with _read_connection(
-        ctx,
-        pg_supported=True,
-        plane_root=plane_root,
-    ) as (connection, availability):
-        if connection is None:
-            result["availability"] = availability
-            return result
-        legacy_request_states = _count_by_state(connection, "requests", "state")
-        if status["mode"] == "authority":
-            request_states = _count_by_state_where(
-                connection,
-                "authority_jobs",
-                "state",
-                where="job_kind = 'request'",
-            )
-            request_source = "authority_jobs"
-        else:
-            request_states = legacy_request_states
-            request_source = "legacy_requests"
-        dead_letter_table = (
-            "authority_dead_letters" if status["mode"] == "authority" else "dead_letters"
-        )
-        dead_letters_total = (
-            int(connection.execute(f"SELECT COUNT(*) FROM {dead_letter_table}").fetchone()[0])
-            if _table_exists(connection, dead_letter_table)
-            else 0
-        )
-        acp_conversations_total = (
-            int(connection.execute("SELECT COUNT(*) FROM acp_conversations").fetchone()[0])
-            if _table_exists(connection, "acp_conversations")
-            else 0
-        )
-        return _assign_overview_counts(
-            result,
-            request_states=request_states,
-            request_source=request_source,
-            legacy_request_states=legacy_request_states,
-            message_kinds=_count_by_state(connection, "comms_messages", "kind"),
-            review_states=_count_by_state(connection, "formal_review_jobs", "state"),
-            authority_job_states=_count_by_state(connection, "authority_jobs", "state"),
-            dead_letters_total=dead_letters_total,
-            acp_conversations_total=acp_conversations_total,
-            authority_health=(
-                _authority_health_snapshot(connection)
-                if status["mode"] == "authority"
-                else None
-            ),
-        )
 
 
 _FleetSeat = FleetSeat
@@ -1702,261 +1019,6 @@ def fleet_deliveries(
     return _fleet_panel(payload, unavailable=not roster_available or availability != "available")
 
 
-def _authority_job_item(row: sqlite3.Row) -> dict[str, Any]:
-    """Project a durable authority job without its payload or result artifacts."""
-    data = dict(row)
-    metadata = _safe_metadata(data.get("authority_provenance_json"))
-    job_kind = _safe_text(data.get("job_kind"), fallback="unknown")
-    default_source = {
-        "request": "authority",
-        "discussion": "authority-discussion",
-        "formal_review": "formal-review",
-    }.get(job_kind, "authority")
-    default_agent = "review-gate" if job_kind == "formal_review" else "authority-service"
-    conversation_id = data.get("conversation_id")
-    if conversation_id is None and job_kind == "discussion":
-        conversation_id = data.get("subject_id")
-    provenance = _provenance(
-        metadata=metadata,
-        source=metadata.get("source") or data.get("conversation_source") or default_source,
-        agent=data.get("message_sender") or default_agent,
-        via="queue",
-    )
-    failure = _safe_authority_failure(data.get("terminal_event_metadata_json"))
-    return {
-        "job_id": data["job_id"],
-        "kind": job_kind,
-        "subject_id": data["subject_id"],
-        "conversation_id": conversation_id,
-        "review_id": data.get("review_id"),
-        "pr_number": data.get("pr_number"),
-        "state": data["state"],
-        "deadline_at": data.get("deadline_at"),
-        "attempt_count": int(data.get("attempt_count") or 0),
-        "task_id": metadata.get("task_id"),
-        "failure": failure,
-        "created_at": data["created_at"],
-        "updated_at": data["updated_at"],
-        "completed_at": data.get("completed_at"),
-        "payload_content": "omitted",
-        "result_content": "omitted",
-        "read_only": True,
-        **provenance,
-    }
-
-
-def _safe_authority_failure(value: Any) -> dict[str, Any] | None:
-    """Project only the closed body-free failure record from a terminal event."""
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        event_metadata = json_depth.loads(value, max_depth=512)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(event_metadata, dict):
-        return None
-    failure = event_metadata.get("failure")
-    if not isinstance(failure, dict) or set(failure) != {"phase", "code", "retryable"}:
-        return None
-    phase = failure.get("phase")
-    code = failure.get("code")
-    retryable = failure.get("retryable")
-    if (
-        phase not in _SAFE_FAILURE_PHASES
-        or code not in _SAFE_FAILURE_CODES
-        or not isinstance(retryable, bool)
-    ):
-        return None
-    return {"phase": phase, "code": code, "retryable": retryable}
-
-
-@router.get("/authority/jobs")
-def fleet_authority_jobs(
-    kind: str | None = Query(default=None),
-    state: str | None = Query(default=None),
-    agent: str | None = Query(default=None),
-    source: str | None = Query(default=None),
-    pr: int | None = Query(default=None, ge=1),
-    conversation: str | None = Query(default=None),
-    since: str | None = Query(default=None),
-    until: str | None = Query(default=None),
-    limit: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
-    offset: int = Query(default=0, ge=0),
-    ctx: MonitorContext = Depends(get_ctx),
-) -> dict[str, Any]:
-    """Read-only authority queue projection; payload and result blobs remain sealed."""
-    since_value = _normalize_time(since, "since")
-    until_value = _normalize_time(until, "until")
-    filters = {
-        "kind": kind,
-        "state": state,
-        "agent": agent,
-        "source": source,
-        "pr": pr,
-        "conversation": conversation,
-        "since": since_value,
-        "until": until_value,
-    }
-    with _read_connection(ctx) as (connection, availability):
-        if connection is None:
-            return _empty_collection(
-                "jobs", limit=limit, offset=offset, availability=availability, filters=filters
-            )
-        if not _table_exists(connection, "authority_jobs"):
-            return _empty_collection(
-                "jobs", limit=limit, offset=offset, availability="table_missing", filters=filters
-            )
-        has_messages = _table_exists(connection, "comms_messages")
-        has_metadata = _table_exists(connection, "authority_message_metadata")
-        has_conversations = _table_exists(connection, "conversations")
-        has_reviews = _table_exists(connection, "formal_review_jobs")
-        has_job_events = _table_exists(connection, "authority_job_events")
-        from_sql = " FROM authority_jobs AS job"
-        message_sender_select = "NULL AS message_sender"
-        conversation_select = "NULL AS conversation_id"
-        conversation_source_select = "NULL AS conversation_source"
-        provenance_select = "NULL AS authority_provenance_json"
-        review_select = "NULL AS review_id, NULL AS pr_number"
-        terminal_metadata_select = "NULL AS terminal_event_metadata_json"
-        if has_messages:
-            from_sql += (
-                " LEFT JOIN comms_messages AS message"
-                " ON (job.job_kind = 'request' AND message.message_id = job.subject_id)"
-                " OR (job.job_kind = 'discussion'"
-                " AND message.conversation_id = job.subject_id"
-                " AND message.kind = 'discussion')"
-            )
-            message_sender_select = "message.sender AS message_sender"
-            conversation_select = "message.conversation_id AS conversation_id"
-        if has_metadata and has_messages:
-            from_sql += (
-                " LEFT JOIN authority_message_metadata AS authority_meta"
-                " ON authority_meta.message_id = message.message_id"
-            )
-            provenance_select = "authority_meta.provenance_json AS authority_provenance_json"
-        if has_conversations:
-            conversation_join = "(job.job_kind = 'discussion' AND conversation.conversation_id = job.subject_id)"
-            if has_messages:
-                conversation_join = (
-                    "conversation.conversation_id = message.conversation_id OR "
-                    "(job.job_kind = 'discussion' AND conversation.conversation_id = job.subject_id)"
-                )
-            from_sql += (
-                " LEFT JOIN conversations AS conversation ON " + conversation_join
-            )
-            conversation_select = "conversation.conversation_id AS conversation_id"
-            if has_messages:
-                conversation_select = (
-                    "COALESCE(message.conversation_id, conversation.conversation_id) AS conversation_id"
-                )
-            conversation_source_select = "conversation.source AS conversation_source"
-        if has_reviews:
-            from_sql += (
-                " LEFT JOIN formal_review_jobs AS review"
-                " ON job.job_kind = 'formal_review' AND review.review_id = job.subject_id"
-            )
-            review_select = "review.review_id AS review_id, review.pr_number AS pr_number"
-        if has_job_events:
-            terminal_metadata_select = (
-                "(SELECT event.metadata_json FROM authority_job_events AS event "
-                "WHERE event.job_id = job.job_id AND event.event_type = 'finished' "
-                "ORDER BY event.created_at DESC, event.rowid DESC LIMIT 1) "
-                "AS terminal_event_metadata_json"
-            )
-        clauses: list[str] = []
-        params: list[Any] = []
-        if kind is not None:
-            clauses.append("job.job_kind = ?")
-            params.append(kind)
-        if state is not None:
-            clauses.append("job.state = ?")
-            params.append(state)
-        if agent is not None:
-            default_agent = (
-                "CASE WHEN job.job_kind = 'formal_review' THEN 'review-gate' "
-                "ELSE 'authority-service' END"
-            )
-            agent_expression = default_agent
-            if has_messages:
-                agent_expression = f"COALESCE(message.sender, {default_agent})"
-            if has_metadata and has_messages:
-                agent_expression = (
-                    "COALESCE(json_extract(authority_meta.provenance_json, '$.Agent'), "
-                    f"{agent_expression})"
-                )
-            agent_clause = f"{agent_expression} = ?"
-            params.append(agent)
-            if has_messages:
-                agent_clause += " OR message.recipient = ?"
-                params.append(agent)
-            clauses.append(f"({agent_clause})")
-        if source is not None:
-            default_source = (
-                "CASE WHEN job.job_kind = 'formal_review' THEN 'formal-review' "
-                "WHEN job.job_kind = 'discussion' THEN 'authority-discussion' ELSE 'authority' END"
-            )
-            source_expression = default_source
-            if has_conversations:
-                source_expression = f"COALESCE(conversation.source, {default_source})"
-            if has_metadata and has_messages:
-                source_expression = (
-                    "COALESCE(json_extract(authority_meta.provenance_json, '$.Source'), "
-                    f"{source_expression})"
-                )
-            clauses.append(f"{source_expression} = ?")
-            params.append(source)
-        if pr is not None:
-            if has_reviews:
-                clauses.append("review.pr_number = ?")
-                params.append(pr)
-            else:
-                clauses.append("1 = 0")
-        if conversation is not None:
-            if has_conversations:
-                conversation_expression = "conversation.conversation_id"
-                if has_messages:
-                    conversation_expression = "COALESCE(message.conversation_id, conversation.conversation_id)"
-                clauses.append(f"{conversation_expression} = ?")
-                params.append(conversation)
-            elif has_messages:
-                clauses.append("message.conversation_id = ?")
-                params.append(conversation)
-            else:
-                clauses.append("1 = 0")
-        _time_clauses(
-            "job.created_at",
-            since=since_value,
-            until=until_value,
-            clauses=clauses,
-            params=params,
-        )
-        return _paged_query(
-            connection,
-            key="jobs",
-            select_sql=(
-                "SELECT job.job_id, job.job_kind, job.subject_id, job.state, job.deadline_at, "
-                "job.attempt_count, job.created_at, job.updated_at, job.completed_at, "
-                f"{message_sender_select}, {conversation_select}, {conversation_source_select}, "
-                f"{provenance_select}, {review_select}, {terminal_metadata_select}"
-            ),
-            from_sql=from_sql,
-            clauses=clauses,
-            params=params,
-            order_sql="job.created_at DESC, job.job_id ASC",
-            limit=limit,
-            offset=offset,
-            filters=filters,
-            transform=_authority_job_item,
-        )
-
-
-
-
-
-
-
-
-
 def _review_item(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     return {
@@ -2085,9 +1147,6 @@ def fleet_reviews(
         )
 
 
-
-
-
 def _acp_item(item: dict[str, Any]) -> dict[str, Any]:
     participants = item.get("participants") if isinstance(item.get("participants"), list) else []
     agent = " / ".join(_safe_text(value, fallback="") for value in participants if value) or "unknown"
@@ -2154,25 +1213,6 @@ def fleet_acp_conversations(
         offset=offset,
         availability=availability,
         filters=filters,
-    )
-
-
-@router.get("/acp/conversations/{conversation_id}")
-def fleet_acp_conversation_detail(
-    conversation_id: str,
-    ctx: MonitorContext = Depends(get_ctx),
-) -> JSONResponse:
-    """Reuse the existing body-free ACP event timeline for one conversation."""
-    record = get_acp_conversation(conversation_id, ctx=ctx)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    return JSONResponse(
-        content={
-            "read_only": True,
-            "body_policy": "events_only_no_transcript_or_artifact_content",
-            "conversation": _acp_item(record),
-        },
-        headers={"Cache-Control": "no-store"},
     )
 
 

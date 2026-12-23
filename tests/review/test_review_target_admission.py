@@ -218,9 +218,9 @@ def test_attached_models_and_recipients_are_gated_and_an_explicit_model_wins():
     with pytest.raises(KimiAdmissionRefused, match=_TOKEN):
         resolve_and_admit(("claude",), mode=BRIDGE_MODE, attachments=({"recipients": ["codex", "kimi"]},))
     (target,) = resolve_and_admit(
-        ("claude",), mode=BRIDGE_MODE, model="claude-opus-5-5", attachments=('{"to_model": "kimi-code/k3"}',)
+        ("claude",), mode=BRIDGE_MODE, model="claude-opus-5-6", attachments=('{"to_model": "kimi-code/k3"}',)
     )
-    assert (target.recipient, target.model) == ("claude", "claude-opus-5-5")
+    assert (target.recipient, target.model) == ("claude", "claude-opus-5-6")
 
 
 def test_a_non_kimi_request_resolves_unchanged():
@@ -369,9 +369,9 @@ def test_explicit_review_risk_security_floor_excludes_agy(risk, path_kind):
         ("codex", CURRENT_SOL, "dispatch", "code"),
         ("codex", CURRENT_SOL, "mode", "code"),
         ("codex", CURRENT_SOL, "flag", "code"),
-        ("claude", "claude-opus-5-5", "dispatch", "code"),
-        ("claude", "claude-opus-5-5", "mode", "code"),
-        ("claude", "claude-opus-5-5", "flag", "code"),
+        ("claude", "claude-opus-5-6", "dispatch", "code"),
+        ("claude", "claude-opus-5-6", "mode", "code"),
+        ("claude", "claude-opus-5-6", "flag", "code"),
         ("agy", "gemini-4-hydrogen-medium", "none", "code"),
     ],
 )
@@ -480,10 +480,10 @@ def test_review_admission_uses_complete_branch_authorship_like_the_recorder(tmp_
     }
 
     # Complete mixed-family facts admit the Claude seat for the OpenAI commits.
-    (legacy,) = resolve_and_admit(("claude",), model="claude-opus-5-5", **trusted, claude_account=HOST_ACCOUNT)
+    (legacy,) = resolve_and_admit(("claude",), model="claude-opus-5-6", **trusted, claude_account=HOST_ACCOUNT)
     assert legacy.recipient == "claude"
     (scoped,) = resolve_and_admit(
-        ("claude",), model="claude-opus-5-5", review_facts=facts, **trusted, claude_account=HOST_ACCOUNT
+        ("claude",), model="claude-opus-5-6", review_facts=facts, **trusted, claude_account=HOST_ACCOUNT
     )
     assert scoped.recipient == "claude"
     # An outside seat cannot replace the pair on a separable branch.
@@ -494,7 +494,7 @@ def test_review_admission_uses_complete_branch_authorship_like_the_recorder(tmp_
 
     # The recorder reaches the same verdicts on the same facts.
     recorder._require_qualified_reviewer(
-        facts, task={"agent": "claude", "review_risk": "medium"}, model="claude-opus-5-5", family="anthropic"
+        facts, task={"agent": "claude", "review_risk": "medium"}, model="claude-opus-5-6", family="anthropic"
     )
     with pytest.raises(recorder.RecordError, match="mixed-family review requires"):
         recorder._require_qualified_reviewer(
@@ -515,7 +515,7 @@ def test_review_admission_uses_complete_branch_authorship_like_the_recorder(tmp_
     assert outside.recipient == "agy"
     with pytest.raises(ReviewAdmissionRefused, match="cannot partition"):
         resolve_and_admit(
-            ("claude",), model="claude-opus-5-5", review_facts=shared, **trusted, claude_account=HOST_ACCOUNT
+            ("claude",), model="claude-opus-5-6", review_facts=shared, **trusted, claude_account=HOST_ACCOUNT
         )
 
 
@@ -764,7 +764,7 @@ def test_red_team_no_validated_author_refused_without_comparison_model():
         )
 
 
-@pytest.mark.parametrize("explicit", [None, "gpt-6-luna", "claude-opus-5-5", "unlisted-model"])
+@pytest.mark.parametrize("explicit", [None, "gpt-6-luna", "claude-opus-5-6", "unlisted-model"])
 def test_red_team_admission_known_author_with_unknown_history(monkeypatch, explicit):
     from lu_machinery.review.record_cf_verdict import CommitAttribution
     from tests.review.record_support import SHA, facts_for
@@ -793,8 +793,8 @@ def test_red_team_admission_known_author_with_unknown_history(monkeypatch, expli
             "muse": "unhealthy",
         },
     )
-    if explicit in {"claude-opus-5-5", "unlisted-model"}:
-        reason = "conflicting author identity" if explicit == "claude-opus-5-5" else "is not a catalog model"
+    if explicit in {"claude-opus-5-6", "unlisted-model"}:
+        reason = "conflicting author identity" if explicit == "claude-opus-5-6" else "is not a catalog model"
         with pytest.raises(ReviewAdmissionRefused, match=reason):
             resolve_and_admit(("codex",), **options, claude_account=HOST_ACCOUNT)
     else:
