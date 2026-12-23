@@ -32,7 +32,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any, cast
 
-from lu_machinery import config, config_layer
+from lu_machinery import config
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, store
@@ -280,7 +280,9 @@ def _host_full(exc: BaseException) -> bool:
 
 
 def enabled() -> bool:
-    return bool(config_layer.load_config("admission_limits.json").data["admission"]["queue_starts"])
+    from lu_machinery.orchestration.dispatch_admission import limits_section
+
+    return bool(limits_section(None)["queue_starts"])
 
 
 def submission(argv: Sequence[str]) -> Submission | None:

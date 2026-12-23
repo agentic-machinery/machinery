@@ -23,7 +23,8 @@ import pytest
 
 from lu_machinery import config_layer
 from lu_machinery.common import json_depth
-from lu_machinery.dispatcher import host_admission, pool_selector
+from lu_machinery.dispatcher import admission as dispatcher_admission
+from lu_machinery.dispatcher import host_admission, pool_selector, queue
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration import worktree_prep
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -1591,13 +1592,19 @@ def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monke
         path.chmod(0o644)
         return path, {"LU_CONFIG_DIR": str(folder), "LU_STATE_ROOT": os.environ["LU_STATE_ROOT"]}
 
-    path, env = override("settings", '{"admission": {"max_load_per_cpu": 0.5}}')
-    assert adm.config_defaults(env).max_load_per_cpu == 0.5
+    def in_force() -> tuple[float, bool, float]:  # every reader of the file in one dispatch
+        caps = dispatcher_admission.load_worker_memory_caps_gib(env)
+        return adm.config_defaults(env).max_load_per_cpu, queue.enabled(), caps["read-only"]
+
+    path, env = override(
+        "settings", '{"admission": {"max_load_per_cpu": 0.5, "queue_starts": true, "worker_mem_cap_gib": {"read-only": 3}}}')
+    monkeypatch.setenv("LU_CONFIG_DIR", env["LU_CONFIG_DIR"])
+    assert in_force() == (0.5, True, 3.0)
 
     path.write_text(broken, encoding="utf-8")
     config_layer.loader.clear_runtime_cache("admission_limits.json")  # the next decision is another process
     for _ in range(2):
-        assert adm.config_defaults(env).max_load_per_cpu == 0.5
+        assert in_force() == (0.5, True, 3.0)
     assert len(alerts) == 1 and str(tmp_path) not in alerts[0]
 
     path.write_text('{"admission": {"max_load_per_cpu": 0.75}}', encoding="utf-8")
