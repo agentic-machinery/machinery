@@ -1062,7 +1062,18 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
         """Records of every failed run at this head when more than the named run failed, else [] (#2985).
 
         The one allowance covers them all, so one run without proof refuses the whole recovery.
+        A failed run counts while one of its failed checks is current by the merge guard's
+        supersession rules, or while it is its workflow's newest run (a job never created).
         """
+        from lu_machinery.github_check_rollup import (
+            actions_run_id,
+            bind_workflow_runs,
+            collapse_status_rollup,
+            project_check_runs,
+        )
+        from lu_machinery.publish.merge_guard import _read_all_pages, _rollup_result
+
+        gh_repo = dest.split("/", 1)[-1]
         latest: dict[tuple[object, object], int] = {}
         failed: set[int] = set()
         for candidate in fetch("head-runs", sha=head):
@@ -1076,18 +1087,31 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
             latest[workflow] = max(candidate["id"], latest.get(workflow, 0))
             if candidate.get("conclusion") in failed_run_conclusions:
                 failed.add(candidate["id"])
-        failed &= set(latest.values())  # A newer run of the same workflow replaced the others.
+        if failed <= {run_id}:
+            return []
+        listing = _read_all_pages(
+            get_json, f"repos/{gh_repo}/commits/{head}/check-runs?filter=all&per_page=100", "check_runs",
+        )
+        bound = listing and bind_workflow_runs(
+            listing["check_runs"], head, gh_repo, lambda number: get_json(f"repos/{gh_repo}/actions/runs/{number}"),
+        )
+        if not bound:
+            raise gate.PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
+        failed &= set(latest.values()) | {
+            actions_run_id(row, gh_repo)
+            for row in collapse_status_rollup(project_check_runs(bound)) if _rollup_result(row) == "FAILURE"
+        }
         if failed <= {run_id}:
             return []
         proofs = recovery.require_infrastructure_failures(
-            dest.split("/", 1)[-1], number, head,
+            gh_repo, number, head,
             [
                 {"__typename": "CheckRun", "name": job.get("name"), "detailsUrl": job.get("html_url")}
                 for job in named_jobs if job["conclusion"] in failure_conclusions
             ],
             get_json=get_json, evidence_context=lambda: (comments, login),
         )
-        # A failed run without a failed check (a job never created) is invisible to that proof.
+        # That proof reads failed checks, so a failed run that has none is still missing here.
         unproven = ({run_id} | failed) - {proof["run_id"] for proof in proofs}
         if unproven:
             raise gate.PublishBlocked(
