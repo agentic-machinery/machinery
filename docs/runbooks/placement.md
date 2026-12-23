@@ -186,7 +186,11 @@ history, including predecessor authors, without sending other task records to
 the peer. Use the same `code`, `infra` or `ukrainian` profile for reviewer
 selection, budget and dispatch. A Ukrainian second seat can supply
 `--first-seat-model`. Use `dispatch wait TASK --run-nonce NONCE` for the
-review status and add `--reply` to read the sealed result.
+review status and add `--reply` to read the sealed result. The dispatch prints
+the task ID and nonce as soon as the task record exists, before the launch ends;
+a launch that then fails prints its refusal after them. If the shell ended before
+you read the nonce, never dispatch again: `dispatch wait TASK` without a nonce
+finds the current run, for the run that dispatched it only.
 
 For review, the relay verifies the live task, repository and PR on main before
 loading the checkout settings from main's host binding. This covers the default

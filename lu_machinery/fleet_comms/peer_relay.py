@@ -58,7 +58,7 @@ import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path, PureWindowsPath
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TextIO
 
 from lu_machinery.common import json_depth
 
@@ -519,8 +519,8 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
                 raise Refused("relay_request_invalid")
     if verb in {"review-wait", "review-record", "review-finding"}:
         _token(request.get("review_task"), _TASK)
-    if verb == "review-wait":
-        _token(request.get("review_nonce"), _NONCE)
+    if "review_nonce" in request:  # without one, a wait answers for the task ID's current run (#3320)
+        _token(request["review_nonce"], _NONCE)
     if verb == "review-finding":
         _token(request.get("label"))
     for key in ("agent", "model", "effort", "job_kind", "review_task", "finding", "label", "author_model",
@@ -1070,6 +1070,27 @@ def local_review_main(argv: Sequence[str]) -> int:
         return _refusal("relay_review_operation_unavailable")
 
 
+class _Relayed(io.StringIO):
+    """Collected output, except that a flush sends what is there to the caller at once.
+
+    Only the dispatcher's announcement flushes, so a peer has its review's nonce before the slow launch steps (#3320).
+    """
+
+    def __init__(self, caller: TextIO) -> None:
+        super().__init__()
+        self._caller = caller
+
+    def flush(self) -> None:
+        text = self.getvalue()
+        self.seek(0)
+        self.truncate()
+        self._caller.write(text)
+        self._caller.flush()
+
+    def fileno(self) -> int:
+        return self._caller.fileno()  # what the announcement points at the null device when the caller is gone
+
+
 def _dispatch_review(
     request: Mapping[str, Any], record: Mapping[str, Any], body: str, repo: str, pr: int, head: str, branch: str,
 ) -> int:
@@ -1090,7 +1111,7 @@ def _dispatch_review(
         argv.append(f"--task-id={request['review_task']}")
     if request.get("dry_run"):
         argv.append("--dry-run")
-    out, err = io.StringIO(), io.StringIO()
+    out, err = _Relayed(sys.stdout), io.StringIO()
     refusals: list[cli.DispatchRefusal] = []
     with redirect_stdout(out), redirect_stderr(err):
         code = cli.main(argv, initialize_process=True, refusal_out=refusals)
@@ -1959,8 +1980,9 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
         sys.stderr.write(err.getvalue())
         return code
     # The reply is collected under the lock and sent after it is released: a peer that stops reading must not
-    # hold the lock settlement waits on.
-    out, err = io.StringIO(), io.StringIO()
+    # hold the lock settlement waits on. A review's two announcement lines go out before that: they fit any pipe.
+    out = _Relayed(sys.stdout) if request["verb"] == "review-dispatch" else io.StringIO()
+    err = io.StringIO()
     with store.task_state_lock(store.record_path(request["task"])), redirect_stdout(out), redirect_stderr(err):
         try:
             if request["verb"] == "publish" and request.get("kind") == "status":
@@ -2066,7 +2088,9 @@ def _ssh(alias: str, request: Mapping[str, Any], body: str | None) -> subprocess
         *(() if body is not None else ("-n",)), "--", alias, text,
     ]
     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        argv, input=body.encode("utf-8") if body is not None else None, capture_output=True,
+        argv, input=body.encode("utf-8") if body is not None else None,
+        # A started review's ID and nonce reach the caller as main sends them, not when ssh ends (#3320).
+        stdout=None if request["verb"] == "review-dispatch" else subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=SSH_TIMEOUT_S, check=False)
 
 
@@ -2187,7 +2211,7 @@ def review_call(verb: str, fields: Mapping[str, Any], body: str | None = None, *
                 response = _ssh(alias, request, body)
             except (OSError, subprocess.TimeoutExpired):
                 raise ValueError("relay_review_unreachable") from None
-            code, output = response.returncode, response.stdout
+            code, output = response.returncode, response.stdout or b""
             if code == 255:
                 detail = _ssh_stderr_summary(response.stderr)
                 raise ValueError(f"relay_review_unreachable: {detail}" if detail else "relay_review_unreachable")

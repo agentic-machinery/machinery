@@ -5881,3 +5881,21 @@ def test_read_only_review_slot_classification_and_turn_child_counting_fail_close
     for review_flag in (False, True, None):
         with pytest.raises(ValueError, match="cannot verify turn child count"):
             adm.count_turn_children(tasks, parent_id, parent_nonce, review=review_flag)
+
+
+def test_a_published_hold_is_announced_before_pacing_can_wait(tmp_path, probe, monkeypatch):
+    """Defect class (#3320): a caller whose shell ends while pacing waits never gets the nonce of a record that exists."""
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(host_admission, "_meter_budget", lambda *_a, **_k: (None, None, None))
+    seen = []
+    monkeypatch.setattr(host_admission, "pace_decision",
+                        lambda *_a, **_k: seen.append("pacing") or {"mode": "observe", "admit": True})
+    spec = SimpleNamespace(mode="read-only", agent="codex", model="gpt-6.2-sol", claude_account=None, codex_account="sub")
+    initial = host_admission.check(spec.mode, dry_run=True, disk_guard=False)
+    with host_admission.reserve(
+        "announced", spec.mode, initial, agent="codex", disk_guard=lambda: False, spec=spec,
+        on_published=lambda hold: seen.append(host_admission.store.read("announced", hold["run_nonce"])["status"]),
+    ):
+        assert seen == ["spawning", "pacing"]
