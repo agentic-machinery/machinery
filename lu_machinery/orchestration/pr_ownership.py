@@ -841,15 +841,15 @@ def _head_messages(slug: str, oids: list[str]) -> dict[str, str]:
     owner, name = slug.split("/", 1)
     commits = " ".join(f'c{oid}:object(oid:"{oid}"){{... on Commit{{message}}}}' for oid in dict.fromkeys(oids))
     query = f"query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{commits}}}}}"
-    result = github_client.GitHubClient().request(
-        "POST", "graphql", payload={"query": query, "variables": {"owner": owner, "name": name}}, fresh=True,
-    )
     try:
+        result = github_client.GitHubClient().request(
+            "POST", "graphql", payload={"query": query, "variables": {"owner": owner, "name": name}}, fresh=True,
+        )
         found = result.require_fresh()["data"]["repository"]
         return {oid: found[f"c{oid}"]["message"] for oid in oids if isinstance(found.get(f"c{oid}"), dict)}
     except GitHubRateLimited:
         raise
-    except (RuntimeError, KeyError, TypeError, AttributeError):
+    except (RuntimeError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         return {}
 
 
