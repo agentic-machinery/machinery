@@ -1076,6 +1076,7 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
             latest[workflow] = max(candidate["id"], latest.get(workflow, 0))
             if candidate.get("conclusion") in failed_run_conclusions:
                 failed.add(candidate["id"])
+        failed &= set(latest.values())  # A newer run of the same workflow replaced the others.
         if failed <= {run_id}:
             return []
         proofs = recovery.require_infrastructure_failures(
@@ -1087,7 +1088,7 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
             get_json=get_json, evidence_context=lambda: (comments, login),
         )
         # A failed run without a failed check (a job never created) is invisible to that proof.
-        unproven = ({run_id} | (failed & set(latest.values()))) - {proof["run_id"] for proof in proofs}
+        unproven = ({run_id} | failed) - {proof["run_id"] for proof in proofs}
         if unproven:
             raise gate.PublishBlocked(
                 f"RECOVERY_EVIDENCE_MISSING: failed run {min(unproven)} at this head is not proven infrastructure"

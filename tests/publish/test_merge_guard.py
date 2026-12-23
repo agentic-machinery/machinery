@@ -635,9 +635,13 @@ def test_superseded_failed_run_is_neither_proven_nor_rerun(outage):
     assert transport.writes == expected(*FAILED_RUNS)
 
 
-def test_single_failed_run_keeps_its_evidence_rule(outage):
-    """Defect class: the batch proof tightens the evidence a lone failed run needs."""
+@pytest.mark.parametrize("superseded", [False, True])
+def test_single_failed_run_keeps_its_evidence_rule(outage, superseded):
+    """Defect class: the batch proof tightens the evidence a lone failed run needs, or a superseded run triggers it."""
     transport = outage[1]
+    if superseded:
+        transport.add(110, "cancelled", workflow_id=123, job="cancelled", started="2026-12-18T19:00:00Z")
+        del transport.records[110]
     for run_id in (124, 125, ADVISORY_RUN):
         del transport.runs[run_id], transport.jobs[run_id], transport.records[run_id]
     del transport.records[123]["diagnosis"], transport.records[123]["undermines_approval"]
