@@ -361,11 +361,22 @@ def pin_settlement_registry() -> None:
     load_fleet_repos()
 
 
+def repository_key(name: str | None) -> str | None:
+    """The fleet key of a registered GitHub ``owner/name``; any other name, a key included, comes back unchanged."""
+    if name is None or "/" not in name or not name.isascii():
+        return name
+    for key, item in git_credentials.repository_registry(_fleet_repos_path()).items():
+        slugs = (item.get("github"), item.get("alternate_github"), configured_github_slug() if item.get("default") else None)
+        if name.casefold() in {slug.casefold() for slug in slugs if slug}:
+            return key
+    return name
+
+
 def resolve_repo(key: str | None = None) -> tuple[Path, dict]:
     repos = git_credentials.repository_registry(_fleet_repos_path())
     key = key or next((name for name, item in repos.items() if item.get("default")), None)
     if key not in repos:
-        raise ValueError("unknown repository key")
+        raise ValueError(f"unknown repository key: use {', '.join(sorted(repos))} or a registered GitHub owner/name")
     item = {**repos[key], "key": key}
     slug = configured_github_slug() if item.get("default") else None
     if slug is not None:

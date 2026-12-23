@@ -46,11 +46,15 @@ def tree(tmp_path):
     return tmp_path, run_git(tmp_path, "rev-parse", "HEAD")
 
 
-def evaluate(tree, text, *paths):
+def scoped(tree, text, *paths):
     repo, sha = tree
     args, report = inspect(repo, text, *(arg for path in paths for arg in ("--owned-path", path)))
     brief_gate.check_scope(report, args, repo, sha)
-    return report.refusals
+    return report
+
+
+def evaluate(tree, text, *paths):
+    return scoped(tree, text, *paths).refusals
 
 
 @pytest.mark.parametrize(("directory", "count", "warned"), [
@@ -69,10 +73,33 @@ def test_owned_directory_far_wider_than_a_small_pr_warns_without_refusing(tree, 
     assert ("broad brief" in capsys.readouterr().err) is warned
 
 
-def test_missing_owned_path_at_exact_start_ignores_untracked_checkout_files(tree):
-    (tree[0] / "missing.py").touch()
-    assert [code for code, _ in evaluate(tree, BRIEF, "missing.py")] == ["brief_path_missing"]
-    assert evaluate(tree, BRIEF + "New path: missing.py", "missing.py") == []
+def test_new_path_lines_come_from_the_owned_paths_and_the_start_commit(tree):
+    """Defect: a start is refused, or sent with a wrong header, because its brief does not repeat what the owned
+    paths and the start commit already say."""
+    (tree[0] / "added.py").touch()  # untracked, so still absent from the start commit
+    silent = scoped(tree, BRIEF, "added.py", SOURCE)
+    declared = scoped(tree, BRIEF + "New path: added.py", "added.py", SOURCE)
+    stale = scoped(tree, BRIEF + f"- New path: {SOURCE}\nKeep this line.\n", "added.py", SOURCE)
+    for report in (silent, declared, stale):
+        assert report.refusals == []
+        assert brief_gate._HEADER.findall(report.prompt).count(("New path", "added.py")) == 1
+        assert ("New path", SOURCE) not in brief_gate._HEADER.findall(report.prompt)
+    assert ["added.py" in change for change in silent.header_changes] == [True]
+    assert declared.header_changes == []
+    assert SOURCE in " ".join(stale.header_changes) and "Keep this line.\n" in stale.prompt
+
+
+def test_deleting_an_absent_path_is_not_read_as_adding_it(tree):
+    """Defect: a misspelled Delete path becomes a new file."""
+    assert [code for code, _ in evaluate(tree, BRIEF + "Delete path: gone.py", "gone.py")] == ["brief_path_missing"]
+    assert [code for code, _ in evaluate(tree, BRIEF + "New path: gone.py\nDelete path: gone.py", "gone.py")
+            ] == ["brief_path_missing"]
+
+
+def test_new_path_outside_the_owned_paths_never_grants_itself(tree):
+    """Defect: a brief widens its own write scope through a header line."""
+    assert evaluate(tree, BRIEF + "New path: other.py", SOURCE) == [
+        ("brief_scope_incomplete", "missing --owned-path other.py")]
 
 
 @pytest.mark.parametrize("operation,name", [("New", "added"), ("Delete", "existing")])
@@ -140,8 +167,22 @@ def test_wrong_review_profile_and_risk_report_both_argument_and_brief_defects(tm
 @pytest.mark.parametrize("line", ["X-Agent: codex/wrong", "X-Agent: other/adm-worker", "X-Agent: adm-worker",
                                   "Task-ID: wrong", "X-Agent: codex/adm-worker\nX-Agent: codex/adm-worker"])
 def test_x_agent_or_task_id_drift_cannot_misattribute_commits(tmp_path, line):
-    _, result = inspect(tmp_path, line, "--owned-path", SOURCE)
-    assert "brief_identity_mismatch" in dict(result.refusals)
+    """Defect: a header copied from another task refuses the start, or reaches the worker and misattributes its commits."""
+    _, result = inspect(tmp_path, f"Full-send.\n{line}\r\nThen fix it.\n", "--owned-path", SOURCE)
+    assert result.refusals == []
+    stated = {(key, value.strip()) for key, value in brief_gate._HEADER.findall(result.prompt)}
+    assert stated == {("X-Agent", "codex/adm-worker"), ("Task-ID", "adm-worker")}
+    assert "\r\nThen fix it.\n" in result.prompt
+    assert bool(result.header_changes) is ("wrong" in line or "other" in line or line == "X-Agent: adm-worker")
+
+
+def test_quoted_header_example_is_left_as_written(tmp_path):
+    """Defect: correcting the header rewrites an example the brief quotes, or takes it for the header."""
+    quoted = "```text\nX-Agent: codex/other\nTask-ID: other\n```\n> X-Agent: codex/quoted\n"
+    _, result = inspect(tmp_path, f"Full-send.\n\n{quoted}", "--owned-path", SOURCE)
+    assert result.refusals == [] and result.header_changes == []
+    assert quoted in result.prompt
+    assert result.prompt.startswith("X-Agent: codex/adm-worker\nTask-ID: adm-worker\n\nFull-send.")
 
 
 def test_structured_write_without_delivery_or_scope_and_an_unsafe_prompt_refuse_together(tmp_path):
@@ -209,10 +250,10 @@ def admission_dispatch(tree, tmp_path, monkeypatch, hermetic_monitor):
 
 @pytest.mark.parametrize("dry", [True, False])
 def test_all_brief_refusals_precede_task_publication_and_start(admission_dispatch, capsys, dry):
-    text = "Card: #21\nX-Agent: codex/old\nReview: --risk normal --review-profile docs\nInput: old.inputs/file"
+    text = "Card: #21\nX-Agent: codex/old\nReview: --risk normal --review-profile docs\nInput: old.inputs/file\nDelete path: missing"
     assert admission_dispatch.dispatch("--prompt", text, "--owned-path", "missing", *(["--dry-run"] if dry else [])) == 2
     error = capsys.readouterr().err
-    for code in ("brief_path_missing", "brief_delivery_missing", "brief_identity_mismatch",
+    for code in ("brief_path_missing", "brief_delivery_missing",
                  "brief_review_risk_invalid", "brief_review_profile_invalid", "brief_input_unreadable"):
         assert code in error
     assert not admission_dispatch.spawned and not list(admission_dispatch.tasks.glob("*.json"))
@@ -368,7 +409,8 @@ def test_blank_line_after_blockquote_restores_brief_field_visibility(tmp_path):
 def test_quoted_instructions_do_not_change_a_freeform_job_or_grant_missing_paths(tree):
     text = "Examine this example.\n```text\nX-Agent: codex/other\nNew path: absent\n- NO-TMUX: demo\n```"
     assert not inspect(tree[0], text)[1].structured_write
-    assert [code for code, _ in evaluate(tree, BRIEF + text, "absent")] == ["brief_path_missing"]
+    report = scoped(tree, BRIEF + text, "absent")
+    assert report.refusals == [] and "added New path: absent" in report.header_changes[-1] and text in report.prompt
 
 
 def test_bracketed_route_is_literal_and_cannot_cover_a_different_file(tree):
@@ -484,3 +526,47 @@ def test_job_shadow_cannot_turn_a_capacity_refusal_into_a_launch(admission_dispa
         assert record["admission"]["admitted"] is False
     [receipt] = [r["job_shadow"] for r in records if "job_shadow" in r]
     assert receipt["job_kind"] == "everyday_code" and receipt["actual_model"] is receipt["actual_pool"] is None
+
+
+@pytest.mark.usefixtures("fixed_pool")
+def test_a_start_that_states_each_fact_once_is_admitted_with_the_header_it_needs(admission_dispatch, tree, capsys):
+    """Defect: dispatch refuses a start whose brief leaves the header out or copied it from another task, or the
+    advisory binding hashes a different prompt from the one the dispatch sends."""
+    brief = "Card: example/project#42\nX-Agent: codex/another-task\nFull-send. Add the example.\n"
+    flags = ("--prompt", brief, "--owned-path", "docs/added.md")
+    bindings = []
+    for text in (brief, brief.replace("codex/another-task", "codex/adm-worker")):
+        assert admission_dispatch.dispatch("--prompt", text, *flags[2:], "--print-advisory-binding") == 0
+        bindings.append(capsys.readouterr().out)
+    assert bindings[0] != bindings[1]  # the binding also covers the submitted --prompt argument
+    assert admission_dispatch.dispatch(*flags, "--dry-run") == 0
+    changes = json.loads(capsys.readouterr().out)["brief_gate"]["header_changes"]
+    assert admission_dispatch.dispatch(*flags) == 0
+    error = capsys.readouterr().err
+    assert len(changes) == 2 and all(f"dispatcher: brief header: {change}" in error for change in changes)
+    record, = admission_dispatch.spawned
+    header = brief_gate._HEADER.findall(Path(record["prompt_file"]).read_text())
+    assert header == [("New path", "docs/added.md"), ("Task-ID", "adm-worker"), ("Card", "example/project#42"),
+                      ("X-Agent", "codex/adm-worker")]
+
+
+@pytest.mark.usefixtures("fixed_pool")
+def test_a_repository_named_by_its_github_name_starts_under_its_fleet_key(admission_dispatch, monkeypatch, capsys):
+    """Defect: dispatch refuses owner/name, or records it, and the readers that compare fleet keys miss the task."""
+    monkeypatch.setenv("LU_GITHUB_SLUG", "example/renamed")
+    for key, row in git.git_credentials.repository_registry(git._fleet_repos_path()).items():
+        names = [key, row["github"], row.get("alternate_github"), "Example/Renamed" if row.get("default") else None]
+        assert {git.repository_key(name) for name in names if name} == {key}
+    assert git.repository_key("example/unknown") == "example/unknown" and git.repository_key(None) is None
+
+    resolve, asked = git.resolve_repo, []
+    monkeypatch.setattr(git, "resolve_repo", lambda key: asked.append(key) or resolve(key))
+    assert admission_dispatch.dispatch("--prompt", BRIEF, "--owned-path", SOURCE, "--repo", "agentic-machinery/machinery") == 0
+    record, = admission_dispatch.spawned
+    assert set(asked) == {"machinery"} and record["options"]["repo"] == "machinery"
+
+
+def test_an_unknown_repository_is_refused_with_the_names_that_work(monkeypatch):
+    """Defect: the refusal does not say which repository names dispatch accepts."""
+    with pytest.raises(ValueError, match=r"unknown repository key: use .*machinery.* or a registered GitHub owner/name"):
+        git.resolve_repo("example/unknown")
