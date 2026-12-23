@@ -3667,6 +3667,7 @@ def test_per_turn_review_cap_allows_reviews_at_write_cap_and_keeps_admission_gat
     monkeypatch.setattr(headroom, "check_plan", lambda *_a, **_k: None)
     monkeypatch.setattr(host_admission, "check_credit", lambda *_a, **_k: None)
     monkeypatch.setattr(checks, "check_branch_author_families", lambda *_a, **_k: None)
+    monkeypatch.setattr(checks, "check_review_required_checks", lambda *_a, **_k: None)
     monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows", lambda *_a: [])
     monkeypatch.setattr(recorder, "_pr", lambda *_a, **_k: {"headRefName": "review/pr-42", "headRefOid": head, "state": "OPEN"})
 
@@ -3795,7 +3796,8 @@ def test_child_dispatch_refused_with_coordinator_handoff_required_at_profile_bou
     monkeypatch.setenv(TASK_ENV, parent_id)
     monkeypatch.setattr(git, "resolve_repo", lambda _repo=None: (repo_dir, {"key": "public", "github": "example/public"}))
     monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt-child", "codex/child", "a" * 40))
-    monkeypatch.setattr(git, "create_worktree", lambda *_a, **_k: pytest.fail("refused dispatch must not create worktree"))
+    monkeypatch.setattr(git, "create_worktree", lambda *_a, preview=False, **_k: (
+        preview or pytest.fail("refused dispatch must not create worktree")))
     monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("refused dispatch must not start worker"))
     monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
     monkeypatch.setattr(providers, "read_only_refusal", lambda *_a, **_k: None)

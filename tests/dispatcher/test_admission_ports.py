@@ -607,6 +607,8 @@ def _helper_repo(box, monkeypatch):
     repo.mkdir()
     (repo / "uv.lock").write_text("version = 1\n")
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=10)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/example/repo.git"],
+                   check=True, timeout=10)
     _commit(repo)
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=10).strip()
     monkeypatch.setattr(git, "resolve_repo", lambda *_a: (repo, {"key": "public", "github": "example/repo"}))
