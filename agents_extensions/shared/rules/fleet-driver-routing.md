@@ -64,7 +64,8 @@ designated primary host.
 
 **Use active catalog seats with headroom.** Live check:
 `.venv/bin/python -m lu_machinery.fleet.capacity_pick` (preferred) +
-`.venv/bin/python -m lu_machinery.fleet.usage show` (per-lane remaining% + pace lines)
+`.venv/bin/python -m lu_machinery.fleet.usage show` (per-lane remaining% + pace lines;
+it reads `/api/state/routing-budget?transport=dispatch`, prepaid balances included, and probes natively when the Monitor does not answer)
 + `/api/delegate/active` + disk. (`codexbar usage` is retired — do not cite it.)
 
 **Mandatory pre-dispatch (binding):** Before every implement `dispatch.py dispatch`, run:
