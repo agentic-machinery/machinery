@@ -191,7 +191,7 @@
   "tests/api/test_github_graphql_budget.py": 0.548,
   "tests/api/test_host_path_guard.py": 1.005,
   "tests/api/test_hramatka_teacher_dashboard_contract.py": 0.029,
-  "tests/api/test_issues_auth_api.py": 1.328,
+  "tests/api/test_issues_upkeep_api.py": 1.328,
   "tests/api/test_lane_health.py": 0.893,
   "tests/api/test_lane_health_redaction.py": 12.881,
   "tests/api/test_launchd_supervisor.py": 2.554,
