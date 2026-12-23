@@ -18,10 +18,14 @@ import pytest
 import yaml
 
 from lu_machinery.common.repo_root import machinery_root
-from lu_machinery.dispatcher import environment, git, ownership, worker
+from lu_machinery.dispatcher import environment, git, ownership, providers, worker
 from tests.dispatcher.worker_reap import Reaper, reap_root
 from tests.helpers import current_sol
 from tests.helpers.monitor import UNREACHABLE_MONITOR_URL, UNREACHABLE_TOOL_TIMING_URL
+
+# AGY copies ``providers.read_only_refusal`` at import. Imported first inside a test that replaces it, AGY kept the
+# replacement for every later test of the process.
+providers.load("agy")
 
 CURRENT_SOL = current_sol()
 

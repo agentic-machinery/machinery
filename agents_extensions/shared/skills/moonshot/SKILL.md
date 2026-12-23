@@ -21,7 +21,7 @@ relaunches; only then start baselines, experiments, edits or dispatches.
 
 ## After the relaunch
 
-1. **Freeze** the resolved brief and its SHA-256, with non-goals, roles, stop and residual policy and completion terms. Measure the baseline on the
+1. **Freeze** the resolved brief as rules core `r2-prompts` says. Measure the baseline on the
    pinned revision and keep commands, inputs and raw evidence. No valid baseline or no eligible reviewer: stop and name what is missing.
 2. **Rank ideas** by expected gain, evidence, cost and risk, the simplest credible one included. For each, write the hypothesis, the first test that
    could disprove it and how to undo it. New designs need the normal approval.
@@ -32,7 +32,7 @@ relaunches; only then start baselines, experiments, edits or dispatches.
 4. **Report** met, missed or not measurable: baseline, candidate, delta and denominator, the held-out result, revisions, evidence links, budget
    spent, ideas rejected or untried, and each gap with its owner and next dependency. Keep landed work, verified improvement and an unmet goal apart.
 
-Authors and judges follow rules core P2 and the live catalog. A judge or reviewer is outside the families that wrote the compared versions; record model, family
+Authors and judges follow rules core P2. A judge or reviewer is outside the families that wrote the compared versions; record model, family
 and harness. No qualified independent route is an evidence gap to report.
 
 ## Code
@@ -48,8 +48,7 @@ and harness. No qualified independent route is an evidence gap to report.
   entry point with held-out inputs.
 - **Proof of speed:** the [benchmark checklist](../benchmark-checklist/SKILL.md) on one permitted machine, plus a held-out workload. No comparable machine or
   workload: inconclusive.
-- **Tests** are deleted or merged only under the [test-prune evidence rules](../test-prune/references/evidence.md). The full suite runs in CI. Resolve
-  the reviewer at the `code` or `infra` profile and the target's risk.
+- **Tests** are deleted or merged only under the [test-prune evidence rules](../test-prune/references/evidence.md).
 
 ## IT lesson
 
@@ -84,5 +83,5 @@ and harness. No qualified independent route is an evidence gap to report.
 - **The curriculum owner judges the first comparison** before the method is used on more lessons: baseline against candidate, on the same learner task and the frozen
   rubric, with the preference (ties included) and its reasons recorded. Keep it apart from the held-out result and the formal review. If the owner cannot
   judge, stop the rollout.
-- **Review** at the exact head through the [Ukrainian profile](../review-loop/references/ukrainian.md), with its seats, quorum, family exclusions and mandatory Sources
+- **Review** through the [Ukrainian profile](../review-loop/references/ukrainian.md), with its mandatory Sources
   calls.

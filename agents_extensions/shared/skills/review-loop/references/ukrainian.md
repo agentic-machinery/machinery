@@ -22,15 +22,13 @@ learner contracts stated in the brief. The author identifies those contracts fro
 
 - Seat eligibility comes from the policy seat roster (`google`, `openai`, `anthropic`), never from live route health.
 
-- Every seat uses the Sources MCP and `verify-ukrainian`. Call `verify_words`,
-  `query_cefr_level` and `check_russian_shadow`, plus the facet tools as applicable.
+- Every seat makes the Sources calls of rules core P2, plus the facet tools as applicable.
 - A sampled second seat excludes both the writer's and first reviewer's families.
   Resolve it with `--review-profile ukrainian --first-seat-model <model>`.
 - A reply too long for one answer is split into chunks of at most 250 answer rows, never splitting an activity. The seat's verdict is the union of its chunks. Further chunks of a head that was already dispatched open no new budget round.
 - When the brief declares an item denominator, build each chunk with `split_item_chunks` and `build_item_packet` (`lu_machinery.review.review_contract`) and put the output of `render_item_packet` in the brief. The packet supplies the frozen item text, character offsets, pointers, state counts and coverage set. The recorder stores coverage and the denominator with each verdict. Only a Ukrainian-profile chunk adds coverage toward a seat. The gate approves the head only when every required seat's recorded APPROVE coverage equals the denominator and no non-void rejection is recorded at that head.
 - The Ukrainian profile excludes Grok and Cursor.
-- Use `closeout_cli resolve-reviewer --review-profile ukrainian` to select an eligible seat. The table sets the approval count.
-  Dispatch each seat with `--review-profile ukrainian` and record each verdict.
+- The table sets the approval count. Resolve and dispatch each seat with `--review-profile ukrainian`, and record each verdict.
   `freeze --review-profile ukrainian` only stores a behavior-proof carrier.
   `closeout_cli behavior-proof receipt` then writes the receipt from the live
   pull-request comments. The receipt copies the contributing recorded cross-family
@@ -141,7 +139,6 @@ The verdict line and this object are the entire reply.
 ## Findings
 
 Put the applicable bindings and facet-specific Sources tools in the brief.
-A language defect blocks with the citation that verifies it. A pedagogy blocker
-cites the binding clause and the learner-facing evidence of its breach.
+A pedagogy blocker cites the binding clause and the learner-facing evidence of its breach.
 If a required Sources check is unavailable, name the missing check in `BLOCKED`.
 An allegation unconfirmed by available tools has no blocking finding.

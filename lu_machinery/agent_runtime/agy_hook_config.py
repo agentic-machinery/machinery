@@ -32,16 +32,19 @@ import os
 import re
 import runpy
 import shlex
-import subprocess
+import signal
 import sys
+import time
 import uuid
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, run_guards
+from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, GuardFailure, run_guard, run_guards
 from lu_machinery.common import json_depth
+from lu_machinery.common.acp_runtime_lock import process_start_time
 from lu_machinery.common.repo_root import (
     configured_interpreter,
     machinery_path,
@@ -66,6 +69,25 @@ AGY_WORKSPACE_CONFIG_DIRS = (".agents", ".agent", "_agents", "_agent", ".gemini"
 PRIMARY_GUARD_NAME = "primary-checkout-write-guard"
 PRIMARY_GUARD_ENTRY = "agents_extensions/shared/hooks/guard-primary-checkout-write.py"
 GUARD_MODE = "agy-secret-print"
+PRIMARY_GUARD_MODE = "agy-primary-write"
+# One process that runs both guards for a ``run_command`` event. The primary guard's own entry
+# then covers only the file tools.
+AGY_BASH_MODE = "agy-bash-guards"
+# The shortest limit that AGY may put on each entry. What AGY does with a call at that limit is
+# unknown, so the hook must have answered by then.
+AGY_PROVIDER_SECONDS = {
+    GUARD_MODE: GUARD_TIMEOUT_FLOOR, PRIMARY_GUARD_MODE: GUARD_TIMEOUT_FLOOR, AGY_BASH_MODE: 2 * GUARD_TIMEOUT_FLOOR,
+}
+# Time that a hook run keeps for its denial, and for the shell that AGY starts before it.
+AGY_ANSWER_MARGIN = 2
+# Starts an AGY guard entry on the admitted release. The timer of the first interpreter survives exec
+# without its handler, so an alarm while this one starts ends it, and the registered shell command denies.
+# ``run_native_hook`` then takes the timer over. An older release, which has no such limits, would start a
+# guard process that an alarm leaves behind, so its timer stops here.
+_AGY_RE_ENTRY = (
+    "import signal; from lu_machinery.agent_runtime import agy_hook_config as hook; "
+    "hasattr(hook, 'AGY_PROVIDER_SECONDS') or signal.setitimer(signal.ITIMER_REAL, 0); raise SystemExit(hook.main())"
+)
 # Claude's Python guard delegators, by mode: ``claude-<stem>`` runs the installed
 # ``agents_extensions.shared.hooks.<stem>`` under the resolved interpreter.
 CLAUDE_GUARD_MODES = (
@@ -90,7 +112,8 @@ _CODEX_SHELL_HOOKS = {
 # Every mode a product hook manifest may name, across the standard, audit and guard tails.
 NATIVE_HOOK_MODES = (
     GUARD_MODE,
-    "agy-primary-write",
+    PRIMARY_GUARD_MODE,
+    AGY_BASH_MODE,
     "agy-pending-orders",
     "agy-hook",
     "agy-stop-hook",
@@ -158,6 +181,34 @@ def _refuse_hook(mode: str, code: str, message: str) -> int:
     return 0
 
 
+def _run_agy_guards(mode: str, context: HostContext) -> int:
+    """Run this event's AGY guards here and write AGY's one decision."""
+    from lu_machinery.agent_runtime import secret_print_hook
+
+    os.environ.update(hook_environment(context))
+    raw = sys.stdin.buffer.read()
+    if mode != PRIMARY_GUARD_MODE:
+        # AGY never honours the session-wide override of this guard.
+        os.environ.pop("LEARN_UK_SECRETS_OK", None)
+        allowed, message = secret_print_hook.decide_agy(raw)
+        if not allowed:
+            return secret_print_hook.emit_decision("agy", False, message)
+    if mode != GUARD_MODE:
+        try:
+            code, answer, notes = run_guard("guard-primary-checkout-write", raw, None)
+        except GuardFailure as exc:
+            code, answer, notes = 2, "", str(exc)
+        sys.stderr.write(notes)
+        if code:
+            return _refuse_hook(mode, "hook_exec_failed", "installed guard could not complete")
+        if answer:
+            sys.stdout.write(answer)
+            return 0
+        if mode == PRIMARY_GUARD_MODE:
+            return 0
+    return secret_print_hook.emit_decision("agy", True, "")
+
+
 def _run_projected_secret_guard(context: SandboxStateContext) -> int:
     """Check shell text in the read-only sandbox without accepting a checkout binding."""
     from lu_machinery.agent_runtime.secret_print_hook import (
@@ -199,7 +250,53 @@ def _run_codex_policy(context: HostContext) -> int:
     return 2 if code else 0
 
 
+def _agy_seconds_left(mode: str) -> float | None:
+    """Return the time in which this AGY hook run must answer, or None when its start is unknown.
+
+    It counts from the start of the process. An exec keeps that start, so a re-entry on the
+    admitted release gets only what is left.
+    """
+    started = process_start_time("self")
+    if started is None:
+        return None
+    age = time.clock_gettime(time.CLOCK_BOOTTIME) - started / os.sysconf("SC_CLK_TCK")
+    return AGY_PROVIDER_SECONDS[mode] - AGY_ANSWER_MARGIN - max(age, 0)
+
+
+def _set_alarm(ends: float) -> None:
+    """Let the alarm ring at the monotonic time ``ends``. It is set once and never set again.
+
+    The timer takes a duration, so a delay just before it is set moves its end. Half of the answer margin
+    may go to that. When the reading back cannot show that the end is within it, the hook denies here.
+    """
+    signal.setitimer(signal.ITIMER_REAL, max(ends - time.monotonic(), 0.001))
+    if signal.getitimer(signal.ITIMER_REAL)[0] > ends + AGY_ANSWER_MARGIN / 2 - time.monotonic():
+        signal.raise_signal(signal.SIGALRM)
+
+
 def run_native_hook(mode: str) -> int:
+    """Run a registered hook; an AGY guard mode answers within its deadline, whatever the hook waits for."""
+    if mode not in AGY_PROVIDER_SECONDS:
+        return _run_native_hook(mode)
+    from lu_machinery.agent_runtime.secret_print_hook import end_agy_denied
+
+    overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
+    previous = signal.signal(signal.SIGALRM, lambda *_: end_agy_denied(overdue))
+    try:
+        # An alarm that runs already is the one of this hook run, kept through the exec of a re-entry: a new
+        # process starts without one. It stays as it is and only gets this handler.
+        if not signal.getitimer(signal.ITIMER_REAL)[0]:
+            now, seconds = time.monotonic(), _agy_seconds_left(mode)
+            if seconds is None:
+                return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
+            _set_alarm(now + seconds)
+        return _run_native_hook(mode)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _run_native_hook(mode: str) -> int:
     """Validate the host binding before starting a registered hook."""
     if mode not in NATIVE_HOOK_MODES:
         return _refuse_hook("", "unsupported_hook_mode", "hook mode is not registered")
@@ -207,12 +304,14 @@ def run_native_hook(mode: str) -> int:
         if (pinned := worker_hook_environment()) is not None:
             # Re-enter once on the admitted release, including its policy and shell resources.
             python = pinned["LU_PYTHON"]
+            entry = ["-m", "lu_machinery.agent_runtime.agy_hook_config"]
+            if mode in AGY_PROVIDER_SECONDS:
+                entry = ["-c", _AGY_RE_ENTRY]
             try:
                 # The dispatcher checked this absolute interpreter at admission. Its digest-bound
                 # projection is verified above. Only a registered mode varies in the isolated argv.
                 # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit
-                os.execve(python, [python, "-I", "-B", "-m", "lu_machinery.agent_runtime.agy_hook_config",
-                                   "--run-hook", mode], pinned)
+                os.execve(python, [python, "-I", "-B", *entry, "--run-hook", mode], pinned)
             except OSError:
                 return _refuse_hook(mode, "hook_exec_failed", "admitted interpreter could not run the hook")
         if mode == GUARD_MODE:
@@ -229,6 +328,11 @@ def run_native_hook(mode: str) -> int:
 
     env = {**os.environ, **hook_environment(context)}
     python = os.fspath(context.runtime.python)
+    if mode in AGY_PROVIDER_SECONDS:
+        try:
+            return _run_agy_guards(mode, context)
+        except OSError:
+            return _refuse_hook(mode, "hook_exec_failed", "installed guards could not be started")
     if mode == CLAUDE_BASH_MODE:
         try:
             os.environ.update(hook_environment(context))
@@ -244,10 +348,6 @@ def run_native_hook(mode: str) -> int:
         argv = [python, "-I", "-m", f"agents_extensions.shared.hooks.{mode.removeprefix('claude-')}"]
     elif mode == "claude-audit-hook":
         argv = [python, "-I", "-m", "agents_extensions.shared.hooks.audit-primary-checkout-dirt"]
-    elif mode == "agy-primary-write":
-        argv = [python, "-I", os.fspath(machinery_path(PRIMARY_GUARD_ENTRY))]
-    elif mode == GUARD_MODE:
-        argv = [python, "-I", "-m", "lu_machinery.agent_runtime.secret_print_hook", "--harness", "agy"]
     elif mode in _CODEX_SHELL_HOOKS:
         argv = ["/bin/bash", os.fspath(machinery_path(f"agents_extensions/shared/hooks/{_CODEX_SHELL_HOOKS[mode]}"))]
         if mode == "codex-post-compact":
@@ -261,13 +361,6 @@ def run_native_hook(mode: str) -> int:
     try:
         if argv[0] == python and argv[2] == "-m" and importlib.util.find_spec(argv[3]) is None:
             return _refuse_hook(mode, "hook_unavailable", "installed hook module is missing")
-        if mode in {GUARD_MODE, "agy-primary-write"}:
-            result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                argv, env=env, check=False, timeout=GUARD_TIMEOUT_FLOOR - 1,
-            )
-            if result.returncode:
-                return _refuse_hook(mode, "hook_exec_failed", "installed guard could not complete")
-            return 0
         if argv[0] == python:
             # The native entry already runs under the validated isolated interpreter.
             os.environ.update(hook_environment(context))
@@ -277,8 +370,6 @@ def run_native_hook(mode: str) -> int:
         if not Path(argv[1]).is_file():
             return _refuse_hook(mode, "hook_unavailable", "installed hook script is missing")
         os.execve("/bin/bash", argv, env)
-    except subprocess.TimeoutExpired:
-        return _refuse_hook(mode, "hook_timeout", "installed guard exceeded its time limit")
     except (ImportError, OSError):
         return _refuse_hook(mode, "hook_exec_failed", "installed hook could not be started")
 
@@ -392,17 +483,18 @@ def hook_locations(cwd: Path, home: Path, agy_home: Path | None = None) -> tuple
     return (cwd / AGY_WORKSPACE_CONFIG_DIRS[0] / "hooks.json", effective_home / ".gemini/config/hooks.json")
 
 
-def _read_config(path: Path) -> dict:
-    def unique_members(pairs: list[tuple[str, object]]) -> dict:
-        data = {}
-        for key, value in pairs:
-            if key in data:
-                raise ValueError("duplicate_member")
-            data[key] = value
-        return data
+def _unique_members(pairs: list[tuple[str, object]]) -> dict:
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError("duplicate_member")
+        data[key] = value
+    return data
 
+
+def _read_config(path: Path) -> dict:
     try:
-        data = json_depth.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_members, max_depth=512)
+        data = json_depth.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_members, max_depth=512)
     except FileNotFoundError:
         raise AgyHookConfigError("missing_file") from None
     except (OSError, UnicodeError, ValueError):
@@ -443,7 +535,7 @@ def native_hook_command(mode: str, *, python: Path | None = None) -> str:
     return f"({command}) || {report}"
 
 
-def _check_file(path: Path, command: str) -> None:
+def _check_file(path: Path, commands: dict[str, int]) -> None:
     guard = _read_config(path).get(GUARD_NAME)
     if not isinstance(guard, dict):
         raise AgyHookConfigError("missing_guard")
@@ -474,8 +566,11 @@ def _check_file(path: Path, command: str) -> None:
     if any(item.get("enabled", True) is not True or item.get("disabled", False) is not False for item in (group, hook)):
         raise AgyHookConfigError("disabled")
     # Byte equality: a differently quoted equivalent could expand before argv forms.
-    if hook.get("type") != "command" or hook.get("command") != command:
+    command = hook.get("command")
+    if hook.get("type") != "command" or not isinstance(command, str) or command not in commands:
         raise AgyHookConfigError("invalid_command")
+    if timeout < commands[command]:
+        raise AgyHookConfigError("invalid_timeout")
 
 
 def check_hook_config(locations: tuple[Path, ...]) -> HookConfigResult:
@@ -495,14 +590,14 @@ def check_hook_config(locations: tuple[Path, ...]) -> HookConfigResult:
     UNKNOWN. It can only fire on ``run_command``, which the settings deny.
     """
     try:
-        command = native_hook_command(GUARD_MODE)
+        commands = {native_hook_command(mode): AGY_PROVIDER_SECONDS[mode] for mode in (GUARD_MODE, AGY_BASH_MODE)}
         checked = 0
         for path in locations:
             try:
                 path.lstat()
             except FileNotFoundError:
                 continue
-            _check_file(path, command)
+            _check_file(path, commands)
             checked += 1
         if not checked:
             raise AgyHookConfigError("missing_file")
@@ -529,8 +624,41 @@ def guard_registration() -> dict:
 def primary_guard_registration() -> dict:
     """Register the installed primary-write guard using the native hook contract."""
     return {"PreToolUse": [{"matcher": "write_file|edit_file|run_command", "hooks": [
-        {"type": "command", "command": native_hook_command("agy-primary-write"), "timeout": 10}
+        {"type": "command", "command": native_hook_command(PRIMARY_GUARD_MODE),
+         "timeout": AGY_PROVIDER_SECONDS[PRIMARY_GUARD_MODE]}
     ]}]}
+
+
+def _agy_guard_pair(command: Callable[[str], str]) -> dict[str, dict]:
+    """Both guards with one process for each event, spelled by ``command``."""
+    return {name: {"PreToolUse": [{"matcher": matcher, "hooks": [
+        {"type": "command", "command": command(mode), "timeout": AGY_PROVIDER_SECONDS[mode]}
+    ]}]} for name, matcher, mode in (
+        (GUARD_NAME, "run_command", AGY_BASH_MODE),
+        (PRIMARY_GUARD_NAME, "write_file|edit_file", PRIMARY_GUARD_MODE),
+    )}
+
+
+def _same_json(left: object, right: object) -> bool:
+    """Compare as JSON text without regard to key order: unlike ``==``, 10 and 10.0 differ."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def fold_agy_guards(settings: object) -> None:
+    """Move product settings from two processes for each shell command to the combined pair.
+
+    Only the exact pair that earlier releases documented is replaced. Anything else stays as written.
+    """
+    if not isinstance(settings, dict):
+        return
+    separate = {name: {"PreToolUse": [{"matcher": matcher, "hooks": [
+        {"type": "command", "command": f"{NATIVE_HOOK_DECLARATION} {mode}", "timeout": GUARD_TIMEOUT_FLOOR}
+    ]}]} for name, matcher, mode in (
+        (GUARD_NAME, "run_command", GUARD_MODE),
+        (PRIMARY_GUARD_NAME, "write_file|edit_file|run_command", PRIMARY_GUARD_MODE),
+    )}
+    if all(_same_json(settings.get(name), guard) for name, guard in separate.items()):
+        settings.update(_agy_guard_pair(lambda mode: f"{NATIVE_HOOK_DECLARATION} {mode}"))
 
 
 def require_dispatch_guards(worktree: Path, home: Path) -> None:
@@ -539,8 +667,12 @@ def require_dispatch_guards(worktree: Path, home: Path) -> None:
         install_worktree_guard(worktree)
         result = check_hook_config(hook_locations(worktree, home))
         if result.passed:
-            registered = _read_config(worktree / ".agents/hooks.json").get(PRIMARY_GUARD_NAME)
-            if registered != primary_guard_registration():
+            registered = _read_config(worktree / ".agents/hooks.json")
+            pair = _agy_guard_pair(native_hook_command)
+            # The narrow primary entry is enough only beside the entry that runs both guards.
+            if registered.get(PRIMARY_GUARD_NAME) != primary_guard_registration() and any(
+                registered.get(name) != guard for name, guard in pair.items()
+            ):
                 result = HookConfigResult("REFUSE", "primary_guard_mismatch")
             elif not machinery_path(PRIMARY_GUARD_ENTRY).is_file():
                 result = HookConfigResult("REFUSE", "missing_primary_guard_script")
@@ -567,8 +699,9 @@ def provision_workspace_guard(cwd: Path) -> None:
 
     The caller owns the directory and its lifecycle; never use an ordinary HOME.
     Walk real directories and atomically merge missing guards, retaining existing
-    keys (including disabled guards) and unrelated bytes. Published files have
-    mode 0600.
+    keys (including disabled guards) and unrelated bytes. The separate pair that
+    earlier releases generated becomes the combined one; that rewrites the file
+    with the same other values. Published files have mode 0600.
     """
     if ".." in cwd.parts:
         raise AgyHookConfigError("unsafe_install_path")
@@ -595,22 +728,25 @@ def provision_workspace_guard(cwd: Path) -> None:
             with os.fdopen(fd, "r", encoding="utf-8", newline="") as handle:
                 original = handle.read()
         try:
-            data = json_depth.loads(original, max_depth=512)
+            data = json_depth.loads(original, object_pairs_hook=_unique_members, max_depth=512)
         except (ValueError, UnicodeError):
             raise AgyHookConfigError("invalid_json") from None
         if not isinstance(data, dict):
             raise AgyHookConfigError("invalid_json")
-        missing = {
-            name: register()
-            for name, register in ((GUARD_NAME, guard_registration), (PRIMARY_GUARD_NAME, primary_guard_registration))
-            if name not in data  # Preserve explicitly disabled or invalid user wiring.
-        }
-        if not missing:
+        pair = _agy_guard_pair(native_hook_command)
+        separate = {GUARD_NAME: guard_registration(), PRIMARY_GUARD_NAME: primary_guard_registration()}
+        # Preserve edited, explicitly disabled or invalid user wiring.
+        generated = all(_same_json(data.get(name, guard), guard) for name, guard in separate.items())
+        missing = {name: guard for name, guard in (pair if generated else separate).items() if name not in data}
+        if generated and separate.keys() & data.keys():
+            payload = json.dumps({**data, **pair}, indent=2) + "\n"
+        elif missing:
+            # Insert only missing members, keeping unrelated hook bytes unchanged.
+            end = original.rindex("}")
+            member = json.dumps(missing, indent=2)[1:-1]
+            payload = original[:end] + ("," if data else "") + member + original[end:]
+        else:
             return
-        # Insert only missing members, keeping unrelated hook bytes unchanged.
-        end = original.rindex("}")
-        member = json.dumps(missing, indent=2)[1:-1]
-        payload = original[:end] + ("," if data else "") + member + original[end:]
         temporary = f".hooks-{uuid.uuid4().hex}.tmp"
         fd = safe_open_below(directory_fd, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:

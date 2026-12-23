@@ -63,7 +63,7 @@ _CHANGE_RE = re.compile(
     r"\b(?:new|updat\w*|chang\w*|revis\w*|launch\w*|introduc\w*|retir\w*|announc\w*|transition\w*|"
     r"effective|version|refresh\w*|releas\w*|expir\w*|mov\w*|replac\w*|require\w*|mandatory|added)\b", re.I,
 )
-_DEPRECATION_RE = re.compile(r"\b(?:deprecat\w*|remov(?:als?|ed|ing|es?)|end of life|sunset\w*)\b", re.I)
+_DEPRECATION_RE = re.compile(r"\b(?:deprecat\w*|remov(?:als?|ed|ing|es?)|end of life|sunset\w*|retir\w*)\b", re.I)
 _K8S_VERSION_RE = re.compile(r"\b(?:kubernetes|k8s)\s+v?1\.\d+\b", re.I)
 _GRADUATION_RE = re.compile(r"\bgraduat(?:e[ds]?|ion|ing)\b", re.I)
 
