@@ -242,6 +242,8 @@ HOOK_OVERDUE = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded i
     (config.AGY_BASH_MODE, "stdin", HOOK_OVERDUE),
     (config.GUARD_MODE, "stdin", HOOK_OVERDUE),
     (config.PRIMARY_GUARD_MODE, "stdin", HOOK_OVERDUE),
+    (config.AGY_BASH_MODE, "validation", HOOK_OVERDUE),
+    (config.AGY_BASH_MODE, "stdin after re-entry", HOOK_OVERDUE),
     (config.AGY_BASH_MODE, "guard-secret-print", SECRET_OVERDUE),
     (config.GUARD_MODE, "guard-secret-print", SECRET_OVERDUE),
     (config.GUARD_MODE, "guard-secret-print", HOOK_OVERDUE),
@@ -249,11 +251,11 @@ HOOK_OVERDUE = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded i
     (config.PRIMARY_GUARD_MODE, "guard-primary-checkout-write", HOOK_OVERDUE),
 ])
 def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, hanging, reason):
-    """Defect class: a stalled event or a hung guard leaving no decision, or one that names a wrong cause."""
-    seconds = (60, 0.5) if reason == SECRET_OVERDUE else (1, 60)
+    """Defect class: a stalled event, validation or guard leaving no decision, or one that names a wrong cause."""
+    seconds = (60, 0.5) if reason == SECRET_OVERDUE else (5 if "re-entry" in hanging else 1, 60)
     entry = tmp_path / "entry.py"  # The real entry with shorter deadlines and one guard that never ends.
     entry.write_text(
-        "import runpy, sys, threading\n"
+        "import os, runpy, sys, threading\n"
         "from lu_machinery.agent_runtime import agy_hook_config as config, secret_print_hook\n"
         f"config.AGY_GUARD_SECONDS, secret_print_hook.DEFAULT_TIMEOUT = {seconds}\n"
         "real = runpy.run_module\n"
@@ -263,6 +265,10 @@ def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, ha
         "        except BaseException:\n            pass\n"
         "    return real(module, **options)\n"
         "runpy.run_module = run\n"
+        f"if {hanging!r} == 'validation':\n"
+        "    config.load_hook_context = lambda cwd: threading.Event().wait(60)\n"
+        f"if 're-entry' in {hanging!r}:\n"
+        f"    config.worker_hook_environment = lambda: {{**os.environ, 'LU_PYTHON': {str(host_layout.python)!r}}}\n"
         "raise SystemExit(config.main(sys.argv[-2:]))\n")
     python = tmp_path / "python"
     python.write_text(f'#!/bin/bash\nexec {shlex.quote(str(host_layout.python))} -I {shlex.quote(str(entry))} "$@"\n')
@@ -275,7 +281,7 @@ def test_agy_deadline_denies_with_its_own_reason(host_layout, tmp_path, mode, ha
     try:
         process.stdin.write(event)
         process.stdin.flush()
-        if hanging != "stdin":
+        if "stdin" not in hanging:
             process.stdin.close()
         assert process.wait(timeout=60) == 0
         assert json.loads(process.stdout.read()) == {"decision": "deny", "reason": reason}, process.stderr.read()

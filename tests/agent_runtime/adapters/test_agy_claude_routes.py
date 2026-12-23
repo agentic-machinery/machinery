@@ -175,7 +175,7 @@ def test_out_of_tree_scratch_guard_never_reads_the_product_overlay(tmp_path, mon
     hook = registered[agy_hook_config.GUARD_NAME]["PreToolUse"][0]
     assert hook["matcher"] == "run_command"
     assert hook["hooks"] == [
-        {"type": "command", "command": agy_hook_config.native_hook_command("agy-bash-guards"), "timeout": 10}
+        {"type": "command", "command": agy_hook_config.native_hook_command("agy-bash-guards"), "timeout": 20}
     ]
     plan = build(scratch, SLUGS[0], "workspace-write")
     assert plan.cmd[plan.cmd.index("--model") + 1] == SLUGS[0]

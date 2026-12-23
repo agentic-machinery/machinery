@@ -32,6 +32,7 @@ import os
 import re
 import runpy
 import shlex
+import signal
 import sys
 import uuid
 from collections.abc import Callable
@@ -67,8 +68,10 @@ PRIMARY_GUARD_NAME = "primary-checkout-write-guard"
 PRIMARY_GUARD_ENTRY = "agents_extensions/shared/hooks/guard-primary-checkout-write.py"
 GUARD_MODE = "agy-secret-print"
 PRIMARY_GUARD_MODE = "agy-primary-write"
-# For one AGY event: reading it and every guard that its entry runs.
+# For one AGY event: host validation, reading the event and every guard that its entry runs.
 AGY_GUARD_SECONDS = GUARD_TIMEOUT_FLOOR - 1
+# AGY's own limit also counts the interpreter start, and its outcome is unknown, so it must come later.
+AGY_PROVIDER_SECONDS = 2 * GUARD_TIMEOUT_FLOOR
 # One process that runs both guards for a ``run_command`` event. The primary guard's own entry
 # then covers only the file tools.
 AGY_BASH_MODE = "agy-bash-guards"
@@ -222,6 +225,19 @@ def _run_projected_secret_guard(context: SandboxStateContext) -> int:
 
 
 def run_native_hook(mode: str) -> int:
+    """Run a registered hook; an AGY guard mode answers within its deadline, whatever the hook waits for."""
+    if mode not in {GUARD_MODE, PRIMARY_GUARD_MODE, AGY_BASH_MODE}:
+        return _run_native_hook(mode)
+    from lu_machinery.agent_runtime.secret_print_hook import end_agy_denied
+
+    overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
+    # The re-entry on the admitted release keeps the running timer but not its handler.
+    remaining = signal.setitimer(signal.ITIMER_REAL, 0)[0] or AGY_GUARD_SECONDS
+    with deadline(remaining, lambda *_: end_agy_denied(overdue)):
+        return _run_native_hook(mode)
+
+
+def _run_native_hook(mode: str) -> int:
     """Validate the host binding before starting a registered hook."""
     if mode not in NATIVE_HOOK_MODES:
         return _refuse_hook("", "unsupported_hook_mode", "hook mode is not registered")
@@ -252,12 +268,8 @@ def run_native_hook(mode: str) -> int:
     env = {**os.environ, **hook_environment(context)}
     python = os.fspath(context.runtime.python)
     if mode in {GUARD_MODE, PRIMARY_GUARD_MODE, AGY_BASH_MODE}:
-        from lu_machinery.agent_runtime.secret_print_hook import end_agy_denied
-
-        overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
         try:
-            with deadline(AGY_GUARD_SECONDS, lambda *_: end_agy_denied(overdue)):
-                return _run_agy_guards(mode, context)
+            return _run_agy_guards(mode, context)
         except OSError:
             return _refuse_hook(mode, "hook_exec_failed", "installed guards could not be started")
     if mode == CLAUDE_BASH_MODE:
@@ -549,7 +561,7 @@ def primary_guard_registration() -> dict:
 def _agy_guard_pair(command: Callable[[str], str]) -> dict[str, dict]:
     """Both guards with one process for each event, spelled by ``command``."""
     return {name: {"PreToolUse": [{"matcher": matcher, "hooks": [
-        {"type": "command", "command": command(mode), "timeout": GUARD_TIMEOUT_FLOOR}
+        {"type": "command", "command": command(mode), "timeout": AGY_PROVIDER_SECONDS}
     ]}]} for name, matcher, mode in (
         (GUARD_NAME, "run_command", AGY_BASH_MODE),
         (PRIMARY_GUARD_NAME, "write_file|edit_file", PRIMARY_GUARD_MODE),
