@@ -257,38 +257,36 @@ def build_issue(group: _Group, pages: Sequence[str], today: date) -> tuple[str, 
     due = f"; due: {subject.due.isoformat()}" if subject.due else ""
     listed = [f"- `{page}`" for page in pages[:_LISTED_PAGES]]
     if len(pages) > _LISTED_PAGES:
-        listed.append(f"- and {len(pages) - _LISTED_PAGES} more. Find them with this pattern: "
-                      f"`{subject.mentions.pattern}`")
+        more = len(pages) - _LISTED_PAGES
+        listed.append(f"- and {more} more. Find them with this pattern: `{subject.mentions.pattern}`")
     count = f"{len(pages)} page(s) or pin file(s) name the subject. Each is a page to check, not a proven error."
     if not pages:
         count = "No page names the subject yet. Start from this page:"
         listed = [f"- `{group.site.hub}`"]
-    body = "\n".join([
-        "## Outcome",
-        f"The pages agree with the news on {subject.name}{before}, so learners are not taught the old state.",
-        "",
-        "## Evidence",
-        *[_source_line(item, today) for item in group.items],
-        "",
-        "## Affected pages",
-        count,
-        "",
-        *listed,
-        "",
-        "## Proposed change",
-        subject.proposal,
-        "",
-        "## Acceptance criteria",
-        "- [ ] **AC-01** — every affected page is checked against the sources under Evidence, and this issue "
-        "says which pages change.",
-        f"- [ ] **AC-02** — the changed pages are live{due}",
-        "",
-        f"{_key_line(subject)}",
-        "",
-        "Filed by the daily news intake. Later news on the same change is added under Evidence. Keep the "
-        "update key and the hidden source markers, because they prevent a second issue.",
-        "",
-    ])
+    sources = "\n".join(_source_line(item, today) for item in group.items)
+    page_list = "\n".join(listed)
+    body = f"""## Outcome
+The pages agree with the news on {subject.name}{before}, so learners are not taught the old state.
+
+## Evidence
+{sources}
+
+## Affected pages
+{count}
+
+{page_list}
+
+## Proposed change
+{subject.proposal}
+
+## Acceptance criteria
+- [ ] **AC-01** — every affected page is checked against the sources under Evidence, and this issue says which pages change.
+- [ ] **AC-02** — the changed pages are live{due}
+
+{_key_line(subject)}
+
+Filed by the daily news intake. Later news on the same change is added under Evidence. Keep the update key and the hidden source markers, because they prevent a second issue.
+"""
     return f"{subject.name}: check and update the affected pages", body
 
 
