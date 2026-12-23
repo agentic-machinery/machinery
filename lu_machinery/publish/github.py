@@ -1508,36 +1508,51 @@ def _refuse_unreadable_criteria(body, *, creating=False):
 # A dependency stated outside the section dispatch reads: a label or heading of its own, or the wording with a reference
 # after it in its sentence, wrapped or not ("... are pinned. See #12" is none), or for a relation on the same line.
 _LOOSE_DEPENDENCY = re.compile(
-    r"""^(?:\[[xX]\]|[^A-Za-z\n])*(?:dependenc(?:y|ies)|depends[ ]on|blocked[ ]by)\b[*_ \t]*(?::|\r?$)
+    r"""^(?:\[[xX]\]|[^A-Za-z\n])*(?:dependenc(?:y|ies)|depends[ ]on|blocked[ ]by)\b[*_ \t]*(?::|<!--|\r?$)
     | (?:\b(?:dependenc(?:y|ies)|depends?[ ]on|blocked[ ]by)\b
           (?:(?![.!?][*_]*\s+(?-i:[A-Z]))(?:[^\n]|\n(?![ \t]*(?:[\r\n*+>-]|\d+[.)])))){0,2000}?
         | \b(?:depends?[ ]on|blocked[ ]by)\b(?:[^\n]{0,2000}?|[*_ \t]*\r?\n[^\n]{0,200}?)
       )(?:\#|/issues/|/pull/)[0-9]""", re.I | re.M | re.X)
 
 
-def _comments_apart(text):
-    """``text`` as it reads without its HTML comments, then those comments: ``<!--`` in code or prose is none."""
+def _card_text(text):
+    """The card's blocks as they read, without HTML comments, then those comments. It is built from the parser's
+    tokens alone, so ``<!--`` in code, a link or prose is never taken for a comment."""
     from markdown_it import MarkdownIt
 
     from lu_machinery.review.verdict_parser import _commonmark_lines
 
-    text = "\n".join(_commonmark_lines(text))
     comment = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)  # left open, it runs to the end of its HTML block
-    shown, comments, cursor = [], [], 0
-    for block in MarkdownIt("commonmark").parse(text):
-        for part in (block, *(block.children or ())):
-            if part.type not in {"html_block", "html_inline", "code_inline"} or not part.content.strip():
-                continue
-            # The parser drops indents, so its words are found again in order; code is only passed over.
-            if found := re.compile(r"\s+".join(map(re.escape, part.content.split()))).search(text, cursor):
-                source = found[0]
-                if part.type.startswith("html"):
-                    comments += comment.findall(source)
-                    source = comment.sub("\0", source)
-                shown.append(text[cursor:found.start()] + source)
-                cursor = found.end()
-    visible = re.sub(r"(?m)^[ \t]*+\0[\0 \t]*+(?:\n|\Z)", "", "".join(shown) + text[cursor:])
-    return "\n\n".join([re.sub(r"(?:(?<![ \t])[ \t]++)?\0[\0 \t]*+", " ", visible), *comments])
+    blocks, comments, end, item, href = [], [], 0, "", ""
+    for block in MarkdownIt("commonmark").parse("\n".join(_commonmark_lines(text))):
+        if block.type in {"list_item_open", "heading_open"}:
+            item = "- " if block.type == "list_item_open" else "# "
+        if block.type not in {"inline", "html_block", "code_block", "fence"}:
+            continue
+        shown = []
+        for part in block.children or [block]:
+            piece = part.content or part.markup
+            if part.type in {"softbreak", "hardbreak"}:
+                piece = "\n"
+            elif part.type == "code_inline":
+                piece = f"`{piece}`"
+            elif part.type.startswith("html"):
+                comments += comment.findall(piece)
+                piece = comment.sub("", piece)
+            elif part.type == "image":
+                piece = f"![{piece}]({part.attrs['src']})"
+            elif part.type == "link_open":
+                piece, href = "[", part.attrs["href"]
+            elif part.type == "link_close":
+                piece = f"]({href})"
+            shown.append(piece)
+        start, stop = block.map
+        if line := "".join(shown).strip("\n"):
+            blocks += ["\n" if start == end else "\n\n", item, line]
+            item = ""
+        if line or start == end:  # a line that holds only a comment separates nothing
+            end = stop
+    return re.sub(r"[ \t]+", " ", "\n\n".join(["".join(blocks), *comments]))
 
 
 def _with_dependencies(body):
@@ -1554,7 +1569,7 @@ def _with_dependencies(body):
     # ``None.`` is about to be written: the empty section's own heading is the one label that states nothing.
     section = checks._dependencies_section(body)
     outside = body if section is None else body[:section[0]].rstrip().rpartition("\n")[0] + "\n\n" + body[section[1]:]
-    if loose := _LOOSE_DEPENDENCY.search(_comments_apart(_without_code_fences(outside, keep_unclosed=False))):
+    if loose := _LOOSE_DEPENDENCY.search(_card_text(_without_code_fences(outside, keep_unclosed=False))):
         raise gate.PublishBlocked(
             f"DEPENDENCIES_REFUSED: move {loose[0].strip()[:80]!r} into a `## Dependencies` section, one `#N` or "
             "`owner/repo#N` per line, or write `None.` there if the work can start now. Nothing was created."
