@@ -1756,6 +1756,24 @@ def _is_loopback_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     return address.is_loopback or bool(mapped and mapped.is_loopback)  # nosemgrep: python.lang.maintainability.is-function-without-parentheses
 
 
+def _direct_loopback_peer(request: Request) -> bool:
+    """Accept only a direct loopback peer addressed through a loopback host.
+
+    ``request.client`` is the accepted connection, not a forwarding header.
+    Requiring a loopback URL host closes DNS-rebinding from a non-local origin.
+    """
+    client_host = request.client.host if request.client else None
+    url_host = request.url.hostname
+    if not isinstance(client_host, str) or not isinstance(url_host, str):
+        return False
+    try:
+        if not _is_loopback_ip(ipaddress.ip_address(client_host)):
+            return False
+        return url_host == "localhost" or _is_loopback_ip(ipaddress.ip_address(url_host))
+    except ValueError:
+        return False
+
+
 def _whatwg_ipv6_serialize(address: ipaddress.IPv6Address) -> str:
     """Serialize an IPv6 address using the WHATWG URL Standard IPv6 serializer.
 

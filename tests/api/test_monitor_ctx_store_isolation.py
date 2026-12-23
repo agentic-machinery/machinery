@@ -9,25 +9,13 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-import lu_machinery.api.main as api_main
 from lu_machinery.api.monitor_context import fixture_context
-from lu_machinery.api.observer_presence import _STORE as PRODUCTION_PRESENCE_STORE
-from lu_machinery.api.observer_presence import list_live, reset_observer_presence
 from lu_machinery.api.opsec_sanitize import REDACTED_ABSOLUTE_PATH, opsec_path_sanitizer_middleware
 from lu_machinery.api.project_state_store import reset_project_state_store
 from lu_machinery.api.state_helpers import cache_invalidate
 from tests.epics_monitor_stub import epics_app_for_store
 
 PLANTED_PATH = "/srv/opsec-canary-root/repo"
-_HEARTBEAT = {
-    "agent": "grok-bot",
-    "kind": "observer",
-    "task_id": "7494",
-    "epic": "7177",
-    "status": "working",
-    "summary": "fixture isolation probe",
-}
-
 
 @asynccontextmanager
 async def _no_lifespan(_app):
@@ -36,38 +24,11 @@ async def _no_lifespan(_app):
 
 @pytest.fixture(autouse=True)
 def _clear_production_stores() -> None:
-    reset_observer_presence()
     reset_project_state_store()
     cache_invalidate()
     yield
-    reset_observer_presence()
     reset_project_state_store()
     cache_invalidate()
-
-
-def test_fixture_presence_post_never_touches_production_store(tmp_path: Path) -> None:
-    """#7494 / 4.3: create_app fixture writes land on ctx.stores.presence_store only."""
-    before = len(PRODUCTION_PRESENCE_STORE)
-    app = api_main.create_app(fixture_context(tmp_path), lifespan=_no_lifespan)
-    client = TestClient(
-        app,
-        base_url="http://127.0.0.1",
-        client=("127.0.0.1", 50000),
-        raise_server_exceptions=False,
-    )
-    posted = client.post("/api/observer/presence", json=_HEARTBEAT)
-    assert posted.status_code == 200, posted.text
-    assert posted.json()["agent"] == "grok-bot"
-
-    fixture_store = app.state.ctx.stores.presence_store
-    assert fixture_store is not None
-    assert fixture_store is not PRODUCTION_PRESENCE_STORE
-    assert len(fixture_store) == 1
-    assert len(PRODUCTION_PRESENCE_STORE) == before
-    assert list_live(store=fixture_store)
-    assert not list_live(store=PRODUCTION_PRESENCE_STORE) or all(
-        row.task_id != "7494" for row in list_live(store=PRODUCTION_PRESENCE_STORE)
-    )
 
 
 def test_epics_stub_runs_create_app_opsec_sanitizer(tmp_path: Path, monkeypatch) -> None:

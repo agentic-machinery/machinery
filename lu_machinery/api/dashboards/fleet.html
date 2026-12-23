@@ -119,7 +119,7 @@ const ROLE_WORDS = {
   driver: "Leading stream", orchestrator: "Leading stream", recon: "Researching",
   researcher: "Researching", quality: "Checking quality",
 };
-const WORKER_KIND_WORDS = {driver: "Live driver session", observer: "Observing", job: "Running job", service: "Background service"};
+const WORKER_KIND_WORDS = {driver: "Live driver session", job: "Running job", service: "Background service"};
 
 function shortTitle(value, max = 48) {
   const trimmed = typeof value === "string" ? value.trim() : "";
@@ -190,7 +190,6 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   const rows = [];
   const missingServers = [];
   const unknownServers = [];
-  const observerServers = [];
   let freshReporters = 0;
   let freshLiveTotal = 0;
   let freshLiveDispatched = 0;
@@ -204,19 +203,14 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
     const workers = observedAgents(host);
     if (server !== "Unknown") {
       const reported = host.workers_status === "reported";
-      const observerOnly = reported && host.reason === "observer_only";
       const countKnown = freshness === "fresh" && reported
         && Array.isArray(host.workers) && !Object.keys(host.unattributed_burn || {}).length;
       const liveHere = workers.filter(worker => worker.state === "live").length;
-      let count = countKnown ? liveHere : "Unknown";
+      const count = countKnown ? liveHere : "Unknown";
       let label = reported && freshness === "fresh" ? "Fresh" : reported && freshness === "stale" ? "Stale" : "Unknown";
       const unreported = host.workers_status === "unreported";
       let tone = "";
-      if (observerOnly && observedFreshness === "unknown") {
-        count = "—";
-        label = "Observer only";
-        observerServers.push(server);
-      } else if (unreported) {
+      if (unreported) {
         const reason = host.reason === "worker_report_missing" ? "Worker report missing" : host.reason;
         label = `${reason || "Worker report unavailable"} (Infra)`;
         tone = "warn";
@@ -225,7 +219,7 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
         tone = "bad";
         unknownServers.push(server);
       } else if (freshness === "unknown") {
-        label = (observerOnly ? null : host.reason) || "Worker freshness unavailable";
+        label = host.reason || "Worker freshness unavailable";
         tone = "warn";
         unknownServers.push(server);
       } else if (countKnown) {
@@ -277,8 +271,7 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
       : freshReporters > 0
         ? `${freshLiveTotal} ${noun} working now${split} across ${freshReporters} ${srvNoun}.`
         : "No reporting server has a fresh worker count yet.";
-    const obsNote = observerServers.length ? ` Observer only: ${observerServers.join(", ")}.` : "";
-    leadParts.push(`<p>${escapeHtml(base + obsNote)}</p>`);
+    leadParts.push(`<p>${escapeHtml(base)}</p>`);
   }
   if (missingServers.length) {
     leadParts.push(`<p class="warn">Missing worker report on ${escapeHtml(missingServers.join(", "))} — Infrastructure role to check reporter. Excluded from active totals (never counted as zero).</p>`);
@@ -512,9 +505,7 @@ function renderChips(latest) {
     const missing = hosts.filter(host => host.workers_status === "unreported").length;
     const isCountKnown = host => (host.worker_freshness ?? host.freshness) === "fresh"
       && host.workers_status === "reported" && Array.isArray(host.workers) && !Object.keys(host.unattributed_burn || {}).length;
-    const isPassiveObserver = host => host.workers_status === "reported" && host.reason === "observer_only"
-      && (host.worker_freshness ?? host.freshness) === "unknown";
-    const unknownCount = hosts.filter(host => host.host_id !== "unattributed" && host.workers_status !== "unreported" && !isPassiveObserver(host) && !isCountKnown(host)).length;
+    const unknownCount = hosts.filter(host => host.host_id !== "unattributed" && host.workers_status !== "unreported" && !isCountKnown(host)).length;
     const live = hosts.filter(isCountKnown).flatMap(observedAgents).filter(worker => worker.state === "live").length;
     if (!fresh) {
       out.push(chip("#fleet", "?", "observed live agents", "warn"));

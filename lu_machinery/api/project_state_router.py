@@ -13,7 +13,6 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
-from lu_machinery.api.observer_presence import _direct_loopback_peer
 from lu_machinery.api.occupancy import DEFAULT_HOST_IDS, QUERYABLE_DEFAULT_HOST_IDS, parse_host_id_map
 from lu_machinery.api.occupancy_local import resolve_launcher_host_id, self_host_opaque_ids
 from lu_machinery.api.occupancy_sanitize import RETIRED_HOST_IDS
@@ -34,6 +33,7 @@ from lu_machinery.api.project_state_store import (
     upsert_report,
     workers_status_from_document,
 )
+from lu_machinery.api.runtime_router import _direct_loopback_peer
 from lu_machinery.api.snapshot_store import mirror_pushed_reports
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import bind_collector_batch

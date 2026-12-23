@@ -200,8 +200,6 @@
   "tests/api/test_monitor_client_failover.py": 0.675,
   "tests/api/test_monitor_ctx_store_isolation.py": 0.158,
   "tests/api/test_monitor_speed_usefulness.py": 3.647,
-  "tests/api/test_notebook_presence.py": 0.148,
-  "tests/api/test_observer_presence.py": 0.213,
   "tests/api/test_occupancy_local.py": 0.608,
   "tests/api/test_orient_ctx_isolation.py": 0.145,
   "tests/api/test_orient_idle_prs.py": 0.253,

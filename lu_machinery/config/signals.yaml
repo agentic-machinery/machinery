@@ -709,7 +709,6 @@ exempt_surfaces:
   - {kind: route, ref: /api/milestones, reason: "GitHub milestone display projection, not a fault signal."}
   - {kind: route, ref: /api/journal, reason: "Append-only human/project journal feed, not an alert surface."}
   - {kind: route, ref: /api/session/current, reason: "Session identity echo for active drivers."}
-  - {kind: route, ref: /api/observer/presence, reason: "UI observer presence heartbeat for page refresh."}
   - {kind: route, ref: /api/issues/streams, reason: "Issue-stream membership lookup."}
   - {kind: route, ref: /api/epics/v1, reason: "Mutating remote epic lease protocol; lease health is monitored via DriverKeeper alerts."}
   - {kind: route, ref: /api/session-streams, reason: "Session-stream read projection; coordinator health is covered on /api/session-streams/v1/coordinators."}

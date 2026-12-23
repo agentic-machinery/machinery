@@ -70,7 +70,6 @@ from lu_machinery.api.comms_prometheus import CommsCollector
 from lu_machinery.api.git_prometheus import FleetGitCollector
 from lu_machinery.api.goatcounter_prometheus import GoatCounterCollector
 from lu_machinery.api.monitor_context import MonitorContext, MonitorRoots, MonitorStores, production_context
-from lu_machinery.api.observer_presence import ObserverPresence
 from lu_machinery.api.project_state_store import StoredReport
 from lu_machinery.api.snapshot_store import (
     METRICS_LOCAL_KEY,
@@ -87,7 +86,6 @@ from lu_machinery.api.snapshot_store import (
     SnapshotStoreWriteError,
     SnapshotStoreWriter,
     VisibilityProof,
-    load_pushed_presence,
     load_pushed_reports,
     parse_observed_at_epoch,
     registry_public_pairs,
@@ -676,7 +674,6 @@ class SnapshotCollector:
         if wave == 0:
             self._ensure_app()
             load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
-            load_pushed_presence(self.ctx, self.ctx.stores.presence_store, presence_cls=ObserverPresence)
             if any(k.startswith("delegate:active") for k in keys):
                 jobs.append(("prep:delegate:active", lambda: delegate_router.active_snapshot(self.ctx).refresh(), 20.0))
             if "fleet:workers" in keys:

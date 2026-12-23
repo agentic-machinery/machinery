@@ -393,7 +393,6 @@ def test_a_codex_session_reports_context_through_monitor_telemetry(tmp_path: Pat
     monkeypatch.setattr(transcript_tokens.time, "time", lambda: NOW)
     monkeypatch.setattr(telemetry_response, "state_root", lambda: tmp_path)
     monkeypatch.setattr(telemetry_response.config, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(telemetry_response, "_notebook_presence_payload", lambda _session: None)
 
     payload = telemetry_response.build_telemetry_payload(THREAD, force=True)
     assert payload is not None
