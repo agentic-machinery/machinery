@@ -50,7 +50,8 @@ Never launch Chrome yourself in a read-only worker, and never pass `--no-sandbox
   from every process bubblewrap starts.
 - **In a read-only worker:** the sandbox cannot create namespaces (`--disable-userns`). The worker asks its launcher's
   broker with the `page-browser` verb, which takes only `start` with a port and a deadline, or `stop`. The boundary
-  receipt lists each request. A worker has one browser at a time, and it ends with the worker.
+  receipt lists each request. A worker has one browser at a time: a new check ends the one before it, and the last ends
+  with the worker.
 
 ## When it does not start
 

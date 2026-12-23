@@ -3036,32 +3036,62 @@ def test_page_browser_verb_survives_a_name_the_worker_took(broker, tmp_path):
     """Defect class: what a worker leaves in its writable directory breaks the broker's own cleanup."""
     (tmp_path / "devtools.sock").mkdir()
     broker.page_exchange = tmp_path
-    reply = broker._page_browser({"action": "start", "port": 4321, "deadline": time.monotonic() + 30})
+    reply = broker._page_browser(_start())
     assert (reply["returncode"], json.loads(reply["stdout"])["reason_code"]) == (1, "browser_sandbox_unavailable")
     assert broker.page_browser is None
 
 
+def _start(name: str = "a", wait: float = 30, port: int = 4321) -> dict:
+    return {"action": "start", "browser": name * 32, "port": port, "deadline": time.monotonic() + wait}
+
+
 @pytest.mark.parametrize("payload", [
-    {}, {"action": "start"}, {"action": "start", "port": 4321}, {"action": "start", "port": 80, "deadline": 1.0},
-    {"action": "start", "port": True, "deadline": 1.0}, {"action": "start", "port": 4321, "deadline": "soon"},
-    {"action": "start", "port": 4321, "deadline": 1.0, "binary": "/bin/sh"}, {"action": "stop", "port": 4321}])
+    {}, {"action": "start"}, {"action": "stop"}, {**_start(), "port": 80}, {**_start(), "port": True},
+    {**_start(), "deadline": "soon"}, {**_start(), "browser": "../x"}, {**_start(), "binary": "/bin/sh"},
+    {"action": "stop", "browser": "a" * 32, "port": 4321}])
 def test_page_browser_verb_takes_only_a_port_and_a_deadline(broker, payload):
     """Defect class: a read-only worker chooses what the host-side starter runs or mounts."""
     assert "takes start with a port" in _refused(lambda: broker._page_browser(payload))
 
 
-def test_page_browser_start_ends_with_the_callers_time(broker, tmp_path, monkeypatch):
-    """Defect class: a page check outlives its own budget because the launcher or its queue takes longer."""
+def test_page_browser_requests_that_outlive_their_caller_leave_a_retry_alone(broker, tmp_path, monkeypatch):
+    """Defect class: the queued start or stop of a timed-out page check closes the browser of the next one."""
+    ended = []
+
+    class _Browser:
+        def __init__(self, exchange, port, name):
+            self.name = name
+
+        def start(self, deadline):
+            return "/devtools/browser/x"
+
+        def stop(self):
+            ended.append(self.name[0])
+
+    monkeypatch.setattr(write_boundary, "HostBrowser", _Browser)
     broker.page_exchange = tmp_path
-    reply = broker._page_browser({"action": "start", "port": 4321, "deadline": time.monotonic()})
-    assert (reply["returncode"], json.loads(reply["stdout"])["reason_code"]) == (1, "browser_startup_timeout")
-    with socket.socket(socket.AF_UNIX) as busy:  # it accepts the request and never answers
-        monkeypatch.chdir(tmp_path)  # a short name, for the socket path limit
+    assert broker._page_browser(_start("b"))["returncode"] == 0
+    late = broker._page_browser(_start("a", wait=-1))
+    assert json.loads(late["stdout"])["reason_code"] == "browser_startup_timeout"
+    broker._page_browser({"action": "stop", "browser": "a" * 32})
+    assert ended == [] and broker.page_browser.name == "b" * 32
+    broker._page_browser(_start("c"))  # a new check of the same run takes over
+    broker._page_browser({"action": "stop", "browser": "c" * 32})
+    assert ended == ["b", "c"] and broker.page_browser is None
+
+
+def test_page_browser_start_ends_with_the_callers_time(tmp_path, monkeypatch):
+    """Defect class: a page check outlives its own budget because the launcher's queue or its cleanup takes longer."""
+    monkeypatch.chdir(tmp_path)  # short names, for the socket path limit
+    monkeypatch.setattr(write_boundary, "PAGE_BROWSER_INSIDE", Path("."))
+    with socket.socket(socket.AF_UNIX) as busy:  # it accepts each request and never answers
         busy.bind("busy.sock")
-        busy.listen(1)
+        busy.listen(4)
         monkeypatch.setenv(write_boundary.BROKER_ENV, "busy.sock")
+        deadline = time.monotonic() + 3
         with pytest.raises(page_browser.PageBrowserError) as failure:
-            page_browser._BrokerBrowser(4321).start(time.monotonic() + 0.5)
+            page_browser.PageBrowser("127.0.0.1", 4321).start(deadline)
+        assert time.monotonic() < deadline + 2
     assert failure.value.reason_code == "browser_startup_timeout"
 
 
@@ -3076,7 +3106,7 @@ def test_cleanup_ends_a_page_browser_that_is_still_starting(broker, tmp_path, mo
     broker.page_exchange.mkdir()
     replies = []
     request = threading.Thread(target=lambda: replies.append(
-        broker._page_browser({"action": "start", "port": 4321, "deadline": time.monotonic() + 40})))
+        broker._page_browser(_start(wait=40))))
     request.start()
     wait_until(lambda: broker.page_browser is not None and broker.page_browser.browser is not None, timeout=30,
                message="the browser waits for its announcement")

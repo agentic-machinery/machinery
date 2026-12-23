@@ -1618,22 +1618,32 @@ class _Broker:
     def _page_browser(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Start this run's page-check browser on the host side, or stop it (``ops/page_browser``, #3154).
 
-        The caller names only the port of its own site and when to give up. The browser has its own namespaces and an
-        empty home: it reaches this run's exchange directory and the system files every review sandbox shows.
+        The caller names only its request, the port of its own site and when to give up. The browser has its own
+        namespaces and an empty home: it reaches this run's exchange directory and the system files every review
+        sandbox shows. A request can wait here longer than its caller did, so an expired start touches nothing and a
+        stop ends only the browser it names.
         """
-        port, deadline = payload.get("port"), payload.get("deadline")
-        if payload != {"action": "stop"} and (
-                payload != {"action": "start", "port": port, "deadline": deadline} or type(deadline) is not float
-                or type(port) is not int or not 1024 <= port <= 65535):  # not-a-parameter: unprivileged ports
+        name, port, deadline = payload.get("browser"), payload.get("port"), payload.get("deadline")
+        stop = payload == {"action": "stop", "browser": name}
+        start = (payload == {"action": "start", "browser": name, "port": port, "deadline": deadline}
+                 and type(deadline) is float and type(port) is int
+                 and 1024 <= port <= 65535)  # not-a-parameter: unprivileged ports
+        if not (isinstance(name, str) and _REQUEST_ID.fullmatch(name)) or not (start or stop):
             raise _BrokerRefusal("page-browser takes start with a port from 1024 to 65535 and a deadline, or stop")
-        if self.page_browser is not None:
-            self.page_browser.stop()
+        current = self.page_browser
+        if stop and (current is None or current.name != name):
+            return {"returncode": 0, "stdout": "{}", "stderr": ""}
+        if start and time.monotonic() >= payload["deadline"]:
+            late = {"reason_code": "browser_startup_timeout", "detail": "the request waited longer than its caller"}
+            return {"returncode": 1, "stdout": json.dumps(late), "stderr": "browser_startup_timeout\n"}
+        if current is not None:
+            current.stop()
             self.page_browser = None
-        if port is None:
+        if stop:
             return {"returncode": 0, "stdout": "{}", "stderr": ""}
         if self.page_exchange is None:
             raise _BrokerRefusal("this run has no page browser")
-        browser = HostBrowser(self.page_exchange, port)
+        browser = HostBrowser(self.page_exchange, payload["port"], name)
         with self.state:  # known to cleanup before anything of it runs
             if self.closed:
                 raise _BrokerRefusal("the read-only boundary is closing")

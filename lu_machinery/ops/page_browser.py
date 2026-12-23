@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import IO
 
@@ -104,7 +105,7 @@ def _font_rules() -> str:
     rules = [rule for path in host if (rule := path.resolve()).is_relative_to(packaged)]
     return ('<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig>'
             f"<dir>/usr/share/fonts</dir><cachedir>{_HOME_INSIDE}/fonts</cachedir>"
-            + "".join(f"<include>{html.escape(str(rule))}</include>" for rule in rules) + "</fontconfig>")
+            + "".join(f"<include ignore_missing=\"yes\">{html.escape(str(rule))}</include>" for rule in rules) + "</fontconfig>")
 
 
 def _read_until(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: float,
@@ -188,8 +189,8 @@ class HostBrowser:
     returns once nothing of it runs.
     """
 
-    def __init__(self, exchange: Path, port: int) -> None:
-        self.exchange, self.port = exchange, port
+    def __init__(self, exchange: Path, port: int, name: str = "") -> None:
+        self.exchange, self.port, self.name = exchange, port, name
         self.devtools_port = next(own for own in _DEVTOOLS_PORTS if own != port)
         self.holder: subprocess.Popen[bytes] | None = None
         self.browser: subprocess.Popen[bytes] | None = None
@@ -322,7 +323,7 @@ class _BrokerBrowser:
     """The same browser for a read-only worker: its launcher's broker owns it outside the worker's sandbox."""
 
     def __init__(self, port: int) -> None:
-        self.port = port
+        self.port, self.name, self.stop_wait = port, uuid.uuid4().hex, _STOP_GRACE_S
 
     def _call(self, payload: dict[str, object], timeout: float) -> dict[str, str]:
         from lu_machinery.dispatcher.write_boundary import broker_call
@@ -341,13 +342,15 @@ class _BrokerBrowser:
         try:
             if (remaining := deadline - time.monotonic()) <= 0:
                 raise TimeoutError
-            return self._call({"action": "start", "port": self.port, "deadline": deadline}, remaining)["devtools"]
+            return self._call({"action": "start", "browser": self.name, "port": self.port, "deadline": deadline},
+                              remaining)["devtools"]
         except TimeoutError:
+            self.stop_wait = _CANCEL_POLL_S  # no time is left to wait for the broker's queue
             raise PageBrowserError("browser_startup_timeout", "the launcher did not start the browser in time") from None
 
     def stop(self) -> None:
         with contextlib.suppress(OSError, PageBrowserError):  # the broker runs it even if nobody waits for the answer
-            self._call({"action": "stop"}, _STOP_GRACE_S)
+            self._call({"action": "stop", "browser": self.name}, self.stop_wait)
 
 
 class PageBrowser:
