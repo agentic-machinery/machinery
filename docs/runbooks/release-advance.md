@@ -93,6 +93,11 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      the brief includes the merged adoption PR number and commit.
    - Advances an existing open post-release PR through the same review recording, CI check, and
      `publish pr-merge` sequence without opening a duplicate PR or duplicating an active review.
+   - A review start that dispatch admission defers (host load, launch interval, no free slot), for
+     either PR, reports `waiting` and the next run tries again. After `admission.release_wait_s`
+     (`admission_limits.json`, one hour) of deferrals the release stops and reports.
+   - A review checkout that cannot be read also reports `waiting`. It is tried once more on the next
+     run, then the release stops. Any other refusal stops at once.
 3. **Canary-first rollout and automatic rollback (Stage 3):**
    - Requires release provenance and verified `uv.lock` pin on product `main`.
    - When `rollout.enabled` is `true`, verifies a valid previous release exists for rollback, then:
