@@ -32,8 +32,8 @@
 #   commit in product-consumer.pin. It runs release_cut consumer-collection and
 #   the pin's key consumer tests. PRs also run product tests selected by
 #   the release cut's affected-test rule.
-#   pytest calls tests.yml for the full six-shard suite on
-#   merge_group, unmatched push and workflow_dispatch. pull_request calls that workflow
+#   pytest calls tests.yml for the full suite on merge_group (eleven shards),
+#   unmatched push and workflow_dispatch (six shards). pull_request calls that workflow
 #   as pr-affected and does not run the full suite.
 # - The mypy job imports lu_machinery from the checkout: it runs the ratchet
 #   module. The test-wait job does the same for lu_machinery.lint.lint_test_waits.
@@ -1553,7 +1553,7 @@ jobs:
           fi
           "$py" -m lu_machinery.ci.check_agent_attribution --verified-mode observe "${mode[@]}" "$BASE_SHA" "$HEAD_SHA"
 
-  # Full six-shard suite. Skipped on pull_request; CI Gate then requires that
+  # Full test suite. Skipped on pull_request; CI Gate then requires that
   # skip, and requires pr-affected instead. A skip on merge_group fails the gate.
   pytest:
     name: pytest
@@ -1638,7 +1638,7 @@ jobs:
         run: |
           set -euo pipefail
           # Keep the two lists together equal to `needs` above. On merge_group,
-          # unmatched push and workflow_dispatch, pytest is tests.yml's full six-shard
+          # unmatched push and workflow_dispatch, pytest is tests.yml's full
           # suite and must succeed; pr-affected must be skipped. On pull_request
           # the reverse holds. Failed, cancelled, skipped and missing required
           # results all fail this gate. A matched push requires only main-proof,
