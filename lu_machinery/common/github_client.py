@@ -1639,7 +1639,7 @@ def _transport_process(command, *, input, env, cwd, timeout, limit=None, framed=
         left = ends - time.monotonic()
         timeout = left if timeout is None else min(timeout, left)
         if timeout <= 0:
-            raise subprocess.TimeoutExpired(command, timeout)
+            raise subprocess.TimeoutExpired("gh", 0)
     deadline = None if timeout is None else time.monotonic() + timeout
     with (
         _spool() as output,
