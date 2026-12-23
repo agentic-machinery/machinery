@@ -108,7 +108,16 @@ after those results identify the exact base.
 The entry point resolves the exact tool worktree from structured hook input.
 Hook bootstrap takes every root from the protected `machinery.host.v1` binding,
 never from Git or worktree metadata; `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT` may be
-unset and refuses only when it disagrees. A Stop hook whose bootstrap fails keeps
+unset and refuses only when it disagrees. A dispatched write worker keeps the
+binding it was admitted with until it ends, also when an install or a changed
+host setting replaces the live one. Admission projects that binding into the task
+scratch and records its bytes under `batch_state/worker-hook-bindings/`, named by
+their SHA-256. A hook accepts a projection with such a record. Without one, for
+example for a worker admitted before the records existed, the projection must equal
+the live binding except for the runtime and `private_tools`. Anything else is
+refused with `interpreter_binding_mismatch`. The state root, the deployed
+interpreter path and the directory of the releases must stay the same while
+workers run. A Stop hook whose bootstrap fails keeps
 the turn going only in a driver session (`LU_DRIVER_STATE_FILE` and
 `SESSION_HANDOFF_AGENT` set) and otherwise ends it, with the goal-driver Stop
 exiting `1` (contract: `lu_machinery/agent_runtime/agy_hook_config.py`). Python policies use one
