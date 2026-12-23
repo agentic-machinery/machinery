@@ -239,19 +239,27 @@ _CLAUDE_ACP_MANIFEST_LIMIT_BYTES = 64 * 1024
 _STRICT_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _TEXT_AGENT_PATH = machinery_path("agent_runtime/acp_text_agent.mjs")
 _TEXT_AGENT_SHA256 = "df357d04e33a15efce1c436ac6a9655586073c48f77677109f34bb249d797116"
-# The rules of the active agent come after the top-level ones, so a user setting
-# such as agent.build.permission.bash=allow gives a tool back. Text-only talk
-# therefore runs as its own agent, selected here, with its own deny (#3410).
-_OPENCODE_DENY_ALL_CONFIG = json.dumps(
-    {
+def _opencode_text_only_env() -> dict[str, str]:
+    """OpenCode settings that leave a text-only ask no tool, whatever the user or the working folder configures.
+
+    The rules of the active agent come after the top-level ones, so the ask runs
+    as its own agent with its own deny. User settings for an agent of the same name
+    would still win (``mode``, ``disable``, an earlier ``*``), so each launch takes
+    a new name, and OpenCode reads no settings from the working folder (#3410).
+    """
+    agent = f"acp-text-only-{secrets.token_hex(16)}"
+    config = {
         "permission": {"*": "deny"},
         "tools": {"*": False},
-        "agent": {"acp-text-only": {"mode": "primary", "permission": {"*": "deny"}}},
-        "default_agent": "acp-text-only",
-    },
-    separators=(",", ":"),
-    sort_keys=True,
-)
+        "agent": {agent: {"mode": "primary", "permission": {"*": "deny"}}},
+        "default_agent": agent,
+    }
+    return {
+        "OPENCODE_CONFIG_CONTENT": json.dumps(config, separators=(",", ":"), sort_keys=True),
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+    }
+
+
 _OPENCODE_SEALED_REVIEW_CONFIG = json.dumps(
     {
         # OpenCode normalizes MCP tools to <server>_<tool>. Keep every
@@ -4230,10 +4238,10 @@ class AcpxGlmShadowAdapter(_AcpxDiscussionAdapter):
         return _acpx_runtime_env_overrides(
             {
                 GLM_AUTH_OPENCODE_LOGIN_ENV: "1",
-                "OPENCODE_CONFIG_CONTENT": (
-                    _OPENCODE_SEALED_REVIEW_CONFIG
+                **(
+                    {"OPENCODE_CONFIG_CONTENT": _OPENCODE_SEALED_REVIEW_CONFIG}
                     if sealed_review_mcp_config is not None
-                    else _OPENCODE_DENY_ALL_CONFIG
+                    else _opencode_text_only_env()
                 ),
             },
             adapter_label=type(self).__name__,
@@ -4278,7 +4286,7 @@ class AcpxGemmaShadowAdapter(_AcpxDiscussionAdapter):
         return _acpx_runtime_env_overrides(
             {
                 GLM_AUTH_OPENCODE_LOGIN_ENV: "1",
-                "OPENCODE_CONFIG_CONTENT": _OPENCODE_DENY_ALL_CONFIG,
+                **_opencode_text_only_env(),
             },
             adapter_label=type(self).__name__,
         )
@@ -4331,10 +4339,10 @@ class AcpxDeepSeekShadowAdapter(_AcpxDiscussionAdapter):
         return _acpx_runtime_env_overrides(
             {
                 GLM_AUTH_OPENCODE_LOGIN_ENV: "1",
-                "OPENCODE_CONFIG_CONTENT": (
-                    _OPENCODE_SEALED_REVIEW_CONFIG
+                **(
+                    {"OPENCODE_CONFIG_CONTENT": _OPENCODE_SEALED_REVIEW_CONFIG}
                     if sealed_review_mcp_config is not None
-                    else _OPENCODE_DENY_ALL_CONFIG
+                    else _opencode_text_only_env()
                 ),
             },
             adapter_label=type(self).__name__,

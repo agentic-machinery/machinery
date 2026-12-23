@@ -2624,7 +2624,9 @@ def test_new_fleet_discussion_seats_use_fixed_confined_commands(
             plan.env_overrides,
             expected={
                 "ACPX_AUTH_OPENCODE_LOGIN": "1",
-                "OPENCODE_CONFIG_CONTENT": acpx_module._OPENCODE_DENY_ALL_CONFIG,
+                # Its agent name is new for each launch; test_acp_text_only_tools.py covers what it allows.
+                "OPENCODE_CONFIG_CONTENT": plan.env_overrides["OPENCODE_CONFIG_CONTENT"],
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
             },
         )
         assert build_agent_env(provider=adapter.name, overrides=plan.env_overrides)[

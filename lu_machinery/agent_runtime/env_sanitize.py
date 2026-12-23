@@ -292,18 +292,21 @@ _PROVIDER_SAFE_NAME_ALLOWLIST = {
         # Fixed non-secret OpenCode policy JSON: all tools and permissions are
         # denied for the native ACP participant.
         "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_DISABLE_PROJECT_CONFIG",
     },
     "acpx-gemma-shadow": {
         # Same OpenCode ACP auth selector and deny-all policy JSON as the GLM
         # seat; both values are non-secret (#6805).
         "ACPX_AUTH_OPENCODE_LOGIN",
         "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_DISABLE_PROJECT_CONFIG",
     },
     "acpx-deepseek-shadow": {
         # Same OpenCode ACP auth selector and deny-all policy JSON as the GLM
         # seat; the DeepSeek seat uses the native opencode ACP transport.
         "ACPX_AUTH_OPENCODE_LOGIN",
         "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_DISABLE_PROJECT_CONFIG",
     },
     "gemini": {
         "GEMINI_AUTH_MODE",

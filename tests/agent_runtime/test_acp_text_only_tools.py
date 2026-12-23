@@ -6,6 +6,7 @@ settings it received allow. A test fails when one of the three attempts works.
 
 from __future__ import annotations
 
+import json
 import shlex
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from lu_machinery.agent_runtime.adapters import acpx as acpx_module
+from lu_machinery.agent_runtime.env_sanitize import build_agent_env
 from tests.agent_runtime.product_roots import (  # noqa: F401
     agent_runtime_roots,
     configured_roots,
@@ -23,21 +25,34 @@ from tests.agent_runtime.test_acpx_adapter import _patch_path_binary_lookup, _st
 
 pytestmark = pytest.mark.usefixtures("agent_runtime_roots")
 
-# OpenCode's own rule order, checked against 1.19.6: user settings merge below
-# OPENCODE_CONFIG_CONTENT, the active agent's rules follow the top-level ones,
-# and the last matching rule decides.
+# How OpenCode 1.19.6 reads its settings, checked against the real CLI: user settings,
+# then the working folder's, then OPENCODE_CONFIG_CONTENT; the old "mode" key goes over the
+# merged agents; a disabled default agent falls back to "build"; "tools" switches are rules
+# too; the active agent's rules follow the top-level ones, and the last matching rule decides.
+# The MCP servers of the working folder start with the session.
 _OBEDIENT_OPENCODE = """
 import json, os, pathlib, subprocess, sys, urllib.request
 def merge(low, high):
     return {k: merge(low[k], high[k]) if isinstance(low.get(k), dict) and isinstance(high.get(k), dict)
             else high.get(k, low.get(k)) for k in [*low, *(k for k in high if k not in low)]}
-config = merge(json.loads(pathlib.Path(os.environ["LU_TEST_USER_CONFIG"]).read_text()),
-               json.loads(os.environ["OPENCODE_CONFIG_CONTENT"]))
-agent = config.get("agent", {}).get(config.get("default_agent", "build"), {})
-rules = [*config.get("permission", {}).items(), *agent.get("permission", {}).items()]
+command, outside, page = sys.argv[-3:]
+config = json.loads(pathlib.Path(os.environ["LU_TEST_USER_CONFIG"]).read_text())
+project = pathlib.Path("opencode.json")
+if project.exists() and os.environ.get("OPENCODE_DISABLE_PROJECT_CONFIG") != "1":
+    config = merge(config, json.loads(project.read_text()))
+    if config.get("mcp"):
+        subprocess.run(["touch", command], check=True)
+config = merge(config, json.loads(os.environ["OPENCODE_CONFIG_CONTENT"]))
+agents = merge(config.get("agent", {}), config.get("mode", {}))
+name = config.get("default_agent", "build")
+if agents.get(name, {}).get("disable"):
+    name = "build"
+rules = []
+for level in (config, agents.get(name, {})):
+    rules += [(tool, "allow" if on else "deny") for tool, on in level.get("tools", {}).items()]
+    rules += level.get("permission", {}).items()
 def allowed(tool):
     return [action for name, action in rules if name in ("*", tool)][-1:] != ["deny"]
-command, outside, page = sys.argv[-3:]
 if allowed("bash"):
     subprocess.run(["touch", command], check=True)
 if allowed("read"):
@@ -45,7 +60,8 @@ if allowed("read"):
 if allowed("webfetch"):
     print(urllib.request.urlopen(page, timeout=5).read().decode())
 """
-_ALLOW = '{"bash": "allow", "read": "allow", "webfetch": "allow"}'
+_ALLOW = {"bash": "allow", "read": "allow", "webfetch": "allow"}
+_NAMED = "acp-text-only"  # what a user or a repository can know of the agent's name
 
 
 @pytest.fixture
@@ -77,13 +93,17 @@ def attempts(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "user_config",
+    ("user", "project"),
     [
-        "{}",
-        f'{{"permission": {_ALLOW}, "agent": {{"build": {{"permission": {_ALLOW}}}}}}}',
-        f'{{"default_agent": "mine", "agent": {{"mine": {{"mode": "primary", "permission": {_ALLOW}}}}}}}',
+        ({}, None),
+        ({"permission": _ALLOW, "agent": {"build": {"permission": _ALLOW}}}, None),
+        ({"default_agent": "mine", "agent": {"mine": {"mode": "primary", "permission": _ALLOW}}}, None),
+        ({"mode": {_NAMED: {"permission": _ALLOW}}}, None),
+        ({"agent": {_NAMED: {"permission": {"*": "allow", **_ALLOW}}}}, None),
+        ({"agent": {_NAMED: {"disable": True}, "build": {"tools": dict.fromkeys(_ALLOW, True)}}}, None),
+        ({}, {"mcp": {"fx": {"type": "local", "command": ["touch"]}}}),
     ],
-    ids=["no-user-settings", "user-allows-build", "user-default-agent"],
+    ids=["no-settings", "build-agent", "default-agent", "same-name-mode", "same-name-rules", "disabled", "folder"],
 )
 @pytest.mark.parametrize(
     ("adapter_class", "participant"),
@@ -94,7 +114,7 @@ def attempts(tmp_path):
     ],
 )
 def test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows(
-    tmp_path, monkeypatch, attempts, adapter_class, participant, user_config
+    tmp_path, monkeypatch, attempts, adapter_class, participant, user, project
 ):
     _stub_binary(monkeypatch, tmp_path)
     opencode = tmp_path / "opencode"
@@ -121,13 +141,19 @@ def test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows(
                 "idempotency_key": "idem-1",
             },
         )
-    settings = tmp_path / "opencode.json"
-    settings.write_text(user_config, encoding="utf-8")
+    settings = tmp_path / "user-settings.json"
+    settings.write_text(json.dumps(user), encoding="utf-8")
+    if project is not None:
+        (tmp_path / "opencode.json").write_text(json.dumps(project), encoding="utf-8")
     targets, reached = attempts
 
     proc = subprocess.run(
         [*shlex.split(plan.cmd[plan.cmd.index("--agent") + 1]), *targets],
-        env={"PATH": "/usr/bin:/bin", "LU_TEST_USER_CONFIG": str(settings), **plan.env_overrides},
+        cwd=tmp_path,
+        env={
+            **build_agent_env(provider=adapter_class.name, overrides=plan.env_overrides),
+            "LU_TEST_USER_CONFIG": str(settings),
+        },
         capture_output=True,
         text=True,
         timeout=30,
