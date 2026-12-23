@@ -66,6 +66,11 @@ acknowledges each delivery with its returned fence token:
   --worker-id "<launcher-worker-id>" --fence-token "<returned-fence-token>"
 ```
 
+On the main server, a seat with more than one message waiting uses `deliveries receive-all` (claims and reads
+all of them, messages of kind `question` first) and `deliveries settle <delivery-id>:<fence-token> ...`. Each
+message keeps its own lease, fence and audit row, and one that is not settled comes back when its lease ends.
+Read-only workers and peers keep `receive` and `ack`.
+
 Use the launcher-provided worker identity throughout the
 [delivery procedure](../../../docs/runbooks/driver-seat-cli-move.md#5-restore-open-orders-to-the-new-authority-inbox-slot).
 

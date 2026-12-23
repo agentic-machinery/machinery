@@ -128,9 +128,10 @@ def test_plane_status_cli_root_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         for action in required:
             if action.option_strings:
                 argv.append(action.option_strings[0])
-            argv.append("1" if action.type is int or action.dest == "timeout" else "fixture")
+            argv.append("1" if action.type is int or action.dest == "timeout"
+                        else "fixture:1" if action.dest == "items" else "fixture")
         entrypoints.append((argv, parser.get_default("func").__name__))
-    assert len(entrypoints) == 34
+    assert len(entrypoints) == 36
     assert any(argv[:2] == ["deliveries", "wait"] for argv, _ in entrypoints)
     assert any(argv[:1] == ["seat-wait"] for argv, _ in entrypoints)
     assert any(argv[:1] == ["coordinator-watch"] for argv, _ in entrypoints)
