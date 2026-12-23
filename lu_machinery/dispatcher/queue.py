@@ -41,7 +41,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any, cast
 
-from lu_machinery import config
+from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, store
@@ -334,7 +334,7 @@ def _host_full(exc: BaseException) -> bool:
 
 
 def _bad_settings(exc: BaseException | None) -> bool:
-    """Whether a malformed configuration file ended a try. That stops every start and tells nothing about this one."""
+    """Whether a settings file that no last good copy stands in for ended a try. That stops every start and tells nothing about this one."""
     while exc is not None and not isinstance(exc, config_layer.ConfigLayerError):
         exc = exc.__cause__
     return exc is not None
@@ -347,7 +347,7 @@ def enabled() -> bool:
 
 
 def _setting() -> bool | None:
-    """``enabled``, or None while the limits file is malformed."""
+    """``enabled``, or None while the limits file is unusable and no last good copy stands in for it."""
     try:
         return enabled()
     except (OSError, ValueError):

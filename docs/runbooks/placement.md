@@ -246,7 +246,7 @@ under the task store holds neither the brief nor any environment value. The proc
 between tries for the larger of the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s`; an override
 does not change that pause. A start pinned to one server is tried only while it is first in line there.
 
-While `admission_limits.json` is malformed, nothing starts and nothing is lost: waiting starts go on once it is mended.
+A malformed `admission_limits.json` leaves the last good limits in force. Without them, or while the file is untrusted, nothing starts and nothing is lost: waiting starts go on once it is mended.
 
 If a reboot or a kill ends that process, the start is recorded as failed with `queue_waiter_lost` by the next
 submission that could wait, or by a `status` or `wait` for that task. Dispatch it again. While the task store cannot be

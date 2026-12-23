@@ -615,7 +615,8 @@ def test_a_try_that_a_malformed_limits_file_ended_goes_on_waiting(world, local_o
     assert code == 0 and "queued at position 1" in output.err, output.err
     [ticket] = queue.tickets()
     (config / "admission_limits.json").write_text("{")
-    clear_runtime_cache("admission_limits.json")  # each try is a new process, which has no last good value
+    clear_runtime_cache("admission_limits.json")  # each try is a new process
+    monkeypatch.setattr(dispatch_admission, "_last_good_limits_path", lambda _env: None)  # no copy stands in for it
     if reader == "admission":  # the file breaks after the queue read its own setting
         monkeypatch.setattr(queue, "enabled", lambda: True)
     monkeypatch.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")

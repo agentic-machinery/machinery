@@ -482,8 +482,7 @@ def test_the_setting_turns_the_queue_off(waiting, monkeypatch):
     monkeypatch.undo()
     monkeypatch.setenv("LU_TASKS_DIR", str(waiting.tasks))
     assert queue.submission(["dispatch"]) is not None
-    off = SimpleNamespace(data={"admission": {"queue_starts": False}})
-    monkeypatch.setattr(queue.config_layer, "load_config", lambda _name: off)
+    monkeypatch.setattr(adm, "limits_section", lambda _env: {"queue_starts": False})
     assert queue.submission(["dispatch"]) is None
 
 
@@ -616,6 +615,7 @@ def test_a_malformed_limits_file_does_not_end_a_wait(waiting, tmp_path, monkeypa
     override.parent.mkdir(mode=0o700)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override.parent))
     monkeypatch.setattr(queue, "enabled", _ENABLED)
+    monkeypatch.setattr(adm, "_last_good_limits_path", lambda _env: None)  # no copy stands in for it
     job = _submit("job", "--server", "main", refusal=_refusal()).ticket
     override.write_text("{")
     tries, looked = [], []
