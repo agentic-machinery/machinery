@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -148,9 +149,10 @@ def scan_main(client: Any, slug: str, key: str, fetcher: advisory_match.HttpFetc
             continue
         for hit in match["packages"]:
             row = findings.setdefault(f"{match['event_key']}|{hit['ecosystem']}|{hit['name']}", {
-                "package": hit["name"], "installed": hit["version"], "fixed": hit["fixed_version"],
+                "package": hit["name"], "versions": {},  # installed version: fixed version; npm often locks several
                 "advisory": ", ".join(ids), "severity": match["severity"], "files": [],
             })
+            row["versions"][hit["version"]] = hit["fixed_version"]
             if hit["source_file"] not in row["files"]:
                 row["files"].append(hit["source_file"])
     return findings
@@ -159,9 +161,9 @@ def scan_main(client: Any, slug: str, key: str, fetcher: advisory_match.HttpFetc
 def _table(findings: Mapping[str, Mapping[str, Any]]) -> str:
     lines = []
     for row in findings.values():
-        fixed = row["fixed"] or "no release yet"
+        versions = ", ".join(f"{old} (fixed in {new or 'no release yet'})" for old, new in row["versions"].items())
         files = ", ".join(row["files"])
-        lines.append(f"- {row['package']} {row['installed']}: fixed in {fixed}; {row['advisory']} ({row['severity']}); {files}")
+        lines.append(f"- {row['package']} {versions}; {row['advisory']} ({row['severity']}); {files}")
     return "\n".join(lines)
 
 
@@ -304,9 +306,10 @@ def _mark_pulls(client: Any, run: Runner, slug: str, repo: dict[str, Any], save:
                 and (row["head"].get("repo") or {}).get("full_name") == row["base"]["repo"]["full_name"]), None)
     if fix and fix != repo.get("pull"):
         body = str(_get(client, f"repos/{slug}/issues/{repo['issue']}").get("body") or "")
-        if WAIT_LINE in body:
+        named = re.sub(r"(?m)^Wait for: .*$", f"Wait for: #{fix}", body)  # also replaces an earlier task's pull request
+        if named != body:
             code, output = run(_module("publish", "issue-edit", "--repo", slug, "--number", str(repo["issue"]), "--body-file", "-"),
-                               body.replace(WAIT_LINE, f"Wait for: #{fix}"))
+                               named)
             if code:
                 raise WatchError(f"issue-edit failed: {output[-200:]}")
         repo["pull"] = fix
@@ -316,16 +319,20 @@ def _mark_pulls(client: Any, run: Runner, slug: str, repo: dict[str, Any], save:
         text = f"Security fix for main: issue #{repo['issue']}{wait}. Do not analyse it here."
     else:
         text = f"Security fix is on main (issue #{repo['issue']}). Update this branch if its check is red."
+    failed = ""
     for row in pulls:
         number, sha = str(row["number"]), str(row["head"]["sha"])
         if row["number"] == repo.get("pull") or marked.get(number) == [sha, text] or not (repo["findings"] or number in marked):
             continue
         code, output = run(_module("publish", "commit-status", "--repo", slug, "--sha", sha, "--state", "success",
                                    "--context", STATUS_CONTEXT, "--description", text), None)
-        if code:
-            raise WatchError(f"commit-status failed: {output[-200:]}")
+        if code:  # the other pull requests still get theirs; the next tick tries this one again
+            failed = f"commit-status failed on #{number}: {output[-200:]}"
+            continue
         marked[number] = [sha, text]
         save()
+    if failed:
+        raise WatchError(failed)
     if not repo["findings"]:
         repo["marked"] = {}
         save()
@@ -356,12 +363,21 @@ def tick(
                 repo["due_at"] = (now + timedelta(minutes=CONFIG["scan_every_minutes"])).isoformat()
                 if not repo["findings"]:
                     repo["task"] = None
+                # A finding that left main and comes back is new again.
+                repo["assigned"] = [name for name in repo.get("assigned", ()) if name in repo["findings"]]
                 save()
+            refused = ""
             try:
                 if repo["findings"]:
                     _assign(client, run, key, slug, settings, repo, save, state_dir, now)
-            finally:  # a task that waits for capacity must not leave the pull requests without their owner
+            except (WatchError, alerts.SecurityAlertsError) as exc:
+                refused = str(exc)  # a task that waits for capacity must not leave the pull requests without their owner
+            try:
                 _mark_pulls(client, run, slug, repo, save)
+            except WatchError as exc:
+                refused = "; ".join(filter(None, (refused, str(exc))))
+            if refused:
+                raise WatchError(refused)
             results[key] = f"findings={len(repo['findings'])}"
         except (WatchError, FleetRepoError, alerts.SecurityAlertsError) as exc:
             results[key] = f"error: {exc}"

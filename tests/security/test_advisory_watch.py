@@ -40,6 +40,7 @@ class World:
         self.lock(domutils="3.2.2", pypdf="7.4.0")
         self.pulls = [self.pull(7, "claude/lesson")]
         self.issues, self.calls, self.osv_up, self.dispatch_reply = [], [], True, (0, "started")
+        self.refused_sha = ""
         self.state_dir, self.tasks = tmp_path / "watch", tmp_path / "tasks"
         self.state_dir.mkdir()
         self.tasks.mkdir()
@@ -52,8 +53,11 @@ class World:
         repo = {"full_name": SLUG}
         return {"number": number, "head": {"ref": branch, "sha": f"{number:040x}", "repo": repo}, "base": {"repo": repo}}
 
-    def lock(self, *, domutils, pypdf):
-        self.files["package-lock.json"] = json.dumps({"packages": {"node_modules/domutils": {"version": domutils}}})
+    def lock(self, *, domutils, pypdf, nested=None):
+        packages = {"node_modules/domutils": {"version": domutils}}
+        if nested:
+            packages["node_modules/htmlparser2/node_modules/domutils"] = {"version": nested}
+        self.files["package-lock.json"] = json.dumps({"packages": packages})
         self.files["uv.lock"] = f'[[package]]\nname = "pypdf"\nversion = "{pypdf}"\n'
 
     def request(self, method, endpoint, **_kwargs):
@@ -80,6 +84,10 @@ class World:
         if verb == "issue-create":
             self.issues.append({"number": 12, "title": advisory_watch.ISSUE_TITLE, "body": stdin, "author_association": "MEMBER"})
             return 0, f"https://github.com/{SLUG}/issues/12"
+        if verb == "issue-edit":
+            self.issues[0]["body"] = stdin
+        if verb == "commit-status" and self.refused_sha in argv:
+            return 1, "commit not found"
         return self.dispatch_reply if verb == "dispatch" else (0, "")
 
     def tick(self, minutes):
@@ -89,7 +97,7 @@ class World:
                                           fetcher=self.fetch, now=START + timedelta(minutes=minutes))["kube-dojo"]
         for verb, argv, stdin in self.calls:
             if verb.startswith(("issue", "commit")):  # everything public
-                assert not any(word in f"{argv} {stdin}" for word in ("domutils", "pypdf", "GHSA", "CVE", "3.2.2", "4.1.0"))
+                assert not any(word in f"{argv} {stdin}" for word in ("domutils", "pypdf", "GHSA", "CVE", "3.2.2", "2.8.0", "4.1.0"))
         return {verb: [(a, s) for v, a, s in self.calls if v == verb] for verb in {v for v, _, _ in self.calls}}
 
     def end_task(self, task_id):
@@ -103,12 +111,13 @@ def world(tmp_path, monkeypatch):
 
 def test_new_advisory_gets_one_issue_and_one_task_and_waiting_pulls_name_them(world):
     """Defect class: a finding without an owner, a second task for it, or package details on a public page."""
+    world.lock(domutils="3.2.2", pypdf="7.4.0", nested="2.8.0")
     first = world.tick(0)
     assert len(first["issue-create"]) == len(first["dispatch"]) == 1
     argv = first["dispatch"][0][0]
     assert argv[argv.index("--task-id") + 1] == "advisory-fix-kube-dojo-12-1"
     assert [argv[i + 1] for i, word in enumerate(argv) if word == "--owned-path"] == ["package-lock.json", "package.json"]
-    detail = "domutils 3.2.2: fixed in 4.1.0; CVE-2026-145165, GHSA-42h4-gpjh-8xhf (high); package-lock.json"
+    detail = "domutils 3.2.2 (fixed in 4.1.0), 2.8.0 (fixed in 4.1.0); CVE-2026-145165, GHSA-42h4-gpjh-8xhf (high); package-lock.json"
     assert detail in first["channel"][0][1]
     assert detail in (world.state_dir / "advisory-fix-kube-dojo-12-1.md").read_text(encoding="utf-8")
     assert "issue #12. Do not analyse" in first["commit-status"][0][0][-1]
@@ -130,6 +139,11 @@ def test_new_advisory_gets_one_issue_and_one_task_and_waiting_pulls_name_them(wo
     assert "is on main (issue #12)" in last["commit-status"][0][0][-1]
     assert world.tick(124) == {}
 
+    world.lock(domutils="3.2.2", pypdf="7.4.0")  # a revert brings it back: a new task, and the issue names its pull request
+    assert len(world.tick(155)["dispatch"]) == 1
+    world.pulls.append(world.pull(21, "codex/advisory-fix-kube-dojo-12-2"))
+    assert "Wait for: #21" in world.tick(160)["issue-edit"][0][1]
+
 
 def test_finding_during_a_running_task_goes_to_that_task_and_is_not_lost(world):
     """Defect class: two tasks edit the same lock files, or a late finding stays without a task."""
@@ -148,11 +162,13 @@ def test_finding_during_a_running_task_goes_to_that_task_and_is_not_lost(world):
 
 
 def test_refused_start_is_retried_under_the_same_task_id(world):
-    """Defect class: a start refused for capacity drops the finding or doubles the issue."""
+    """Defect class: a start refused for capacity drops the finding or doubles the issue, or one refused status hides the rest."""
+    world.pulls.append(world.pull(8, "codex/other"))
+    world.refused_sha = world.pulls[0]["head"]["sha"]
     world.dispatch_reply = (3, "host admission refused")
     refused = world.tick(0)
     assert world.result.startswith("error: fix task not started")
-    assert refused["commit-status"]
+    assert len(refused["commit-status"]) == 2
     world.dispatch_reply = (2, "task id already exists; choose a new task id")
     again = world.tick(5)
     assert "issue-create" not in again

@@ -31,6 +31,10 @@ When you pick up an open PR: first [ownership](#owner-changes), settled before y
 
 ## Failing CI
 
+Red security check, and the head has a `security-fix` status that names an issue: do not analyse the advisory. Wait
+for the pull request the status names, then refresh the branch. Only a change that edits a lock file itself checks
+first that its own edit is not the cause.
+
 Ask telemetry first, on the loopback Monitor
 ([recipes](../../../../../docs/runbooks/agent-telemetry.md#recipes)): `/api/telemetry/v1/trace/<task-id>` for
 the stage, `/api/telemetry/v1/tests?repo=<key>&run_id=<id>&run_attempt=<failed attempt>` for that attempt's

@@ -72,7 +72,7 @@ subprocesses are never invoked.
 ```
 
 `lu_machinery.security.advisory_watch` gives a new advisory an owner before every worker finds it alone (#3321).
-It runs from `learn-ukrainian-reconcile.service` every five minutes. Every 30 minutes it reads `uv.lock`,
+`learn-ukrainian-reconcile.service` runs it every five minutes. Every 30 minutes it reads `uv.lock`,
 `requirements.lock` and `package-lock.json` on `main` of each repository in
 `lu_machinery/config/advisory_watch.yaml` and matches them against OSV. Then it does this for new high and
 critical findings:
@@ -92,6 +92,8 @@ What to expect:
 - **A finding gets one task while it stays on `main`.** If the task ends and the finding is still there,
   `claude-cto` gets one message and decides. A finding that appears while a task runs is sent to that task.
   If the task ends without fixing it, it gets its own task.
+- **A finding that left `main` and comes back** counts as new.
+- **The watch runs only after the reconcile sweep of the same service succeeded.** If the sweep fails, fix it first.
 - **Accepted advisories** in `.trivyignore`, `pip-audit-ignore.yaml` or `npm-audit-ignore.yaml` on `main` open nothing.
 - **A refused start** (no capacity) is retried every tick under the same task ID.
 - **An unreadable repository or feed** is an error in the journal, never a clean result. After an hour `claude-cto`
