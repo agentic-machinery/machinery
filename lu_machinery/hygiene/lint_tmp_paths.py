@@ -790,11 +790,6 @@ ALLOWLIST: tuple[tuple[str, str, str], ...] = (
         "8a49e7f855f6235992a2b3f7987f233d29ec00a16be2c1d9524ec46172db1b0b:1",
     ),
     (
-        _mp("orchestration/session_markers.py"),
-        "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
-        "bdc12da7c1a1cacb60552bd2d04a868c7b6bd05260b38b3e1bb18b1aba442143:1",
-    ),
-    (
         _mp("orchestration/task_family/git_safety.py"),
         "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
         "e482bf84ac2d965f49751eaaa8e73e974e0f141ce6fcd9d43773b12716fa70a9:1",
