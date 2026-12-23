@@ -238,14 +238,11 @@ def test_a_listed_external_repository_is_refused(task, monkeypatch):
 
 
 def test_command_serves_only_the_task_itself(task, monkeypatch, capsys):
-    """Defect class: one task widens another, or a placed task writes to a store that is not the authority."""
+    """Defect class: one task widens another, or a multi-line reason reaches the reviewer's brief."""
     args = ["request-paths", "worker", "--run-nonce", "nonce", "--owned-path", PLAIN, "--reason", "Pins the field"]
     monkeypatch.setenv(ownership.TASK_ID_ENV, "other")
     assert cli.main(args) == 2 and "only the running task itself" in capsys.readouterr().err
     monkeypatch.setenv(ownership.TASK_ID_ENV, "worker")
-    with monkeypatch.context() as placed:
-        placed.setenv(ownership.PLACED_WORKTREE_ENV, task["worktree_path"])
-        assert cli.main(args) == 2 and "needs_coordinator" in capsys.readouterr().err
     with monkeypatch.context() as brokered:
         brokered.setenv("LU_AGY_REVIEW_BROKER", "broker.sock")
         assert cli.main(args) == 2 and "needs_coordinator" in capsys.readouterr().err

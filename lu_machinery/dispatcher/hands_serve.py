@@ -342,6 +342,7 @@ SCHEMA: dict[str, frozenset[str]] = {
     "stop": frozenset({"h", "linger"}),
     "get": frozenset({"h", "n", "name", "offset", "limit"}),
     "release": frozenset({"h"}),
+    "retain": frozenset({"h"}),  # a release that leaves the run's files in trash/<h>
     "list": frozenset(),
 }
 
@@ -807,22 +808,59 @@ class Host:
                 # Output bytes are served as written: main checks each against the seal's digest on import.
                 seal = _read_doc(seal_path) if _synced(seal_path) else None
                 files = seal.get("files") if seal is not None else None
-                if not isinstance(files, dict) or name not in files:
+                if isinstance(files, dict) and name in files:
+                    try:
+                        fd = _open_regular(launch / "out", name)
+                    except Refusal:  # a power loss can take a sealed file: never "this launch has no such file"
+                        raise Refusal("sealed_file_missing") from None
+                elif name.startswith("artifact-"):
+                    fd = _open_regular(self._exported_artifacts(h, launch), name)
+                else:
                     raise Refusal("not_listed")
-                fd = _open_regular(launch / "out", name)
             try:
                 data = os.pread(fd, min(limit, self.settings.chunk_bytes), offset)
             finally:
                 os.close(fd)
             return {"len": len(data)}, data
 
-    def release(self, h: str) -> dict[str, Any]:
+    def _exported_artifacts(self, h: str, launch: Path) -> Path:
+        """The quiet launch's own artifact files as blobs and their manifest, made once when main first asks.
+
+        Asked for, not sealed: a run that was stopped, killed or left without a seal has them too (#3362)."""
+        from lu_machinery.dispatcher import placement
+
+        exported, staged = launch / "artifacts", launch / "artifacts.partial"
+        if not _synced(exported):
+            task_id = (_read_doc(self.run_dir(h) / "run.json") or {}).get("task_id")
+            source = launch / "out" / ".task" / f"{task_id}.artifacts"
+            try:
+                _remove_durable(staged)
+                staged.mkdir(mode=0o700)
+                if os.path.lexists(source):
+                    placement.export_artifacts(source, staged)
+                for name in os.listdir(staged):  # durable before the name is: a missing manifest means "no file"
+                    fd = os.open(staged / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                placement_base._fsync_dir(staged)
+                os.rename(staged, exported)
+                placement_base._fsync_dir(launch)
+            except placement_base.PlacementError as exc:
+                raise Refusal(exc.code) from None
+            except OSError:
+                raise Refusal("placement_artifacts_unwritable") from None
+        return exported
+
+    def release(self, h: str, *, keep: bool = False) -> dict[str, Any]:
         """Refused while any launch's unit is active or its cgroup exists; otherwise tombstone first, then delete.
 
         The run leaves ``runs/`` in one rename (to ``trash/``) before anything in it is deleted, so ``list`` never
         sees a half-deleted run, whatever a crash interrupts. The answer covers this run only: no git call (``prepare``
         prunes the checkouts git still lists) and no other run's state. An interrupted release leaves its own
         ``trash/<h>``, which main's next release of the same run deletes; ``list`` expires tombstones.
+        With ``keep`` (main could not copy the run's artifact files) the run stays in ``trash/<h>`` for a person.
         """
         with self.locked():
             run = self.run_dir(h)
@@ -832,9 +870,10 @@ class Host:
                         raise Refusal("not_collected")
             placement_base._write_json(self.tombstone(h), {"released": True}, root=self.root)
             trash = self.root / "trash" / h
-            _remove_durable(trash)  # this run's own leftover from an interrupted release: the rename target is free
             if run.is_dir():
+                _remove_durable(trash)  # this run's own leftover from an interrupted release: the target is free
                 self._move_durable(run, trash)
+            if not keep:
                 _remove_durable(trash)
             for area in (run.parent, trash.parent):
                 if area.is_dir():
@@ -1591,8 +1630,8 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
             header = host.stop(request["h"], request["linger"])
         elif verb == "get":
             header, data = host.get(request["h"], request["n"], request["name"], request["offset"], request["limit"])
-        elif verb == "release":
-            header = host.release(request["h"])
+        elif verb in ("release", "retain"):
+            header = host.release(request["h"], keep=verb == "retain")
         else:
             header = host.list()
         reply = {"ok": True, **header}

@@ -1846,10 +1846,6 @@
   "lu_machinery/orchestration/install_data_tier_timer.py": {
    "interval_timeout": 2
   },
-  "lu_machinery/orchestration/install_mac_observer_launchd.py": {
-   "interval_timeout": 2,
-   "path": 1
-  },
   "lu_machinery/orchestration/install_mac_project_state_launchd.py": {
    "interval_timeout": 2,
    "path": 1
@@ -1883,11 +1879,6 @@
    "interval_timeout": 26,
    "limit": 10,
    "threshold": 1
-  },
-  "lu_machinery/orchestration/observer_heartbeat.py": {
-   "host_port": 4,
-   "interval_timeout": 3,
-   "limit": 2
   },
   "lu_machinery/orchestration/opencode_session_retention.py": {
    "interval_timeout": 3,

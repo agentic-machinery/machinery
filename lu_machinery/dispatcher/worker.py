@@ -345,6 +345,9 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 return record  # An observer without a peer binding cannot prove it is quiet.
             if placed_run is not None:
                 placed_run.recover_after_supervisor_death()
+                # As in ``_supervise``: the files first, then the record that says the run is over.
+                with contextlib.suppress(Exception):
+                    _collect_placed_artifacts(placed_run)
                 recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):
@@ -656,7 +659,8 @@ def _guard_launch_cleanup(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
 
 
 def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, progress: dict | None = None,
-          scope_limits: tuple[int, int, float] | None = None) -> None:
+          scope_limits: tuple[int, int, float] | None = None,
+          memory_limits: admission.dispatch_isolation.ScopeMemoryLimits | None = None) -> None:
     """Publish the task record and spawn its supervisor.
 
     ``progress`` is the caller's launch progress: ``progress["record"]`` is set immediately before the record
@@ -665,6 +669,7 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
     ``scope_limits`` (an orchestrator turn's ``RuntimeMaxSec``, ``TimeoutStopSec`` and latest scope start)
     bounds a scope launch and refuses the plain-process fallback. A launch refused before any of its processes
     started (``LaunchRefused.never_started``) sets ``progress["refused_before_start"]`` once its failure is recorded.
+    ``memory_limits`` are the scope's memory limits if the caller has read them; else they are read here.
     """
     from lu_machinery.orchestration import dispatch_isolation
     from lu_machinery.orchestration.dispatch_admission import new_admission_hold
@@ -677,7 +682,6 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
     path = store.record_path(spec.task_id)
     _, stderr_path = store.name_stream_logs(record, path)
     cap_mode = _worker_cap_mode(record, getattr(spec, "mode", None) or record.get("mode"))
-    memory_limits: dispatch_isolation.ScopeMemoryLimits | None = None
     try:
         if progress is not None:
             progress["record"] = True  # from here a record of this run may name the prompt file
@@ -692,7 +696,7 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
                 raise
         if predecessor is not None:
             lineage.record_adoption(predecessor, {"task_id": spec.task_id, "run_nonce": record["run_nonce"]})
-        if isinstance(cap_mode, str):
+        if memory_limits is None and isinstance(cap_mode, str):
             try:
                 memory_limits = admission.worker_scope_memory_limits(cap_mode)
             except (OSError, ValueError) as exc:
@@ -3459,8 +3463,38 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return False  # this supervisor published the exact terminal record
         return owner_alive({"schema_version": 2, "pid": charge.creator_pid, "process_start": charge.creator_start})
 
+    def collect(charge: placement.Charge) -> bool:
+        path = placement.PlacementRun.record_path(placement.state_directory(tasks), charge.task_id, charge.nonce)
+        if not path.exists():
+            return True  # PlacementRun.create precedes prepare and start: nothing ran
+        try:
+            return _collect_placed_artifacts(placement.PlacementRun(path, hands, settings, result_root=tasks))
+        except (placement.HandsReplyLost, placement.HandsUnreachable, placement.HandsRefused):
+            raise
+        except Exception as exc:  # local: an unsent alert or an unreadable record. The charge stays; ask again.
+            logging.getLogger(__name__).warning("placed artifacts of %s: %s", charge.task_id, type(exc).__name__)
+            raise placement.HandsReplyLost("collect") from exc
+
     placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
-                        read_record=current, creator_alive=creator_alive, supervisor_alive=owner_alive)
+                        read_record=current, creator_alive=creator_alive, supervisor_alive=owner_alive,
+                        collect=collect)
+
+
+def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:
+    """Copy a placed run's artifact files to main; False when the copy failed and its server must keep them.
+
+    That failure sends one message: its key names the run. A message that cannot be sent raises, and the run stays
+    charged until a later pass sends it.
+    """
+    outcome = run.collect_artifacts()
+    if outcome["state"] != "kept":
+        return True
+    record = run.read()
+    key = store.digest(f"placed-artifacts:{record['task_id']}:{record['nonce']}".encode())
+    change_audit._alert(key, f"The artifact files of task {record['task_id']} could not be copied from "
+                             f"{outcome['server']} ({outcome['error']}). That server keeps the run directory as "
+                             f"trash/{outcome['run']} in its state root. See docs/runbooks/placement.md.")
+    return False
 
 
 def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record: dict,
@@ -4516,7 +4550,11 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                 if placed_outcome["committed"] and placed_outcome["status"] in store.ACTIVE:
                     # The commit owner unwound before the public record was written. It cannot publish again.
                     placed_run.recover_after_supervisor_death()
-                    placed_outcome = placed_run.read()
+                # Before the terminal record, so its reader finds the files. Reconciliation repeats what fails here
+                # and releases the run directory only after it.
+                with contextlib.suppress(Exception):
+                    _collect_placed_artifacts(placed_run)
+                placed_outcome = placed_run.read()
                 _project_placement(record, placed_outcome)
                 status, error, returncode, usage = record["status"], record["error"], record.get("returncode"), record.get("usage")
                 if record.get("provider_started_at") is not None:
