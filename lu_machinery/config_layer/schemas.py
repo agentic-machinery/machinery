@@ -17,6 +17,16 @@ from lu_machinery.config_layer.loader import ConfigOverrideError
 
 ValidatorFn = Callable[[Any, Path], None]
 _REGISTRY: dict[str, ValidatorFn] = {}
+WORKLIST_TRACKS = ("machinery", "A1", "history", "biography", "KubeDojo")
+
+
+def parse_track_shares(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict) or any(
+        track not in WORKLIST_TRACKS or type(weight) is not int or weight < 1
+        for track, weight in raw.items()
+    ):
+        raise ValueError("expected work-list tracks with positive integer shares")
+    return dict(raw)
 
 
 def register_schema(name: str, validator: ValidatorFn) -> None:
@@ -224,8 +234,13 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
         prefix = "account_watch"
         watch = _require_dict(root[prefix], file_path, prefix)
         watch_keys = frozenset({"enabled"})
-        _check_keys(watch, file_path, prefix, required=watch_keys, allowed=watch_keys)
+        _check_keys(watch, file_path, prefix, required=watch_keys, allowed=watch_keys | {"track_shares"})
         _require_bool(watch["enabled"], file_path, f"{prefix}.enabled")
+        if "track_shares" in watch:
+            try:
+                parse_track_shares(watch["track_shares"])
+            except ValueError as exc:
+                _fail(file_path, f"{prefix}.track_shares", str(exc))
     sub_pools = _require_dict(root["subscription_pools"], file_path, "subscription_pools")
     for pool_id, entry in sub_pools.items():
         prefix = f"subscription_pools.{pool_id}"

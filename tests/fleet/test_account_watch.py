@@ -1101,8 +1101,9 @@ def test_directory_and_symlink_are_not_brief_files(tmp_path):
             aw.sha256_file(path)
 
 
-def _cycle(tmp_path, pools, dispatch, now, **options):
-    return aw.tick(budget=_budget(now, pools), config={"account_watch": {"enabled": True}},
+def _cycle(tmp_path, pools, dispatch, now, *, shares=None, **options):
+    watch = {"enabled": True, **({"track_shares": shares} if shares is not None else {})}
+    return aw.tick(budget=_budget(now, pools), config={"account_watch": watch},
                    history_path=tmp_path / "empty", state_dir=tmp_path / "state", now=now,
                    dispatch_fn=dispatch, notify_fn=lambda *_: True, **options)
 
@@ -1159,6 +1160,55 @@ def test_weekly_order_comes_before_pool_order_and_two_start_cap(tmp_path):
     assert _state(tmp_path)["dispatches"]["codex:b"]["load_per_cpu"] == 0.4
 
 
+@pytest.mark.parametrize("shares", [{"other": 1}, {"history": 0}, {"history": True}, {"history": 1.5}, None])
+def test_invalid_track_shares_are_refused_by_both_config_readers(shares):
+    """Malformed share data cannot silently alter work-list order."""
+    data = yaml.safe_load(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8"))
+    data["account_watch"] = {"enabled": True, "track_shares": shares}
+    with pytest.raises(ConfigOverrideError, match="track_shares"):
+        validate_config("pool_pace.yaml", data, Path("pool_pace.yaml"))
+    with pytest.raises(subscriptions.PaceConfigError, match="pace_config_invalid") as error:
+        subscriptions.parse_pace_config(data)
+    assert error.value.field == "account_watch.track_shares"
+
+
+@pytest.mark.parametrize("biography", ["active", "absent", "blocked"])
+def test_track_shares_preserve_fifo_without_debt_for_an_unavailable_track(tmp_path, biography):
+    """Pool order or stale share debt must not take precedence over eligible tracks."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    writer = _writer(tmp_path)
+
+    def enqueue(prefix, track, count, first=1, **route):
+        for number in range(first, first + count):
+            name = f"{prefix}{number}"
+            aw.enqueue_item(state, {**writer, **route, "item_id": name, "track": track, "owned_paths": [f"docs/{name}"]})
+
+    enqueue("h", "history", 4)
+    if biography == "active":
+        enqueue("b", "biography", 2)
+    if biography == "blocked":
+        enqueue("b", "biography", 2, agent="agy", model="gemini-4-neon-high")
+    late_biography = biography != "active"
+    results = []
+    for cycle in range(4 if late_biography else 3):
+        if late_biography and cycle == 2:
+            enqueue("h", "history", 2, first=5)
+            if biography == "absent":
+                enqueue("b", "biography", 2)
+        at = now + dt.timedelta(hours=cycle)
+        pools = {p: _pool_row(at, hours_left=48, used_pct=30) for p in ("codex:a", "codex:b")}
+        if biography == "blocked" and cycle >= 2:
+            pools["agy:gemini"] = _pool_row(at, hours_left=48, used_pct=30)
+        report = _cycle(tmp_path, pools, _capture_dispatch([], now=at), at,
+                        shares={"history": 1 if late_biography else 2, "biography": 1})
+        results.append([row["item_id"] for row in report["dispatches"]])
+    expected = [["h1", "h2"], ["h3", "h4"], ["b1", "h5"], ["b2", "h6"]] if late_biography else [
+        ["h1", "b1"], ["h2", "h3"], ["b2", "h4"],
+    ]
+    assert results == expected
+
+
 @pytest.mark.parametrize("other", ["site/src/components/button", "site/src/components", "site/src",
                                     "docs/lesson-schema.yaml", "docs"])
 def test_crash_before_reply_keeps_effective_writer_scope_across_reset(tmp_path, other):
@@ -1212,7 +1262,7 @@ def test_unconfirmed_reply_holds_item_and_counts_against_limit_until_exact_recor
 
 @pytest.mark.parametrize("cut", ["count", "queue", "clear"])
 def test_crash_between_count_and_queue_writes_cannot_lose_or_double_charge(tmp_path, monkeypatch, cut):
-    """Every interrupted write following proof must recover the same one removal and one count."""
+    """Interrupted writes must recover exactly one removal, one count and one share charge."""
     now = dt.datetime.now(dt.UTC)
     state = tmp_path / "state"
     aw.enqueue_item(state, _writer(tmp_path))
@@ -1234,10 +1284,12 @@ def test_crash_between_count_and_queue_writes_cannot_lose_or_double_charge(tmp_p
     with monkeypatch.context() as patch:
         patch.setattr(aw, "_write_json", stop)
         with pytest.raises(OSError, match="interrupted"):
-            _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
+            _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now, shares={"machinery": 2})
     for _ in range(2):
-        _cycle(tmp_path, pools, pytest.fail, now)
-        assert _state(tmp_path)["totals"] == {"codex:a": 1} and aw.load_queue(state) == []
+        _cycle(tmp_path, pools, pytest.fail, now, shares={"machinery": 2})
+        recovered = _state(tmp_path)
+        assert recovered["totals"] == {"codex:a": 1} and aw.load_queue(state) == []
+        assert recovered["track_service"]["passes"] == {"machinery": "1/2"}
     assert len(calls) == 1
 
 

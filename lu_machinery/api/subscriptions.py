@@ -62,6 +62,7 @@ from lu_machinery.api import state_helpers
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
+from lu_machinery.config_layer.schemas import parse_track_shares
 from lu_machinery.fleet import credit_lane, prepaid_status
 from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS, api_credit_cycle_spends
 
@@ -1165,12 +1166,18 @@ def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     return parse_pace_config(data)
 
 
-def _account_watch_config(raw: Any) -> dict[str, bool]:
+def _account_watch_config(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {"enabled": True}
-    if not isinstance(raw, dict) or raw.keys() != {"enabled"} or type(raw["enabled"]) is not bool:
+    if not isinstance(raw, dict) or raw.keys() - {"enabled", "track_shares"} or type(raw.get("enabled")) is not bool:
         raise PaceConfigError("pace_config_invalid", field="account_watch")
-    return {"enabled": raw["enabled"]}
+    if "track_shares" not in raw:
+        return {"enabled": raw["enabled"]}
+    try:
+        shares = parse_track_shares(raw["track_shares"])
+    except ValueError as exc:
+        raise PaceConfigError("pace_config_invalid", field="account_watch.track_shares") from exc
+    return {"enabled": raw["enabled"], "track_shares": shares}
 
 
 def _pacing_config(raw: Any, credits: Mapping[str, Any]) -> dict[str, Any]:

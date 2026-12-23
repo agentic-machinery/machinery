@@ -26,8 +26,10 @@ import sys
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import configured_state_root
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
+from lu_machinery.config_layer.schemas import WORKLIST_TRACKS
 from lu_machinery.dispatcher import pool_pace, scope, store
 from lu_machinery.dispatcher.pool_pace import FINAL_DAY_HOURS, TARGET_LEFT_PCT
 from lu_machinery.fleet import credit_lane, quota_history
@@ -66,7 +69,6 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISSUE_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*$")
 _ALLOWED_AGENTS = frozenset({"agy", "claude", "codex"})
-_TRACKS = ("machinery", "A1", "history", "biography", "KubeDojo")
 _WORK_FIELDS = {"mode", "job_kind", "track", "owned_paths"}
 _API_KEY_LABELS = frozenset({"kk", "szb", "api", "openai-a", "openai-b", "gemini-a", "gemini-b"})
 POOL_HISTORY_SLOT: dict[str, str] = {
@@ -195,7 +197,7 @@ def _work_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
     from lu_machinery.dispatcher.checks import check_worklist_job
 
     mode, kind, paths = raw.get("mode"), raw.get("job_kind"), raw.get("owned_paths")
-    if not isinstance(mode, str) or raw.get("track") not in _TRACKS:
+    if not isinstance(mode, str) or raw.get("track") not in WORKLIST_TRACKS:
         raise AccountWatchError("invalid_mode_or_track")
     if not isinstance(paths, list):
         raise AccountWatchError("invalid_owned_paths")
@@ -683,6 +685,39 @@ def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dic
     return "dispatched"
 
 
+def _track_pass(state: dict, track: str) -> Fraction:
+    service = state.get("track_service", {})
+    return max(Fraction(service.get("floor", "0")), Fraction(service.get("passes", {}).get(track, "0")))
+
+
+def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> Iterator[dict]:
+    if not shares:
+        yield from queue.copy()
+        return
+    tracks: dict[str, deque[tuple[int, dict]]] = {}
+    for position, row in enumerate(queue):
+        track = row.get("track")
+        key = track if track in WORKLIST_TRACKS else ""
+        tracks.setdefault(key, deque()).append((position, row))
+    while tracks:
+        # A track returning to eligibility starts at the current floor. Its
+        # former position never gives it credit for time spent out of rotation.
+        selected = min(tracks, key=lambda track: (_track_pass(state, track), tracks[track][0][0]))
+        _, row = tracks[selected].popleft()
+        if not tracks[selected]:
+            del tracks[selected]
+        yield row
+
+
+def _charge_track(state: dict, attempt: dict) -> None:
+    if "share_weight" in attempt:
+        track = attempt["track"]
+        current = _track_pass(state, track)
+        service = state.setdefault("track_service", {"floor": "0", "passes": {}})
+        service["floor"] = str(current)
+        service["passes"][track] = str(current + Fraction(1, attempt["share_weight"]))
+
+
 def _settle(state_dir: Path, state: dict, pool: str, queue: list[dict], reply: tuple[int, str] | None = None) -> str:
     """Commit the count and a removal intent together, then replay removal by exact queue row."""
     attempt = state["dispatches"][pool]
@@ -694,6 +729,7 @@ def _settle(state_dir: Path, state: dict, pool: str, queue: list[dict], reply: t
             attempt.update(status="dispatched", queue_pending=True)
             totals = state.setdefault("totals", {})
             totals[pool] = totals.get(pool, 0) + 1
+            _charge_track(state, attempt)
         elif reply and reply[0] == 124:
             attempt["status"] = "timeout_uncertain"
         _write_json(state_dir, "account_watch_state.json", state)
@@ -734,6 +770,7 @@ def tick(
             config = None
     watch_cfg = (config or {}).get("account_watch")
     enabled = isinstance(watch_cfg, Mapping) and watch_cfg.get("enabled") is True and config is not None
+    shares = watch_cfg.get("track_shares", {}) if isinstance(watch_cfg, Mapping) else {}
     budget = fetch_cached_budget(base_url) if budget is None else budget
     samples, _ = quota_history.load(history_path or quota_history.default_path())
     report: dict[str, Any] = {
@@ -903,7 +940,7 @@ def tick(
                                       _moment(fc["window_resets_at"]), fc["remaining_pct"])
 
         starts = 0
-        for raw in queue.copy():
+        for raw in _work_order(queue, state, shares):
             if starts >= 2 or not eligible or time.monotonic() - began > TICK_BUDGET_S - DISPATCH_TIMEOUT_S:
                 break
             try:
@@ -935,7 +972,11 @@ def tick(
                                repo=item["repo"], owned_paths=paths, issue_ref=item["issue_ref"],
                                owner_coordinator=item["owner_coordinator"], window_resets_at=reset_key,
                                status="launching", dispatched_at=_utc(at), max_duration_s=duration)
+                if shares:
+                    track = item.get("track", "")
+                    attempt.update(track=track, share_weight=shares.get(track, 1))
                 if dry_run:
+                    _charge_track(state, attempt)
                     fc.update(action="would_dispatch", reason=item["item_id"])
                     report["dispatches"].append({"pool": pool, "task_id": task_id, "item_id": item["item_id"], "cmd": cmd})
                 else:
@@ -1026,7 +1067,7 @@ def _parser() -> argparse.ArgumentParser:
         enq.add_argument(f"--{flag}", required=True, help=help_text)
     enq.add_argument("--agent", required=True, choices=sorted(_ALLOWED_AGENTS), help="subscription provider")
     enq.add_argument("--mode", required=True, choices=("read-only", "workspace-write"), help="dispatch mode")
-    enq.add_argument("--track", required=True, choices=_TRACKS, help="work track")
+    enq.add_argument("--track", required=True, choices=WORKLIST_TRACKS, help="work track")
     enq.add_argument("--owned-path", action="append", default=[], help="literal repo-relative path, repeat for writers only")
     enq.add_argument("--brief-sha256", help="expected lowercase SHA-256 (default: hash the file)")
     enq.add_argument("--max-duration-s", type=int, required=True, help=f"hard timeout, {MIN_DURATION_S} to {MAX_DURATION_S} seconds")

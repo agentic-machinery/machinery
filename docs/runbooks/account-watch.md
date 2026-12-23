@@ -69,6 +69,15 @@ A local cancellation with an explicit no-child record can release a hold. A miss
 elapsed time or a peer's lack of a local process cannot prove that a provider never started.
 Removing a queued job does not cancel a running task or release an uncertain reservation.
 
+## Track shares
+
+Set positive integer weights in `account_watch.track_shares` in `pool_pace.yaml`. The shipped weights give
+history and biography equal shares. Unlisted tracks and older read-only entries get weight 1.
+Each confirmed start advances its track by the reciprocal of its weight. The next eligible track
+with the lowest share-adjusted service goes first. Ties and jobs within a track follow the coordinator's
+list order. A track that becomes eligible joins at the current service floor, so idle time creates
+no catch-up demand. An absent or empty `track_shares` mapping preserves list order across tracks.
+
 ## Limits
 
 - Warns `claude-cto` once at 48h (>=5% projected left).

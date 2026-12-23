@@ -26,6 +26,10 @@ unspent_headroom:
 # Set enabled: false to stop all automatic starts at the next timer run.
 account_watch:
   enabled: true
+  # Tracks with no explicit share receive weight 1 while eligible.
+  track_shares:
+    history: 1
+    biography: 1
 
 # Weekly subscription windows, keyed by routing pool id (subscriptions.POOL_IDS).
 #   route            the dispatch that draws on the pool: agent and account label.
