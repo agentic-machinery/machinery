@@ -343,8 +343,7 @@ action.
 The validated carrier contains the full task identity and AC snapshot, terminal
 goal, PR binding, remaining scope, current projection, ledger path, and latest
 receipt digest. `dispatch.py`, the agent ledger, and orchestrator run/inbox state
-carry this exact projection. Monitor coordination endpoints expose agent-ledger
-records unchanged.
+carry this exact projection.
 
 Rollover does not copy or fork lifecycle truth. The replacement's
 `task-identity.v1` envelope deterministically locates the same shared ledger,

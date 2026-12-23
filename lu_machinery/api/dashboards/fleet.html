@@ -42,6 +42,13 @@
     <p id="recent-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="recent-content">Loading…</div>
   </section>
+  <section class="wide stacked" id="outside">
+    <h2>Outside our servers <span class="age" id="outside-age">Loading…</span></h2>
+    <p id="outside-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="outside-content">Loading…</div>
+    <p class="muted">Not covered: sessions that a person starts by hand, in the cloud or on a notebook. They do not report here.</p>
+    <p class="muted">Cloud test sessions are listed only when they were started on the Monitor's server.</p>
+  </section>
   <section class="wide stacked" id="decisions">
     <h2>Needs a keep/close decision <span class="age" id="decisions-age">Loading…</span></h2>
     <p id="decisions-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -504,6 +511,36 @@ function renderSeats(payload) {
   return quiet ? collapsed("seats", `No seats have queued mail (${payload.seats.length} listed).`, full) : full;
 }
 
+const CLOUD_RESULT_TONE = {passed: "ok", failed: "bad", "no result": "warn"};
+const CLOUD_ROWS = 8; // one full test run
+
+function cloudResultCell(row) {
+  if (row.state === "running") return text("—");
+  const counts = Object.entries(row.counts || {}).filter(([, count]) => count > 0).map(([outcome, count]) => `${count} ${outcome}`);
+  return text([row.result, counts.join(", ")].filter(Boolean).join(" · "), CLOUD_RESULT_TONE[row.result] || "warn");
+}
+
+function renderOutside(payload) {
+  const cloud = payload?.cloud_sessions;
+  if (cloud?.availability !== "available" || !Array.isArray(cloud.sessions)) {
+    return notice("Cloud session list unavailable", "outside", "Outside our servers");
+  }
+  recoverNotice("outside", "Outside our servers");
+  const rows = cloud.sessions.map(row => [
+    text(`${row.repository} · ${row.commit} · part ${row.shard}/${row.shards}`),
+    text(row.state, {running: "ok", unknown: "warn"}[row.state]),
+    text(relative(row.started_at)),
+    cloudResultCell(row),
+  ]);
+  const headers = ["Tested commit", "State", "Started", "Result"];
+  const lost = cloud.unreadable ? `<p class="warn">Session records that cannot be read: ${escapeHtml(cloud.unreadable)}.</p>` : "";
+  const heading = "<h3>Cloud test sessions</h3>";
+  if (!rows.length) return `${heading}<p class="muted">No cloud test session is recorded on the Monitor's server.</p>${lost}`;
+  const older = rows.slice(CLOUD_ROWS);
+  return heading + table(headers, rows.slice(0, CLOUD_ROWS), true) + lost
+    + (older.length ? collapsed("outside", `${older.length} earlier cloud test sessions`, table(headers, older, true)) : "");
+}
+
 function renderChips(latest) {
   const out = [];
   if (latest.workers) {
@@ -586,6 +623,7 @@ const PANELS = [
     onTick: expireWorkerReadings,
     onError: () => { latestPrsReading = null; latestWorkerInputs = null; }},
   {id: "recent", label: "Recently finished", urls: ["/api/delegate/recent"], render: renderRecent},
+  {id: "outside", label: "Outside our servers", urls: [SEATS_URL], render: renderOutside},
   {id: "decisions", label: "Keep/close decisions", urls: ["/api/delegate/recent"], render: renderDecisions},
   {id: "comms", label: "Fleet Comms", urls: ["/api/comms/v1/metrics"], render: renderComms},
   {id: "seats", label: "Seats", urls: [SEATS_URL], render: renderSeats},

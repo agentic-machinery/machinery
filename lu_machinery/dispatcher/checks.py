@@ -1111,6 +1111,39 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
         print(f"dispatcher: REVIEW_CHECK_INCOHERENT: {detail}; admitting review only", file=sys.stderr)
 
 
+_SPENT_BUDGET_ADVICE = ("continue the work in a fresh PR that supersedes this one, on the CTO's order, or ask the CTO "
+                        "for one more round (record_cf_verdict extend-budget)")
+
+
+def check_write_review_budget(args, repository: dict, head_sha: str) -> None:
+    """Refuse a write task on a PR whose next head could get no review, before the task runs (#3171).
+
+    Evidence it cannot read does not refuse: the review dispatched after the push still decides on it.
+    """
+    from lu_machinery.orchestration.integration_sweep import SweepError
+    from lu_machinery.review.record_cf_verdict import (
+        RecordError,
+        ReviewBudgetExhausted,
+        _open_pr_number,
+        _review_github,
+        budget_check,
+    )
+
+    try:
+        github, number = repository["github"], args.pr
+        if number is None:
+            number = _open_pr_number(_review_github(github).active, args.branch)
+        if number is not None:  # a new PR starts with its full budget
+            # Local task records are pruned, so this always reads the PR's published verdicts too. The higher cap of
+            # this profile applies only to a PR whose files prove learner content.
+            budget_check(github, number, task_root=store.tasks_dir(), head=head_sha if args.branch else None,
+                         review_profile="ukrainian", next_round=True)
+    except ReviewBudgetExhausted as exc:
+        raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"write dispatch refused: {exc}; {_SPENT_BUDGET_ADVICE}") from None
+    except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:
+        print(f"dispatcher: review budget of the publish branch not checked ({str(exc)[:200]})", file=sys.stderr)
+
+
 def check_review_budget(args, repository: dict, head_sha: str) -> None:
     """Refuse a review dispatch past its PR's review round budget, recorded verdicts or not (#12098)."""
     from lu_machinery.orchestration.integration_sweep import SweepError
@@ -1122,7 +1155,7 @@ def check_review_budget(args, repository: dict, head_sha: str) -> None:
             review_profile=getattr(args, "review_profile", None), review_mode=getattr(args, "review_mode", None),
         )
     except ReviewBudgetExhausted as exc:
-        raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"review dispatch refused: {exc}") from None
+        raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"review dispatch refused: {exc}; {_SPENT_BUDGET_ADVICE}") from None
     except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:
         raise RefusalError(RefusalReason.REVIEW_BUDGET_UNAVAILABLE, f"review dispatch refused: {exc}") from None
 

@@ -579,6 +579,9 @@ signals:
       - {kind: ui_predicate, ref: "fleet.html:stateCell"}
       - {kind: ui_predicate, ref: "fleet.html:renderChips"}
       - {kind: ui_predicate, ref: "fleet.html:expireWorkerReadings"}
+      - {kind: ui_predicate, ref: "fleet.html:renderSeats"}
+      - {kind: ui_predicate, ref: "fleet.html:cloudResultCell"}
+      - {kind: ui_predicate, ref: "fleet.html:renderOutside"}
       - {kind: ui_predicate, ref: "index.html:renderBriefBlocked"}
       - {kind: ui_predicate, ref: "index.html:renderBriefDelivered"}
       - {kind: ui_predicate, ref: "index.html:renderRepoStatus"}
@@ -710,7 +713,6 @@ exempt_surfaces:
   - {kind: route, ref: /api/journal, reason: "Append-only human/project journal feed, not an alert surface."}
   - {kind: route, ref: /api/session/current, reason: "Session identity echo for active drivers."}
   - {kind: route, ref: /api/observer/presence, reason: "UI observer presence heartbeat for page refresh."}
-  - {kind: route, ref: /api/issues/map, reason: "Issue dependency map projection."}
   - {kind: route, ref: /api/issues/streams, reason: "Issue-stream membership lookup."}
   - {kind: route, ref: /api/epics/v1, reason: "Mutating remote epic lease protocol; lease health is monitored via DriverKeeper alerts."}
   - {kind: route, ref: /api/session-streams, reason: "Session-stream read projection; coordinator health is covered on /api/session-streams/v1/coordinators."}
@@ -727,7 +729,6 @@ exempt_surfaces:
   - {kind: route, ref: /api/comms, reason: "Legacy comms prefix; Fleet Comms faults are covered by FleetComms* alerts."}
   - {kind: route, ref: /api/delegate, reason: "Delegate task status prefix; worker faults are covered by telemetry and watchers."}
   - {kind: route, ref: /api/delegate/active, reason: "Active delegate listing; worker faults are covered by telemetry and watchers."}
-  - {kind: route, ref: /api/coordination, reason: "Coordination advisory status prefix."}
   - {kind: route, ref: /api/runtime, reason: "Runtime inspection prefix; subscriptions and accounts are covered explicitly."}
   - {kind: route, ref: /api/runtime/routing, reason: "Read-only routing policy projection."}
   - {kind: route, ref: "/api/runtime/acp/conversations/{conversation_id}/transcript", reason: "On-demand ACP transcript viewer."}

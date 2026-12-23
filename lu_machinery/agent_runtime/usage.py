@@ -162,21 +162,21 @@ def _counts_for_account(record_account: str | None, account: str | None) -> bool
 
 
 def _usage_dir() -> Path:
-    """Return the batch_state/api_usage/ directory, creating it if missing."""
+    """Return the batch_state/api_usage/ directory. Only the writer creates it: a read may run in a dry run."""
     # All linked worktrees share the primary checkout's runtime-state plane so
     # the Monitor API sees one fleet-wide usage stream and cross-process pilot
     # locks/idempotency checks cannot split by worktree (#5171, #6063).
-    path = state_paths.api_usage_dir(state_root())
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return state_paths.api_usage_dir(state_root())
 
 
 def _usage_file(agent: str, entrypoint: str, day: datetime | None = None) -> Path:
-    """Return the daily JSONL path for (agent, entrypoint)."""
+    """Return the daily JSONL path for (agent, entrypoint), creating its directory if missing."""
     if day is None:
         day = datetime.now(UTC)
     date_str = day.strftime("%Y-%m-%d")
-    return _usage_dir() / f"usage_{agent}-{entrypoint}_{date_str}.jsonl"
+    directory = _usage_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / f"usage_{agent}-{entrypoint}_{date_str}.jsonl"
 
 
 def write_record(record: dict[str, Any]) -> None:

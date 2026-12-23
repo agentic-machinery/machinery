@@ -48,6 +48,33 @@ process.stdout.write(render(machinery)({hosts}, null, snapshotState));
     ).stdout
 
 
+def _render_outside(payload: dict) -> str:
+    return subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync("fleet.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1];
+const render = new Function("Machinery", script.split("const runner = ")[0] + "return renderOutside;");
+process.stdout.write(render(machinery)(JSON.parse(fs.readFileSync(0, "utf8"))));
+"""],
+        cwd=machinery_path("api/dashboards"), input=json.dumps(payload), check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+
+
+def test_cloud_sessions_show_state_and_result() -> None:
+    """Defect class: a missing session list reads as no sessions, or a run without a result reads as passed."""
+    row = {"repository": "owner/repo", "commit": "a" * 9, "shard": 1, "shards": 8, "started_at": "2026-12-23T10:00:00Z",
+           "state": "finished", "result": "failed", "counts": {"passed": 5, "failed": 1}}
+    lost, running = {**row, "state": "unknown", "result": "no result", "counts": {}}, {**row, "state": "running", "result": None, "counts": {}}
+    html = _render_outside({"cloud_sessions": {"availability": "available", "sessions": [row, lost, running], "unreadable": 1}})
+    assert "owner/repo · aaaaaaaaa · part 1/8" in html and "failed · 5 passed, 1 failed" in html
+    assert '<td data-label="Result" class="warn">no result</td>' in html and "cannot be read: 1." in html
+    assert '<td data-label="State" class="ok">running</td>' in html and 'class="warn">unknown</td>' in html
+    assert "unavailable" in _render_outside({"cloud_sessions": {"availability": "unavailable", "sessions": []}})
+    assert "unavailable" in _render_outside({})
+
+
 def test_live_worker_shown_without_its_server() -> None:
     html = _render_worker_panel(
         {"host_id": "host-secondary", "freshness": "fresh", "workers_status": "reported", "workers": [{

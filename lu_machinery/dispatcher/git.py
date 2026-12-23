@@ -605,13 +605,15 @@ def _worktree_config_enabled(repo: Path) -> bool:
 
 def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_checkout=False, sparse_include=(),
                     exact=False, registration: dict | None = None, creator_actor: str | None = None,
-                    on_reserved=None, deploy_agents: bool = False) -> None:
+                    on_reserved=None, deploy_agents: bool = False, preview: bool = False,
+                    branch_goes: bool = False) -> None:
     """Create a task worktree; ``registration`` (see register_worktree) also keeps its registry entry true.
 
     ``deploy_agents`` (write tasks) applies the checkout's agent deployment (``deploy_agent_extensions``) under
     the per-worktree lock, so an attachment waits for it without blocking other worktrees. A deployment that
     refuses raises, so the task never launches; the tree it leaves stays attributed like any other failed
-    creation's.
+    creation's. ``preview`` (a dry run) only refuses a taken path or branch, and creates nothing;
+    ``branch_goes`` says the start first removes that branch with an earlier run's tree.
 
     The entry is written before the tree exists and confirmed after, all under the per-worktree lock that
     settlement removes (and archives) under, so a later dispatch to the same path cannot interleave.
@@ -621,6 +623,16 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
     attribution. A failure removes the reservation only while it is still empty; attribution must survive
     until the tree is verifiably gone.
     """
+    if preview:
+        if os.path.lexists(path):
+            raise ValueError(f"worktree path already exists: {path}")
+        with suppress(subprocess.SubprocessError):  # a repository that cannot be listed fails on its own in the start
+            if f"worktree {path}" in _git(repo, "worktree", "list", "--porcelain", isolate=True).splitlines():
+                raise ValueError(f"worktree path is missing but still registered in Git: {path}")
+            if not branch_goes and f"refs/heads/{branch}" in _git(
+                    repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}", isolate=True).splitlines():
+                raise ValueError(f"branch already exists: {branch}")
+        return
     excluded = sparse_excludes(sparse_include)
     # A published start is checked out as that exact object, not a shared replacement.
     no_replace = ("--no-replace-objects",) if exact else ()
@@ -1795,7 +1807,8 @@ def _tree_changes(tree: Path) -> tuple[list[str], list[str]]:
         ["git", "-C", str(tree), *_REVEALING, "status", "--porcelain", "-z", "--untracked-files=all",
          "--ignore-submodules=none"],
         capture_output=True, check=True, timeout=30,
-        env={**sanitized_git_env(strip_config_injection=True), "GIT_TERMINAL_PROMPT": "0"},
+        # A dry run reads the tree too, so status never saves the index it refreshed.
+        env={**sanitized_git_env(strip_config_injection=True), "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
     ).stdout)
     if _hidden_tracked_changes(tree):
         changed.append("hidden tracked changes")
@@ -2347,7 +2360,7 @@ def _code_load_failure(error: str | None) -> bool:
 
 
 def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False, *,
-                    verified_merged_head: str | None = None) -> dict:
+                    verified_merged_head: str | None = None, preview: bool = False) -> dict:
     """Remove the task's own worktree when nothing in it can be lost; otherwise record why it stays.
 
     Runs from outside the worktree after the provider has exited. Uncommitted tracked changes keep the
@@ -2364,12 +2377,14 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
     a new salvage/<task-id> branch on that remote instead (_salvage), after borrowed() and the worktree
     claims admit it, and is removed only while its HEAD and content still equal what that branch holds;
     a failed or unproven salvage keeps it, and so does every hold _salvage_hold finds.
+
+    With preview (a dry run) it only returns what it would decide, without salvage: nothing is written or removed.
     """
     registry_note: list[str] = []  # what archiving the repository's registry entry did, once the tree is removed
     seen_head: list[str] = []  # the tree's HEAD once read: a retained tree's entry then records it (_refresh_at_settlement)
 
     def disposition(state: str, reason: str, detail: str | None = None) -> dict[str, str]:
-        if (state == "retained" and seen_head and reason != "borrowed_worktree" and not registry_note
+        if (state == "retained" and not preview and seen_head and reason != "borrowed_worktree" and not registry_note
                 and (note := _refresh_at_settlement(record, Path(record["worktree_path"]), seen_head[0])) is not None):
             registry_note.append(note)
         outcome: dict[str, str] = {
@@ -2423,6 +2438,15 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
 
     from lu_machinery.orchestration import worktree_claims
 
+    def branch_stays() -> bool:
+        """The task branch goes when its tip is published, reachable from another ref, or a read-only task's
+        own unchanged start (the task authored no commits of its own)."""
+        unchanged_read_only = record["mode"] == "read-only" and not committed
+        # ``--all`` counts every worktree's HEAD, and in a preview this tree still stands.
+        standing = ("--single-worktree",) if preview else ()
+        return bool(not published and not unchanged_read_only and _git(
+            repo, "rev-list", "-n1", *standing, head, "--not", f"--exclude=refs/heads/{branch}", "--all", isolate=True))
+
     salvaged = None
     if changed or unpublished:
         # Claims are checked before the salvage push, and again under the lock before removal.
@@ -2466,7 +2490,7 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
         tree, repo_root=repo, reason="dispatch settlement", owner_task_id=record["task_id"],
         releasable=_not_borrowed,
         force=bool(untracked or changed or salvage), dirty_probe=changed_since_inventory, tasks_dir=tasks_dir(),
-        task_record=record, preserve_files=untracked or None, after_removed=_on_removed,
+        task_record=record, preserve_files=untracked or None, after_removed=_on_removed, check_only=preview,
     )
     if removal.action == "skipped":
         if removal.reason == "borrowed_by_live_task":
@@ -2477,15 +2501,10 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
             return disposition("retained", CODE_UNAVAILABLE, removal.error)
         return disposition("error", "worktree_remove_failed", removal.error or removal.reason)
     try:
-        # The task branch goes when its tip is published, reachable from another ref, or a
-        # read-only task's own unchanged start (the task authored no commits of its own).
-        unchanged_read_only = record["mode"] == "read-only" and not committed
-        if not published and not unchanged_read_only and _git(
-            repo, "rev-list", "-n1", head, "--not", f"--exclude=refs/heads/{branch}", "--all",
-            isolate=True,
-        ):
+        if branch_stays():
             return disposition("removed", "branch_kept_unmerged")
-        _git(repo, "update-ref", "-d", f"refs/heads/{branch}", head, isolate=True)
+        if not preview:
+            _git(repo, "update-ref", "-d", f"refs/heads/{branch}", head, isolate=True)
     except (OSError, subprocess.SubprocessError):
         return disposition("removed", "branch_delete_failed", salvage_detail)
     return disposition("removed", "salvaged", salvage_detail) if salvaged else disposition("removed", "clean")

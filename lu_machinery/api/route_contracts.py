@@ -175,9 +175,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/session-streams",
         "prefix",
         "http",
-        "Read-only session-stream health, status and digest surfaces.",
+        "Read-only session-stream status and digest surfaces.",
         "SessionStreamStore.",
-        "Health is generated per request; store schema versions are read from the configured database.",
+        "No route cache; every request reads the configured database.",
         ("agents", "Monitor", "session-stream consumers"),
         "Complements the remote /api/epics/v1 lifecycle projection; it never exposes filesystem paths.",
         "medium if callers treat local inventory as remote lease authority",
@@ -308,8 +308,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/fleet/seats",
         "exact",
         "http",
-        "Configured Fleet Comms seats with queued delivery counts and last activity.",
-        "Driver and external recipient registries, SQLite Fleet Comms deliveries, and live session-stream leases.",
+        "Configured Fleet Comms seats with queued delivery counts and last activity, and the cloud test sessions of this server.",
+        "Driver and external recipient registries, SQLite Fleet Comms deliveries, live session-stream leases, and the "
+        "records cloud_test_run keeps in the scratch root.",
         "Per-request read-only snapshot. Snapshot headers report unavailable sources.",
         ("fleet.html", "comms.html", "operators", "agents"),
         "Seat ids also filter the Fleet delivery projection.",
@@ -410,18 +411,6 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         ("fleet.html", "agents"),
         "Complements /api/orient.delegate.",
         "low",
-        "keep",
-    ),
-    RouteContract(
-        "/api/coordination",
-        "prefix",
-        "http",
-        "Parallel-agent coordination ledger task detail.",
-        f"orchestration/agent-ledger/tasks/*.json written by {_rel('orchestration', 'agent_ledger.py')}.",
-        "No route cache; live filesystem reads from the local coordination ledger.",
-        ("agents", "orchestrator", "future dashboards"),
-        "Complements /api/delegate process state with explicit task ownership and review metadata.",
-        "low while JSON ledger is healthy; invalid task files surface as errors instead of silent stale state",
         "keep",
     ),
     RouteContract(
@@ -546,9 +535,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/runtime",
         "prefix",
         "http",
-        "Agent runtime inventory, usage, ACPX shadow evidence, ACP conversation observability, default-model quota headroom, recent calls, auth mode, and cached transport health.",
-        "Runtime config, usage JSONL, the fleet-comms ACP SQLite store, sanitized probe receipt, environment presence booleans, and OAuth credential presence.",
-        "Logins uses one request-triggered background snapshot, a 600-second refresh interval and a 900-second display bound allowing probe and page timing. The ACP conversation list is served stale-while-revalidate (state_helpers.swr_route): the last value at once with its true age in X-Snapshot-Age-S, per limit, refreshed after 15 s. Other routes read live files/env/SQLite. ACPX is aggregate evidence only and never launches a probe; ACP transcripts use the exact transcript contract (loopback-only, no-store, secrets-and-paths redaction only); transport health carries receipt expiry; auth reports booleans/source names only.",
+        "Agent runtime inventory, usage, ACPX shadow evidence, ACP conversation observability, default-model quota headroom, recent calls and cached transport health.",
+        "Runtime config, usage JSONL, the fleet-comms ACP SQLite store, and the sanitized probe receipt.",
+        "Logins uses one request-triggered background snapshot, a 600-second refresh interval and a 900-second display bound allowing probe and page timing. The ACP conversation list is served stale-while-revalidate (state_helpers.swr_route): the last value at once with its true age in X-Snapshot-Age-S, per limit, refreshed after 15 s. Other routes read live files/env/SQLite. ACPX is aggregate evidence only and never launches a probe; ACP transcripts use the exact transcript contract (loopback-only, no-store, secrets-and-paths redaction only); transport health carries receipt expiry.",
         ("index.html", "subscriptions.html", "fleet.html", "agents"),
         "Usage complements /api/state/routing-budget and cost endpoints.",
         "medium; transcript bodies are restricted to the local conversation reader with secrets-and-paths redaction only",
@@ -592,18 +581,6 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="state-pace.v1",
     ),
     RouteContract(
-        "/api/issues/map",
-        "exact",
-        "http",
-        "Open issue map grouped by category.",
-        "gh issue list output.",
-        "The map is served stale-while-revalidate (state_helpers.swr_route): the last value at once with its true age in X-Snapshot-Age-S, per limit, with one gh issue list per 120 s refresh; /api/orient collects its issues section cache-first in a detached worker.",
-        ("agents", "issue hygiene"),
-        "Overlaps /api/orient.issues.",
-        "medium if GitHub is slow or unavailable",
-        "keep best-effort",
-    ),
-    RouteContract(
         "/api/issues/streams",
         "exact",
         "http",
@@ -611,7 +588,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "batch_state/issue_stream_audit.json auditor cache plus a runtime-only refresh state sidecar; ?fresh=true schedules one detached worker and needs a caller the shared local guard accepts.",
         "Cache TTL 3600s with a 7-day stale fallback; every response reports privacy-safe scheduled/running/terminal refresh state.",
         ("agents", "issue hygiene", "orchestrators"),
-        "Complements /api/issues/map (label categories) with stream-epic membership.",
+        "Stream-epic membership of every open issue.",
         "low — nonblocking single-flight refresh records allowlisted failure state without raw errors",
         "keep best-effort",
     ),
@@ -1141,7 +1118,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "/fleet",
         "Fleet: agents at work first (plain-English role, project, model, account, running time, optional open-PR title "
         "and status, and server reporting distinguishing observer-only, fresh, and missing Infra reports), then "
-        "recently finished dispatches; folded keep/close decisions, Fleet Comms counters, seats, a link to "
+        "recently finished dispatches and the cloud sessions our tools started; folded keep/close decisions, Fleet Comms counters, seats, a link to "
         "/model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only reader "
         "for ACP discussions with best-effort secrets-and-paths redaction.",
         "GET /api/fleet/workers/v1, /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "

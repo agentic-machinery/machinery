@@ -51,7 +51,8 @@ def dispatch(tmp_path, monkeypatch, hermetic_monitor):
                          "--prompt", "Review this change", *flags]) == expected
         if expected:
             start.assert_not_called()
-            git.create_worktree.assert_not_called()
+            # A dry run may have asked for the preview, which creates nothing.
+            assert [call for call in git.create_worktree.call_args_list if not call.kwargs.get("preview")] == []
             new = [record for record in store.list_tasks() if record["task_id"] not in before]
             assert store.read("review", missing_ok=True) is None
             if refusal is None or "--dry-run" in flags:
@@ -335,7 +336,7 @@ def test_reviewer_excludes_every_branch_author_family(dispatch, monkeypatch, tmp
         flags = ("--branch", "review/target", *flags)
     monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="public", github="example/public")))
     monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head)
-    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "claude/branch", head))
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "planned", "claude/branch", head))
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
     review = ("--mode", "read-only", *flags)
     dispatch(*review, agent=reviewer[0], model=reviewer[1], expected=2, refusal="review_setup_refusal")
@@ -961,7 +962,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
 
     monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="public", github="example/public")))
     monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head)
-    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "claude/review", head))
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "planned", "claude/review", head))
     real_admit = review_attempt.admit
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
     monkeypatch.setattr(review_attempt, "admit", lambda *a: {})
