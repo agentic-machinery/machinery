@@ -1036,7 +1036,8 @@ def test_writer_scope_is_preserved_in_order_and_partial_row_cannot_become_legacy
 
 
 @pytest.mark.parametrize("change", [
-    {"mode": "write"}, {"track": "a1"}, {"agent": "grok"}, {"codex_account": "b-sub"}, {"provider": "api"},
+    {"mode": "write"}, {"track": "a1"}, {"track": ["machinery"]}, {"agent": "grok"},
+    {"codex_account": "b-sub"}, {"provider": "api"},
     {"agent": "claude"}, {"model": "bad-model"}, {"issue_ref": "card.md"}, {"job_kind": "unknown"},
     {"job_kind": "fact_gathering"}, {"job_kind": []}, {"brief_sha256": "0" * 64},
     *({"owned_paths": paths} for paths in ([], "a", [None], [""], ["a", "a"], ["/root"], ["../x"], ["a/../b"],

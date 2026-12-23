@@ -197,7 +197,8 @@ def _work_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
     from lu_machinery.dispatcher.checks import check_worklist_job
 
     mode, kind, paths = raw.get("mode"), raw.get("job_kind"), raw.get("owned_paths")
-    if not isinstance(mode, str) or raw.get("track") not in WORKLIST_TRACKS:
+    track = raw.get("track")
+    if not isinstance(mode, str) or not isinstance(track, str) or track not in WORKLIST_TRACKS:
         raise AccountWatchError("invalid_mode_or_track")
     if not isinstance(paths, list):
         raise AccountWatchError("invalid_owned_paths")
@@ -205,7 +206,7 @@ def _work_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
         check_worklist_job(raw["agent"], raw["model"], mode, kind, paths)
     except ValueError as exc:
         raise AccountWatchError(str(exc)) from exc
-    return {"mode": mode, "track": raw["track"], "job_kind": kind, "owned_paths": list(paths)}
+    return {"mode": mode, "track": track, "job_kind": kind, "owned_paths": list(paths)}
 
 
 def validate_queue_item(raw: Mapping[str, Any], *, check_brief: bool = True, legacy: bool = False) -> dict[str, Any]:
@@ -711,7 +712,7 @@ def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> It
     tracks: dict[str, deque[tuple[int, dict]]] = {}
     for position, row in enumerate(queue):
         track = row.get("track")
-        key = track if track in WORKLIST_TRACKS else ""
+        key = track if isinstance(track, str) and track in WORKLIST_TRACKS else ""
         tracks.setdefault(key, deque()).append((position, row))
     while tracks:
         # A track returning to eligibility starts at the current floor. Its
