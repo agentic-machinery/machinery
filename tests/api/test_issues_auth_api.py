@@ -2,7 +2,6 @@
 
 Covers:
     /api/issues/map       Codex-6 — grouped open issues + supersede hints
-    /api/runtime/auth     Codex-7 — per-agent auth-mode snapshot
 """
 
 from __future__ import annotations
@@ -115,101 +114,6 @@ def test_issues_map_handles_invalid_json(monkeypatch):
     body = client.get("/api/issues/map").json()
     assert body["count"] == 0
     assert "invalid gh json" in body["error"]
-
-
-# ---------------------------------------------------------------------
-# /api/runtime/auth
-# ---------------------------------------------------------------------
-
-
-def test_runtime_auth_reports_subscription_mode(monkeypatch, tmp_path):
-    """GEMINI_AUTH_MODE=subscription → auth_mode: subscription + no keys exposed."""
-    monkeypatch.setenv("GEMINI_AUTH_MODE", "subscription")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("CODEX_API_KEY", raising=False)
-    # Redirect ``~/.gemini`` so oauth_creds lookup is deterministic.
-    fake_home = tmp_path / "home"
-    (fake_home / ".gemini").mkdir(parents=True)
-    (fake_home / ".gemini" / "oauth_creds.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda _: fake_home))
-
-    body = client.get("/api/runtime/auth").json()
-    assert body["gemini"]["auth_mode"] == "subscription"
-    assert body["gemini"]["auth_mode_raw_valid"] is True
-    assert body["gemini"]["auth_mode_raw_length"] == len("subscription")
-    assert body["gemini"]["api_key_present"] is False
-    assert body["gemini"]["google_key_present"] is False
-    assert body["gemini"]["google_oauth_cred"] is True
-    assert body["claude"]["api_key_present"] is False
-    assert body["codex"]["api_key_present"] is False
-
-
-def test_runtime_auth_reports_api_key_presence(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMINI_AUTH_MODE", "api")
-    monkeypatch.setenv("GEMINI_API_KEY", "secret")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-secret")
-    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
-
-    fake_home = tmp_path / "no-home"
-    fake_home.mkdir()
-    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda _: fake_home))
-
-    body = client.get("/api/runtime/auth").json()
-    assert body["gemini"]["auth_mode"] == "api"
-    assert body["gemini"]["api_key_present"] is True
-    assert body["gemini"]["google_oauth_cred"] is False
-    assert body["claude"]["source"] == "ANTHROPIC_API_KEY"
-    assert body["codex"]["source"] == "OPENAI_API_KEY"
-    # Keys themselves MUST NOT appear in the response.
-    assert "secret" not in body["gemini"].get("api_key_value", "")
-    assert all(
-        "secret" not in str(v)
-        for v in (body["gemini"], body["claude"], body["codex"])
-    )
-
-
-def test_runtime_auth_invalid_mode_uses_default_resolution(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMINI_AUTH_MODE", "bogus-value")
-    fake_home = tmp_path
-    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda _: fake_home))
-
-    body = client.get("/api/runtime/auth").json()
-    # Always-subscription policy (2026-04-23, post-#1416): any mode other
-    # than an explicit ``api`` resolves to subscription, including invalid
-    # values. See ``resolve_gemini_auth_mode`` + commit 4f0fae3c0b.
-    assert body["gemini"]["auth_mode"] == "subscription"
-    # Raw is NOT echoed — just flagged as invalid with a length.
-    assert body["gemini"]["auth_mode_raw_valid"] is False
-    assert body["gemini"]["auth_mode_raw_length"] == len("bogus-value")
-
-
-def test_runtime_auth_never_echoes_raw_env_value(monkeypatch, tmp_path):
-    """Regression for Codex BLOCKER on #1312 pre-merge: if a secret
-    is accidentally pasted into GEMINI_AUTH_MODE (typo in a shell
-    profile, for example), it must NEVER appear in the response.
-
-    The fixture value below is a high-entropy marker string, NOT a
-    real key — it exists only so we can assert its absence in the
-    response text. Kept alphanumeric and without the common
-    ``sk-``/``api-`` prefixes so secret scanners don't flag it.
-    """
-    high_entropy_marker = "MARKERzzz9h7k3Q2xN5pW8vR4tY6uIaSdFgHjKlMn"
-    monkeypatch.setenv("GEMINI_AUTH_MODE", high_entropy_marker)
-    fake_home = tmp_path
-    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda _: fake_home))
-
-    resp = client.get("/api/runtime/auth")
-    assert resp.status_code == 200
-    assert high_entropy_marker not in resp.text, (
-        "runtime/auth must never echo the raw GEMINI_AUTH_MODE value"
-    )
-    body = resp.json()
-    # The invalid flag + length still give operators enough to debug.
-    assert body["gemini"]["auth_mode_raw_valid"] is False
-    assert body["gemini"]["auth_mode_raw_length"] == len(high_entropy_marker)
 
 
 # ---------------------------------------------------------------------

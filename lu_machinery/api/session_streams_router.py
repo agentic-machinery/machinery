@@ -49,7 +49,6 @@ from .git_hygiene_router import confirmed_public_by_key, registry_public, stored
 from .journal_router import stored_owner_waits
 from .monitor_context import MonitorContext, get_ctx
 from .opsec_scan import scan_text
-from .repository_authority import build_repository_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
 
 router = APIRouter(tags=["session-streams"])
@@ -647,46 +646,6 @@ def _public_status(status: dict[str, Any]) -> dict[str, Any]:
 def _public_entry(entry: Any) -> dict[str, Any]:
     """The epics API's safe entry projection, without the writer's session id."""
     return {**_safe_entry(entry_as_dict(entry)), "session_id": "[redacted]"}
-
-
-def _store_health(ctx: MonitorContext) -> dict[str, Any]:
-    """Return store reachability and migration versions without its path."""
-    connection = None
-    try:
-        if (
-            ctx.stores.session_streams_database is None
-            or ctx.roots.session_streams_db_path is None
-            or not ctx.roots.session_streams_db_path.is_file()
-        ):
-            return {"reachable": False, "schema_versions": []}
-        connection = ctx.stores.session_streams_database.connect(read_only=True)
-        versions = [
-            int(row[0])
-            for row in connection.execute(
-                "SELECT version FROM schema_migrations ORDER BY version"
-            ).fetchall()
-        ]
-        return {"reachable": True, "schema_versions": versions}
-    except Exception:
-        # The probe failed, so reachability is unknown, not disproven.
-        return {"reachable": None, "schema_versions": []}
-    finally:
-        if connection is not None:
-            connection.close()
-
-
-@router.get("/v1/health")
-def session_streams_health(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
-    """Liveness for the session-streams monitor surface (no cutover)."""
-    root = ctx.roots.live_repo_root
-    store = _store_health(ctx)
-    return {
-        # A store probe that failed leaves health unknown rather than healthy.
-        "ok": None if store["reachable"] is None else True,
-        "repo": build_repository_identity(root),
-        "store": store,
-        "cutover": "operator-gated",
-    }
 
 
 @router.get("/v1/status/{stream_id:path}")

@@ -21,7 +21,6 @@ return deterministic empty availability states, not a write or bootstrap attempt
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/session-streams/v1/health` | DB reachability / repo identity |
 | GET | `/api/session-streams/v1/status/{stream_id}` | Lease/handoff diagnosis (`epic:N`) |
 | GET | `/api/session-streams/v1/digest/{stream_id}?limit=20` | Pinned + recent entries |
 

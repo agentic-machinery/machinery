@@ -300,21 +300,6 @@ def test_a_running_codex_turn_shows_its_rollout_context(monkeypatch, tmp_path):
     assert coordinators._context_for_turn(ctx, {**projected, "status": "done"}, now) is None
 
 
-def test_session_streams_health() -> None:
-    client = _client()
-    h = client.get("/api/session-streams/v1/health")
-    assert h.status_code == 200
-    body = h.json()
-    assert body["ok"] is True
-    assert "repo_root" not in body
-    assert "db_path" not in body
-    assert set(body["repo"]) == {"role", "sha"}
-    assert body["repo"]["role"] in {"live", "release"}
-    assert set(body["store"]) == {"reachable", "schema_versions"}
-
-    assert client.get("/api/session-streams/v1/dual-write-status").status_code == 404
-
-
 def test_session_stream_status_and_digest_for_harness() -> None:
     client = _client()
     s = client.get("/api/session-streams/v1/status/epic:4707")
@@ -385,14 +370,10 @@ def test_session_streams_repo_root_uses_live_primary_under_release(
 
     ctx = production_context()
     client = _client(ctx)
-    resp = client.get("/api/session-streams/v1/health")
-    assert resp.status_code == 200
-    health = resp.json()
-    assert "repo_root" not in health
-    assert "db_path" not in health
-    assert health["repo"] == {"role": "live", "sha": None}
-    assert health["store"]["reachable"] is True
-    assert health["store"]["schema_versions"]
+    # The live store is read: it exists and is empty, so only the stream is missing.
+    resp = client.get("/api/session-streams/v1/status/epic:4707")
+    assert "session-stream database is unavailable" not in resp.text
+    assert resp.status_code == 404, resp.text
 
 
 def test_session_streams_missing_db_returns_404(tmp_path: Path) -> None:

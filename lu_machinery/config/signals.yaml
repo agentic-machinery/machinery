@@ -726,7 +726,6 @@ exempt_surfaces:
   - {kind: route, ref: /api/comms, reason: "Legacy comms prefix; Fleet Comms faults are covered by FleetComms* alerts."}
   - {kind: route, ref: /api/delegate, reason: "Delegate task status prefix; worker faults are covered by telemetry and watchers."}
   - {kind: route, ref: /api/delegate/active, reason: "Active delegate listing; worker faults are covered by telemetry and watchers."}
-  - {kind: route, ref: /api/coordination, reason: "Coordination advisory status prefix."}
   - {kind: route, ref: /api/runtime, reason: "Runtime inspection prefix; subscriptions and accounts are covered explicitly."}
   - {kind: route, ref: /api/runtime/routing, reason: "Read-only routing policy projection."}
   - {kind: route, ref: "/api/runtime/acp/conversations/{conversation_id}/transcript", reason: "On-demand ACP transcript viewer."}

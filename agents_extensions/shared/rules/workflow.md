@@ -539,7 +539,7 @@ the parameters and `/docs` is the interactive explorer. The primary routes:
 | Which worktrees exist and which branches are they on? | `GET /api/worktrees` |
 | Subscription usage, pace and limits | `GET /api/runtime/subscriptions`, `GET /api/state/pace/v1`, `GET /api/ai-accounts/v1` |
 | Routing budget and recent routing decisions | `GET /api/state/routing-budget`, `GET /api/runtime/routing` |
-| Account sign-ins; per-agent auth mode | `GET /api/runtime/logins`, `GET /api/runtime/auth` |
+| Account sign-ins | `GET /api/runtime/logins` |
 | Disk per server; server load and memory | `GET /api/ops/v1/disk`, `GET /api/telemetry/v1/servers` |
 | Test-slot queue; alerts firing now | `GET /api/ops/v1/test-slots`, `GET /api/ops/v1/alerts` |
 | One task's timeline; failing tests of a CI attempt | `GET /api/telemetry/v1/trace/{task_id}`, `GET /api/telemetry/v1/tests?repo=<repo>&run_id=<run_id>&run_attempt=<n>` |
