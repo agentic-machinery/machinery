@@ -279,7 +279,8 @@ def test_result_of_an_earlier_run_in_the_same_session_is_not_used(monkeypatch: p
     """Defect class: a session used again hands out its earlier, passing result for the new commit."""
     monkeypatch.setattr(run, "POLL_S", 0)
     old = _log({**RESULT, "exit": 0}).replace(RUN, "run-old")
-    pages = iter([{"s": old}, {"s": old + "\n" + _log(RESULT)}])
+    echoed = f"\n[2026-01-01T00:00:00Z] assistant: {RUN} is done"  # the model may repeat the ID
+    pages = iter([{"s": old}, {"s": old + "\n" + _log(RESULT) + echoed}])
     assert run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: next(pages)) == {"s": RESULT}
 
 
@@ -345,7 +346,7 @@ def test_parallel_runs_and_other_logins_take_different_sessions(monkeypatch: pyt
 
 
 @pytest.mark.parametrize(("answer", "code", "sent"), [
-    ('{"ok":true}', 0, True), ('{"ok":false,"error":"archived"}', 1, False), ("", 1, False)])
+    ('{"ok": true}', 0, True), ('{"ok":false,"error":"archived"}', 1, False), ("", 1, False), ("no JSON", 0, False)])
 def test_follow_up_is_sent_to_the_named_session_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, code: int, sent: bool,
 ) -> None:

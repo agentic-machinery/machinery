@@ -159,7 +159,7 @@ def continue_session(prompt: str, session: str) -> bool:
         ["claude", "-p", "--cloud", session, "--output-format", "json"],
         input=prompt, env=cli_environment(os.environ) | NO_UPLOAD, capture_output=True, text=True, timeout=START_TIMEOUT_S, check=False,
     )
-    return done.returncode == 0 and json_depth.loads(done.stdout, max_depth=JSON_DEPTH).get("ok") is True
+    return done.returncode == 0 and '"ok":true' in "".join(done.stdout.split())
 
 
 def take_slots(repository: str, count: int) -> list[IO[str]]:
@@ -259,10 +259,10 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> d
         try:
             logs = read(waiting)
         except (subprocess.TimeoutExpired, ValueError, RecursionError) as exc:
-            print(f"reading the logs failed ({type(exc).__name__}))", file=sys.stderr)
+            print(f"reading the logs failed ({type(exc).__name__})", file=sys.stderr)
             logs = {}
         for session in waiting:
-            log = logs.get(session, "").rpartition(run_id)[2] if run_id in logs.get(session, "") else ""  # not an earlier run
+            log = logs.get(session, "").partition(run_id)[2]  # from this run's prompt on; nothing of an earlier run
             for number, total, text in PART.findall(log):
                 parts[session][int(number)] = text
                 totals[session] = int(total)
