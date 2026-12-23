@@ -142,5 +142,5 @@ When you may land a PR yourself is in [SKILL.md](../SKILL.md#delivery-and-done).
 before the next large dispatch.
 
 **After a suspected secret leak**, follow `docs/runbooks/secret-scanning.md` from the product checkout, with
-`--repo <checkout>` before `tree`, then `history`. Tell the operator privately that a report needs inspection and where it is, with counts only. Never rotate,
+`--repo <checkout>` before `tree`, then `history`. Read a report only through `show-keys` and `count`. Tell the operator privately that a report needs inspection and where it is, with counts only. Never rotate,
 revoke or rewrite history yourself.

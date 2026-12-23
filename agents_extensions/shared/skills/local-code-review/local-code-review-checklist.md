@@ -56,7 +56,8 @@ onwards follows [delta rounds](../review-loop/references/brief.md#delta-rounds-r
   or `--package`, or fetch a tool.
 - Credential, identity, transport or hook changes: confirm that the author ran
   `scripts/audit/secret_scan_local.py tree` (product checkout, offline) or run it. Its runbook,
-  `docs/runbooks/secret-scanning.md`, says how to read the report; quote only totals and per-detector counts.
+  `docs/runbooks/secret-scanning.md`, covers the rest. Read the report
+  only through `show-keys` and `count`, and quote only totals and per-detector counts.
 - The author reads the trusted charter, `git show <base>:agents_extensions/shared/rules/design-charter.md`, and
   runs the installed reliability checklist on the exact diff. The brief carries the proof for each triggered
   check. A failed check or unreadable checklist goes to the CTO.

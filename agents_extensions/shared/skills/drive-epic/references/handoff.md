@@ -46,6 +46,8 @@ needs an operator reference in its reason. Cite item IDs in reports.
      --idempotency-key "handoff-<epic>-<date>"
    ```
 
+Residual and next work goes on GitHub issues (rules core P4 says who files them).
+
 ## Fleet-comms state
 
 Rules core (Unconditional invariants) sets the authority of Fleet Comms, the lease and its remote recovery. Diagnose with
