@@ -42,7 +42,7 @@ SCRIPTS = {
     "prefix assignment": "A=1; A=2 true; p a $A; A=3 p b $A",
     "field separator": "A=abc; IFS=b; p a $A; p b \"$A\"",
     "field separator for read": "A=ab; while IFS=b read -r x; do p a $A; done <<< 1",
-    "append and array": "A=1; A+=2; p a $A; B=(x y); p b $B; B[0]=z; p c $B",
+    "append and array": "A=1; A+=2; p a $A; B=(x y); p b $B; B[0]=z; p c $B; C=1; export C+=2; p d $C",
     "here-document": "A=1; cat <<X\n$(p a $A)\nX\n",
     "home": "p a ~/x \"~/x\" ~",
     "redirections": "A=1; p a >/dev/null; p b $A 2>&1 </dev/null z",
@@ -60,6 +60,12 @@ SCRIPTS = {
     "descriptor variable": "A=1; exec {A}>/dev/null; p a $A; B=1; { :; } {B}>/dev/null; p b $B",
     "coprocess": "N_PID=1; coproc N { :; }; p a $N_PID",
     "select": "PS3=; select A in x y; do p a z $A; break; done <<< 9; p b $REPLY",
+    # Review of the second version.
+    "computed option": 'A=1; printf "${MODE:--v}" A 2; p a $A',
+    "closed descriptor": "A=1; exec 2>&-; { A=2; } >&2 || :; p a $A",
+    "sourced field separator": ". /dev/stdin <<< 'IFS=:'; A=x:y; p a $A",
+    "sourced attribute": '. /dev/stdin <<< "declare -i A"; A=2+3; p a "$A"',
+    "indirect default": "N=A; : ${!N:=2}; p a $A",
     # Text that runs later, or under another rule.
     "eval by another spelling": "A=1; for i in 1 2; do p a $A; \\eval A=2; done; B=1; E=eval; f() { $E B=2; }; f; p b $B",
     "eval in a function": "f() { 'eval' \"$1\"; }; A=1; f A=2; p a $A",
@@ -140,9 +146,25 @@ def test_values_the_shell_must_hold_are_reported():
 
 
 def test_common_script_headers_leave_later_values_known():
-    """Defect class: a cleanup trap, a sourced file or a ``.`` operand makes every program of a script unknown."""
-    for header in ("trap 'rm -rf \"$D\"' EXIT INT TERM", "source .venv/bin/activate", 'eval "$(ssh-agent)"', "set -euo pipefail", '"$(git x)/tool" --repo .'):
+    """Defect class: a cleanup trap, a ``read`` loop or a ``.`` operand makes every program of a script unknown."""
+    loop = "while IFS= read -r -d '' x; do :; done < f"
+    for header in ("trap 'rm -rf \"$D\"; exit $?' EXIT INT TERM", "set -euo pipefail", loop, '"$(git x)/tool" --repo .', "printf '%s' \"$X\"", "wait $!", "cd / && cd usr", "unset B"):
         assert _texts(f"{header}; A=1; export A; p $A")[-1] == ["p", "1"], header
+
+
+def test_a_builtin_in_any_other_form_makes_every_variable_unknown():
+    """Defect class: a form nobody thought of is trusted, so an old value or directory is reported as known."""
+    for form in (
+        "source .venv/bin/activate", 'eval "$(ssh-agent)"', 'printf "${M:--v}" B x', 'printf -v "$N" x', 'N=B; read "$N"', "read -Z B", "set -k", "set $X", "shopt -s nullglob",
+        "wait -p B 1", "mapfile -C f B", "command -h cd /", "command -p cd /", "builtin export B=1", "enable -n cd", "alias b=c", "compgen -V B -W x", "N=B; : ${!N:=2}", 'export "B$N=1"', 'trap "$X"',
+    ):
+        found = bash_ast.commands(f"A=1; {form}; A=1; p $A", cwd="/", inherited={}, environment=())[-1]
+        assert (found.words[1].text, found.cwd) == (None, None), form
+
+
+def test_a_command_in_a_declaration_is_reported_once():
+    """Defect class: the caller judges or rewrites one command twice."""
+    assert _texts("export A=$(a) B=x") == [["a"]]
 
 
 def test_words_after_a_substitution_belong_to_the_command_around_it():
@@ -170,14 +192,14 @@ def test_directory_is_the_one_bash_changes_to(tmp_path: Path):
     (root / "link").symlink_to("a/b")
     steps = ("cd link", "cd link; cd ..", "cd -P link; cd ..", "pushd -n a", "pushd a", "cd a; cd -", "C=cd; f() { $C a; }; f", "eval cd a", "trap 'cd a' USR1; kill -USR1 $$; :", "cd a | :", "cd -- a", "read CDPATH <<< $PWD/a; cd b",
         "mkdir -p b; CDPATH=$PWD/a cd b", "case x in x) cd a;& y) :;; esac", "shopt -s lastpipe; : | cd a", "cd a -- || :", "E=; C=echo; [ -d a ] && C=cd; $E $C a",
-        "command $(echo) cd a", "cd() { :; }; cd a", "cd a >/missing/x || :", "eval -- cd a", "command -pv cd a", "mapfile -c 1 -C 'cd a #' <<< x")
+        "command $(echo) cd a", "cd() { :; }; cd a", "command -h cd a || :", "cd a/missing/.. || :", "exec 2>&-; cd a >&2 || :", "mkdir -m 0 closed; cd closed || :; rmdir $OLDPWD/closed closed", "cd a >/missing/x || :", "eval -- cd a", "command -pv cd a", "mapfile -c 1 -C 'cd a #' <<< x")
     known = 0
     for step in steps:
         done = subprocess.run(["bash", "-c", f"{{ {step}; }} >/dev/null; pwd -P"], cwd=root, check=True, capture_output=True, text=True, timeout=20)
         reported = bash_ast.commands(f"{step}; p", cwd=str(root), inherited={}, environment=())[-1].cwd
         assert reported is None or os.path.realpath(reported) == done.stdout.strip(), step
         known += reported is not None
-    assert known == 7  # ``cd link``, ``pushd a``, ``eval cd a``, ``cd a | :``, ``cd -- a``, ``eval -- cd a`` and ``command -pv``
+    assert known == 6  # ``cd link``, ``pushd a``, ``eval cd a``, ``cd a | :``, ``cd -- a`` and ``eval -- cd a``
     # ``CDPATH`` may be set when the caller does not say which variables exist.
     assert bash_ast.commands("cd a; p", cwd=str(root), inherited={})[-1].cwd is None
     # A function runs in the directory of its call.
@@ -188,7 +210,7 @@ def test_broken_parser_and_broken_text_are_told_apart(tmp_path: Path):
     """Defect class: a missing parser looks like a syntax error, so the caller blames the command."""
     with pytest.raises(bash_ast.BashParseError, match="reached EOF"):
         bash_ast.parse('echo "$(date"')
-    for text in ("echo \0", "echo \ud800"):
+    for text in ("echo \0", "echo \ud800", "echo 'x\r\ny'", "echo x\ry"):  # the parser would drop the ``\r`` that Bash keeps
         with pytest.raises(bash_ast.BashParseError):
             bash_ast.parse(text)
     with patch("machinery_shfmt.shfmt_path", return_value=tmp_path / "missing"), pytest.raises(bash_ast.ParserUnavailable):
