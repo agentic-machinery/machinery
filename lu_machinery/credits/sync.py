@@ -397,7 +397,8 @@ def _parse_review_comment(comment: Mapping[str, Any]) -> dict[str, Any] | None:
         match = pattern.search(prefix)
         extracted[key] = match.group(1).strip() if match else None
 
-    raw_head = marker["sha"] if marker and "sha" in marker else extracted["head"]
+    # A carried approval repeats a review at a newer head, so it credits the head that was read (#3319).
+    raw_head = record_cf_verdict.reviewed_head(marker) if marker and "sha" in marker else extracted["head"]
     head = raw_head if isinstance(raw_head, str) and _HEAD_SHORT_RE.fullmatch(raw_head) else None
     verdict_raw = marker["verdict"] if marker and "verdict" in marker else extracted["verdict"]
     verdict = _VERDICT_ALIASES.get(verdict_raw) if isinstance(verdict_raw, str) else None
