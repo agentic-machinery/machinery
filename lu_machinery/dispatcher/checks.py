@@ -822,7 +822,7 @@ def check_branch_author_families(
 # ``#N`` or ``owner/repo#N``: the card flag, an override, and the only dependency entry the gate reads.
 _ISSUE_REF = re.compile(r"(?:([A-Za-z0-9][\w.-]*/[\w.-]+))?#([1-9][0-9]*)", re.ASCII)
 _SLUG = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+", re.ASCII)
-_DEPENDENCIES = re.compile(r"^##[ \t]+Dependencies[ \t]*\r?$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL)
+_DEPENDENCIES_HEADING = re.compile(r"^ {0,3}##[ \t]+Dependencies\b", re.MULTILINE)
 # ``None`` as a finished statement. Words right after it, or after a comma, can limit it: "None except ...".
 _NONE_DEPENDENCY = re.compile(r"^none(?:\s*$|[.;]|\s*[(\u2014\u2013]|\s+-)", re.I)
 # Anything in ``None`` prose that could be a link or a numbered reference.
@@ -834,25 +834,50 @@ def _is_none_dependency(line: str) -> bool:
     return bool(_NONE_DEPENDENCY.match(line)) and not _DEPENDENCY_REFERENCE.search(line)
 
 
+def _dependencies_section(text: str) -> tuple[int, int] | None:
+    """Where the text under the card's first rendered ``## Dependencies`` heading starts and ends; None without one.
+
+    A heading in a code fence, an HTML block or a quote is an example. The section ends at the next ``#`` heading:
+    ``#12`` underlined with ``---`` is a heading to Markdown but stays an entry here.
+    """
+    if not _DEPENDENCIES_HEADING.search(text):
+        return None
+    from markdown_it import MarkdownIt
+
+    from lu_machinery.review.verdict_parser import _commonmark_lines
+
+    tokens = MarkdownIt("commonmark").parse("\n".join(_commonmark_lines(text)))
+    headings = [(token.map, token.tag, tokens[index + 1].content) for index, token in enumerate(tokens)
+                if token.type == "heading_open" and token.level == 0 and token.markup.startswith("#") and token.map]
+    offsets = [0]
+    for line in _commonmark_lines(text, keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    for index, (lines, tag, title) in enumerate(headings):
+        if tag == "h2" and title == "Dependencies":
+            following = headings[index + 1:]
+            return offsets[lines[1]], offsets[following[0][0][0]] if following else len(text)
+    return None
+
+
 def card_dependencies(text: str) -> list[str] | None:
     """The lines of a task card's ``## Dependencies`` section, without bullets, quotes or ``none`` prose; None without one."""
-    section = _DEPENDENCIES.search(text)
+    section = _dependencies_section(text)
     if section is None:
         return None
     lines = (re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?", "", line).strip().strip("`\"'").strip()
-             for line in section.group(1).splitlines())
+             for line in text[slice(*section)].splitlines())
     return [line for line in lines if line and not _is_none_dependency(line)]
 
 
 def with_dependencies(text: str) -> str:
     """``text`` as a card ``check_task_card`` can read: a missing or empty ``## Dependencies`` section says ``None.``."""
-    section = _DEPENDENCIES.search(text)
+    section = _dependencies_section(text)
     if section is None:
         return f"{text.rstrip()}\n\n## Dependencies\n\nNone.\n".lstrip("\n")
-    if section[1].strip():
+    start, end = section
+    if text[start:end].strip():
         return text
-    rest = text[section.end(1):]
-    return text[:section.start(1)] + "\n\nNone.\n" + (f"\n{rest}" if rest else "")
+    return text[:start].rstrip("\r\n") + "\n\nNone.\n" + (f"\n{text[end:]}" if text[end:] else "")
 
 
 def _dependency_key(entry: str, repo: str | None) -> str:

@@ -398,6 +398,11 @@ def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tm
     ("## Dependencies\nNone. A new file only.\n", [], "None. A new file only.\n"),
     ("Dependencies are pinned in the lock file.", [], "Dependencies are pinned in the lock file.\n\n"),
     ("```text\nDepends on #12\n```", [], "Depends on #12\n```\n\n"),
+    ("Dependencies are pinned in the lock file. See #12 for background.", [], "See #12 for background.\n\n"),
+    ("It depends on the parser. See #12 for background.", [], "See #12 for background.\n\n"),
+    ("Fix #12: the page lists its dependencies twice.", [], "twice.\n\n"),
+    ("Depends on #12\n\n## Dependencies\nNone. It can start now.\n", [], "Depends on #12\n\n"),
+    ("## Dependencies\n- #12\n---\n```sh\n# note\n```\n## Notes", ["#12", "---", "sh", "# note"], "## Notes"),
 ])
 def test_issue_create_always_writes_the_dependencies_section_dispatch_reads(body, entries, kept, tmp_path, monkeypatch):
     """Defect: a new card has no section, so its first dispatch is refused, or the added section hides a dependency."""
@@ -411,19 +416,34 @@ def test_issue_create_always_writes_the_dependencies_section_dispatch_reads(body
     pub.publish("issue-create", repo="unit/public", title="Track work", milestone="v1", body=body, cwd=tmp_path, runner=runner)
     card, = created
     assert checks.card_dependencies(card) == entries and card.count("## Dependencies") == 1 and kept in card
-    assert ("\n\nNone.\n" in card) is (not entries and "None. A" not in body)
+    assert ("\n\nNone.\n" in card) is (not entries and "None. " not in body)
     assert checks.with_dependencies(card) == card
 
 
 @pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+@pytest.mark.parametrize("example", ["```md\n## Dependencies\n- #12\n```", "~~~\n## Dependencies\n~~~", "<!--\n## Dependencies\n- #12\n-->"])
+def test_issue_create_does_not_take_an_example_heading_for_the_section(example):
+    """Defect: a heading in a fence or comment counts as the section, so none is written and dispatch reads the example."""
+    assert checks.card_dependencies(example) is None
+    card = checks.with_dependencies(example)
+    assert card == example + "\n\n## Dependencies\n\nNone.\n" and checks.card_dependencies(card) == []
+    filled = f"{example}\n\n## Dependencies\n- #13\n"
+    assert checks.card_dependencies(filled) == ["#13"] and checks.with_dependencies(filled) == filled
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
 @pytest.mark.parametrize("line", ["### Dependencies\n- #12", "**Dependencies:** #12", "- Depends on #12", "Blocked by unit/public#12",
-                                  "Dependencies:\n- #12", "Depends on https://github.com/unit/public/issues/12"])
-def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, tmp_path):
+                                  "Dependencies:\n- #12", "Depends on https://github.com/unit/public/issues/12",
+                                  "- [ ] Depends on #12", "- [x] **Blocked by** #12", "1. Depends on #12", "| Depends on | #12 |",
+                                  "This card depends on the parser work in #12.", "The page is blocked by\n#12.",
+                                  "Dependencies are #12 and #13", "```text\nleft open"])
+@pytest.mark.parametrize("section", ["", "\n## Dependencies\n\n## Notes\n"], ids=["no-section", "empty-section"])
+def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, section, tmp_path):
     """Defect: the added section says None while the body names an open dependency, and dispatch starts the work early."""
     runner, sent = _make_runner()
     with pytest.raises(gate.PublishBlocked, match="DEPENDENCIES_REFUSED"):
         pub.publish("issue-create", repo="unit/public", title="Track work", parent=42, milestone="v1",
-                    body=f"Body\n\n{line}\n", cwd=tmp_path, runner=runner)
+                    body=f"Body\n\n{line}\n{section}", cwd=tmp_path, runner=runner)
     assert not sent
 
 
