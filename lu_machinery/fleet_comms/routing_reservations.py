@@ -21,11 +21,9 @@ from typing import Any, Literal
 
 from lu_machinery.common import json_depth
 from lu_machinery.control_plane.storage import StoreId, assert_component_supported
-from lu_machinery.control_plane.storage import connect as cp_connect
 from lu_machinery.fleet_comms.artifacts import ArtifactStore
 from lu_machinery.fleet_comms.contracts import new_id
 from lu_machinery.fleet_comms.migrations import apply_migrations
-from lu_machinery.fleet_comms.paths import default_plane_root
 
 ReservationStatus = Literal["reserved", "running", "complete", "failed", "expired", "cancelled"]
 RouteMode = Literal["auto", "explicit"]
@@ -1227,143 +1225,6 @@ class RoutingReservationLedger:
         return self._WriteTransaction(self)
 
 
-def open_routing_reservation_ledger(root: Path | None = None) -> RoutingReservationLedger:
-    """Open the shared Fleet Comms routing-reservation ledger."""
-    return RoutingReservationLedger(root=root)
-
-
-def list_routing_decisions(*, root: Path | None = None, limit: int = 100) -> list[dict[str, Any]]:
-    """Read recent routing evidence without creating, migrating, or writing SQLite.
-
-    A missing plane or pre-v6 schema is deliberately reported as an empty
-    projection.  Runtime readers must never turn an observation into a writer.
-    """
-    bounded_limit = _positive_int(limit, "limit")
-    plane_root = Path(root).resolve() if root is not None else default_plane_root()
-    db_path = plane_root / "comms.sqlite3"
-    if not db_path.is_file():
-        return []
-    assert_component_supported(StoreId.FLEET_COMMS, "routing_reservations")  # #7482
-    try:
-        connection = cp_connect(StoreId.FLEET_COMMS, path=db_path, read_only=True)
-        connection.row_factory = sqlite3.Row
-    except sqlite3.Error:
-        return []
-    try:
-        required_tables = {"routing_reservations", "routing_reservation_decisions"}
-        tables = {
-            str(row["name"])
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
-                tuple(sorted(required_tables)),
-            )
-        }
-        if tables != required_tables:
-            return []
-        rows = connection.execute(
-            """SELECT d.decision_id, d.reservation_id, d.event_type, d.state,
-                      d.evidence_json, d.created_at AS decision_created_at,
-                      r.authority_key, r.attempt, r.idempotency_key, r.initiator,
-                      r.author_model, r.author_family, r.requested_role,
-                      r.requested_profile, r.requested_risk, r.route_mode, r.requested_reviewer,
-                      r.estimated_input_bytes, r.resolved_candidate,
-                      r.resolved_route, r.resolved_model, r.resolved_family,
-                      r.quota_bucket, r.credential_bucket, r.policy_version, r.quota_snapshot_json,
-                      r.quota_fresh_at, r.trace_json, r.created_at, r.expires_at,
-                      r.started_at, r.settled_at, r.status, r.actual_bytes,
-                      r.actual_tokens, r.actual_input_bytes, r.actual_output_bytes,
-                      r.actual_input_tokens, r.actual_output_tokens, r.failure_classification,
-                      r.fallback_from, r.retry_attempt, r.quota_source, r.quota_headroom_band
-               FROM routing_reservation_decisions d
-               JOIN routing_reservations r ON r.reservation_id = d.reservation_id
-               ORDER BY d.created_at DESC, d.decision_id DESC LIMIT ?""",
-            (bounded_limit,),
-        ).fetchall()
-    except sqlite3.Error:
-        return []
-    finally:
-        connection.close()
-    return [_routing_decision_projection(row) for row in rows]
-
-
-def _routing_decision_projection(row: sqlite3.Row) -> dict[str, Any]:
-    """Return the dashboard allowlist; omit resolver inputs and any payload bodies."""
-    return {
-        "decision_id": str(row["decision_id"]),
-        "reservation_id": str(row["reservation_id"]),
-        "authority_key": str(row["authority_key"]),
-        "event_type": str(row["event_type"]),
-        "state": str(row["state"]),
-        "evidence": json_depth.loads(str(row["evidence_json"]), max_depth=512),
-        "created_at": str(row["decision_created_at"]),
-        "requested": {
-            "initiator": str(row["initiator"]),
-            "author_model": str(row["author_model"]),
-            "author_family": str(row["author_family"]),
-            "role": str(row["requested_role"]),
-            "profile": str(row["requested_profile"]),
-            "risk": str(row["requested_risk"]),
-            "route_mode": str(row["route_mode"]),
-            "automatic": str(row["route_mode"]) == "auto",
-            "requested_reviewer": (str(row["requested_reviewer"]) if row["requested_reviewer"] is not None else None),
-            "exceptional_pin": str(row["route_mode"]) == "explicit",
-            "estimated_input_bytes": int(row["estimated_input_bytes"]),
-        },
-        "resolved": {
-            "candidate": str(row["resolved_candidate"]),
-            "route": str(row["resolved_route"]),
-            "model": str(row["resolved_model"]),
-            "family": str(row["resolved_family"]),
-            "policy_version": str(row["policy_version"]),
-            "trace": json_depth.loads(str(row["trace_json"]), max_depth=512),
-        },
-        "quota": {
-            "bucket": str(row["quota_bucket"]),
-            "credential_bucket": str(row["credential_bucket"]),
-            "snapshot": json_depth.loads(str(row["quota_snapshot_json"]), max_depth=512),
-            "fresh_at": str(row["quota_fresh_at"]) if row["quota_fresh_at"] is not None else None,
-            "source": str(row["quota_source"]),
-            "headroom_band": str(row["quota_headroom_band"]),
-        },
-        "retry": {
-            "attempt": int(row["attempt"]),
-            "fallback_from": str(row["fallback_from"]) if row["fallback_from"] is not None else None,
-            "retry_attempt": int(row["retry_attempt"]),
-            "terminal_status": str(row["status"]),
-            "failure_classification": (
-                str(row["failure_classification"]) if row["failure_classification"] is not None else None
-            ),
-        },
-        "replay": {
-            "authority_key": str(row["authority_key"]),
-            "idempotency_key": str(row["idempotency_key"]),
-            "completed": str(row["status"]) == "complete",
-        },
-        "lifecycle": {
-            "status": str(row["status"]),
-            "created_at": str(row["created_at"]),
-            "expires_at": str(row["expires_at"]),
-            "started_at": str(row["started_at"]) if row["started_at"] is not None else None,
-            "settled_at": str(row["settled_at"]) if row["settled_at"] is not None else None,
-            "actual_bytes": int(row["actual_bytes"]) if row["actual_bytes"] is not None else None,
-            "actual_tokens": int(row["actual_tokens"]) if row["actual_tokens"] is not None else None,
-            "failure_classification": (
-                str(row["failure_classification"]) if row["failure_classification"] is not None else None
-            ),
-            "actual_input_bytes": (int(row["actual_input_bytes"]) if row["actual_input_bytes"] is not None else None),
-            "actual_output_bytes": (
-                int(row["actual_output_bytes"]) if row["actual_output_bytes"] is not None else None
-            ),
-            "actual_input_tokens": (
-                int(row["actual_input_tokens"]) if row["actual_input_tokens"] is not None else None
-            ),
-            "actual_output_tokens": (
-                int(row["actual_output_tokens"]) if row["actual_output_tokens"] is not None else None
-            ),
-        },
-    }
-
-
 __all__ = [
     "RoutingBucketUsage",
     "RoutingCircuitState",
@@ -1375,6 +1236,4 @@ __all__ = [
     "RoutingReservationUnavailable",
     "RoutingSelection",
     "RoutingSelectionContext",
-    "list_routing_decisions",
-    "open_routing_reservation_ledger",
 ]

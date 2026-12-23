@@ -49,9 +49,6 @@ OPENCODE_DEFAULT_TIMEOUT_S = 900
 
 # Historical named helpers remain subject to catalog admission.
 POOL_MODEL = "poolside/poolside/laguna-s-2.1"
-POOL_MODEL_S = POOL_MODEL  # alias: Laguna S 2.1
-POOL_MODEL_XS = "poolside/poolside/laguna-xs-2.1"
-POOL_MODEL_M1_LEGACY = "poolside/poolside/laguna-m.1"
 POOL_DEFAULT_VARIANT = "high"  # reasoning effort: minimal | high | max
 POOL_DEFAULT_TIMEOUT_S = 1800  # browsing + high-effort reasoning runs long
 POOL_VARIANTS = frozenset({"minimal", "high", "max"})
@@ -65,7 +62,6 @@ _EFFORT_TO_VARIANT = {
 
 GLM_MODEL = "zai-coding-plan/glm-5.3"
 GLM_DEFAULT_VARIANT = "high"  # default effort when --effort omitted (operator 2026-08-14)
-GLM_ADVISORY_VARIANT = "max"  # advisory / hard escalation effort for GLM-5.3
 GLM_DEFAULT_TIMEOUT_S = 1800
 # Env vars whose presence indicates an automated/CI context where the
 # China-egress constraint forbids invoking GLM.

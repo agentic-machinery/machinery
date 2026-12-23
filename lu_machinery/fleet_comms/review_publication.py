@@ -20,10 +20,6 @@ DEFAULT_GATE_KIND = "cross-family-review"
 DEFAULT_STATUS_CONTEXT = "fleet/cross-family-review"
 REVIEW_SCHEMA_VERSION = "code-review-findings.v1"
 
-_VERDICT_LINE_RE = re.compile(
-    r"\bVERDICT\s*:\s*(APPROVED|CHANGES_REQUESTED|BLOCKED)\b",
-    re.IGNORECASE,
-)
 
 # A verdict a reviewer states inside a structured reply's explanation. This is
 # the prose verdict-line grammar (``scripts/review/verdict_parser.py``
@@ -281,18 +277,6 @@ def resolve_verdict_and_evidence(
     return derived, evidence
 
 
-def parse_verdict_token(text: str) -> str:
-    """Extract a VERDICT line from free text without retaining the body."""
-    if not isinstance(text, str) or not text.strip():
-        raise ReviewPublicationError("verdict_missing: empty payload")
-    match = _VERDICT_LINE_RE.search(text)
-    if not match:
-        raise ReviewPublicationError(
-            "verdict_missing: expected VERDICT: APPROVED|CHANGES_REQUESTED|BLOCKED"
-        )
-    return normalize_verdict(match.group(1))
-
-
 __all__ = [
     "BLOCKING_PRIORITIES",
     "DEFAULT_GATE_KIND",
@@ -305,7 +289,6 @@ __all__ = [
     "ReviewPublicationError",
     "normalize_verdict",
     "parse_review_evidence",
-    "parse_verdict_token",
     "resolve_verdict_and_evidence",
     "verdict_from_review_evidence",
 ]
