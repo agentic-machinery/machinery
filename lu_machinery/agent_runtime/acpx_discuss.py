@@ -28,6 +28,7 @@ from typing import Any
 
 from lu_machinery.agent_runtime.adapters.acpx import (
     ACPX_SUPPORTED_PARTICIPANTS,
+    ACPX_TEXT_ONLY_REFUSALS,
     TRANSPORT_ENV,
     _require_local_metadata_field,
     active_discussion_scope,
@@ -1237,13 +1238,15 @@ class AcpxDiscussionController:
         }
 
 
-def refuse_kimi_discussion(participants: Sequence[str], models: Mapping[str, str] | None) -> None:
-    """Raise ``AcpxDiscussionError`` when any effective seat or model of a discussion is Kimi.
+def require_discussion_seats(participants: Sequence[str], models: Mapping[str, str] | None) -> None:
+    """Raise ``AcpxDiscussionError`` for a Kimi seat or model, or a seat that cannot start without tools.
 
     The effective selection is every participant, its registered adapter
     agent and pinned model, and every ``models`` override, resolved and
     admitted in one step (``resolve_and_admit``). Kimi seats never join
-    discussions, so this runs before any plane, store or channel is opened.
+    discussions, so this runs before any plane, store or channel is opened. A
+    seat in ``ACPX_TEXT_ONLY_REFUSALS`` would only end as a failed leg, so the
+    caller gets the reason here and can name another seat (#3410).
     """
     from lu_machinery.agent_runtime.target_admission import resolve_and_admit
 
@@ -1257,10 +1260,17 @@ def refuse_kimi_discussion(participants: Sequence[str], models: Mapping[str, str
         )
     except KimiAdmissionRefused as exc:
         raise AcpxDiscussionError(str(exc)) from exc
+    refused = [seat for item in participants if (seat := str(item).strip().lower()) in ACPX_TEXT_ONLY_REFUSALS]
+    if refused:
+        raise AcpxDiscussionError(
+            "discussion refused before it started (acp_adapter_incompatible): "
+            + "; ".join(f"{seat}: {ACPX_TEXT_ONLY_REFUSALS[seat]}" for seat in refused)
+            + ". Name other seats with `ab discuss --with`, or ask this seat with a read-only dispatch"
+        )
 
 
 def run_discussion(**kwargs: Any) -> dict[str, Any]:
-    refuse_kimi_discussion(kwargs.get("participants") or PARTICIPANTS, kwargs.get("models"))
+    require_discussion_seats(kwargs.get("participants") or PARTICIPANTS, kwargs.get("models"))
     root_arg = kwargs.pop("root", None)
     # The plane is the shared-state anchor's, never the discussion's working directory.
     root = Path(root_arg) if root_arg is not None else default_plane_root()

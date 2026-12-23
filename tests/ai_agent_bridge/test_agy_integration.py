@@ -70,40 +70,8 @@ def test_delegate_dispatch_accepts_agy_agent(tmp_path, monkeypatch, capsys):
     assert plan["argv"][plan["argv"].index("--model") + 1] == "gemini-4-hydrogen-medium"
 
 
-def test_ab_discuss_accepts_agy_in_multi_participant_list(discuss_bridge, monkeypatch):
-    """ACP discussion accepts Agy as one member of a bounded participant set."""
-    from lu_machinery.ai_agent_bridge import _discuss
-
-    observed: dict[str, object] = {}
-
-    def fake_discussion(**kwargs):
-        observed.update(kwargs)
-        return {
-            "conversation_id": "conversation_" + ("a" * 32),
-            "state": "COMPLETE",
-            "rounds_completed": 1,
-            "synthesis": "ACP synthesis",
-        }
-
-    monkeypatch.setattr("lu_machinery.agent_runtime.acpx_discuss.run_discussion", fake_discussion)
-
-    args = SimpleNamespace(
-        channel="agy-topic",
-        body="Does STRICT grounding measure model discipline fairly?",
-        with_agents="agy,pool",
-        max_rounds=1,
-        review=False,
-        review_profile="ukrainian",
-        models=None,
-    )
-
-    assert _discuss.handle_discuss(args) == 0
-    assert observed["participants"] == ("agy", "pool")
-    assert observed["models"] is None
-
-
-def test_ab_discuss_passes_registered_agy_model_pin(discuss_bridge, monkeypatch):
-    """The registered Agy ACP model pin reaches the durable controller."""
+def test_ab_discuss_passes_a_registered_model_pin(discuss_bridge, monkeypatch):
+    """Fails when the participants or a registered ACP model pin do not reach the durable controller."""
     from lu_machinery.ai_agent_bridge import _discuss
 
     observed: dict[str, object] = {}
@@ -120,14 +88,15 @@ def test_ab_discuss_passes_registered_agy_model_pin(discuss_bridge, monkeypatch)
     monkeypatch.setattr("lu_machinery.agent_runtime.acpx_discuss.run_discussion", fake_discussion)
 
     args = SimpleNamespace(
-        channel="agy-topic",
+        channel="pin-topic",
         body="STRICT bakeoff fairness?",
-        with_agents="agy,pool",
+        with_agents="claude,deepseek",
         max_rounds=1,
         review=False,
         review_profile="ukrainian",
-        models="agy:gemini-4-neon-high",
+        models="deepseek:deepseek-v4.1-flash",
     )
 
     assert _discuss.handle_discuss(args) == 0
-    assert observed["models"] == {"agy": "gemini-4-neon-high"}
+    assert observed["participants"] == ("claude", "deepseek")
+    assert observed["models"] == {"deepseek": "deepseek-v4.1-flash"}

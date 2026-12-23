@@ -54,6 +54,9 @@ Without any tool, Claude Code still reads a file named as `@path` in the prompt
 and runs its own commands from a prompt that starts with `/`. The launcher turns
 both off for text-only talk.
 
+A discussion that names a refused seat is refused before it starts, with the
+reason. Name other seats with `ab discuss --with`.
+
 | Seat | What the asked model gets | Test |
 | --- | --- | --- |
 | `agy` | Nothing: refused before the prompt is sent, because AGY runs its web search even when its settings deny every tool (checked with 1.6.3). `ask-agy` uses a read-only dispatch instead. | `test_text_only_talk_with_a_seat_that_keeps_its_tools_is_refused_before_the_prompt` |

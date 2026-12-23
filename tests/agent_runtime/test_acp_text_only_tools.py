@@ -15,10 +15,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from lu_machinery.agent_runtime import runner
+from lu_machinery.agent_runtime import acpx_discuss, runner
 from lu_machinery.agent_runtime.acp_health import probe_acp_health
 from lu_machinery.agent_runtime.adapters import acpx as acpx_module
 from lu_machinery.agent_runtime.env_sanitize import build_agent_env
+from lu_machinery.ai_agent_bridge import _cli
 from tests.agent_runtime.product_roots import (  # noqa: F401
     agent_runtime_roots,
     configured_roots,
@@ -209,3 +210,25 @@ def test_routing_never_offers_a_seat_that_keeps_its_tools(monkeypatch, tmp_path,
     health = probe_acp_health(tmp_path)
     assert (health[seat]["eligible"], health[seat]["failure_code"]) == (False, "acp_adapter_incompatible")
     assert health["claude"]["eligible"] is True
+
+
+@pytest.mark.parametrize("seat", ["agy"])
+def test_discussion_with_a_seat_that_keeps_its_tools_is_refused_with_the_reason_before_it_starts(
+    tmp_path, monkeypatch, capsys, seat
+):
+    """Fails when the caller gets half a result without the reason, or a job that blocks a retry with another seat."""
+    reason = acpx_module.ACPX_TEXT_ONLY_REFUSALS[seat]
+    monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
+    with pytest.raises(acpx_discuss.AcpxDiscussionError, match=reason):
+        acpx_discuss.run_discussion(
+            prompt="Compare.", cwd=tmp_path, task_id="t-1", correlation_id="corr-1", idempotency_key="idem-1",
+            participants=("claude", seat), root=tmp_path / "plane",
+        )
+    assert not (tmp_path / "plane").exists()
+
+    monkeypatch.setattr("lu_machinery.fleet_comms.authority.AuthorityService", lambda *_a, **_k: pytest.fail("job"))
+    monkeypatch.setattr(sys, "argv", ["ab", "discuss", "architecture", "Compare.", "--with", f"claude,{seat}"])
+    with pytest.raises(SystemExit) as ended:
+        _cli.main()
+    told = f"{ended.value.code}{capsys.readouterr().err}"
+    assert reason in told and "acp_adapter_incompatible" in told and "--with" in told
