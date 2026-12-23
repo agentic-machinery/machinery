@@ -2413,8 +2413,12 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
 
 def main(
     argv=None, *, initialize_process: bool = False, refusal_out: list[DispatchRefusal] | None = None,
+    may_wait: bool = False,
 ) -> int:
-    """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``)."""
+    """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``).
+
+    ``may_wait``: an in-process caller (``refusal_out``) that can follow a queued start lets it wait for capacity.
+    """
     parser = build_parser()
     words = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(words)
@@ -2491,8 +2495,8 @@ def main(
 
             # Before admission: every later reader of the AGY binding gets this process's absolute path.
             pin_accounts_override(os.environ)
-            # A relayed or in-process caller gets the refusal at once and retries by its own rules.
-            submission = queue.submission(words) if refusal_out is None and initialize_process else None
+            # Any other in-process caller gets the refusal at once and retries by its own rules.
+            submission = queue.submission(words) if (refusal_out is None or may_wait) and initialize_process else None
             return _dispatch(args) if submission is None else _dispatch(args, submission)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))

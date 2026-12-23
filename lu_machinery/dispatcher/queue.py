@@ -221,7 +221,7 @@ def _record_unstarted(ticket: Ticket, status: str, error: str) -> None:
         **emit.mint_trace(), "schema_version": 2, "requested_task_id": ticket["task_id"], "status": status,
         "requested_at": ticket["queued_at"], "started_at": when, "finished_at": when, "duration_s": 0, "pid": None,
         "provider_pgid": None, "usage": None, "error": error,
-        "admission_queue": {name: ticket[name] for name in ("queued_at", "limits", "tries")},
+        "admission_queue": {name: ticket[name] for name in ("queued_at", "limits", "tries", "submitter")},
     }
     if status == "failed":
         bucket = StartRefusal(ticket["never_started_reason"])

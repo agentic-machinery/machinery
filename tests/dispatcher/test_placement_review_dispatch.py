@@ -124,7 +124,7 @@ def second_pr(authority, tmp_path, monkeypatch):
     commits = [_commit(OWN, "1" * 40), _commit("Merge branch 'main'", "2" * 40, parents=2), _commit(OWN)]
     launched = []
 
-    def admit(args):
+    def admit(args, _submission=None):
         launched.append((args.branch, args.pinned_head, args.pr, args.review_author_model))
         reply = b"VERDICT: APPROVE\n"
         (tmp_path / "second-review.json").write_text(json.dumps({
@@ -238,7 +238,7 @@ def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authori
     monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
 
-    def admit(args):
+    def admit(args, _submission=None):
         assert cli._parent_linkage("review-child")["parent_run_nonce"] == NONCE
         assert args.repo == "machinery" and args.branch == BRANCH and args.pr == 17
         assert args.mode == "read-only" and args.require_review_verdict and args.dry_run
@@ -501,7 +501,7 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
     monkeypatch.setattr(headroom, "check_runtime", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
-    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True, meter=None))
     monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext(None))
 
     started_cwds: list[Path] = []
@@ -586,7 +586,7 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
     monkeypatch.setattr(headroom, "check_plan", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
-    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True, meter=None))
     monkeypatch.setattr(runtime_context, "build", lambda *a, **k: SimpleNamespace(argv=[str(codex_bin)]))
 
     request = {
@@ -701,7 +701,7 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     monkeypatch.setattr(providers, "read_only_refusal", lambda *a, **k: None)
     monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
     monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
-    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True, meter=None))
 
     if stage == "model_paused":
         monkeypatch.setattr(
@@ -759,6 +759,54 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     assert json.loads(raw_out) == expected
     for forbidden in ("codex:b", "/home/", ".secret"):
         assert forbidden not in raw_out
+
+
+def test_a_relayed_review_waits_for_capacity_and_its_writer_can_follow_it(authority, tmp_path, monkeypatch, capsys):
+    """Defect class (#3325): a placed writer's review is refused while the host is busy, so the writer
+    needs its own retry loop; or it is queued, and the writer's wait says that the review is not its own."""
+    from lu_machinery.dispatcher import host_admission, queue, store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration import dispatch_isolation
+
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {"key": "machinery", "github": REPO}))
+    monkeypatch.setattr(peer_relay, "_configure_authority_host_context", lambda _code: None)
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(queue, "_alive", lambda _ticket: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    full = host_admission.Refused(
+        "refused", 3, refusal_reason=store.RefusalReason.HOST_CAPACITY,
+        admission_record={"limits_hit": ["load"]})
+
+    def dispatch(args, submission):
+        submission.bind(args, args.agent, "machinery", args.task_id, args.prompt.encode())
+        submission.refused(full, StartRefusal.CAPACITY, full.refusal_reason)
+        pytest.fail("refused instead of queued")
+
+    monkeypatch.setattr(cli, "_dispatch", dispatch)
+
+    def serve(verb, **fields):
+        code = peer_relay.serve("test-peer", json.dumps({"verb": verb, "task": TASK, "nonce": NONCE, **fields}),
+                                io.BytesIO(b"Review brief."))
+        return code, capsys.readouterr().out
+
+    code, out = serve("review-dispatch", pr=17, head=HEAD, repo="machinery", branch=BRANCH, agent="codex",
+                      model="gpt-6.2-sol", effort="high", profile="code", risk="medium", review_task="review")
+    assert code == 0
+    task, run = out.split()
+    code, out = serve("review-wait", review_task=task, review_nonce=run)
+    assert (code, json.loads(out)["status"], json.loads(out)["limits"]) == (124, "queued", ["load"])
+
+    [ticket] = queue.tickets()
+    queue._save({**ticket, "submitter": "another-writer"})
+    code, out = serve("review-wait", review_task=task, review_nonce=run)
+    assert (code, json.loads(out)["error"]) == (3, "relay_review_child_not_owned")
+
+    queue._save(ticket)
+    queue.cancel(task)  # any end in the queue: its record names no parent run
+    code, out = serve("review-wait", review_task=task, review_nonce=run)
+    assert (code, json.loads(out)["status"]) == (1, "cancelled")
 
 
 @pytest.mark.parametrize("parent, run, answered_by", [

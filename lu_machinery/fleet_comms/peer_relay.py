@@ -726,6 +726,25 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict
     return child
 
 
+def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any] | None:
+    """This task's own review while it waits for capacity, or once it ended there. None after it started.
+
+    Its record names no parent run yet, so the submitter the queue kept decides, and the reply holds only the start's
+    own state. ``_review_child`` checks everything else once the review runs.
+    """
+    from lu_machinery.dispatcher import queue, store
+
+    task, nonce = request["review_task"], request.get("review_nonce")
+    try:
+        found = queue.find(task, nonce)
+        if found is None:
+            found = store.read(task, nonce, missing_ok=True) or {}
+            found = {**found, **(found.get("admission_queue") or {})}
+    except (OSError, ValueError):
+        return None
+    return found if found.get("submitter") == parent["task_id"] else None
+
+
 def _review_receipt(record: Mapping[str, Any], verb: str, pr: int, head: str, **evidence: Any) -> None:
     """Persist the authorized request before running it, including a request the forge later refuses."""
     from lu_machinery.common.safe_open import safe_open_below
@@ -784,6 +803,14 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if not repository or not isinstance(repo, str) or not repo or not isinstance(recorded, str) or not recorded:
         raise Refused("relay_review_parent_unbound")
     child = None
+    if verb == "review-wait" and (queued := _queued_review(request, record)) is not None:
+        if queued["status"] == "queued" and request.get("timeout"):
+            worker.wait(queued["task_id"], queued["run_nonce"], min(request["timeout"], 15))
+            queued = _queued_review(request, record)
+        if queued is not None:
+            print(json.dumps({key: queued.get(key) for key in (
+                "task_id", "run_nonce", "status", "agent", "model", "limits", "position", "refusal_reason")}))
+            return 124 if queued["status"] == "queued" else 1
     if verb in {"review-wait", "review-record", "review-finding"}:
         child = _review_child(request, record)
     number, head = (child.get("pr"), child.get("pinned_head")) if child else (request.get("pr"), request["head"])
@@ -1093,7 +1120,7 @@ def _dispatch_review(
     out, err = io.StringIO(), io.StringIO()
     refusals: list[cli.DispatchRefusal] = []
     with redirect_stdout(out), redirect_stderr(err):
-        code = cli.main(argv, initialize_process=True, refusal_out=refusals)
+        code = cli.main(argv, initialize_process=True, refusal_out=refusals, may_wait=True)
     if code != 0:
         reason, details = _dispatch_refusal_payload(refusals[0] if refusals else None)
         raise Refused(reason, **details)

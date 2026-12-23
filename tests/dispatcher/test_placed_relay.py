@@ -220,7 +220,7 @@ def test_profile_survives_placed_dispatch_wait_and_verdict_recording(placed, mon
     task, nonce = "review-child", "e" * 32
     head = placed.pr["headRefOid"]
 
-    def admit(args):
+    def admit(args, _submission=None):
         assert args.review_profile == profile and args.pinned_head == head
         assert args.job_kind == kind
         assert args.require_review_verdict and args.review_mode == "cross_family"
