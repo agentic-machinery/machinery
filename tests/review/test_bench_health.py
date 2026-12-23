@@ -255,7 +255,10 @@ def test_bench_health_preserves_capacity_gate(status, reason, route, names, caps
     else:
         assert results == DEFAULT_COUNTS
     # REVIEW-ROTATION-GROK-1127: without Codex, Grok + Neon keep Anthropic at 2 seats (pass).
-    assert main([], routing_snapshot=data) == 0
+    # #3160: Opus has no second seat on AGY, so without Claude only Grok reviews Google-authored work.
+    short = {"google": [GROK]} if route == "claude" else {}
+    assert {family: seats for family, seats in results.items() if len(seats) < 2} == short
+    assert main([], routing_snapshot=data) == (1 if short else 0)
     def reviews(name, family):  # cross-family, and not a catalog author-family exclusion (C-10093)
         candidate = REVIEW_CANDIDATES[name]
         return candidate.family != family and ("code", family) not in candidate.excluded_profile_author_families
@@ -298,7 +301,8 @@ def test_accepted_single_seat_still_requires_available_reviewer(risk, status, ro
         data["agents"]["agy"] = {"status": "unhealthy"}
     # Neon on AGY still reviews Anthropic-authored high and critical work when Codex is out (NEON-SOLTIER-1120).
     neon_fills = route == "codex"
-    expected_exit = 0 if neon_fills else 1
+    # #3160: with Codex and Grok out, Google-authored work has only Opus, which has no second seat on AGY.
+    expected_exit = 0 if neon_fills and status == "near_cap" else 1
     assert main(["--risk", risk], routing_snapshot=data) == expected_exit
     captured = capsys.readouterr()
     neon = ["gemini-4-neon-high"] if neon_fills else []
