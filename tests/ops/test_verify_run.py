@@ -71,6 +71,63 @@ def _contract(pattern: str, match: str) -> RouteContract:
     )
 
 
+@pytest.mark.timeout(900)
+def test_tmp_probe_limits_under_disk_load(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest) -> None:
+    """TEMPORARY probe for #3324, removed before review."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
+    done = threading.Event()
+
+    def writer(n: int) -> None:
+        block = os.urandom(1 << 20)
+        path = tmp_path / f"io-{n}"
+        while not done.is_set():
+            with path.open("wb") as handle:
+                for _ in range(200):
+                    if done.is_set():
+                        break
+                    handle.write(block)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+    writers = [threading.Thread(target=writer, args=(n,), daemon=True) for n in range(10)]
+    for item in writers:
+        item.start()
+    loading = time.monotonic()
+    rows: list[Any] = []
+    try:
+        request.getfixturevalue("real_chrome")
+    except (AssertionError, verify_pages.PageVerifyError) as exc:
+        rows.append({"limits": "load failed", "error": str(exc)[:300]})
+    rows.append({"limits": "load", "took_s": round(time.monotonic() - loading, 1)})
+    began = time.monotonic()
+    try:
+        while time.monotonic() - began < 120 and len(rows) < 32:
+            label = "as committed"
+            started = time.monotonic()
+            with _HomeFixtureServer() as server:
+                area = verify_run.run(
+                    ["pages"],
+                    base_url=server.base_url,
+                    pages_manifest=_FIXTURES / "manifest.json",
+                )["areas"][0]
+            rows.append(
+                {
+                    "limits": label,
+                    "ok": area["ok"],
+                    "took_s": round(time.monotonic() - started, 1),
+                    "budgets": [area["budgets"][k] for k in ("total_s", "per_page_s", "settle_s")],
+                    "pages": [p["elapsed_s"] for p in area["pages"]],
+                    "reasons": sorted({f"{c['page']} {c['reason_code']}: {c['detail']}" for c in area["checks"] if not c["ok"]}),
+                    "probe_header_seen": "verify" in server.probe_headers,
+                }
+            )
+    finally:
+        done.set()
+        for item in writers:
+            item.join()
+    pytest.fail("PROBE " + "\n".join(json.dumps(r) for r in rows))
+
+
 def test_healthy_slow_route_passes_below_cap_and_above_cap_fails() -> None:
     """Defect class: a healthy route slower than the per-probe budget fails the gate."""
     release = threading.Event()
@@ -462,7 +519,6 @@ def test_installed_wheel_ships_loopback_target_inside_the_package(tmp_path: Path
 
 
 def _load_fixture_manifest() -> dict[str, object]:
-    """Read the fixture manifest. Its limits are wide: a healthy page has taken 7.8 s on a busy CI runner (#3324)."""
     return json.loads((_FIXTURES / "manifest.json").read_text(encoding="utf-8"))
 
 
@@ -602,15 +658,34 @@ class _HomeFixtureServer:
             self._thread.join(timeout=5)
 
 
-@pytest.fixture
-def chrome_profile_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep Chrome's throwaway profile off the disk.
-
-    On a CI runner whose disk is busy, Chrome waits for its profile writes: starts then took more
-    than 30 s and used up the page budget (#3324).
-    """
+def _keep_chrome_profile_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
     if os.access("/dev/shm", os.W_OK):
         monkeypatch.setattr(tempfile, "tempdir", "/dev/shm")
+
+
+@pytest.fixture(scope="module")
+def chrome_loaded() -> None:
+    """Start Chrome and open a page once, so no page budget pays for reading 300 MB from a CI runner's disk."""
+    spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    budgets = verify_pages.PageBudgets(
+        total_s=90.0, per_page_s=90.0, settle_s=90.0, max_redirects=2, max_response_bytes=1_048_576
+    )
+    deadline = time.monotonic() + budgets.total_s
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _keep_chrome_profile_in_memory(monkeypatch)
+        with _HomeFixtureServer() as server, verify_pages.ChromeCdpAdapter(deadline=deadline) as browser:
+            seen = browser.observe_page(server.base_url, spec, budgets=budgets, deadline=deadline)
+    assert seen.initial_settled and not seen.error_code, (seen.error_code, seen.error_detail, seen.elapsed_s)
+
+
+@pytest.fixture
+def real_chrome(chrome_loaded: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give a real-browser test a loaded Chrome and an in-memory profile.
+
+    With a busy disk, Chrome's first start and its profile writes each took longer than the page
+    budgets, so a healthy page failed now and then (#3324).
+    """
+    _keep_chrome_profile_in_memory(monkeypatch)
 
 
 @pytest.mark.parametrize("stream", ["announcement", "websocket"])
@@ -643,7 +718,7 @@ def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
-@pytest.mark.usefixtures("chrome_profile_in_memory")
+@pytest.mark.usefixtures("real_chrome")
 def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostics(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1067,7 +1142,7 @@ def test_pages_redirect_cap_fails_the_request_with_an_error_reason_chrome_accept
     assert (nav["outcome"], nav["reason_code"]) == ("failed", "redirect_limit_exceeded")
 
 
-@pytest.mark.usefixtures("chrome_profile_in_memory")
+@pytest.mark.usefixtures("real_chrome")
 @pytest.mark.parametrize(
     ("fault", "expected_reason", "expected_row", "expected_fact", "expect_unobserved"),
     [
@@ -1164,7 +1239,7 @@ def test_pages_detects_each_dom_and_source_defect_with_exact_coordinates(
     assert matching[0]["outcome"] == ("unobserved" if expect_unobserved else "failed")
 
 
-@pytest.mark.usefixtures("chrome_profile_in_memory")
+@pytest.mark.usefixtures("real_chrome")
 def test_pages_detects_unexpected_404_and_source_fixture_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: an unexpected 404 or a server payload diverging from its source fixture passes."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
@@ -1240,7 +1315,7 @@ def test_pages_detects_unexpected_404_and_source_fixture_mismatch(monkeypatch: p
     assert missing_title["outcome"] == "unobserved"
 
 
-@pytest.mark.usefixtures("chrome_profile_in_memory")
+@pytest.mark.usefixtures("real_chrome")
 def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1249,7 +1324,7 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     manifest_doc = _load_fixture_manifest()
     base_spec = verify_pages.parse_manifest(manifest_doc)[0][0]
     budgets = verify_pages.PageBudgets(
-        total_s=30.0, per_page_s=15.0, settle_s=15.0, max_redirects=2, max_response_bytes=1_048_576
+        total_s=30.0, per_page_s=15.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576
     )
 
     # Paired refresh control (200) vs failed refresh (503).
@@ -1293,10 +1368,8 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     assert nobtn_res["ok"] is False
     assert next(c for c in nobtn_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "failed_refresh"
 
-    # This refresh never settles, so its limit always runs out: keep it short.
-    nofetch_spec = dataclasses.replace(refresh_spec, budgets=dataclasses.replace(budgets, settle_s=2.0))
     with _HomeFixtureServer(machinery_fault="no-refresh-fetch") as srv_nofetch:
-        nofetch_res = verify_run.run(["pages"], base_url=srv_nofetch.base_url, pages_specs=[nofetch_spec], pages_budgets=budgets)
+        nofetch_res = verify_run.run(["pages"], base_url=srv_nofetch.base_url, pages_specs=[refresh_spec], pages_budgets=budgets)
     assert nofetch_res["ok"] is False
     assert next(c for c in nofetch_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "failed_refresh"
 
@@ -1456,13 +1529,13 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     assert overwrite_check["reason_code"] == "stale_response_overwrite"
 
 
-@pytest.mark.usefixtures("chrome_profile_in_memory")
+@pytest.mark.usefixtures("real_chrome")
 def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: browser follows a non-loopback redirect or unbounded redirect loop."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/old-home", "/loop"], [], False))
     base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
     budgets = verify_pages.PageBudgets(
-        total_s=30.0, per_page_s=15.0, settle_s=15.0, max_redirects=2, max_response_bytes=1_048_576
+        total_s=30.0, per_page_s=15.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576
     )
 
     # Loopback redirect /old-home -> /machinery succeeds.
@@ -1546,7 +1619,7 @@ def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pyte
     assert nested_nav["reason_code"] == "redirect_limit_exceeded"
 
 
-@pytest.mark.usefixtures("chrome_profile_in_memory")
+@pytest.mark.usefixtures("real_chrome")
 def test_pages_contract_failures_and_full_coverage_activation_interface(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
