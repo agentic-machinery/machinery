@@ -144,15 +144,18 @@ def _catalog():
 
 
 @pytest.mark.parametrize("risk", RISKS)
-def test_catalog_lists_native_grok_in_the_first_rung(risk):
-    """Defect class (#2133): the xAI seat still reviews through Cursor, or leaves the first rung."""
+def test_catalog_keeps_the_closed_grok_seat_off_every_ladder(risk):
+    """Defect class: a closed Grok seat returns to a review ladder, or its old verdicts lose their seat."""
     catalog = load_model_catalog()
-    first_rung = catalog["review_ladders"][risk][0]
+    ladder = catalog["review_ladders"][risk]
+    first_rung = ladder[0]
     peers = [
         "openai_frontier_b", "openai_frontier", "claude-opus-5-6", "gemini-4-neon-high",
         "gemini-4-neon-high-b",
     ]
-    assert first_rung == [*peers, GROK_SEAT]
+    assert first_rung == peers
+    assert not [name for rung in ladder for name in rung if name in GROK_SEATS]
+    assert list(catalog["models"]["grok-4.7"]["modes"]) == []
     for name in GROK_SEATS:
         candidate = catalog["review_candidates"][name]
         assert (candidate["route"], candidate["transport"]) == ("grok", "native_grok")

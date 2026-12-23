@@ -1035,11 +1035,11 @@ def test_catalog_authorizes_no_claude_review_through_cursor(monkeypatch, tmp_pat
         assert CURRENT_OPUS in on_ladder, risk
         # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
         assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
-        assert "grok-4.7-native" in on_ladder, risk
+        assert "grok-4.7-native" not in on_ladder, risk  # Grok is closed for the fleet.
     for risk in ("low", "medium", "high", "critical"):
         routes = catalog["roles"][f"code_review_{risk}"]["routes"]
         assert not [route for route in routes if route.endswith("/cursor_fallback")]
-        assert "xai_reviewer/native" in routes
+        assert "xai_reviewer/native" not in routes
     assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native"]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
     opus = catalog["models"][CURRENT_OPUS]
@@ -1058,7 +1058,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor(monkeypatch, tmp_pat
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "656effbda07157bd4900d2e7156ee3d21f7d9f4b8221de2cdfdbdcb32eb47c26",
+    "v2-baseline.json.gz": "5a7b5be2cbff9050b31013b15fda823410e5525904fa9dc8dcf1bef95cf248c1",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",

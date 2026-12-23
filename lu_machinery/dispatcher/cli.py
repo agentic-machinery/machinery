@@ -50,7 +50,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# Grok runs through xAI's own CLI: --agent grok --model grok-4.7 --effort high (#2133).
 ALIASES = dict(sol="codex", gemini="agy", deepseek="opencode")
 
 
@@ -132,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Examples:\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model muse-wonder-full-1.0 "
         "--prompt 'Explain X' --contributor-mode on --dry-run\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent grok --model grok-4.7 --effort high --prompt 'Explain X'\n"
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent codex --model gpt-6.2-sol --effort high --prompt 'Explain X'\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-6 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
@@ -148,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Related: docs/design/dispatch-v2.md, docs/runbooks/write-worker-boundary.md.",
     )
     for flag, default, help_text in (
-        ("agent", None, "Provider or alias, e.g. sol; Grok is grok with --model grok-4.7 (required)"),
+        ("agent", None, "Provider or alias, e.g. sol (required)"),
         ("model", None, "Exact provider model, e.g. gpt-6.2-sol (required)"),
         ("task-id", None, "Unique safe task ID (default: random UUID)"),
         ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required). An AGY brokered PR review "
@@ -821,7 +820,7 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
             return {**base, "default": default, "default_source": default_source, "chosen": default,
                     "source": "default", "reason": "agy_claude_gpt_keeps_default"}
     try:
-        budget = pool_selector.read_budget()
+        budget = pool_selector.shared_budget()
     except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
         budget = None
     gated = vars(args) if requested_mode is None else {**vars(args), "mode": requested_mode}
@@ -1035,7 +1034,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if agent not in providers.PROVIDERS:
         aliases = ", ".join(f"{name}={target}" for name, target in aliases_map.items())
         raise ValueError(f"unknown agent {args.agent!r}; supported agents: {', '.join(providers.PROVIDERS)} "
-                         f"(aliases: {aliases}); dispatch Grok as --agent grok --model grok-4.7")
+                         f"(aliases: {aliases})")
     if agent == "muse" and args.mode != "read-only":
         raise ValueError("muse_worker_mode_refused")
     if args.contributor_mode is not None and agent != "muse":
