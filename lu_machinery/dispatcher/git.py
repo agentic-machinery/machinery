@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -834,11 +835,13 @@ def registry_update(registry: Path, key: str, change, *, timeout: float | None =
         if entry is None:
             return None
         data["worktrees"][key] = entry
-        temporary = registry.with_name(f".{registry.name}.{os.getpid()}.tmp")
+        # A new registry is private, like the task records it names: ``mkstemp`` creates it 0600, whatever the umask is.
+        descriptor, staged = tempfile.mkstemp(dir=registry.parent, prefix=f".{registry.name}.", suffix=".tmp")
+        temporary = Path(staged)
         try:
-            with open(temporary, "w", encoding="utf-8") as handle:
-                # A new registry is private, like the task records it names. An existing one keeps its mode.
-                os.fchmod(handle.fileno(), stat.S_IMODE(registry.stat().st_mode) if registry.exists() else 0o600)
+            with open(descriptor, "w", encoding="utf-8") as handle:
+                if registry.exists():  # an existing one keeps its mode
+                    os.fchmod(handle.fileno(), stat.S_IMODE(registry.stat().st_mode))
                 handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())

@@ -1,6 +1,7 @@
 """A repository that declares a worktree registry gets every dispatched worktree registered and archived (#12540)."""
 
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
@@ -118,6 +119,29 @@ def test_a_clone_without_the_ignored_registry_directory_gets_an_empty_registry(t
     with pytest.raises(FileNotFoundError):
         git.archive_worktree(registry, tree, "gone")
     assert registry.is_symlink()
+
+
+def test_a_new_registry_is_never_readable_by_others(tmp_path, monkeypatch):
+    """Defect class (#3323): the file is private only after publication, not from its creation."""
+    from lu_machinery.dispatcher import git
+
+    registry, modes = tmp_path / REGISTRY, []
+    real_open = open
+
+    def opened(file, *args, **kwargs):
+        handle = real_open(file, *args, **kwargs)
+        modes.append(os.fstat(handle.fileno()).st_mode & 0o777)
+        return handle
+
+    monkeypatch.setattr(git, "open", opened, raising=False)
+    before = os.umask(0o022)
+    try:
+        git.register_worktree(registry, tmp_path / "tree", agent="claude", task_id="first", initiator=None, purpose="p",
+                              branch="b", sha="0" * 40)
+    finally:
+        os.umask(before)
+    assert modes[-1] == registry.stat().st_mode & 0o777 == 0o600
+    assert sorted(path.name for path in registry.parent.iterdir()) == [registry.name, registry.name + ".lock"]
 
 
 def test_a_creation_that_fails_after_git_made_the_tree_leaves_the_record_active(sandbox, monkeypatch):

@@ -582,24 +582,37 @@ def _loopback_text() -> str:
 
 
 def _registry_checks() -> list[dict[str, Any]]:
-    """One check per checkout here whose repository declares a worktree registry: ``absent`` or ``damaged`` fails (#3323)."""
+    """One check per checkout here whose repository declares a worktree registry: ``absent`` or ``damaged`` fails (#3323).
+
+    What cannot be looked up is a failed check too, so the unit checks and the receipt never depend on it."""
     from lu_machinery.common.git_credentials import repository_registry
     from lu_machinery.dispatcher import git
 
+    def check(target: str, detail: str) -> dict[str, Any]:
+        return _check(target, ok=not detail, status=None, elapsed=0.0, detail=detail)
+
+    try:
+        repositories = repository_registry(git._fleet_repos_path())
+    except (OSError, ValueError):
+        return [check("worktree_registry", "the fleet catalog cannot be read")]
     checks = []
-    for key, repository in repository_registry(git._fleet_repos_path()).items():
+    for key, repository in repositories.items():
         if not repository.get("worktree_registry"):
             continue
-        checkout, info = git.resolve_repo(key)
-        registry = git.registry_path(checkout, info)
-        if registry is None or not (checkout / ".git").exists():
-            continue  # this server has no checkout of that repository
+        try:
+            checkout, info = git.resolve_repo(key)
+            registry = git.registry_path(checkout, info)
+            if registry is None or not (checkout / ".git").exists():
+                continue  # this server has no checkout of that repository
+        except (OSError, ValueError):
+            checks.append(check(f"worktree_registry:{key}", "the checkout cannot be resolved; check LU_REPOS_ROOT"))
+            continue
         detail = "" if os.path.lexists(registry) else "absent"
         try:
             git.read_registry(registry)
         except (OSError, ValueError, RecursionError):
             detail = "damaged"
-        checks.append(_check(f"worktree_registry:{key}", ok=not detail, status=None, elapsed=0.0, detail=detail))
+        checks.append(check(f"worktree_registry:{key}", detail))
     return checks
 
 

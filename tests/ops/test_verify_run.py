@@ -2340,3 +2340,29 @@ def test_host_area_names_a_checkout_without_a_usable_worktree_registry(tmp_path,
     receipt = verify_run.run(["host"])
     assert [(row["target"], row["detail"]) for row in receipt["areas"][0]["checks"]] == [("worktree_registry:declared", detail)]
     assert receipt["ok"] is (detail == "")
+
+
+@pytest.mark.parametrize(("catalog", "target", "detail"), [
+    (None, "worktree_registry:kube-dojo", "the checkout cannot be resolved; check LU_REPOS_ROOT"),
+    ("[", "worktree_registry", "the fleet catalog cannot be read"),
+])
+def test_host_receipt_survives_a_registry_that_cannot_be_looked_up(tmp_path, monkeypatch, catalog, target, detail) -> None:
+    """Defect class (#3323): the installed command, run from a shell without checkout roots, dies before any unit check."""
+    from lu_machinery.common import repo_root
+    from lu_machinery.dispatcher import git
+    from lu_machinery.orchestration import dispatch_isolation
+
+    for name in (repo_root.REPOS_ROOT_ENV, repo_root.LU_PRIMARY_ROOT_ENV, repo_root.PRIMARY_ROOT_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(repo_root, "_IN_TREE_SOURCE", False)
+    path = verify_run.machinery_path("config/fleet_repos.yaml")
+    if catalog is not None:
+        path = tmp_path / "fleet_repos.yaml"
+        path.write_text(catalog, encoding="utf-8")
+    monkeypatch.setattr(git, "_fleet_repos_path", lambda: path)
+    monkeypatch.setattr(verify_run, "pinned_units", lambda text: ["a.service"])
+    monkeypatch.setattr(dispatch_isolation, "resolve_user_bus", lambda env: SimpleNamespace(unavailable=None, env={}))
+    monkeypatch.setattr(verify_run.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout="active\n"))
+    receipt = verify_run.run(["host"])
+    assert [(row["target"], row["ok"], row["detail"]) for row in receipt["areas"][0]["checks"]] == [
+        ("a.service", True, ""), (target, False, detail)]
