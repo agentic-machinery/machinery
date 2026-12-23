@@ -9,8 +9,9 @@ command, brief and environment in memory only, and runs that same dispatch again
 capacity. Placement and every admission check run again on each try.
 
 Order is reviews first, then oldest first, among the tickets that wait for the same capacity on the same server. A
-ticket held back by something else (a subscription, a release hold) keeps its place but holds back nobody. The last
-order check and the publication of the start are one step under the queue lock.
+start gets its place when it joins the queue, so a new one is behind every ticket of its priority. A ticket held back
+by something else too (a subscription, a release hold) keeps its place but holds back nobody. The last order check
+and the publication of the start are one step under the queue lock.
 
 One rule decides who speaks for a start. Its run is *answered* once the task record with its nonce has a supervisor
 PID or a final status. Until then the ticket stays, whatever else exists: a creation hold can still be discarded.
@@ -114,8 +115,9 @@ def _save(ticket: Ticket) -> None:
     placement._write_json(directory() / ticket["file"], ticket, root=tasks_dir())
 
 
-def _order(ticket: Ticket) -> tuple[bool, str]:
-    return not ticket["review"], ticket["queued_at"]
+def _order(ticket: Ticket) -> tuple[bool, bool, str]:
+    queued_at = ticket["queued_at"]  # None: a start that has not joined, which is behind all of its priority that have
+    return not ticket["review"], queued_at is None, queued_at or ""
 
 
 def tickets() -> list[Ticket]:
@@ -153,7 +155,7 @@ def _ahead(ticket: Ticket, servers: Iterable[str]) -> list[Ticket]:
 
     wanted = set(servers)
     return [other for other in tickets()
-            if other["file"] != ticket["file"] and _order(other) < _order(ticket) and other["host_full"]
+            if other["file"] != ticket["file"] and _order(other) < _order(ticket) and other["holds_back"]
             and same_capacity(other)
             and _own_record(other) is None and _alive(other)]  # with a record it has its capacity, or is over
 
@@ -333,6 +335,7 @@ class Submission:
         self.at_once = False  # refused instead of queued
         self.ticket: Ticket | None = None
         self.passes_line = False  # forced, or the queue is off
+        self.metered = False  # this try is past the early checks, which read no subscription
         # Removed here, so no worker or nested dispatch inherits it.
         if own := os.environ.pop(TICKET_ENV, None):
             name, _, run_nonce = own.partition(":")
@@ -364,7 +367,7 @@ class Submission:
             "server": server, "servers": [server or placement.MAIN],
             "write": args.mode in dispatch_admission.WRITE_CAPABLE_MODES,
             "review": dispatch_admission.is_read_only_review(vars(args)),
-            "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "queued_at": store.now(), "tries": 0,
+            "submitter": args.initiator or os.environ.get(TASK_ID_ENV), "queued_at": None, "tries": 0,
             "cancelling": False, "refusal_reason": None, "never_started_reason": str(StartRefusal.CAPACITY),
         }
         self.passes_line = args.force_admission is not None or not enabled()
@@ -404,10 +407,8 @@ class Submission:
 
         if self.request is None:
             return
+        self._can_use(decision)
         target = placement.MAIN if decision is None else decision.server
-        if decision is not None and self.request["server"] is None:
-            self.request["servers"] = sorted({placement.MAIN, target, *decision.scores, *(
-                name for name, code in decision.refused.items() if code in _PEER_FOR_NOW)})
         self._in_order(target)
         # The early check that follows looks at the host for writers only; a waiting reader comes back every pause.
         if self.ticket is not None and target == placement.MAIN and not self.request["write"]:
@@ -415,6 +416,19 @@ class Submission:
                                           record_shadow=False)
             if not now.admitted:
                 host_admission.report(now)
+
+    def confirmed(self, decision: placement.Decision | None) -> None:
+        """Before the first check that reads the subscription; by now the chosen peer has checked the exact commit."""
+        if self.request is not None:
+            self._can_use(decision)
+            self.metered = True
+
+    def _can_use(self, decision: placement.Decision | None) -> None:
+        """Name the servers this start can wait for. A peer that refused the job itself is none of them."""
+        request = cast("Ticket", self.request)
+        if request["server"] is None:
+            request["servers"] = sorted({placement.MAIN} if decision is None else {placement.MAIN, *decision.scores, *(
+                name for name, code in decision.refused.items() if code in _PEER_FOR_NOW)})
 
     def _in_order(self, target: str) -> None:
         from lu_machinery.dispatcher import host_admission
@@ -451,16 +465,20 @@ class Submission:
         if self.ticket is None and (self.request is None or self.at_once or not full):
             return False
         limits = _limits(exc) or [str(reason or bucket)]
+        if self.ticket is not None and not self.metered and "subscription" in set(self.ticket["limits"]).difference(limits):
+            limits.append("subscription")  # this try ended before the subscription was read again
+        # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
+        holds_back = full and (_HOST_LIMITS | _PEER_FULL).issuperset(limits)
         if self.ticket is None:
             try:
-                ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "host_full": True})
+                ticket = self._enqueue({**cast("Ticket", self.request), "limits": limits, "holds_back": holds_back})
             except (OSError, RuntimeError, ValueError) as failure:
                 print(f"dispatcher: could not queue this start: {type(failure).__name__}", file=sys.stderr)
                 return False
             raise Queued(ticket) from None
         with _locked():
             if (held := _held(self.ticket)) is not None:
-                _save({**held, "limits": limits, "host_full": full, "servers": self.ticket["servers"],
+                _save({**held, "limits": limits, "holds_back": holds_back, "servers": self.ticket["servers"],
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
@@ -485,6 +503,7 @@ class Submission:
             retire(previous)
         with _locked():
             self._join(ticket)
+            ticket["queued_at"] = store.now()  # its place in line, given under the lock
             if store.read(ticket["task_id"], missing_ok=True) is not None:
                 raise ValueError(_ID_SPENT)
             process, _launch = dispatch_isolation.spawn_detached_worker(
@@ -530,7 +549,8 @@ def main(argv: Sequence[str]) -> int:
             return 0
         if ticket["cancelling"]:
             break
-        if all(_ahead(ticket, [server]) for server in ticket["servers"]):
+        # Only for a start pinned to one server: for another, placement may find one that its last try could not use.
+        if ticket["server"] is not None and enabled() and _ahead(ticket, [ticket["server"]]):
             continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
         if tried.returncode != os.EX_TEMPFAIL:

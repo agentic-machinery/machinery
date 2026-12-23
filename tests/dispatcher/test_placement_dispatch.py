@@ -536,6 +536,23 @@ def test_automatic_placement_leaves_a_peer_to_the_start_that_waits_for_it(world,
     assert (store.read("small")["server"], store.read("small")["placement"]["refused"]) == ("main", {PEER: "queue_order"})
 
 
+def test_a_waiting_start_does_not_hold_a_peer_that_refused_its_commit(world, monkeypatch):
+    """Defect class (F19): a start waiting for main keeps others off an idle peer that cannot run it (#2996)."""
+    world.enable(weight="normal")
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    world.hands.cannot_run = "placed_site_deps_invalid"
+    code, output = world.dispatch(task="waits", initialize_process=True)
+    assert code == 0 and "queued at position 1 (limit hit: host_memory)" in output.err, output.err
+    assert [ticket["servers"] for ticket in queue.tickets()] == [["main"]]
+    world.hands.cannot_run = None
+    code, output = world.dispatch("--server", PEER, "--prompt", "Another job.", task="on-peer", initialize_process=True)
+    assert code == 0 and store.read("on-peer")["server"] == PEER, output.err
+
+
 @pytest.mark.parametrize("case", ["branch", "pr", "fifo", "write-inputs", "symlink", "not-directory", "link", "hardlink", "unreadable",
                                 "traversal", "count", "budget", "control"])
 def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):

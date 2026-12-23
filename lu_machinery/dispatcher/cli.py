@@ -1710,6 +1710,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         if takeover_grant is not None
         else contextlib.nullcontext()
     )
+    if submission is not None:
+        submission.confirmed(placement_decision)
     with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
         decision = host_admission.check(
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),

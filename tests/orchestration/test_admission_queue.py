@@ -80,6 +80,7 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
             submission.arrive(args, "codex", decision)
             if early:  # before dispatch frees the id
                 early()
+            submission.confirmed(decision)
             if (ended := store.read(task_id, missing_ok=True)) is not None:
                 queue.retire(ended)  # as dispatch does for an id whose last run never started
             if meanwhile is not None:
@@ -554,7 +555,7 @@ def test_a_reader_waits_behind_an_older_writer_only_for_what_both_need(waiting):
     writer = _submit("writer", brief=b"1", refusal=_refusal("write_workers", "load")).ticket
     assert _submit("reader", brief=b"2", mode="read-only").ticket["limits"] == ["queue_order"]
     queue.cancel("reader")
-    queue._save({**writer, "limits": ["write_workers", "subscription"]})
+    queue._save({**writer, "limits": ["write_workers"]})
     assert isinstance(_submit("other-reader", brief=b"3", mode="read-only"), queue.Submission)
 
 
@@ -568,7 +569,7 @@ def test_a_writer_that_lacks_a_slot_on_main_still_holds_the_peer_it_waits_for(wa
 def test_the_waiting_process_tries_only_in_its_turn(waiting, monkeypatch):
     """Defect class: a queued start tries out of turn, so each pause runs every waiting job's checks on a full host."""
     _submit("first", brief=b"1", refusal=_refusal())
-    second = _submit("second", brief=b"2", refusal=_refusal()).ticket
+    second = _submit("second", "--server", "main", brief=b"2", refusal=_refusal()).ticket
     tries, looked = [], []
 
     def sleep(_seconds):
@@ -580,6 +581,19 @@ def test_the_waiting_process_tries_only_in_its_turn(waiting, monkeypatch):
     monkeypatch.setattr(queue.time, "sleep", sleep)
     _wait_on(monkeypatch, waiting, 1, second)
     assert looked == [0, 0, 0] and len(tries) == 1
+
+
+@pytest.mark.parametrize("server", [(), ("--server", "main")])
+def test_a_start_is_tried_when_its_last_try_no_longer_tells_where_it_can_run(waiting, monkeypatch, server):
+    """Defect class (F21): a start waits behind another for main while a peer is back, or after the queue was turned off."""
+    _submit("first", brief=b"1", refusal=_refusal())
+    second = _submit("second", *server, brief=b"2", refusal=_refusal()).ticket
+    if server:
+        monkeypatch.setattr(queue, "enabled", lambda: False)
+    tries = []
+    monkeypatch.setattr(queue, "_attempt", lambda *a: tries.append(a) or subprocess.CompletedProcess([], 2, b"", b"x"))
+    _wait_on(monkeypatch, waiting, 1, second)
+    assert len(tries) == 1 and [ticket["task_id"] for ticket in queue.tickets()] == ["first"]
 
 
 def test_only_a_start_that_can_still_take_the_capacity_holds_others_back(waiting, monkeypatch):
@@ -594,6 +608,18 @@ def test_only_a_start_that_can_still_take_the_capacity_holds_others_back(waiting
     assert queue._ahead(behind, ["main"]) == []
 
 
+@pytest.mark.parametrize("other", ["subscription", "release_hold"])
+def test_a_start_that_freed_capacity_would_not_start_holds_nobody_back(waiting, monkeypatch, other):
+    """Defect class (F20): capacity stays unused, because the first in line also waits for something else."""
+    ticket = _submit("both", brief=b"1", refusal=_refusal("worker_memory_pool", other)).ticket
+    assert isinstance(_submit("fits", brief=b"2"), queue.Submission)
+    if other == "subscription":  # a try that ends at the early checks did not read it again
+        assert _retry(monkeypatch, ticket, early=_full).ticket and queue._held(ticket)["limits"] == ["load", "subscription"]
+        assert isinstance(_submit("fits-too", brief=b"3"), queue.Submission)
+    _retry(monkeypatch, ticket, _refusal("load"))  # only the host is full now
+    assert _submit("behind", brief=b"4").ticket["limits"] == ["queue_order"]
+
+
 def test_a_job_waits_only_behind_those_that_can_use_the_same_server(waiting, monkeypatch):
     """Defect class: a job that can run only on main holds back one a peer has room for."""
     _submit("main-only", brief=b"1", refusal=_refusal(), decision=placement.Decision("main", "class not placeable"))
@@ -606,8 +632,10 @@ def test_a_job_waits_only_behind_those_that_can_use_the_same_server(waiting, mon
     _wait_on(monkeypatch, waiting, 1, second)
     assert len(tried) == 1
     # And a later one cannot take the peer from an earlier one that could use it.
-    _submit("both", brief=b"4", refusal=_refusal(), decision=_placed("main", "peer"))
+    both = _submit("both", brief=b"4", refusal=_refusal(), decision=_placed("main", "peer")).ticket
     assert _submit("pinned", "--server", "peer", brief=b"5", decision=_placed("peer")).ticket["limits"] == ["queue_order"]
+    _retry(monkeypatch, both, _refusal())  # placement was turned off: no peer can run it now
+    assert queue._held(both)["servers"] == ["main"]
 
 
 @pytest.mark.parametrize(("flags", "server"), [((), "main"), (("--force-admission", "operator order"), "peer")])
@@ -677,16 +705,14 @@ def test_a_try_whose_job_ended_and_was_queued_again_does_not_run_or_change_the_n
 
 
 def test_the_last_check_and_the_start_are_one_step(waiting):
-    """Defect class: two copies pass the early checks together, one queues, the other starts, and the job runs twice."""
+    """Defect class: two starts pass the early checks together, one queues, and the other runs it twice or passes it (F18)."""
     copy = _submit("copy", meanwhile=lambda: _submit("first", refusal=_refusal()))
     assert copy.joined and copy.ticket["task_id"] == "first" and store.read("copy", missing_ok=True) is None
     queue.cancel("first")
 
-    def an_earlier_one_queues():
-        queue._save({**_submit("earlier", brief=b"earlier", refusal=_refusal()).ticket, "queued_at": ""})
-
-    late = _submit("late", brief=b"late", meanwhile=an_earlier_one_queues)
+    late = _submit("late", brief=b"late", meanwhile=lambda: _submit("earlier", brief=b"earlier", refusal=_refusal()))
     assert late.ticket["limits"] == ["queue_order"] and store.read("late", missing_ok=True) is None
+    assert [ticket["task_id"] for ticket in queue.tickets()] == ["earlier", "late"]
 
 
 def test_the_reservation_publishes_inside_the_queue_lock(waiting, monkeypatch):
