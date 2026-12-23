@@ -440,6 +440,50 @@ def test_a_same_head_or_older_witness_supersedes_nothing(orphan_head, orphan_min
         lineage(orphan, witness)
 
 
+def incomplete_reply(explanation="CI was still pending.", findings=()):
+    return json.dumps({
+        "schema_version": "code-review-findings.v1", "findings": list(findings),
+        "overall": {"correctness": "uncertain", "explanation": explanation, "confidence": 0.5, "review_complete": False},
+    })
+
+
+@pytest.mark.parametrize("family", ["openai", "anthropic"])
+@pytest.mark.parametrize(
+    "reply",
+    [incomplete_reply(), f"```json\n{incomplete_reply()}\n```", incomplete_reply("I could not complete the review.")],
+    ids=["bare", "fenced", "declared-in-prose"],
+)
+def test_a_later_same_head_approve_answers_a_refused_incomplete_attempt(reply, family):
+    """Defect class (#3042): the attempt the recorder refuses to publish blocks the lineage although its retry approved."""
+    with pytest.raises(recorder.IncompleteReview):
+        recorder._review_verdict_and_count(reply, for_publication=True)
+    attempt = review("sol-r1", APPROVED, reply, minute=1, publish=False)
+    seats, superseded = lineage(attempt, review("retry-r2", APPROVED, "VERDICT: APPROVE", minute=2, family=family))
+    assert seats == [family]
+    assert [(item["task"], item["verdict"], item["superseded_by"]["task"]) for item in superseded] == [
+        ("sol-r1", "BLOCKED", "retry-r2")
+    ]
+
+
+@pytest.mark.parametrize(
+    "witness",
+    [
+        lambda: review("other-r2", APPROVED, "VERDICT: APPROVE", minute=1, family="anthropic"),
+        lambda: review("other-r2", APPROVED, "VERDICT: REQUEST_CHANGES", minute=3, family="anthropic"),
+        lambda: review("other-r2", APPROVED, "VERDICT: APPROVE", minute=3, family="anthropic", publish=False),
+        lambda: review("other-r2", APPROVED, "VERDICT: APPROVE", minute=3, family="anthropic", profile="ukrainian"),
+        lambda: review("other-r2", CANDIDATE, "VERDICT: APPROVE", minute=3, family="anthropic"),
+    ],
+    ids=["earlier", "rejection", "unpublished", "other-profile", "other-head"],
+)
+def test_only_a_later_published_same_head_approve_answers_an_incomplete_attempt(witness):
+    """Defect class (#3042): an unfinished review leaves the lineage without a completed approval of its head."""
+    attempt = review("sol-r1", APPROVED, incomplete_reply(), minute=2, publish=False)
+    assert report(attempt, witness()) == []
+    with pytest.raises(LineageRefused, match="review task sol-r1 finished but its verdict is unpublished"):
+        lineage(attempt, witness())
+
+
 def test_an_approval_at_the_candidate_head_never_supersedes_to_prove_the_approved_head(monkeypatch):
     # One exact-head approval certifies the head. A historical second-review rejection on
     # another SHA does not, and an unpublished review still refuses lineage.

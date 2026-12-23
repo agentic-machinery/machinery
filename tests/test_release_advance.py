@@ -2664,6 +2664,50 @@ def test_pending_release_ci_never_consumes_review_dispatch(tmp_path: Path, post:
     assert [event for event, _ in ports.events] == ["dispatch_review"]
 
 
+@pytest.mark.parametrize(
+    "first,second,admitted",
+    [("success", "skipped", False), ("success", "neutral", False), ("skipped", "success", True)],
+)
+def test_required_check_is_judged_on_the_rebound_latest_run(first: str, second: str, admitted: bool) -> None:
+    """Defect class (#3042): an earlier success of an anonymous duplicate run hides that the latest run was skipped."""
+    head, repo = REL_134_ADOPT_HEAD, PRODUCT_REPO
+    runs = [
+        {
+            "id": number, "name": "CI Gate", "head_sha": head, "status": "completed", "conclusion": conclusion,
+            "started_at": f"2026-12-17T12:0{number}:00Z", "completed_at": f"2026-12-17T12:0{number}:30Z",
+            "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": number},
+            "html_url": f"https://github.com/{repo}/runs/{number}",
+            "details_url": f"https://github.com/{repo}/actions/runs/{number}/job/{number}",
+        }
+        for number, conclusion in ((1, first), (2, second))
+    ]
+    documents: dict[str, object] = {
+        f"repos/{repo}/commits/{head}/check-runs?filter=all&per_page=100": {"total_count": 2, "check_runs": runs},
+        **{
+            f"repos/{repo}/actions/runs/{number}": {
+                "id": number, "head_sha": head, "check_suite_id": number, "workflow_id": 7, "name": "CI Gate",
+            }
+            for number in (1, 2)
+        },
+    }
+    # GitHub's rollup names neither row's workflow, so only the REST reads order the two runs.
+    bound = {"headRefOid": head, "statusCheckRollup": [
+        {
+            "__typename": "CheckRun", "name": run["name"], "status": "COMPLETED",
+            "conclusion": str(run["conclusion"]).upper(), "detailsUrl": run["details_url"],
+            "startedAt": run["started_at"], "completedAt": run["completed_at"],
+        }
+        for run in runs
+    ]}
+    waiting = release_advance.release_ci_wait(bound, documents.get, repo, 14041, head, "adopt", "0.1.134")
+    if admitted:
+        assert waiting is None
+    else:
+        assert waiting is not None
+        assert (waiting.status, waiting.step) == ("waiting", "adopt_ci")
+        assert "waiting for required check(s) CI Gate" in waiting.detail
+
+
 def test_incomplete_release_attempt_neither_loops_nor_masks_same_head_verdict(tmp_path: Path) -> None:
     """Defect class: recording the unfinished run ahead of a completed retry or retrying without a bound."""
     ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))

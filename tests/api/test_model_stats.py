@@ -929,6 +929,7 @@ def _git_fixture(tmp_path, monkeypatch) -> Path:
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "fixture")
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "fixture@example.invalid")
+    monkeypatch.setattr(stats, "landed_size_by_sha", {})  # no test starts with another test's measurements
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q", "--initial-branch=main", "--template=")
@@ -3979,11 +3980,37 @@ def test_author_quality_stratifies_published_rounds_by_risk_and_landed_diff_size
         ("large", 1, 1.0, 1.0, 1.0, 0.0, True), ("unknown", 1, 1.0, 0.0, 0.0, 1.0, True),
     ]
     # The shallow boundary contains only PR 36. Its tree is large, but its parent and exact diff are missing.
+    stats.landed_size_by_sha.clear()
     shallow = tmp_path / "shallow"
     _git(tmp_path, "clone", "-q", "--depth=1", (tmp_path / "repo").as_uri(), str(shallow))
     monkeypatch.setattr(stats, "resolve_fleet_repo", lambda *args, **kwargs: (None, shallow))
     (author,) = stats.collect(batch_state, tmp_path, NOW)["page_windows"]["7d"]["author_risks"]
     assert author["by_risk"][0]["by_size"][0]["size"] == "unknown"
+
+
+def test_a_landed_commit_is_measured_once(tmp_path, monkeypatch):
+    """Defect class: diffing every merged commit again on each refresh, or losing a size read from the kept map."""
+    merge = _merged_history(tmp_path, monkeypatch)
+    measured = []
+    run = stats.subprocess.run
+
+    def counted(command, **options):
+        if "diff-tree" in command:
+            measured.append(options["input"].split())
+        return run(command, **options)
+
+    monkeypatch.setattr(stats.subprocess, "run", counted)
+
+    def sizes(*numbers):
+        reviewed = {("machinery", str(number)) for number in numbers}
+        landing = stats.scan_landing(tmp_path, NOW - timedelta(days=30), reviewed_prs=reviewed)
+        return [landing.prs["machinery", str(number)].size for number in numbers]
+
+    first = merge("Feature (#1)", -3, lines=10)
+    assert sizes(1) == ["small"]
+    second = merge("Feature (#2)", -2, lines=500)
+    assert sizes(1, 2) == ["small", "medium"] == sizes(1, 2)
+    assert measured == [[first], [second]]
 
 
 def test_post_merge_rework_deduplicates_same_repo_fixes_in_a_complete_week(tmp_path, monkeypatch):

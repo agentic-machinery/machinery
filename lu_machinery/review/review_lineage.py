@@ -11,7 +11,9 @@ head (review policy v2.2, Recording the verdict; #1738). Unknown, unpublished or
 in-flight evidence refuses. A finished run whose verdict was never published
 stops refusing only when its seat recorded a later verdict at another head
 (:func:`superseded_runs`; designated approval: CTO proposal, Sol 6.1 APPROVE
-WITH CHANGES, advisory task cto-e08a-advlineage-sol). A finished run whose
+WITH CHANGES, advisory task cto-e08a-advlineage-sol), or when the recorder
+refuses it as an incomplete attempt without findings and any reviewer's later
+APPROVE of the same head is published (#3042). A finished run whose
 only outcome is a published capability failure
 (``scripts/review/capability_failure.py``) has no verdict and fills no seat.
 A terminal run that is not ``done``, has no reply, and whose record proves
@@ -548,20 +550,35 @@ def _finished_verdict(run: ReviewRun) -> tuple[str, str, int | str, str, str, st
         or run.record.get("pinned_head") not in (None, sha)
     ):
         return None
+    findings: int | str
     try:
-        verdict, findings = recorder._review_verdict_and_count(run.reply)
+        if _incomplete_attempt(run.reply):
+            # Its explanation may say so too, which the verdict reader refuses.
+            verdict, findings = "BLOCKED", 0
+        else:
+            verdict, findings = recorder._review_verdict_and_count(run.reply)
         model, family = recorder.reviewer_identity(run.record)
     except recorder.RecordError:
         return None
     return sha, verdict, findings, model, family, started
 
 
+def _incomplete_attempt(reply: str) -> bool:
+    """Whether the recorder refuses to publish ``reply`` as an unfinished attempt without findings."""
+    try:
+        recorder._review_verdict_and_count(reply, for_publication=True)
+    except recorder.RecordError as exc:
+        return isinstance(exc, recorder.IncompleteReview)
+    return False
+
+
 def _supersede(
     runs: Sequence[ReviewRun], markers: Sequence[Mapping[str, Any]], events: set[tuple[str, str]]
 ) -> list[dict[str, Any]]:
-    """Each finished, unpublished, unclassified run that a later verdict of its own seat supersedes."""
+    """Each finished, unpublished, unclassified run that a later verdict supersedes (:func:`superseded_runs`)."""
     witnesses = []
     orphans = []
+    incomplete = set()
     for run in runs:
         evidence = _finished_verdict(run)
         if evidence is None:
@@ -586,9 +603,12 @@ def _supersede(
                         "model": model,
                         "family": family,
                         "profile": profile,
+                        "of_record": not any(m.get("void") or recorder.is_second_review(m) for m in published),
                     }
                 )
         elif (run.task_id, started) not in events:
+            if _incomplete_attempt(run.reply or ""):
+                incomplete.add((run.task_id, started))
             orphans.append(
                 {
                     "task": run.task_id,
@@ -606,12 +626,17 @@ def _supersede(
         later = [
             witness
             for witness in witnesses
-            if (witness["family"], witness["profile"]) == (orphan["family"], orphan["profile"])
-            and witness["head"] != orphan["head"]
+            if witness["profile"] == orphan["profile"]
             and witness["started"] > orphan["started"]
+            and (
+                witness["family"] == orphan["family"]
+                if witness["head"] != orphan["head"]
+                else (orphan["task"], orphan["started"]) in incomplete
+                and witness["verdict"] == "APPROVED" and witness["of_record"]
+            )
         ]
         if later:
-            # The seat's latest recorded verdict is the one that counts.
+            # The latest recorded verdict is the one that counts.
             witness = max(later, key=lambda item: item["started"])
             superseded.append(
                 {
@@ -639,12 +664,15 @@ def _pr_review_runs(runs: Sequence[ReviewRun], published: set[tuple[str, str]]) 
 def superseded_runs(
     *, runs: Sequence[ReviewRun], comments: Sequence[Mapping[str, Any]], login: str, exclude_head: str | None = None
 ) -> list[dict[str, Any]]:
-    """Finished runs whose verdict was never published and that a later verdict of their seat supersedes.
+    """Finished runs whose verdict was never published and that a later verdict supersedes.
 
     A seat is a reviewer family with a normalized review profile, and its
     latest recorded verdict is the one that counts (review-loop policy). The
     witness is a finished run whose intact published verdict matches its own
     record, from the same seat, at a different head, started strictly later.
+    An incomplete attempt without findings, which the recorder refuses to
+    publish, states no verdict: a later published APPROVE of the same head and
+    profile supersedes it too, from any reviewer family (#3042).
     A run with a capability-failure event, a run whose reply, verdict or
     reviewer identity does not hold, and everything at ``exclude_head`` (the
     round being recorded) neither is superseded nor supersedes. Each entry
@@ -1017,7 +1045,7 @@ def check_lineage(
 
     Every published verdict must belong to a run on record, and every run must
     be terminal. A finished (``done``) run's verdict, model, family and start
-    must match its published marker, unless a later verdict of its seat
+    must match its published marker, unless a later verdict
     supersedes it (:func:`superseded_runs`), and any other run's reply must
     carry no verdict at all. A terminal run that is not ``done`` and whose reply
     is missing counts as carrying no verdict when :func:`_provider_never_ran`
@@ -1085,6 +1113,8 @@ def check_lineage(
                 capability_failure.require_bound(events[0], run.task_id, run.record, run.reply)
                 classified.add((run.task_id, events[0].started))
                 continue
+            if (run.task_id, started) in superseded:
+                continue
             verdict = recorder._review_verdict_and_count(run.reply)[0]
             published_model = next((m["model"] for m in published
                                     if not m.get("void") and not recorder.is_second_review(m)), None)
@@ -1097,8 +1127,6 @@ def check_lineage(
         except recorder.RecordError as exc:
             raise LineageRefused(f"review task {run.task_id} evidence refused: {exc}") from None
         if not published:
-            if (run.task_id, started) in superseded:
-                continue
             raise LineageRefused(f"review task {run.task_id} finished but its verdict is unpublished")
         for marker in published:
             if (
