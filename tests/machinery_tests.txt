@@ -599,7 +599,6 @@ tests/orchestration/test_reused_worktree_retention.py
 tests/orchestration/test_run_scheduled_backup.py
 tests/orchestration/test_safe_git_context.py
 tests/orchestration/test_scheduled_worktree_cleanup.py
-tests/orchestration/test_session_markers.py
 tests/orchestration/test_settle_public_causes.py
 tests/orchestration/test_stale_task_records.py
 tests/orchestration/test_stalled_work.py
