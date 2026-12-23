@@ -547,6 +547,9 @@ def test_relative_ruff_bin_resolves_to_absolute_for_other_root(
         ("return isinstance(data.get('state'), str) and data.get('state') in KNOWN", []),
         ("state = data.get('state')\n    if not isinstance(state, str):\n        return None\n    return state in KNOWN", []),
         ("return isinstance(state := data.get('state'), str) and state in KNOWN", []),
+        ("return type(state := data.get('state')) is str and state in KNOWN", []),
+        # Logging the type checks nothing.
+        ("print(type(state := data.get('state')))\n    return state in KNOWN", [7]),
         ("return data.get('state') in ('a', 'b') or data.get('state') in ORDERED", []),
         ("return os.environ.get('MODE') in KNOWN", []),
         ("state = data.get('state')\n    state = str(state)\n    return state in KNOWN", []),
@@ -603,6 +606,8 @@ def test_local_rule_freezes_existing_sites_once_and_then_only_shrinks(
     baseline.write_text(landed.replace('"LU001"\n  ]', "]"), encoding="utf-8")
     assert ratchet.main(args) == 1
     assert "local_rules must name LU001" in capsys.readouterr().err
+    assert ratchet.main([*args, "--write-baseline"]) == 0
+    assert ratchet.main(args) == 0
     add_site("after_landing")
     # Neither rows written by hand nor a removed marker reopen the freeze.
     current, _fatal = ratchet.collect(root, Path(args[-1]))

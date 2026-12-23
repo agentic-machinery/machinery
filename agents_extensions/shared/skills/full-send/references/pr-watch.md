@@ -43,13 +43,12 @@ empty. Classify every failed job before you act:
 
 | Kind | Evidence | Action |
 | --- | --- | --- |
-| **Failing test node** | A JUnit failure or error, or a pytest `FAILED` or `ERROR` line, whatever the diff touches | Never infrastructure: never rerun, re-enqueue or quarantine it. Fix the test or the code, or delete the test with the reason in the commit and a note on its issue. Outside your owned paths, ask the CTO for a grant or a fix owner, with run and node IDs. |
+| **Failing test node** | A JUnit failure or error, or a pytest `FAILED` or `ERROR` line, whatever the diff touches | Never infrastructure: fix it or delete the test, as rules core P4 says; never rerun, re-enqueue or quarantine it. Outside your owned paths, ask the CTO for a grant or a fix owner, with run and node IDs. |
 | **The change's own checks** (a failing test node counts) | The job log | Fix it in the authoring lane. A second such failure on this PR means stop and report; fix commits and new owners do not reset the count. |
 | **Infrastructure** | No failing test node, and a cause in the log that rules core P4 names, such as a lost runner. A cancelled job alone proves nothing. | Post [the evidence](../../../../../docs/runbooks/ci-gate.md) on the PR, then one `"$PY" -m lu_machinery.publish run-rerun --number <run-id>`, or one re-enqueue after an ejection, per unchanged approved head. Another failure on that head goes to the CTO. |
 | **Unknown** | Anything else | Stop and report. |
 
-Nothing waives a required check. After a base-branch fix, refresh with
-`"$PY" -m lu_machinery.publish pr-update-branch --number "$PR"`; `run-rerun` retests the old merge.
+After a base-branch fix, refresh with `"$PY" -m lu_machinery.publish pr-update-branch --number "$PR"` (rules core P4).
 
 ## Owner changes
 
