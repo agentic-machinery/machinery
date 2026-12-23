@@ -110,7 +110,8 @@ Before each round and after each wait, drain the inbox for a
    `no_live_trigger` (a named guard, caller or setting prevents it), `out_of_scope`, `duplicate`. All but
    `fixed` need evidence, which also goes in the next brief.
 6. **Run another round only** for an open blocker, a `not_applicable` claim to confirm, changed behaviour or a
-   moved head. Start at step 0 and put `budget-check`'s `rounds_used`, `final_round` and any extension or
+   moved head that cannot [carry its approval](references/policy.md#carry-an-approval-over-a-clean-update).
+   Start at step 0 and put `budget-check`'s `rounds_used`, `final_round` and any extension or
    `repair_round` receipt in the [delta brief](references/brief.md#delta-rounds-round-2-and-later).
 7. **Record the verdict on the open PR**, unless [pending CI](references/policy.md#recording-the-verdict) is its
    only reason:

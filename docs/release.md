@@ -322,6 +322,11 @@ move to runtime config. It lets preflight check the candidate's configured
 account before the build. The canary and preflight read the accounts when
 they start, so make account changes between cuts.
 
+Use the source invocation also for the first cut after `v0.1.145`. The release tools
+through `v0.1.145` have no release switch check, so they would publish the wheel
+without it. Keep the scheduled release service stopped until a release that contains
+`lu_machinery.release_switch_check` is installed on the host that cuts releases.
+
 Exit 0 means released, or skipped as unchanged. Exit 1 means refused or failed:
 the command stops at that step and sends a Fleet alert to `claude-cto` that
 names the step. The alert is published from `$PRIMARY`, so it reaches the
@@ -545,6 +550,17 @@ does these steps in order:
      script at `$SHA` runs against the installed wheel. Then the agent deployer
      applies to a scratch consumer, and `--check` must verify it. Import alone
      is not acceptance.
+   - **Release switch:** `python -I -m lu_machinery.release_switch_check` runs on the
+     installed wheel. It admits a machinery, a product and a KubeDojo worker, then
+     moves the release pointer and changes the host binding as an install does, in
+     both orders. Between and after the two updates each worker must keep its shell,
+     file tools and Git commits, with hooks that run on its admitted release. This
+     includes workers of releases through `v0.1.145`, which recorded no admission.
+     A projection changed after admission must be refused. A failure stops the cut
+     before the tag. It needs Git and no network, so a rehearsal on another host
+     can run the same command. Workers without a recorded admission survive an
+     install, which changes only the runtime and the canary tools. Change another
+     host setting only when no such worker is running.
    - **Review-contract canary** once on `$SHA`, regardless of which paths
      changed. This replaces the per-PR canary gate; independent PR review and
      CI remain required. It is the candidate's own orchestration (the

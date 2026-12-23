@@ -7590,3 +7590,29 @@ def test_release_brief_rejects_unverified_artifacts_and_identifies_merged_pin(tm
         "post-release", "release/start-0.1.142", "chore(release): record 0.1.141 and start 0.1.142", pin,
     )
     assert HEAD in evidence and "example/product#123" in evidence
+
+
+def test_a_wheel_that_stops_running_workers_stops_the_cut(tmp_path):
+    """Defect class (#3370): a release is tagged although its install takes the tools of running workers."""
+    cut = Cut(work=tmp_path, dry_run=True, machinery_remote="unused", product_remote="unused",
+              machinery_repo=REPO, product_repo="unused", host_python=Path(sys.executable),
+              primary=tmp_path, alert=False, x_agent="claude/test", head=HEAD)
+    cut.built = "9.9.9"
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci-gate.yml"
+    copied = tmp_path / "src/.github/workflows/ci-gate.yml"
+    copied.parent.mkdir(parents=True)
+    shutil.copyfile(workflow, copied)
+    candidate = tmp_path / "venv/bin/python"
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append([str(part) for part in argv])
+        if calls[-1][-1] == "lu_machinery.release_switch_check":
+            raise CutError("exit 1")
+        return subprocess.CompletedProcess(argv, 0, '{"required_hooks": {}}', "")
+
+    cut.run = run
+    with pytest.raises(CutError):
+        cut.resources(candidate)
+    assert calls[-1][0] == str(candidate) and "-I" in calls[-1]
+    assert cut.step == "release switch"

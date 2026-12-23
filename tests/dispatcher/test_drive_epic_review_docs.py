@@ -362,6 +362,8 @@ def test_detached_exact_head_review_launch_settle_and_publication_guards(monkeyp
         "post_commit_status",
         lambda *_args, **_kwargs: pytest.fail("moved head must not publish"),
     )
+    # The checkout proves no clean update from the default branch, so the approval is not carried.
+    monkeypatch.setattr(recorder, "_review_repository_root", lambda *_args: tmp_path)
     with pytest.raises(recorder.RecordError, match="PR head moved since review"):
         recorder.record(
             review_task,

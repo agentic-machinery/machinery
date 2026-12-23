@@ -334,7 +334,8 @@ and takes effect once it lands.
 The step fails the candidate unless every PR in it, earlier queue entries
 included, has `fleet/cross-family-review` = `success` on its current head.
 GitHub keeps one current state per context, so a later failure overrides an
-earlier success and a moved head carries no approval. A head with no status
+earlier success and a moved head carries no approval until the recorder posts one
+at it (a new review, or an approval carried over one clean update from `main`). A head with no status
 passes only when its squash diff is Trivial (review policy section 2).
 Membership is the candidate's first-parent squash chain from its merge base
 with the live `main` tip. Each squash must be one paginated merge-queue entry,

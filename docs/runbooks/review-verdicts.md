@@ -9,6 +9,7 @@ for recorder commands to keep the worktree off Python's import path.
 
 - **Readable header:** `Reviewer effort: <effort>` appears directly beneath `Reviewer model: <model>`, where `<effort>` is the canonical catalog effort level (`low`, `medium`, `high`, `xhigh`, `max`, `minimal`, `thinking`, `thinking-<level>`) or `unknown` when unattested/absent (`model_stats_rows.comparison_effort(model_stats_rows.effective_effort(task))`).
 - **Terminal marker:** `<!-- cf-verdict v1 ... effort=<effort> -->`. `lu_machinery.orchestration.integration_sweep.parse_marker()` requires the readable `Reviewer effort:` line to match the marker's `effort=` token.
+- **Carried approval:** `Carried from: <sha>` in the header and `carried_from=<sha>` in the marker name the head the reviewer read, when the recorder repeats an approval after one clean update from the default branch. It is no review: it charges no round and stays out of `publications.jsonl`; `verdict-receipts.jsonl` holds its readback receipt.
 - **Backward compatibility:** Old verdict comments and legacy `publications.jsonl` lines without `effort` remain fully valid and readable.
 - **Publication ledger (`batch_state/model-stats/publications.jsonl`):** `review-publication.v1` stores the optional `effort` field extracted from the verdict marker for reviews of record. Binding second reviews and voided chunks stay out of `publications.jsonl` (so they never enter first-pass statistics) and record a separate local readback receipt in `batch_state/model-stats/verdict-receipts.jsonl` (`review-verdict-receipt.v1`).
 
