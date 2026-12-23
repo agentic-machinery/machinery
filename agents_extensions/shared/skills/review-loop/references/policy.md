@@ -108,9 +108,10 @@ fields. List findings in column order.
   rounds used, full head SHA and each blocker with its owner. The CTO may add one round on that PR, from the
   CTO session, and another with the next `--grant` number each time the last granted round is spent. A review
   that still runs, or one that the CTO can still record as the PR's free
-  [capability failure](#recording-the-verdict), has not spent its round. Each grant names the open blocker as its reason and is numbered on the PR; repeating a number returns its
-  receipt and adds nothing. No PR gets more than six rounds in total, whatever its budget and grants, so
-  learner content, which starts with six, gets none:
+  [capability failure](#recording-the-verdict), has not spent its round. Each grant names the open blocker as
+  its reason and is numbered on the PR; repeating a number returns its receipt and adds nothing. No PR gets
+  more than six rounds in total, whatever its budget and grants, so learner content, which starts with six,
+  gets none:
 
   ```bash
   "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict extend-budget \
