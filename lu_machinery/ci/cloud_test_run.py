@@ -60,6 +60,7 @@ PART = r"tool_result: CLOUD-TESTS {} part (\d+)/(\d+) ([A-Za-z0-9+/=]+)"
 RESULT_KEYS = {"commit", "shard", "shards", "paths", "exit", "counts", "test_seconds", "seconds"}  # what this tool reads
 GONE = re.compile(r"Session not found|is archived")  # the CLI's documented errors; any other one proves nothing
 SESSION_FOLDER = "cloud-test-sessions"  # below the scratch root
+OUTCOMES = ("passed", "failed", "error", "skipped")  # a record may hold other words: they come from the tested branch
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
 
 
@@ -225,12 +226,13 @@ def recorded_sessions(now: datetime) -> tuple[list[dict[str, object]], int]:
             record = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=JSON_DEPTH)
             started, until = (datetime.fromisoformat(record[key]).astimezone(UTC) for key in ("started_at", "read_until"))
             result = record.get("result") or (None if now <= until else "no result")
+            counts = record.get("counts", {})
             rows.append({
                 "repository": str(record["repository"]), "commit": str(record["commit"])[:9],
                 "shard": int(record["shard"]), "shards": int(record["shards"]),
                 "started_at": started.isoformat().replace("+00:00", "Z"),
                 "state": "finished" if result else "running", "result": result and str(result),
-                "counts": {str(outcome): int(count) for outcome, count in record.get("counts", {}).items()},
+                "counts": {outcome: int(counts[outcome]) for outcome in OUTCOMES if outcome in counts},
             })
         except FileNotFoundError:  # the scratch cleanup was faster
             continue

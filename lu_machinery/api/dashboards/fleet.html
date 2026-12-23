@@ -531,11 +531,12 @@ function renderOutside(payload) {
     text(relative(row.started_at)),
     cloudResultCell(row),
   ]);
-  const headers = ["Cloud test session", "State", "Started", "Result"];
+  const headers = ["Tested commit", "State", "Started", "Result"];
   const lost = cloud.unreadable ? `<p class="warn">Session records that cannot be read: ${escapeHtml(cloud.unreadable)}.</p>` : "";
-  if (!rows.length) return `<p class="muted">No cloud test session is recorded on the Monitor's server.</p>${lost}`;
+  const heading = "<h3>Cloud test sessions</h3>";
+  if (!rows.length) return `${heading}<p class="muted">No cloud test session is recorded on the Monitor's server.</p>${lost}`;
   const older = rows.slice(CLOUD_ROWS);
-  return table(headers, rows.slice(0, CLOUD_ROWS), true) + lost
+  return heading + table(headers, rows.slice(0, CLOUD_ROWS), true) + lost
     + (older.length ? collapsed("outside", `${older.length} earlier cloud test sessions`, table(headers, older, true)) : "");
 }
 

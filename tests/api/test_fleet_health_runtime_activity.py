@@ -503,12 +503,12 @@ def test_fleet_seats_carries_cloud_sessions_also_without_the_plane(fleet_panels,
     (folder / "1").write_text("session_private")
     (folder / "1.json").write_text(json.dumps({
         "repository": "owner/repo", "commit": "a" * 40, "shard": 1, "shards": 8, "started_at": "2026-12-23T10:00:00+00:00",
-        "read_until": "2026-12-23T11:00:00+00:00", "result": "failed", "counts": {"passed": 5, "failed": 1}}))
+        "read_until": "2026-12-23T11:00:00+00:00", "result": "failed", "counts": {"passed": 5, "failed": 1, "text of a branch": 1}}))
     response = client.get("/api/fleet/seats")
     assert response.json()["cloud_sessions"]["sessions"] == [{
         "repository": "owner/repo", "commit": "a" * 9, "shard": 1, "shards": 8, "started_at": "2026-12-23T10:00:00Z",
         "state": "finished", "result": "failed", "counts": {"passed": 5, "failed": 1}}]
-    assert "session_private" not in response.text
+    assert "session_private" not in response.text and "text of a branch" not in response.text
 
 
 @pytest.mark.parametrize(("case", "availability"), [
