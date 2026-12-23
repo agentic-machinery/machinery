@@ -56,6 +56,7 @@ both off for text-only talk.
 
 | Seat | What the asked model gets | Test |
 | --- | --- | --- |
+| `agy` | Nothing: refused before the prompt is sent, because AGY runs its web search even when its settings deny every tool (checked with 1.6.3). `ask-agy` uses a read-only dispatch instead. | `test_text_only_talk_with_a_seat_that_keeps_its_tools_is_refused_before_the_prompt` |
 | `claude` | No tool: the launcher starts Claude Code with an empty tool list and without MCP servers, neither from the user's Claude settings nor from an ACPX config file. Only a sealed review keeps its read tools. | `test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page` |
 | `deepseek`, `gemma`, `glm` | No tool: OpenCode runs the ask as its own agent, which denies every tool and has a new name for each launch, and reads no settings from the working folder. So neither the user's settings nor an MCP server gives a tool back. A fixed first line keeps a prompt that starts with `/` from running as an OpenCode command, which could run shell lines and read files without any tool. | `test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows` |
 

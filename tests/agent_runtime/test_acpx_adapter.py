@@ -49,7 +49,6 @@ from lu_machinery.agent_runtime.adapters.acpx import (
     ACPX_EXIT_PERMISSION_DENIED,
     ACPX_PARSED_RESPONSE_LIMIT_BYTES,
     AcpxAdapter,
-    AcpxAgyShadowAdapter,
     AcpxClaudeShadowAdapter,
     AcpxCursorShadowAdapter,
     AcpxDeepSeekShadowAdapter,
@@ -2543,7 +2542,6 @@ def test_claude_adapter_preflight_refuses_incompatible_version(tmp_path, version
 @pytest.mark.parametrize(
     ("adapter_class", "participant", "provider_binary", "version", "model"),
     [
-        (AcpxAgyShadowAdapter, "agy", "agy", "1.1.9", "gemini-4-neon-high"),
         (AcpxGlmShadowAdapter, "glm", "opencode", "1.17.13", "glm-5.3"),
         (AcpxDeepSeekShadowAdapter, "deepseek", "opencode", "1.17.13", "deepseek-v4.1-flash"),
     ],
@@ -2597,49 +2595,40 @@ def test_new_fleet_discussion_seats_use_fixed_confined_commands(
     assert "--agent" in plan.cmd
     command = plan.cmd[plan.cmd.index("--agent") + 1]
     command_tokens = shlex.split(command)
-    # AGY rides the project text ACP server via node; GLM and DeepSeek are
-    # native ``opencode acp --pure`` participants (#6805).
-    assert command_tokens[0] == binaries["node" if participant == "agy" else provider_binary]
-    assert provider_binary in " ".join(command_tokens)
+    # GLM and DeepSeek are native ``opencode acp --pure`` participants (#6805).
+    assert command_tokens[0] == binaries[provider_binary]
     assert plan.cmd[-3:] == ["exec", "-f", "-"]
     assert plan.metadata["model"] == model
     assert plan.metadata["provider_cli_version"] == version
     assert plan.metadata["provider_cli_compatibility"] == {
-        "agy": "text-plan-sandbox-v1",
         "glm": "native-acp-pure-v1",
         "deepseek": "native-acp-pure-v1",
     }[participant]
     assert "--deny-all" in plan.cmd
     assert "--no-fs" in plan.cmd
     assert "--no-terminal" in plan.cmd
-    if participant in ("glm", "deepseek"):
-        invocation_model = {
-            "glm": "zai-coding-plan/glm-5.3",
-            "deepseek": "deepseek/deepseek-flash",
-        }[participant]
-        assert ("--model", invocation_model) in zip(
-            plan.cmd, plan.cmd[1:], strict=False
-        )
-        _assert_acpx_env_overrides(
-            plan.env_overrides,
-            expected={
-                "ACPX_AUTH_OPENCODE_LOGIN": "1",
-                # Its agent name is new for each launch; test_acp_text_only_tools.py covers what it allows.
-                "OPENCODE_CONFIG_CONTENT": plan.env_overrides["OPENCODE_CONFIG_CONTENT"],
-                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
-            },
-        )
-        assert build_agent_env(provider=adapter.name, overrides=plan.env_overrides)[
-            "ACPX_AUTH_OPENCODE_LOGIN"
-        ] == "1"
-        assert build_agent_env(provider=adapter.name, overrides=plan.env_overrides)[
-            "OPENCODE_CONFIG_CONTENT"
-        ] == plan.env_overrides["OPENCODE_CONFIG_CONTENT"]
-    else:
-        assert "--model" not in plan.cmd
-        expected_sdk = tmp_path / "release/node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js"
-        assert command_tokens[command_tokens.index("--sdk-url") + 1] == expected_sdk.as_uri()
-        _assert_acpx_env_overrides(plan.env_overrides, expected={})
+    invocation_model = {
+        "glm": "zai-coding-plan/glm-5.3",
+        "deepseek": "deepseek/deepseek-flash",
+    }[participant]
+    assert ("--model", invocation_model) in zip(
+        plan.cmd, plan.cmd[1:], strict=False
+    )
+    _assert_acpx_env_overrides(
+        plan.env_overrides,
+        expected={
+            "ACPX_AUTH_OPENCODE_LOGIN": "1",
+            # Its agent name is new for each launch; test_acp_text_only_tools.py covers what it allows.
+            "OPENCODE_CONFIG_CONTENT": plan.env_overrides["OPENCODE_CONFIG_CONTENT"],
+            "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+        },
+    )
+    assert build_agent_env(provider=adapter.name, overrides=plan.env_overrides)[
+        "ACPX_AUTH_OPENCODE_LOGIN"
+    ] == "1"
+    assert build_agent_env(provider=adapter.name, overrides=plan.env_overrides)[
+        "OPENCODE_CONFIG_CONTENT"
+    ] == plan.env_overrides["OPENCODE_CONFIG_CONTENT"]
 
 
 def test_deepseek_shadow_seat_refuses_first_party_egress_in_ci(tmp_path, monkeypatch):

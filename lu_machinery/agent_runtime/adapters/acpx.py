@@ -676,6 +676,11 @@ ACPX_PARTICIPANT_CATALOG_TRANSPORTS: dict[str, str] = {
     "gemma": "opencode",
     "deepseek": "opencode",
 }
+# Seats whose provider cannot be started without tools, and why. Text-only talk
+# with them is refused before the prompt is sent, and health never offers them (#3410).
+ACPX_TEXT_ONLY_REFUSALS: dict[str, str] = {
+    "agy": "the AGY CLI runs its web search even when its settings deny every tool",
+}
 ACPX_PARTICIPANT_EFFORTS: dict[str, str] = {
     "claude": "high",
     "grok": GROK_SHADOW_EFFORT,
@@ -3899,6 +3904,12 @@ class _AcpxDiscussionAdapter:
             tc.get("sealed_review_mcp_config"),
             adapter_label=type(self).__name__,
         )
+        if sealed_review_mcp_config is None and self.target_agent in ACPX_TEXT_ONLY_REFUSALS:
+            raise AcpxShadowRefusalError(
+                f"{type(self).__name__}: text-only talk with {self.target_agent} refused because "
+                f"{ACPX_TEXT_ONLY_REFUSALS[self.target_agent]}; use a read-only dispatch instead",
+                failure_code="acp_adapter_incompatible",
+            )
         if self.fixed_model is not None and model not in {None, self.fixed_model}:
             raise AcpxShadowRefusalError(
                 f"{type(self).__name__}: model={model!r} rejected; caller may only pass None or {self.fixed_model!r}"
