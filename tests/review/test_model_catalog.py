@@ -19,6 +19,7 @@ import yaml
 from lu_machinery.review.model_catalog import (
     ModelCatalogError,
     _require_routable_model,
+    effort_refusal,
     load_model_catalog,
     require_execution_model,
 )
@@ -1054,11 +1055,26 @@ def test_catalog_authorizes_no_claude_review_through_cursor(monkeypatch, tmp_pat
     assert catalog["models"]["claude-sonnet-5-5"]["transports"] == []
 
 
+@pytest.mark.usefixtures("configured_roots")
+def test_packaged_opus_5_6_admits_working_roles_and_native_efforts(monkeypatch, tmp_path):
+    """Defect class: the wheel lacks native Opus 5.6 worker capabilities supplied by a local override."""
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))
+    catalog = load_model_catalog()
+    model = "claude-opus-5-6"
+    opus = catalog["models"][model]
+    assert {"implementation", "bounded_implementation", "english_prose", "routine_mechanical",
+            "mechanical_classification", "readonly_recon"} <= set(opus["roles"])
+    assert opus["efforts"] == ["low", "medium", "high", "xhigh", "max"]
+    assert require_execution_model(model, transport="native_claude", catalog=catalog) == model
+    assert all(effort_refusal(model, effort, catalog) is None for effort in opus["efforts"])
+    assert effort_refusal(model, "minimal", catalog) is not None
+
+
 # Literal digests bind the #10205 Cursor wire pin and allowlist revision and
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "5a7b5be2cbff9050b31013b15fda823410e5525904fa9dc8dcf1bef95cf248c1",
+    "v2-baseline.json.gz": "4c877d9576576500dff5be415ed540e19745c2fd1fb4f6413498aa58d23eeb50",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
