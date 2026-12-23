@@ -2144,12 +2144,33 @@ def _has_observed_allowance(capacity: ReviewCapacity | None) -> bool:
     )
 
 
+def _preferred_candidates(ladder: Iterable[Iterable[ReviewerCandidate]]) -> frozenset[str]:
+    """Candidates an unexpired operator preference names (``model_pause``). It orders, it never admits."""
+    from lu_machinery.agent_runtime.model_pause import ModelPausedRefused, active_pause, load_policy
+
+    try:
+        policy = load_policy()
+    except ModelPausedRefused:  # every candidate is refused for the same reason
+        return frozenset()
+    now = datetime.now(UTC)
+    return frozenset(
+        candidate.name for rung in ladder for candidate in rung
+        if active_pause(candidate_dispatch_model(candidate), policy, now, kind="prefers")
+    )
+
+
+def _preferred_note(seats: Iterable[CandidateResult], preferred: frozenset[str]) -> str | None:
+    names = ", ".join(seat.name for seat in seats if seat.name in preferred)
+    return f"MODEL_PREFERRED: {names} is preferred by operator policy" if names else None
+
+
 def _best_eligible(
     eligible_by_fit_and_tier: dict[
         tuple[bool, int, int, int, bool], list[tuple[ReviewerCandidate, CandidateResult, int]]
     ],
     *,
     exclude_families: frozenset[str] = frozenset(),
+    preferred: frozenset[str] = frozenset(),
 ) -> tuple[ReviewerCandidate, CandidateResult, int] | None:
     """Pick the best eligible entry: primary before last resort, prioritized seat before
     standard tier, then suitability and tier, plan-backed before credit-backed, deterministic
@@ -2204,7 +2225,10 @@ def _best_eligible(
     if not filtered:
         return None
     best_fit_and_tier = min(filtered)
-    return min(filtered[best_fit_and_tier], key=lambda item: item[1].selection_score or ())
+    # An operator preference orders candidates of this one fit and tier; it never crosses into another.
+    return min(
+        filtered[best_fit_and_tier], key=lambda item: (item[0].name not in preferred, item[1].selection_score or ())
+    )
 
 
 def resolve_reviewer(
@@ -2582,16 +2606,18 @@ def resolve_reviewer(
                 for row in trace
             ]
 
+    preferred = _preferred_candidates(active_ladder)  # after the eligibility checks: they can outlast an expiry
     if quorum_required or mixed_pair:
         plan = "mixed-family review pair" if mixed_pair else "dual-family quorum"
-        first = _best_eligible(eligible_by_fit_and_tier)
+        first = _best_eligible(eligible_by_fit_and_tier, preferred=preferred)
         if first is None:
             quorum_failure = (
                 f"{plan} unsatisfiable: no eligible formal-review candidate"
                 + ("" if mixed_pair else " for an unattested-harness author")
             )
         else:
-            second = _best_eligible(eligible_by_fit_and_tier, exclude_families=frozenset({first[0].family}))
+            second = _best_eligible(
+                eligible_by_fit_and_tier, exclude_families=frozenset({first[0].family}), preferred=preferred)
             quorum_failure = (
                 (
                     f"{plan} unsatisfiable: only one eligible family ({first[0].family!r}) — "
@@ -2635,7 +2661,7 @@ def resolve_reviewer(
             selected=None,
             advisory=tuple(advisory),
             trace=tuple(trace),
-            substitution_note=None,
+            substitution_note=_preferred_note(quorum_results, preferred),
             policy_version=policy_version,
             catalog_reviewed_on=reviewed_on,
             resolved_risk=risk,
@@ -2670,7 +2696,7 @@ def resolve_reviewer(
         candidate, best, selected_rung_index = pinned[0]
         selected = best
     elif eligible_by_fit_and_tier:
-        candidate, best, selected_rung_index = _best_eligible(eligible_by_fit_and_tier)
+        candidate, best, selected_rung_index = _best_eligible(eligible_by_fit_and_tier, preferred=preferred)
         selected = best
 
     if selected is not None:
@@ -2698,6 +2724,8 @@ def resolve_reviewer(
         selected = promoted
 
     substitution_notes: list[str] = []
+    if selected is not None and not inputs.pinned_candidate and (note := _preferred_note([selected], preferred)):
+        substitution_notes.append(note)
     if selected is not None and candidate.last_resort:
         substitution_notes.append(
             f"last resort selected {selected.name}: no eligible primary remained or an explicit pin was requested"

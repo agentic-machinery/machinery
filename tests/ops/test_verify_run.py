@@ -599,6 +599,26 @@ class _HomeFixtureServer:
             self._thread.join(timeout=5)
 
 
+@pytest.fixture(scope="module")
+def chrome_loaded() -> None:
+    """Start Chrome and open a page once, so no page budget pays for the browser's first start.
+
+    That start reads 300 MB from the disk. With a CI runner's disk busy it took longer than the
+    page budgets, so a healthy page failed now and then (#3324).
+    """
+    spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    budgets = verify_pages.PageBudgets(
+        total_s=90.0, per_page_s=90.0, settle_s=90.0, max_redirects=2, max_response_bytes=1_048_576
+    )
+    deadline = time.monotonic() + budgets.total_s
+    with (
+        _HomeFixtureServer() as server,
+        verify_pages.ChromeCdpAdapter(deadline=deadline, base_url=server.base_url) as browser,
+    ):
+        seen = browser.observe_page(server.base_url, spec, budgets=budgets, deadline=deadline)
+    assert seen.initial_settled and not seen.error_code, (seen.error_code, seen.error_detail, seen.elapsed_s)
+
+
 @pytest.mark.parametrize("stream", ["announcement", "holder", "websocket"])
 def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None:
     """A crowded process must still read the startup pipe, the holder's state and the DevTools socket."""
@@ -630,6 +650,7 @@ def test_pages_devtools_reads_above_select_descriptor_limit(stream: str) -> None
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
+@pytest.mark.usefixtures("chrome_loaded")
 def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostics(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -653,10 +674,10 @@ def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostic
                 str(receipt_path),
             ]
         )
-        assert "verify" in server.probe_headers
 
     stdout_text = capsys.readouterr().out
-    assert code == 0
+    assert code == 0, stdout_text
+    assert "verify" in server.probe_headers
     receipt = json.loads(stdout_text)
     assert receipt == json.loads(receipt_path.read_text(encoding="utf-8"))
     assert receipt["schema_version"] == "verify-run.v1"
@@ -685,8 +706,9 @@ def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostic
                 "/",
             ]
         )
-    bad_prod_receipt = json.loads(capsys.readouterr().out)
-    assert bad_code == 1
+    bad_prod_text = capsys.readouterr().out
+    assert bad_code == 1, bad_prod_text
+    bad_prod_receipt = json.loads(bad_prod_text)
     assert bad_prod_receipt["ok"] is False
     prod_zero = next(
         c
@@ -1058,6 +1080,7 @@ def test_pages_redirect_cap_fails_the_request_with_an_error_reason_chrome_accept
     assert (nav["outcome"], nav["reason_code"]) == ("failed", "redirect_limit_exceeded")
 
 
+@pytest.mark.usefixtures("chrome_loaded")
 @pytest.mark.parametrize(
     ("fault", "expected_reason", "expected_row", "expected_fact", "expect_unobserved"),
     [
@@ -1154,6 +1177,7 @@ def test_pages_detects_each_dom_and_source_defect_with_exact_coordinates(
     assert matching[0]["outcome"] == ("unobserved" if expect_unobserved else "failed")
 
 
+@pytest.mark.usefixtures("chrome_loaded")
 def test_pages_detects_unexpected_404_and_source_fixture_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: an unexpected 404 or a server payload diverging from its source fixture passes."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
@@ -1229,6 +1253,7 @@ def test_pages_detects_unexpected_404_and_source_fixture_mismatch(monkeypatch: p
     assert missing_title["outcome"] == "unobserved"
 
 
+@pytest.mark.usefixtures("chrome_loaded")
 def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1442,6 +1467,7 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     assert overwrite_check["reason_code"] == "stale_response_overwrite"
 
 
+@pytest.mark.usefixtures("chrome_loaded")
 def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: browser follows a non-loopback redirect or unbounded redirect loop."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/old-home", "/loop"], [], False))
@@ -1531,6 +1557,7 @@ def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pyte
     assert nested_nav["reason_code"] == "redirect_limit_exceeded"
 
 
+@pytest.mark.usefixtures("chrome_loaded")
 def test_pages_contract_failures_and_full_coverage_activation_interface(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

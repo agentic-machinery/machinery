@@ -94,30 +94,6 @@ dispatch worktree.
   render|install|status|uninstall`.
 - Reference: [Archived thread cleanup](archived-thread-cleanup.md).
 
-### `com.learn-ukrainian.mac-observer-heartbeat`
-
-- Purpose: Heartbeats live Mac GUI sessions (Cursor IDE and Codex UI) to
-  `POST /api/observer/presence` over the loopback Monitor tunnel so
-  occupancy shows supervision seats under opaque `mac-operator` without
-  claiming stream leases (#7104). The same bounded heartbeat sweeps local
-  SessionStart markers for Claude/Codex/Cursor sessions and carries local
-  context counters when available (#7189).
-- Program: `/bin/bash --noprofile --norc
-  scripts/orchestration/run_mac_observer_heartbeat.sh --repo-root <primary
-  checkout>`. The wrapper execs the primary `.venv/bin/python` with
-  `lu_machinery/orchestration/observer_heartbeat.py --mac-gui`. `Program` must stay
-  `/bin/bash` so a venv rebuild cannot invalidate launchd LWCR (exit 78; #6937, #6941).
-- Schedule: at load and every 5 minutes (`StartInterval=300`), well within
-  the 15-minute presence TTL.
-- Delete authority: only malformed, dead-PID, or older-than-24-hour marker
-  files in the observer's own runtime marker directory; it has no repository
-  or checkout deletion authority.
-- Logs: `~/.codex/mac-observer/logs/` — outside the repository.
-- Manage: `.venv/bin/python
-  scripts/orchestration/install_mac_observer_launchd.py
-  render|install|status|uninstall`.
-- Reference: [Cursor driver](cursor-driver.md) and #7104.
-
 ## Invariants
 
 - launchd opens each job's `StandardOutPath` and `StandardErrorPath` by name

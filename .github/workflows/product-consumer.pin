@@ -12,9 +12,8 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-22 by hand for agentic-machinery/machinery#3213, two product commits after release cut v0.1.144's
-# adoption commit (#14244): learn-ukrainian/learn-ukrainian.github.io#14252 lets settlement change a task's owner fields.
-commit 4cc7a404980979ad6bec198bfc6a77476095e413
+# Pinned 2026-12-23 by release cut v0.1.145 (verified merged adoption commit for learn-ukrainian/learn-ukrainian.github.io#14272; uv.lock verified).
+commit 00c1705485ae696577f1726e6edea54636d4a9c8
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
