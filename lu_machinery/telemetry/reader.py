@@ -195,18 +195,6 @@ def _window(scope_dir: Path, limits: emit.EventLogLimits, today: datetime | None
     return window[::-1]
 
 
-def complete_from(batch_state: Path, scopes: Iterable[str], *, limits: emit.EventLogLimits | None = None,
-                  today: datetime | None = None) -> str | None:
-    """The first UTC day (``YYYY-MM-DD``) from which every one of ``scopes`` that holds a segment is whole, else None.
-
-    Age and the byte cap both remove a scope's oldest segments first, and an earlier day without one may be removed
-    or quiet: nobody can tell. A later day without one was quiet.
-    """
-    limits = limits or emit.DEFAULT_LIMITS
-    windows = (_window(emit.checked_scope_dir(Path(batch_state), scope), limits, today) for scope in scopes)
-    return max((window[0][0] for window in windows if window), default=None)
-
-
 def _events(batch_state: Path, scope: str, limits: emit.EventLogLimits, today: datetime | None,
             repos: Mapping[str, Any] | None, *, reclassify: bool = True) -> Iterator[dict[str, Any]]:
     scope_dir = emit.checked_scope_dir(batch_state, scope)

@@ -38,7 +38,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from lu_machinery.telemetry import emit, query, reader
+from lu_machinery.telemetry import emit, query
 
 if TYPE_CHECKING:
     from lu_machinery.review.first_pass_report import FirstPassInputs, Rows
@@ -320,27 +320,31 @@ def _stage_complete(read: query._Read, window: tuple[datetime, datetime], share:
 
 
 def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
-    """Per completed UTC day before ``end`` that the log still holds whole: false failures and refused starts (#3325).
+    """Per completed UTC day before ``end`` that the log still holds: false failures and refused starts (#3325).
 
-    A false failure is a write run that settled other than ``done`` (or cancelled) although every PR it opened, or
-    took over and delivered, had merged by then. The dispatcher proved the merge of a ``delivery_prs`` entry when the
-    run settled, so that entry needs no landing event: the closeout that writes one can come much later. Where only some had, or they merged afterwards, another task may have finished the work: counted
-    apart in ``merged_part_or_later``. A refused start never ran; ``refused_jobs`` counts the task ids its callers
-    asked for, so the difference is repeated submissions.
+    A false failure is a write run that settled other than ``done`` (or cancelled) although every PR it opened had
+    merged by then. Where only some had, or they merged afterwards or at a time not recorded yet, another task may have
+    finished the work: counted apart in ``merged_part_or_later``. A refused start never ran; ``refused_jobs`` counts
+    the task ids its callers asked for, so the difference is repeated submissions.
+
+    The log drops a scope's oldest days first, by age or size. So the days start with the first one that each scope
+    still has an event of. ``complete`` is false for a day since which the log lost events: its counts are minimums.
     """
     merged = {(event["repo"], event["pr"]): query._parse_ts(event["merged_at"])
               for event in read.all_events if event["event_type"] == emit.LANDING_EVENT}
+    first_days: dict[str, date] = {}
+    for event in read.all_events:  # oldest first
+        first_days.setdefault(event["visibility"], query._parse_ts(event["ts"]).astimezone(UTC).date())
     midnight = end.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    events = read.events  # before the next line: a segment removed in between then hides its day, never empties it
-    whole_from = reader.complete_from(read.batch_state, read.caller.scopes, limits=read._source[1], today=read._source[2])
     days: dict[date, dict[str, Any]] = {}
     for back in range(WEEK.days, 0, -1):
         start = midnight - timedelta(days=back)
-        if whole_from is not None and start.date().isoformat() >= whole_from:
+        if first_days and start.date() >= max(first_days.values()):
             days[start.date()] = {
-                "day": start.date().isoformat(), "write_runs": 0, "not_done": 0, "false_failures": 0,
-                "merged_part_or_later": 0, "refused_starts": 0, "refused_jobs": set(), "refused_by_reason": Counter()}
-    for event in events:
+                "day": start.date().isoformat(), "complete": read.nothing_lost_since(start), "write_runs": 0,
+                "not_done": 0, "false_failures": 0, "merged_part_or_later": 0, "refused_starts": 0,
+                "refused_jobs": set(), "refused_by_reason": Counter()}
+    for event in read.events:
         if event["event_type"] != emit.SETTLEMENT_EVENT:
             continue
         settled = query._event_time(event)
@@ -355,13 +359,12 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
             if event["status"] in {"done", "cancelled"}:
                 continue
             row["not_done"] += 1
-            delivered = event.get("delivery_prs") or ()
-            prs = {*(event.get("opened_prs") or ()), *delivered}
-            landed = [moment for pr in prs
-                      if (moment := merged.get((event.get("repo"), pr), settled if pr in delivered else None)) is not None]
-            if landed:
-                whole = len(landed) == len(prs) and max(landed) <= settled
-                row["false_failures" if whole else "merged_part_or_later"] += 1
+            opened = set(event.get("opened_prs") or ())
+            landed = [merged[key] for pr in opened if (key := (event.get("repo"), pr)) in merged]
+            if landed and len(landed) == len(opened) and max(landed) <= settled:
+                row["false_failures"] += 1
+            elif landed or opened.intersection(event.get("delivery_prs") or ()):  # the closeout records the time later
+                row["merged_part_or_later"] += 1
     return [{**row, "refused_jobs": len(row["refused_jobs"]),
              "refused_by_reason": dict(sorted(row["refused_by_reason"].items()))} for row in days.values()]
 
@@ -731,7 +734,8 @@ def render_text(document: Mapping[str, Any]) -> str:
     for row in daily or ():
         lines.append(f"  {row['day']}: {row['false_failures']} false failures of {row['not_done']} not done "
                      f"({row['write_runs']} write runs; {row['merged_part_or_later']} more merged in part or later); "
-                     f"{row['refused_starts']} refused starts of {row['refused_jobs']} jobs {row['refused_by_reason']}")
+                     f"{row['refused_starts']} refused starts of {row['refused_jobs']} jobs {row['refused_by_reason']}"
+                     + ("" if row["complete"] else " (at least: the log lost events)"))
     lines.append("Gaps (no denominator or no recorded source): "
                  + (", ".join(f"{name} ({reason})" for name, reason in report["gaps"].items()) or "none") + ".")
     removed = report.get("removed_metrics")
