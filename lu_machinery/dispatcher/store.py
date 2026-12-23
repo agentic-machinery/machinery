@@ -222,7 +222,7 @@ def new_record(
         ("review_author_model", "review_author_model"), ("review_mode", "review_mode"),
         ("language_lane", "language_lane"), ("pr", "pr"),
         ("subject_seat", "review_subject_seats"), ("subject_family", "review_subject_families"),
-        ("require_review_verdict", "require_review_verdict"), ("review_base", "review_base_sha"),
+        ("require_review_verdict", "require_review_verdict"),
     ):
         if metadata.get(source) is not None and metadata[source] != []:
             record[target] = metadata[source]
@@ -241,7 +241,13 @@ def new_record(
         record["pinned_head"] = metadata.get("pinned_head") or sha
     elif spec.mode == "workspace-write" and metadata.get("branch") is not None:
         record["publish_branch"] = validate_plain_branch_name(metadata["branch"], repo_root=spec.worktree)
-    record.update(prompt_file=str(spec.prompt_file), prompt_sha256=digest(spec.prompt_file.read_bytes()))
+    prompt = spec.prompt_file.read_bytes()
+    record.update(prompt_file=str(spec.prompt_file), prompt_sha256=digest(prompt))
+    # The merge base that the brief gave the reviewer as ``<merge base>..<head>``. It is recorded only when it still
+    # is the merge base at dispatch: main may have taken in a part of the range since the brief was written (#3319).
+    base = metadata.get("review_base")
+    if base and set(re.findall(rb"\b([0-9a-f]{40})\.\.\.?" + sha.encode(), prompt)) == {base.encode()}:
+        record["review_base_sha"] = base
     if binding:
         record.update(review_attempt=binding, review_access=metadata.get("review_access") or "isolated")
     record.update(

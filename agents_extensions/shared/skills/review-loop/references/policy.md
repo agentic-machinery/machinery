@@ -167,7 +167,8 @@ The recorder posts the approval at the new head, names the reviewed head (`Carri
 It does so only when all of this holds; otherwise the new head needs a review:
 
 - The head is one conflict-free merge of the default branch directly onto the reviewed head, and the PR's own
-  diff is the one that was reviewed, counted from the merge base in the review's dispatch record.
+  diff is the one that was reviewed. For this the brief names the range as `<merge base>..<head>` with full SHAs
+  (its checklist section does), and that was the merge base at dispatch too.
 - The merged part of the default branch touches no file of the PR.
 - The tier at the new head is below High, and the review is neither high-risk, critical nor Ukrainian, nor the
   change learner content.

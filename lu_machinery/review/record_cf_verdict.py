@@ -3202,7 +3202,7 @@ def _own_diff(repo_root: Path, start: str, end: str) -> tuple[bytes, set[bytes]]
 def _require_clean_update(repo_root: Path, *, reviewed: str, base: object, head: str) -> None:
     """``head`` is one clean merge of the default branch onto ``reviewed`` that leaves the PR's own diff alone.
 
-    ``base`` is the merge base the review ran on, from its dispatch record. Today's merge base can be a later
+    ``base`` is the merge base of the brief the reviewer read, from the dispatch record. Today's merge base can be a later
     commit, when the default branch has taken in a part of the reviewed range. The merged part of the default
     branch may touch no file of the PR: a clean merge can still change what an unchanged line of the same file does.
     """

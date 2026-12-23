@@ -352,6 +352,44 @@ def test_reviewer_excludes_every_branch_author_family(dispatch, monkeypatch, tmp
         dispatch(*review, agent=outside[0], model=outside[1], expected=2, refusal="review_setup_refusal")
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
+@pytest.mark.parametrize("ranges,absorbed,recorded", [
+    (("base",), False, True), (("base",), True, False), (("base", "shared"), True, False), ((), False, False),
+])
+def test_the_recorded_review_base_is_the_one_in_the_brief(dispatch, monkeypatch, tmp_path, ranges, absorbed, recorded):
+    """Defect class: main absorbs a part of the reviewed range after the brief, and the record names a later base."""
+    repo, origin = tmp_path / "repo", tmp_path / "origin.git"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.invalid",
+               GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+    def run(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env,
+                              timeout=30).stdout.strip()
+
+    repo.mkdir()
+    run("init", "-q", "--initial-branch=main")
+    commits = {}
+    for name in ("base", "shared", "head"):
+        run("commit", "-q", "--allow-empty", "-m", f"{name}\n\nX-Agent: claude/claude-opus-5-5")
+        commits[name] = run("rev-parse", "HEAD")
+        if name == "base":
+            run("clone", "-q", "--bare", str(repo), str(origin))
+            run("remote", "add", "origin", str(origin))
+    if absorbed:
+        run("branch", "shared", commits["shared"])
+        run("-C", str(origin), "fetch", "-q", str(repo), "shared:main")
+    head = commits["head"]
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="public", github="example/public")))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "agy/branch", head))
+    monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
+    brief = " ".join(["Review this change", *(f"Matched against `{commits[name]}..{head}`" for name in ranges)])
+    record = dispatch("--mode", "read-only", "--branch", "review/target", "--prompt", brief,
+                      agent="agy", model="gemini-4-neon-high")
+    assert record.get("review_base_sha") == (commits["base"] if recorded else None)
+
+
 @pytest.mark.parametrize("flags", [("--language-lane", "ukrainian"), ("--risk", "low"), ("--review-profile", "ukrainian")])
 def test_typed_dispatch_without_a_reviewed_change_checks_no_branch_authorship(dispatch, monkeypatch, flags):
     # The uk-preamble eval runs --language-lane at a pinned head with no branch or PR. The verdict recorder
@@ -507,8 +545,6 @@ def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, m
     if refusal is None:
         record = dispatch(*review, agent=agent, model=model)
         assert (record["model"], record["review_branch"], record["pinned_head"]) == (model, "review/target", head)
-        # The recorder compares a later clean update with the diff this review reads (#3319).
-        assert record["review_base_sha"] == run("rev-parse", "origin/main")
     else:
         stage = "route_eligibility" if refusal == "is retired in the model catalog" else "review_setup_refusal"
         dispatch(*review, agent=agent, model=model, expected=2, refusal=stage)
