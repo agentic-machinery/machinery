@@ -61,6 +61,7 @@ NON_LIVE_CONFIGS = {
     "code_owners.yaml": "review ownership is pinned to the merge base or trusted package",
     "job_routing.yaml": "shadow comparisons use the approved table in the installed package",
     "npm-audit-ignore.yaml": "npm audit uses repository policy or an explicit ignore file",
+    "path_grants.yaml": "automatic path grants follow the reviewed rule in the installed package",
     "pip-audit-ignore.yaml": "pip audit uses repository policy or an explicit ignore file",
     "red-ci-known-failures.yaml": "red CI lookup requires an explicit registry",
     "reliability_checklist.yaml": "review checklist is pinned to the merge base or trusted package",

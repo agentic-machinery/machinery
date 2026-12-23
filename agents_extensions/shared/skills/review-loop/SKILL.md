@@ -102,6 +102,10 @@ Before each round and after each wait, drain the inbox for a
      --finding F2 --label wrong --evidence '<one line that shows it>'
    ```
 
+   With `--label fixed`, add `--finding-class <slug>` from the
+   [class list](../../../../docs/runbooks/review-to-lint.md#canonical-slug-list-and-wave-2-candidates), or a new
+   slug: a class seen in two PRs becomes a lint rule.
+
    Labels: `fixed`, `wrong` (the code was right), `invented` (it cites what does not exist),
    `no_live_trigger` (a named guard, caller or setting prevents it), `out_of_scope`, `duplicate`. All but
    `fixed` need evidence, which also goes in the next brief.

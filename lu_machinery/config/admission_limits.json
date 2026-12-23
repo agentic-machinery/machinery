@@ -76,6 +76,7 @@
       "refuse_pct": 90.0
     },
     "release_hold_s": 900.0,
+    "release_wait_s": 3600.0,
     "disk_alert": {
       "interval_s": 21600.0,
       "retry_s": 900.0

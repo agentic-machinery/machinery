@@ -2462,6 +2462,86 @@ def test_rollout_stopped_after_main_install_is_settled_before_already_installed_
     assert len(unsent.messages) == 1 and "rollout complete for lu-machinery 0.1.134 (from 0.1.133)" in unsent.messages[0][1]
 
 
+def test_failed_scheduled_cut_names_its_step_and_every_failed_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3170): the state, alert or report of a failed cut losing the failed step, a test name or the exit code."""
+    import datetime as dt
+
+    from lu_machinery.ci.junit_results import SUMMARY_ROW_CAP
+
+    nodes = [
+        f"tests/test_ignored_task_output.py::test_10303_abandon_preserves_present_hidden_tracked_bytes[True-case-{n:02d}]"
+        for n in range(SUMMARY_ROW_CAP)
+    ]
+    cause = f"product tests the release changes: {len(nodes)} product test node(s) failed: {', '.join(nodes)}"
+    output = (
+        "[00:00] work directory /w\n" + "[00:41] an early step passed\n" * 400
+        + f"[41:07] FAILED at {cause}\n[41:08] alert suppressed (--no-alert): release-cut FAILED (cut) at {cause}\n"
+    )
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 1, output, "late warning\n" * 1000),
+    )
+    with pytest.raises(release_advance.AdvanceStopError) as stop:
+        _live_ports(tmp_path).start_scheduled_cut("claude/claude-opus-5-5", window_slot="2026-12-19T05:00Z")
+
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(
+        json.dumps({
+            "scheduled_cut": True, "x_agent": "claude/claude-opus-5-5",
+            "windows_utc": ["05:00"], "window_grace_minutes": 60,
+        }),
+        encoding="utf-8",
+    )
+    ports = RolloutReplayPorts(
+        task_root=tmp_path / "t",
+        release=_make_release(
+            "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+        ),
+        installed="0.1.134",
+    )
+    ports.candidate = _sample_candidate(
+        changed_paths=("lu_machinery/release_advance.py",),
+        runs=({"headSha": "e" * 40, "event": "push", "status": "completed", "conclusion": "success", "databaseId": 50},),
+    )
+    ports.fail_scheduled_cut = stop.value.reason
+    report = release_advance.advance_release(
+        ports, state_dir=tmp_path / "s", environ={release_advance.CONFIG_ENV: str(cfg)},
+        now=dt.datetime(2026, 12, 19, 5, 10, tzinfo=dt.UTC),
+    )
+    record = json.loads((tmp_path / "s/state.json").read_text(encoding="utf-8"))["windows"]["2026-12-19T05:00Z"]
+    for text in (record["reason"], ports.messages[0][1], report.detail):
+        assert "exited 1 in window 2026-12-19T05:00Z" in text
+        assert text.count(f"FAILED at {cause}") == 1
+        assert "work directory /w" not in text and "late warning" not in text
+
+
+def test_cut_that_dies_without_a_stop_record_reports_the_end_of_its_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3170): a crashed cut, which prints no stop record, reported by its first lines."""
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_kwargs: subprocess.CompletedProcess(
+        cmd, 1, "[00:00] work directory /w\n" + "[00:41] passed\n" * 900, "Traceback\nMemoryError: no memory\n"))
+    with pytest.raises(release_advance.AdvanceStopError) as stop:
+        _live_ports(tmp_path).start_scheduled_cut("claude/claude-opus-5-5", window_slot="2026-12-19T05:00Z")
+    assert stop.value.reason.endswith("MemoryError: no memory") and "work directory /w" not in stop.value.reason
+
+
+def test_window_history_stays_loadable_and_keeps_unsent_alerts(tmp_path: Path) -> None:
+    """Defect class (#3314 F1): failure texts piling up until state.json exceeds its read limit, or pruning an unsent alert."""
+    state = release_advance._load_state(tmp_path / "s")
+    state["windows"] = {"2020-01-01T04:00Z": {"status": "stopped", "notified": False, "body": "b", "key": "k"}}
+    ports = RolloutReplayPorts(task_root=tmp_path / "t", release=None, installed=None)
+    slots = [f"20{year:02d}-{month:02d}-01T04:00Z" for year in range(26, 52) for month in range(1, 13)]
+    for slot in slots:
+        release_advance._halt_window_and_notify(
+            ports, tmp_path / "s", state, state["windows"],
+            window_slot=slot, version="0.1.134", step="scheduled_cut_start", reason="x" * 8300,
+        )
+    kept = release_advance._load_state(tmp_path / "s")["windows"]
+    assert set(kept) == {"2020-01-01T04:00Z", *slots[-60:]}
+
+
 def test_scheduled_cut_uses_the_admitted_window_and_records_skips_and_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2664,6 +2744,50 @@ def test_pending_release_ci_never_consumes_review_dispatch(tmp_path: Path, post:
     assert [event for event, _ in ports.events] == ["dispatch_review"]
 
 
+@pytest.mark.parametrize(
+    "first,second,admitted",
+    [("success", "skipped", False), ("success", "neutral", False), ("skipped", "success", True)],
+)
+def test_required_check_is_judged_on_the_rebound_latest_run(first: str, second: str, admitted: bool) -> None:
+    """Defect class (#3042): an earlier success of an anonymous duplicate run hides that the latest run was skipped."""
+    head, repo = REL_134_ADOPT_HEAD, PRODUCT_REPO
+    runs = [
+        {
+            "id": number, "name": "CI Gate", "head_sha": head, "status": "completed", "conclusion": conclusion,
+            "started_at": f"2026-12-17T12:0{number}:00Z", "completed_at": f"2026-12-17T12:0{number}:30Z",
+            "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": number},
+            "html_url": f"https://github.com/{repo}/runs/{number}",
+            "details_url": f"https://github.com/{repo}/actions/runs/{number}/job/{number}",
+        }
+        for number, conclusion in ((1, first), (2, second))
+    ]
+    documents: dict[str, object] = {
+        f"repos/{repo}/commits/{head}/check-runs?filter=all&per_page=100": {"total_count": 2, "check_runs": runs},
+        **{
+            f"repos/{repo}/actions/runs/{number}": {
+                "id": number, "head_sha": head, "check_suite_id": number, "workflow_id": 7, "name": "CI Gate",
+            }
+            for number in (1, 2)
+        },
+    }
+    # GitHub's rollup names neither row's workflow, so only the REST reads order the two runs.
+    bound = {"headRefOid": head, "statusCheckRollup": [
+        {
+            "__typename": "CheckRun", "name": run["name"], "status": "COMPLETED",
+            "conclusion": str(run["conclusion"]).upper(), "detailsUrl": run["details_url"],
+            "startedAt": run["started_at"], "completedAt": run["completed_at"],
+        }
+        for run in runs
+    ]}
+    waiting = release_advance.release_ci_wait(bound, documents.get, repo, 14041, head, "adopt", "0.1.134")
+    if admitted:
+        assert waiting is None
+    else:
+        assert waiting is not None
+        assert (waiting.status, waiting.step) == ("waiting", "adopt_ci")
+        assert "waiting for required check(s) CI Gate" in waiting.detail
+
+
 def test_incomplete_release_attempt_neither_loops_nor_masks_same_head_verdict(tmp_path: Path) -> None:
     """Defect class: recording the unfinished run ahead of a completed retry or retrying without a bound."""
     ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))
@@ -2719,3 +2843,96 @@ def test_ci_rerun_at_dispatch_never_strands_head_or_accepts_unbound_receipt(tmp_
     receipt["head"] = REL_134_POST_HEAD
     with pytest.raises(release_advance.AdvanceStopError, match="mismatched release review receipt"):
         live.dispatch_review("public", 14041, "adopt", head)
+
+
+def _review_ports(root: Path, monkeypatch: pytest.MonkeyPatch, stage: str, answers: list[tuple[int, str]]) -> ReplayPorts:
+    """Ports at a review step of ``stage`` whose live command answers in turn with an exit code and a refusal line."""
+    ports = ReplayPorts(task_root=root / "tasks", release=_release_134(REL_134_COMMIT))
+    post = stage == "post_release"
+    ports.prs[(PRODUCT_REPO, "release/lu-machinery-0.1.134")] = [
+        _adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED" if post else "OPEN")
+    ]
+    ports.prs[(MACHINERY_REPO, "release/start-0.1.135")] = [_post_pr("0.1.134", 2904, REL_134_POST_HEAD)]
+    for repo, number, head in ((PRODUCT_REPO, 14041, REL_134_ADOPT_HEAD), (MACHINERY_REPO, 2904, REL_134_POST_HEAD)):
+        ports.qstatus[(repo, number)] = _qstatus(head)
+        ports.rollups[(repo, number)] = _green_rollup(head)
+    live = _live_ports(ports.task_root)
+    head, number = (REL_134_POST_HEAD, 2904) if post else (REL_134_ADOPT_HEAD, 14041)
+    receipt = {
+        "head": head, "review_status": "dispatched", "task": "rev", "pr": number, "review_mode": "cross_family",
+        "comment": "posted", "status": "posted", "publication_marker": "stored", "verdict": "APPROVED",
+    }
+
+    def run(cmd: list[Any], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        code, line = answers.pop(0)
+        recorder = "lu_machinery.review.record_cf_verdict" in cmd  # it prints its refusals on stdout
+        out = json.dumps(receipt) if code == 0 else line if recorder else ""
+        return subprocess.CompletedProcess(cmd, code, out, "" if recorder else line)
+
+    monkeypatch.setattr(live, "_run", run)
+    monkeypatch.setattr(ports, "dispatch_review", live.dispatch_review)
+    monkeypatch.setattr(ports, "record_verdict", live.record_verdict)
+    return ports
+
+
+def _advance_after(ports: ReplayPorts, root: Path, minutes: int) -> release_advance.AdvanceReport:
+    import datetime as dt
+
+    return release_advance.advance_release(
+        ports, state_dir=root / "state", environ={release_advance.CONFIG_ENV: str(root / "missing.json")},
+        now=dt.datetime(2026, 12, 23, 8, 12, tzinfo=dt.UTC) + dt.timedelta(minutes=minutes),
+    )
+
+
+@pytest.mark.parametrize("stage", ["adopt", "post_release"])
+def test_deferred_review_start_waits_for_the_next_run_up_to_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    """Defect class (#3357): a review start that admission deferred for seconds stops the release, or waits for ever."""
+    from lu_machinery.orchestration.dispatch_admission import limits_section
+
+    deferred = (os.EX_TEMPFAIL, "dispatch-review deferred: dispatch exited 3: dispatch admission deferred (retry in 12.00s)")
+    ports = _review_ports(tmp_path / "clears", monkeypatch, stage, [deferred, (0, "")])
+    first, second = (_advance_after(ports, tmp_path / "clears", minutes) for minutes in (0, 5))
+    assert (first.status, first.step) == ("waiting", f"{stage}_dispatch_review") and "retry in 12.00s" in first.detail
+    assert (second.status, second.step) == ("advanced", f"{stage}_dispatch_review")
+    state = json.loads((tmp_path / "clears/state/state.json").read_text(encoding="utf-8"))["releases"]["0.1.134"]
+    assert "retry" not in state and ports.messages == []  # a later deferral starts its own limit
+
+    ports = _review_ports(tmp_path / "stays", monkeypatch, stage, [deferred] * 3)
+    limit = int(limits_section(None)["release_wait_s"] // 60)
+    reports = [_advance_after(ports, tmp_path / "stays", minutes) for minutes in (0, limit - 1, limit)]
+    assert [report.status for report in reports] == ["waiting", "waiting", "stopped"]
+    assert len(ports.messages) == 1 and "retry in 12.00s" in ports.messages[0][1]
+
+
+def test_unreadable_review_checkout_is_tried_once_more_before_the_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3357): one failed read of the review checkout stops the release, or is retried for ever."""
+    from lu_machinery.review import record_cf_verdict
+
+    with pytest.raises(record_cf_verdict.RecordError) as refusal:
+        record_cf_verdict._review_repository_root(PRODUCT_REPO, tmp_path / "gone")
+    unreadable = (1, f"CF verdict refused: {refusal.value}")
+    for name, answers, second_status in (
+        ("clears", [unreadable, (0, "")], "advanced"), ("stays", [unreadable, unreadable], "stopped"),
+    ):
+        root = tmp_path / name
+        ports = _review_ports(root, monkeypatch, "adopt", answers)
+        ports.runs[(PRODUCT_REPO, 14041, "release/lu-machinery-0.1.134")] = [_write_review_task(
+            ports.task_root, task_id="rev", repository=PRODUCT_REPO, pr_number=14041,
+            branch="release/lu-machinery-0.1.134", head=REL_134_ADOPT_HEAD,
+        )]
+        reports = [_advance_after(ports, root, minutes) for minutes in (0, 5)]
+        assert [(report.status, report.step) for report in reports] == [
+            ("waiting", "adopt_record_review"), (second_status, "adopt_record_review"),
+        ]
+        assert len(ports.messages) == (second_status == "stopped")
+
+
+def test_real_review_refusal_still_stops_the_release_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3357): the retry of a deferred start also hiding a refusal that no wait can clear."""
+    ports = _review_ports(tmp_path, monkeypatch, "adopt", [(1, "dispatch-review failed: REVIEW_BUDGET_EXHAUSTED")])
+    report = _advance_after(ports, tmp_path, 0)
+    assert (report.status, report.step, len(ports.messages)) == ("stopped", "adopt_dispatch_review", 1)

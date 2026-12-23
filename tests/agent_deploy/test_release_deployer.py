@@ -1054,6 +1054,33 @@ def test_the_fold_leaves_invalid_entries_and_a_status_message_in_place():
     assert fold_claude_bash_hooks(invalid) == invalid
 
 
+def test_only_the_documented_agy_pair_is_folded():
+    """Defect class: a deployed AGY shell command starting a process for each guard, or a changed guard hidden."""
+    from lu_machinery.agent_runtime.agy_hook_config import fold_agy_guards
+
+    def settings(primary_timeout=10):
+        return {name: {"PreToolUse": [{"matcher": matcher, "hooks": [
+            {"type": "command", "command": f"lu-machinery-hook-v2 {mode}", "timeout": timeout}]}]}
+            for name, matcher, mode, timeout in (
+                ("shell-secret-print-guard", "run_command", "agy-secret-print", 10),
+                ("primary-checkout-write-guard", "write_file|edit_file|run_command", "agy-primary-write", primary_timeout),
+            )}
+
+    folded = {**settings(), "other": {"Stop": []}}
+    fold_agy_guards(folded)
+    shell, primary = (folded[name]["PreToolUse"][0] for name in ("shell-secret-print-guard", "primary-checkout-write-guard"))
+    assert (shell["matcher"], shell["hooks"][0]["command"]) == ("run_command", "lu-machinery-hook-v2 agy-bash-guards")
+    assert (primary["matcher"], primary["hooks"][0]["command"]) == ("write_file|edit_file", "lu-machinery-hook-v2 agy-primary-write")
+    assert folded["other"] == {"Stop": []}
+    again = json.loads(json.dumps(folded))
+    fold_agy_guards(again)
+    assert again == folded
+    for timeout in (11, 10.0):
+        edited = settings(primary_timeout=timeout)
+        fold_agy_guards(edited)
+        assert edited == settings(primary_timeout=timeout)
+
+
 def gate_verdict(gate, root):
     try:
         return gate.reject_untracked_inputs(root), None

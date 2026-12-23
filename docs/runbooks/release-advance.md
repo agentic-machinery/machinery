@@ -38,7 +38,8 @@ using the same gate as `release_cut cut --scheduled`:
 window `advance` already approved. If the cut's own preflight still skips (for example, `main` was
 already released), the slot is recorded as `cut_skipped`, not as a started cut, and nothing is
 sent. A cut that fails, or is stopped at its one-hour limit, halts the window and alerts
-`claude-cto` once (`step: scheduled_cut_start`). An alert that could not be published is resent
+`claude-cto` once (`step: scheduled_cut_start`); the state and the alert keep the cut's exit code,
+failed step and failed tests. The state keeps the newest 60 windows. An unpublished alert is resent
 on a later tick, even after its window has closed.
 
 **Manual blocker cuts:** for genuine blockers that cannot wait for 04:00 or 17:00 UTC, `claude-cto`
@@ -92,6 +93,11 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      the brief includes the merged adoption PR number and commit.
    - Advances an existing open post-release PR through the same review recording, CI check, and
      `publish pr-merge` sequence without opening a duplicate PR or duplicating an active review.
+   - A review start that dispatch admission defers (host load, launch interval, no free slot), for
+     either PR, reports `waiting` and the next run tries again. After `admission.release_wait_s`
+     (`admission_limits.json`, one hour) of deferrals the release stops and reports.
+   - A review checkout that cannot be read also reports `waiting`. It is tried once more on the next
+     run, then the release stops. Any other refusal stops at once.
 3. **Canary-first rollout and automatic rollback (Stage 3):**
    - Requires release provenance and verified `uv.lock` pin on product `main`.
    - When `rollout.enabled` is `true`, verifies a valid previous release exists for rollback, then:

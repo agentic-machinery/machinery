@@ -167,6 +167,25 @@ def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
         _require_int(row.get("silence_minutes", 60), file_path, f"{path}.silence_minutes", min_val=1, max_val=1440)
 
 
+def _validate_advisory_watch(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    limits = ("task_hard_timeout_s", "task_ended_after_hours", "command_timeout_s", "github_timeout_s")
+    keys = frozenset({"owner", "scan_every_minutes", "stale_after_minutes", "repos", *limits})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    _require_str(root["owner"], file_path, "owner")
+    for key in limits:
+        _require_int(root[key], file_path, key, min_val=1)
+    every = root["scan_every_minutes"]
+    interval = _require_int(every, file_path, "scan_every_minutes", min_val=1, max_val=60)  # not-a-parameter: #3321 requires an hourly scan
+    _require_int(root["stale_after_minutes"], file_path, "stale_after_minutes", min_val=interval)
+    for name, value in _require_dict(root["repos"], file_path, "repos").items():
+        row = _require_dict(value, file_path, f"repos.{name}")
+        _check_keys(row, file_path, f"repos.{name}", required=frozenset({"milestone"}), allowed=frozenset({"milestone", "parent"}))
+        _require_str(row["milestone"], file_path, f"repos.{name}.milestone")
+        if "parent" in row:
+            _require_int(row["parent"], file_path, f"repos.{name}.parent", min_val=1)
+
+
 def _validate_pool_pace(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
@@ -1207,6 +1226,7 @@ _ADMISSION_KEYS = frozenset({
     "max_test_slot_queue",
     "disk",
     "release_hold_s",
+    "release_wait_s",
     "disk_alert",
 })
 
@@ -1389,6 +1409,7 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
         exclusive_min=0.0,
         max_val=3600.0,
     )
+    _require_number(adm["release_wait_s"], file_path, "admission.release_wait_s", min_val=0.0)
     disk_alert = _require_dict(adm["disk_alert"], file_path, "admission.disk_alert")
     _check_keys(
         disk_alert,
@@ -1815,8 +1836,35 @@ def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
         _fail(file_path, "lesson_report.port", "expected a TCP port")
 
 
+def _validate_path_grants(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "max_paths_per_task", "protected_words", "repositories"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "path-grants.v1":
+        _fail(file_path, "schema_version", "expected path-grants.v1")
+    _require_int(root["max_paths_per_task"], file_path, "max_paths_per_task", min_val=1)
+    _require_str_list(root["protected_words"], file_path, "protected_words")
+    for repo, value in _require_dict(root["repositories"], file_path, "repositories").items():
+        key = f"repositories.{repo}"
+        repository = _require_dict(value, file_path, key)
+        both = frozenset({"guard_list", "rules"})
+        _check_keys(repository, file_path, key, required=both, allowed=both)
+        _require_str(repository["guard_list"], file_path, f"{key}.guard_list")
+        for name, entry in _require_dict(repository["rules"], file_path, f"{key}.rules").items():
+            prefix = f"{key}.rules.{name}"
+            rule = _require_dict(entry, file_path, prefix)
+            kind = frozenset({"files"} if "files" in rule else {"directories", "prefix", "suffix"})
+            _check_keys(rule, file_path, prefix, required=kind, allowed=kind)
+            for path in _require_str_list(rule.get("files", rule.get("directories")), file_path, prefix):
+                if any(part in {"", ".", ".."} for part in path.split("/")) or any(char in path for char in "*?[\\"):
+                    _fail(file_path, prefix, "expected literal repository-relative paths")
+            if "suffix" in rule and rule["suffix"] not in {".py", ".test.ts"}:
+                _fail(file_path, f"{prefix}.suffix", "expected .py or .test.ts")
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
+    "advisory_watch.yaml": _validate_advisory_watch,
     "agent_budgets.yaml": _validate_agent_budgets,
     "agent_defaults.yaml": _validate_agent_defaults,
     "agent_fallback_substitutions.yaml": _validate_agent_fallback_substitutions,
@@ -1840,6 +1888,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "model_catalog.yaml": _validate_model_catalog,
     "monitor_schedule.yaml": _validate_monitor_schedule,
     "npm-audit-ignore.yaml": _validate_audit_ignore,
+    "path_grants.yaml": _validate_path_grants,
     "pip-audit-ignore.yaml": _validate_audit_ignore,
     "pool_pace.yaml": _validate_pool_pace,
     "red-ci-known-failures.yaml": _validate_red_ci_known_failures,

@@ -270,7 +270,8 @@ deadlines for the curriculum scan and rollover-health read under the existing
 `agents_extensions/shared/hooks/stamp-pytest.sh` is the deployed
 `PostToolUse`/`PostToolUseFailure` writer, scoped to the `Bash` matcher in
 both events — `.githooks/pytest_stamp.py` only inspects a Bash `command`, so
-other tool payloads never pay the interpreter startup (#8529). It delegates
+other tool payloads never pay the interpreter startup (#8529). A payload without
+the word `pytest` ends the hook before it starts an interpreter (#3219). It delegates
 parsing and marker identity to `.githooks/pytest_stamp.py`;
 `.githooks/check-pytest-stamp.py` uses that same contract in the tracked
 `pre-push` chain.

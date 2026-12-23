@@ -1650,3 +1650,21 @@ def test_worker_env_disables_the_node_compile_cache(spec, monkeypatch, tmp_path,
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")
+
+
+def test_a_dispatch_whose_shell_ends_after_its_record_exists_still_runs_and_is_found(sandbox):
+    """Defect class (#3320): a caller that is gone when the dispatch prints its nonce stops the launch, or the run it
+    started cannot be found without that nonce."""
+    reader, writer = os.pipe()
+    os.close(reader)  # the shell that would read the two lines has ended
+    try:
+        launched = subprocess.run(
+            [sandbox.python, "lu_machinery/dispatch.py", "dispatch", "--agent", "sol", "--model", "echo", "--prompt",
+             "literal final response", "--task-id", "lost-shell"],
+            cwd=sandbox.repo, env=sandbox.env, stdout=writer, stderr=subprocess.PIPE, text=True, timeout=30,
+            check=False)
+    finally:
+        os.close(writer)
+    assert launched.returncode == 0, launched.stderr
+    found = json.loads(sandbox.cli("wait", "lost-shell", "--timeout", "15", "--poll-interval", "0.02").stdout)
+    assert sandbox.settle(("lost-shell", found["run_nonce"]))["status"] == "done"

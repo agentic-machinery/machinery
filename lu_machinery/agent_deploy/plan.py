@@ -30,6 +30,7 @@ import yaml
 from lu_machinery.agent_runtime.agy_hook_config import (
     NATIVE_HOOK_DECLARATION,
     AgyHookConfigError,
+    fold_agy_guards,
     fold_claude_bash_hooks,
     hook_mode_for_source,
     native_hook_command,
@@ -870,6 +871,9 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
                     hook_entry["command"] = f"{NATIVE_HOOK_DECLARATION} {hook_mode}"
                 if config == native_configs["claude"]:
                     _fold_claude_bash_groups(settings)
+                    entries = list(_native_hook_entries(settings))
+                elif config == native_configs["agy"]:
+                    fold_agy_guards(settings)
                     entries = list(_native_hook_entries(settings))
                 if workspace and config == ".claude/settings.json":
                     if not isinstance(settings, dict):

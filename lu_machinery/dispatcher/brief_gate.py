@@ -20,7 +20,7 @@ from lu_machinery.dispatcher import git
 from lu_machinery.guardrails.delegate_ownership import owned_path_matcher, sanitize_for_display
 from lu_machinery.review.model_catalog import REVIEW_SELECTION_PROFILES, VALID_RISKS
 from lu_machinery.review.security_paths import is_security_sensitive_change
-from lu_machinery.review.verdict_parser import _without_code_fences
+from lu_machinery.review.verdict_parser import _without_code_fences, code_fence_spans
 from lu_machinery.state_paths import TASKS_PARTS
 
 if TYPE_CHECKING:
@@ -50,6 +50,7 @@ class Result:
     instructions: str
     refusals: list[tuple[str, str]] = field(default_factory=list)
     appended: list[str] = field(default_factory=list)
+    header_changes: list[str] = field(default_factory=list)
     structured_write: bool = False
     staged_inputs: bool = False
 
@@ -172,6 +173,35 @@ def _clauses(result: Result) -> None:
         )
 
 
+def _write_header(result: Result, facts: dict[str, list[str]]) -> None:
+    """Make the brief's header lines state ``facts``: correct an identity, drop a stale path, add what is missing.
+
+    The dispatcher knows these facts, so a line that disagrees is replaced and named in ``header_changes``.
+    """
+    lines, spans = code_fence_spans(result.prompt, keep_unclosed=False)
+    quoted = {index for start, end in spans for index in range(start, end)}
+    names = {name.casefold(): name for name in facts}
+    stated: set[tuple[str, str]] = set()
+    kept = []
+    for index, line in enumerate(lines):
+        match = None if index in quoted else _HEADER.match(line)
+        if match is not None and (name := names.get(match[1].casefold())) is not None:
+            value = match[2].strip()
+            if value not in facts[name]:
+                if name == "New path":
+                    result.header_changes.append(f"dropped {name}: {value} (it exists at the start commit)")
+                    continue
+                result.header_changes.append(f"replaced {name}: {value} with {facts[name][0]}")
+                value = facts[name][0]
+            stated.add((name, value))
+            kept.append(line[:match.start(2)] + value + line[len(line.rstrip("\r\n")):])
+        else:
+            kept.append(line)
+    missing = [f"{name}: {value}\n" for name, values in facts.items() for value in values if (name, value) not in stated]
+    # The blank line keeps an indented example at the start of the brief a quote instead of a paragraph continuation.
+    result.prompt = "".join([*missing, "\n", *kept] if missing else kept)
+
+
 def _review_words(result: Result, args: Namespace) -> None:
     # Validate instructions and actual option values, never classify a task from narrative mentions.
     for flag, label, values, arg in (
@@ -215,12 +245,6 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
         if (_unsafe(path) or owned_path_matcher(path) is None
                 or (result.structured_write and not _literal(path.removesuffix("/")))):
             result.refuse("brief_path_invalid", f"invalid owned path {path!r}")
-    task_id = record_path.stem
-    if result.structured_write and (
-            any(value != f"{agent}/{task_id}" for value in fields.get("x-agent", []))
-            or len(fields.get("x-agent", [])) > 1
-            or any(value != task_id for value in fields.get("task-id", []))):
-        result.refuse("brief_identity_mismatch", "X-Agent and Task-ID must match the dispatch agent and task id")
     if getattr(args, "conflicting_account", False):
         result.refuse("brief_account_refused", "conflicting account flags")
     _inputs(result, args, record_path, mounts)
@@ -240,6 +264,8 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
             result.refuse("brief_delivery_missing", "a write to an existing PR needs its publish branch")
         if not (args.branch or full or any(fields.get("delivery", []))):
             result.refuse("brief_delivery_missing", "specify Delivery, Full-send, Full-stop or a publish branch")
+    if result.structured_write:
+        _write_header(result, {"X-Agent": [f"{agent}/{record_path.stem}"], "Task-ID": [record_path.stem]})
     if result.structured_write or getattr(args, "rules", None) == "short":
         _clauses(result)
     # Legacy single account failures retain their operational refusal audit record.
@@ -281,7 +307,10 @@ def _warn_broad_scope(repo: Path, sha: str, directories: list[str]) -> None:
 
 
 def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
-    """Inspect the planned start commit, including ancestors of files that do not exist yet."""
+    """Inspect the planned start commit, including ancestors of files that do not exist yet.
+
+    An owned path absent from that commit is a new path, whether or not the brief says so.
+    """
     owned = {path.removesuffix("/") for path in args.owned_path if _literal(path.removesuffix("/"))}
     new: set[str] = set()
     deleted: set[str] = set()
@@ -296,8 +325,6 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
                 declarations[kind].add(path)
                 if not any(path == claim or path.startswith(claim + "/") for claim in owned):
                     result.refuse("brief_scope_incomplete", f"missing --owned-path {path}")
-    for path in sorted(new & deleted):
-        result.refuse("brief_path_invalid", f"cannot add and delete the same path: {path}")
     paths = owned | new | deleted | tests
     if not paths:
         return
@@ -331,11 +358,17 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
         elif path not in modes and ("[" in path or "]" in path) and not (
             path in new and re.fullmatch(r"(?:[^\[\]]|\[(?:\.\.\.)?\w+\])+\.[\w-]+", path)
         ):
-            result.refuse("brief_path_invalid", f"unresolved bracket pattern: {path}")
+            result.refuse("brief_path_invalid", f"unresolved bracket pattern: {path}, declare New path if it is a file name")
+        elif path not in modes and path in deleted:
+            result.refuse("brief_path_missing", f"{path} absent at start, so it cannot be deleted")
         elif path not in modes and path not in new:
-            result.refuse("brief_path_missing", f"{path} absent at start, declare New path if intentional")
-        elif path in modes and path in new:
-            result.refuse("brief_path_invalid", f"New path already exists at start: {path}")
+            new.add(path)
+            if result.structured_write:
+                result.header_changes.append(f"added New path: {path} (absent at the start commit; check its spelling)")
+        elif path in modes:
+            new.discard(path)
+    if result.structured_write:
+        _write_header(result, {"New path": sorted(new)})
     required = companions.intersection(modes)
     changed_names = new | deleted | (owned - modes.keys())
     if _TEST_MANIFEST in modes and any(

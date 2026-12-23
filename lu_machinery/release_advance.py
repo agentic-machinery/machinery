@@ -13,7 +13,8 @@ requires the adopted product ``uv.lock`` to pin that wheel.
 
 Every gate calls the existing machinery implementation rather than copying gate logic.
 Any ambiguity, moved head, rejected or unreadable review, red check, or queue ejection stops
-advancement for that release version and sends one message.
+advancement for that release version and sends one message. A review start that admission defers, or a
+review checkout that cannot be read, is tried again on the next runs first, up to a limit.
 """
 
 from __future__ import annotations
@@ -72,6 +73,10 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PLACEHOLDER_RE = re.compile(r"\{([a-z0-9_]+)\}")
 # release_cut.execute prints this line (through Cut.say) when its preflight skips and it exits 0.
 _CUT_SKIP_LINE_RE = re.compile(r"(?m)^\[\d{2,}:\d{2}\] preflight: skip: (.*)$")
+# release_cut._finish_cut prints this record (through Cut.say) when a cut stops; --no-alert then repeats it.
+_CUT_STOP_RECORD_RE = re.compile(
+    r"(?ms)^\[\d{2,}:\d{2}\] ((?:FAILED|DEFERRED) at .*?)(?=^\[\d{2,}:\d{2}\] alert suppressed |\Z)"
+)
 _ALLOWED_CONFIG_KEYS = frozenset({
     "enabled", "x_agent", "scheduled_cut", "windows_utc", "window_grace_minutes", "rollout",
 })
@@ -88,6 +93,8 @@ _ACTIVE_REVIEW_STATUSES = frozenset({"spawning", "running"})
 _SUPPORTED_TIERS = frozenset({"trivial", "low", "medium", "high", "critical"})
 _READY_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 _PR_HEAD_KEYS = ("head", "review_dispatched_head", "review_retry_head", "queued_head", "merge_state_waiting_head")
+# record_cf_verdict's refusal when it cannot read the reviewed repository's checkout.
+_CHECKOUT_UNREADABLE = "review repository checkout unavailable"
 _REQUIRED_ENV_CHECK = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 
 
@@ -115,6 +122,14 @@ class AdvanceStopError(AdvanceError):
         self.step = step
         self.reason = reason
         self.rollback_status = rollback_status
+
+
+class AdvanceRetryError(AdvanceStopError):
+    """A stop that may clear by itself: nothing was started or recorded, so the next run may try the step again."""
+
+    def __init__(self, step: str, reason: str, *, cause: str) -> None:
+        super().__init__(step, reason)
+        self.cause = cause  # admission | checkout
 
 
 @dataclass(frozen=True)
@@ -318,6 +333,20 @@ class AdvancePorts(Protocol):
 def _single_line(text: str, limit: int = 300) -> str:
     cleaned = " ".join((text or "").split())
     return cleaned[:limit] if len(cleaned) > limit else cleaned
+
+
+# Fifty failed test names, the most a cut lists, fit whole.
+_FAILURE_OUTPUT_CHARS = 8000  # not-a-parameter: display bound of one failure message
+_STOP_REASON_CHARS = _FAILURE_OUTPUT_CHARS + 300  # not-a-parameter: the output plus the text around it
+_KEPT_WINDOWS = 60  # not-a-parameter: a month of window records, far below _STATE_MAX_BYTES
+
+
+def _cut_failure(proc: subprocess.CompletedProcess[str]) -> str:
+    """What stopped a cut, on one line: its own stop record, or else the end of its output."""
+    record = _CUT_STOP_RECORD_RE.search(proc.stdout or "")
+    if record:
+        return _single_line(record.group(1), _FAILURE_OUTPUT_CHARS)
+    return " ".join(f"{proc.stdout or ''}\n{proc.stderr or ''}".split())[-_FAILURE_OUTPUT_CHARS:]
 
 
 def default_state_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -915,7 +944,7 @@ def _stopped_message(
     lines = [
         f"release-advance: stopped on lu-machinery {version}",
         f"step: {step}",
-        f"reason: {_single_line(reason)}",
+        f"reason: {_single_line(reason, _STOP_REASON_CHARS)}",
     ]
     if rollback_status is not None:
         lines.append(f"rollback: {_single_line(rollback_status)}")
@@ -1363,11 +1392,16 @@ def _halt_window_and_notify(
         "status": "stopped",
         "version": version,
         "step": step,
-        "reason": _single_line(reason),
+        "reason": _single_line(reason, _STOP_REASON_CHARS),
         "body": body,
         "key": key,
         "notified": False,
     }
+    for slot in sorted(windows_state)[:-_KEPT_WINDOWS]:
+        record = windows_state[slot]
+        unsent = isinstance(record, dict) and record.get("status") == "stopped" and not record.get("notified")
+        if slot != window_slot and not unsent:
+            del windows_state[slot]
     _save_state(state_dir, state)
     notified = False
     try:
@@ -1380,7 +1414,7 @@ def _halt_window_and_notify(
     return AdvanceReport(
         status="stopped",
         step=step,
-        detail=_single_line(reason),
+        detail=_single_line(reason, _STOP_REASON_CHARS),
         version=version or None,
         notified=notified,
     )
@@ -1425,11 +1459,12 @@ def release_ci_wait(
 ) -> AdvanceReport | None:
     """Only a successful required check at this head admits either dispatch or enqueue."""
     from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
-    from lu_machinery.github_check_rollup import collapse_status_rollup
     from lu_machinery.orchestration.integration_sweep import REQUIRED_CHECKS
     from lu_machinery.publish.merge_guard import bound_rollup_judgment
 
-    judged = bound_rollup_judgment(bound, head_sha, repository, get_json)
+    # The rows the guard judged, after it rebound duplicate names to their workflow runs.
+    passing: list[dict[str, Any]] = []
+    judged = bound_rollup_judgment(bound, head_sha, repository, get_json, on_passing_row=passing.append)
     if judged is None:
         raise AdvanceStopError(
             f"{step_prefix}_ci",
@@ -1456,13 +1491,12 @@ def release_ci_wait(
         )
         return AdvanceReport(status="waiting", step=f"{step_prefix}_ci", detail=detail, version=version)
 
-    rows = collapse_status_rollup(bound["statusCheckRollup"])
-    successful = {
-        str(row.get("name") or row.get("context") or "").strip()
-        for row in rows
-        if str(row.get("conclusion") or row.get("state") or "").upper() == "SUCCESS"
-    }
-    missing_required = [name for name in REQUIRED_CHECKS if name not in successful]
+    conclusions: dict[str, set[str]] = {}
+    for row in passing:
+        name = str(row.get("name") or row.get("context") or "").strip()
+        conclusions.setdefault(name, set()).add(str(row.get("conclusion") or row.get("state") or "").strip().upper())
+    # The guard passes a skipped or neutral check; a required one must have succeeded in every row it kept.
+    missing_required = [name for name in REQUIRED_CHECKS if conclusions.get(name) != {"SUCCESS"}]
     if missing_required:
         return AdvanceReport(
             status="waiting",
@@ -1471,6 +1505,31 @@ def release_ci_wait(
             version=version,
         )
 
+    return None
+
+
+def _refused(step: str, reason: str, proc: subprocess.CompletedProcess[str]) -> AdvanceStopError:
+    """The stop for a refused review command, or a retryable one when it was deferred or could not read its checkout."""
+    if proc.returncode == os.EX_TEMPFAIL:
+        return AdvanceRetryError(step, reason, cause="admission")
+    if _CHECKOUT_UNREADABLE in f"{proc.stdout}\n{proc.stderr}":
+        return AdvanceRetryError(step, reason, cause="checkout")
+    return AdvanceStopError(step, reason)
+
+
+def _retry_record(exc: AdvanceRetryError, pending: object, now: dt.datetime) -> dict[str, str] | None:
+    """What to keep in the state while the next run tries again, or ``None`` once the limit is used up.
+
+    An unreadable checkout gets one more run. A deferred admission gets ``admission.release_wait_s`` of
+    ``admission_limits.json`` from its first deferral.
+    """
+    from lu_machinery.orchestration.dispatch_admission import limits_section
+
+    if not isinstance(pending, dict) or (pending.get("step"), pending.get("cause")) != (exc.step, exc.cause):
+        return {"step": exc.step, "cause": exc.cause, "since": now.isoformat()}
+    waited = now - dt.datetime.fromisoformat(pending["since"])
+    if exc.cause == "admission" and waited.total_seconds() < limits_section(None)["release_wait_s"]:
+        return pending
     return None
 
 
@@ -1717,7 +1776,12 @@ def _advance_pr_review(
             return waiting
         pr_state[marker] = head_sha
         _save_state(state_dir, state)
-        if not ports.dispatch_review(fleet_repo, pr_number, kind, head_sha):
+        try:
+            dispatched = ports.dispatch_review(fleet_repo, pr_number, kind, head_sha)
+        except AdvanceRetryError:
+            pr_state.pop(marker)  # no review started, so the next run may dispatch it
+            raise
+        if not dispatched:
             # A rerun began between the tick and the dispatcher's fresh CI read.
             pr_state.pop(marker)
             _save_state(state_dir, state)
@@ -1805,7 +1869,8 @@ def _advance_pr_review(
             else None,
         )
     except AdvanceStopError as exc:
-        raise AdvanceStopError(f"{step_prefix}_record_review", exc.reason) from None
+        exc.step = f"{step_prefix}_record_review"
+        raise
     if (
         not isinstance(receipt, dict)
         or receipt.get("task") != selected_run.task_id
@@ -1953,6 +2018,8 @@ def advance_release(
                     rollback_status=str(halted["rollback_status"]) if halted.get("rollback_status") else None,
                 )
 
+        # Any other outcome that saves the state forgets the wait.
+        pending_retry = rel_state.pop("retry", None)
         try:
             # Release provenance: no review, enqueue or ready message for an unproven tag.
             digests = extract_release_digests(release, ports.release_tag_commit(release.tag))
@@ -2139,6 +2206,16 @@ def advance_release(
                 notified=True,
             )
         except AdvanceStopError as exc:
+            reason = exc.reason
+            if isinstance(exc, AdvanceRetryError):
+                retry = _retry_record(exc, pending_retry, effective_now)
+                if retry is not None:
+                    rel_state["retry"] = retry
+                    _save_state(resolved_state_dir, state)
+                    return AdvanceReport(
+                        status="waiting", step=exc.step, detail=f"trying again on the next run: {reason}", version=version,
+                    )
+                reason = f"still refused since {pending_retry['since']}: {reason}"
             return _halt_and_notify(
                 ports,
                 resolved_state_dir,
@@ -2146,7 +2223,7 @@ def advance_release(
                 rel_state,
                 version=version,
                 step=exc.step,
-                reason=exc.reason,
+                reason=reason,
                 rollback_status=exc.rollback_status,
             )
 
@@ -2490,9 +2567,10 @@ class LiveAdvancePorts:
         )
         proc = self._run(argv, cwd=self.primary, env=env, timeout=300)
         if proc.returncode != 0:
-            raise AdvanceStopError(
+            raise _refused(
                 f"{kind.replace('-', '_')}_dispatch_review",
                 f"dispatch-review refused: {_single_line(proc.stderr or proc.stdout)}",
+                proc,
             )
 
         try:
@@ -2551,9 +2629,10 @@ class LiveAdvancePorts:
                 timeout=600,
             )
         if proc.returncode != 0:
-            raise AdvanceStopError(
+            raise _refused(
                 "record_review",
                 f"record_cf_verdict refused {task_id}: {_single_line(proc.stderr or proc.stdout)}",
+                proc,
             )
         try:
             receipt = json_depth.loads(proc.stdout, max_depth=128)
@@ -2809,8 +2888,7 @@ class LiveAdvancePorts:
         if proc.returncode != 0:
             raise AdvanceStopError(
                 "scheduled_cut_start",
-                f"release_cut cut --scheduled failed in window {window_slot}: "
-                f"{_single_line(proc.stderr or proc.stdout)}",
+                f"release_cut cut --scheduled exited {proc.returncode} in window {window_slot}: {_cut_failure(proc)}",
             )
         skipped = _CUT_SKIP_LINE_RE.search(proc.stdout or "")
         return skipped.group(1) if skipped else None

@@ -6,11 +6,13 @@ probe, never from allocating memory or generating load.
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 from dataclasses import replace
@@ -20,8 +22,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery import config_layer
 from lu_machinery.common import json_depth
-from lu_machinery.dispatcher import host_admission, pool_selector
+from lu_machinery.dispatcher import admission as dispatcher_admission
+from lu_machinery.dispatcher import host_admission, pool_selector, queue
 from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration import worktree_prep
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -1573,6 +1577,121 @@ def test_every_failed_check_is_named_in_one_refusal_line(tmp_path, probe):
     assert len(decision.failures) == 3
     for name in (adm.ENV_MAX_LIVE_WRITE_WORKERS, adm.ENV_MIN_MEM_AVAILABLE_GIB, adm.ENV_MAX_LOAD_PER_CPU):
         assert name in line
+
+
+def finish_settings_alerts() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "settings-alert":
+            thread.join(10)
+
+
+@pytest.mark.parametrize("broken", ["{", '{"admission": {"max_load_per_cpu": "high"}}', '{"admission": {"max_lod": 1}}'])
+def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monkeypatch, broken):
+    """Defect class: a typo in the limits file stops every dispatch, or quietly restores the packaged limits."""
+    alerts: list[str] = []
+    monkeypatch.setattr(adm, "post_disk_alert", lambda body, _key: alerts.append(body))
+
+    def override(name: str, text: str) -> tuple[Path, dict[str, str]]:
+        folder = tmp_path / name
+        folder.mkdir(mode=0o755)
+        path = folder / "admission_limits.json"
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o644)
+        return path, {"LU_CONFIG_DIR": str(folder), "LU_STATE_ROOT": os.environ["LU_STATE_ROOT"]}
+
+    def in_force() -> tuple[float, bool, float]:  # every reader of the file in one dispatch
+        caps = dispatcher_admission.load_worker_memory_caps_gib(env)
+        return adm.config_defaults(env).max_load_per_cpu, queue.enabled(), caps["read-only"]
+
+    path, env = override(
+        "settings", '{"admission": {"max_load_per_cpu": 0.5, "queue_starts": true, "worker_mem_cap_gib": {"read-only": 3}}}')
+    monkeypatch.setenv("LU_CONFIG_DIR", env["LU_CONFIG_DIR"])
+    assert in_force() == (0.5, True, 3.0)
+
+    path.write_text(broken, encoding="utf-8")
+    config_layer.loader.clear_runtime_cache("admission_limits.json")  # the next decision is another process
+    for _ in range(2):
+        assert in_force() == (0.5, True, 3.0)
+        finish_settings_alerts()
+    assert len(alerts) == 1 and str(tmp_path) not in alerts[0]
+
+    path.write_text('{"admission": {"max_load_per_cpu": 0.75}}', encoding="utf-8")
+    assert adm.config_defaults(env).max_load_per_cpu == 0.75  # a repaired file wins over the kept limits
+
+    _other, other_env = override("other", broken)  # these last good limits belong to another settings directory
+    with pytest.raises(ValueError, match=r"admission_limits\.json"):
+        adm.config_defaults(other_env)
+
+
+def test_limits_need_no_state_directory(tmp_path):
+    """Defect class: a caller without a usable state root loses valid limits with the place to keep them."""
+    for environ in ({}, {"LU_STATE_ROOT": str(tmp_path / "missing")}):
+        assert adm.config_defaults(environ).max_load_per_cpu == 1.0
+    adm.keep_last_good(tmp_path / "batch_state" / "x.last-good.json", b"{}", lambda: True)
+    assert not (tmp_path / "batch_state").exists()  # nor does keeping them create one
+
+
+def test_a_rejected_settings_alert_survives_a_kill_a_failure_and_a_race(tmp_path, monkeypatch):
+    """Defect class: an interrupted post silences the alert for good, or a failing one delays every admission."""
+    marker, posts, errors = tmp_path / "limits.rejected", [], [KeyboardInterrupt(), RuntimeError("down")]
+
+    def post(_body: str, key: str) -> None:
+        posts.append(key)
+        if errors:
+            raise errors.pop(0)
+
+    monkeypatch.setattr(adm, "post_disk_alert", post)
+    with pytest.raises(KeyboardInterrupt):
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    with marker.open("rb") as other:  # another admission is alerting
+        fcntl.flock(other, fcntl.LOCK_EX)
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    assert len(posts) == 1
+    for _ in range(2):
+        adm.alert_rejected_settings(marker, b"bad", "one")  # fails once, then waits for the retry time
+    assert len(posts) == 2
+    monkeypatch.setattr(adm, "DISK_ALERT_RETRY_S", 0.0)
+    for _ in range(2):
+        adm.alert_rejected_settings(marker, b"bad", "one")
+    assert len(posts) == 3 and len(set(posts)) == 1  # Fleet Comms drops a repeat of a post that did arrive
+    adm.alert_rejected_settings(marker, b"worse", "two")  # another rejected version
+    assert len(set(posts)) == 2
+
+
+def test_a_settings_alert_never_delays_the_decision(tmp_path, monkeypatch):
+    """Defect class: admission waits for a slow Fleet Comms before it uses the last good settings."""
+    release, done = threading.Event(), threading.Event()
+    monkeypatch.setattr(adm, "post_disk_alert", lambda _body, _key: (release.wait(10), done.set()))
+    adm.report_rejected_settings(tmp_path / "x.last-good.json", b"bad", "one")
+    assert not done.is_set()  # the caller went on while the post was still running
+    release.set()
+    assert done.wait(10)
+
+
+def test_a_slow_reader_does_not_restore_older_limits(tmp_path, monkeypatch):
+    """Defect class: a dispatch that read the limits before an edit stores them over the newer ones."""
+    path = tmp_path / "admission_limits.json"
+    env = {"LU_CONFIG_DIR": str(tmp_path), "LU_STATE_ROOT": os.environ["LU_STATE_ROOT"]}
+    tmp_path.chmod(0o755)
+
+    def write(text: str) -> None:
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o644)
+        config_layer.loader.clear_runtime_cache("admission_limits.json")
+
+    keep = adm.keep_last_good
+
+    def edited_meanwhile(*args) -> None:
+        monkeypatch.setattr(adm, "keep_last_good", keep)
+        write('{"admission": {"max_load_per_cpu": 0.25}}')
+        assert adm.config_defaults(env).max_load_per_cpu == 0.25
+        keep(*args)
+
+    monkeypatch.setattr(adm, "keep_last_good", edited_meanwhile)
+    write('{"admission": {"max_load_per_cpu": 0.75}}')
+    assert adm.config_defaults(env).max_load_per_cpu == 0.75
+    write("{")
+    assert adm.config_defaults(env).max_load_per_cpu == 0.25
 
 
 @pytest.mark.parametrize("mode", ["read-only", "research"])
@@ -5808,3 +5927,21 @@ def test_read_only_review_slot_classification_and_turn_child_counting_fail_close
     for review_flag in (False, True, None):
         with pytest.raises(ValueError, match="cannot verify turn child count"):
             adm.count_turn_children(tasks, parent_id, parent_nonce, review=review_flag)
+
+
+def test_a_published_hold_is_announced_before_pacing_can_wait(tmp_path, probe, monkeypatch):
+    """Defect class (#3320): a caller whose shell ends while pacing waits never gets the nonce of a record that exists."""
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(host_admission, "_meter_budget", lambda *_a, **_k: (None, None, None))
+    seen = []
+    monkeypatch.setattr(host_admission, "pace_decision",
+                        lambda *_a, **_k: seen.append("pacing") or {"mode": "observe", "admit": True})
+    spec = SimpleNamespace(mode="read-only", agent="codex", model="gpt-6.2-sol", claude_account=None, codex_account="sub")
+    initial = host_admission.check(spec.mode, dry_run=True, disk_guard=False)
+    with host_admission.reserve(
+        "announced", spec.mode, initial, agent="codex", disk_guard=lambda: False, spec=spec,
+        on_published=lambda hold: seen.append(host_admission.store.read("announced", hold["run_nonce"])["status"]),
+    ):
+        assert seen == ["spawning", "pacing"]

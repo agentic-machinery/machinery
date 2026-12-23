@@ -793,7 +793,7 @@ def prune_baseline(
     if refused:
         return 0, refused
     removed = len(set(entries) - set(current))
-    if set(entries) != set(current) or first_freeze:
+    if set(entries) != set(current) or LOCAL_RULES.keys() - frozen:
         write_baseline(baseline, current, ruff_version=version)
     return removed, []
 
