@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import zlib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -276,6 +277,42 @@ def test_shards_that_started_are_reported_when_another_did_not(
     assert [shard.get("error") for shard in report["shards"]] == [None, "not started: refused", None]
     slots = sorted((tmp_path / "scratch" / "cloud-test-sessions").rglob("[0-9]"))
     assert [slot.read_text() for slot in slots] == ["session_1", "", "session_3"]  # for the next run
+
+
+def test_fleet_page_record_follows_each_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the fleet page shows a finished session as running, a lost one as passed, or none at all."""
+    def start(prompt: str, name: str, cwd: Path) -> str:
+        if name.endswith(" 3/3"):
+            raise run.CloudRunError("refused")
+        return f"session_{name[-3]}"
+
+    def states(after: timedelta = timedelta()) -> dict[object, tuple[object, object]]:
+        rows, unreadable = run.recorded_sessions(datetime.now(UTC) + after)
+        assert unreadable == 0 and {(row["repository"], row["commit"]) for row in rows} <= {("owner/repo", COMMIT[:9])}
+        return {row["shard"]: (row["state"], row["result"]) for row in rows}
+
+    def read(sessions: list[str]) -> dict[str, str]:
+        seen.append((states(), states(timedelta(minutes=61))))
+        return {f"session_{len(seen)}": _log({**RESULT, "paths": [], "shards": 3, "shard": 1, "exit": 0})}
+
+    seen: list[tuple[dict, dict]] = []
+    monkeypatch.setattr(run, "FULL_SUITE_SHARDS", 3)
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
+    monkeypatch.setattr(run, "managed_policy", lambda env: None)
+    monkeypatch.setattr(run, "start_session", start)
+    monkeypatch.setattr(run, "read_logs", read)
+    monkeypatch.setattr(run, "POLL_S", 0)
+    assert states() == {}
+    assert run.main(["--branch", "topic", "--out", str(tmp_path / "result.json")]) == 3
+    running, lost, refused = ("running", None), ("finished", "no result"), ("finished", "not started")
+    assert seen == [
+        ({1: running, 2: running, 3: refused}, {1: lost, 2: lost, 3: refused}),
+        ({1: ("finished", "passed"), 2: running, 3: refused}, {1: ("finished", "passed"), 2: lost, 3: refused}),
+    ]
+    assert states() == {1: ("finished", "passed"), 2: lost, 3: refused}  # the second ran the tests of the first
+    [record] = (tmp_path / "scratch" / "cloud-test-sessions").rglob("1.json")
+    record.write_text("{")
+    assert [len(run.recorded_sessions(datetime.now(UTC))[0]), run.recorded_sessions(datetime.now(UTC))[1]] == [2, 1]
 
 
 def test_only_lines_of_this_run_count(monkeypatch: pytest.MonkeyPatch) -> None:

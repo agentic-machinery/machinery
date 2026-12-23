@@ -32,14 +32,15 @@ import termios
 import time
 import zlib
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
 from uuid import uuid4
 
 from lu_machinery.common import json_depth
-from lu_machinery.common.scratch import ensure_scratch_root
+from lu_machinery.common.scratch import ensure_scratch_root, resolve_scratch_root
 from lu_machinery.dispatcher.providers.claude import managed_policy
 
 MODEL = "haiku"  # the CLI's name for its smallest model, which only repeats one command
@@ -58,6 +59,7 @@ SESSION = re.compile(rb"claude\.ai/code/(session_\w+)\W")  # with the character 
 PART = r"tool_result: CLOUD-TESTS {} part (\d+)/(\d+) ([A-Za-z0-9+/=]+)"
 RESULT_KEYS = {"commit", "shard", "shards", "paths", "exit", "counts", "test_seconds", "seconds"}  # what this tool reads
 GONE = re.compile(r"Session not found|is archived")  # the CLI's documented errors; any other one proves nothing
+SESSION_FOLDER = "cloud-test-sessions"  # below the scratch root
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
 
 
@@ -179,7 +181,7 @@ def take_slots(repository: str, count: int) -> list[IO[str]]:
     runs take different slots, and another login has its own. The locks end with this process."""
     login = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve()
     account = hashlib.sha256(os.fsencode(login)).hexdigest()[:16]
-    folder = ensure_scratch_root() / "cloud-test-sessions" / f"{repository.replace('/', '--')}--{account}"
+    folder = ensure_scratch_root() / SESSION_FOLDER / f"{repository.replace('/', '--')}--{account}"
     folder.mkdir(parents=True, exist_ok=True)
     slots: list[IO[str]] = []
     for number in itertools.count(1):
@@ -199,6 +201,42 @@ def remember(slot: IO[str], session: str) -> None:
     slot.truncate(0)
     slot.write(session)
     slot.flush()
+
+
+def note(slot: IO[str], record: Mapping[str, object]) -> None:
+    """Keep the slot's newest run for the fleet page, in a file beside the slot. A failure here never stops a run."""
+    target = Path(f"{slot.name}.json")
+    try:
+        new = target.with_suffix(".new")
+        new.write_text(json.dumps(record), encoding="utf-8")
+        new.replace(target)
+    except OSError as exc:
+        print(f"the fleet page will not show this session ({type(exc).__name__})", file=sys.stderr)
+
+
+def recorded_sessions(now: datetime) -> tuple[list[dict[str, object]], int]:
+    """The newest run of each session started on this server, newest first, and how many records cannot be read.
+
+    A run without a result is running until its command would have read the logs for the last time."""
+    rows: list[dict[str, object]] = []
+    unreadable = 0
+    for path in (resolve_scratch_root() / SESSION_FOLDER).glob("*/*.json"):
+        try:
+            record = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=JSON_DEPTH)
+            started, until = (datetime.fromisoformat(record[key]).astimezone(UTC) for key in ("started_at", "read_until"))
+            result = record.get("result") or (None if now <= until else "no result")
+            rows.append({
+                "repository": str(record["repository"]), "commit": str(record["commit"])[:9],
+                "shard": int(record["shard"]), "shards": int(record["shards"]),
+                "started_at": started.isoformat().replace("+00:00", "Z"),
+                "state": "finished" if result else "running", "result": result and str(result),
+                "counts": {str(outcome): int(count) for outcome, count in record.get("counts", {}).items()},
+            })
+        except FileNotFoundError:  # the scratch cleanup was faster
+            continue
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+            unreadable += 1
+    return sorted(rows, key=lambda row: str(row["started_at"]), reverse=True), unreadable
 
 
 def session_for(slot: IO[str], run_id: str, prompt: str, name: str, *, cwd: Path) -> str:
@@ -272,7 +310,8 @@ def checked(result: dict, asked: Mapping[str, object]) -> dict:
     return {"error": "the session ran other tests than it was asked to"}
 
 
-def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quiet: bool = False) -> tuple[dict[str, dict], set[str]]:
+def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quiet: bool = False,
+            on_result: Callable[[str, dict], None] = lambda session, result: None) -> tuple[dict[str, dict], set[str]]:
     """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
     read starts at the deadline.
 
@@ -305,6 +344,8 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quie
                     print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
             elif last:
                 results[session] = {"error": "no result before the time limit"}
+            if session in results:
+                on_result(session, results[session])
     return results, free
 
 
@@ -342,12 +383,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         shards = 1 if paths else FULL_SUITE_SHARDS
         run_id = f"run-{uuid4().hex[:12]}"
         slots = take_slots(repository, shards)
+        now = datetime.now(UTC).replace(microsecond=0)
+        records = [{"repository": repository, "commit": commit, "shard": shard, "shards": shards, "started_at": now.isoformat(),
+                    "read_until": (now + timedelta(minutes=args.timeout_minutes)).isoformat()} for shard in range(1, shards + 1)]
 
         def start(shard: int) -> dict:
+            note(slots[shard - 1], records[shard - 1])
             try:
                 prompt = session_prompt(run_id, runner, commit, shard, shards, paths)
                 session = session_for(slots[shard - 1], run_id, prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
             except (CloudRunError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                note(slots[shard - 1], records[shard - 1] | {"result": "not started"})
                 return {"shard": shard, "error": f"not started: {exc}"}
             return {"shard": shard, "session": session}
 
@@ -362,8 +408,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"cloud_test_run: {exc}", file=sys.stderr)
         return 2
     sessions = [shard["session"] for shard in runs if "session" in shard]
-    results, free = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs)
     asked = {"commit": commit, "shards": shards, "paths": paths}
+    shard_of = {shard["session"]: shard["shard"] for shard in runs if "session" in shard}
+
+    def finished(session: str, result: dict) -> None:
+        shard = shard_of[session]
+        result = checked(result, {**asked, "shard": shard})
+        outcome = "no result" if "error" in result else "failed" if result["exit"] else "passed"
+        note(slots[shard - 1], records[shard - 1] | {"result": outcome, "counts": result.get("counts", {})})
+
+    results, free = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs, on_result=finished)
     runs = [shard | checked(results[shard["session"]], {**asked, "shard": shard["shard"]}) if "session" in shard else shard
             for shard in runs]
     counts: Counter[str] = Counter()

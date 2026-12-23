@@ -492,6 +492,25 @@ def test_fleet_seats_uses_exact_mail_and_live_stream_activity(fleet_panels):
     assert seats["unresolved"]["lease_state"] == "unknown"
 
 
+def test_fleet_seats_carries_cloud_sessions_also_without_the_plane(fleet_panels, tmp_path, monkeypatch):
+    """Defect class: a cloud session disappears from the page because Fleet Comms cannot be read."""
+    client, _ctx, _roster, db = fleet_panels
+    db.unlink()
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(tmp_path / "scratch"))
+    assert client.get("/api/fleet/seats").json()["cloud_sessions"] == {"availability": "available", "sessions": [], "unreadable": 0}
+    folder = tmp_path / "scratch" / "cloud-test-sessions" / "owner--repo--account"
+    folder.mkdir(parents=True)
+    (folder / "1").write_text("session_private")
+    (folder / "1.json").write_text(json.dumps({
+        "repository": "owner/repo", "commit": "a" * 40, "shard": 1, "shards": 8, "started_at": "2026-12-23T10:00:00+00:00",
+        "read_until": "2026-12-23T11:00:00+00:00", "result": "failed", "counts": {"passed": 5, "failed": 1}}))
+    response = client.get("/api/fleet/seats")
+    assert response.json()["cloud_sessions"]["sessions"] == [{
+        "repository": "owner/repo", "commit": "a" * 9, "shard": 1, "shards": 8, "started_at": "2026-12-23T10:00:00Z",
+        "state": "finished", "result": "failed", "counts": {"passed": 5, "failed": 1}}]
+    assert "session_private" not in response.text
+
+
 @pytest.mark.parametrize(("case", "availability"), [
     ("missing", "db_missing"), ("failed", "db_unavailable"),
     ("unsupported", "authority_unsupported_component"),
