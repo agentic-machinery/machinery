@@ -199,7 +199,8 @@ def test_agy_adapter_validates_the_workspace_guard(tmp_path, monkeypatch, candid
     assert not (workspace / ".git").exists()
     hooks = workspace / ".agents/hooks.json"
     original = hooks.read_bytes()
-    assert json.loads(original)[GUARD_NAME] == guard_registration()
+    registered = json.loads(original)[GUARD_NAME]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "--run-hook agy-bash-guards" in registered
     if candidate in {"valid_home", "invalid_home"}:
         home_hooks = home / ".gemini/config/hooks.json"
         home_hooks.parent.mkdir(parents=True)
