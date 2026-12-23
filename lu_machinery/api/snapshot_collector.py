@@ -104,8 +104,9 @@ from lu_machinery.api.state_helpers import (
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex, collector_task_batch
 from lu_machinery.config_layer import load_config_data
+from lu_machinery.dispatcher.store import HANDOFF_RECEIPT_KEY
 from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS
-from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS
+from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS, ORCHESTRATOR_KEY
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
 from lu_machinery.telemetry import reader as telemetry_reader
@@ -172,11 +173,13 @@ def build_snapshot_collector_budget(
         name="snapshot_collector",
     )
 
-# Only fields used by worker and Git summaries, lane health, routing and
-# prepaid meters survive the parse. In particular options can contain a whole
-# command, and neither its text nor its other arguments belong in the index.
+# Only fields used by worker and Git summaries, lane health, routing, prepaid
+# meters and the coordinator shift report survive the parse. In particular
+# options can contain a whole command, and neither its text nor its other
+# arguments belong in the index.
 _TASK_FIELDS = (
-    "schema_version", "task_id", "agent", "model", "effort", "status", "pid", "started_at", "finished_at",
+    "schema_version", "task_id", "agent", "model", "effort", "status", "pid", "requested_at", "started_at",
+    "finished_at", "no_deliverable_reason",
     "duration_s", "returncode", "run_nonce", "cli_version", "substitution", "requested_selector",
     "observed_model", "observed_model_source", "observed_model_provenance", "identity_state", "model_identity",
     "head_sha", "remote_head_sha", "push_state", "commits_ahead", "worktree_dirty_on_exit", "delivery_pr", "change_audit_alert",
@@ -205,6 +208,7 @@ _NESTED_FIELDS = {
         "worker_mem_reserve_gib", "pool_limit_gib", "test_slot_queue_depth", "max_test_slot_queue",
         "test_slot_queue_skipped", "disk_refused", "disk_check_skipped", "disk_used_percent",
     ),
+    HANDOFF_RECEIPT_KEY: ("outcome",),
 }
 
 
@@ -220,13 +224,14 @@ def _project_task(record: dict[str, Any]) -> dict[str, Any]:
         value = record.get(key)
         if isinstance(value, dict):
             result[key] = {field: value[field] for field in fields if field in value}
-    if "orchestrator" in record:
-        orch = record["orchestrator"]
-        result["orchestrator"] = {"stream": orch.get("stream")} if isinstance(orch, dict) else None
+    if ORCHESTRATOR_KEY in record:
+        orch = record[ORCHESTRATOR_KEY]
+        result[ORCHESTRATOR_KEY] = {"stream": orch.get("stream")} if isinstance(orch, dict) else None
     agent = record.get("agent")
     pools = CREDIT_POOL_ACCOUNTS.get(agent, {}) if isinstance(agent, str) else {}
     account = record.get(f"{agent}_account") if pools else None
-    if (agent == "opencode" or record.get("provider_terminal_error_code")
+    # A coordinator shift reports its own tokens, so an orchestrator turn keeps its usage.
+    if (agent == "opencode" or record.get("provider_terminal_error_code") or ORCHESTRATOR_KEY in record
             or (isinstance(account, str) and any(account in labels for labels in pools.values()))):
         for key in ("usage", "step_usage"):
             if key in record:
@@ -239,6 +244,21 @@ def _trim_heap() -> None:
     if sys.platform == "linux":
         with suppress(OSError, AttributeError):
             ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _peak_rss_bytes(status: Path = Path("/proc/self/status")) -> int:
+    """This process's own peak resident set.
+
+    A spawned child inherits ``ru_maxrss`` from the process that forked it, so a child
+    smaller than its parent would report the parent's peak. ``VmHWM`` restarts at exec.
+    """
+    try:
+        for line in status.read_text(encoding="ascii", errors="replace").splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1024 if sys.platform == "linux" else 1)
 
 
 class VisibilityUnconfirmed(RuntimeError):
@@ -529,8 +549,7 @@ def _analytics_child(output: Connection) -> None:
         usage = resource.getrusage(resource.RUSAGE_SELF)
         jobs = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu = usage.ru_utime + usage.ru_stime + jobs.ru_utime + jobs.ru_stime
-        rss = usage.ru_maxrss * (1024 if sys.platform == "linux" else 1)
-        output.send(("finished", os.getpid(), (cpu, rss)))
+        output.send(("finished", os.getpid(), (cpu, _peak_rss_bytes())))
 
 
 _EVENT_BATCH_SECONDS = float(_COLLECTOR["event_batch_timeout_s"])
