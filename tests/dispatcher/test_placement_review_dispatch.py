@@ -691,9 +691,10 @@ def full_host(monkeypatch):
     ({"settling_at": "2026-12-23T00:00:00Z"}, "queued_review_writer_ended"),
     ({"run_nonce": "b" * 32}, "queued_review_writer_ended"),
     ({"schema_version": 2, "pid": 2**30}, "queued_review_writer_ended"),
+    ({"later": {"schema_version": 2, "pid": 2**30}}, "queued_review_writer_ended"),
     ({"pr": 18}, "queued_review_not_owned"),
     ({"worktree_branch": "codex/another-task"}, "queued_review_not_owned"),
-], ids=["writer lives", "settled", "settling", "new run", "crashed", "other PR", "branch gone"])
+], ids=["writer lives", "settled", "settling", "new run", "crashed", "crashed during the start", "other PR", "branch gone"])
 def test_a_queued_review_starts_only_while_its_writer_may_still_ask_for_it(
     round_two, full_host, monkeypatch, capsys, change, answer,
 ):
@@ -717,7 +718,8 @@ def test_a_queued_review_starts_only_while_its_writer_may_still_ask_for_it(
     assert round_two.started == [] and capsys.readouterr().out.split() == [ticket["task_id"], ticket["run_nonce"]]
 
     path = round_two.tasks / f"{TASK}.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    later = change.get("later", {})
+    path.write_text(json.dumps({**json.loads(path.read_text()), **({} if later else change)}))
     monkeypatch.setattr(host_admission, "check", admitted)
     monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: SimpleNamespace(admitted=True))
     # The next try of the process that waits behind the ticket.
@@ -736,7 +738,13 @@ def test_a_queued_review_starts_only_while_its_writer_may_still_ask_for_it(
             return True
 
     reserve, settled = host_admission.reserve, []
-    monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: settled.append(can_settle()) or reserve(*a, **k))
+
+    def reserving(*args, **kwargs):  # after the first look at the writer
+        settled.append(can_settle())
+        path.write_text(json.dumps({**json.loads(path.read_text()), **later}))
+        return reserve(*args, **kwargs)
+
+    monkeypatch.setattr(host_admission, "reserve", reserving)
     code = real_main(commands[0], initialize_process=True)
     assert can_settle()
     if answer is None:
@@ -1191,6 +1199,37 @@ def test_a_writer_sees_why_the_supervisor_of_its_review_never_ran(authority, mon
     out = capsys.readouterr().out
     assert (json.loads(out)["status"], json.loads(out)["refusal_reason"]) == ("failed", reason)
     assert "/home/fixture" not in out
+
+
+@pytest.mark.parametrize("ended_by", ["observer", "admission", "an error without a code"])
+def test_a_writer_hears_a_code_when_the_supervisor_of_its_review_dies_first(authority, monkeypatch, capsys, ended_by):
+    """Defect class (F7 of #3348): the supervisor is gone before its provider ran, no one recorded a code for that, and
+    the writer hears "crashed" with an empty reason."""
+    from lu_machinery.dispatcher import host_admission, store, worker
+    from lu_machinery.orchestration import dead_worker_state
+
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+    record = {"schema_version": 2, "task_id": "review", "run_nonce": CHILD_NONCE, "status": "running", "agent": "codex",
+              "mode": "read-only", "repo": "machinery", "repository": REPO, "pid": 2**30, "process_start": None,
+              "started_at": store.now(), "prompt_file": str(store.record_path("review").with_suffix(".prompt")),
+              "require_review_verdict": True, "review_branch": BRANCH, "pr": 17, "pinned_head": HEAD,
+              "parent_task_id": TASK, "parent_run_nonce": NONCE}
+    store._write(path := store.record_path("review"), record, exclusive=True)
+    if ended_by == "observer":
+        monkeypatch.setattr(git, "snapshot_delivery", lambda *_a: {})
+        monkeypatch.setattr(worker, "_spec", lambda *_a: SimpleNamespace(worktree=None))
+        monkeypatch.setattr(worker.change_audit, "settle", lambda *_a, **_k: None)
+        monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_k: None)
+        worker._observe(dict(record, process_start="gone"))
+    elif ended_by == "admission":
+        assert host_admission.heal_dead(path, record)
+    else:
+        store._write(path, {**record, "status": "failed", "error": "OSError: /home/fixture", "finished_at": store.now()})
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE}
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"")) == 1
+    out = capsys.readouterr().out
+    assert "/home/fixture" not in out and (json.loads(out)["status"], json.loads(out)["refusal_reason"]) == (
+        ("failed", "provider_start_not_recorded") if ended_by.startswith("an error") else ("crashed", "worker_process_dead"))
 
 
 @pytest.mark.parametrize("parent, run, answered_by", [

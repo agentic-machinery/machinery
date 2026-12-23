@@ -804,12 +804,14 @@ def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dic
     return found
 
 
-def _never_ran_because(record: Mapping[str, Any]) -> str | None:
+def _never_ran_because(record: Mapping[str, Any]) -> str:
     """The code of what ended a start before its provider ran. The free text beside it stays on main."""
     bucket, lead = record.get("never_started_reason"), _REFUSAL_LEAD.match(str(record.get("error") or ""))
     # ``refusal_reason`` is the last try's: what ended the wait, such as ``queue_waiter_lost``, comes before it.
     codes = (lead[1] if lead and lead[1] != bucket else None, record.get("refusal_reason"), record.get("returncode_reason"), bucket)
-    return next((code for code in codes if isinstance(code, str) and _SAFE_REFUSAL_CODE.fullmatch(code)), None)
+    # A supervisor that died, or stopped on an error without a code, leaves none of them.
+    ended = "worker_process_dead" if record["status"] == "crashed" else "provider_start_not_recorded"
+    return next((code for code in codes if isinstance(code, str) and _SAFE_REFUSAL_CODE.fullmatch(code)), ended)
 
 
 def _await_review(request: dict[str, Any], authorized: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -834,14 +836,10 @@ def _await_review(request: dict[str, Any], authorized: Callable[[], dict[str, An
     return {key: value for key, value in request.items() if key != "timeout"}
 
 
-def check_queued_writer(ticket: Mapping[str, Any]) -> None:
-    """Main checked the writer when it took this review. Refuse the start if a new request would now be refused.
-
-    The dispatch checks the PR's state and head again itself.
-    """
+def queued_writer(ticket: Mapping[str, Any]) -> dict[str, Any]:
+    """The record of the run that asked for this review. Refuses once that run has ended."""
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
-    from lu_machinery.orchestration.fleet_repos import ascii_repo_slug
 
     try:
         record = store.read(ticket["submitter"], ticket["writer_run"])
@@ -850,6 +848,17 @@ def check_queued_writer(ticket: Mapping[str, Any]) -> None:
     if (record is None or record["status"] not in store.ACTIVE or record.get("settling_at")
             or worker_liveness(record) is False):
         raise ValueError("queued_review_writer_ended: the run that asked for this review has ended")
+    return record
+
+
+def check_queued_writer(ticket: Mapping[str, Any]) -> None:
+    """Main checked the writer when it took this review. Refuse the start if a new request would now be refused.
+
+    The dispatch checks the PR's state and head again itself.
+    """
+    from lu_machinery.orchestration.fleet_repos import ascii_repo_slug
+
+    record = queued_writer(ticket)
     repository = ascii_repo_slug(record.get("repository"), strip=False)
     branch, number, head = ticket["branch"], ticket["pr"], ticket["pinned_head"]
     try:

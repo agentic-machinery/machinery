@@ -1110,6 +1110,8 @@ def test_the_reservation_names_an_id_that_another_start_took(waiting, monkeypatc
     monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: admitted)
     monkeypatch.setattr(host_admission, "_capacity_lock", lambda _placed: contextlib.nullcontext())
     _hold("same", "f" * 32)
+    # The other run may hold its record's lock while it waits for the queue, which this reservation holds.
+    monkeypatch.setattr(host_admission, "task_state_lock", lambda _path: pytest.fail("waits for the other run"))
     with pytest.raises(ValueError, match=r"^task id already exists") as refused, host_admission.reserve(
             "same", "read-only", SimpleNamespace(thresholds=None), agent="codex", disk_guard=lambda: False):
         pass

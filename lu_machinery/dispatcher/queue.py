@@ -589,6 +589,10 @@ class Submission:
         """The last look before a supervisor starts, which looks once more itself (``cancelled``)."""
         if self.ticket is not None and (held := _held(self.ticket)) is not None and held["cancelling"]:
             raise ValueError(_CANCELLED)
+        if self.ticket is not None and self.ticket.get("writer_run") is not None:
+            from lu_machinery.fleet_comms import peer_relay
+
+            peer_relay.queued_writer(self.ticket)  # its supervisor may have died since ``writer_held``
 
     def refused(self, exc: BaseException, bucket: StartRefusal, reason: store.RefusalReason | None,
                 hold: Mapping[str, Any] | None = None) -> bool:

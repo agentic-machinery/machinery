@@ -1279,6 +1279,9 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                 )
                 locked_eval = current
                 if allows(current, force_reason):
+                    taken = "task id already exists; choose a new task id"  # since dispatch looked
+                    if store.read(task_id, missing_ok=True) is not None:
+                        raise ValueError(taken)  # before its lock: that run may hold it and wait for this gate
                     if capacity_pool is not None:
                         _publish_capacity(capacity_pool, current, sampled_ns)
                     locked = current
@@ -1302,7 +1305,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     path = store.record_path(task_id)
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:
-                            raise ValueError("task id already exists; choose a new task id")  # taken since dispatch looked
+                            raise ValueError(taken)
                         if placed:
                             room, covered = peer_room
                             placement.reserve_slot(path.parent, placement_decision.server, room, task_id, nonce,
