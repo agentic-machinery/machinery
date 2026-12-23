@@ -71,7 +71,7 @@ def public_head(remote: str, branch: str) -> tuple[str, str]:
 
 
 def session_prompt(commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
-    script = "/tmp/cloud_tests.sh"  # not-a-parameter: on the throwaway session machine
+    script = "../cloud_tests.sh"  # not-a-parameter: beside the session's own checkout
     run = shlex.join(["bash", script, commit, str(shard), str(shards), *paths])
     return (
         "Run a test suite with one shell command, repeated. Change no files, install nothing, push nothing and do not "
@@ -167,7 +167,7 @@ def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict
         if time.monotonic() >= deadline:
             results |= {session: {"error": "no result before the time limit"} for session in waiting}
             break
-        time.sleep(POLL_S)
+        time.sleep(POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         try:
             logs = read(waiting)
         except (subprocess.TimeoutExpired, ValueError) as exc:
