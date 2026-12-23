@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -1702,3 +1703,16 @@ def test_caller_budget_reserves_shared_headroom_across_concurrent_workers_and_ex
         exact = floor_client.request("GET", "repos/o/r/pulls/99")
         assert exact.error == "github_rate_limited" and exact.reason == "core_below_landing_reserve", floor
         assert floor_sent == []
+
+
+def test_no_gh_process_outlives_the_time_limit_of_the_run(tmp_path):
+    """Defect class: each request has its own timeout, so many slow ones outlive the run that makes them (#3379)."""
+    late, call = tmp_path / "late", {"input": None, "env": None, "cwd": None, "timeout": 60}
+    started = time.monotonic()
+    with gh.time_limit(0.5):
+        with pytest.raises(subprocess.TimeoutExpired):
+            gh._transport_process(["sleep", "30"], **call)
+        with pytest.raises(subprocess.TimeoutExpired):
+            gh._transport_process(["touch", str(late)], **call)
+    assert time.monotonic() - started < 20 and not late.exists()
+    assert gh._transport_process(["true"], **call).returncode == 0

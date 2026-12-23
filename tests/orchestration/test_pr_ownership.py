@@ -184,6 +184,7 @@ def test_unreadable_head_is_unknown_without_losing_other_pr_observations(tmp_pat
         return SimpleNamespace(returncode=0, stdout=json.dumps({"message": "no trailer"}))
 
     monkeypatch.setattr(own.github_client, "run", read_head)
+    monkeypatch.setattr(own, "_head_messages", lambda *_: {})  # the shared query answered nothing usable
     path = tmp_path / "state.json"
     lines, failed = own.keeper_tick(now=at(0), path=path, service_factory=fleet(tmp_path))
     state = own.load(path)
@@ -192,6 +193,33 @@ def test_unreadable_head_is_unknown_without_losing_other_pr_observations(tmp_pat
     assert any(own.pr_key(REPO, 44) in line and "TimeoutExpired" in line for line in lines)
     assert "private upstream detail" not in str(lines)
     assert failed and not state["last_tick"]["ok"]  # incomplete observation cannot enable queue-exit
+
+
+def test_head_commits_of_a_repository_come_from_one_query(monkeypatch):
+    """Defect class: the ownership check's length grows by one request per open pull request (#3379)."""
+    from lu_machinery.common.github_client import Result
+
+    heads = [f"{n:040x}" for n in range(1, 101)]
+    sent = []
+
+    def request(self, method, endpoint, *, payload, **_kwargs):
+        sent.append(payload)
+        answer = {f"c{oid}": {"message": f"change\n\nX-Agent: codex/task-{int(oid, 16)}"} for oid in heads[1:]}
+        return Result({"data": {"repository": {**answer, f"c{heads[0]}": None}}}, status=200)
+
+    alone = []
+
+    def run(args, **_kwargs):
+        alone.append(args[-1])
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"message": "read alone"}))
+
+    monkeypatch.setattr(own.github_client.GitHubClient, "request", request)
+    monkeypatch.setattr(own.github_client, "run", run)
+    prs = [{"number": n, "headRefName": f"b{n}", "headRefOid": oid} for n, oid in enumerate(heads, 1)]
+    observed, failures = own._with_head_commits({REPO: prs}, [], FLEET, is_live)
+    assert not failures and len(sent) == 1
+    assert alone == [f"repos/{REPO}/git/commits/{heads[0]}"]  # the one commit the query did not return
+    assert own._head_task_ids(observed[REPO][99]) == ["task-100"]
 
 
 def test_accepted_successor_owns_from_another_branch_while_live():

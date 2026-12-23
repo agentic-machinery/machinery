@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import zipfile
 from collections import defaultdict
@@ -26,7 +27,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
-from lu_machinery.common.github_client import GitHubRateLimited
+from lu_machinery.common.github_client import GitHubRateLimited, time_limit
 from lu_machinery.common.pr_hold import on_hold as _hold
 from lu_machinery.common.repo_root import MachineryConfigError, configured_github_slug, state_root
 from lu_machinery.gh_merge_queue_status import extract_pr_number
@@ -101,6 +102,11 @@ ARMED_UNMET = "armed-requirement-unmet"
 MIN_INTERVAL_ENV = "MQ_KEEPER_MIN_INTERVAL_SECONDS"
 SLOW_FLAG_ENV = "MQ_KEEPER_SLOW_FLAG"
 SLOW_INTERVAL_SECONDS = 300
+# An --apply pass starts no further pull request after this many seconds; the next pass starts there (#3379).
+READ_SECONDS = 120  # not-a-parameter: leaves the last pull request and the ownership check 50 seconds
+# No GitHub request of an --apply run outlives this many seconds, so the run ends by itself and saves its state.
+RUN_SECONDS = 170  # not-a-parameter: the three minutes a run may take, less ten seconds for local work
+PARTIAL_PASS = "merge queue keeper: time budget reached"
 # Timer jitter allowance so a throttled minute timer still runs on the fifth minute.
 INTERVAL_SLACK_SECONDS = 15
 # Per ``"<pr>:<head>"`` state for queue exits (rules core P4): every exit a pass saw, with the
@@ -1149,6 +1155,14 @@ def _exit_unreported(previous: Mapping[str, Any], number: int, head: str) -> boo
         )
         or any(item.startswith(f"{number}:") for item in previous.get("pending_comments", {}))
     )
+
+
+def _reading_order(rows: Sequence[dict[str, Any]], resume_at: object) -> list[dict[str, Any]]:
+    """``rows`` as the snapshot lists them, or from ``resume_at`` down and then from the highest number down."""
+    if type(resume_at) is not int:
+        return list(rows)
+    numbered = [(row["number"] if isinstance(row.get("number"), int) else 0, row) for row in rows]
+    return [row for _number, row in sorted(numbered, key=lambda item: (item[0] > resume_at, -item[0]))]
 
 
 def _latest(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3005,7 +3019,7 @@ def _journal_cursor(previous: dict[str, Any]) -> tuple[list[str], dict[str, str]
 def _quiet_lines(
     lines: list[str], previous: dict[str, Any], observed: str, *, full_pass: bool
 ) -> list[str]:
-    """Drop lines that repeat the previous apply. A pass that did not read the queue keeps that cursor."""
+    """Drop lines that repeat the previous apply. The cursor keeps what this pass did not read."""
     try:
         now = datetime.fromisoformat(observed)
     except ValueError as exc:
@@ -3035,19 +3049,18 @@ def _quiet_lines(
                 emitted.append(line)
         else:
             emitted.append(line)
-    if full_pass:
-        emitted.extend(f"cleared: {line}" for line in errors if line not in seen_errors)
-        previous["journal_steady"] = seen_steady
-        previous["journal_errors"] = seen_errors
-    else:
-        merged_steady = list(steady)
-        for line in seen_steady:
-            if line not in merged_steady:
-                merged_steady.append(line)
-        merged_errors = dict(errors)
-        merged_errors.update(seen_errors)
-        previous["journal_steady"] = merged_steady
-        previous["journal_errors"] = merged_errors
+    read = {line.partition(" ")[0] for line in lines if line.startswith("#")}
+
+    def observed_again(line: str) -> bool:
+        return full_pass or line.partition(" ")[0] in read
+
+    emitted.extend(f"cleared: {line}" for line in errors if observed_again(line) and line not in seen_errors)
+    previous["journal_steady"] = [
+        *(line for line in steady if not observed_again(line) and line not in seen_steady), *seen_steady,
+    ]
+    previous["journal_errors"] = {
+        **{line: stamp for line, stamp in errors.items() if not observed_again(line)}, **seen_errors,
+    }
     return emitted
 
 
@@ -3087,7 +3100,9 @@ def run(
     repair_prover: Callable[..., str | None] | None = None,
     repair_receipt_root: Path | None = None,
     lock_path: Path | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[list[str], bool]:
+    started = clock()
     branches = gh.branch_names()
     snap = gh.snapshot(branches)
     lines: list[str] = []
@@ -3308,7 +3323,9 @@ def run(
             return False
         return True
 
-    for pr in snap["prs"]:
+    resume_at: int | None = None  # the first pull request this pass had no time to read
+    read = 0
+    for pr in _reading_order(snap["prs"], previous.get("resume_at")):
         number, head, node_id = pr.get("number"), pr.get("headRefOid"), pr.get("id")
         if not isinstance(number, int) or not isinstance(head, str) or not isinstance(node_id, str):
             lines.append("invalid PR identity: unknown, no mutation")
@@ -3343,6 +3360,14 @@ def run(
                 f"#{number} head={head[:12]} state=blocked {blocked_as} reason={blocked_as} queued=False armed=False"
             )
             continue
+        if apply and resume_at is None and read and clock() - started >= READ_SECONDS:
+            resume_at = number
+        if resume_at is not None and not (queued is False and key in previous["queued"]):
+            # Put off to the next pass. A pull request that just left the queue never is: its exit is owed now.
+            if key in previous.get("approved", {}):
+                approved_now[key] = previous["approved"][key]
+            continue
+        read += 1
         comment_safe = True
         # Whether the PR changes learner content, which takes the Ukrainian seats; None when unread.
         learner_content: bool | None = None
@@ -4333,6 +4358,10 @@ def run(
         previous["queued"] = queued_now
         previous["approved"] = approved_now
         previous["observed"] = observed
+        previous.pop("resume_at", None)
+        if resume_at is not None:
+            previous["resume_at"] = resume_at
+            lines.append(f"{PARTIAL_PASS}, read {read} pull requests; the next run starts at #{resume_at}")
         for name in ("squash_revoked", "undiagnosed", "pending_comments", *REQUEUE_STATE):
             if name in previous:
                 previous[name] = {
@@ -4448,7 +4477,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nAfter {READ_SECONDS} s --apply starts no further PR; the next run goes on there. No GitHub request outlives {RUN_SECONDS} s.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the whole queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")
@@ -4611,7 +4640,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(line)
         return int(failed)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as lock:
+    with lock_path.open("a+") as lock, time_limit(RUN_SECONDS):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -4638,6 +4667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             # The budget stop returns before any PR is read. It is not a full observation.
             full_pass = not (len(lines) == 1 and lines[0].startswith("GraphQL budget stop:"))
+            full_pass = full_pass and not any(line.startswith(PARTIAL_PASS) for line in lines)
         try:
             alert_lines = _deliver_alerts(state_path)
         except KeeperError as exc:
