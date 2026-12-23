@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+import yaml
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime import (
@@ -25,7 +27,7 @@ from lu_machinery.agent_runtime.adapters.claude import ClaudeAdapter
 from lu_machinery.agent_runtime.adapters.deepseek import DeepSeekAdapter
 from lu_machinery.agent_runtime.adapters.grok_build import GrokBuildAdapter
 from lu_machinery.common.repo_root import machinery_path
-from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError
+from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError, load_config
 from lu_machinery.config_layer import cli as config_cli
 from lu_machinery.dispatcher import admission, checks
 from lu_machinery.dispatcher import cli as dispatch_cli
@@ -33,6 +35,7 @@ from lu_machinery.dispatcher.providers import agy as agy_provider
 from lu_machinery.dispatcher.providers import opencode as opencode_provider
 from lu_machinery.fleet import routing_policy
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount
+from lu_machinery.lint import lint_model_catalog
 from lu_machinery.review import reviewer_scheduler, ukrainian_seats
 from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, resolve_reviewer
 
@@ -122,6 +125,33 @@ models:
     assert "Remove the models.claude-opus-5-6 block from the host override" in caplog.text
     code = resolve_reviewer(ResolverInputs(author_model="gemini-4-neon-high", risk="critical", claude_account=ClaudeAccount("a", "builtin")))
     assert "claude-opus-5-6" in {row.name for row in code.trace if row.status != "excluded"}
+
+
+def test_a_packaged_catalog_with_a_roleless_ukrainian_route_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Defect class: the exception for old host overrides also hides a mistake in the versioned catalog."""
+    catalog = yaml.safe_load(machinery_path("config/model_catalog.yaml").read_text(encoding="utf-8"))
+    catalog["models"]["claude-opus-5-6"]["roles"].remove("ukrainian_review")
+    path = tmp_path / "model_catalog.yaml"
+    path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    with patch("sys.argv", ["lint_model_catalog", "--catalog", str(path), "--as-of", str(catalog["reviewed_on"])]):
+        assert lint_model_catalog.main() == 1
+    assert "not an eligible Ukrainian review route" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_an_override_that_asks_for_a_roleless_ukrainian_route_is_refused(tmp_path: Path) -> None:
+    """Defect class: an override that lists Ukrainian review for a model without the role loses it silently."""
+    path = _write_override(_make_override_dir(tmp_path), "model_catalog.yaml", """
+models:
+  claude-opus-5-6:
+    roles: [orchestration, architecture, agentic_coding, standard_review, critical_review, security_review]
+seats:
+  anthropic_authority:
+    routes:
+      native:
+        review_profiles: [code, infra, ukrainian]
+""")
+    with pytest.raises(ConfigOverrideError, match="not an eligible Ukrainian review route"):
+        load_config("model_catalog.yaml", override_dir=path.parent)
 
 
 def test_model_catalog_override_updates_agy_wire_model_and_model_families(

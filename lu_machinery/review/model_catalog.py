@@ -772,35 +772,36 @@ def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
         )
 
 
-def _without_roleless_ukrainian_routes(catalog: dict[str, Any]) -> dict[str, Any]:
-    """Take ``ukrainian`` off a seat route whose model does not hold ``ukrainian_review``.
+def narrow_overridden_ukrainian_seats(catalog: dict[str, Any], sources: dict[str, str], override: str) -> None:
+    """Take ``ukrainian`` off a packaged seat route whose model lost ``ukrainian_review`` to a host override, in place.
 
-    A host override replaces the whole ``roles`` list. One written before the seat moved to its model lacks the
-    role, and that may cost the host this one review route, not every dispatch (#3160). Other checks still refuse.
+    The override replaces the whole ``roles`` list. One written before the seat moved to its model lacks the role,
+    and that may cost the host this one review route, not every dispatch (#3160). ``sources`` names the origin of
+    each merged value, so a packaged mismatch, or an override that asks for the route itself, is still refused.
     """
     seats, models = catalog.get("seats"), catalog.get("models")
     if not isinstance(seats, dict) or not isinstance(models, dict):
-        return catalog
-    narrowed = dict(seats)
+        return
     for seat_name, seat in seats.items():
         model_id = seat.get("model_id") if isinstance(seat, dict) else None
         model = models.get(model_id) if isinstance(model_id, str) else None
-        roles = model.get("roles") if isinstance(model, dict) else None
-        routes = seat.get("routes") if isinstance(seat, dict) else None
+        if not isinstance(model, dict) or sources.get(f"models.{model_id}.roles") != override:
+            continue
+        roles, routes = model.get("roles"), seat.get("routes")
         if not isinstance(roles, list) or "ukrainian_review" in roles or not isinstance(routes, dict):
             continue
         for route_name, route in routes.items():
+            field = f"seats.{seat_name}.routes.{route_name}.review_profiles"
             profiles = route.get("review_profiles") if isinstance(route, dict) else None
-            if not isinstance(profiles, list) or "ukrainian" not in profiles:
+            if not isinstance(profiles, list) or "ukrainian" not in profiles or sources.get(field) == override:
                 continue
-            routes = {**routes, route_name: {**route, "review_profiles": [p for p in profiles if p != "ukrainian"]}}
+            route["review_profiles"] = [profile for profile in profiles if profile != "ukrainian"]
+            sources[field] = override
             _LOG.warning(
                 "model_catalog.yaml: models.%s.roles has no ukrainian_review, so seats.%s.%s takes no Ukrainian review. "
                 "Remove the models.%s block from the host override, or add ukrainian_review to its roles.",
                 model_id, seat_name, route_name, model_id,
             )
-        narrowed[seat_name] = {**seat, "routes": routes}
-    return {**catalog, "seats": narrowed}
 
 
 def validate_catalog(data: Any) -> dict[str, Any]:
@@ -816,7 +817,7 @@ def validate_catalog(data: Any) -> dict[str, Any]:
 
     from lu_machinery.review.role_resolution import expand_routing_references
 
-    catalog = expand_routing_references(_without_roleless_ukrainian_routes(catalog))
+    catalog = expand_routing_references(catalog)
     reviewed_on = catalog.get("reviewed_on")
     if isinstance(reviewed_on, date):
         reviewed_date = reviewed_on
