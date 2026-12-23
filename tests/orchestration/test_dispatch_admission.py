@@ -10,6 +10,7 @@ import io
 import json
 import math
 import os
+import re
 import time
 import urllib.error
 from dataclasses import replace
@@ -1634,6 +1635,38 @@ def test_read_only_admission_fails_closed_on_unavailable_load(tmp_path, probe, l
     record = decision.to_record()
     assert record["load_defer"] == "unavailable" and record["load_per_cpu"] is None
     json.dumps(record, allow_nan=False)
+
+
+@pytest.mark.parametrize("mode", ["workspace-write", "read-only"])
+@pytest.mark.parametrize(("load1", "shown"), [
+    (8.0, "host CPU load was within the limit"),
+    (12.0, "host CPU load was within the limit"),
+    (12.003, "host CPU load is above the limit"),  # 1.500375 per CPU: the record rounds it to the limit, 1.5
+    (None, "host CPU load could not be read"),
+])
+def test_monitor_shows_admissions_own_load_verdict(tmp_path, probe, mode, load1, shown):
+    """Defect class: the Monitor judges the rounded load again and contradicts the decision it reports."""
+    from lu_machinery.api import runtime_router
+
+    probe["probe"] = replace(_healthy_probe(), load1=load1, cpu_count=8)
+    decision = adm.evaluate(mode, tmp_path / "tasks", thresholds=replace(_LIMITS, max_load_per_cpu=1.5))
+    record = {"admission": json.loads(json.dumps(decision.to_record()))}
+
+    row = runtime_router._routing_admission(
+        record, write=mode == "workspace-write", refusal=None if decision.admitted else "admission_capacity",
+    )
+
+    assert row["state"] == ("admitted" if decision.admitted else "deferred")
+    assert shown in row["reason"]
+
+
+def test_monitor_names_every_limit_admission_can_hit():
+    """Defect class: a new admission limit the Monitor shows only as "another admission check"."""
+    from lu_machinery.api import runtime_router
+
+    source = Path(adm.__file__).read_text(encoding="utf-8")
+    names = set(re.findall(r'LimitFailure\(\s*"([a-z_]+)"', source)) | {"load", "memory_pressure"}
+    assert names == set(runtime_router._ROUTING_LIMITS)
 
 
 def test_without_proc_memory_and_cpu_are_unknown_and_only_the_cap_applies(tmp_path, monkeypatch):
