@@ -1,0 +1,142 @@
+"""Behavior tests for lu_machinery/ci/cloud_test_run.py and cloud_tests.sh (#3283)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+
+import pytest
+
+from lu_machinery.ci import cloud_test_run as run
+from lu_machinery.common.repo_root import machinery_path
+
+COMMIT = "a" * 40
+RESULT = {"commit": COMMIT, "shard": 1, "shards": 1, "exit": 1, "test_seconds": 7, "seconds": 60, "files": 1,
+          "counts": {"passed": 2, "failed": 1},
+          "failures": [{"test": "tests/a.py::test_b", "outcome": "failed", "reason": "assert 0"}]}
+
+
+def _log(result: dict, *, size: int = 40, only: slice = slice(None)) -> str:
+    text = base64.b64encode(zlib.compress(json.dumps(result).encode())).decode()
+    chunks = [text[i:i + size] for i in range(0, len(text), size)]
+    lines = [f"[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS part {n}/{len(chunks)} {c}" for n, c in enumerate(chunks, 1)]
+    return "\n".join(["[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS running 540s", *lines[only]])
+
+
+@pytest.fixture
+def fake_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A git that records its environment and answers as told."""
+    def install(stdout: str, code: int) -> Path:
+        tool, seen = tmp_path / "bin" / "git", tmp_path / "seen"
+        tool.parent.mkdir()
+        tool.write_text(f"#!/bin/sh\n{{ env; pwd; echo \"$@\"; }} > {seen}\nprintf '{stdout}'\nexit {code}\n")
+        tool.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+        return seen
+    return install
+
+
+def test_private_repository_is_refused(fake_git) -> None:
+    """Defect class: a repository that needs a login is handed to a cloud session."""
+    fake_git("", 128)
+    with pytest.raises(run.CloudRunError, match="only public repositories"):
+        run.public_head("https://github.com/owner/private.git", "main")
+
+
+def test_visibility_is_read_without_any_credential(fake_git, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: our own login makes a private repository look public."""
+    monkeypatch.setenv("GH_TOKEN", "secret-value")
+    monkeypatch.setenv("GIT_ASKPASS", "/bin/helper")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    seen = fake_git(f"{COMMIT}\\trefs/heads/topic\\n", 0)
+    assert run.public_head("git@github.com:owner/repo.git", "topic") == ("owner/repo", COMMIT)
+    record = seen.read_text()
+    assert "secret-value" not in record and "GIT_ASKPASS" not in record and "GIT_CONFIG_COUNT" not in record
+    assert "GIT_CONFIG_GLOBAL=/dev/null" in record and str(Path.cwd()) not in record
+    assert "ls-remote https://github.com/owner/repo.git refs/heads/topic" in record
+
+
+@pytest.mark.parametrize("remote", ["https://example.com/owner/repo.git", "https://user:pw@github.com/owner/repo", "/srv/repo"])
+def test_other_remotes_are_refused(remote: str) -> None:
+    with pytest.raises(run.CloudRunError, match=r"not a github\.com repository"):
+        run.public_head(remote, "main")
+
+
+def test_unpushed_branch_is_refused(fake_git) -> None:
+    fake_git("", 0)
+    with pytest.raises(run.CloudRunError, match="push it first"):
+        run.public_head("https://github.com/owner/repo", "topic")
+
+
+def test_result_is_joined_across_log_pages_and_failures_reach_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: a failing shard is reported as passed, or its failures are lost."""
+    pages = iter([{}, {"session_x": _log(RESULT, only=slice(0, 2))}, {"session_x": _log(RESULT, only=slice(2, None))}])
+    monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
+    monkeypatch.setattr(run, "start_session", lambda prompt, name, cwd: "session_x")
+    monkeypatch.setattr(run, "read_logs", lambda sessions: next(pages))
+    monkeypatch.setattr(run, "POLL_S", 0)
+    out = tmp_path / "result.json"
+    assert run.main(["--branch", "topic", "--out", str(out), "tests/a.py"]) == 1
+    report = json.loads(out.read_text())
+    assert report["failures"] == RESULT["failures"] and report["counts"] == RESULT["counts"]
+    assert "1 failed, 2 passed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("log", [
+    _log(RESULT, only=slice(0, 1)) + "\n[2026-01-01T00:00:00Z] result: success is_error=false",
+    "[2026-01-01T00:00:00Z] result: error is_error=true",
+])
+def test_session_that_stops_early_is_not_a_pass(log: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "POLL_S", 0)
+    results = run.collect(["s"], deadline=time.monotonic() + 60, read=lambda sessions: {"s": log})
+    assert "without a complete result" in results["s"]["error"]
+
+
+def test_time_limit_is_not_a_pass() -> None:
+    assert "time limit" in run.collect(["s"], deadline=0, read=lambda sessions: {})["s"]["error"]
+
+
+def test_session_is_started_on_a_terminal_and_never_answers_the_trust_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: the CLI gets no terminal, or the tool accepts trust for the owner."""
+    tool = tmp_path / "bin" / "claude"
+    tool.parent.mkdir()
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    tool.write_text('#!/bin/sh\n[ -t 0 ] && [ -t 1 ] && echo "View: https://claude.ai/code/session_01Ab?from=cli"\n')
+    tool.chmod(0o755)
+    assert run.start_session("prompt", "name", cwd=tmp_path) == "session_01Ab"
+    tool.write_text(f'#!/bin/sh\necho "Trust this repository?"\nread answer && echo "$answer" > {tmp_path}/answered\n')
+    with pytest.raises(run.CloudRunError, match="owner must answer"):
+        run.start_session("prompt", "name", cwd=tmp_path)
+    assert not (tmp_path / "answered").exists()
+
+
+def test_only_the_default_login_folder_is_dropped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a run is charged to another account than the worker's."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert "CLAUDE_CONFIG_DIR" not in run.cli_environment({"CLAUDE_CONFIG_DIR": str(tmp_path / ".claude")})
+    other = str(tmp_path / "account-b")
+    assert run.cli_environment({"CLAUDE_CONFIG_DIR": other})["CLAUDE_CONFIG_DIR"] == other
+
+
+def test_script_refuses_to_run_outside_a_cloud_session() -> None:
+    """Defect class: a worker starts the container setup on one of our own machines."""
+    env = {name: value for name, value in os.environ.items() if name != "CLAUDE_CODE_REMOTE"}
+    done = subprocess.run(["bash", str(machinery_path("ci/cloud_tests.sh")), COMMIT, "1", "1"],
+                          env=env, capture_output=True, text=True, timeout=30, check=False)
+    assert done.returncode == 2 and "only in a Claude cloud session" in done.stderr
+
+
+def test_help_runs() -> None:
+    done = subprocess.run([sys.executable, "-m", "lu_machinery.ci.cloud_test_run", "--help"],
+                          capture_output=True, text=True, timeout=30, check=False)
+    assert done.returncode == 0 and "--branch" in done.stdout

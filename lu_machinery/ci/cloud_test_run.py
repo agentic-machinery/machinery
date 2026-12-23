@@ -152,10 +152,11 @@ def join_parts(parts: Mapping[int, str], total: int) -> dict | None:
     """The shard's result once every part is there."""
     if not total or set(parts) != set(range(1, total + 1)):
         return None
-    return json.loads(zlib.decompress(base64.b64decode("".join(parts[n] for n in range(1, total + 1)))))
+    result: dict = json.loads(zlib.decompress(base64.b64decode("".join(parts[n] for n in range(1, total + 1)))))
+    return result
 
 
-def collect(sessions: Sequence[str], *, deadline: float, read=read_logs, sleep=time.sleep) -> dict[str, dict]:
+def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict]:
     """Wait for every session's result; a session without one by the deadline, or that stopped early, gets an error."""
     parts: dict[str, dict[int, str]] = {session: {} for session in sessions}
     totals = dict.fromkeys(sessions, 0)
@@ -164,7 +165,7 @@ def collect(sessions: Sequence[str], *, deadline: float, read=read_logs, sleep=t
         if time.monotonic() >= deadline:
             results |= {session: {"error": "no result before the time limit"} for session in waiting}
             break
-        sleep(POLL_S)
+        time.sleep(POLL_S)
         try:
             logs = read(waiting)
         except (subprocess.TimeoutExpired, ValueError) as exc:
@@ -215,7 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (CloudRunError, OSError, subprocess.SubprocessError) as exc:
         print(f"cloud_test_run: {exc}", file=sys.stderr)
         return 2
-    results = collect(sessions, deadline=started + args.timeout_minutes * 60)
+    results = collect(sessions, deadline=started + args.timeout_minutes * 60, read=read_logs)
     counts: Counter[str] = Counter()
     for result in results.values():
         counts.update(result.get("counts", {}))

@@ -60,7 +60,7 @@ run_container() {
   export LEARN_UKRAINIAN_CP_PG_DSN=postgresql://postgres:postgres@localhost:5432/lu
   mkdir -p "$RUNNER_TEMP"
   apt-get update -qq
-  apt-get install -qq -y --no-install-recommends ca-certificates curl file git jq lsof make \
+  apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file git jq lsof make \
     openssh-client postgresql procps python3 rsync shellcheck strace sudo unzip xz-utils zip > /dev/null
   cat /session-ca.crt >> /etc/ssl/certs/ca-certificates.crt
   export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt NODE_EXTRA_CA_CERTS=/session-ca.crt
