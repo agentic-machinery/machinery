@@ -435,16 +435,6 @@ def occupancy_marker_scope(
             clear_marker(kind=kind, task_id=task_id, path=dest or written)
 
 
-def foundry_marker_host_id(mapping: dict[str, str]) -> str | None:
-    explicit = os.environ.get(ENV_FOUNDRY_HOST_ID, "").strip().lower()
-    if explicit and _opaque_host_id(explicit):
-        return explicit
-    claimed = self_host_opaque_ids(mapping)
-    if len(claimed) == 1:
-        return next(iter(claimed))
-    return None
-
-
 def resolve_launcher_host_id() -> str:
     """Resolve the launcher host id from the canonical occupancy configuration."""
     explicit = os.environ.get("LU_MONITOR_HOST_ID")

@@ -998,18 +998,6 @@ def scan_response(
     return findings
 
 
-def scan_response_fields(
-    body: Any = None,
-    headers: Any = None,
-    telemetry: Any = _MISSING,
-    *,
-    operation: str = DEFAULT_OPERATION,
-    canaries: object = (),
-) -> list[Finding]:
-    """Body-first wrapper for callers that assemble response fields positionally."""
-    return scan_response(operation, body, headers, telemetry, canaries=canaries)
-
-
 scan_api_response = scan_response
 scan = scan_response
 
@@ -1024,7 +1012,6 @@ __all__ = [
     "scan_body",
     "scan_headers",
     "scan_response",
-    "scan_response_fields",
     "scan_telemetry",
     "scan_text",
     "scan_value",

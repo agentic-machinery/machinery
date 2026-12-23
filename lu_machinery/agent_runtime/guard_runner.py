@@ -12,6 +12,8 @@ Contract, fail closed:
   stuck inside one C call is ended by the provider's own hook timeout.
 - A guard's changes to the environment, import path, arguments and working directory
   are undone before the next guard runs.
+
+Dispatched workers run this file with one argument, a name in ``GUARD_SETS``.
 """
 
 from __future__ import annotations
@@ -31,6 +33,23 @@ from typing import NoReturn
 
 GUARD_PACKAGE = "agents_extensions.shared.hooks"
 VENV_GUARD = "enforce-venv.sh"
+# Every guard for one Claude Bash PreToolUse event, in order, with its deadline in seconds.
+CLAUDE_BASH_GUARDS: tuple[tuple[str, int], ...] = (
+    (VENV_GUARD, 10),
+    ("heal-core-bare", 10),
+    ("guard-branch-switch-in-main", 10),
+    ("guard-admin-merge", 30),
+    ("guard-pr-merge", 30),
+    ("guard-secret-print", 10),
+    ("guard-primary-checkout-write", 10),
+    ("guard-public-github-text", 10),
+    ("audit-primary-checkout-dirt", 10),
+)
+# Worker settings carry no PostToolUse hook, so the audit's pre-call snapshot would never be compared.
+GUARD_SETS: dict[str, tuple[tuple[str, int], ...]] = {
+    "worker": CLAUDE_BASH_GUARDS[:-1],
+    "reviewer": (*CLAUDE_BASH_GUARDS[:-1], ("guard-reviewer-publish", 10)),
+}
 # A line that can start with an unqualified interpreter, or a NUL that Bash drops. Every
 # other command passes the shell guard, so it need not start.
 _VENV_CANDIDATE = re.compile(r"^python|\0", re.MULTILINE)
@@ -136,3 +155,24 @@ def run_guards(guards: Sequence[tuple[str, float]], raw: bytes) -> int:
     sys.stderr.write(notes)
     sys.stdout.write(answer)
     return 0
+
+
+def main() -> int:
+    guards = GUARD_SETS.get(sys.argv[1]) if len(sys.argv) == 2 else None
+    if guards is None:
+        sys.stderr.write("BLOCKED: unknown guard set; refusing the call.\n")
+        return 2
+    return run_guards(guards, sys.stdin.buffer.read())
+
+
+if __name__ == "__main__":
+    status = 2
+    try:
+        status = main()
+    finally:
+        # An uncaught error would exit 1, which the provider treats as non-blocking.
+        if sys.exc_info()[0] is not None:
+            traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(status)

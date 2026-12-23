@@ -294,8 +294,9 @@ def _guard_agent_definition(
         matcher = _grok_matcher(str(group["matcher"]), native_aliases=native_aliases)
         lines.extend([f"    - matcher: {json.dumps(matcher)}", "      hooks:"])
         for hook in group["hooks"]:
-            guard_path = shlex.split(hook["command"])[-1]
-            command = f"{launcher} {shlex.quote(guard_path)}"
+            words = shlex.split(hook["command"])
+            guard = words[2:] if words[:2] == [sys.executable, "-I"] else words
+            command = f"{launcher} {shlex.quote(shlex.join(guard))}"
             lines.extend(
                 [
                     "        - type: command",

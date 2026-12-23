@@ -765,17 +765,6 @@ _ENGINE_AUTH_ENV: dict[str, frozenset[str]] = {
     ),
 }
 
-# DEPRECATED for sandbox grants: whole provider trees must never be readable.
-# Auth is staged via _ENGINE_AUTH_STAGE_FILES into the disposable write-root home.
-_ENGINE_AUTH_READ_DIRS: dict[str, tuple[str, ...]] = {
-    "claude": (),
-    "codex": (),
-    "agy": (),
-    "grok": (),
-    "grok-build": (),
-    "gemini": (),
-}
-
 # Unrelated provider / package / telemetry credentials that must never leak.
 _UNRELATED_CREDENTIAL_ENV = frozenset(
     {
@@ -1287,9 +1276,6 @@ def _freeze_exec_root(exec_root: Path, *, staged_binary: Path) -> None:
             if not item.is_symlink():
                 item.chmod(0o500)
     exec_root.chmod(0o500)
-
-
-SEALED_READ_CHUNK_BYTES = 64 * 1024
 
 
 _SEALED_READ_MCP_SOURCE = r"""#!/usr/bin/python3
@@ -3591,8 +3577,6 @@ def ensure_absolute_argv0(
     return [str(resolved), *list(argv[1:])]
 
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_FULL_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ISOLATION_EVIDENCE_SCHEMA = "review-isolation-evidence.v1"
 
 
@@ -3650,223 +3634,6 @@ def build_isolation_evidence(
         "prompt_sha256": prompt_sha256,
         "prompt_transport": prompt_transport,
     }
-
-
-def validate_isolation_evidence(
-    evidence: Mapping[str, Any],
-    *,
-    expected_engine: str | None,
-    expected_policy_version: str,
-    snapshot_fingerprint: str,
-    source_state_id: str,
-    patch_digest: str,
-    bundle_identity: str,
-    base_sha: str | None,
-    head_sha: str,
-    changed_paths: Sequence[str],
-    expected_capability_digest: str | None = None,
-    expected_prompt_sha256: str | None = None,
-    expected_prompt_transport: str | None = None,
-) -> None:
-    """Fail closed on missing, empty, fake-format, stale, or mismatched evidence.
-
-    Capability proof is recomputed from the embedded proof payload and checked
-    against ``required_capabilities_for(engine)``. Callers must not supply a
-    tautological expected digest copied from the same evidence object; when
-    ``expected_capability_digest`` is provided it must come from trusted
-    in-memory runner state independent of the evidence mapping being validated.
-    """
-    if not isinstance(evidence, Mapping):
-        raise ReviewIsolationError("isolation_evidence_malformed")
-    if evidence.get("schema_version") != ISOLATION_EVIDENCE_SCHEMA:
-        raise ReviewIsolationError("isolation_evidence_schema")
-    if evidence.get("isolation_policy_version") != expected_policy_version:
-        raise ReviewIsolationError("policy_mismatch")
-
-    eng = evidence.get("engine")
-    if not isinstance(eng, str) or not eng.strip():
-        raise ReviewIsolationError("engine_missing")
-    eng_norm = normalize_engine_name(eng)
-    if expected_engine is not None:
-        exp = normalize_engine_name(expected_engine)
-        if eng_norm != exp:
-            raise ReviewIsolationError("engine_mismatch")
-
-    # Capability set + proof (never accept a bare digest without a set/proof).
-    caps_raw = evidence.get("engine_capabilities")
-    if not isinstance(caps_raw, list) or not caps_raw:
-        raise ReviewIsolationError("capability_set_missing")
-    if not all(isinstance(c, str) and c for c in caps_raw):
-        raise ReviewIsolationError("capability_set_malformed")
-    caps_set = frozenset(caps_raw)
-    required = required_capabilities_for(eng_norm)
-    missing = required - caps_set
-    if missing:
-        raise ReviewIsolationError("capability_missing:" + ",".join(sorted(missing)))
-
-    proof = evidence.get("capability_proof")
-    if not isinstance(proof, Mapping):
-        raise ReviewIsolationError("capability_proof_missing")
-    for key in (
-        "engine",
-        "binary",
-        "binary_sha256",
-        "capabilities",
-        "missing",
-        "version_sha256",
-    ):
-        if key not in proof:
-            raise ReviewIsolationError(f"capability_proof_field_missing:{key}")
-    if normalize_engine_name(str(proof.get("engine") or "")) != eng_norm:
-        raise ReviewIsolationError("capability_proof_engine_mismatch")
-    if not isinstance(proof.get("binary"), str) or not str(proof.get("binary")).strip():
-        raise ReviewIsolationError("capability_proof_binary_missing")
-    binary_sha = proof.get("binary_sha256")
-    if not isinstance(binary_sha, str) or not _SHA256_HEX_RE.fullmatch(binary_sha):
-        raise ReviewIsolationError("capability_proof_binary_digest")
-    proof_binary = Path(str(proof["binary"]))
-    if not proof_binary.is_file() or proof_binary.is_symlink() or _file_sha256(proof_binary) != binary_sha:
-        raise ReviewIsolationError("capability_proof_binary_drift")
-    if not isinstance(proof.get("capabilities"), list):
-        raise ReviewIsolationError("capability_proof_capabilities_malformed")
-    if frozenset(proof.get("capabilities") or ()) != caps_set:
-        raise ReviewIsolationError("capability_proof_set_mismatch")
-    missing_list = list(proof.get("missing") or [])
-    if missing_list:
-        # Accept empty missing only; non-empty missing means unproven.
-        raise ReviewIsolationError("capability_proof_reports_missing")
-    ver = proof.get("version_sha256")
-    if not isinstance(ver, str) or not _SHA256_HEX_RE.fullmatch(ver):
-        raise ReviewIsolationError("capability_proof_version_digest")
-
-    recomputed = hashlib.sha256(
-        json.dumps(
-            {
-                "engine": proof["engine"],
-                "binary": proof["binary"],
-                "binary_sha256": binary_sha,
-                "capabilities": sorted(proof["capabilities"]),
-                "missing": sorted(proof.get("missing") or []),
-                "version_sha256": ver,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    digest = evidence.get("engine_capability_digest")
-    if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
-        raise ReviewIsolationError("capability_digest_missing")
-    if digest != recomputed:
-        raise ReviewIsolationError("capability_digest_mismatch")
-    # Independent expected digest only when provided by trusted runner memory.
-    if expected_capability_digest is not None:
-        if not isinstance(expected_capability_digest, str) or not _SHA256_HEX_RE.fullmatch(expected_capability_digest):
-            raise ReviewIsolationError("expected_capability_digest_invalid")
-        if digest != expected_capability_digest:
-            raise ReviewIsolationError("capability_mismatch")
-
-    sandbox = evidence.get("sandbox")
-    if not isinstance(sandbox, Mapping):
-        raise ReviewIsolationError("sandbox_evidence")
-    if sandbox.get("verified") is not True:
-        raise ReviewIsolationError("sandbox_evidence")
-    if sandbox.get("network_allowed") is not True:
-        raise ReviewIsolationError("sandbox_network_evidence")
-    mechanism = sandbox.get("mechanism")
-    if not isinstance(mechanism, str) or not mechanism.strip():
-        raise ReviewIsolationError("sandbox_mechanism_missing")
-    root_count = sandbox.get("read_root_count")
-    metadata_count = sandbox.get("metadata_root_count")
-    root_digest = sandbox.get("read_roots_digest")
-    if not isinstance(root_count, int) or isinstance(root_count, bool) or root_count <= 0:
-        raise ReviewIsolationError("sandbox_read_root_count")
-    if not isinstance(metadata_count, int) or isinstance(metadata_count, bool) or metadata_count <= 0:
-        raise ReviewIsolationError("sandbox_metadata_root_count")
-    if not isinstance(root_digest, str) or not _SHA256_HEX_RE.fullmatch(root_digest):
-        raise ReviewIsolationError("sandbox_read_roots_digest")
-    read_roots = sandbox.get("read_roots")
-    metadata_roots = sandbox.get("metadata_roots")
-    if not isinstance(read_roots, list) or not all(
-        isinstance(root, str) and root.startswith("/") for root in read_roots
-    ):
-        raise ReviewIsolationError("sandbox_read_roots")
-    if not isinstance(metadata_roots, list) or not all(
-        isinstance(root, str) and root.startswith("/") for root in metadata_roots
-    ):
-        raise ReviewIsolationError("sandbox_metadata_roots")
-    if len(read_roots) != root_count or len(metadata_roots) != metadata_count:
-        raise ReviewIsolationError("sandbox_root_count_mismatch")
-    recomputed_roots = hashlib.sha256(
-        json.dumps(
-            {"read_roots": read_roots, "metadata_roots": metadata_roots},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    if root_digest != recomputed_roots:
-        raise ReviewIsolationError("sandbox_read_roots_digest_mismatch")
-    # Probe identity: require non-empty detail or binary path for mechanism.
-    probe = sandbox.get("probe_detail")
-    binary = sandbox.get("binary")
-    if not ((isinstance(probe, str) and probe.strip()) or (isinstance(binary, str) and binary.strip())):
-        raise ReviewIsolationError("sandbox_probe_identity_missing")
-
-    for field_name, expected in (
-        ("snapshot_fingerprint", snapshot_fingerprint),
-        ("source_state_id", source_state_id),
-        ("patch_digest", patch_digest),
-        ("bundle_identity", bundle_identity),
-    ):
-        value = evidence.get(field_name)
-        if not isinstance(value, str) or not value.strip():
-            raise ReviewIsolationError(f"evidence_{field_name}_missing")
-        # Fingerprints, digests, bundle id, and source_state_id are sha256 hex.
-        if not _SHA256_HEX_RE.fullmatch(value):
-            raise ReviewIsolationError(f"evidence_{field_name}_format")
-        if value != expected:
-            raise ReviewIsolationError(f"evidence_{field_name}")
-
-    # Base identity: explicit null only when snapshot base is null.
-    ev_base = evidence.get("base_sha")
-    if base_sha is None:
-        if ev_base not in {None}:
-            # Empty string is not an acceptable stand-in for null base.
-            raise ReviewIsolationError("evidence_base_sha")
-    else:
-        if not isinstance(ev_base, str) or not _FULL_GIT_SHA_RE.fullmatch(ev_base):
-            raise ReviewIsolationError("evidence_base_sha")
-        if ev_base != base_sha:
-            raise ReviewIsolationError("evidence_base_sha")
-
-    ev_head = evidence.get("head_sha")
-    if not isinstance(ev_head, str) or not _FULL_GIT_SHA_RE.fullmatch(ev_head):
-        raise ReviewIsolationError("evidence_head_sha")
-    if not head_sha or ev_head != head_sha:
-        raise ReviewIsolationError("evidence_head_sha")
-
-    expected_cp = hashlib.sha256("\0".join(changed_paths).encode("utf-8")).hexdigest()
-    cp_digest = evidence.get("changed_paths_digest")
-    if not isinstance(cp_digest, str) or not _SHA256_HEX_RE.fullmatch(cp_digest):
-        raise ReviewIsolationError("changed_paths_digest")
-    if cp_digest != expected_cp:
-        raise ReviewIsolationError("changed_paths_digest")
-    count = evidence.get("changed_path_count")
-    if not isinstance(count, int) or isinstance(count, bool) or count != len(tuple(changed_paths)):
-        raise ReviewIsolationError("changed_path_count")
-
-    inv = evidence.get("invocation_argv_digest")
-    if not isinstance(inv, str) or not _SHA256_HEX_RE.fullmatch(inv):
-        raise ReviewIsolationError("invocation_identity_missing")
-    prompt_digest = evidence.get("prompt_sha256")
-    if not isinstance(prompt_digest, str) or not _SHA256_HEX_RE.fullmatch(prompt_digest):
-        raise ReviewIsolationError("prompt_digest_missing")
-    if expected_prompt_sha256 is None or prompt_digest != expected_prompt_sha256:
-        raise ReviewIsolationError("prompt_digest_mismatch")
-    transport = evidence.get("prompt_transport")
-    if transport not in {"stdin", "prompt-file"}:
-        raise ReviewIsolationError("prompt_transport_invalid")
-    if expected_prompt_transport is None or transport != expected_prompt_transport:
-        raise ReviewIsolationError("prompt_transport_mismatch")
 
 
 def prepare_isolated_review_launch(
@@ -4257,21 +4024,3 @@ def apply_review_isolation_to_invocation(
         prompt_digest,
         prompt_transport,
     )
-
-
-def redact_secrets_from_mapping(data: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a copy with credential-like values redacted (for logs/receipts)."""
-    out: dict[str, Any] = {}
-    for key, value in data.items():
-        key_l = str(key).lower()
-        if any(tok in key_l for tok in ("key", "token", "secret", "password", "passwd", "credential")):
-            out[str(key)] = "[redacted]"
-            continue
-        if isinstance(value, str) and secret_like_findings(value):
-            out[str(key)] = "[redacted]"
-            continue
-        if isinstance(value, Mapping):
-            out[str(key)] = redact_secrets_from_mapping(value)
-        else:
-            out[str(key)] = value
-    return out
