@@ -72,6 +72,10 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PLACEHOLDER_RE = re.compile(r"\{([a-z0-9_]+)\}")
 # release_cut.execute prints this line (through Cut.say) when its preflight skips and it exits 0.
 _CUT_SKIP_LINE_RE = re.compile(r"(?m)^\[\d{2,}:\d{2}\] preflight: skip: (.*)$")
+# release_cut._finish_cut prints this record (through Cut.say) when a cut stops; --no-alert then repeats it.
+_CUT_STOP_RECORD_RE = re.compile(
+    r"(?ms)^\[\d{2,}:\d{2}\] ((?:FAILED|DEFERRED) at .*?)(?=^\[\d{2,}:\d{2}\] alert suppressed |\Z)"
+)
 _ALLOWED_CONFIG_KEYS = frozenset({
     "enabled", "x_agent", "scheduled_cut", "windows_utc", "window_grace_minutes", "rollout",
 })
@@ -318,6 +322,20 @@ class AdvancePorts(Protocol):
 def _single_line(text: str, limit: int = 300) -> str:
     cleaned = " ".join((text or "").split())
     return cleaned[:limit] if len(cleaned) > limit else cleaned
+
+
+# Fifty failed test names, the most a cut lists, fit whole.
+_FAILURE_OUTPUT_CHARS = 8000  # not-a-parameter: display bound of one failure message
+_STOP_REASON_CHARS = _FAILURE_OUTPUT_CHARS + 300  # not-a-parameter: the output plus the text around it
+_KEPT_WINDOWS = 60  # not-a-parameter: a month of window records, far below _STATE_MAX_BYTES
+
+
+def _cut_failure(proc: subprocess.CompletedProcess[str]) -> str:
+    """What stopped a cut, on one line: its own stop record, or else the end of its output."""
+    record = _CUT_STOP_RECORD_RE.search(proc.stdout or "")
+    if record:
+        return _single_line(record.group(1), _FAILURE_OUTPUT_CHARS)
+    return " ".join(f"{proc.stdout or ''}\n{proc.stderr or ''}".split())[-_FAILURE_OUTPUT_CHARS:]
 
 
 def default_state_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -915,7 +933,7 @@ def _stopped_message(
     lines = [
         f"release-advance: stopped on lu-machinery {version}",
         f"step: {step}",
-        f"reason: {_single_line(reason)}",
+        f"reason: {_single_line(reason, _STOP_REASON_CHARS)}",
     ]
     if rollback_status is not None:
         lines.append(f"rollback: {_single_line(rollback_status)}")
@@ -1363,11 +1381,16 @@ def _halt_window_and_notify(
         "status": "stopped",
         "version": version,
         "step": step,
-        "reason": _single_line(reason),
+        "reason": _single_line(reason, _STOP_REASON_CHARS),
         "body": body,
         "key": key,
         "notified": False,
     }
+    for slot in sorted(windows_state)[:-_KEPT_WINDOWS]:
+        record = windows_state[slot]
+        unsent = isinstance(record, dict) and record.get("status") == "stopped" and not record.get("notified")
+        if slot != window_slot and not unsent:
+            del windows_state[slot]
     _save_state(state_dir, state)
     notified = False
     try:
@@ -1380,7 +1403,7 @@ def _halt_window_and_notify(
     return AdvanceReport(
         status="stopped",
         step=step,
-        detail=_single_line(reason),
+        detail=_single_line(reason, _STOP_REASON_CHARS),
         version=version or None,
         notified=notified,
     )
@@ -2809,8 +2832,7 @@ class LiveAdvancePorts:
         if proc.returncode != 0:
             raise AdvanceStopError(
                 "scheduled_cut_start",
-                f"release_cut cut --scheduled failed in window {window_slot}: "
-                f"{_single_line(proc.stderr or proc.stdout)}",
+                f"release_cut cut --scheduled exited {proc.returncode} in window {window_slot}: {_cut_failure(proc)}",
             )
         skipped = _CUT_SKIP_LINE_RE.search(proc.stdout or "")
         return skipped.group(1) if skipped else None
