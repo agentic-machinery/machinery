@@ -573,7 +573,6 @@ tests/orchestration/test_exited_successor_registry.py
 tests/orchestration/test_git_optional_locks_entry_points.py
 tests/orchestration/test_handoff_ready.py
 tests/orchestration/test_install_archived_thread_cleanup_launchd.py
-tests/orchestration/test_install_mac_observer_launchd.py
 tests/orchestration/test_integration_sweep.py
 tests/orchestration/test_interrupted_caller_matrix.py
 tests/orchestration/test_issue_stream_audit.py
@@ -585,8 +584,6 @@ tests/orchestration/test_lifecycle_observation.py
 tests/orchestration/test_merge_closeout.py
 tests/orchestration/test_merge_queue_keeper.py
 tests/orchestration/test_merge_queue_keeper_ported.py
-tests/orchestration/test_notebook_observer_heartbeat.py
-tests/orchestration/test_observer_heartbeat.py
 tests/orchestration/test_opencode_retention.py
 tests/orchestration/test_orchestration_timeouts.py
 tests/orchestration/test_orchestrator_control.py
