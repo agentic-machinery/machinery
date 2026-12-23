@@ -1658,6 +1658,23 @@ def test_monitor_shows_admissions_own_load_verdict(tmp_path, probe, mode, load1,
 
     assert row["state"] == ("admitted" if decision.admitted else "deferred")
     assert shown in row["reason"]
+    if mode == "read-only" and not decision.admitted:  # a record from before limits_hit still names its load verdict
+        del record["admission"]["limits_hit"]
+        assert shown in runtime_router._routing_admission(record, write=False, refusal="admission_capacity")["reason"]
+
+
+@pytest.mark.parametrize(("load1", "shown"), [(8.0, "was within the limit"), (None, "could not be read")])
+def test_monitor_keeps_the_load_verdict_when_another_limit_defers(tmp_path, probe, load1, shown):
+    """Defect class: a start another limit refused no longer says what admission made of the host load."""
+    from lu_machinery.api import runtime_router
+
+    probe["probe"] = replace(_healthy_probe(), load1=load1, cpu_count=8)
+    decision = adm.evaluate("workspace-write", tmp_path / "tasks", thresholds=replace(_LIMITS, max_live_write_workers=0))
+
+    reason = runtime_router._routing_admission(
+        {"admission": decision.to_record()}, write=True, refusal="admission_capacity")["reason"]
+
+    assert "write-worker cap was reached" in reason and f"host CPU load {shown}" in reason
 
 
 def test_monitor_names_every_limit_admission_can_hit():

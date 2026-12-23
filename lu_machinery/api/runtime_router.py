@@ -836,19 +836,24 @@ def _routing_failed_checks(record: Mapping[str, Any]) -> str:
         failing.append(words["subscription"])
     if record.get("load_defer") == dispatch_admission.LoadDefer.UNAVAILABLE:
         words["host_reading"] = "host CPU load could not be read"
+        failing.append(words["host_reading"])
+    elif record.get("load_defer") == dispatch_admission.LoadDefer.ABOVE_LIMIT:
+        failing.append(words["load"])
     hit = record.get("limits_hit")
     failing.extend(words.get(str(name), "another admission check") for name in (hit if isinstance(hit, list) else []))
     if record.get("admitted") is False and not failing:
         failing.append("another admission check")
-    return "; ".join(dict.fromkeys(failing))
+    load = _routing_load_passed(record)
+    return "; ".join(dict.fromkeys(failing)) + (f" ({load})" if failing and load else "")
 
 
 def _routing_load_passed(record: Mapping[str, Any]) -> str | None:
-    """What admission made of the CPU load of a start it admitted; None when this host's load was not judged."""
-    if not isinstance(record.get("limits_hit"), list) or record.get("proc_available") is None:
+    """What admission made of a CPU load that stopped nothing; None when it did, or this host's was not judged."""
+    hit = record.get("limits_hit")
+    if not isinstance(hit, list) or "load" in hit or record.get("load_defer") or record.get("proc_available") is None:
         return None
     if _routing_number(record.get("load_per_cpu")) is None:
-        return "host CPU load could not be read; writers start without it"
+        return "host CPU load could not be read, which does not stop a writer"
     return "host CPU load was within the limit"
 
 
