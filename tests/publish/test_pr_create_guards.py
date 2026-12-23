@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from lu_machinery.common import github_client
+from lu_machinery.dispatcher import checks
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.orchestration import issue_stream_audit, task_closeout, task_lifecycle
 from lu_machinery.publish import github as pub
@@ -384,6 +385,45 @@ def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tm
     with pytest.raises(gate.PublishBlocked, match="ACCEPTANCE_CRITERIA_REFUSED"):
         pub.publish("issue-create", repo="unit/public", title="Track work", parent=42, milestone="v1",
                     body="## Outcome\n\nDeliver the outcome.\n" + criteria, cwd=tmp_path, runner=runner)
+    assert not sent
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+@pytest.mark.parametrize("body,entries,kept", [
+    ("Body", [], "Body\n\n"),
+    ("", [], ""),
+    ("Body\n\n## Dependencies\n\n## Notes\nText\n", [], "## Notes\nText\n"),
+    ("Body\n\n## Dependencies", [], "Body\n\n"),
+    ("Body\r\n\r\n## Dependencies\r\n\r\n- #12\r\n", ["#12"], "- #12\r\n"),
+    ("## Dependencies\nNone. A new file only.\n", [], "None. A new file only.\n"),
+    ("Dependencies are pinned in the lock file.", [], "Dependencies are pinned in the lock file.\n\n"),
+    ("```text\nDepends on #12\n```", [], "Depends on #12\n```\n\n"),
+])
+def test_issue_create_always_writes_the_dependencies_section_dispatch_reads(body, entries, kept, tmp_path, monkeypatch):
+    """Defect: a new card has no section, so its first dispatch is refused, or the added section hides a dependency."""
+    created = []
+
+    def runner(argv, **_kwargs):
+        created.append(Path(argv[argv.index("--body-file") + 1]).read_bytes().decode())
+        return subprocess.CompletedProcess(argv, 0, "https://github.com/unit/public/issues/23\n", "")
+
+    monkeypatch.setattr(pub, "_parent_epic_node", lambda *_args, **_kwargs: None)
+    pub.publish("issue-create", repo="unit/public", title="Track work", milestone="v1", body=body, cwd=tmp_path, runner=runner)
+    card, = created
+    assert checks.card_dependencies(card) == entries and card.count("## Dependencies") == 1 and kept in card
+    assert ("\n\nNone.\n" in card) is (not entries and "None. A" not in body)
+    assert checks.with_dependencies(card) == card
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+@pytest.mark.parametrize("line", ["### Dependencies\n- #12", "**Dependencies:** #12", "- Depends on #12", "Blocked by unit/public#12",
+                                  "Dependencies:\n- #12", "Depends on https://github.com/unit/public/issues/12"])
+def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, tmp_path):
+    """Defect: the added section says None while the body names an open dependency, and dispatch starts the work early."""
+    runner, sent = _make_runner()
+    with pytest.raises(gate.PublishBlocked, match="DEPENDENCIES_REFUSED"):
+        pub.publish("issue-create", repo="unit/public", title="Track work", parent=42, milestone="v1",
+                    body=f"Body\n\n{line}\n", cwd=tmp_path, runner=runner)
     assert not sent
 
 

@@ -1427,6 +1427,26 @@ def _refuse_unreadable_criteria(body, *, creating=False):
             )
 
 
+# A line that states a dependency outside the section dispatch reads: a label or heading, or a reference after one.
+_LOOSE_DEPENDENCY = re.compile(
+    r"^[ \t>*#_+-]*(?:dependenc(?:y|ies)|depends on|blocked by)\b(?:[*_ \t]*(?::|\r?$)|.*(?:#|/issues/|/pull/)[0-9])", re.I | re.M)
+
+
+def _with_dependencies(body):
+    """The issue body with the ``## Dependencies`` section every dispatch reads, ``None.`` unless it names some."""
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.review.verdict_parser import _without_code_fences
+
+    if checks.card_dependencies(body) is None and (
+        loose := _LOOSE_DEPENDENCY.search(_without_code_fences(body, keep_unclosed=False))
+    ):
+        raise gate.PublishBlocked(
+            f"DEPENDENCIES_REFUSED: move {loose[0].strip()[:80]!r} into a `## Dependencies` section, one `#N` or "
+            "`owner/repo#N` per line. Nothing was created."
+        )
+    return checks.with_dependencies(body)
+
+
 def _require_checked_issue(read_runner, dest, number, cwd, environment, *, injected):
     host, gh_repo = dest.split("/", 1)
     issue, _ = _fetch_issue_document(
@@ -6670,6 +6690,8 @@ def publish(
                     raise gate.PublishBlocked("OPSEC: publisher text is not UTF-8.") from None
         if verb in {"issue-create", "issue-edit"} and "body" in fields:
             _refuse_unreadable_criteria(fields["body"], creating=verb == "issue-create")
+        if verb == "issue-create" and "body" in fields:
+            fields["body"] = _with_dependencies(fields["body"])
         _refuse_verdict_markers(verb, fields)
         thread_active_repo = None
         thread_actor = None
@@ -7426,6 +7448,7 @@ def _parse_args(argv):
                 "Link ordinary issues with --parent (rolling over to the newest open overflow epic of the same "
                 "stream if the parent is at GitHub's sub-issue cap) or infer an unambiguous registered stream. "
                 "A body with an Outcome section requires stable acceptance criteria. "
+                "A body without dependencies gets a '## Dependencies' section that says 'None.'. "
                 "Use --epic to create an approved stream root."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter

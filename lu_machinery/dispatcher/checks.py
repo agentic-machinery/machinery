@@ -822,7 +822,7 @@ def check_branch_author_families(
 # ``#N`` or ``owner/repo#N``: the card flag, an override, and the only dependency entry the gate reads.
 _ISSUE_REF = re.compile(r"(?:([A-Za-z0-9][\w.-]*/[\w.-]+))?#([1-9][0-9]*)", re.ASCII)
 _SLUG = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+", re.ASCII)
-_DEPENDENCIES = re.compile(r"^##[ \t]+Dependencies[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL)
+_DEPENDENCIES = re.compile(r"^##[ \t]+Dependencies[ \t]*\r?$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL)
 # ``None`` as a finished statement. Words right after it, or after a comma, can limit it: "None except ...".
 _NONE_DEPENDENCY = re.compile(r"^none(?:\s*$|[.;]|\s*[(\u2014\u2013]|\s+-)", re.I)
 # Anything in ``None`` prose that could be a link or a numbered reference.
@@ -842,6 +842,17 @@ def card_dependencies(text: str) -> list[str] | None:
     lines = (re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?", "", line).strip().strip("`\"'").strip()
              for line in section.group(1).splitlines())
     return [line for line in lines if line and not _is_none_dependency(line)]
+
+
+def with_dependencies(text: str) -> str:
+    """``text`` as a card ``check_task_card`` can read: a missing or empty ``## Dependencies`` section says ``None.``."""
+    section = _DEPENDENCIES.search(text)
+    if section is None:
+        return f"{text.rstrip()}\n\n## Dependencies\n\nNone.\n".lstrip("\n")
+    if section[1].strip():
+        return text
+    rest = text[section.end(1):]
+    return text[:section.start(1)] + "\n\nNone.\n" + (f"\n{rest}" if rest else "")
 
 
 def _dependency_key(entry: str, repo: str | None) -> str:
