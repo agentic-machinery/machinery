@@ -1606,6 +1606,18 @@ def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monke
         adm.config_defaults(other_env)
 
 
+def test_limits_need_no_state_directory(monkeypatch):
+    """Defect class: a caller without a usable state root loses valid limits with the place to keep them."""
+    from lu_machinery import state_paths
+    from lu_machinery.common.repo_root import StateRootError
+
+    def refuse(*_parts: str) -> Path:
+        raise StateRootError("no state root")
+
+    monkeypatch.setattr(state_paths, "batch_state_path", refuse)
+    assert adm.config_defaults({}).max_load_per_cpu == 1.0
+
+
 @pytest.mark.parametrize("mode", ["read-only", "research"])
 def test_read_only_admission_ignores_load(tmp_path, probe, mode):
     """Every local non-write mode must defer above the configured limit, even with pool headroom."""
