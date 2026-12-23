@@ -1,5 +1,6 @@
 """AGY account projection review mediation, with disposable task and forge state."""
 
+import fcntl
 import hashlib
 import io
 import json
@@ -338,6 +339,24 @@ def test_broker_wait_refuses_unowned_stale_or_unsealed_reply(author, monkeypatch
         (author.tasks / f"{CHILD}.result").write_bytes(b"Replaced result.")
     assert _host_request(monkeypatch, "review-wait", {"review_task": CHILD, "review_nonce": CHILD_NONCE}) == 3
     assert json.loads(capsys.readouterr().out) == {"error": reason, "content_included": False}
+
+
+def test_broker_wait_leaves_the_writer_lock_free(author, monkeypatch, capsys):
+    """Defect class (F1 of #3348): the local route waits under the writer's lock, which its queued review needs to start."""
+    _seal_child(author, status="running")
+    free = []
+
+    def wait(task, nonce, timeout):
+        with open(f"{store.record_path(TASK)}.lock", "rb") as lock:  # a new descriptor, as another process has
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        free.append((task, nonce, timeout))
+        _seal_child(author)
+        return {}, 0
+
+    monkeypatch.setattr(worker, "wait", wait)
+    fields = {"review_task": CHILD, "review_nonce": CHILD_NONCE, "timeout": 5}
+    assert _host_request(monkeypatch, "review-wait", fields) == 0
+    assert free == [(CHILD, CHILD_NONCE, 5)] and json.loads(capsys.readouterr().out)["result"] == RESULT.decode()
 
 
 def test_broker_refuses_resolver_state_error_without_exposing_traceback(author, monkeypatch, capsys):

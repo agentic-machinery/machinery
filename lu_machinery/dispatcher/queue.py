@@ -603,13 +603,16 @@ class Submission:
         # The id must be free now, as it must be for a start: a run whose id stays spent could neither start nor end.
         if (previous := store.read(ticket["task_id"], missing_ok=True)) is not None:
             if not dispatch_admission.is_unspawned_terminal_record(previous):
-                raise ValueError(_ID_SPENT)
-            retire(previous)
+                raise Conflict(_ID_SPENT)
+            try:
+                retire(previous)
+            except ValueError as exc:
+                raise Conflict(str(exc)) from None
         with _locked():
             self._join(ticket)
             ticket["queued_at"] = store.now()  # its place in line, given under the lock
             if store.read(ticket["task_id"], missing_ok=True) is not None:
-                raise ValueError(_ID_SPENT)
+                raise Conflict(_ID_SPENT)
             process, _launch = dispatch_isolation.spawn_detached_worker(
                 [sys.executable, "-I", "-m", "lu_machinery.dispatcher.queue", ticket["file"], ticket["run_nonce"]],
                 task_id=f"queue-{ticket['task_id']}", run_nonce=ticket["run_nonce"],

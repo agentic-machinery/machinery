@@ -1077,33 +1077,115 @@ def test_a_writer_sees_that_its_review_failed_before_its_worker_started(
     assert json.loads(capsys.readouterr().out)["error"] == "relay_review_child_not_owned"
 
 
-def test_a_wait_for_a_queued_review_has_one_time_limit(authority, monkeypatch, capsys):
-    """Defect class (#3325): the review starts during the wait, and the wait begins again with its full time."""
-    from lu_machinery.dispatcher import worker
+def _lock_is_free(path):
+    with open(f"{path}.lock", "rb") as lock:  # a new descriptor, as another process has
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
 
-    clock = [100.0]
-    monkeypatch.setattr(peer_relay.time, "monotonic", lambda: clock[0])
-    queued = {"task_id": "review", "run_nonce": CHILD_NONCE, "status": "queued"}
-    child = {"task_id": "review", "run_nonce": CHILD_NONCE, "status": "running", "pr": 17, "pinned_head": HEAD,
-             "review_branch": BRANCH}
-    answers = iter([queued, None])
-    monkeypatch.setattr(peer_relay, "_queued_review", lambda *_a: next(answers))
-    monkeypatch.setattr(peer_relay, "_review_child", lambda *_a: (child, True))
-    monkeypatch.setattr(peer_relay, "_review_reply", lambda *_a, **_k: 124)
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_a_review_can_start_while_its_writer_waits_for_it(authority, monkeypatch, capsys, status):
+    """Defect class (F1 of #3348): the wait holds the writer's lock, which a queued review needs to start, so the wait
+    itself keeps the review out until the time is over. A wait for a running one keeps out the writer's other review."""
+    from lu_machinery.dispatcher import store, worker
+
+    review = {"task_id": "review", "run_nonce": CHILD_NONCE, "status": status, "pr": 17, "pinned_head": HEAD,
+              "review_branch": BRANCH}
+    monkeypatch.setattr(peer_relay, "_queued_review", lambda *_a: dict(review) if review["status"] == "queued" else None)
+    monkeypatch.setattr(peer_relay, "_review_child", lambda *_a: (dict(review), True))
     waits = []
 
-    def wait(_task, _nonce, timeout):
-        waits.append(timeout)
-        clock[0] += 6
-        return child, 124
+    def wait(task, nonce, timeout):
+        waits.append((task, nonce, timeout, _lock_is_free(store.record_path(TASK))))
+        review["status"] = "running"  # it started during the wait
+        return dict(review), 124
 
     monkeypatch.setattr(worker, "wait", wait)
     request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE}
     assert peer_relay.serve("test-peer", json.dumps({**request, "timeout": 10}), io.BytesIO(b"")) == 124
-    assert waits == [10, 4]
-    clock[0], waits[:], answers = 100.0, [], iter([queued, None])
-    assert peer_relay.serve("test-peer", json.dumps({**request, "timeout": 5}), io.BytesIO(b"")) == 124
-    assert waits == [5]  # nothing is left, and a wait of 0 would have no limit
+    assert json.loads(capsys.readouterr().out)["status"] == "running"
+    assert waits == [("review", CHILD_NONCE, 10, True)]  # one wait, one time limit
+    # Without a limit it answers at once: a wait of 0 would have no end.
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"")) == 124 and len(waits) == 1
+    # Another run of the writer gets the refusal, not a wait.
+    other = {**request, "nonce": "f" * 32, "timeout": 10}
+    assert peer_relay.serve("test-peer", json.dumps(other), io.BytesIO(b"")) == 3 and len(waits) == 1
+
+
+def test_a_writer_that_ends_during_its_wait_gets_no_reply(authority, tmp_path, monkeypatch, capsys):
+    """Defect class (F1 of #3348): the check before the wait stands for the reply after it, which then goes to a run that
+    has ended."""
+    from lu_machinery.dispatcher import store, worker
+
+    child = {"task_id": "review", "run_nonce": CHILD_NONCE, "status": "running"}
+    monkeypatch.setattr(peer_relay, "_queued_review", lambda *_a: None)
+    monkeypatch.setattr(peer_relay, "_review_child", lambda *_a: (child, True))
+
+    def wait(*_a):
+        path = store.record_path(TASK)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "status": "done"}))
+        return child, 124
+
+    monkeypatch.setattr(worker, "wait", wait)
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE}
+    assert peer_relay.serve("test-peer", json.dumps({**request, "timeout": 10}), io.BytesIO(b"")) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_task_not_placed_here"
+
+
+@pytest.mark.parametrize("message, code", [
+    ("task id already exists; choose a new task id", "task_id_exists"),
+    ("task_id_queued: task id already queued for another job; choose a new task id", "task_id_queued"),
+    ("task_id_relaunch_refused: its tree /home/fixture/tree is still there", "task_id_relaunch_refused"),
+])
+def test_a_writer_hears_that_its_task_id_is_taken(authority, full_host, tmp_path, monkeypatch, capsys, message, code):
+    """Defect class (F8 of #3348): the id is taken while main checks, and the writer hears "no capacity" and tries the
+    same id again."""
+    from lu_machinery.dispatcher import queue
+    from lu_machinery.dispatcher.types import StartRefusal
+
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {"key": "machinery", "github": REPO}))
+    monkeypatch.setattr(peer_relay, "_configure_authority_host_context", lambda _code: None)
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+
+    def dispatch(args, submission):
+        submission.bind(args, args.agent, "machinery", args.task_id, args.prompt.encode())
+        monkeypatch.setattr(submission, "_enqueue", lambda _ticket: (_ for _ in ()).throw(queue.Conflict(message)))
+        submission.refused(full_host, StartRefusal.CAPACITY, full_host.refusal_reason)
+
+    monkeypatch.setattr(cli, "_dispatch", dispatch)
+    request = {"verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD, "repo": "machinery",
+               "branch": BRANCH, "agent": "codex", "model": "gpt-6.2-sol", "effort": "high", "profile": "code",
+               "risk": "medium", "review_task": "review"}
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief.")) == 3
+    assert json.loads(capsys.readouterr().out) == {"error": code, "content_included": False}
+
+
+@pytest.mark.parametrize("failure, reason", [
+    ({"error": "worker_spawn_failed: /home/fixture/python"}, "worker_spawn_failed"),
+    ({"error": "/home/fixture/python", "returncode_reason": "dispatch_isolation_failed"}, "dispatch_isolation_failed"),
+    (None, "spawn_setup_failed"),
+], ids=["named in the error", "named beside it", "any other error"])
+def test_a_writer_sees_why_the_supervisor_of_its_review_never_ran(authority, monkeypatch, capsys, failure, reason):
+    """Defect class (F7 of #3348): the launch fails once the prompt is written, and the writer hears "failed" without
+    the recorded reason."""
+    from lu_machinery.dispatcher import admission, store, worker
+
+    record = {"schema_version": 2, "task_id": "review", "run_nonce": CHILD_NONCE, "status": "spawning", "agent": "codex",
+              "mode": "read-only", "repo": "machinery", "repository": REPO, "pid": None, "started_at": store.now(),
+              "prompt_file": str(store.record_path("review").with_suffix(".prompt")), "require_review_verdict": True,
+              "review_branch": BRANCH, "pr": 17, "pinned_head": HEAD, "parent_task_id": TASK, "parent_run_nonce": NONCE}
+    path = store.record_path("review")
+    store._write(path, record, exclusive=True)
+    exc = OSError("/home/fixture") if failure is None else admission.LaunchRefused("no", {"status": "failed", **failure})
+    worker._record_failed_launch(path, SimpleNamespace(task_id="review"), record, exc)
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE}
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"")) == 1
+    out = capsys.readouterr().out
+    assert (json.loads(out)["status"], json.loads(out)["refusal_reason"]) == ("failed", reason)
+    assert "/home/fixture" not in out
 
 
 @pytest.mark.parametrize("parent, run, answered_by", [

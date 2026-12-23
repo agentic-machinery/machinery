@@ -57,7 +57,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO, TextIO
@@ -798,11 +798,41 @@ def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dic
         and found.get("parent_run_nonce") == parent["run_nonce"])
     if not own:
         return None
-    if found["status"] == "failed":
-        # ``refusal_reason`` is the last try's: what ended the wait, such as ``queue_waiter_lost``, comes before it.
-        bucket, lead = found.get("never_started_reason"), _REFUSAL_LEAD.match(str(found.get("error") or ""))
-        found["refusal_reason"] = lead[1] if lead and lead[1] != bucket else found.get("refusal_reason") or bucket
+    if found["status"] in {"failed", "crashed"}:
+        found["refusal_reason"] = _never_ran_because(found)
     return found
+
+
+def _never_ran_because(record: Mapping[str, Any]) -> str | None:
+    """The code of what ended a start before its provider ran. The free text beside it stays on main."""
+    bucket, lead = record.get("never_started_reason"), _REFUSAL_LEAD.match(str(record.get("error") or ""))
+    if lead and lead[1] != bucket:
+        return lead[1]
+    # ``refusal_reason`` is the last try's: what ended the wait, such as ``queue_waiter_lost``, comes before it.
+    codes = (record.get("refusal_reason"), record.get("returncode_reason"), bucket)
+    return next((code for code in codes if isinstance(code, str) and _SAFE_REFUSAL_CODE.fullmatch(code)), None)
+
+
+def _await_review(request: dict[str, Any], authorized: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Spend a ``review-wait``'s time limit, and return the request that is then to be answered at once.
+
+    The writer's record lock is held only to see who asks: a queued review takes it to start (``Submission.writer_held``)
+    and the writer's settlement needs it. The answer checks everything again under the lock.
+    """
+    from lu_machinery.dispatcher import store, worker
+
+    timeout = min(request.get("timeout") or 0, TURN_WAIT_MAX_TIMEOUT_S)
+    if request["verb"] != "review-wait" or timeout <= 0:  # 0 would wait without a limit
+        return request
+    with suppress(Refused, OSError, ValueError):  # the answer meets the same error and names it
+        with store.task_state_lock(store.record_path(request["task"])):
+            record = authorized()
+            if request["nonce"] != record.get("run_nonce"):
+                return request
+            review = _queued_review(request, record) or _review_child(request, record)[0]
+        if review["status"] == "queued" or review["status"] in store.ACTIVE:
+            worker.wait(review["task_id"], review["run_nonce"], timeout)  # follows it from the queue to its end
+    return {key: value for key, value in request.items() if key != "timeout"}
 
 
 def check_queued_writer(ticket: Mapping[str, Any]) -> None:
@@ -868,7 +898,7 @@ def _login_bin_path() -> Iterator[None]:
 
 def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str, *,
                       local_brief: tuple[str, str] | None = None) -> int:
-    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.dispatcher import store
     from lu_machinery.orchestration import pr_ownership
     from lu_machinery.orchestration.fleet_repos import (
         FleetRepoError,
@@ -888,16 +918,10 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if not repository or not isinstance(repo, str) or not repo or not isinstance(recorded, str) or not recorded:
         raise Refused("relay_review_parent_unbound")
     child, own = None, False
-    # One limit for the whole request, however much of it the review spends in the queue.
-    deadline = time.monotonic() + min(request.get("timeout") or 0, TURN_WAIT_MAX_TIMEOUT_S)
     if verb == "review-wait" and (queued := _queued_review(request, record)) is not None:
-        if queued["status"] == "queued" and request.get("timeout"):
-            worker.wait(queued["task_id"], queued["run_nonce"], deadline - time.monotonic())
-            queued = _queued_review(request, record)
-        if queued is not None:
-            print(json.dumps({key: queued.get(key) for key in (
-                "task_id", "run_nonce", "status", "agent", "model", "limits", "position", "refusal_reason")}))
-            return 124 if queued["status"] == "queued" else 1
+        print(json.dumps({key: queued.get(key) for key in (
+            "task_id", "run_nonce", "status", "agent", "model", "limits", "position", "refusal_reason")}))
+        return 124 if queued["status"] == "queued" else 1
     if verb in {"review-wait", "review-record", "review-finding"}:
         child, own = _review_child(request, record)
     number, head = (child.get("pr"), child.get("pinned_head")) if child else (request.get("pr"), request["head"])
@@ -919,11 +943,8 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_repository_unavailable") from None
     if not same_repository(active, repository):
         raise Refused("relay_review_cross_repository")
-    # A reply is authorized against the forge head after the wait, so a
+    # A reply is authorized against the forge head after the wait (``_await_review``), so a
     # worker finishing during a push cannot expose a stale result.
-    if (child is not None and verb == "review-wait" and child["status"] in store.ACTIVE
-            and (remaining := deadline - time.monotonic()) > 0):  # 0 would wait without a limit
-        child, _ = worker.wait(child["task_id"], child["run_nonce"], remaining)
     try:
         fields = "number,state,headRefOid,headRefName,isCrossRepository"
         if verb == "pr-accept":
@@ -1186,6 +1207,7 @@ def local_review_main(argv: Sequence[str]) -> int:
         request = parse_request(json.dumps({**payload, "task": task, "nonce": nonce, "verb": verb}))
         if verb == "turn-cancel":
             return _coordinator_turn_cancel(None, _local_agy_turn(task, nonce), request)
+        request = _await_review(request, lambda: store.read(task, nonce) or {})
         with store.task_state_lock(store.record_path(task)):
             record = store.read(task, nonce)
             if (record is None or record.get("status") not in store.ACTIVE or record.get("settling_at")
@@ -2044,6 +2066,8 @@ def _review_reply(child: dict[str, Any], *, include_result: bool = True) -> int:
               "pinned_head", "pr", "result_sha256")
     reply = {key: child.get(key) for key in fields}
     code = 124 if child["status"] in store.ACTIVE else 1
+    if child["status"] in {"failed", "crashed"} and child.get("provider_started_at") is None:
+        reply["refusal_reason"] = _never_ran_because(child)
     if child["status"] == "done":
         try:
             sealed, result = recorder._task(task, store.tasks_dir())
@@ -2114,6 +2138,13 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     # hold the lock settlement waits on. A review's two announcement lines go out before that: they fit any pipe.
     out = _Relayed(sys.stdout) if request["verb"] == "review-dispatch" else io.StringIO()
     err = io.StringIO()
+
+    def writer() -> dict[str, Any]:
+        record = _placed_record(request["task"], server)
+        _authorize(request, record)
+        return record
+
+    request = _await_review(request, writer)
     with store.task_state_lock(store.record_path(request["task"])), redirect_stdout(out), redirect_stderr(err):
         try:
             if request["verb"] == "publish" and request.get("kind") == "status":

@@ -1292,7 +1292,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     path = store.record_path(task_id)
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:
-                            raise RuntimeError(f"task record for {task_id!r} exists; refusing to overwrite it")
+                            raise ValueError("task id already exists; choose a new task id")  # taken since dispatch looked
                         if placed:
                             room, covered = peer_room
                             placement.reserve_slot(path.parent, placement_decision.server, room, task_id, nonce,

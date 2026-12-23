@@ -2316,7 +2316,9 @@ _EXACT_VALUE_ERROR_CODES = frozenset({
     "UKRAINIAN_REVIEW_SEAT_REFUSED",
     "start_already_queued",
     "task_id_queued",
+    "task_id_relaunch_refused",
 })
+_ID_EXISTS = "task id already exists; choose a new task id"
 _HOLD_WAIT_RE = re.compile(r"\bfor ([0-9]+(?:\.[0-9]+)?)s more\b")
 _CADENCE_RETRY_RE = re.compile(r"\(retry in ([0-9]+(?:\.[0-9]+)?)s\)")
 _RATE_LIMIT_AGE_RE = re.compile(r"\brate_limited ([0-9]+)s ago\b")
@@ -2473,6 +2475,8 @@ def _classify_dispatch_exception(exc: BaseException) -> DispatchRefusal | None:
         lead = first_line.partition(":")[0].strip()
         if lead in _EXACT_VALUE_ERROR_CODES:
             return DispatchRefusal(lead)
+        if first_line == _ID_EXISTS:
+            return DispatchRefusal("task_id_exists")
     return None
 
 
