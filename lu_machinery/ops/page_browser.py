@@ -19,6 +19,7 @@ import functools
 import http.server
 import os
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -41,6 +42,7 @@ _INSIDE = "/run/page"  # not-a-parameter: a mount point inside the namespace
 _HOME_INSIDE = "/run/browser-home"  # not-a-parameter: a mount point inside the namespace
 _RELAY_INSIDE = "/run/page-relay.py"  # not-a-parameter: a mount point inside the namespace
 _LOOPBACK = "127.0.0.1"  # not-a-parameter: the only interface the browser has
+_SITE_HOSTS = f"{_LOOPBACK},::1"  # not-a-parameter: a page's address may name either loopback
 _DEVTOOLS_PORTS = (9222, 9223)  # not-a-parameter: private to the namespace; the second if the site has the first
 _NAMESPACES = ("user", "net", "mnt", "pid", "ipc")
 _STOP_GRACE_S = 5.0  # not-a-parameter: bounds a wait for processes already killed
@@ -116,13 +118,18 @@ def _relay(routes: list[str], prefix: list[str], script: str, **options) -> subp
         stderr=subprocess.DEVNULL, start_new_session=True, **options)
 
 
-def _ports(relay: subprocess.Popen[bytes], deadline: float, detail: str) -> list[int | None]:
+def _answer(stream: IO[bytes] | None, done: re.Pattern[bytes], deadline: float, detail: str) -> bytes:
     try:
-        line, match = _read_until(relay.stdout, re.compile(rb"\n"), deadline)
+        output, match = _read_until(stream, done, deadline)
     except TimeoutError:
         raise PageBrowserError("browser_startup_timeout", f"{detail} in time") from None
     if match is None:
         raise _refused(detail)
+    return output
+
+
+def _ports(relay: subprocess.Popen[bytes], deadline: float, detail: str) -> list[int | None]:
+    line = _answer(relay.stdout, re.compile(rb"\n"), deadline, detail)
     ports: list[int | None] = json_depth.loads(line, max_depth=4)  # not-a-parameter: our own relay's flat list
     return ports
 
@@ -197,19 +204,21 @@ class HostBrowser:
                 devtools.listen(16)
                 site = f"unix:{_INSIDE}/{_SITE_SOCKET}"
                 self.holder = _relay(
-                    [f"tcp:{_LOOPBACK}:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:{_LOOPBACK}:{self.devtools_port}"],
+                    [f"tcp:{_SITE_HOSTS}:{self.port}={site}", f"fd:{devtools.fileno()}=tcp:{_LOOPBACK}:{self.devtools_port}"],
                     [*argv, "--info-fd", str(info_write), "--"], _RELAY_INSIDE,
                     pass_fds=(info_write, devtools.fileno()), cwd="/")
             finally:
                 os.close(info_write)
-            _ports(self.holder, deadline, "bubblewrap did not start the browser's namespace")
-            pid: int = json_depth.loads(info.read(), max_depth=4)["child-pid"]  # not-a-parameter: bubblewrap's flat report
-        self.init = os.pidfd_open(pid)
+            detail = "bubblewrap did not start the browser's namespace"
+            report = _answer(info, re.compile(rb"\}"), deadline, detail)
+        pid: int = json_depth.loads(report, max_depth=4)["child-pid"]  # not-a-parameter: bubblewrap's flat report
+        self.init = os.pidfd_open(pid)  # before anything else can fail: stop() ends the namespace through it
         # Checked after the pidfd is open, so a reused number is refused.
         if int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]) != self.holder.pid:
             os.close(self.init)
             self.init = None
             raise _refused("the browser's namespace is not bubblewrap's child")
+        _ports(self.holder, deadline, detail)
         return pid
 
     def _launch(self, binary: Path, nsenter: Path, pid: int, deadline: float) -> str:
@@ -221,6 +230,9 @@ class HostBrowser:
                 if os.fstat(joined[-1]).st_ino == os.stat(f"/proc/self/ns/{name}").st_ino:
                     raise _refused(f"the browser would share the host's {name} namespace")
                 options.append(f"--{ {'mnt': 'mount'}.get(name, name) }=/proc/self/fd/{joined[-1]}")
+            # A pidfd is readable once its process ends. This one still runs, so the number was its own at every open.
+            if self.init is None or select.select([self.init], [], [], 0)[0]:
+                raise _refused("the browser's namespace ended before the browser joined it")
             self.browser = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 [str(nsenter), *options, "--preserve-credentials", "--", str(binary),
                  "--headless=new", "--disable-gpu", "--disable-dev-shm-usage",
@@ -245,16 +257,15 @@ class HostBrowser:
 
     def stop(self) -> None:
         """End every process in the namespace. Its init takes the browser with it."""
-        if self.init is not None:
-            with contextlib.suppress(OSError):
-                signal.pidfd_send_signal(self.init, signal.SIGKILL)
-            os.close(self.init)
-            self.init = None
-        _end(self.holder, _STOP_GRACE_S)
-        _end(self.browser, _STOP_GRACE_S)
-        self.holder = self.browser = None
-        with contextlib.suppress(OSError):
-            (self.exchange / _DEVTOOLS_SOCKET).unlink()
+        with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
+            steps.callback((self.exchange / _DEVTOOLS_SOCKET).unlink, missing_ok=True)
+            steps.callback(_end, self.browser, _STOP_GRACE_S)
+            steps.callback(_end, self.holder, _STOP_GRACE_S)
+            if self.init is not None:
+                steps.callback(os.close, self.init)
+                with contextlib.suppress(OSError):
+                    signal.pidfd_send_signal(self.init, signal.SIGKILL)
+        self.holder = self.browser = self.init = None
 
 
 class _BrokerBrowser:
@@ -312,14 +323,13 @@ class PageBrowser:
             raise
 
     def stop(self) -> None:
-        if self._host is not None:
-            self._host.stop()
-            self._host = None
-        _end(self._relay, _STOP_GRACE_S)
-        self._relay = None
-        if self._scratch is not None:
-            self._scratch.cleanup()
-            self._scratch = None
+        with contextlib.ExitStack() as steps:  # last added runs first, and each runs even if another fails
+            if self._scratch is not None:
+                steps.callback(self._scratch.cleanup)
+            steps.callback(_end, self._relay, _STOP_GRACE_S)
+            if self._host is not None:
+                steps.callback(self._host.stop)
+        self._host = self._relay = self._scratch = None
 
 
 class _Files(http.server.SimpleHTTPRequestHandler):
@@ -353,7 +363,8 @@ def main(argv: list[str] | None = None) -> int:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             cleanup.callback(server.shutdown)
             port = server.server_port
-        browser = PageBrowser(_LOOPBACK, port)
+        # A server already running may listen on either loopback address; the name finds both.
+        browser = PageBrowser(_LOOPBACK if args.directory else "localhost", port)  # not-a-parameter: loopback's name
         try:
             devtools = browser.start(time.monotonic() + _START_S)
         except PageBrowserError as exc:
