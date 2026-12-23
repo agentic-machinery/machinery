@@ -1871,7 +1871,9 @@ def _structured_source_texts(value: Any) -> Iterator[str]:
 
 
 # JSON result fields that hold only what a call found. A miss leaves them empty or out.
-_FOUND_KEYS = ("hits", "matched_lines", "evidence", "records", "problems", "suspicions", "entry", "response")
+_FOUND_KEYS = (
+    "hits", "matched_lines", "evidence", "records", "problems", "suspicions", "entry", "response", "matched_title",
+)
 _QUERY_WORD = re.compile(r"[\w\u0300-\u036f]+")
 _MISS_LINE = re.compile(r"\bno\b|not[ _]found|unavailable", re.IGNORECASE)
 
@@ -1912,7 +1914,9 @@ def _shown_by_call(
     """Whether a call's output holds ``claim`` other than by repeating the reviewer's query (#3003 review F14).
 
     Sources repeats the query in its answer even on a miss. A claim that states its own query is supported only by
-    a passage the call found: in a found field, or below the first line of a plain-text answer to a single query.
+    a passage the call found: in a found field, or in a plain-text answer to one single-line query, outside the
+    first line (unless that is an article's ``# `` title) and lines that report a miss. ``search_external`` returns
+    a bare list of what it found and never repeats the query.
     """
     def held(texts: Iterable[str]) -> bool:
         return any(matches(claim, text, always_bounded=always_bounded) for text in texts)
@@ -1920,15 +1924,21 @@ def _shown_by_call(
     arguments = _result_arguments(event.get("arguments"))
     if not held(outputs):
         return False
-    if not _states_own_query(claim, arguments):
+    if event.get("tool") == "search_external" or not _states_own_query(claim, arguments):
         return True
-    found = [view[key] for key in _FOUND_KEYS for view in _result_views(event, key)]
-    if held(text for value in found for text in (*_structured_source_texts(value), json.dumps(value, ensure_ascii=False))):
-        return True
-    batch = not isinstance(arguments, Mapping) or any(isinstance(value, list) for value in arguments.values())
-    return not batch and held(
-        "\n".join(line for line in text.split("\n")[1:] if not _MISS_LINE.search(line))
-        for text in outputs if text.lstrip()[:1] not in ("{", "[") and not event.get("structured")
+    for key in _FOUND_KEYS:
+        for view in _result_views(event, key):
+            field = {key: view[key]}
+            if held((*_structured_source_texts(field), json.dumps(field, ensure_ascii=False),
+                     json.dumps(field, ensure_ascii=False, separators=(",", ":")))):
+                return True
+    single = isinstance(arguments, Mapping) and not any(
+        isinstance(value, (list, Mapping)) or "\n" in str(value) for value in arguments.values()
+    )
+    return single and not event.get("structured") and held(
+        "\n".join(line for index, line in enumerate(text.split("\n"))
+                  if (index or line.startswith("# ")) and not _MISS_LINE.search(line))
+        for text in outputs if text.lstrip()[:1] not in ("{", "[")
     )
 
 

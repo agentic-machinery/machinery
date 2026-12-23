@@ -6301,6 +6301,7 @@ def test_query_repeated_in_a_sources_answer_is_not_evidence(query, claim):
     for call in (
         ("vet_vocabulary", {"words": [ECHO]}, f"- **{ECHO}** | VESUM: not found | PULS: n/a"),
         ("get_chunk_context", {"chunk_id": ECHO}, f"No context found for chunk: {ECHO}"),
+        ("search_ua_gec_errors", {"query": "x\n" + ECHO}, f'No UA-GEC results found for: "x\n{ECHO}"'),
         ("search_esum", {"query": ECHO}, {"status": "not_implemented", "hint": f"Tier 2 WebFetch goroh.pp.ua/{ECHO}"}),
         ("verify_words", {"words": ['a "b"', f'a "b" {ECHO}']}, {"words": ['a "b"', f'a "b" {ECHO}'], "matches": {}}),
         ("verify_lemma", {"lemma": ECHO}, f"0 analyses\n\nLemma '{ECHO}' — NOT FOUND in VESUM."),
@@ -6327,8 +6328,15 @@ def test_query_repeated_in_a_sources_answer_is_not_evidence(query, claim):
     ("«брати участь»", ("search_esum", {"query": "брати участь"}, 'Found 1 for: "брати участь"\n\nСлова «брати участь».')),
     ("Словник української мови", ("query_wikipedia", {"query": "Словник української мови"},
                                   "Wikipedia search: 'Словник української мови'\n\n- Словник української мови — видання.")),
-    ("Словник української мови", ("search_text", {"query": "Словник української мови"},
-                                  {"hits": [{"text": "Словник української мови в 20 томах."}]})),
+    ("# Словник української мови", ("query_wikipedia", {"query": "Словник української мови"},
+                                    "# Словник української мови\n**URL**: x\n\nВидання.")),
+    ('"title":"Словник української мови"', ("search_text", {"query": "Словник української мови"},
+                                            {"hits": [{"title": "Словник української мови"}]})),
+    ('"title": "Словник української мови"', ("search_external", {"query": "Словник української мови"},
+                                             '[{"title": "Словник української мови"}]')),
+    ('"matched_title": "Словник української мови"', (
+        "query_wikipedia_cached", {"query": "Словник української мови"},
+        {"matched_title": "Словник української мови", "response": "# Словник української мови"})),
     ("§ 82", ("query_pravopys", {"topic": "§ 82"}, {"query": {"topic": "§ 82"}, "locator": "§ 82, с. 124"})),
     ('"word": "по-українськи"', ("check_russian_shadow", {"word": "по-українськи"}, {"word": "по-українськи"})),
 ])
