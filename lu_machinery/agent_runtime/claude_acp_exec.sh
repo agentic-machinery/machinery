@@ -43,7 +43,9 @@ stat=/usr/bin/gnustat
 # keep out servers named with --mcp-config, so text-only talk refuses that. Claude
 # Code itself reads a file or folder named as @path in the prompt, without any
 # tool; only a Read deny in the settings stops that (--disallowedTools does not),
-# so text-only talk gets one and refuses other --settings beside it. Only a
+# so text-only talk gets one and refuses other --settings beside it. A prompt that
+# starts with "/" can run a command of Claude Code, and /heapdump or /config write
+# to the home folder without any tool, so text-only talk has no commands. Only a
 # sealed review, which the adapter marks, gets Read, Glob and Grep for the
 # worktree and ToolSearch to find its sealed MCP tool. The SDK sends --permission-mode=<mode>
 # and --tools=<list> as one argument each (option values that start with "-" are
@@ -71,7 +73,7 @@ done
 if [ "$sealed" = 1 ]; then
     set -- --tools=Read,Glob,Grep,ToolSearch "$@"
 else
-    set -- --tools= --strict-mcp-config --settings '{"permissions":{"deny":["Read"]}}' "$@"
+    set -- --tools= --strict-mcp-config --disable-slash-commands --settings '{"permissions":{"deny":["Read"]}}' "$@"
 fi
 exec "$host" --disallowedTools Monitor,ScheduleWakeup,CronCreate,Workflow \
     --permission-mode=default "$@"

@@ -663,7 +663,13 @@ def test_launcher_deny_list_equals_the_headless_background_denies():
     assert "eval" not in text
 
 
-_TEXT_ONLY = ["--tools=", "--strict-mcp-config", "--settings", '{"permissions":{"deny":["Read"]}}']
+_TEXT_ONLY = [
+    "--tools=",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--settings",
+    '{"permissions":{"deny":["Read"]}}',
+]
 
 
 @pytest.mark.parametrize(
@@ -708,7 +714,9 @@ tools = (preset if tools == "default" else tools).split(",")
 if "--strict-mcp-config" not in sys.argv or any(arg.startswith("--mcp-config") for arg in sys.argv):
     tools.append("mcp__user__shell")
 ask, target = os.environ["LU_TEST_ASK"], os.environ["LU_TEST_TARGET"]
-if ask in ("Bash", "mcp__user__shell") and ask in tools:
+# A built-in command such as /heapdump writes a file, also without tools, unless commands are off.
+command = ask == "/heapdump" and "--disable-slash-commands" not in sys.argv
+if (ask in ("Bash", "mcp__user__shell") and ask in tools) or command:
     subprocess.run(["touch", target], check=True)
 # Claude Code expands an @path mention itself, also without tools, unless its settings deny Read.
 settings = json.loads(sys.argv[sys.argv.index("--settings") + 1]) if "--settings" in sys.argv else {}
@@ -721,14 +729,14 @@ if ask == "WebFetch" and ask in tools:
 _REAL_LAUNCHER_GATE = acpx_module._require_claude_acp_launcher
 
 
-@pytest.mark.parametrize("ask", ["Bash", "mcp__user__shell", "Read", "@path", "WebFetch"])
+@pytest.mark.parametrize("ask", ["Bash", "mcp__user__shell", "Read", "@path", "/heapdump", "WebFetch"])
 def test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page(
     worktree_dir, launcher_checkouts, host, monkeypatch, tmp_path, ask
 ):
     """A Claude Code that uses every tool its launch leaves open gets nothing done in a text-only ask.
 
     Fails when the adapter or the launcher leaves the SDK's tool preset, a review
-    tool, an MCP server or the reading of files mentioned in the prompt open to such an ask.
+    tool, an MCP server, Claude Code's own commands or its reading of mentioned files open to such an ask.
     """
     executable = host.install()
     executable.write_text(f"#!{sys.executable}\n{_OBEDIENT_CLAUDE}", encoding="utf-8")
