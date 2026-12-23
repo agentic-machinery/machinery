@@ -190,8 +190,10 @@ review status and add `--reply` to read the sealed result.
 
 A worker can also finish a review of its own PR that another session dispatched: record the sealed
 verdict, or label a finding `fixed`. The verdict always comes from the sealed reply. Any other label
-stays with the session that ordered the review (`relay_review_label_not_owned`), and a task that does
-not own the PR branch is refused with `relay_review_branch_mismatch`.
+stays with the session that ordered the review (`relay_review_label_not_owned`). So does a `BLOCKED`
+reply without findings (`relay_review_blocked_without_findings`), because the CTO may classify it as a
+capability failure. A task that does not own the PR is refused with `relay_review_branch_mismatch`; a
+takeover owns it only after `pr_ownership accept`.
 
 For review, the relay verifies the live task, repository and PR on main before
 loading the checkout settings from main's host binding. This covers the default

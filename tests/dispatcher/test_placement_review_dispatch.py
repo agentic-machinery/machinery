@@ -173,8 +173,7 @@ def test_a_writers_second_pr_is_reviewed_and_recorded_at_its_exact_head(second_p
 @pytest.fixture
 def coordinator_review(second_pr, monkeypatch):
     """A finished, sealed review of the writer's PR that the coordinator's session dispatched."""
-    def write(**changes):
-        reply = b"VERDICT: CHANGES_REQUESTED\n"
+    def write(reply=b"VERDICT: CHANGES_REQUESTED\n", **changes):
         child = {
             "schema_version": 2, "mode": "read-only", "require_review_verdict": True, "status": "done",
             "task_id": "ordered-review", "run_nonce": "e" * 32, "repository": REPO, "pr": second_pr.pr["number"],
@@ -226,6 +225,42 @@ def test_a_review_another_session_ordered_stays_closed_beyond_the_owners_step(
     coordinator_review.pr.update(number=17, headRefName=branch)
     coordinator_review.write(**child)
     assert _serve(capsys, verb, **ORDERED, **fields)[1]["error"] == error
+    assert not coordinator_review.calls
+
+
+@pytest.mark.parametrize("verb", ["review-record", "review-finding"])
+@pytest.mark.parametrize(("field", "owner", "error"), [
+    ("publish_branch", None, "relay_review_branch_mismatch"),
+    ("publish_branch", "incumbent", "relay_review_branch_mismatch"),
+    ("publish_branch", TASK, None),
+    ("worktree_branch", "successor", "relay_review_branch_mismatch"),
+])
+def test_a_recorded_branch_needs_the_ledgers_ownership_for_anothers_review(
+    coordinator_review, second_pr, monkeypatch, capsys, verb, field, owner, error,
+):
+    """Defect class: a takeover acts on the PR before it accepts it, or a predecessor after it handed it over."""
+    path = second_pr.tasks / f"{TASK}.json"
+    record = {**json.loads(path.read_text()), "worktree_branch": "codex/takeover", field: BRANCH}
+    path.write_text(json.dumps(record))
+    coordinator_review.pr.update(number=17, headRefName=BRANCH)
+    coordinator_review.write()
+    handoffs = {pr_ownership.pr_key(REPO, 17): {"successor": owner}} if owner else {}
+    monkeypatch.setattr(pr_ownership, "load", lambda path: {"handoffs": handoffs})
+    fields = {"label": "fixed"} if verb == "review-finding" else {}
+    code, reply = _serve(capsys, verb, **ORDERED, **fields)
+    assert (code, reply) == (0, None) if error is None else reply["error"] == error
+    assert bool(coordinator_review.calls) is (error is None)
+
+
+def test_a_blocked_reply_without_findings_waits_for_the_cto(coordinator_review, capsys):
+    """Defect class: the owner publishes a capability failure as a verdict before the CTO can classify it."""
+    coordinator_review.pr.update(number=17, headRefName=BRANCH)
+    coordinator_review.write(json.dumps({
+        "schema_version": "code-review-findings.v1", "findings": [], "missing_capabilities": ["test-execution"],
+        "overall": {"correctness": "uncertain", "explanation": "Tests could not run.", "confidence": 0.9,
+                    "review_complete": False},
+    }).encode())
+    assert _serve(capsys, "review-record", **ORDERED)[1]["error"] == "relay_review_blocked_without_findings"
     assert not coordinator_review.calls
 
 

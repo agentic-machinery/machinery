@@ -664,6 +664,17 @@ def _refusal(code: str, **details: Any) -> int:
     return EXIT_REFUSED
 
 
+def _ledger_owner(repository: str, number: int) -> str | None:
+    """The task main's ownership ledger names for the PR; empty for a record without one, None without a record."""
+    from lu_machinery.orchestration import pr_ownership
+
+    try:
+        handoff = pr_ownership.load(pr_ownership.state_path())["handoffs"].get(pr_ownership.pr_key(repository, number))
+        return (handoff.get("successor") or "") if handoff else None
+    except (OSError, ValueError, KeyError, TypeError, pr_ownership.OwnershipError):
+        raise Refused("relay_review_pr_unavailable") from None
+
+
 def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: str, branch: str) -> bool:
     """Whether a PR outside the writer's recorded branch is its own: ``<agent>/<task ID>`` plus any suffix.
 
@@ -673,7 +684,6 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
     another author's commits out of this writer's review.
     """
     from lu_machinery.dispatcher import store
-    from lu_machinery.orchestration import pr_ownership
     from lu_machinery.orchestration.fleet_repos import same_repository
     from lu_machinery.review import record_cf_verdict as recorder
 
@@ -689,8 +699,7 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
                 and (other.get("repository") is None or same_repository(other["repository"], repository)))
 
     try:
-        handoff = pr_ownership.load(pr_ownership.state_path())["handoffs"].get(pr_ownership.pr_key(repository, number))
-        if ((handoff and handoff.get("successor") != task)
+        if (_ledger_owner(repository, number) not in (None, task)
                 or store.list_tasks(include_archive=True, strict=True, match_record=rival)):
             return False
         listing: Any = recorder.Request("read-commits", repo=repository, number=number)
@@ -701,7 +710,7 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
             else len(commit["parents"]) > 1
             for commit in commits
         )
-    except (OSError, ValueError, KeyError, TypeError, pr_ownership.OwnershipError, recorder.RecordError):
+    except (OSError, ValueError, KeyError, TypeError, recorder.RecordError):
         raise Refused("relay_review_pr_unavailable") from None
 
 
@@ -837,6 +846,11 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if branch == recorded:
         if record.get("pr") is not None and record["pr"] != number:
             raise Refused("relay_review_pr_mismatch")
+        # Dispatch records a takeover's publish branch before the task accepts the PR, so only its own worktree
+        # branch or the ledger lets it act on a review that another session ordered.
+        if (child is not None and not own and (owner := _ledger_owner(repository, number)) != record["task_id"]
+                and (owner is not None or branch != record.get("worktree_branch"))):
+            raise Refused("relay_review_branch_mismatch")
     elif not own and (verb == "pr-accept" or not _owns_branch(record, repository, number, pr["headRefOid"], branch)):
         raise Refused("relay_review_branch_mismatch")
     # The other labels dispute the reviewer's finding: they stay with the session that ordered the review.
@@ -905,6 +919,14 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
             return int(recorder.main(args))
         if child.get("status") != "done" or not _has_sealed_digest(child):
             raise Refused("relay_review_reply_unsealed")
+        if not own:
+            try:
+                verdict = recorder._review_verdict_and_count(recorder._task(child["task_id"], store.tasks_dir())[1])
+            except recorder.RecordError:
+                raise Refused("relay_review_reply_unavailable") from None
+            # It may be a capability failure, which the CTO can classify only while the reply is unpublished.
+            if verdict == ("BLOCKED", 0):
+                raise Refused("relay_review_blocked_without_findings")
         return int(recorder.main([*args, "--review-mode=cross_family"]))
 
 
