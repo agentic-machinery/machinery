@@ -319,7 +319,7 @@ def test_worklist_rechecks_racing_writer_and_publishes_companions_in_hold(
     assert "owned_path_overlap_refused" in capsys.readouterr().err
     with monkeypatch.context() as real:
         real.setattr(store, "list_tasks", list_records)
-        assert aw._launch_result({"task_id": "early", "dispatched_at": "2000-01-01"}, None) == "refused"
+        assert aw._launch_result({"task_id": "early", "dispatched_at": "2000-01-01"}, None, []) == "refused"
     live.clear()
     holds = []
     monkeypatch.setattr(cli, "_announce", lambda task, nonce: holds.append(store.read(task, nonce)))

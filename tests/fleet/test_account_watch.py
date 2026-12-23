@@ -1111,6 +1111,34 @@ def _state(tmp_path):
     return json.loads((tmp_path / "state/account_watch_state.json").read_text())
 
 
+@pytest.mark.parametrize("hours, expected", [(100, "dispatched"), (20, "covered")])
+def test_one_active_worker_cannot_cover_an_entire_week_of_ordinary_work(tmp_path, hours, expected):
+    """The final-day burn projection must not exclude an ordinary account with room."""
+    now = dt.datetime.now(dt.UTC)
+    aw.enqueue_item(tmp_path / "state", _writer(tmp_path))
+    pools = {"codex:a": _pool_row(now, hours_left=hours, used_pct=65, in_flight=1)}
+    calls = []
+    assert _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)["pools"]["codex:a"]["action"] == expected
+    assert len(calls) == int(expected == "dispatched")
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_legacy_timeout_reconciles_once_without_consuming_a_replacement(tmp_path, replacement):
+    """Pre-upgrade pending readers lack a row fingerprint and must not permanently occupy the pool."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    item = _enqueue(state, *_brief(tmp_path), now=now, expires_at=now + dt.timedelta(days=2))
+    at = now + dt.timedelta(minutes=-1 if replacement else 1)
+    attempt = dict(status="timeout_uncertain", task_id="aw-old", item_id=item["item_id"], issue_ref=item["issue_ref"],
+                   dispatched_at=at.isoformat(), max_duration_s=1200)
+    aw._write_json(state, "account_watch_state.json", {"dispatches": {"agy:gemini": attempt}})
+    _record(["--task-id", "aw-old"], at, prompt_sha256=item["brief_sha256"], repo=item["repo"])
+    for _ in range(2):
+        _cycle(tmp_path, {}, pytest.fail, now)
+        assert _state(tmp_path)["totals"] == {"agy:gemini": 1}
+        assert aw.load_queue(state) == ([item] if replacement else [])
+
+
 def test_weekly_order_comes_before_pool_order_and_two_start_cap(tmp_path):
     """Sorting by reset first used to skip the coordinator's first job. A preview must reserve its choices too."""
     now = dt.datetime.now(dt.UTC)
@@ -1295,6 +1323,10 @@ def test_lost_pre_admission_refusal_does_not_wedge_the_next_tick(tmp_path):
 
 @pytest.mark.parametrize("evidence, expected", [
     ({"provider_pgid": None}, "later"),
+    ({"provider_pgid": None, "status": "cancelled"}, "later"),
+    ({"provider_pgid": None, "status": "crashed"}, "later"),
+    ({"provider_pgid": None, "status": "crashed", "server": "peer"}, None),
+    ({"status": "cancelled"}, None),
     ({}, None),
     ({"provider_pgid": 42}, None),
     ({"provider_pgid": None, "first_output_at": "seen"}, None),
@@ -1313,7 +1345,8 @@ def test_late_supervisor_refusal_needs_positive_proof_before_releasing_scope(tmp
         return _record(cmd, now, status="spawning", provider_started_at=None)
 
     _cycle(tmp_path, pools, spawning, now)
-    _record(calls[0], now, status="failed", pid=11, provider_started_at=None, never_started_reason="headroom", **evidence)
+    refusal = {} if "status" in evidence else {"status": "failed", "never_started_reason": "headroom"}
+    _record(calls[0], now, pid=11, provider_started_at=None, **refusal, **evidence)
     report = _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
     assert [row["item_id"] for row in report["dispatches"]] == ([expected] if expected else [])
     assert aw.load_queue(state) == ([first] if expected else [first, later])

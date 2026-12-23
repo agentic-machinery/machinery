@@ -62,7 +62,12 @@ dispatcher record by task ID and run nonce when known. Only a provider start cou
 `dispatched` receipt includes the server, measured load per CPU and its limit. A pending queue
 removal is replayed against the exact entry without counting it again. A proven refusal releases
 the reservation and keeps the entry. If evidence is missing, reconcile the exact task with the
-coordinator before resubmitting any work. Removing a queued job does not cancel a running task.
+coordinator before resubmitting any work. Use
+`"$LU_PYTHON" -I -m lu_machinery.dispatch wait TASK --run-nonce NONCE --timeout 30`
+when the receipt has a nonce. The next tick reconciles recovered records, including older readers.
+A local cancellation with an explicit no-child record can release a hold. A missing record,
+elapsed time or a peer's lack of a local process cannot prove that a provider never started.
+Removing a queued job does not cancel a running task or release an uncertain reservation.
 
 ## Limits
 
@@ -70,7 +75,8 @@ coordinator before resubmitting any work. Removing a queued job does not cancel 
 - At most two confirmed or uncertain starts per tick. The watch budgets five minutes, allowing
   two minutes per dispatch attempt. The packaged unit allows eight minutes including collection.
 - Ordinary jobs must fit above the protected balance. In the last 24h before a reset, jobs must
-  leave more than 5% of the window after projected burn.
+  leave more than 5% of the window after projected burn. Only in that final day does the watch
+  skip an account whose current workers could use all its spendable balance before reset.
   In the last 2h only a job of at most 20 minutes may start, while more than 3% would be left. Nothing starts in
   the last 20 minutes. A job is passed over unless its own estimated use (1.5 points per hour, Codex 2) leaves
   more than that 5% or 3%. A reserve larger than 1% raises both limits by the difference.

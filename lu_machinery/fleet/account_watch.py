@@ -601,18 +601,25 @@ def _unspawned(record: dict) -> bool:
     )
 
     if any(record.get(field) is not None for field in (
-        "provider_started_at", "provider_exited_at", "first_output_at", "last_output_at", "usage",
+        "provider_started_at", "provider_exited_at", "first_output_at", "last_output_at",
     )):
+        return False
+    no_child = "provider_pgid" in record and record["provider_pgid"] is None
+    # A peer never has a local provider group, even after remote launch.
+    if (no_child and record.get("server") == "main" and record.get("status") in ("cancelled", "timeout", "crashed")
+            and record.get("usage") in (None, {"claude_usage_unknown_reason": "interrupted_before_usage_collection"})):
+        return True
+    if record.get("usage") is not None:
         return False
     # A supervisor can refuse before Popen. The worker explicitly records a null
     # provider group in that case. Its absence on an ambiguous launch proves nothing.
     return (is_unspawned_terminal_record(record) or classify_never_started_refusal(record)[0]
             or (record.get("status") in ("failed", "rate_limited")
                 and record.get("never_started_reason") in tuple(StartRefusal)
-                and "provider_pgid" in record and record["provider_pgid"] is None))
+                and no_child))
 
 
-def _launch_result(attempt: dict, reply: tuple[int, str] | None) -> str:
+def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dict]) -> str:
     """Only the dispatcher can prove launch or refusal. A CLI exit or a missing file cannot."""
     task = attempt["task_id"]
     code, output = reply or (None, "")
@@ -645,6 +652,18 @@ def _launch_result(attempt: dict, reply: tuple[int, str] | None) -> str:
     started = _moment(record.get("provider_started_at"))
     if started is None:
         return "pending"
+    if "entry_key" not in attempt:
+        # Older receipts cover readers only. Never remove a replacement queued
+        # under the same ID after this attempt or with a different brief.
+        attempted = _moment(attempt["dispatched_at"])
+        attempt.update(entry_key=None, owner_coordinator="claude-cto")
+        for row in queue:
+            created = _moment(row.get("created_at"))
+            if (created and attempted and created <= attempted and row.get("mode", "read-only") == "read-only"
+                    and row.get("item_id") == attempt["item_id"] and row.get("issue_ref") == attempt["issue_ref"]
+                    and row.get("repo") == record.get("repo") and row.get("brief_sha256") == record.get("prompt_sha256")):
+                attempt.update(entry_key=_entry_key(row), owner_coordinator=row["owner_coordinator"])
+                break
     server = record.get("server")
     proof = record.get("admission" if server == "main" else "placement")
     proof = proof if isinstance(proof, dict) else {}
@@ -657,7 +676,7 @@ def _settle(state_dir: Path, state: dict, pool: str, queue: list[dict], reply: t
     """Commit the count and a removal intent together, then replay removal by exact queue row."""
     attempt = state["dispatches"][pool]
     if attempt["status"] != "dispatched":
-        result = _launch_result(attempt, reply)
+        result = _launch_result(attempt, reply, queue)
         if result == "refused":
             del state["dispatches"][pool]
         elif result == "dispatched":
@@ -740,7 +759,7 @@ def tick(
         holds = []
         refused = set()
         for pool, prior in list(state.setdefault("dispatches", {}).items()):
-            if not dry_run and "entry_key" in prior:
+            if not dry_run:
                 pending = prior["status"] != "dispatched"
                 result = _settle(resolved_state, state, pool, queue)
                 if result == "refused":
@@ -852,7 +871,7 @@ def tick(
                     skip = ("blocked_guard", "session_near_cap")
                 elif fc["in_flight"] is None or fc["in_flight"] < 0:
                     skip = ("blocked_guard", "in_flight_unknown")
-                elif fc["in_flight"] > 0 and fc["in_flight"] * per_worker * hours >= spendable:
+                elif fc["final_day"] and fc["in_flight"] * per_worker * hours >= spendable:
                     skip = ("covered", "covered_by_in_flight")
                 elif prior in holds:
                     skip = ("already_dispatched", "one_worker_per_pool")
