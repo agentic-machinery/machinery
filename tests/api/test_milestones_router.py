@@ -1642,10 +1642,12 @@ def test_goal_status_counts_issues_only_from_the_reads_already_made(goal_fleet) 
     for reading in readings:
         assert reading["state"] == "ok" and reading["reason"] is None
         assert reading["observed_at"] and reading["expires_at"] and reading["source"]
-    # Two milestone lists, one open-issue list, two history lists, one GraphQL call: the same reads as before.
-    assert len(goal_fleet.rest_paths) == 5 and len(goal_fleet.queries) == 1
+    # Two milestone lists, one open-issue list, two history lists, and the fleet's own two GraphQL calls (the
+    # repositories, then the merge states). The status adds none: its totals travel in the first.
+    assert len(goal_fleet.rest_paths) == 5
+    assert ["milestoneIssues" in query for query in goal_fleet.queries] == [True, False]
     goal_fleet.payload()
-    assert len(goal_fleet.rest_paths) == 5 and len(goal_fleet.queries) == 1
+    assert len(goal_fleet.rest_paths) == 5 and len(goal_fleet.queries) == 2
 
 
 @pytest.mark.parametrize(("descriptions", "complete", "state", "reason"), [
