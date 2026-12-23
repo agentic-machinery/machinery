@@ -88,7 +88,7 @@ def release_monitor_app(monkeypatch):
     """
     from lu_machinery.api import product_contribution
 
-    for name in ("_atlas", "_product"):
+    for name in ("_atlas", "_fleet_batches", "_product"):
         monkeypatch.setattr(product_contribution, name, getattr(product_contribution, name))
     yield
     _forget(Path("."))

@@ -55,6 +55,7 @@ from urllib.parse import quote, quote_plus, urlencode, urlsplit
 
 from lu_machinery import state_paths
 from lu_machinery.common import github_usage, json_depth
+from lu_machinery.common.pr_hold import on_hold
 from lu_machinery.common.repo_root import configured_host_state_root, machinery_path, state_root
 
 # Deepest JSON this module reads (json_depth): request and response bodies.
@@ -5089,7 +5090,7 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
                 "--repo": [repo],
                 "--state": ["open"],
                 "--limit": ["1000"],
-                "--json": ["id,number,title,isDraft,headRefOid,baseRefName,mergeStateStatus,labels"],
+                "--json": ["id,number,title,isDraft,headRefOid,baseRefName,labels"],
             },
             [],
             timeout=timeout,
@@ -5099,6 +5100,23 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
         if ordinary.error:
             return _result_process(["github", operation], ordinary, {}, kwargs)
         rows = ordinary.value
+        for row in rows:
+            # The merge state costs one read per pull request; no draft or held one can merge (#3379).
+            if row["isDraft"] is True or on_hold(row) is True:
+                continue
+            detail = _read_command(
+                client,
+                "pr",
+                "view",
+                {"--repo": [repo], "--json": [",".join((*row, "mergeStateStatus"))]},
+                [str(row["number"])],
+                timeout=timeout,
+                fresh=True,
+            )
+            if detail.error:
+                return _result_process(["github", operation], detail, {}, kwargs)
+            observations.append(detail)
+            row.update(detail.value)
         selections = "__typename " + " ".join(
             f"p{r['number']}:pullRequest(number:{r['number']}){{isInMergeQueue autoMergeRequest{{enabledAt}}}}"
             for r in rows

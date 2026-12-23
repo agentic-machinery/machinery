@@ -30,7 +30,7 @@ def _set_grok_review(monkeypatch: pytest.MonkeyPatch, *, on: bool) -> None:
     """Set the catalog's one Grok review switch (``review_scheduler.endpoints.grok.formal_review_eligible``).
 
     Review candidates are built at import, so the switch is set in the grok candidate and in every ladder that
-    holds it.
+    holds it. The catalog keeps the closed seat off every ladder; ``on`` puts it back last in each first rung.
     """
     from dataclasses import replace
 
@@ -39,6 +39,11 @@ def _set_grok_review(monkeypatch: pytest.MonkeyPatch, *, on: bool) -> None:
     reason = "" if on else "native Grok formal review is switched off"
     _replace_review_candidate(monkeypatch, replace(reviewer_resolver.REVIEW_CANDIDATES["grok-4.7-native"],
                                                    formal_review_eligible=on, formal_review_exclusion_reason=reason))
+    if on:
+        seat = reviewer_resolver.REVIEW_CANDIDATES["grok-4.7-native"]
+        for risk, (first, *rest) in list(reviewer_resolver.REVIEW_LADDERS.items()):
+            if seat not in first:
+                monkeypatch.setitem(reviewer_resolver.REVIEW_LADDERS, risk, ((*first, seat), *rest))
 
 
 def _replace_review_candidate(monkeypatch: pytest.MonkeyPatch, seat) -> None:

@@ -45,7 +45,7 @@ def _client(configured_roots, monkeypatch):
     tests see what they would have seen without this one.
     """
     global app, client
-    for name in ("_atlas", "_product"):
+    for name in ("_atlas", "_fleet_batches", "_product"):
         monkeypatch.setattr(product_contribution, name, getattr(product_contribution, name))
     app = api_main.create_app(production_context(), product=product_contribution.EMPTY)
     client = TestClient(app, raise_server_exceptions=False)

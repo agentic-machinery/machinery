@@ -131,7 +131,6 @@ class ProductContribution:
     orient_sections: Callable[[], Mapping[str, OrientSection]] = field(default=lambda: MappingProxyType({}))
     health: Callable[[MonitorContext], Mapping[str, Any]] | None = None
     atlas: AtlasProvider | None = None
-    # Accepted and not read: installed products still pass it (#3334).
     fleet_batches: FleetBatches | None = None
 
 
@@ -325,13 +324,15 @@ def kernel_lookup(path: Path) -> tuple[int, Path] | None:
 
 
 _atlas: AtlasProvider | None = None
+_fleet_batches: FleetBatches | None = None
 _product: ProductContribution = EMPTY
 
 
 def install_providers(product: ProductContribution) -> None:
     """Record the process-wide providers of ``product`` for collectors outside a request."""
-    global _atlas, _product
+    global _atlas, _fleet_batches, _product
     _atlas = product.atlas
+    _fleet_batches = product.fleet_batches
     _product = product
 
 
@@ -382,3 +383,8 @@ def atlas_provider() -> AtlasProvider | None:
     if _atlas is not None:
         return _atlas
     return _registry_only_atlas()
+
+
+def fleet_batches() -> FleetBatches | None:
+    """The installed fleet batch projection, or ``None`` when no product supplies one."""
+    return _fleet_batches

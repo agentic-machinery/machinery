@@ -207,7 +207,8 @@ become a second coordination plane.
 
 `--task-card '#N'` (also `owner/repo#N` or a staged card file) reads the card's
 `## Dependencies` section, where each line is `#N` or `owner/repo#N` alone, or
-`none`. Before anything is created, it refuses the dispatch while a listed issue
+`none`. `publish issue-create` writes the section with `None.` when a body names no
+dependency. Before anything is created, it refuses the dispatch while a listed issue
 or PR is open, its state cannot be read, or a line is anything else;
 `--allow-open-dependency '#N'` (or the exact line) admits that one entry, and the
 task record's `task_card` field names it. Every write dispatch with owned paths

@@ -178,7 +178,9 @@ How to read the answers:
   pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.
   `ci.result` events come from the merge-queue keeper (`lu_machinery/orchestration/merge_queue_keeper.py`, both
   `--report` and `--apply`), one event per completed CI Gate run attempt of an open PR head, except a run whose
-  readable `pull_requests[]` excludes that PR (including an empty list), which it skips. PR association is `exact`
+  readable `pull_requests[]` excludes that PR (including an empty list), which it skips. In a repository with a merge
+  queue the keeper does not read a draft or a PR on hold that is neither queued nor armed, so a head that was replaced
+  before the PR left that state has no event. PR association is `exact`
   only when the list names that PR alone and the run's head matches the PR's. With a matching head, a list naming
   that PR with others, or an unreadable list, gives `by_head_sha`: `ci_binding` is `ambiguous` and the conclusion
   is `unknown` (a cancelled run stays `cancelled`). Ownership remains unknown unless the task attributed to the

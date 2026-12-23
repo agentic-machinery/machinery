@@ -123,7 +123,7 @@ def isolated_monitor_state(monkeypatch):
     from lu_machinery.api import monitor_context, product_contribution
 
     with monkeypatch.context() as patch:
-        for name in ("_atlas", "_product"):
+        for name in ("_atlas", "_fleet_batches", "_product"):
             patch.setattr(product_contribution, name, getattr(product_contribution, name))
         try:
             yield

@@ -1505,6 +1505,80 @@ def _refuse_unreadable_criteria(body, *, creating=False):
             )
 
 
+# A dependency stated outside the section dispatch reads: a label or heading of its own, or the wording with a reference
+# after it in its sentence, wrapped or not ("... are pinned. See #12" is none), or for a relation on the same line.
+_LOOSE_DEPENDENCY = re.compile(
+    r"""^(?:\[[xX]\]|[^A-Za-z\n])*(?:dependenc(?:y|ies)|depends[ ]on|blocked[ ]by)\b[*_ \t]*(?::|<!--|\r?$)
+    | (?:\b(?:dependenc(?:y|ies)|depends?[ ]on|blocked[ ]by)\b
+          (?:(?![.!?][*_]*\s+(?-i:[A-Z]))(?:[^\n]|\n(?![ \t]*(?:[\r\n*+>-]|\d+[.)])))){0,2000}?
+        | \b(?:depends?[ ]on|blocked[ ]by)\b(?:[^\n]{0,2000}?|[*_ \t]*\r?\n[^\n]{0,200}?)
+      )(?:\#|/issues/|/pull/)[0-9]""", re.I | re.M | re.X)
+
+
+def _card_text(text):
+    """The card's blocks as they read, without HTML comments, then those comments. It is built from the parser's
+    tokens alone, so ``<!--`` in code, a link or prose is never taken for a comment."""
+    from markdown_it import MarkdownIt
+
+    from lu_machinery.review.verdict_parser import _commonmark_lines
+
+    comment = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)  # left open, it runs to the end of its HTML block
+    blocks, comments, end, item, href = [], [], 0, "", ""
+    for block in MarkdownIt("commonmark").parse("\n".join(_commonmark_lines(text))):
+        if block.type in {"list_item_open", "heading_open"}:
+            item = "- " if block.type == "list_item_open" else "# "
+        if block.type not in {"inline", "html_block", "code_block", "fence"}:
+            continue
+        shown = []
+        for part in block.children or [block]:
+            piece = part.content or part.markup
+            if part.type in {"softbreak", "hardbreak"}:
+                piece = "\n"
+            elif part.type == "code_inline":
+                piece = f"`{piece}`"
+            elif part.type.startswith("html"):
+                comments += comment.findall(piece)
+                piece = comment.sub("\0", piece)  # the parser leaves no other NUL
+            elif part.type == "image":
+                piece = f"![{piece}]({part.attrs['src']})"
+            elif part.type == "link_open":
+                piece, href = "[", part.attrs["href"]
+            elif part.type == "link_close":
+                piece = f"]({href})"
+            shown.append(piece)
+        start, stop = block.map
+        # A line that holds only comments separates nothing, inside a block or between two.
+        line = re.sub(r"(?m)^[ \t]*+\0[\0 \t]*+(?:\n|\Z)", "", "".join(shown)).replace("\0", "").strip("\n")
+        if line:
+            blocks += ["\n" if start == end else "\n\n", item, line]
+            item = ""
+        if line or start == end:
+            end = stop
+    return re.sub(r"[ \t]+", " ", "\n\n".join(["".join(blocks), *comments]))
+
+
+def _with_dependencies(body):
+    """The issue body with the ``## Dependencies`` section every dispatch reads, ``None.`` unless it names some."""
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.review.verdict_parser import _without_code_fences
+
+    card = checks.with_dependencies(body)
+    if card == body:
+        return body
+    if checks.card_dependencies(card) is None:
+        raise gate.PublishBlocked("DEPENDENCIES_REFUSED: the body ends inside an open code fence or HTML block, so an "
+                                  "added `## Dependencies` section would not show. Close it. Nothing was created.")
+    # ``None.`` is about to be written: the empty section's own heading is the one label that states nothing.
+    section = checks._dependencies_section(body)
+    outside = body if section is None else body[:section[0]].rstrip().rpartition("\n")[0] + "\n\n" + body[section[1]:]
+    if loose := _LOOSE_DEPENDENCY.search(_card_text(_without_code_fences(outside, keep_unclosed=False))):
+        raise gate.PublishBlocked(
+            f"DEPENDENCIES_REFUSED: move {loose[0].strip()[:80]!r} into a `## Dependencies` section, one `#N` or "
+            "`owner/repo#N` per line, or write `None.` there if the work can start now. Nothing was created."
+        )
+    return card
+
+
 def _require_checked_issue(read_runner, dest, number, cwd, environment, *, injected):
     host, gh_repo = dest.split("/", 1)
     issue, _ = _fetch_issue_document(
@@ -6748,6 +6822,8 @@ def publish(
                     raise gate.PublishBlocked("OPSEC: publisher text is not UTF-8.") from None
         if verb in {"issue-create", "issue-edit"} and "body" in fields:
             _refuse_unreadable_criteria(fields["body"], creating=verb == "issue-create")
+        if verb == "issue-create" and "body" in fields:
+            fields["body"] = _with_dependencies(fields["body"])
         _refuse_verdict_markers(verb, fields)
         thread_active_repo = None
         thread_actor = None
@@ -7508,6 +7584,7 @@ def _parse_args(argv):
                 "Link ordinary issues with --parent (rolling over to the newest open overflow epic of the same "
                 "stream if the parent is at GitHub's sub-issue cap) or infer an unambiguous registered stream. "
                 "A body with an Outcome section requires stable acceptance criteria. "
+                "A body without dependencies gets a '## Dependencies' section that says 'None.'. "
                 "Use --epic to create an approved stream root."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter

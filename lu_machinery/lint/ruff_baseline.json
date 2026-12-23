@@ -9442,13 +9442,6 @@
       "occurrence": 0
     },
     {
-      "path": "lu_machinery/review/round_extension.py",
-      "code": "LU001",
-      "scope": "read_extension",
-      "line_fingerprint": "254eae7637568a53c13e28a5d4057b3585db9e9cfc74e86ee529465107fbfe6c",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/review/second_seat.py",
       "code": "LU001",
       "scope": "compare_findings",

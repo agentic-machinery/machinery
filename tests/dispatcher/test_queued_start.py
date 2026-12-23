@@ -53,6 +53,13 @@ def test_a_start_refused_at_the_write_limit_starts_by_itself_when_a_slot_frees(h
     wait_until(lambda: not list((host.tasks / "admission-queue").glob("*.json")))
 
 
+def test_a_start_pinned_to_an_account_joins_only_a_start_with_that_pin(host):
+    """Defect class (F5 of #3346): dispatch drops the pin on its way to the queue, so a pinned start gets another run's id."""
+    unpinned, pinned, alias = (_submit(host, *flags).stdout.split()
+                               for flags in ((), ("--codex-account", "sub"), ("--codex-account", "a-sub")))
+    assert unpinned != pinned == alias
+
+
 def test_a_cancelled_queued_start_never_runs_and_its_waiting_process_ends(host):
     """Defect class: cancel cannot stop a queued job, or leaves its process polling for ever."""
     task_id, nonce = _submit(host).stdout.split()
