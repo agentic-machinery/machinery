@@ -357,11 +357,6 @@ ALLOWLIST: tuple[tuple[str, str, str], ...] = (
         "0edeb3ce1bd445cd16d89434ba41aedc818f7cb3170c1d14445d68bdfad6d597:1 49c6d40642d698c2220cc73d6de4541e02573cf01ee6d3fd1757e764e83b0809:1 6cfe1bfb2382413cd9e03c81a7fec3bb3c18f74b450eb004f7fc505dc47c890e:1 a2c31804b5481240afd8190574e473eb1219e2218060d2effc6bf9e6331c1e84:1 ce79491850f4dd9f295c47e4e40baab9d9a83d78a3325e1b366fc0e4e2e1f4da:1",
     ),
     (
-        _mp("bakeoff/score_b1_writer_output.py"),
-        "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
-        "7e4dae9e05d91e209210e7d12286a64aa57328d5f6bd745818f2ad381923f982:1",
-    ),
-    (
         "scripts/batch/batch_fix_review.py",
         "Existing literal or temp producer exposed by expanded lint; migration tracked in #9702.",
         "902cde533da07c17bb24fb75bc65f39b83f2ae06d657c3c41e6e32eb3153bfd0:2",

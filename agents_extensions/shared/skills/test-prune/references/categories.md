@@ -1,8 +1,7 @@
 # Categories
 
 Each category names a test smell with a known cost and no matching bug-catching power. The
-evidence each needs is in [evidence](evidence.md#decision-rules); the sources in
-[research](research.md#test-smells).
+evidence each needs is in [evidence](evidence.md#decision-rules).
 
 | Slug | What it looks like | Why it carries little signal |
 | --- | --- | --- |
@@ -20,8 +19,7 @@ evidence each needs is in [evidence](evidence.md#decision-rules); the sources in
 
 Review rule: a new or changed test in any of these categories is a review finding the author
 fixes or drops ([review policy §3, rule 6](../../review-loop/references/policy.md#3-findings)).
-PR review judges from the diff and the checkout; the evidence in
-[evidence](evidence.md#decision-rules) governs deleting existing tests.
+The evidence rules govern only the deletion of existing tests.
 
 ## Protected
 

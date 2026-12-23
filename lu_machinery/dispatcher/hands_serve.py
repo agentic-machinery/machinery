@@ -47,13 +47,11 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
-from lu_machinery import host_context
-from lu_machinery.common import json_depth, test_slots
-from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
-from lu_machinery.dispatcher import admission, placement, site_deps
-from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
-from lu_machinery.ops import verify_run
-from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
+# Main checks every placed worker every few seconds, each time in a new process here. Only what ``check`` needs is
+# imported at the top; a verb that needs more of the package imports it itself (#3233).
+from lu_machinery.common import json_depth
+from lu_machinery.dispatcher import placement_base
+from lu_machinery.dispatcher.placement_base import input_manifest_digest as inputs_digest
 
 PROTOCOL = 1
 REQUEST_MAX_BYTES = 4096
@@ -83,6 +81,8 @@ _RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
 
 def sources_available() -> bool:
     """Cheap hello hint only. The bound Ukrainian launch must also negotiate the actual protocol."""
+    from lu_machinery.ops import verify_run
+
     status, _, elapsed, _ = verify_run._exchange(
         verify_run.DEFAULT_SOURCES + "/health", method="GET", timeout=2.0, guarded=True,
     )
@@ -132,6 +132,8 @@ def runnable_accounts() -> list[str]:
 
 def memory_pressure(proc_root: Path = Path("/proc")) -> dict[str, float | int | None]:
     """Read peer ``/proc/pressure/memory`` for ``hello``; any failure reports unknown (``None``) fields (#2960)."""
+    from lu_machinery.orchestration import dispatch_admission
+
     sample = dispatch_admission.read_memory_pressure(proc_root)
     if (
         sample.error is not None
@@ -195,9 +197,9 @@ class ServeSettings:
     tombstone_retention_s: float = 7 * 24 * 3600.0
 
     def __post_init__(self) -> None:
-        if not placement._ID.fullmatch(self.server) or self.server == placement.MAIN:
+        if not placement_base._ID.fullmatch(self.server) or self.server == placement_base.MAIN:
             raise ValueError("server must be a server name other than main")
-        if not placement._SHA256.fullmatch(self.wheel_sha256):
+        if not placement_base._SHA256.fullmatch(self.wheel_sha256):
             raise ValueError("wheel_sha256 must be 64 lowercase hex digits")
         for name in ("state_root", "cgroup_root"):
             if not isinstance(getattr(self, name), Path) or not getattr(self, name).is_absolute():
@@ -290,7 +292,7 @@ def _is_bool(value: object) -> bool:
 
 
 def _is_mode(value: object) -> bool:
-    return isinstance(value, str) and value in placement.PLACED_MODES
+    return isinstance(value, str) and value in placement_base.PLACED_MODES
 
 
 def _is_launch(value: object) -> bool:
@@ -311,9 +313,9 @@ def _matches(pattern: re.Pattern[str]) -> Callable[[object], bool]:
 
 
 _FIELD: dict[str, Callable[[object], bool]] = {
-    "h": _matches(_H), "task_id": _matches(placement._ID), "nonce": _matches(placement._NONCE),
-    "name": _matches(placement._BLOB), "sha256": _matches(placement._SHA256),
-    "launch_digest": _matches(placement._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
+    "h": _matches(_H), "task_id": _matches(placement_base._ID), "nonce": _matches(placement_base._NONCE),
+    "name": _matches(placement_base._BLOB), "sha256": _matches(placement_base._SHA256),
+    "launch_digest": _matches(placement_base._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
     "origin_url": _matches(_URL), "head": _matches(_COMMIT),
     "mode": _is_mode,
@@ -390,7 +392,7 @@ class Host:
         """The run's launch numbers, their names synced first (an interrupted start may have left one unsynced)."""
         names = _names(self.run_dir(h) / "launches")
         if names:
-            placement._fsync_dir(self.run_dir(h) / "launches")
+            placement_base._fsync_dir(self.run_dir(h) / "launches")
         return sorted(int(name) for name in names if name.isdigit() and str(int(name)) == name)
 
     @contextmanager
@@ -479,7 +481,7 @@ class Host:
         return (self.settings.cgroup_root / path.lstrip("/")).exists()
 
     def _launch_busy(self, h: str, n: int) -> bool:
-        return self.unit_active(placement.unit_name(h, n)) or self.cgroup_present(h, n)
+        return self.unit_active(placement_base.unit_name(h, n)) or self.cgroup_present(h, n)
 
     # -- verbs
 
@@ -514,10 +516,12 @@ class Host:
 
         A request of its own, because an older main refuses a ``hello`` with a field it does not know.
         """
+        from lu_machinery.common import test_slots
+
         report = test_slots.status()
         if report["error"] is not None:
             raise Refusal("test_slots_unavailable")
-        return {name: report[name] for name in placement.SLOT_COUNTS}
+        return {name: report[name] for name in placement_base.SLOT_COUNTS}
 
     def _memory_current(self, cgroup: str) -> int | None:
         """``memory.current`` of a cgroup, or ``None`` when the cgroup does not exist."""
@@ -557,7 +561,7 @@ class Host:
         return reply
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> dict[str, Any]:
-        if placement.run_hash(task_id, nonce) != h:
+        if placement_base.run_hash(task_id, nonce) != h:
             raise Refusal("identity_mismatch")
         primary = self.settings.repositories.get(spec["origin_url"])
         if primary is None:
@@ -572,12 +576,12 @@ class Host:
             if run.is_dir():
                 if _read_doc(run / "run.json") != identity:
                     raise Refusal("identity_mismatch")
-                placement._fsync_dir(run.parent)  # an interrupted prepare may have renamed it and not synced
+                placement_base._fsync_dir(run.parent)  # an interrupted prepare may have renamed it and not synced
             else:
                 # The run appears in runs/ only with its identity already durable: built in staging, then renamed.
                 self._purge_staging()
                 staged = self.root / "staging" / h
-                placement._write_json(staged / "run.json", identity, root=self.root, exclusive=True)
+                placement_base._write_json(staged / "run.json", identity, root=self.root, exclusive=True)
                 self._move_durable(staged, run)
             checkout = run / "checkout"
             if not checkout.exists():
@@ -590,17 +594,17 @@ class Host:
                 if missing:
                     # The objects can survive an interrupted transfer or outcome write. A retry must
                     # retain evidence of that attempt even when it finds both commits locally.
-                    placement._write_json(fetch_record, {"commits": missing, "result": "pending"}, root=self.root)
+                    placement_base._write_json(fetch_record, {"commits": missing, "result": "pending"}, root=self.root)
                     result = _fetch_commits(primary, spec["origin_url"], missing, timeout)
                     if result == "fetched" and not all(_has_commit(primary, commit, timeout) for commit in missing):
                         result = "commit_fetch_failed"
-                    placement._write_json(fetch_record, {"commits": missing, "result": result}, root=self.root)
+                    placement_base._write_json(fetch_record, {"commits": missing, "result": result}, root=self.root)
                     if result == "git_timeout":
                         raise NoAnswer(result)
                     if result != "fetched":
                         raise Refusal(result)
                 elif (attempt := _read_doc(fetch_record)) is not None and attempt.get("result") == "pending":
-                    placement._write_json(fetch_record, {**attempt, "result": "interrupted"}, root=self.root)
+                    placement_base._write_json(fetch_record, {**attempt, "result": "interrupted"}, root=self.root)
                 # A released run's checkout left runs/ but git still lists it and holds its branch until a prune:
                 # forget every checkout whose directory is gone, so only a live checkout can refuse this one.
                 _git(primary, "worktree", "prune", timeout=timeout)
@@ -626,13 +630,13 @@ class Host:
                 reserved = sum(doc["total"] for doc in self._input_metas(h).values())
                 if reserved + total > self.settings.put_quota_bytes:
                     raise Refusal("quota")
-                placement._write_json(meta_path, {"sha256": sha256, "total": total}, root=self.root, exclusive=True)
+                placement_base._write_json(meta_path, {"sha256": sha256, "total": total}, root=self.root, exclusive=True)
             elif meta != {"sha256": sha256, "total": total}:
                 raise Refusal("digest")
             else:
-                placement._fsync_dir(meta_path.parent)
+                placement_base._fsync_dir(meta_path.parent)
             if final.exists():
-                placement._fsync_dir(final.parent)
+                placement_base._fsync_dir(final.parent)
                 return {"committed": total}
             committed = _synced_length(part)
             if committed < total or not part.exists():
@@ -641,7 +645,7 @@ class Host:
                 if committed + len(chunk) > total:
                     self._drop_input(meta_path, part)
                     raise Refusal("digest")
-                placement._mkdir_durable(part.parent, self.root)
+                placement_base._mkdir_durable(part.parent, self.root)
                 with open(part, "ab", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as stream:
                     stream.write(chunk)
                     stream.flush()
@@ -652,14 +656,14 @@ class Host:
                 if _file_sha256(part) != sha256:
                     self._drop_input(meta_path, part)
                     raise Refusal("digest")
-                placement._mkdir_durable(final.parent, self.root)
+                placement_base._mkdir_durable(final.parent, self.root)
                 os.replace(part, final)
-                placement._fsync_dir(final.parent)
+                placement_base._fsync_dir(final.parent)
             return {"committed": committed}
 
     def _drop_input(self, meta_path: Path, part: Path) -> None:
-        placement._unlink_durable(part)
-        placement._unlink_durable(meta_path)
+        placement_base._unlink_durable(part)
+        placement_base._unlink_durable(meta_path)
 
     def _input_metas(self, h: str) -> dict[str, dict[str, Any]]:
         directory = self.run_dir(h) / "inputs" / "meta"
@@ -677,6 +681,8 @@ class Host:
 
     def _spec_mode(self, run: Path) -> str:
         """Read the uploaded launch spec's dispatch mode for memory capping, defaulting conservatively to read-only."""
+        from lu_machinery.dispatcher import admission
+
         spec_path = run / "inputs" / "data" / "spec"
         try:
             fd = _open_regular(spec_path.parent, spec_path.name)
@@ -703,6 +709,8 @@ class Host:
 
     def start(self, h: str, n: int, digest: str) -> dict[str, Any]:
         """Register and start launch ``n`` as one step under the host lock; a stop or release waits for it."""
+        from lu_machinery.dispatcher import admission
+
         with self.locked():
             run = self._open_run(h)
             launch = self.launch_dir(h, n)
@@ -712,7 +720,7 @@ class Host:
                 memory_limits = admission.worker_scope_memory_limits(self._spec_mode(run))
             except (OSError, ValueError):
                 raise Refusal("worker_memory_cap_unverified") from None
-            placement._write_json(
+            placement_base._write_json(
                 launch / "launch.json",
                 {
                     "launch_digest": digest,
@@ -722,7 +730,7 @@ class Host:
                 root=self.root,
                 exclusive=True,
             )
-            placement._mkdir_durable(launch / "out", self.root)
+            placement_base._mkdir_durable(launch / "out", self.root)
             python, settings = sys.executable, str(self.settings_path)
             if not SAFE_PATH.fullmatch(python):
                 raise Refusal("interpreter_path_unsafe")
@@ -731,7 +739,7 @@ class Host:
                 return f"{python} -I -m {_UNIT_SELF} --settings {settings} {verb} {h} {n}"
 
             done = self._systemd(
-                "systemd-run", "--collect", "--quiet", f"--unit={placement.unit_name(h, n)}",
+                "systemd-run", "--collect", "--quiet", f"--unit={placement_base.unit_name(h, n)}",
                 f"--working-directory={run}", f"--property=TimeoutStopSec={self.settings.stop_timeout_s}",
                 *memory_limits.systemd_properties(),
                 f"--property=ExecStartPre={command('gate')}", f"--property=ExecStopPost={command('seal')}",
@@ -752,7 +760,7 @@ class Host:
             launches = {}
             for n in self.launches(h):
                 # Active first, then the cgroup, then the seal: each later read can only find the launch quieter.
-                active = self.unit_active(placement.unit_name(h, n))
+                active = self.unit_active(placement_base.unit_name(h, n))
                 cgroup = self.cgroup_present(h, n)
                 record = self.launch_dir(h, n) / "gate.json"
                 gate = _read_doc(record) if _synced(record) else None
@@ -769,9 +777,9 @@ class Host:
             if self._tombstoned(h) or not run.is_dir():
                 return {}
             if not linger:
-                placement._write_json(run / "fence", {"fenced": True}, root=self.root)
+                placement_base._write_json(run / "fence", {"fenced": True}, root=self.root)
             for n in self.launches(h):
-                unit = placement.unit_name(h, n)
+                unit = placement_base.unit_name(h, n)
                 stopped = not self.unit_active(unit) or self._systemd("systemctl", "stop", unit).returncode == 0
                 if not stopped and self.unit_active(unit):
                     # A failed stop that leaves the unit active proves nothing about why (the user manager may have
@@ -821,7 +829,7 @@ class Host:
                 for n in self.launches(h):
                     if self._launch_busy(h, n):
                         raise Refusal("not_collected")
-            placement._write_json(self.tombstone(h), {"released": True}, root=self.root)
+            placement_base._write_json(self.tombstone(h), {"released": True}, root=self.root)
             trash = self.root / "trash" / h
             _remove_durable(trash)  # this run's own leftover from an interrupted release: the rename target is free
             if run.is_dir():
@@ -829,15 +837,15 @@ class Host:
                 _remove_durable(trash)
             for area in (run.parent, trash.parent):
                 if area.is_dir():
-                    placement._fsync_dir(area)  # an interrupted release may have moved or deleted it, not synced
+                    placement_base._fsync_dir(area)  # an interrupted release may have moved or deleted it, not synced
             return {}
 
     def _move_durable(self, source: Path, target: Path) -> None:
         """Rename a whole run directory between areas of the state root, both directories synced after."""
-        placement._mkdir_durable(target.parent, self.root)
+        placement_base._mkdir_durable(target.parent, self.root)
         os.rename(source, target)
-        placement._fsync_dir(target.parent)
-        placement._fsync_dir(source.parent)
+        placement_base._fsync_dir(target.parent)
+        placement_base._fsync_dir(source.parent)
 
     def _purge_staging(self) -> None:
         """Delete every entry in ``staging``: under the host lock nothing else uses it, so each entry is what an
@@ -866,7 +874,7 @@ class Host:
             self._expire_tombstones()
             names = _names(self.root / "runs")
             if names:
-                placement._fsync_dir(self.root / "runs")  # an interrupted prepare may have moved a run in, unsynced
+                placement_base._fsync_dir(self.root / "runs")  # an interrupted prepare may have moved a run in, unsynced
             rows = {}
             for h in names:
                 identity = _read_doc(self.root / "runs" / h / "run.json") or {}
@@ -880,7 +888,7 @@ class Host:
 
     def check_can_run(self, origin_url: str, head: str, mode: str) -> str | None:
         """``can_run``'s unit: apply the checks of ``exec`` and the write boundary to the manifests of ``head``."""
-        from lu_machinery.dispatcher import agy_sandbox
+        from lu_machinery.dispatcher import agy_sandbox, site_deps
 
         # The downloads share this time. What is left of the unit's limit is for the local checks between them.
         deadline = time.monotonic() + self.settings.systemd_timeout_s * 5 / 6
@@ -975,6 +983,8 @@ class Host:
 
         The clone's own install comes first. When that does not match the checkout, the step gets the manifests of
         the origin's current main commit instead (#3193)."""
+        from lu_machinery.dispatcher import site_deps
+
         if not (checkout / site_deps.SITE / "package-lock.json").is_file():
             return
         invalid = (site_deps.NotCacheable, OSError, ValueError, RecursionError)
@@ -1012,18 +1022,20 @@ class Host:
                 if not data.exists() or _file_sha256(data) != meta.get("sha256"):
                     raise Refusal("inputs_incomplete")
                 blobs[name] = str(meta["sha256"])
-            expected = placement.launch_digest(str(identity.get("task_id")), str(identity.get("nonce")),
+            expected = placement_base.launch_digest(str(identity.get("task_id")), str(identity.get("nonce")),
                                                self.settings.server, n, inputs_digest(blobs))
             passed = recorded.get("launch_digest") == expected
         except Refusal:
             passed = False
-        placement._write_json(launch / "gate.json", {
+        placement_base._write_json(launch / "gate.json", {
             "gate": "passed" if passed else "refused", "invocation_id": invocation, "cgroup": _own_cgroup(),
         }, root=self.root, exclusive=True)
         return 0 if passed else 1
 
     def seal(self, h: str, n: int) -> int:
         """``ExecStopPost``: seal a launch whose gate passed, only once its main process has exited."""
+        from lu_machinery.orchestration import dispatch_isolation
+
         launch = self.launch_dir(h, n)
         if self._tombstoned(h) or not launch.is_dir():
             return 0
@@ -1039,7 +1051,7 @@ class Host:
         out = launch / "out"
         before = _read_doc(launch / "audit-before")
         if before is not None:
-            from lu_machinery.dispatcher import change_capture, git
+            from lu_machinery.dispatcher import change_capture, git, placement
 
             checkout = self.run_dir(h) / "checkout"
             capture = change_capture.observe(checkout, before)
@@ -1058,9 +1070,9 @@ class Host:
                 except (Refusal, OSError):
                     capture["gaps"].append("tool_stream_unavailable")
             change_capture.bound_peer(capture, placement.PlacementSettings().control_doc_bytes)
-            placement._write_json(out / placement.AUDIT_BLOB, capture, root=self.root)
+            placement_base._write_json(out / placement.AUDIT_BLOB, capture, root=self.root)
         for name in sorted(os.listdir(out)):
-            if not placement._BLOB.fullmatch(name) or name.endswith(".part") or name in _RESERVED_OUTPUTS:
+            if not placement_base._BLOB.fullmatch(name) or name.endswith(".part") or name in _RESERVED_OUTPUTS:
                 continue
             try:
                 fd = _open_regular(out, name)
@@ -1085,7 +1097,7 @@ class Host:
             mem_stats["memory_peak_bytes"] = live_stats["memory_peak_bytes"]
             if live_stats["memory_max_bytes"] is not None:
                 mem_stats["memory_max_bytes"] = live_stats["memory_max_bytes"]
-        placement._write_json(launch / "seal", {
+        placement_base._write_json(launch / "seal", {
             "launch_digest": recorded.get("launch_digest"), "invocation_id": invocation,
             "service_result": os.environ.get("SERVICE_RESULT"), "exit_code": os.environ.get("EXIT_CODE"),
             "exit_status": exit_status, "files": files, "memory": mem_stats,
@@ -1095,7 +1107,10 @@ class Host:
     def exec(self, h: str, n: int) -> int:
         """Launch the provider (read-only, or a write run that publishes its own work) for the run and unit
         invocation that passed the gate."""
-        from lu_machinery.dispatcher import worker, write_boundary
+        from lu_machinery import host_context
+        from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+        from lu_machinery.dispatcher import admission, placement, site_deps, worker, write_boundary
+        from lu_machinery.orchestration import dispatch_isolation
 
         try:
             run = self._open_run(h)
@@ -1107,13 +1122,13 @@ class Host:
                 raise Refusal("exec_gate_mismatch")
             identity = _read_doc(run / "run.json") or {}
             task_id, nonce = identity.get("task_id"), identity.get("nonce")
-            if not isinstance(task_id, str) or not isinstance(nonce, str) or placement.run_hash(task_id, nonce) != h:
+            if not isinstance(task_id, str) or not isinstance(nonce, str) or placement_base.run_hash(task_id, nonce) != h:
                 raise Refusal("identity_mismatch")
             blobs = {}
             remaining = self.settings.put_quota_bytes
             for name, meta in self._input_metas(h).items():
                 size = meta["total"]
-                if size > remaining or not placement._BLOB.fullmatch(name):
+                if size > remaining or not placement_base._BLOB.fullmatch(name):
                     raise Refusal("input_record_invalid")
                 with os.fdopen(_open_regular(run / "inputs" / "data", name), "rb") as stream:
                     content = stream.read(size + 1)
@@ -1122,7 +1137,7 @@ class Host:
                 blobs[name] = content
                 remaining -= size
             recorded = _read_doc(launch / "launch.json") or {}
-            expected = placement.launch_digest(task_id, nonce, self.settings.server, n, placement.inputs_digest(blobs))
+            expected = placement_base.launch_digest(task_id, nonce, self.settings.server, n, placement_base.inputs_digest(blobs))
             if recorded.get("launch_digest") != expected:
                 raise Refusal("exec_input_digest_mismatch")
             expected_cap = recorded.get("memory_cap_bytes")
@@ -1171,12 +1186,12 @@ class Host:
                 request = placement._load_json(blobs["spec"], "placement_request_invalid")
                 if isinstance(request, dict):
                     before["agent"] = request.get("agent")
-            placement._write_json(launch / "audit-before", before, root=self.root)
+            placement_base._write_json(launch / "audit-before", before, root=self.root)
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
                                               worktree=checkout, run_dir=launch / "out",
                                               peer_state=self.root, blobs=blobs,
                                               put_quota_bytes=self.settings.put_quota_bytes)
-        except (Refusal, placement.PlacementError) as exc:
+        except (Refusal, placement_base.PlacementError) as exc:
             self._exec_failed(h, n, f"hands_serve: {exc.code}")
         except OSError as exc:
             reason = errno.errorcode.get(exc.errno, "unknown") if isinstance(exc.errno, int) else "unknown"
@@ -1243,7 +1258,7 @@ def _export_manifests(primary: Path, head: str, target: Path, *, vendored: bool 
     The commit is unreviewed: its blobs are copied raw, because a Git checkout would run the filters its
     ``.gitattributes`` names. Links stay links. No exported name may repeat or lie below another, so every parent
     directory is one this made and nothing is written through a link."""
-    from lu_machinery.dispatcher import write_boundary
+    from lu_machinery.dispatcher import site_deps, write_boundary
 
     refusal = "commit_unreadable"
     listing = write_boundary._plain_git(primary, "ls-tree", "-r", "-z", "--full-tree", head,
@@ -1321,10 +1336,10 @@ def _meminfo(key: str) -> int:
 
 def _read_doc(path: Path) -> dict[str, Any] | None:
     try:
-        return placement._read_json(path)
+        return placement_base._read_json(path)
     except FileNotFoundError:
         return None
-    except (ValueError, RecursionError, placement.PlacementError):
+    except (ValueError, RecursionError, placement_base.PlacementError):
         raise Refusal("record_invalid") from None
 
 
@@ -1358,7 +1373,7 @@ def _synced(path: Path) -> bool:
     directory, and a verb answers for a name only once it survives a power loss."""
     if not path.exists():
         return False
-    placement._fsync_dir(path.parent)
+    placement_base._fsync_dir(path.parent)
     return True
 
 
@@ -1384,10 +1399,10 @@ def _names(directory: Path) -> list[str]:
 def _remove_durable(entry: Path) -> None:
     """Delete ``entry`` (a run directory, or any other file left in its place) and sync its directory."""
     if entry.is_symlink() or (entry.exists() and not entry.is_dir()):
-        placement._unlink_durable(entry)
+        placement_base._unlink_durable(entry)
     elif entry.exists():
         shutil.rmtree(entry)
-        placement._fsync_dir(entry.parent)
+        placement_base._fsync_dir(entry.parent)
 
 
 def _file_sha256(path: Path) -> str:
@@ -1419,9 +1434,9 @@ def _sync_partial(fd: int, part: Path) -> int:
     """Sync open partial file ``fd`` and its name, then return its length; a failed sync deletes it first."""
     try:
         os.fsync(fd)
-        placement._fsync_dir(part.parent)
+        placement_base._fsync_dir(part.parent)
     except OSError:
-        placement._unlink_durable(part)
+        placement_base._unlink_durable(part)
         raise
     return os.fstat(fd).st_size
 
@@ -1619,6 +1634,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.unit_verb == "can_run":
         if args.h is not None:
             return 2
+        from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
         os.environ.pop(PRODUCT_ROOT_ENV, None)  # exec validates the host's own binding without it, too
         print(json.dumps({"reason": host.check_can_run(**json_depth.loads(sys.stdin.read(), max_depth=2))}))
         return 0

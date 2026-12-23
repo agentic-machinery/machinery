@@ -17,10 +17,8 @@ import pytest
 
 from lu_machinery.ai_agent_bridge import _acp_compat, _cli
 from lu_machinery.ai_agent_bridge._ask_contract import (
-    failed_response_provenance,
     resolve_model_selection,
     response_provenance,
-    unsupported_effort_note,
 )
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
@@ -713,15 +711,6 @@ def test_to_model_wins_only_when_legacy_alias_agrees() -> None:
         )
 
 
-def test_unsupported_effort_emits_note_and_stamps_null(capsys: pytest.CaptureFixture[str]) -> None:
-    applied, reason = unsupported_effort_note(
-        lane="cursor", effort="xhigh", reason="Cursor Agent has no per-invocation effort flag"
-    )
-    assert applied is None
-    assert reason == "Cursor Agent has no per-invocation effort flag"
-    assert "NOTE: cursor cannot apply requested effort=xhigh" in capsys.readouterr().out
-
-
 @pytest.mark.parametrize(
     "harness",
     [seat[0].removeprefix("ask-") for seat in (*ASK_SEATS, *RETIRED_ASK_SEATS, *REFUSED_ASK_SEATS)],
@@ -739,24 +728,6 @@ def test_every_response_provenance_shape_has_required_fields(harness: str) -> No
         "effort_requested": "xhigh",
         "from_model": "actual",
         "harness": harness,
-        "model_requested": "requested",
-    }
-
-
-def test_failed_response_provenance_preserves_request_and_marks_unapplied_effort() -> None:
-    data, from_model = failed_response_provenance(
-        {"data": json.dumps({"to_model": "requested", "effort": "xhigh"})},
-        bridge_model="agy-bridge-error",
-        harness="agy",
-    )
-
-    assert from_model == "agy-bridge-error"
-    assert json.loads(data) == {
-        "effort_applied": None,
-        "effort_reason": "bridge execution failed before the requested effort could be applied",
-        "effort_requested": "xhigh",
-        "from_model": "agy-bridge-error",
-        "harness": "agy",
         "model_requested": "requested",
     }
 
@@ -1038,5 +1009,3 @@ def test_transcript_io_failure_preserves_provider_outcome_job_receipt_and_cleanu
             assert receipt["failure_code"] == "timeout"
         else:
             assert receipt["stderr_excerpt"].startswith("KeyboardInterrupt:")
-
-

@@ -1439,61 +1439,6 @@ def retrieval_receipt_problem(
     return None
 
 
-def unretrieved_reuse_refusal(
-    worktree: Path,
-    *,
-    tasks_dir: Path,
-    repo_root: Path,
-    primary: Path,
-) -> str | None:
-    """Refuse to reuse a worktree that still holds a terminal task's unretrieved output (#11342).
-
-    Worktree preparation can delete ignored files: cone ``git sparse-checkout set``
-    removes untracked/ignored directories inside a tracked cone directory, and a
-    later dispatch into the same checkout runs exactly that. A task that finished
-    without a *verified* retrieval receipt has evidence only in this tree, so reuse
-    is refused until the owner retrieves it; a forged or stale receipt is refused
-    the same way.
-
-    Returns a typed, actionable refusal, or ``None`` when reuse may proceed. An
-    unknown task identity or an unreadable output inventory also refuses: missing
-    evidence is never permission to delete it.
-    """
-    from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
-
-    try:
-        matches = matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=False)
-        cohort = _current_reuse_records(matches, tasks_dir)
-        for _, record in sorted(cohort, key=lambda item: str(item[1].get("task_id"))):
-            if record.get("status") not in RELEASED_TASK_STATUSES:
-                continue
-            files = _ignored_output_files(worktree, primary, record)
-            if not files:
-                continue
-            task_id = str(record.get("task_id"))
-            problem = retrieval_receipt_problem(worktree, primary, record, files, tasks_dir=tasks_dir)
-            if problem is None:
-                continue
-            remedy = "retrieve them first and dispatch into a fresh worktree"
-            if problem == "no retrieval receipt":
-                return (
-                    "worktree_reuse_evidence_unretrieved: terminal task "
-                    f"{task_id!r} left {len(files)} ignored evidence file(s) in this worktree "
-                    f"with no retrieval receipt; {remedy}"
-                )
-            return (
-                "worktree_reuse_evidence_unverified: terminal task "
-                f"{task_id!r} has {len(files)} ignored evidence file(s) in this worktree, but its "
-                f"retrieval receipt {problem}; {remedy}"
-            )
-    except (OSError, ValueError, RuntimeError):
-        return (
-            "worktree_reuse_evidence_unknown: task identity or ignored-output inventory "
-            "is unavailable; refusing to reuse the worktree"
-        )
-    return None
-
-
 def _ignored_output_files(
     worktree: Path, primary: Path, record: Mapping[str, Any], *, absent: list[dict[str, str]] | None = None
 ) -> list[str]:

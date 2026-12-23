@@ -32,9 +32,9 @@ import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
-from lu_machinery.common import git_credentials
+from lu_machinery.common import git_credentials, test_slots
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
-from lu_machinery.dispatcher import environment, hands_ssh, ownership, worker, write_boundary
+from lu_machinery.dispatcher import environment, hands_ssh, ownership, site_deps, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
@@ -198,6 +198,22 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     return PeerHost(tmp_path / "peer", monkeypatch)
 
 
+def test_a_check_loads_only_the_modules_it_needs(peer: PeerHost) -> None:
+    """#3233 (defect class: an import added for one verb is paid by every ``check``, which main sends for each placed
+    worker every few seconds): the whole forced command, as sshd starts it, loads no other part of the package."""
+    assert peer.launch(1, inputs={"prompt": b"p"})["ok"]
+    request = json.dumps({"v": 1, "verb": "check", "h": H})
+    done = subprocess.run(
+        [sys.executable, "-I", "-X", "importtime", "-m", "lu_machinery.dispatcher.hands_serve", "--settings",
+         str(peer.settings_path)], env={**os.environ, "SSH_ORIGINAL_COMMAND": request}, capture_output=True, text=True,
+        check=True, timeout=60)
+    assert json.loads(done.stdout)["launches"]["1"]["loaded"] is True
+    loaded = {line.rpartition("|")[2].strip() for line in done.stderr.splitlines() if line.startswith("import time:")}
+    assert {name for name in loaded if name.startswith("lu_machinery.")} == {
+        "lu_machinery.common", "lu_machinery.common.json_depth", "lu_machinery.dispatcher",
+        "lu_machinery.dispatcher.placement_base"}
+
+
 @pytest.mark.parametrize("case", [
     "write", "read-only", "missing", "stale", "symlink", "wrong_version", "bad_link", "linked_scope", "linked_bin",
 ])
@@ -352,13 +368,13 @@ def test_site_packages_follow_mains_lock_when_the_registered_clone_is_behind(pee
 
     assert can_run(unreviewed) == "placed_site_deps_invalid"
     assert can_run(main) is None
-    installs = hs.site_deps.store_root(peer.primary).absolute() / "npm-cache.installs"
+    installs = site_deps.store_root(peer.primary).absolute() / "npm-cache.installs"
     assert not installs.exists()  # the check installs nothing
 
     for name in ("first", "second"):
         checkout = peer.root / name
         subprocess.run([*git, "worktree", "add", "-q", "--detach", str(checkout), main], check=True, timeout=60)
-        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+        peer.host._site_dependencies(site_deps.provision_placed, peer.primary, ORIGIN, checkout)
         assert json.loads((checkout / "site/node_modules/kit/package.json").read_text()) == {"version": "2.0.0"}
         assert (checkout / "node_modules/ui").resolve(strict=True) == checkout / "packages/ui"
     assert installs.read_text().split() == ["main", "site"]  # one install per project and lock, then the store
@@ -367,11 +383,11 @@ def test_site_packages_follow_mains_lock_when_the_registered_clone_is_behind(pee
     shutil.rmtree(escape / "packages/ui")
     (escape / "packages/ui").symlink_to(peer.root, target_is_directory=True)
     with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
-        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, escape)
+        peer.host._site_dependencies(site_deps.provision_placed, peer.primary, ORIGIN, escape)
     assert not (escape / "node_modules").exists()
     subprocess.run([*git, "-C", str(checkout), "checkout", "-q", "--force", unreviewed], check=True, timeout=60)
     with pytest.raises(hs.Refusal, match="placed_site_deps_invalid"):
-        peer.host._site_dependencies(hs.site_deps.provision_placed, peer.primary, ORIGIN, checkout)
+        peer.host._site_dependencies(site_deps.provision_placed, peer.primary, ORIGIN, checkout)
 
 
 def test_the_peer_refreshes_main_before_it_builds_a_review_environment(peer, monkeypatch):
@@ -794,6 +810,7 @@ def test_placed_claude_write_requires_peer_binding_and_keeps_refusal_reason(
         assert status == 0, (out / "stderr").read_text()
         (call,) = _calls(accounts, "run")
         assert call["env"]["CLAUDE_CONFIG_DIR"] == str(accounts.config_dir)
+        assert str(environment.WORKER_SITE) in call["env"]["PYTHONPATH"].split(os.pathsep)  # a suite guard adds its own
         argv = call["argv"]
         assert argv[argv.index("--setting-sources") + 1] == "project,local"
         assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
@@ -1612,7 +1629,7 @@ def test_a_peer_reports_its_test_slots_as_counts_only(peer: PeerHost, monkeypatc
     ``hello`` gains a field, which a main server on an older release refuses."""
     counts = {"pool_size": 8, "slots_in_use": 5, "queue_depth": 1}
     report = {**counts, "error": None, "holders": [{"task_id": "other"}]}
-    monkeypatch.setattr(hs.test_slots, "status", lambda: report)
+    monkeypatch.setattr(test_slots, "status", lambda: report)
     reply, _ = peer.call("test_slots")
     assert reply == {"ok": True, **counts}
     assert "test_slots" not in hands_ssh.HELLO_FIELDS

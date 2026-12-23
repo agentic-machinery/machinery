@@ -626,7 +626,8 @@ def _launch_args(config: Config, seat: Seat, server: str, task_id: str, prompt: 
                  target: tuple[int, str | None]) -> list[str]:
     argv = [sys.executable, "-I", "-m", "lu_machinery.dispatch", "dispatch", "--agent", seat.agent, "--model", seat.model,
             "--mode", seat.mode, "--repo", config.repo, "--server", server, "--worktree", "--task-id", task_id,
-            "--prompt-file", str(prompt), "--initiator", config.owner, "--hard-timeout", str(config.hard_timeout_s)]
+            "--prompt-file", str(prompt), "--initiator", config.owner, "--hard-timeout", str(config.hard_timeout_s),
+            "--no-queue"]  # a canary that starts after this run stopped waiting measures nothing
     if seat.effort:
         argv += ["--effort", seat.effort]
     if target[1]:

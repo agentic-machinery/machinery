@@ -228,18 +228,6 @@ def _validate_against_schema(data: dict[str, Any], *, schema_path: Path, label: 
         raise FleetTaxonomyValidationError(f"{label} schema violation: {err.message} at {err.json_path}")
 
 
-def validate_schemas(
-    taxonomy_data: dict[str, Any],
-    assignments_data: dict[str, Any],
-    *,
-    taxonomy_schema_path: Path = TAXONOMY_SCHEMA_PATH,
-    assignments_schema_path: Path = ASSIGNMENTS_SCHEMA_PATH,
-) -> None:
-    """Validate raw loaded dicts against JSON Schemas."""
-    _validate_against_schema(taxonomy_data, schema_path=taxonomy_schema_path, label="fleet_taxonomy")
-    _validate_against_schema(assignments_data, schema_path=assignments_schema_path, label="area_assignments")
-
-
 def validate_injective_aliases(areas: dict[str, Any]) -> dict[str, str]:
     """Enforce that every alias and canonical area ID maps to exactly ONE area."""
     alias_to_area: dict[str, str] = {}

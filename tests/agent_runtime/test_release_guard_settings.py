@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.agent_runtime import agy_hook_config as config
+from lu_machinery.agent_runtime import guard_runner
 from lu_machinery.agent_runtime.adapters import claude
 from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runtime_roots
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -94,6 +95,55 @@ def test_native_guard_commands_run_the_release_guard_and_stale_bytes_refuse(tmp_
     write(f"{config.NATIVE_HOOK_DECLARATION}  claude-guard-admin-merge")
     with pytest.raises(RuntimeError, match="unsupported form"):
         claude._worker_guard_settings()
+
+
+def _complete_bash_group(matcher="Bash"):
+    return {"matcher": matcher, "hooks": config._separate_claude_bash_hooks()}
+
+
+@pytest.mark.parametrize("source", ["separate", "combined"])
+@pytest.mark.parametrize(("publish_guard", "guard_set"), [(False, "worker"), (True, "reviewer")])
+def test_a_complete_bash_set_runs_in_one_worker_process(tmp_path, monkeypatch, source, publish_guard, guard_set):
+    """Defect class: a worker starting one interpreter for each guard, or a reviewer losing its publish guard."""
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))
+    settings = tmp_path / "agents_extensions/shared/settings.json"
+    settings.parent.mkdir(parents=True)
+    group = _complete_bash_group() if source == "separate" else {"matcher": "Bash", "hooks": [config.claude_bash_hook()]}
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [group]}}))
+    runner = Path(claude.__file__).absolute().parents[1] / "guard_runner.py"
+    assert json.loads(claude._worker_guard_settings(publish_guard=publish_guard)) == {"hooks": {"PreToolUse": [
+        {"matcher": "Bash", "hooks": [{
+            "type": "command", "command": shlex.join([sys.executable, "-I", str(runner), guard_set]),
+            "timeout": config.CLAUDE_BASH_TIMEOUT, "onFailure": "block"}]}]}}
+    names = [name for name, _ in guard_runner.GUARD_SETS[guard_set]]
+    assert ("guard-reviewer-publish" in names) is publish_guard
+    assert names[:8] == [name for name, _ in guard_runner.CLAUDE_BASH_GUARDS[:-1]]
+
+
+@pytest.mark.parametrize("publish_guard", [False, True])
+def test_a_product_that_copies_the_required_hooks_can_launch_workers(tmp_path, monkeypatch, publish_guard):
+    """Defect class: the release requiring a settings entry that its own worker builder refuses."""
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))
+    inventory = json.loads((Path(claude.__file__).parents[2] / "agent_deploy/release.v1.json").read_text())
+    groups = [{**hook["group"], "hooks": hook["hooks"]}
+              for hook in inventory["required_hooks"]["claude"][".claude/settings.json"] if hook["path"][-1] == "PreToolUse"]
+    settings = tmp_path / "agents_extensions/shared/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": groups}}))
+    built = json.loads(claude._worker_guard_settings(publish_guard=publish_guard))["hooks"]["PreToolUse"]
+    assert [group["matcher"] for group in built] == [group["matcher"] for group in groups]
+    assert all(shlex.split(hook["command"])[:2] == [sys.executable, "-I"] for group in built for hook in group["hooks"])
+
+
+def test_combined_guards_on_another_tool_keep_the_publish_guard(tmp_path, monkeypatch):
+    """Defect class: the combined entry on a Write matcher standing in for the reviewer's Bash publish guard."""
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))
+    settings = tmp_path / "agents_extensions/shared/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Write", "hooks": [config.claude_bash_hook()]}]}}))
+    groups = json.loads(claude._worker_guard_settings(publish_guard=True))["hooks"]["PreToolUse"]
+    assert [group["matcher"] for group in groups] == ["Write", "Bash"]
+    assert groups[1]["hooks"][0]["command"].endswith("guard-reviewer-publish.py")
 
 
 def test_unknown_blocking_hook_refuses_instead_of_vanishing_from_worker_settings(tmp_path, monkeypatch):

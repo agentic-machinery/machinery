@@ -18,7 +18,6 @@ from lu_machinery.fleet_comms.routing_reservations import (
     RoutingReservationRequest,
     RoutingReservationUnavailable,
     RoutingSelection,
-    list_routing_decisions,
 )
 
 
@@ -292,23 +291,6 @@ def test_idempotent_settlement_completed_replay_and_append_only_evidence(tmp_pat
                 "UPDATE routing_reservation_decisions SET state = 'tampered' WHERE decision_id = ?",
                 (decisions[0].decision_id,),
             )
-
-    evidence = list_routing_decisions(root=root, limit=10)
-    assert evidence[0]["authority_key"] == "repo:9:head"
-    assert evidence[0]["requested"]["role"] == "formal-review"
-    assert evidence[0]["resolved"]["route"] == "codex-primary"
-    assert evidence[0]["quota"]["bucket"] == "codex-weekly"
-    assert evidence[0]["quota"]["credential_bucket"] == "codex-api-key-a"
-    assert evidence[0]["retry"]["attempt"] == 1
-    assert evidence[0]["replay"]["completed"] is True
-    assert evidence[0]["lifecycle"]["actual_input_tokens"] == 160
-    assert evidence[0]["lifecycle"]["actual_output_tokens"] == 40
-
-
-def test_read_projection_does_not_create_or_migrate_missing_plane(tmp_path: Path) -> None:
-    root = _root(tmp_path) / "missing"
-    assert list_routing_decisions(root=root) == []
-    assert not root.exists()
 
 
 def test_same_authority_key_semantic_conflict_fails_closed(tmp_path: Path) -> None:

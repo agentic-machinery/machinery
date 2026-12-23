@@ -14,6 +14,7 @@ from lu_machinery.agent_runtime import acpx_discuss, runner
 from lu_machinery.agent_runtime.adapters.base import InvocationPlan
 from lu_machinery.agent_runtime.errors import AgentRuntimeError
 from lu_machinery.agent_runtime.failover import FailoverChain, FailoverRoute
+from lu_machinery.ai_agent_bridge import _prompts
 from lu_machinery.lib import rules_core
 from lu_machinery.review.render_contract import rules_core_context
 from tests.agent_runtime.product_roots import (  # noqa: F401
@@ -288,22 +289,6 @@ def missing_core(tmp_path, monkeypatch):
     return empty
 
 
-def _msg() -> dict:
-    return {"from": "claude", "task_id": "t1", "type": "query", "content": "hello", "data": None}
-
-
-def _legacy_rows():
-    from lu_machinery.ai_agent_bridge import _prompts
-
-    return (
-        ("bridge-claude", lambda: _prompts.build_claude_prompt(_msg())),
-        ("bridge-claude-review", lambda: _prompts.build_claude_prompt(_msg(), review=True, review_branch="b")),
-        ("bridge-codex", lambda: _prompts.build_codex_prompt(_msg())),
-        ("bridge-agy", lambda: _prompts.build_agy_prompt(_msg())),
-        ("bridge-gemini", lambda: _prompts.build_gemini_prompt(_msg(), False, None, False, None)),
-    )
-
-
 def _anchors(seat: str) -> tuple[str, ...]:
     first, last = rules_core.pillar_anchors(rules_core.core_text("core"))
     if seat == "core":
@@ -336,16 +321,15 @@ def _assert_core(context: str, seat: str, row: str, *, context_bytes: int | None
         f"[rules-core bytes] {row}: seat={seat} core_bytes={len(block.encode('utf-8'))} context_bytes={context_bytes}"
     )
 
-@pytest.mark.parametrize("index", range(5))
-def test_legacy_bridge_builder_leads_with_the_core(index: int, legacy_core_sources) -> None:
-    row, build = _legacy_rows()[index]
-    prompt = build()
-    assert prompt.startswith(rules_core.core_block("core") + "\n\n"), row
-    _assert_core(prompt, "core", row)
+
+def test_bridge_prompt_leads_with_the_core(legacy_core_sources) -> None:
+    """Fails when a bridge prompt reaches a provider without the rules core in front."""
+    prompt = _prompts.with_core_or_exit("hello", "bridge")
+    assert prompt.startswith(rules_core.core_block("core") + "\n\n")
+    _assert_core(prompt, "core", "bridge")
 
 
-@pytest.mark.parametrize("index", range(5))
-def test_legacy_bridge_builder_without_the_core_refuses(index: int, missing_core: Path) -> None:
-    _, build = _legacy_rows()[index]
+def test_bridge_prompt_without_the_core_refuses(missing_core: Path) -> None:
+    """Fails when a missing rules core no longer stops a bridge prompt."""
     with pytest.raises(SystemExit, match=r"bridge: refused: .*core\.md"):
-        build()
+        _prompts.with_core_or_exit("hello", "bridge")

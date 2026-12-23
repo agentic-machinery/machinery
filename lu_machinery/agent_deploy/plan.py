@@ -30,6 +30,7 @@ import yaml
 from lu_machinery.agent_runtime.agy_hook_config import (
     NATIVE_HOOK_DECLARATION,
     AgyHookConfigError,
+    fold_claude_bash_hooks,
     hook_mode_for_source,
     native_hook_command,
 )
@@ -620,6 +621,15 @@ def _native_hook_entries(settings: Any) -> Iterator[tuple[dict[str, Any], str]]:
             yield from _native_hook_entries(value)
 
 
+def _fold_claude_bash_groups(settings: Any) -> None:
+    """Move product settings from the separate Bash guard entries to the combined one."""
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    groups = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    for group in groups if isinstance(groups, list) else ():
+        if isinstance(group, dict) and group.get("matcher") == "Bash" and isinstance(group.get("hooks"), list):
+            group["hooks"] = fold_claude_bash_hooks(group["hooks"])
+
+
 def _validate_workspace_claude_settings(settings: dict[str, Any], requirements: list[dict[str, Any]]) -> None:
     """Enforce the strict release-bound policy on a non-Git workspace's ``.claude/settings.json``."""
     unknown = sorted(set(settings) - WORKSPACE_CLAUDE_SETTINGS_KEYS)
@@ -858,6 +868,9 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
                 entries = list(_native_hook_entries(settings))
                 for hook_entry, hook_mode in entries:
                     hook_entry["command"] = f"{NATIVE_HOOK_DECLARATION} {hook_mode}"
+                if config == native_configs["claude"]:
+                    _fold_claude_bash_groups(settings)
+                    entries = list(_native_hook_entries(settings))
                 if workspace and config == ".claude/settings.json":
                     if not isinstance(settings, dict):
                         raise Invalid("expected a settings object")

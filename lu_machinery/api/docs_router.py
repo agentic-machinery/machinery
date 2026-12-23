@@ -184,21 +184,6 @@ def _extract_html_meta(path: Path) -> dict[str, str]:
     return _parse_html_meta(head)
 
 
-def _extract_md_frontmatter(path: Path) -> dict[str, str]:
-    """Extract YAML frontmatter from MD files.
-
-    Parses the leading YAML block delimited by ``---`` / ``---``.
-    Falls back to first H1 as title if no frontmatter ``title`` key.
-    Limits reads to 8KB head. Returns empty dict on any error.
-    """
-    if path.suffix.lower() != ".md" or not path.is_file():
-        return {}
-    head = _read_head(path)
-    if head is None:
-        return {}
-    return _parse_md_frontmatter(head, path)
-
-
 def _project_prefix(project_root: Path) -> str:
     text = os.fspath(project_root)
     return text if text.endswith(os.sep) else text + os.sep
