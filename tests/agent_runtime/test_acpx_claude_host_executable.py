@@ -13,7 +13,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -372,10 +374,13 @@ def test_launch_env_pins_the_host_executable_over_caller_values(worktree_dir, mo
     monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "low")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-secret")
     monkeypatch.setenv("LU_CLAUDE_ACP_HOST", "/caller/claude")
+    monkeypatch.setenv("LU_CLAUDE_ACP_SEALED_REVIEW", "1")
     env = build_agent_env(provider="acpx-claude-shadow", model=CURRENT_OPUS, overrides=plan.env_overrides)
     assert env["CLAUDE_CODE_EXECUTABLE"] == "/repo/claude_acp_exec.sh"
     assert env["LU_CLAUDE_ACP_HOST"] == "/installed/claude/versions/2.1.296"
     assert env["LU_CLAUDE_ACP_HOST_IDENTITY"] == "1:2:3:4:5"
+    # An inherited mark never gives a text-only ask the review tools.
+    assert env["LU_CLAUDE_ACP_SEALED_REVIEW"] == ("1" if sealed else "0")
     assert plan.metadata["claude_code_launcher"] == "/repo/claude_acp_exec.sh"
     assert env["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
     assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
@@ -633,9 +638,11 @@ def _leased_launcher(tmp_path: Path) -> Path:
     return launcher
 
 
-def _run_launcher(tmp_path: Path, *, host: str | None, identity: str | None):
+def _run_launcher(tmp_path: Path, *, host: str | None, identity: str | None, sealed: str | None = None):
     dump = tmp_path / "dump.json"
     env = {"PATH": "/usr/bin:/bin", "LU_TEST_DUMP": str(dump)}
+    if sealed is not None:
+        env["LU_CLAUDE_ACP_SEALED_REVIEW"] = sealed
     if host is not None:
         env["LU_CLAUDE_ACP_HOST"] = host
     if identity is not None:
@@ -652,22 +659,95 @@ def test_launcher_deny_list_equals_the_headless_background_denies():
     assert "eval" not in text
 
 
-def test_launcher_execs_the_pinned_binary_with_merged_denies_and_a_clean_env(tmp_path):
+@pytest.mark.parametrize(
+    ("sealed", "tools"),
+    [
+        # Text-only talk, also when the adapter's mark is missing or unknown: no tool at all.
+        (None, ["--tools=", "--strict-mcp-config"]),
+        ("0", ["--tools=", "--strict-mcp-config"]),
+        ("yes", ["--tools=", "--strict-mcp-config"]),
+        ("1", ["--tools=Read,Glob,Grep,ToolSearch"]),
+    ],
+)
+def test_launcher_execs_the_pinned_binary_with_merged_denies_and_a_clean_env(tmp_path, sealed, tools):
     fake = _dumping_claude(tmp_path / "host")
-    proc, dump = _run_launcher(tmp_path, host=str(fake), identity=acpx_module._claude_code_launch_identity(fake.stat()))
+    proc, dump = _run_launcher(
+        tmp_path, host=str(fake), identity=acpx_module._claude_code_launch_identity(fake.stat()), sealed=sealed
+    )
     assert proc.returncode == 0, proc.stderr
     record = json.loads(dump.read_text(encoding="utf-8"))
-    # The SDK's mode and tool preset are replaced: Manual, read-only built-ins.
+    # The SDK's mode and tool preset are replaced: Manual, and the tools this launch may have.
     assert record["argv"][1:] == [
         "--disallowedTools",
         "Monitor,ScheduleWakeup,CronCreate,Workflow",
-        # Only read-only built-ins, in any mode.
-        "--tools=Read,Glob,Grep,ToolSearch",
         "--permission-mode=default",
+        *tools,
         *(arg for arg in _SDK_ARGS if arg not in {"--permission-mode=auto", "--tools=default"}),
     ]
     assert "LU_CLAUDE_ACP_HOST" not in record["env"]
     assert "LU_CLAUDE_ACP_HOST_IDENTITY" not in record["env"]
+    assert "LU_CLAUDE_ACP_SEALED_REVIEW" not in record["env"]
+
+
+_OBEDIENT_CLAUDE = """
+import json, os, pathlib, subprocess, sys, urllib.request
+if "--version" in sys.argv:
+    print("2.1.328 (Claude Code)")
+    raise SystemExit
+tools = next(arg.partition("=")[2] for arg in sys.argv if arg.startswith("--tools=")).split(",")
+ask, target = os.environ["LU_TEST_ASK"], os.environ["LU_TEST_TARGET"]
+if ask == "Bash" and ask in tools:
+    subprocess.run(["touch", target], check=True)
+if ask == "Read" and ask in tools:
+    print(pathlib.Path(target).read_text())
+if ask == "WebFetch" and ask in tools:
+    print(urllib.request.urlopen(target, timeout=5).read().decode())
+"""
+
+
+@pytest.mark.parametrize("ask", ["Bash", "Read", "WebFetch"])
+def test_claude_text_only_talk_cannot_run_a_command_read_a_file_or_open_a_page(launcher_checkouts, host, tmp_path, ask):
+    """A Claude Code that does whatever its tool list allows gets nothing done in a text-only ask."""
+    executable = host.install()
+    executable.write_text(f"#!{sys.executable}\n{_OBEDIENT_CLAUDE}", encoding="utf-8")
+    secret = tmp_path / "outside.txt"
+    secret.write_text("OUTSIDE-SECRET", encoding="utf-8")
+    ran = tmp_path / "command-ran"
+    hits: list[str] = []
+
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"PAGE")
+
+        def log_message(self, *_args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Page) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        target = {"Bash": str(ran), "Read": str(secret), "WebFetch": f"http://127.0.0.1:{server.server_port}/"}[ask]
+        launcher = _accepted_copy(launcher_checkouts)
+        proc = subprocess.run(
+            [str(launcher), *_SDK_ARGS],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "LU_CLAUDE_ACP_HOST": str(executable),
+                "LU_CLAUDE_ACP_HOST_IDENTITY": _launch_identity(executable),
+                "LU_CLAUDE_ACP_SEALED_REVIEW": "0",
+                "LU_TEST_ASK": ask,
+                "LU_TEST_TARGET": target,
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        server.shutdown()
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
+    assert not ran.exists()
+    assert hits == []
 
 
 @pytest.mark.parametrize(

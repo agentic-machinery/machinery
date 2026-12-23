@@ -2021,6 +2021,8 @@ _CLAUDE_ACP_COPY_LEASES: dict[str, int] = {}
 _CLAUDE_ACP_COPY_LEASES_LOCK = threading.Lock()
 CLAUDE_ACP_HOST_ENV = "LU_CLAUDE_ACP_HOST"
 CLAUDE_ACP_HOST_IDENTITY_ENV = "LU_CLAUDE_ACP_HOST_IDENTITY"
+# "1" lets the launcher keep the read tools; any other value starts Claude Code without tools (#3410).
+CLAUDE_ACP_SEALED_REVIEW_ENV = "LU_CLAUDE_ACP_SEALED_REVIEW"
 _CLAUDE_CODE_PROBE_TIMEOUT_S = 10
 _CLAUDE_SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _CLAUDE_TRANSCRIPT_MAX_LINES = 64
@@ -4087,6 +4089,8 @@ class AcpxClaudeShadowAdapter(_AcpxDiscussionAdapter):
                 CLAUDE_ACP_HOST_ENV: host["claude_code_executable"],
                 CLAUDE_ACP_HOST_IDENTITY_ENV: host["claude_code_launch_identity"],
                 CLAUDE_CODE_EFFORT_ENV: self.fixed_effort,
+                # Always set, so an inherited value cannot give a text-only ask its tools back.
+                CLAUDE_ACP_SEALED_REVIEW_ENV: "1" if plan.metadata.get("tool_policy") == "sealed-review-only" else "0",
             },
             metadata={**plan.metadata, **host, "claude_code_launcher": launcher},
         )
