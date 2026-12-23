@@ -905,6 +905,7 @@ def _configured_verdict_login(dest: str, fallback: str, environment: dict[str, s
 
 
 _STARTUP_FAILURE_RECOVERY_MODE = "zero_job_startup_failure_full_rerun"
+_FAILED_RUNS_RECOVERY_MODE = "infrastructure_failed_runs_rerun"
 
 
 def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
@@ -1049,6 +1050,53 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
             and type(associations[0].get("number")) is int
             and associations[0]["number"] == pr_number
         )
+
+    def get_json(endpoint: str) -> object:
+        """One raw REST read for the shared infrastructure proof; None when it is unreadable."""
+        try:
+            result = runner(
+                ["gh", "api", "--method", "GET", endpoint], cwd=cwd, env=dict(environment),
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            return json_depth.loads(result.stdout, max_depth=512) if result.returncode == 0 else None
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def prove_failed_runs(named_jobs: list[dict]) -> list[dict]:
+        """Records of every failed run at this head when more than the named run failed, else [] (#2985).
+
+        The one allowance covers them all, so one run without proof refuses the whole recovery.
+        """
+        latest: dict[tuple[object, object], int] = {}
+        failed: set[int] = set()
+        for candidate in fetch("head-runs", sha=head):
+            associations = candidate.get("pull_requests")
+            if candidate.get("event") not in recovery.PR_WORKFLOW_EVENTS or not any(
+                isinstance(row, dict) and row.get("number") == number
+                for row in (associations if isinstance(associations, list) else [])
+            ):
+                continue
+            workflow = (candidate.get("workflow_id"), candidate["event"])
+            latest[workflow] = max(candidate["id"], latest.get(workflow, 0))
+            if candidate.get("conclusion") in failed_run_conclusions:
+                failed.add(candidate["id"])
+        if failed <= {run_id}:
+            return []
+        proofs = recovery.require_infrastructure_failures(
+            dest.split("/", 1)[-1], number, head,
+            [
+                {"__typename": "CheckRun", "name": job.get("name"), "detailsUrl": job.get("html_url")}
+                for job in named_jobs if job["conclusion"] in failure_conclusions
+            ],
+            get_json=get_json, evidence_context=lambda: (comments, login),
+        )
+        # A failed run without a failed check (a job never created) is invisible to that proof.
+        unproven = ({run_id} | (failed & set(latest.values()))) - {proof["run_id"] for proof in proofs}
+        if unproven:
+            raise gate.PublishBlocked(
+                f"RECOVERY_EVIDENCE_MISSING: failed run {min(unproven)} at this head is not proven infrastructure"
+            )
+        return proofs
 
     failed_run_conclusions = {"failure", "cancelled", "timed_out", "action_required"}
     incoherent_candidate = False
@@ -1345,6 +1393,14 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
                     cancelled_no_artifact = True
                 else:
                     raise gate.PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
+        # A run pinned to the PR head can share its outage with the head's other failed runs.
+        if (
+            failed_run.get("event") in recovery.PR_WORKFLOW_EVENTS
+            and failed_run.get("head_sha") == head
+            and (proofs := prove_failed_runs(jobs))
+        ):
+            rerun_mode = _FAILED_RUNS_RECOVERY_MODE
+            evidence = {**evidence, "recovery_mode": rerun_mode, "failed_runs": proofs}
     if cancelled_no_artifact:
         recovery.require_infra_diagnosis_evidence(evidence)
         action = "re-enqueue"
@@ -7298,9 +7354,13 @@ def publish(
                             result.queue_jump = True
                             print(f"queue-jump: enqueued at the front of the merge queue at {head}", file=sys.stderr)
                     return result
-                if rerun_mode == _STARTUP_FAILURE_RECOVERY_MODE:
+                if rerun_mode in {_STARTUP_FAILURE_RECOVERY_MODE, _FAILED_RUNS_RECOVERY_MODE}:
+                    batch = "startup_failure_runs"
+                    if rerun_mode == _FAILED_RUNS_RECOVERY_MODE:
+                        batch = "failed_runs"
+                        argv.append("--failed")
                     recovery.consume(path, dest, number, head, action, evidence)
-                    for index, run_evidence in enumerate(evidence["startup_failure_runs"]):
+                    for index, run_evidence in enumerate(evidence[batch]):
                         if index:
                             require_current_head()
                         result = _send(
@@ -7650,6 +7710,9 @@ def _parse_args(argv):
                 "  undermines_approval=false. Use any of those run IDs. The publisher checks the complete run\n"
                 "  and jobs listings, spends the allowance once, then requests whole reruns for the batch.\n"
                 "  A failed or partial request leaves the allowance spent. Read back the run attempts.\n"
+                "  When other PR runs at the approved head failed too, each failed run needs its own record with\n"
+                "  diagnosis=\"infrastructure\" and undermines_approval=false. Use any of those run IDs: the publisher\n"
+                "  spends the allowance once and reruns the failed jobs of all of them, or refuses all if one is unproven.\n"
                 "  A completed cancelled merge_group run of the configured CI workflow with no failing job or step and\n"
                 "  no ci-queue-candidate artifact recovers instead through the same one-per-head allowance by enqueueing\n"
                 "  once at the approved PR head after the merge-readiness gates pass and the posted evidence carries\n"
