@@ -914,6 +914,209 @@ def test_cli_accept_then_queue_exit(world, monkeypatch, capsys):
     assert final["waiting_for_grace"] == [] and final["unknown_evidence"] == []
 
 
+@pytest.fixture
+def move_world(world, tmp_path, monkeypatch):
+    """The holder of the PR has ended; the taker is a live write task dispatched on its own branch."""
+    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.orchestration.integration_sweep import GitHubAdapter
+
+    monkeypatch.delenv(own.TASK_ENV, raising=False)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    pr = {"state": "OPEN", "headRefOid": HEAD, "headRefName": "codex/x", "isCrossRepository": False,
+          "isDraft": False, "baseRefName": "main", "baseRefOid": "e" * 40}
+    row = {"mode": "workspace-write", "run_nonce": "n" * 32, "schema_version": 2, "launch_mode": "scope",
+           "launch_unit": "lu-task.scope"}
+    records = [{**task("waiter", status="done"), **row, "publish_branch": "codex/x"},
+               {**task("taker", "claude/taker"), **row},
+               {**task("review-1", None, "done"), "mode": "read-only", "run_nonce": "r" * 32, "pr": 42, "pinned_head": HEAD}]
+
+    def save():
+        for record in records:
+            (tasks / f"{record['task_id']}.json").write_text(json.dumps(record))
+
+    world_ = SimpleNamespace(path=world, pr=pr, records=records, grants=[], reads=[], save=save)
+
+    def gh_pr(*_args, **_kwargs):
+        world_.reads.append(1)
+        return dict(pr)
+
+    def grant(*args, dry_run=False):
+        if not dry_run:  # no task owns the PR while its files are not granted yet
+            assert own.decision_custody(own.load(world)["handoffs"][KEY])
+            world_.grants.append(args)
+        return {"grant_id": "g1"}
+
+    save()
+    monkeypatch.setattr(worker, "_provider_alive", lambda record: False)
+    monkeypatch.setattr(store, "list_tasks", lambda *a, **k: list(records))
+    monkeypatch.setattr(own, "_gh_pr", gh_pr)
+    monkeypatch.setattr(GitHubAdapter, "pr_files", lambda self, repo, number: ["old.py", "new.py"])
+    monkeypatch.setattr(store, "grant_paths", grant)
+    return world_
+
+
+MOVE = ["move", "--pr", "42", "--repo", REPO, "--to", "taker", "--reason", "holder ran out of time"]
+
+
+def test_one_move_gives_an_ended_holders_pr_to_a_running_task(move_world, monkeypatch, capsys):
+    """Defect class (#3414): a PR stays bound to the branch and task of its dispatch, so its successor is refused."""
+    def accept(me):
+        monkeypatch.setenv(own.TASK_ENV, me)
+        code = own.main(["accept", "--pr", "42", "--repo", REPO])
+        monkeypatch.delenv(own.TASK_ENV)
+        return code, capsys.readouterr().out
+
+    assert "publish_branch_required" in accept("taker")[1]  # refusal 1 of the card
+    assert own.main(MOVE) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["successor"] == "taker" and receipt["moved_from"] == ["waiter"]
+    assert receipt["reviews"] == [{"task_id": "review-1", "run_nonce": "r" * 32, "status": "done"}]
+    [(granted, nonce, paths, reason, _ref, given)] = move_world.grants
+    assert (granted, nonce, paths, reason) == ("taker", "n" * 32, ["old.py", "new.py"], "holder ran out of time")
+    assert given == {"number": 42, "branch": "codex/x", "head": HEAD}
+    entry = own.load(move_world.path)["history"][-1]
+    assert (entry["event"], entry["successor"], entry["moved_from"]) == ("accepted", "taker", ["waiter"])
+    assert accept("taker")[0] == 0
+    # A new run of the old holder on the same branch cannot take it back while the new owner lives.
+    move_world.records[0]["status"] = "running"
+    assert "taker may still own this PR" in accept("waiter")[1]
+
+
+@pytest.mark.parametrize(("defect", "reason"), [
+    ("holder", "waiter may still own this PR"), ("caller", "coordinator's order"), ("dead", "not live"),
+    ("other-repo", "not a task of"), ("fork", "fork"), ("merged", "not open"), ("pushed", "changed while"),
+    ("rebased", "changed while"), ("stop-unproven", "waiter worked on this PR and is not proven stopped"),
+    ("earlier-stop-unproven", "earlier worked on this PR and is not proven stopped"),
+    ("accepted-meanwhile", "one owner at a time: late may still own this PR"),
+    ("trailer-stop-unproven", "split worked on this PR and is not proven stopped"),
+    ("keeper", "active keeper custody"), ("grant", "sealed"), ("unknown-task", "task not found"),
+])
+def test_a_refused_move_leaves_the_owner_in_place(move_world, monkeypatch, capsys, defect, reason):
+    """Defect class: a move makes a second writer, or gives a PR to a task that cannot finish it."""
+    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.orchestration import fleet_repos
+    from lu_machinery.orchestration.integration_sweep import GitHubAdapter
+
+    holder, taker, _ = move_world.records
+    argv = list(MOVE)
+    if defect == "holder":
+        holder["status"] = "running"
+    elif defect == "caller":
+        monkeypatch.setenv(own.TASK_ENV, "waiter")
+    elif defect == "dead":
+        taker["status"] = "done"
+    elif defect == "other-repo":
+        taker["repository"] = "org/other"
+    elif defect == "unknown-task":
+        argv[argv.index("taker")] = "nobody"
+    elif defect == "fork":
+        move_world.pr["isCrossRepository"] = True
+    elif defect == "merged":
+        move_world.pr["state"] = "MERGED"
+    elif defect == "pushed":
+        monkeypatch.setattr(GitHubAdapter, "pr_files", lambda *_: move_world.pr.update(headRefOid="b" * 40) or ["old.py"])
+    elif defect == "rebased":
+        monkeypatch.setattr(GitHubAdapter, "pr_files", lambda *_: move_world.pr.update(baseRefOid="b" * 40) or ["old.py"])
+    elif defect == "stop-unproven":  # a cancel whose stop was never acknowledged keeps the peer's charge
+        monkeypatch.setattr(worker, "_placement_released", lambda record: record["task_id"] != "waiter")
+    elif defect == "accepted-meanwhile":  # a worker dispatched on the branch accepts while the move reads the PR
+        def second_read(*_args, **_kwargs):
+            move_world.reads.append(1)
+            if len(move_world.reads) == 2:
+                late = {**holder, "task_id": "late", "status": "running"}
+                move_world.records.append(late)
+                with own.locked(move_world.path) as data:
+                    own.accept(data, repo=REPO, number=42, pr=move_world.pr, successor="late", records=[late], now=T0,
+                               predecessor=None, custody=False, rerun="unspent", repos=fleet_repos.load_fleet_repos())
+                before.update(own.load(move_world.path)["handoffs"])
+            return dict(move_world.pr)
+        monkeypatch.setattr(own, "_gh_pr", second_read)
+    elif defect == "trailer-stop-unproven":  # it wrote for the PR from another branch than its own
+        move_world.records.append({**holder, "task_id": "split", "publish_branch": "claude/split"})
+        move_world.pr["commits"] = [{"oid": "1" * 40, "messageHeadline": "Fix", "messageBody": "X-Agent: claude/split"},
+                                    {"oid": HEAD, "messageHeadline": "Merge branch 'main' into codex/x", "messageBody": ""}]
+        monkeypatch.setattr(worker, "_placement_released", lambda record: record["task_id"] != "split")
+    elif defect == "earlier-stop-unproven":  # it held the PR by a move, on a branch of its own
+        move_world.records.append({**holder, "task_id": "earlier", "publish_branch": "claude/earlier"})
+        with own.locked(move_world.path) as data:
+            data["history"].append({"event": "accepted", "at": T0.isoformat(), "pr": KEY, "successor": "earlier"})
+        monkeypatch.setattr(worker, "_placement_released", lambda record: record["task_id"] != "earlier")
+    elif defect == "keeper":
+        holder["status"] = "running"
+        with own.locked(move_world.path) as data:
+            own.transfer_to_keeper(data, repo=REPO, number=42, pr=move_world.pr, worker_task="waiter",
+                                   worker_nonce=holder["run_nonce"], records=move_world.records, now=T0, rerun="unspent",
+                                   repos=fleet_repos.load_fleet_repos(), trivial=True)
+        holder["status"] = "done"
+    elif defect == "grant":
+        def refuse(*_args, **_kwargs):
+            raise ValueError("grants are refused for sealed envelopes")
+        monkeypatch.setattr(store, "grant_paths", refuse)
+    move_world.save()
+    before = own.load(move_world.path)["handoffs"]
+    assert own.main(argv) == 1
+    refusal = json.loads(capsys.readouterr().out)
+    assert refusal["moved"] is False and reason in refusal["reason"]
+    assert own.load(move_world.path)["handoffs"] == before and move_world.grants == []
+
+
+def test_a_move_cut_off_before_its_grant_is_completed_by_the_same_move(move_world, monkeypatch, capsys):
+    """Defect class: files without the PR, or a PR whose half-made move can never be finished."""
+    from lu_machinery.dispatcher import store
+
+    grant = store.grant_paths
+
+    def cut_off(*args, dry_run=False):
+        if not dry_run:
+            raise OSError("disk full")
+        return grant(*args, dry_run=True)
+
+    monkeypatch.setattr(store, "grant_paths", cut_off)
+    assert own.main(MOVE) == 2 and move_world.grants == []
+    # Review and settlement ask the ledger: neither finds a task that owns the PR.
+    assert own.accepted_handoffs(move_world.path) == {}
+    capsys.readouterr()
+    monkeypatch.setattr(store, "grant_paths", grant)
+    assert own.main(MOVE) == 0 and len(move_world.grants) == 1
+    assert json.loads(capsys.readouterr().out)["moved_from"] == ["waiter"]
+
+
+def test_a_move_names_the_worker_behind_a_decision_owner(move_world, capsys):
+    """Defect class: the receipt names the person who decided and hides the task whose commits move."""
+    with own.locked(move_world.path) as data:
+        entry = {"successor": "decider", "accepted_at": T0.isoformat(), "mode": "handoff", "head": HEAD,
+                 "custody": [], "rerun_allowance": "unspent", "reason": "waits for a decision",
+                 "decision_owner": "decider", "pr_state": "OPEN"}
+        data["handoffs"][KEY] = entry
+        data["history"].append({"event": "accepted", "at": T0.isoformat(), "pr": KEY, **entry})
+    assert own.main(MOVE) == 0, capsys.readouterr().out
+    assert json.loads(capsys.readouterr().out)["moved_from"] == ["waiter"]
+
+
+def test_a_move_keeps_the_taker_out_of_settlement_until_it_owns_the_pr(move_world, monkeypatch, capsys):
+    """Defect class: the target starts to settle between the grant and the ledger write, and the PR has no owner."""
+    import fcntl
+
+    from lu_machinery.dispatcher import store
+
+    lock, seen, locked = store.record_path("taker").with_suffix(".json.lock"), [], own.locked
+
+    def watched(path):
+        with open(lock) as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.append("free")
+            except BlockingIOError:
+                seen.append("held")
+        return locked(path)
+
+    monkeypatch.setattr(own, "locked", watched)
+    assert own.main(MOVE) == 0
+    assert seen == ["held"] and json.loads(capsys.readouterr().out)["moved"]
+
+
 def test_documented_module_invocation_shows_help():
     import subprocess
     import sys

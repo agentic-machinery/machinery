@@ -118,6 +118,16 @@ def effective_scope(record: dict) -> list[str]:
     return list(dict.fromkeys(owned)) if record.get("owned_paths") else []
 
 
+def given_prs(record: dict) -> list[dict]:
+    """The open pull requests main gave this run (``pr_ownership move``): number, branch and head at that moment."""
+    return [grant["pull_request"] for grant in record.get("owned_path_grants") or [] if grant.get("pull_request")]
+
+
+def inherited_heads(record: dict) -> list[str]:
+    """Heads the run took over with a pull request: like the task start, their history is not its own work."""
+    return [given["head"] for given in given_prs(record)]
+
+
 def grants_used(record: dict, paths: Iterable[str]) -> list[dict]:
     """Each delivered path owned only through a grant, with its approval evidence."""
     from lu_machinery.guardrails.delegate_ownership import path_is_owned
@@ -138,7 +148,8 @@ def outside_owned(paths: Iterable[str], owned: Sequence[str]) -> list[str]:
 
 
 def delivered_paths(run: Callable[..., str], head_sha: str, upstream_sha: str, start_sha: str, *,
-                    commits_expected: bool = False, other_bases: Sequence[str] = ()) -> list[str]:
+                    commits_expected: bool = False, other_bases: Sequence[str] = (),
+                    inherited: Sequence[str] = ()) -> list[str]:
     """Every path the task's own commits touch, as settlement reads them.
 
     Exclude every ancestor of the task start, trusted upstream and already checked commits.
@@ -148,8 +159,11 @@ def delivered_paths(run: Callable[..., str], head_sha: str, upstream_sha: str, s
     from the trusted upstream's (#2153). Older Git and octopus merges cannot prove those edits
     absent.
     """
+    if inherited:  # only one the walk contains counts; this repository may lack the others
+        walked = run("rev-list", head_sha, "--not", upstream_sha, start_sha).split()
+        other_bases = (*other_bases, *(sha for sha in inherited if sha in walked))
     revision_range = (head_sha, "--not", upstream_sha, start_sha, *other_bases)
-    if commits_expected and not run("rev-list", "--max-count=1", *revision_range):
+    if commits_expected and not run("rev-list", "--max-count=1", head_sha, "--not", upstream_sha, start_sha):
         raise ValueError("empty ownership range with recorded commits ahead")
     version = tuple(int(part) for part in run("version").split()[2].split(".")[:2])
     if run("rev-list", "--min-parents=3" if version >= (2, 36) else "--min-parents=2", *revision_range):
@@ -300,7 +314,7 @@ def _pushed_paths(run: Callable[..., str], record: dict, updates: str) -> list[s
             continue
         if not _OBJECT_NAME.fullmatch(fields[1]):
             raise ValueError("pushed head must be a full object name")
-        paths += delivered_paths(run, fields[1], upstream_sha, start_sha)
+        paths += delivered_paths(run, fields[1], upstream_sha, start_sha, inherited=inherited_heads(record))
     return paths
 
 

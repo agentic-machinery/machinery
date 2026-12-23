@@ -50,6 +50,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -117,6 +118,11 @@ KEEPER_CUSTODY_USAGE = (
     "acknowledged before worker exit; repair custody is released only when a claude-cto successor accepts): "
     f"python -m {_MODULE} keeper-transfer --pr N --repo OWNER/NAME --nonce NONCE "
     "(--verdict-receipt JSON | --verdict-receipt-file PATH | --trivial)"
+)
+MOVE_USAGE = (
+    "move (the coordinator gives an open PR whose holder has ended, with its branch, reviews and round budget, "
+    "to a running write task; ownership only, never a merge gate): "
+    f"python -m {_MODULE} move --pr N --repo OWNER/NAME --to TASK --reason REASON"
 )
 _OWNERSHIP_FIELDS = frozenset({
     "successor", "predecessor", "accepted_at", "head", "custody",
@@ -770,8 +776,10 @@ def _head_commit(pr: Mapping[str, Any]) -> Mapping[str, Any] | None:
 def _head_task_ids(pr: Mapping[str, Any]) -> list[str]:
     """Task ids from well-formed ``X-Agent`` trailers on the PR head commit."""
     commit = _head_commit(pr)
-    if commit is None:
-        return []
+    return [] if commit is None else _commit_task_ids(commit)
+
+
+def _commit_task_ids(commit: Mapping[str, Any]) -> list[str]:
     parts = []
     for name in ("messageHeadline", "messageBody"):
         value = commit.get(name)
@@ -1364,6 +1372,27 @@ def _rerun_allowance(repo: str, number: int, head: str) -> str:
     return recovery.spent_reason(first) if first else "unspent"
 
 
+def _past_holders(data: Mapping[str, Any], records: list[dict[str, Any]], repo: str, number: int,
+                  pr: Mapping[str, Any]) -> set[str]:
+    """The tasks that held the PR: those the ledger ever accepted for it, the writers its commits name and the
+    writers dispatched on its branch.
+
+    A decision owner is a person or a seat, not a holder. A task that hands over to the keeper is one of these.
+    """
+    key = pr_key(repo, number)
+    return {
+        entry["successor"] for entry in data["history"]
+        if entry["event"] == "accepted" and entry.get("pr") == key and not decision_custody(entry)
+    } | {
+        # Every commit, not the head alone: GitHub's branch update puts an unsigned merge on top.
+        task_id for commit in pr.get("commits") or [] for task_id in _commit_task_ids(commit)
+    } | {
+        record["task_id"] for record in records
+        if record.get("mode") != "read-only" and same_repository(record.get("repository"), repo)
+        and pr.get("headRefName") in (record.get("publish_branch"), record.get("worktree_branch"))
+    }
+
+
 def accept(
     data: dict[str, Any],
     *,
@@ -1378,8 +1407,11 @@ def accept(
     rerun: str,
     repos: Mapping[str, Any],
     live: Callable[[Mapping[str, Any] | None], bool | None] | None = None,
+    order: str | None = None,
 ) -> dict[str, Any]:
     """Record ``successor`` as the PR's one owner; refuse while another live owner remains.
+
+    ``order`` is the coordinator's reason for a move; it takes the place of the publish branch below.
 
     Who owns the PR follows the owner check exactly (repository, legacy records, forks,
     accepted handoffs), so a same-named branch elsewhere never counts.
@@ -1396,14 +1428,14 @@ def accept(
     # The exported id is the running task. A record that is not in this snapshot
     # is not treated as workspace-write: the liveness check below still fails closed.
     task_id = os.environ.get(TASK_ENV)
-    if task_id:
+    key = pr_key(repo, number)
+    previous = data["handoffs"].get(key)
+    if task_id and not order and not (previous and previous["successor"] == task_id):
         _require_publish_branch(by_id.get(task_id), pr)
     if predecessor and not custody:
         raise OwnershipError("--from names a live predecessor and needs --custody")
     if (state := live(by_id.get(successor))) is not True:
         raise OwnershipError(f"successor {successor} is {'unknown' if state is None else 'not live'}")
-    key = pr_key(repo, number)
-    previous = data["handoffs"].get(key)
     releasing_repair = False
     if keeper_custody(previous):
         if previous.get("keeper_state") != "repair":
@@ -1445,6 +1477,7 @@ def accept(
         "head": pr["headRefOid"],
         "custody": list(CUSTODY_COVERS) if custody else [],
         "rerun_allowance": rerun,
+        **({"order": order, "moved_from": sorted(_past_holders(data, records, repo, number, pr) - {successor})} if order else {}),
     }
     data["handoffs"][key] = handoff
     if releasing_repair and isinstance(previous, Mapping):
@@ -2176,6 +2209,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"  {RECORDED_CUSTODY_USAGE}\n"
             f"  {RELEASE_CUSTODY_USAGE}\n"
             f"  {KEEPER_CUSTODY_USAGE}\n"
+            f"  {MOVE_USAGE}\n"
             f"  python -m {_MODULE} queue-exit --pr 42 --repo OWNER/NAME\n\n"
             "status custody.evidence is known or unknown. "
             "waiting_for_grace: the keeper has not acted. "
@@ -2186,7 +2220,7 @@ def build_parser() -> argparse.ArgumentParser:
             "LEARN_UKRAINIAN_DISPATCH_TASK_ID.\n"
             "accept and queue-exit need --repo OWNER/NAME: they never act on a repository they were not told.\n"
             "Outputs: JSON on stdout (check: one line per PR without a live owner);\n"
-            "  accept and keeper-transfer write shared ownership state. status and run-prs are read-only.\n"
+            "  accept, move and keeper-transfer write shared ownership state. status and run-prs are read-only.\n"
             "Exit codes: 0 accepted / may exit / every PR owned / status or inventory printed;\n"
             "  1 refused / keep waiting / a PR is ownerless;\n"
             "  2 GitHub, task records or ownership state unreadable, an owner unobservable (unknown), or a usage\n"
@@ -2237,7 +2271,17 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=KEEPER_CUSTODY_USAGE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    for sub in (accept, queue_exit, keeper_transfer):
+    move = subs.add_parser(
+        "move",
+        help="Coordinator: give an open PR whose holder has ended to a running write task",
+        description="Grants the task the PR's changed files and records it as the one owner, in one step. "
+                    "Refused while another task that may own the PR still runs, and from inside a dispatched worker.",
+        epilog=MOVE_USAGE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    move.add_argument("--to", required=True, help="Task id of the running write task that takes the PR")
+    move.add_argument("--reason", required=True, help="Why the PR moves, on one line. Example: holder ran out of time")
+    for sub in (accept, queue_exit, keeper_transfer, move):
         sub.add_argument("--pr", type=int, required=True, help="PR number, e.g. 42")
         sub.add_argument("--repo", required=True, type=_repo_slug,
                          help="owner/name of the PR's repository; never inferred from the checkout")
@@ -2350,6 +2394,62 @@ def accept_task_pr(
             "review_budget": "carried by the PR's review ledger; read it before acting"}
 
 
+def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
+    """The coordinator's order: ``to`` gets the PR's files and becomes its one owner, once every other owner ended."""
+    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+    from lu_machinery.orchestration.integration_sweep import GitHubAdapter
+
+    if not _single_line(reason):
+        raise OwnershipError("a move needs a one-line --reason")
+    if (caller := os.environ.get(TASK_ENV)) and "orchestrator" not in (store.read(caller) or {}):
+        raise OwnershipError("a move is the coordinator's order; a dispatched worker cannot give it")
+    # The files are GitHub's comparison of these two commits, so both are read before and after it.
+    fields = "state,isDraft,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,commits"
+    pr = _gh_pr(repo, number, fields=fields)
+    if pr.get("isCrossRepository") is not False:
+        raise OwnershipError("a fork's PR cannot move")
+    files = GitHubAdapter(Path.cwd()).pr_files(repo, number)
+    rerun, repos = _rerun_allowance(repo, number, pr["headRefOid"]), load_fleet_repos()
+    store.read(to)  # an unknown task never creates a lock file
+    # The task's lock keeps it out of settlement until it owns the PR. The relay takes the two locks in this order too.
+    with store.task_state_lock(store.record_path(to)):
+        again = _gh_pr(repo, number, fields=fields)
+        if any(again.get(name) != pr.get(name) for name in ("state", "headRefOid", "headRefName", "baseRefName", "baseRefOid")):
+            raise OwnershipError("the PR changed while it was read; run the move again")
+        with locked(state_path()) as data:
+            records = store.list_tasks(strict=True)  # under the lock, so whoever the ledger names is among them
+            target = next((record for record in records if record.get("task_id") == to), None)
+            if target is None or not same_repository(target.get("repository"), repo):
+                raise OwnershipError(f"{to} is not a task of {repo}")
+            moved, now = copy.deepcopy(data), datetime.now(UTC)
+            handoff = accept(moved, repo=repo, number=number, pr=pr, successor=to, records=records, predecessor=None,
+                             custody=False, now=now, rerun=rerun, repos=repos, order=reason)
+            holders = _past_holders(data, records, repo, number, pr) - {to}
+            for past in records:
+                # An ended record is no proof that a process or a peer stopped: a lost stop leaves both open.
+                if past.get("task_id") in holders and worker._terminal_child_unsettled_state(past) is not None:
+                    raise OwnershipError(f"{past['task_id']} worked on this PR and is not proven stopped")
+            grant = partial(store.grant_paths, to, target["run_nonce"], files, reason, f"move of {pr_key(repo, number)}",
+                            {"number": number, "branch": pr["headRefName"], "head": pr["headRefOid"]})
+            grant(dry_run=True)  # a target that cannot take the files gets no PR
+            # No task owns the PR until the grant is durable: a move cut off here leaves it with the coordinator, and
+            # the same command completes it.
+            _put_decision_custody(data, repo=repo, number=number, head=pr["headRefOid"], reason=f"unfinished move to {to}",
+                                  decision_owner=CTO_INBOX, now=now, rerun=rerun)
+            _save(state_path(), data)
+            grant_id = grant()["grant_id"]
+            data.clear()
+            data.update(moved)
+    reviews = [
+        {name: row.get(name) for name in ("task_id", "run_nonce", "status")} for row in records
+        if row.get("pr") == number and row.get("pinned_head") == pr["headRefOid"]
+        and same_repository(row.get("repository"), repo)
+    ]
+    return {"moved": True, "pr": pr_key(repo, number), **handoff, "grant_id": grant_id, "reviews": reviews,
+            "review_budget": "carried by the PR's review ledger; read it before acting"}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -2363,6 +2463,13 @@ def main(argv: list[str] | None = None) -> int:
                 return peer_relay.print_review_call("pr-accept", {
                     "repo": args.repo, "pr": args.pr, "head": peer_relay.placed_head(),
                 })
+        if args.command == "move":
+            try:
+                print(json.dumps(move_pr(args.repo, args.pr, args.to, args.reason)))
+                return 0
+            except (OwnershipError, ValueError) as exc:
+                print(json.dumps({"moved": False, "reason": str(exc)}))
+                return 1
         path = state_path()
         if args.command == "run-prs":
             print(json.dumps(_run_prs(args.task_id, args.run_nonce, path), indent=2, sort_keys=True))

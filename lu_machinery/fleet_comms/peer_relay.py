@@ -637,8 +637,10 @@ def _scope(record: Mapping[str, Any]) -> dict[str, Any]:
     """The ``scope`` reply: the fields the peer's hook and attribution read, grants cut to what the hook uses."""
     scope = {name: record.get(name) for name in SCOPE_FIELDS}
     grants = record.get("owned_path_grants", [])  # a fresh task has none until a coordinator grants a path
-    scope["owned_path_grants"] = ([{field: grant.get(field) for field in _GRANT_FIELDS} if isinstance(grant, dict)
-                                   else grant for grant in grants] if isinstance(grants, list) else grants)
+    scope["owned_path_grants"] = ([{field: grant.get(field) for field in _GRANT_FIELDS}
+                                   | ({"pull_request": grant["pull_request"]} if grant.get("pull_request") else {})
+                                   if isinstance(grant, dict) else grant for grant in grants]
+                                  if isinstance(grants, list) else grants)
     return scope
 
 
@@ -989,7 +991,7 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if branch == recorded and not held and record.get("pr") not in (None, number):
         raise Refused("relay_review_pr_mismatch")
     if verb == "pr-accept":
-        allowed = branch == recorded
+        allowed = held or branch == recorded
     elif owner:
         allowed = held or (own and verb == "review-wait")  # a run may always read the review it ordered
     elif own:

@@ -1518,7 +1518,8 @@ def _enforce_delivery(record: dict) -> None:
                 with git.ownership_git(record) as run:
                     upstream_sha = run("rev-parse", "--verify", "refs/heads/upstream^{commit}")
                     paths = ownership.delivered_paths(run, record["head_sha"], upstream_sha, start_sha,
-                                                      commits_expected=True)
+                                                      commits_expected=True,
+                                                      inherited=ownership.inherited_heads(record))
                 if "audit_before" in record or "audit_peer" in record:
                     record["audit_committed"] = [path for path in paths if path]
                 cause = _outside_cause(paths, owned)

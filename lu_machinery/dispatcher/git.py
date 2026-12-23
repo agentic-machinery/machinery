@@ -251,9 +251,7 @@ def ownership_git(record: dict, head: str | None = None):
     base = verifiable_origin_base(record["worktree_base_ref"])
     base_sha, start_sha = ownership.task_base_and_start(record)
     delivery_ref = f"refs/heads/{record['worktree_branch']}"
-    allowed_refs = {delivery_ref}
-    if record.get("publish_branch") is not None:
-        allowed_refs.add(f"refs/heads/{record['publish_branch']}")
+    allowed_refs = set(_delivery_refs(record))
     # Ignore unrecorded branch names so an observed ref cannot widen delivery trust.
     if record.get("remote_ref") in allowed_refs:
         delivery_ref = record["remote_ref"]
@@ -1359,6 +1357,15 @@ def credited_commits(record: dict, head: str) -> tuple[list[str] | None, str]:
     return sorted(commits), "computed"
 
 
+def _delivery_refs(record: dict) -> list[str]:
+    """The remote branches this run may deliver on: the recorded ones, then those of the pull requests main gave it."""
+    from lu_machinery.dispatcher import ownership
+
+    names = [record["worktree_branch"], record.get("publish_branch"),
+             *(given["branch"] for given in ownership.given_prs(record))]
+    return list(dict.fromkeys(f"refs/heads/{name}" for name in names if name is not None))
+
+
 def snapshot_delivery(spec: TaskSpec, record: dict) -> dict:
     from lu_machinery.dispatcher import ownership
 
@@ -1381,6 +1388,10 @@ def snapshot_delivery(spec: TaskSpec, record: dict) -> dict:
             if scoped:
                 ownership.verify_task_commits(partial(_verification_git, spec.worktree), base_sha, start_sha)
             raise
+        if inherited := ownership.inherited_heads(record):  # what an earlier holder committed is no delivery of this run
+            walked = local(["rev-list", f"{start_sha}..HEAD"]).stdout.split()
+            ahead = int(local(["rev-list", "--count", f"{start_sha}..HEAD", "--not",
+                               *(sha for sha in inherited if sha in walked)]).stdout)
         delivery.update(head_sha=head, commits_ahead=ahead)
         # --ignore-submodules=none overrides submodule.<name>.ignore and diff.ignoreSubmodules, so a submodule
         # edit or new submodule commit is reported whatever the tree configures. stat_integrity forces
@@ -1401,10 +1412,7 @@ def snapshot_delivery(spec: TaskSpec, record: dict) -> dict:
             delivery["push_state"] = "not_applicable"
             delivery["push_state_reason"] = "read_only"
         else:
-            branches = [record["worktree_branch"]]
-            if delivery["publish_branch"] is not None:
-                branches.append(delivery["publish_branch"])
-            refs = list(dict.fromkeys(f"refs/heads/{name}" for name in branches))
+            refs = _delivery_refs(record)
             remote_url = record["worktree_remote_url"]
             if verification_origin(spec.worktree) != remote_url:
                 raise ValueError("origin URL changed since dispatch")
@@ -1757,8 +1765,8 @@ def merged_delivery(record: dict) -> dict | None:
                 parent = _fetch_merged_parent(run, merge_sha, record)
                 # The exit snapshot may be a reset to the squash merge. Count the PR head's own range.
                 commits_expected = exact_delivery or bool(run("rev-list", "--max-count=1", f"{start}..{pr_head}"))
-                history = ownership.delivered_paths(
-                    run, pr_head, parent, start, commits_expected=commits_expected)
+                history = ownership.delivered_paths(run, pr_head, parent, start, commits_expected=commits_expected,
+                                                    inherited=ownership.inherited_heads(record))
                 # GitHub can merge the base into the PR after the worker's last push.
                 snapshot_covered = (snapshot_covered or exact_snapshot or snapshot == merge_sha or
                                     snapshot in run("rev-list", pr_head, "--not", parent, start).splitlines())
@@ -2130,6 +2138,14 @@ def _published_pull_request(record: dict, branch: str, tip: str, default: str) -
     return exact[0]
 
 
+def _is_head_of(record: dict, given: dict, tip: str) -> bool:
+    """Whether ``tip`` is the last head of the pull request main gave the run."""
+    repo, _ = _repo_and_base(record)
+    return repo is not None and any(
+        pr.get("number") == given["number"] and _same_repo_pr(pr, repo) and pr["head"].get("sha") == tip
+        for pr in _branch_pulls(repo, given["branch"]))
+
+
 def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: str, tip: str,
                      held: str | None) -> tuple[str, bool]:
     """Bind the ownership walk to the advertised default, before this PR entered its history."""
@@ -2222,10 +2238,11 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         raise refuse("record")
     ref = f"refs/heads/{branch}"
 
-    def advertised() -> str | None:
-        listing = _verification_git(tree, "ls-remote", "--", remote, ref, credential_remote=remote,
+    def advertised(name: str | None = None) -> str | None:
+        name = name or ref
+        listing = _verification_git(tree, "ls-remote", "--", remote, name, credential_remote=remote,
                                     timeout=VERIFICATION_FETCH_TIMEOUT)
-        return next((sha for sha, name in (line.split() for line in listing.splitlines()) if name == ref), None)
+        return next((sha for sha, found in (line.split() for line in listing.splitlines()) if found == name), None)
 
     try:
         _git(tree, "check-ref-format", ref, isolate=True)
@@ -2244,9 +2261,18 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         except subprocess.CalledProcessError:
             raise refuse("not_descendant") from None
         held = advertised()
+        # The worker may have pushed this tip to a pull request main gave it: that is the publication, not a second
+        # branch. Once merged, its branch may be gone; ``_placed_upstream`` then checks the merged pull request.
+        for given in ownership.given_prs(record) if held != tip else ():
+            seen = advertised(f"refs/heads/{given['branch']}")
+            if seen == tip or _is_head_of(record, given, tip):
+                branch, ref, held = given["branch"], f"refs/heads/{given['branch']}", seen
+                break
         try:
             upstream, published = _placed_upstream(record, tree, run, branch, tip, held)
-            paths = sorted(set(ownership.delivered_paths(run, tip, upstream, start, commits_expected=True)) - {""})
+            paths = sorted(set(ownership.delivered_paths(
+                run, tip, upstream, start, commits_expected=True,
+                inherited=ownership.inherited_heads(record))) - {""})
             if refuse_paths(paths):
                 raise refuse("outside_owned_paths")
             # Only ownership excludes upstream. Keep the original bundle-wide LFS check, including
@@ -2273,6 +2299,13 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     try:
         if held not in (expected, tip) and not published:
             raise refuse("remote_moved")
+        if held != tip and not published:
+            # Work on top of a given pull request belongs to that one. Its head may have moved on since, and it may
+            # have merged with this tip in it: settlement then finds the same merge.
+            given_work = set(ownership.inherited_heads(record)).intersection(run("rev-list", tip, "--not", start).split())
+            published = bool(given_work) and merged_delivery(dict(record, head_sha=tip, commits_ahead=1)) is not None
+            if given_work and not published:
+                raise refuse("given_pr_differs")
         if held != tip and not published:
             try:
                 _require_public_push(tree, remote, ref, tip)

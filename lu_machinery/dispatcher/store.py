@@ -1265,8 +1265,13 @@ def _grant_worktree(record: dict) -> Path:
     return Path(record["worktree_path"]).resolve(strict=True)
 
 
-def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, approval_ref: str) -> dict:
-    """Append attributable approval for an honest worker; caller identity is unauthenticated."""
+def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, approval_ref: str,
+                pull_request: dict | None = None, *, dry_run: bool = False) -> dict:
+    """Append attributable approval for an honest worker; caller identity is unauthenticated.
+
+    ``pull_request`` (number, branch, head) is an open one the run gets with its files (``pr_ownership move``).
+    ``dry_run`` makes every check and writes nothing.
+    """
     from lu_machinery.dispatcher import ownership
 
     if not reason.strip() or not approval_ref.strip() or not paths:
@@ -1291,7 +1296,8 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
             raise ValueError("task worktree changed during grant validation")
         ownership.effective_scope(record)
         request = dict(task_id=task_id, run_nonce=run_nonce, owned_paths=normalized,
-                       reason=reason, approval_ref=approval_ref)
+                       reason=reason, approval_ref=approval_ref,
+                       **({"pull_request": pull_request} if pull_request else {}))
         grant = next((old for old in record.get("owned_path_grants", [])
                       if all(old.get(key) == value for key, value in request.items())), None)
         if grant is None:
@@ -1299,7 +1305,8 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
                          repository_id=record.get("repository_id"), granted_at=now(),
                          granted_by=caller or os.environ.get("SESSION_HANDOFF_AGENT") or "unknown-seat",
                          granted_by_authenticated=False)
-            _write(path, record, grant=grant)
+            if not dry_run:
+                _write(path, record, grant=grant)
         return dict(task_id=task_id, run_nonce=run_nonce, grant_id=grant["grant_id"],
                     owned_paths=normalized, effective_scope=ownership.effective_scope(record), grant=grant)
 
