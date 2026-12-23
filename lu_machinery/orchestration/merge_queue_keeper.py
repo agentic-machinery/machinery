@@ -27,6 +27,7 @@ if __package__ in (None, ""):
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.common.github_client import GitHubRateLimited
+from lu_machinery.common.pr_hold import on_hold as _hold
 from lu_machinery.common.repo_root import MachineryConfigError, configured_github_slug, state_root
 from lu_machinery.gh_merge_queue_status import extract_pr_number
 from lu_machinery.github_check_rollup import (
@@ -87,8 +88,6 @@ FLOOR = 500
 # Unchanged errors are printed again once an hour. Steady PR lines print only when they change.
 _SUMMARY = timedelta(hours=1)
 MARKER = "<!-- mq-keeper head={head} reason={reason} -->"
-HOLD_TITLE = re.compile(r"\[(?:needs operator go|hold)\]", re.I)
-HOLD_LABELS = {"needs-operator-go", "hold", "do-not-merge", "blocked"}
 # No recorded approval for the head that would merge, only some of a Ukrainian
 # profile's seats (#12020), or a declared item denominator that is not fully
 # covered (#12257). All of these surface as needs-CF, so a queued partial is revoked.
@@ -1137,22 +1136,6 @@ def _run_verify_gate(
     if bad:
         return False, bad, "verify_run area missing or failed"
     return True, areas, ""
-
-
-def _hold(row: Mapping[str, Any]) -> bool | None:
-    title = row.get("title")
-    labels = row.get("labels")
-    if not isinstance(title, str) or not isinstance(labels, (list, dict)):
-        return None
-    if isinstance(labels, dict):
-        if labels.get("pageInfo", {}).get("hasNextPage") or labels.get("totalCount", 0) > len(labels.get("nodes", [])):
-            return None
-        labels = labels.get("nodes")
-    if not isinstance(labels, list) or not all(
-        isinstance(item, dict) and isinstance(item.get("name"), str) for item in labels
-    ):
-        return None
-    return bool(HOLD_TITLE.search(title) or any(item["name"].casefold() in HOLD_LABELS for item in labels))
 
 
 def _exit_unreported(previous: Mapping[str, Any], number: int, head: str) -> bool:

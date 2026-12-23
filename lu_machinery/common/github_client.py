@@ -55,6 +55,7 @@ from urllib.parse import quote, quote_plus, urlencode, urlsplit
 
 from lu_machinery import state_paths
 from lu_machinery.common import github_usage, json_depth
+from lu_machinery.common.pr_hold import on_hold
 from lu_machinery.common.repo_root import configured_host_state_root, machinery_path, state_root
 
 # Deepest JSON this module reads (json_depth): request and response bodies.
@@ -5069,10 +5070,6 @@ def _rest_read(operation, repo, fields, *, runner=None, env=None, cwd=None, **kw
     return _result_process(["github", operation], result, {}, kwargs)
 
 
-# GitHub computes ``mergeStateStatus`` per pull request (about 0.1 s each) and ends a query after ten seconds.
-SNAPSHOT_BATCH = 25
-
-
 def queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
     """Queue-only GraphQL fields joined to ordinary conditional REST reads; a landing flow."""
     with _landing_operation("queue-read"):
@@ -5093,7 +5090,6 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
                 "--repo": [repo],
                 "--state": ["open"],
                 "--limit": ["1000"],
-                # Without mergeStateStatus: with it, the list reads every pull request once more (#3379).
                 "--json": ["id,number,title,isDraft,headRefOid,baseRefName,labels"],
             },
             [],
@@ -5104,41 +5100,50 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
         if ordinary.error:
             return _result_process(["github", operation], ordinary, {}, kwargs)
         rows = ordinary.value
-        queues = " ".join(
+        for row in rows:
+            # The merge state costs one read per pull request; no draft or held one can merge (#3379).
+            if row["isDraft"] is True or on_hold(row) is True:
+                continue
+            detail = _read_command(
+                client,
+                "pr",
+                "view",
+                {"--repo": [repo], "--json": [",".join((*row, "mergeStateStatus"))]},
+                [str(row["number"])],
+                timeout=timeout,
+                fresh=True,
+            )
+            if detail.error:
+                return _result_process(["github", operation], detail, {}, kwargs)
+            observations.append(detail)
+            row.update(detail.value)
+        selections = "__typename " + " ".join(
+            f"p{r['number']}:pullRequest(number:{r['number']}){{isInMergeQueue autoMergeRequest{{enabledAt}}}}"
+            for r in rows
+        )
+        selections += " " + " ".join(
             f"q{i}:mergeQueue(branch:{json.dumps(branch)}){{url}}"
             for i, branch in enumerate(sorted(fields["branches"]))
         )
-        facts = "isInMergeQueue mergeStateStatus autoMergeRequest{enabledAt}"
-        repository = {}
-        for start in range(0, len(rows) or 1, SNAPSHOT_BATCH):
-            batch = rows[start : start + SNAPSHOT_BATCH]
-            selections = " ".join(
-                f"p{r['number']}:pullRequest(number:{r['number']}){{{facts}}}" for r in batch
-            )
-            query = (
-                "query($owner:String!,$name:String!){rateLimit{remaining cost resetAt} "
-                "repository(owner:$owner,name:$name){__typename "
-                + (selections if start else f"{selections} {queues}")
-                + "}}"
-            )
-            response = client.request(
-                "POST",
-                "graphql",
-                payload={"query": query, "variables": {"owner": owner, "name": name}},
-                timeout=timeout,
-            )
-            if response.error:
-                return _result_process(["github", operation], response, {}, kwargs)
-            observations.append(response)
-            data = response.value.get("data")
-            if not isinstance(data, dict) or not isinstance(data.get("repository"), dict):
-                return _result_process(["github", operation], Result(error="github_queue_unknown"), {}, kwargs)
-            repository.update(data["repository"])
-        data["repository"] = repository
+        query = (
+            "query($owner:String!,$name:String!){rateLimit{remaining cost resetAt} repository(owner:$owner,name:$name){"
+            + selections
+            + "}}"
+        )
+        response = client.request(
+            "POST", "graphql", payload={"query": query, "variables": {"owner": owner, "name": name}}, timeout=timeout
+        )
+        if response.error:
+            return _result_process(["github", operation], response, {}, kwargs)
+        observations.append(response)
+        data = response.value.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("repository"), dict):
+            return _result_process(["github", operation], Result(error="github_queue_unknown"), {}, kwargs)
+        repository = data["repository"]
         for row in rows:
             membership = repository.pop(f"p{row['number']}", None)
-            for field in ("isInMergeQueue", "mergeStateStatus", "autoMergeRequest"):
-                row[field] = membership.get(field) if isinstance(membership, dict) else None
+            row["isInMergeQueue"] = membership.get("isInMergeQueue") if isinstance(membership, dict) else None
+            row["autoMergeRequest"] = membership.get("autoMergeRequest") if isinstance(membership, dict) else None
         repository["pullRequests"] = {"totalCount": len(rows), "pageInfo": {"hasNextPage": False}, "nodes": rows}
         value = response.value
     elif operation == "queue-status":

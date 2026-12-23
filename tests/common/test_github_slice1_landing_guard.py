@@ -13,7 +13,6 @@ import ast
 import email.utils
 import json
 import os
-import re
 import subprocess
 import time
 from pathlib import Path
@@ -886,41 +885,32 @@ def test_landing_flow_adapters_admit_at_zero(tmp_path, monkeypatch):
     ]
 
 
-def test_queue_snapshot_reads_no_pull_request_one_by_one(tmp_path, monkeypatch):
-    """Defect class: the snapshot's cost grows by one request per open pull request (#3379)."""
-    count = 2 * gh.SNAPSHOT_BATCH + 1
+def test_queue_snapshot_reads_the_detail_of_mergeable_candidates_only(tmp_path, monkeypatch):
+    """Defect class: the snapshot costs one more request for every draft and held pull request (#3379)."""
+    states = {1: {"draft": True}, 2: {"labels": [{"name": "hold"}]}, 3: {"title": "[hold] later"}, 4: {}}
+    rows = [
+        {"number": n, "node_id": f"PR_{n}", "title": "t", "state": "open", "draft": False, "labels": [],
+         "head": {"sha": HEAD}, "base": {"ref": "main"}, **state}
+        for n, state in states.items()
+    ]
 
     def reply(method, endpoint, body):
-        if endpoint != "graphql":
-            rows = [
-                {"number": n, "node_id": f"PR_{n}", "title": "t", "state": "open", "draft": False, "labels": [],
-                 "head": {"sha": HEAD}, "base": {"ref": "main"}}
-                for n in range(1, count + 1)
-            ]
-            return gh.Response(200, {}, json.dumps(rows).encode())
-        query = json.loads(body)["query"]
-        numbers = [int(n) for n in re.findall(r"pullRequest\(number:(\d+)\)", query)]
-        assert len(numbers) <= gh.SNAPSHOT_BATCH
-        repository = {
-            f"p{n}": {"isInMergeQueue": n == count, "mergeStateStatus": "CLEAN", "autoMergeRequest": None}
-            for n in numbers
-        }
-        if "mergeQueue(branch:" in query:
-            repository["q0"] = {"url": "u"}
-        data = {"rateLimit": {"remaining": 4000, "cost": 1, "resetAt": "t"}, "repository": repository}
-        return gh.Response(200, {}, json.dumps({"data": data}).encode())
+        if endpoint == "graphql":
+            members = {f"p{n}": {"isInMergeQueue": n == 2, "autoMergeRequest": None} for n in states}
+            data = {"rateLimit": {"remaining": 4000, "cost": 1}, "repository": {**members, "q0": {"url": "u"}}}
+            return gh.Response(200, {}, json.dumps({"data": data}).encode())
+        value = {**rows[3], "mergeable_state": "clean"} if endpoint.endswith("/pulls/4") else rows
+        return gh.Response(200, {}, json.dumps(value).encode())
 
     wire = Wire(reply)
     client = store(tmp_path, wire)
     monkeypatch.setattr(gh, "GitHubClient", lambda **kwargs: client)
     result = gh.queue_read("queue-snapshot", "o/r", {"branches": ["main"]}, capture_output=True, text=True)
     assert result.returncode == 0
-    assert [call[1] for call in wire.sent] == ["GET", "POST", "POST", "POST"]
-    data = json.loads(result.stdout)["data"]
-    nodes = data["repository"]["pullRequests"]["nodes"]
-    assert data["repository"]["q0"] == {"url": "u"} and data["rateLimit"]["remaining"] == 4000
-    assert [node["number"] for node in nodes if node["isInMergeQueue"]] == [count]
-    assert {node["mergeStateStatus"] for node in nodes} == {"CLEAN"} and len(nodes) == count
+    assert [call[2].split("?")[0] for call in wire.sent] == ["repos/o/r/pulls", "repos/o/r/pulls/4", "graphql"]
+    nodes = json.loads(result.stdout)["data"]["repository"]["pullRequests"]["nodes"]
+    assert [(node["number"], node["isInMergeQueue"]) for node in nodes] == [(1, False), (2, True), (3, False), (4, False)]
+    assert nodes[3]["mergeStateStatus"] == "CLEAN" and nodes[3]["headRefOid"] == HEAD
 
 
 def test_every_refusal_reason_is_from_the_closed_set():
