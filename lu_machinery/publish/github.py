@@ -1054,11 +1054,7 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     def get_json(endpoint: str) -> object:
         """One raw REST read for the shared infrastructure proof; None when it is unreadable."""
         try:
-            result = runner(
-                ["gh", "api", "--method", "GET", endpoint], cwd=cwd, env=dict(environment),
-                capture_output=True, text=True, check=False, timeout=30,
-            )
-            return json_depth.loads(result.stdout, max_depth=512) if result.returncode == 0 else None
+            return _dismiss_get(runner, endpoint, cwd, environment)
         except (OSError, TypeError, ValueError, subprocess.SubprocessError):
             return None
 
