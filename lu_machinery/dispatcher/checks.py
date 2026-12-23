@@ -721,6 +721,7 @@ def check_branch_author_families(
     red_team = (args.review_mode or "").strip().casefold() == "red_team"
     try:
         tip, base = default_branch_review_base(repo, head_sha)
+        args.review_base = base  # the record keeps it: main can later absorb a part of the reviewed range
         # Untrailered history is admissible only to a red team, by an existing admission receipt.
         history = (
             admitted_unknown_history(repository=repository["github"], branch=args.branch, head_sha=head_sha,

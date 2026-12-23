@@ -507,6 +507,8 @@ def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, m
     if refusal is None:
         record = dispatch(*review, agent=agent, model=model)
         assert (record["model"], record["review_branch"], record["pinned_head"]) == (model, "review/target", head)
+        # The recorder compares a later clean update with the diff this review reads (#3319).
+        assert record["review_base_sha"] == run("rev-parse", "origin/main")
     else:
         stage = "route_eligibility" if refusal == "is retired in the model catalog" else "review_setup_refusal"
         dispatch(*review, agent=agent, model=model, expected=2, refusal=stage)

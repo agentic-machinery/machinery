@@ -3199,23 +3199,25 @@ def _own_diff(repo_root: Path, start: str, end: str) -> tuple[bytes, set[bytes]]
         return git("patch-id", "--verbatim", stdin=patch), set(paths.split(b"\0")) - {b""}
 
 
-def _require_clean_update(repo_root: Path, *, reviewed: str, head: str) -> None:
+def _require_clean_update(repo_root: Path, *, reviewed: str, base: object, head: str) -> None:
     """``head`` is one clean merge of the default branch onto ``reviewed`` that leaves the PR's own diff alone.
 
-    The merged part of the default branch may touch no file of the PR: a clean merge can still change what an
-    unchanged line of the same file does.
+    ``base`` is the merge base the review ran on, from its dispatch record. Today's merge base can be a later
+    commit, when the default branch has taken in a part of the reviewed range. The merged part of the default
+    branch may touch no file of the PR: a clean merge can still change what an unchanged line of the same file does.
     """
     try:
+        if not isinstance(base, str) or not SHA.fullmatch(base):
+            raise RecordError("the review has no merge base on record")
         _import_commit(repo_root, head)
         base_tip, _ = default_branch_review_base(repo_root, head)
         merged = clean_base_merge_descent(repo_root, approved=reviewed, head=head, base_tip=base_tip)
         if merged is None:
             raise RecordError("it is not one clean merge of the default branch onto the reviewed head")
-        _, old_base = default_branch_review_base(repo_root, reviewed, fetch=False)
-        own, paths = _own_diff(repo_root, old_base, reviewed)
+        own, paths = _own_diff(repo_root, base, reviewed)
         if not paths or own != _own_diff(repo_root, merged[0], head)[0]:
             raise RecordError("the PR's own diff changed")
-        if paths & _own_diff(repo_root, old_base, merged[0])[1]:
+        if paths & _own_diff(repo_root, base, merged[0])[1]:
             raise RecordError("the merged part of the default branch touches a file of the PR")
     except (RecordError, OSError, subprocess.SubprocessError) as exc:
         raise RecordError(f"{HEAD_MOVED}: {exc}") from exc
@@ -5547,7 +5549,7 @@ def record(
     carried_from = None
     if head != sha:
         # One clean update from the default branch keeps the approval: every check below runs at the new head (#3319).
-        _require_clean_update(review_root, reviewed=sha, head=head)
+        _require_clean_update(review_root, reviewed=sha, base=task.get("review_base_sha"), head=head)
         carried_from, sha = sha, head
     unknown_history = (
         admitted_unknown_history(
@@ -5657,7 +5659,13 @@ def record(
         effort=review.effort,
     )
     posted = False
-    with pr_lock(repository, number, lock_root):
+    with ExitStack() as locks:
+        if carried_from is not None:
+            # No review of this PR may start between the lineage check and the published approval.
+            from lu_machinery.dispatcher.git import review_budget_lock
+
+            locks.enter_context(review_budget_lock(repository, tasks_root=task_root))
+        locks.enter_context(pr_lock(repository, number, lock_root))
         # The PR may move while an earlier recorder owns the lock.
         current = _pr(github.active, branch, number)
         if current.get("headRefOid") != sha:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 
 import pytest
 
+from lu_machinery.dispatcher.git import review_budget_lock
 from lu_machinery.orchestration.integration_sweep import lookup_verdict, parse_marker
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review.review_lineage import check_lineage, dispatched_rounds, lineage_runs
@@ -33,7 +35,7 @@ def carry(budget_merge_repo, monkeypatch, tmp_path):  # noqa: F811 - the importe
     git("update-ref", "refs/heads/main", base)
     git("remote", "add", "origin", str(repo))
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
-    write_task(tasks, task_id=TASK, worktree_base_sha=approved, pr=42, require_review_verdict=True)
+    write_task(tasks, task_id=TASK, worktree_base_sha=approved, review_base_sha=root, pr=42, require_review_verdict=True)
     heads = [approved]
     monkeypatch.setattr(recorder, "_review_repository_root", lambda *_a, **_k: repo)
     monkeypatch.setattr(recorder, "_pr", lambda *_a: {
@@ -146,12 +148,68 @@ def test_any_other_moved_head_needs_a_new_review(carry, change, reason):
     assert carry.calls["posts"] == 1
 
 
+def test_the_reviewed_diff_counts_from_the_base_of_the_review(carry):
+    """Defect class: main takes in a part of the reviewed range, and its files drop out of the comparison."""
+    shared = carry.commit(carry.files(0, 0, "shared\n"), carry.root)
+    reviewed = carry.commit(carry.files(1, 0, "shared\n"), shared)
+    write_task(carry.tasks, task_id=TASK, worktree_base_sha=reviewed, review_base_sha=carry.root, pr=42,
+               require_review_verdict=True)
+    carry.heads.append(reviewed)
+    carry.record()
+    absorbed = carry.commit(carry.files(0, 0, "shared\n"), carry.root, shared)
+    newer = carry.commit(carry.files(0, 0, "changed again\n"), absorbed)
+    carry.git("update-ref", "refs/heads/main", newer)
+    carry.heads.append(carry.commit(carry.files(1, 0, "changed again\n"), reviewed, newer))
+    with pytest.raises(recorder.RecordError, match="own diff changed"):
+        carry.record()
+
+
+@pytest.mark.parametrize("base", [None, "main"])
+def test_a_review_without_a_recorded_base_is_not_carried(carry, base):
+    """Defect class: a review from before the base was recorded is compared with a base nobody read."""
+    write_task(carry.tasks, task_id=TASK, worktree_base_sha=carry.approved, review_base_sha=base, pr=42,
+               require_review_verdict=True)
+    carry.record()
+    carry.heads.append(carry.candidate)
+    with pytest.raises(recorder.RecordError, match="no merge base on record"):
+        carry.record()
+
+
+def test_no_review_can_start_while_an_approval_is_carried(carry, monkeypatch):
+    """Defect class: a review dispatched after the lineage check runs beside the carried approval."""
+    carry.record()
+    carry.heads.append(carry.candidate)
+    outcomes = []
+
+    def dispatch():
+        try:
+            with review_budget_lock(REPOSITORY, tasks_root=carry.tasks, timeout=0):
+                outcomes.append("started")
+        except TimeoutError:
+            outcomes.append("waits")
+
+    def beside(function):
+        def call(*args, **kwargs):
+            other = threading.Thread(target=dispatch)
+            other.start()
+            other.join(30)
+            return function(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(recorder, "_require_approval_to_carry", beside(recorder._require_approval_to_carry))
+    monkeypatch.setattr(recorder, "_post_comment", beside(recorder._post_comment))
+    assert carry.record()["carried_from"] == carry.approved
+    assert outcomes == ["waits", "waits"]
+    dispatch()
+    assert outcomes[-1] == "started"
+
+
 @pytest.mark.parametrize("kind", ["high tier", "unknown tier", "learner content", "critical path", "high risk review"])
 def test_a_high_tier_critical_or_learner_change_needs_a_new_review(carry, monkeypatch, kind):
     """Defect class: an update carries an approval of a change whose tier always needs a fresh read."""
     if kind == "high risk review":
-        write_task(carry.tasks, task_id=TASK, worktree_base_sha=carry.approved, pr=42, require_review_verdict=True,
-                   review_risk="high")
+        write_task(carry.tasks, task_id=TASK, worktree_base_sha=carry.approved, review_base_sha=carry.root, pr=42,
+                   require_review_verdict=True, review_risk="high")
     carry.record()
     carry.heads.append(carry.candidate)
     if kind == "high tier":
