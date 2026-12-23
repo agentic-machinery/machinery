@@ -1172,6 +1172,17 @@ def test_invalid_track_shares_are_refused_by_both_config_readers(shares):
     assert error.value.field == "account_watch.track_shares"
 
 
+@pytest.mark.parametrize("service", [[], {"floor": "1/0", "passes": {}}])
+def test_invalid_track_service_pauses_before_launch(tmp_path, service):
+    """Malformed persisted counters must not become an alternative schedule."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    aw.enqueue_item(state, _writer(tmp_path))
+    aw._write_json(state, "account_watch_state.json", {"track_service": service})
+    report = _cycle(tmp_path, {"codex:a": _pool_row(now, hours_left=48)}, pytest.fail, now, shares={"machinery": 1})
+    assert report["snapshot_error"] == "state_corrupt"
+
+
 @pytest.mark.parametrize("biography", ["active", "absent", "blocked"])
 def test_track_shares_preserve_fifo_without_debt_for_an_unavailable_track(tmp_path, biography):
     """Pool order or stale share debt must not take precedence over eligible tracks."""

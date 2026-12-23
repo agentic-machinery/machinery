@@ -685,6 +685,20 @@ def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dic
     return "dispatched"
 
 
+def _validate_track_service(state: dict) -> None:
+    if "track_service" not in state:
+        return
+    service = state["track_service"]
+    if not isinstance(service, dict) or service.keys() != {"floor", "passes"} or not isinstance(service["passes"], dict):
+        raise AccountWatchError("invalid_track_service")
+    try:
+        values = (service["floor"], *service["passes"].values())
+        if any(not isinstance(value, str) or Fraction(value) < 0 for value in values):
+            raise ValueError("invalid service counter")
+    except (ValueError, ZeroDivisionError) as exc:
+        raise AccountWatchError("invalid_track_service") from exc
+
+
 def _track_pass(state: dict, track: str) -> Fraction:
     service = state.get("track_service", {})
     return max(Fraction(service.get("floor", "0")), Fraction(service.get("passes", {}).get(track, "0")))
@@ -788,6 +802,7 @@ def tick(
         try:
             state = _read_json(resolved_state, "account_watch_state.json",
                                {"schema_version": STATE_SCHEMA, "notices": {}, "dispatches": {}, "totals": {}, "last_forecasts": {}}, strict=True)
+            _validate_track_service(state)
         except AccountWatchError:
             report["snapshot_error"] = "state_corrupt"
             if not dry_run and notify("claude-cto", "Account watch: state file is corrupt; automatic starts paused.",
