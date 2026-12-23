@@ -276,8 +276,9 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   subscription's live writers.
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
-  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns, relayed or in-process calls and starts with
-  `--expected-head` never wait; their callers retry by their own rules.
+  start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns and
+  their relayed dispatches, in-process calls and starts with `--expected-head` never wait; their callers retry by
+  their own rules.
 - **Same job twice:** the key is the brief's SHA-256 with the agent, model, mode, repository, PR, branch and pinned
   head, as resolved. A second submission joins the queued one and prints the same task id and nonce.
 - **Order:** reviews first, then the oldest, among starts that wait for the same capacity on the same server. Load,
@@ -289,6 +290,9 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   passes over a peer that an earlier start waits for.
 - **Following it:** `dispatch status`, `wait` and `cancel` accept the task id while it is queued. The Monitor's Fleet
   page and the `queued` field of `/api/delegate/active` list position, age and limit, for local reads only.
+- **A placed worker's review** waits on main like main's own starts. `dispatch wait` on the worker's server prints the
+  limit and the position while it waits (`queued`, exit 124), and the reason if it never starts. Only the run that asked
+  for the review can follow it, and the review starts only while that run is live (`queued_review_writer_ended`).
 - **Cancelling:** `cancel` works until the start is over. While a try is preparing the worktree it shows
   `"cancelling": true`; the start then ends before a worker runs. The same job can be submitted again once it ended.
 - **At once or not at all:** `--no-queue` and `--force-admission` refuse instead of waiting, also while the same job is

@@ -103,7 +103,7 @@ def test_projected_turn_dispatches_on_host_without_writer_repo_restriction(proje
     """A b coordinator must not spawn in its PID namespace or use an author's own-branch review gate."""
     calls = []
 
-    def admit(args):
+    def admit(args, _submission=None):
         assert write_boundary.AGY_REVIEW_BROKER_ENV not in os.environ
         assert cli._parent_linkage(CHILD) == dict(parent_task_id=TASK, parent_run_nonce=NONCE, parent_stream="epic:1122")
         assert args.repo == "public" and args.prompt.encode() == BRIEF and args.worktree == ""
@@ -173,7 +173,7 @@ def test_turn_retry_after_lost_reply_does_not_dispatch_twice(author, monkeypatch
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
     launches = []
 
-    def admit(args):
+    def admit(args, _submission=None):
         launches.append(args.task_id)
         print(args.task_id, CHILD_NONCE, sep="\n")
         return 0
@@ -240,7 +240,10 @@ def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch
         captured = capsys.readouterr()
         return {"returncode": code, "stdout": captured.out, "stderr": captured.err}
 
-    def admit(args):
+    no_queue = []
+
+    def admit(args, _submission=None):
+        no_queue.append(args.no_queue)
         linkage = cli._parent_linkage(CHILD)
         assert (linkage["parent_task_id"], linkage["parent_run_nonce"]) == (TASK, NONCE)
         assert args.repo == "machinery" and args.pr == 17 and args.pinned_head == HEAD and args.branch == BRANCH
@@ -260,6 +263,7 @@ def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch
     assert cli.main([*command, str(author.brief.parent.parent / author.brief.name)]) == 2
     assert "relay_review_brief_outside_artifacts" in capsys.readouterr().err
     assert cli.main([*command, str(author.brief), "--no-queue"]) == 0  # the relay refused the flag (#2996)
+    assert no_queue == [True]  # and then dropped it, so main would have queued the review (#3325)
     assert capsys.readouterr().out.splitlines() == [CHILD, CHILD_NONCE]
     assert cli.main(["wait", CHILD, "--run-nonce", CHILD_NONCE, "--reply"]) == 0
     result = json.loads(capsys.readouterr().out)

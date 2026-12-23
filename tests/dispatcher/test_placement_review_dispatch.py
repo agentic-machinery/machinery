@@ -1,5 +1,6 @@
 """A placed worker can spend review rounds only on its own pinned pull request."""
 
+import fcntl
 import hashlib
 import io
 import json
@@ -127,7 +128,7 @@ def second_pr(authority, tmp_path, monkeypatch):
     commits = [_commit(OWN, "1" * 40), _commit("Merge branch 'main'", "2" * 40, parents=2), _commit(OWN)]
     launched = []
 
-    def admit(args):
+    def admit(args, _submission=None):
         launched.append((args.branch, args.pinned_head, args.pr, args.review_author_model))
         reply = b"VERDICT: APPROVE\n"
         (tmp_path / "second-review.json").write_text(json.dumps({
@@ -354,7 +355,7 @@ def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authori
     monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
 
-    def admit(args):
+    def admit(args, _submission=None):
         assert cli._parent_linkage("review-child")["parent_run_nonce"] == NONCE
         assert args.repo == "machinery" and args.branch == BRANCH and args.pr == 17
         assert args.mode == "read-only" and args.require_review_verdict and args.dry_run
@@ -543,13 +544,9 @@ def test_finding_outcome_binds_the_placed_author_and_prior_review(authority, tmp
     assert os.environ.get(ownership.TASK_ID_ENV) == "authority-caller"
 
 
-@pytest.mark.parametrize("caller_gone", [False, True])
-def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path, monkeypatch, capsys, caller_gone):
-    """Defect class: relayed review-dispatch runs outside any Git repository (as sshd does), so round 2
-    with a round-1 verdict on record fails with review_budget_unavailable in budget_check -> _repo_root().
-
-    Defect class (#3320): the caller gets the nonce only after the slow launch steps, or a caller that is gone by
-    then stops the launch of the review whose record exists."""
+@pytest.fixture
+def round_two(tmp_path, monkeypatch, capsys):
+    """A round-2 review request that main's real dispatch takes from outside any repository, up to its worker's start."""
     from contextlib import contextmanager
 
     from lu_machinery.api import model_stats_rows
@@ -626,7 +623,7 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
     monkeypatch.setattr(headroom, "check_runtime", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
-    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True, meter=None))
 
     @contextmanager
     def reserve(*_args, on_published, **_kwargs):
@@ -648,19 +645,102 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
         "repo": "machinery", "branch": BRANCH, "agent": "claude", "model": "claude-opus-5-5",
         "effort": "high", "profile": "infra", "risk": "medium", "review_task": "review-round-2",
     }
+    return SimpleNamespace(request=request, before_launch=before_launch, started=started_cwds, tasks=tasks_dir,
+                           repo_root=repo_root, outside=outside)
+
+
+@pytest.mark.parametrize("caller_gone", [False, True])
+def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(round_two, monkeypatch, capsys, caller_gone):
+    """Defect class: relayed review-dispatch runs outside any Git repository (as sshd does), so round 2
+    with a round-1 verdict on record fails with review_budget_unavailable in budget_check -> _repo_root().
+
+    Defect class (#3320): the caller gets the nonce only after the slow launch steps, or a caller that is gone by
+    then stops the launch of the review whose record exists."""
     with monkeypatch.context() as context:
         if caller_gone:
             reader, writer = os.pipe()
             os.close(reader)
             context.setattr(sys, "stdout", os.fdopen(writer, "w"))
-        code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Round 2 review brief."))
+        code = peer_relay.serve("test-peer", json.dumps(round_two.request), io.BytesIO(b"Round 2 review brief."))
         if caller_gone:
             sys.stdout.close()  # what the process does at its end: a second failure would replace its exit status
     assert code == 0
-    assert before_launch == ["" if caller_gone else f"review-round-2\n{CHILD_NONCE}\n"]
+    assert round_two.before_launch == ["" if caller_gone else f"review-round-2\n{CHILD_NONCE}\n"]
     assert capsys.readouterr().out == ""
-    assert started_cwds == [repo_root]
-    assert Path.cwd() == outside
+    assert round_two.started == [round_two.repo_root]
+    assert Path.cwd() == round_two.outside
+
+
+@pytest.fixture
+def full_host(monkeypatch):
+    """Main's queue is on and every start is refused for load. No process waits behind a ticket."""
+    from lu_machinery.dispatcher import host_admission, queue, store
+    from lu_machinery.orchestration import dispatch_isolation
+
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(queue, "_alive", lambda _ticket: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    return host_admission.Refused("refused", 3, refusal_reason=store.RefusalReason.HOST_CAPACITY,
+                                  admission_record={"limits_hit": ["load"]})
+
+
+@pytest.mark.parametrize("change, answer", [
+    ({}, None),
+    ({"status": "done"}, "queued_review_writer_ended"),
+    ({"settling_at": "2026-12-23T00:00:00Z"}, "queued_review_writer_ended"),
+    ({"run_nonce": "b" * 32}, "queued_review_writer_ended"),
+    ({"pr": 18}, "queued_review_not_owned"),
+    ({"worktree_branch": "codex/another-task"}, "queued_review_not_owned"),
+], ids=["writer lives", "settled", "settling", "new run", "other PR", "branch gone"])
+def test_a_queued_review_starts_only_while_its_writer_may_still_ask_for_it(
+    round_two, full_host, monkeypatch, capsys, change, answer,
+):
+    """Defect class (#3325): the writer ends while its review waits. The review still starts, costs a round, and
+    nobody can read its verdict."""
+    from lu_machinery.dispatcher import host_admission, queue
+
+    commands, real_main = [], cli.main
+    monkeypatch.setattr(cli, "main", lambda argv, **options: commands.append(argv) or real_main(argv, **options))
+    monkeypatch.setattr(peer_relay, "_owns_branch", lambda *_a: False)
+    admitted = host_admission.check
+
+    def refuse(*_a, **_k):
+        raise full_host
+
+    monkeypatch.setattr(host_admission, "check", refuse)
+    assert peer_relay.serve("test-peer", json.dumps(round_two.request), io.BytesIO(b"Round 2 review brief.")) == 0
+    [ticket] = queue.tickets()
+    assert round_two.started == [] and capsys.readouterr().out.split() == [ticket["task_id"], ticket["run_nonce"]]
+
+    path = round_two.tasks / f"{TASK}.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    monkeypatch.setattr(host_admission, "check", admitted)
+    monkeypatch.setattr(host_admission, "evaluate", lambda *_a, **_k: SimpleNamespace(admitted=True))
+    # The next try of the process that waits behind the ticket.
+    monkeypatch.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Round 2 review brief.")))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.chdir(round_two.repo_root)
+    lock_file = path.with_suffix(".json.lock")
+
+    def can_settle():  # as ``store.begin_settlement`` of the writer's own supervisor must
+        with lock_file.open("a") as other_process:
+            try:
+                fcntl.flock(other_process, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    reserve, settled = host_admission.reserve, []
+    monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: settled.append(can_settle()) or reserve(*a, **k))
+    code = real_main(commands[0], initialize_process=True)
+    assert can_settle()
+    if answer is None:
+        assert (code, len(round_two.started), settled) == (0, 1, [False])
+    else:
+        assert code not in (0, os.EX_TEMPFAIL) and round_two.started == []  # it ends, and does not wait on
+        assert answer in capsys.readouterr().err
 
 
 def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp_path, monkeypatch, capsys):
@@ -724,7 +804,7 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
     monkeypatch.setattr(headroom, "check_plan", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
-    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True, meter=None))
     monkeypatch.setattr(runtime_context, "build", lambda *a, **k: SimpleNamespace(argv=[str(codex_bin)]))
 
     request = {
@@ -839,7 +919,7 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     monkeypatch.setattr(providers, "read_only_refusal", lambda *a, **k: None)
     monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
     monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
-    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
+    monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True, meter=None))
 
     if stage == "model_paused":
         monkeypatch.setattr(
@@ -897,6 +977,133 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     assert json.loads(raw_out) == expected
     for forbidden in ("codex:b", "/home/", ".secret"):
         assert forbidden not in raw_out
+
+
+def test_a_relayed_review_waits_for_capacity_and_its_writer_can_follow_it(authority, full_host, tmp_path, monkeypatch, capsys):
+    """Defect class (#3325): a placed writer's review is refused while the host is busy, so the writer
+    needs its own retry loop; or it is queued, and the writer's wait says that the review is not its own."""
+    from lu_machinery.dispatcher import queue, store
+    from lu_machinery.dispatcher.types import StartRefusal
+
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {"key": "machinery", "github": REPO}))
+    monkeypatch.setattr(peer_relay, "_configure_authority_host_context", lambda _code: None)
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+
+    def dispatch(args, submission):
+        submission.bind(args, args.agent, "machinery", args.task_id, args.prompt.encode())
+        submission.refused(full_host, StartRefusal.CAPACITY, full_host.refusal_reason)
+        raise full_host
+
+    monkeypatch.setattr(cli, "_dispatch", dispatch)
+
+    def serve(verb, **fields):
+        code = peer_relay.serve("test-peer", json.dumps({"verb": verb, "task": TASK, "nonce": NONCE, **fields}),
+                                io.BytesIO(b"Review brief."))
+        return code, capsys.readouterr().out
+
+    review = {"pr": 17, "head": HEAD, "repo": "machinery", "branch": BRANCH, "agent": "codex", "model": "gpt-6.2-sol",
+              "effort": "high", "profile": "code", "risk": "medium"}
+    # Someone else's queued review with the same brief and target is not this writer's to follow.
+    brief = b"Review brief."
+    other = queue.submission(argv := ["dispatch", "--mode=read-only", "--worktree", "--require-review-verdict",
+                                      "--repo=machinery", "--pr=17", f"--pinned-head={HEAD}", f"--branch={BRANCH}",
+                                      "--agent=codex", "--model=gpt-6.2-sol", "--review-profile=code", "--task-id=elsewhere",
+                                      "--prompt=Review brief."])
+    other.bind(cli.build_parser().parse_args(argv), "codex", "machinery", "elsewhere", brief)
+    with pytest.raises(queue.Queued):
+        other.refused(full_host, StartRefusal.CAPACITY, full_host.refusal_reason)
+    code, out = serve("review-dispatch", **review, review_task="elsewhere")
+    assert (code, json.loads(out)) == (3, {"error": "task_id_queued", "content_included": False})
+
+    code, out = serve("review-dispatch", **review, review_task="review", no_queue=True)
+    assert code == 3 and [ticket["task_id"] for ticket in queue.tickets()] == ["elsewhere"]
+    code, out = serve("review-dispatch", **review, review_task="review")
+    assert code == 0
+    task, run = out.split()
+    assert serve("review-dispatch", **review, review_task="retry") == (0, f"{task}\n{run}\n")  # a repeat joins its own
+    code, out = serve("review-wait", review_task=task, review_nonce=run)
+    assert (code, json.loads(out)["status"], json.loads(out)["limits"]) == (124, "queued", ["load"])
+
+    ticket = queue._find(task, run)
+    queue._save({**ticket, "writer_run": "f" * 32})
+    code, out = serve("review-wait", review_task=task, review_nonce=run)
+    assert (code, json.loads(out)["error"]) == (3, "relay_review_child_not_owned")
+
+    queue._save(ticket)
+    queue.cancel(task)  # any end in the queue: its record names no parent run
+    code, out = serve("review-wait", review_task=task, review_nonce=run)
+    assert (code, json.loads(out)["status"]) == (1, "cancelled")
+    # A start that failed in the queue frees its ID. Used again, the first run's end stays readable under its own nonce.
+    code, out = serve("review-dispatch", **review, review_task="again")
+    lost = out.split()[1]
+    queue._save({**queue._find("again", lost), "refusal_reason": "host_capacity"})  # what its last try ran into
+    with monkeypatch.context() as gone:
+        gone.setattr(queue, "_alive", lambda _ticket: False)
+        code, out = serve("review-wait", review_task="again", review_nonce=lost)
+    assert (code, json.loads(out)["refusal_reason"]) == (1, "queue_waiter_lost")
+    code, out = serve("review-dispatch", **review, review_task="again")
+    assert code == 0 and out.split()[1] != lost and store.read("again", missing_ok=True) is None
+    code, out = serve("review-wait", review_task="again", review_nonce=lost)
+    assert (code, json.loads(out)["status"], json.loads(out)["run_nonce"]) == (1, "failed", lost)
+
+
+@pytest.mark.parametrize("detail, reason", [
+    ("dispatcher: worktree_add_failed: /home/fixture/tree", "worktree_add_failed"), ("no such file", "setup_refusal")])
+def test_a_writer_sees_that_its_review_failed_before_its_worker_started(
+    authority, tmp_path, monkeypatch, capsys, detail, reason,
+):
+    """Defect class (#3325): the checkout of a review fails after its hold, and its writer hears that the review is
+    not its own."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration import dispatch_admission
+
+    (tree := tmp_path / "partial-tree").mkdir()
+    owner = dispatch_admission.new_admission_hold(CHILD_NONCE)
+    hold = {"schema_version": 2, "task_id": "review", "run_nonce": CHILD_NONCE, "status": "spawning", "agent": "codex",
+            "mode": "read-only", "repo": "machinery", "pid": None, "started_at": owner["admitted_at"], "finished_at": None,
+            "admission_hold": owner, "parent_task_id": TASK, "parent_run_nonce": NONCE, "worktree_path": str(tree)}
+    store._write(store.record_path("review"), hold, exclusive=True)
+    store.record_admission_refusal("review", "codex", {"mode": "read-only", "repo": "machinery"}, StartRefusal.SETUP,
+                                   hold=hold, detail=detail)
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE}
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"")) == 1
+    out = capsys.readouterr().out
+    assert (json.loads(out)["status"], json.loads(out)["refusal_reason"]) == ("failed", reason)
+    assert "/home/fixture" not in out
+    path = store.record_path("review")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "parent_run_nonce": "f" * 32}))
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"")) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_review_child_not_owned"
+
+
+def test_a_wait_for_a_queued_review_has_one_time_limit(authority, monkeypatch, capsys):
+    """Defect class (#3325): the review starts during the wait, and the wait begins again with its full time."""
+    from lu_machinery.dispatcher import worker
+
+    clock = [100.0]
+    monkeypatch.setattr(peer_relay.time, "monotonic", lambda: clock[0])
+    queued = {"task_id": "review", "run_nonce": CHILD_NONCE, "status": "queued"}
+    child = {"task_id": "review", "run_nonce": CHILD_NONCE, "status": "running", "pr": 17, "pinned_head": HEAD,
+             "review_branch": BRANCH}
+    answers = iter([queued, None])
+    monkeypatch.setattr(peer_relay, "_queued_review", lambda *_a: next(answers))
+    monkeypatch.setattr(peer_relay, "_review_child", lambda *_a: (child, True))
+    monkeypatch.setattr(peer_relay, "_review_reply", lambda *_a, **_k: 124)
+    waits = []
+
+    def wait(_task, _nonce, timeout):
+        waits.append(timeout)
+        clock[0] += 6
+        return child, 124
+
+    monkeypatch.setattr(worker, "wait", wait)
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE}
+    assert peer_relay.serve("test-peer", json.dumps({**request, "timeout": 10}), io.BytesIO(b"")) == 124
+    assert waits == [10, 4]
+    clock[0], waits[:], answers = 100.0, [], iter([queued, None])
+    assert peer_relay.serve("test-peer", json.dumps({**request, "timeout": 5}), io.BytesIO(b"")) == 124
+    assert waits == [5]  # nothing is left, and a wait of 0 would have no limit
 
 
 @pytest.mark.parametrize("parent, run, answered_by", [

@@ -748,7 +748,7 @@ def test_relayed_review_dispatch_returns_typed_exception_refusal_only(
     monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {}))
     monkeypatch.setattr(dispatcher_cli, "_initialize_process_roots", lambda: None)
 
-    def raise_refusal(_args):
+    def raise_refusal(_args, _submission=None):
         raise exc
 
     monkeypatch.setattr(dispatcher_cli, "_dispatch", raise_refusal)
@@ -1756,7 +1756,7 @@ def test_placed_b_turn_cli_dispatch_and_wait_use_main_child_ledger(tasks, ssh, m
     monkeypatch.setenv("LU_INBOX_WORKER", f"{COORD_TASK}-{COORD_NONCE}")
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
 
-    def launch(args):
+    def launch(args, _submission=None):
         assert ownership.PLACED_WORKTREE_ENV not in os.environ
         assert args.repo == "public" and args.prompt == "fixture"
         assert args.job_kind == ("code_review" if review else "hard_code")
