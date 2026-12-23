@@ -3075,7 +3075,10 @@ def test_check_issue_task_quality_rejects_kelvin_sign_slug_folding(monkeypatch):
     kelvin_active = fleet_repos.ActiveFleetRepo(repo=repo, active_github=kelvin_slug)
 
     # _resolve_active_repository and registry_for reject non-ASCII input and non-ASCII active_github before folding.
-    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda: {"machinery": repo})
+    real_load = fleet_repos.load_fleet_repos
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda path=None: real_load(path) if path is not None else {
+        "machinery": repo,
+    })
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda *_a, **_k: kelvin_active)
     assert check_issue_task_quality._resolve_active_repository(kelvin_slug) is None
     assert check_issue_task_quality._resolve_active_repository(real_slug) is None
