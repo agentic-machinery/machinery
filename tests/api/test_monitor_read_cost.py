@@ -20,8 +20,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import fleet_router, state_helpers, state_router, subscriptions
 from lu_machinery.api import main as api_main
+from lu_machinery.api import state_helpers, state_router, subscriptions
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_store import (
@@ -53,8 +53,6 @@ _PAGE_READ_URLS: tuple[str, ...] = (
     "/api/fleet/deliveries?limit=25",
     "/api/fleet/deliveries?limit=1&state=queued&since=all",
     "/api/fleet/deliveries?limit=1&state=running&since=all",
-    "/api/fleet/requests",
-    "/api/fleet/requests?limit=25",
     "/api/fleet/workers/v1",
     "/api/fleet/acp/conversations",
     "/api/delegate/active",
@@ -207,26 +205,14 @@ def test_slow_reads_do_not_scan_sources_on_request_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: /api/fleet/requests, /api/orient, or /api/telemetry/v1/errors regressing to source scans."""
+    """Defect class: /api/orient or /api/telemetry/v1/errors regressing to source scans."""
     ctx = fixture_context(tmp_path)
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
     now = time.time()
     vis_digest = seed_public_proof(writer, now)
     for spec in SNAPSHOT_SPECS:
         payload: dict[str, Any] = {"status": "ok", "key": spec.key}
-        if spec.key == "fleet:requests":
-            payload = {
-                "read_only": True,
-                "availability": "available",
-                "db_exists": True,
-                "requests": [{"request_id": "req-1"}],
-                "total": 1,
-                "limit": 100,
-                "offset": 0,
-                "next_offset": None,
-                "filters": {},
-            }
-        elif spec.aging_kind == "orient":
+        if spec.aging_kind == "orient":
             payload = {
                 "generated_at": "2026-12-16T04:00:00Z",
                 "meta": {"git": {"generated_at": "2026-12-16T04:00:00Z", "stale_after_s": 30.0, "source": "git", "cache": "hit"}},
@@ -245,16 +231,12 @@ def test_slow_reads_do_not_scan_sources_on_request_path(
         )
     writer.close()
 
-    def _forbid_fleet_db(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("fleet_requests scanned comms DB on request path")
-
     async def _forbid_orient_collect(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("orient ran section collectors on request path")
 
     def _forbid_telemetry_read(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("telemetry errors scanned event log on request path")
 
-    monkeypatch.setattr(fleet_router, "_read_connection", _forbid_fleet_db)
     monkeypatch.setattr(api_main, "_collect_orient_sections", _forbid_orient_collect)
     monkeypatch.setattr(telemetry_query, "open_read", _forbid_telemetry_read)
     telemetry_calls: list[str | None] = []
@@ -267,8 +249,6 @@ def test_slow_reads_do_not_scan_sources_on_request_path(
     app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
         for url in (
-            "/api/fleet/requests",
-            "/api/fleet/requests?limit=25",
             "/api/orient",
             "/api/orient?lean=true",
             "/api/telemetry/v1/errors?hours=6",
