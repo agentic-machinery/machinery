@@ -123,6 +123,40 @@ def test_grant_of_a_path_only_main_leaves_out_reaches_the_peer_hook(placed, monk
             grant("data/late.json")
 
 
+def test_placed_task_gets_a_listed_path_from_main_and_nothing_else(placed, monkeypatch, capsys):
+    """Defect class: a placed request is granted on the peer, for another run, or past main's rule (#3322)."""
+    listed = "tests/api/test_news.py"
+    for name, text in ((listed, ""), ("lu_machinery/ci/pr-affected-guards.txt", "")):
+        (placed.root / name).parent.mkdir(parents=True, exist_ok=True)
+        (placed.root / name).write_text(text)
+    run_git(placed.root, "add", "-A")
+    run_git(placed.root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-m", "base")
+    run_git(placed.root, "update-ref", "refs/remotes/origin/HEAD", "HEAD")
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (placed.root, {"github": REPO}))
+
+    def ask(path, task=TASK, nonce=NONCE):
+        code = cli.main(["request-paths", task, "--run-nonce", nonce, "--owned-path", path, "--reason", "Pins it"])
+        return code, capsys.readouterr().out
+
+    before = placed.path.read_bytes()
+    assert ask(listed, task="other-task")[0] == 2
+    assert json.loads(ask(listed, nonce="d" * 32)[1])["error"] == "relay_task_run_mismatch"
+    code, refusal = ask("lu_machinery/dispatcher/store.py")
+    assert code == 3 and json.loads(refusal) == {
+        "error": "path_grant_needs_coordinator", "content_included": False, "reason": "not_on_the_allowlist"}
+    assert json.loads(ask("tests/../x.py")[1])["error"] == "relay_path_request_refused"
+    assert placed.path.read_bytes() == before
+    code, receipt = ask(listed)
+    assert code == 0 and str(placed.root) not in receipt
+    assert json.loads(receipt)["effective_scope"] == ["original.py", listed]
+    [grant] = json.loads(placed.path.read_text())["owned_path_grants"]
+    assert grant["automatic"] and grant["rules"] == {listed: "python-tests"}
+    assert cli.main(["status", TASK]) == 0
+    assert ownership.effective_scope(json.loads(capsys.readouterr().out)) == ["original.py", listed]
+    placed.path.write_text(json.dumps({**json.loads(before), "orchestrator": {"stream": "epic:1"}}))
+    assert json.loads(ask(listed)[1])["error"] == "relay_turn_writer_refused"
+
+
 @pytest.mark.parametrize("bad", ["../escape", "tests/../escape", "/absolute", "tests/line\nfeed", "tests/zero\u200bwidth"])
 def test_placed_task_keeps_every_literal_path_refusal(placed, monkeypatch, bad):
     """Defect class: accepting a placed task's paths without main's sparse rules also drops the path checks."""
