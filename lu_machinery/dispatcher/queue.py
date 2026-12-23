@@ -1,6 +1,6 @@
 """Dispatches that wait for host capacity instead of being refused and dropped (#2996).
 
-Off unless ``admission.queue_starts`` is true in ``admission_limits.json``.
+``admission.queue_starts`` in ``admission_limits.json`` turns this off.
 
 A start the admission checks refuse for host capacity becomes a ticket: one JSON file in the task store's
 ``admission-queue`` directory, named by its brief and route, so a repeated submission joins the first. The ticket
@@ -184,6 +184,11 @@ def view(ticket: Ticket) -> dict[str, Any]:
     }
 
 
+def rows() -> list[dict[str, Any]]:
+    """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
+    return [view(ticket) for ticket in tickets() if not _answered(_own_record(ticket))]
+
+
 def _settle(ticket: Ticket, error: str) -> bool:
     """End a ticket whose waiting process is done or gone; False while its last try may still start or drop the run.
 
@@ -330,6 +335,14 @@ def _host_full(exc: BaseException) -> bool:
 
 def enabled() -> bool:
     return bool(config_layer.load_config("admission_limits.json").data["admission"]["queue_starts"])
+
+
+def _setting() -> bool | None:
+    """``enabled``, or None while the limits file is malformed: that stops every start and tells nothing about one."""
+    try:
+        return enabled()
+    except (OSError, ValueError):
+        return None
 
 
 def submission(argv: Sequence[str]) -> Submission | None:
@@ -593,11 +606,15 @@ def main(argv: Sequence[str]) -> int:
             return 0
         if ticket["cancelling"]:
             break
+        if (queues := _setting()) is None:
+            continue
         # Only for a start pinned to one server: for another, placement may find one that its last try could not use.
-        if (ticket["server"] is not None and enabled() and not _needs_later_checks(ticket)
+        if (ticket["server"] is not None and queues and not _needs_later_checks(ticket)
                 and _ahead(ticket, [ticket["server"]])):
             continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
+        if tried.returncode and _setting() is None and _own_record(ticket) is None:
+            continue  # the file broke during the try, which would fail whatever the job
         if tried.returncode != os.EX_TEMPFAIL:
             error = (tried.stderr.decode(errors="replace").strip().splitlines() or [error])[-1]
             break

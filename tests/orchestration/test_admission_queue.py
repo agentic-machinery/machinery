@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery.config_layer import CONFIG_DIR_ENV
 from lu_machinery.dispatcher import admission, cli, host_admission, placement, queue, store, worker
 from lu_machinery.dispatcher.providers.claude import model_id
 from lu_machinery.dispatcher.types import StartRefusal
@@ -25,6 +26,7 @@ pytestmark = pytest.mark.usefixtures("configured_roots")
 
 BRIEF = b"Map the parser flags."
 FULL = store.RefusalReason.HOST_CAPACITY
+_ENABLED = queue.enabled  # the ``waiting`` fixture replaces it
 
 
 class _Pipe(io.BytesIO):
@@ -475,13 +477,14 @@ def test_a_brief_that_cannot_reach_the_waiting_process_is_refused(waiting, monke
     assert queue.tickets() == [] and [record["requested_task_id"] for record in store.list_tasks()] == ["job"]
 
 
-def test_the_queue_is_off_unless_the_setting_is_true(waiting, monkeypatch, tmp_path):
-    """Defect class: landing the queue changes what a refused dispatch does before anyone turned it on."""
+def test_the_setting_turns_the_queue_off(waiting, monkeypatch):
+    """Defect class: an operator who turns the queue off still gets waiting starts, or it is shipped off."""
     monkeypatch.undo()
     monkeypatch.setenv("LU_TASKS_DIR", str(waiting.tasks))
-    assert queue.enabled() is False and queue.submission(["dispatch"]) is None
-    monkeypatch.setattr(queue, "enabled", lambda: True)
     assert queue.submission(["dispatch"]) is not None
+    off = SimpleNamespace(data={"admission": {"queue_starts": False}})
+    monkeypatch.setattr(queue.config_layer, "load_config", lambda _name: off)
+    assert queue.submission(["dispatch"]) is None
 
 
 def test_a_start_for_a_caller_that_collects_no_later_one_is_never_queued(waiting):
@@ -489,6 +492,9 @@ def test_a_start_for_a_caller_that_collects_no_later_one_is_never_queued(waiting
     with pytest.raises(host_admission.Refused):
         _submit("now", "--no-queue", refusal=_refusal("memory_pressure"))
     assert queue.tickets() == [] and [record["status"] for record in store.list_tasks()] == ["failed"]
+    _submit("waits", brief=b"other", refusal=_refusal())
+    with pytest.raises(host_admission.Refused, match="queue_order"):  # only a forced start passes the line
+        _submit("passes", "--no-queue")
 
 
 def test_programs_that_cannot_follow_a_queued_start_ask_for_none(tmp_path):
@@ -602,6 +608,34 @@ def test_a_start_is_tried_when_its_last_try_no_longer_tells_where_it_can_run(wai
     monkeypatch.setattr(queue, "_attempt", lambda *a: tries.append(a) or subprocess.CompletedProcess([], 2, b"", b"x"))
     _wait_on(monkeypatch, waiting, 1, second)
     assert len(tries) == 1 and [ticket["task_id"] for ticket in queue.tickets()] == ["first"]
+
+
+def test_a_malformed_limits_file_does_not_end_a_wait(waiting, tmp_path, monkeypatch):
+    """Defect class: one typo in the limits file, before or during a try, ends every waiting start as failed."""
+    override = tmp_path / "config" / "admission_limits.json"
+    override.parent.mkdir(mode=0o700)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override.parent))
+    monkeypatch.setattr(queue, "enabled", _ENABLED)
+    job = _submit("job", "--server", "main", refusal=_refusal()).ticket
+    override.write_text("{")
+    tries, looked = [], []
+
+    def sleep(_seconds):
+        looked.append(len(tries))
+        if len(looked) in (3, 5):
+            override.unlink()
+
+    def attempt(*_args):
+        tries.append(True)
+        if len(tries) == 1:
+            override.write_text("{")
+        return subprocess.CompletedProcess([], 2, b"", b"its own answer")
+
+    monkeypatch.setattr(queue.time, "sleep", sleep)
+    monkeypatch.setattr(queue, "_attempt", attempt)
+    _wait_on(monkeypatch, waiting, 0, job)
+    assert looked == [0, 0, 0, 1, 1] and len(tries) == 2
+    assert "its own answer" in store.read("job")["error"]
 
 
 def test_only_a_start_that_can_still_take_the_capacity_holds_others_back(waiting, monkeypatch):

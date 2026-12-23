@@ -304,7 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--no-queue", action="store_true", default=argparse.SUPPRESS,
         help="Refuse at once when the host is full instead of waiting in the queue; for a caller that does not collect a "
-             "later start (default: wait, if admission.queue_starts is true)",
+             "later start (default: wait)",
     )
     dispatch.add_argument(
         "--task-card", metavar="CARD",

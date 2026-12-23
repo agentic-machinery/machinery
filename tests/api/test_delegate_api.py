@@ -394,6 +394,44 @@ def test_legacy_lists_isolate_public_rows_counts_and_local_caches(tmp_path, monk
     assert local.get(path).json() == before.json()
 
 
+def test_starts_waiting_for_capacity_are_listed_for_local_reads_only(tmp_path, monkeypatch):
+    """Defect class (#2996): a queued start is invisible on Monitor, or its task and limit reach a public reader."""
+    from lu_machinery.api import git_hygiene_router
+
+    tasks = tmp_path / "tasks"
+    ctx = _pin_tasks_dir(monkeypatch, tasks)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    (tasks / "admission-queue").mkdir()
+    ticket = {
+        "file": "a.json", "task_id": "private-waiting", "run_nonce": "n", "agent": "codex", "model": "gpt-6.2-sol",
+        "mode": "workspace-write", "repo": "private", "server": None, "servers": ["main"], "submitter": "private-parent",
+        "brief_sha256": "0" * 64,
+        "queued_at": (datetime.now(UTC) - timedelta(seconds=300)).isoformat(), "tries": 2, "write": True, "cancelling": False,
+        "review": False, "host_full": True, "limits": ["write_workers", "load", "/private/path"], "pid": 0, "process_start": None,
+    }
+    (tasks / "admission-queue" / "a.json").write_text(json.dumps(ticket), encoding="utf-8")
+    # One that already runs is a task, not a waiting start.
+    (tasks / "admission-queue" / "b.json").write_text(json.dumps({**ticket, "file": "b.json", "task_id": "started"}), encoding="utf-8")
+    (tasks / "started.json").write_text(json.dumps({"task_id": "started", "run_nonce": "n", "status": "running", "pid": 1}),
+                                        encoding="utf-8")
+    target = FastAPI()
+    target.state.ctx = ctx
+    target.state.snapshot_mode = "legacy"
+    target.include_router(delegate_router.router, prefix="/api/delegate")
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _: frozenset({("public", "example/public")}))
+    delegate_router.active_snapshot(ctx).refresh()
+    local = _loopback_client(target)
+    [row] = local.get("/api/delegate/active").json()["queued"]
+    assert 300 <= row.pop("age_s") < 360 and row.pop("queued_at")
+    assert row == {
+        "task_id": "private-waiting", "agent": "codex", "model": "gpt-6.2-sol", "priority": "ordinary", "position": 1,
+        "tries": 2, "waiter_alive": False, "cancelling": False, "limits": ["write_workers", "load"],
+    }
+    assert "queued" not in local.get("/api/delegate/active?view=monitor").json()
+    public = TestClient(target, base_url=_LISTENER_ORIGIN, client=("203.0.113.7", 50000)).get("/api/delegate/active")
+    assert public.status_code == 200 and "queued" not in public.json() and "private" not in public.text
+
+
 def test_task_detail_truncates_large_result(tmp_path, monkeypatch):
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
