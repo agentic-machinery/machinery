@@ -595,6 +595,7 @@ def test_one_allowance_reruns_every_proven_failed_run(outage, named):
     ("second attempt", "RECOVERY_RUN_INVALID"),
     ("no failed job", "RECOVERY_EVIDENCE_MISSING: failed run 125"),
     ("queued successor", "RECOVERY_EVIDENCE_MISSING"),
+    ("queued successor, check URL under another slug", "RECOVERY_RUN_INVALID"),
     ("advisory failure without record", "RECOVERY_EVIDENCE_MISSING"),
     ("missing approval", "RECOVERY_APPROVAL_MISSING"),
     ("moved head", "RECOVERY_HEAD_MOVED"),
@@ -615,13 +616,16 @@ def test_one_unproven_run_refuses_all(outage, case, reason):
         transport.runs[125]["run_attempt"] = 2
     elif case == "no failed job":
         transport.jobs[125][0]["conclusion"] = "success"
-    elif case == "queued successor":
+    elif case.startswith("queued successor"):
         # The newer run has no checks yet, so run 125 still owns its workflow's failed check.
         transport.add(130, None, workflow_id=125)
         transport.runs[130]["status"], transport.jobs[130] = "queued", []
         for run_id in (124, 125, 130):
             del transport.records[run_id]
         del transport.runs[124], transport.jobs[124]
+        if case.endswith("another slug"):
+            url = transport.jobs[125][0]["html_url"]
+            transport.jobs[125][0]["html_url"] = url.replace(REPO, "unit/previous")
     elif case == "advisory failure without record":
         del transport.records[ADVISORY_RUN]
     elif case == "missing approval":

@@ -1065,18 +1065,14 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
         A failed run counts while one of its failed checks is current by the merge guard's
         supersession rules, or while it is its workflow's newest run (a job never created).
         """
-        from lu_machinery.github_check_rollup import (
-            actions_run_id,
-            bind_workflow_runs,
-            collapse_status_rollup,
-            project_check_runs,
-        )
+        from lu_machinery.github_check_rollup import collapse_status_rollup, project_check_runs
         from lu_machinery.publish.merge_guard import _read_all_pages, _rollup_result
 
         gh_repo = dest.split("/", 1)[-1]
         latest: dict[tuple[object, object], int] = {}
         failed: set[int] = set()
-        for candidate in fetch("head-runs", sha=head):
+        head_runs = fetch("head-runs", sha=head)
+        for candidate in head_runs:
             associations = candidate.get("pull_requests")
             if candidate.get("event") not in recovery.PR_WORKFLOW_EVENTS or not any(
                 isinstance(row, dict) and row.get("number") == number
@@ -1092,14 +1088,17 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
         listing = _read_all_pages(
             get_json, f"repos/{gh_repo}/commits/{head}/check-runs?filter=all&per_page=100", "check_runs",
         )
-        bound = listing and bind_workflow_runs(
-            listing["check_runs"], head, gh_repo, lambda number: get_json(f"repos/{gh_repo}/actions/runs/{number}"),
-        )
-        if not bound:
+        if listing is None:
             raise gate.PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
+        # The check suite joins a check to its run under either slug of a transferred repository.
+        suites = {candidate.get("check_suite_id"): candidate for candidate in head_runs}
+        rows = [
+            {**row, "run": suites.get((row.get("check_suite") or {}).get("id"), {})} for row in listing["check_runs"]
+        ]
+        rows = [{**row, "workflowId": row["run"].get("workflow_id")} for row in rows]
         failed &= set(latest.values()) | {
-            actions_run_id(row, gh_repo)
-            for row in collapse_status_rollup(project_check_runs(bound)) if _rollup_result(row) == "FAILURE"
+            row["run"].get("id")
+            for row in collapse_status_rollup(project_check_runs(rows)) if _rollup_result(row) == "FAILURE"
         }
         if failed <= {run_id}:
             return []
