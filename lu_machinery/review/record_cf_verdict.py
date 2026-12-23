@@ -3190,7 +3190,8 @@ def _own_diff(repo_root: Path, start: str, end: str) -> tuple[bytes, set[bytes]]
     with isolated_object_store(repo_root) as env:
         def git(*args: str, stdin: bytes | None = None) -> bytes:
             return subprocess.run(
-                ["git", "--no-replace-objects", *args], env=env, input=stdin, capture_output=True, check=True, timeout=30,
+                ["git", "--no-replace-objects", *args],
+                env=env, input=stdin, capture_output=True, check=True, timeout=_GIT_STEP_TIMEOUT_S,
             ).stdout
 
         patch = git("diff", "--binary", "--full-index", "-U3", *options)
