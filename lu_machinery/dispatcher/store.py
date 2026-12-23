@@ -763,6 +763,7 @@ class RefusalReason(StrEnum):
     READ_ONLY_BOUNDARY = ("read_only_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required read-only boundary or choose an eligible route.")
     WORKSPACE_SOURCES_BOUNDARY = ("workspace_sources_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required Sources boundary for the workspace.")
     NATIVE_BOUNDARY = ("native_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required native filesystem boundary.")
+    PUSH_GATE = ("push_gate", RefusalStage.DISPATCH_BOUNDARY, False, "Install the push gate the settings declare for this repository, or choose a server that has it.")
     WORKER_READ_ONLY_BOUNDARY = ("worker_read_only_boundary", RefusalStage.WORKER_BOUNDARY, False, "Restore the read-only boundary in the worker environment.")
     WORKER_FILESYSTEM_BOUNDARY = ("worker_filesystem_boundary", RefusalStage.WORKER_BOUNDARY, False, "Repair the worker filesystem boundary before relaunching.")
     WORKER_AGY_BOUNDARY = ("worker_agy_boundary", RefusalStage.WORKER_BOUNDARY, False, "Repair the AGY filesystem boundary before relaunching.")
