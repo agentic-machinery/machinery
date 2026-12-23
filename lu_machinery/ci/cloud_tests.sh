@@ -3,9 +3,9 @@
 #
 #   cloud_tests.sh COMMIT SHARD SHARDS [TEST_PATH...]
 #
-# cloud_test_run.py starts the session that calls this; docs/runbooks/cloud-test-runs.md
-# explains both. The first call starts the run in the background. Every call then waits up
-# to nine minutes (a session's command limit is ten) and prints one line:
+# Ask a session to run the command again until it prints the last part. The first call starts
+# the run in the background. Every call then waits up to nine minutes (a session stops a
+# command after ten) and prints one line:
 #
 #   CLOUD-TESTS running 540s
 #   CLOUD-TESTS part 1/3 <base64>     call again for the next part
@@ -19,7 +19,10 @@
 # wheel and with an empty environment.
 set -euo pipefail
 
-readonly state=/tmp/cloud-tests                       # not-a-parameter: a folder of the throwaway session machine
+case "${1:-}" in
+  in-container | as-runner) readonly state=/work ;; # the same folder; some tests hide /tmp
+  *) readonly state=/tmp/cloud-tests ;;             # not-a-parameter: a folder of the throwaway session machine
+esac
 readonly ca_bundle=/etc/ssl/certs/ca-certificates.crt # not-a-parameter: Ubuntu's own path
 readonly local_bin=/usr/local/bin                     # not-a-parameter: setup_bubblewrap.sh installs there
 readonly image=ubuntu:26.04
@@ -55,7 +58,7 @@ run_host() {
     [ -z "${!variable:-}" ] || passed+=(--env "$variable")
   done
   docker run --rm --init --privileged --network host "${passed[@]}" \
-    --volume "$state:$state" --volume "$self:/cloud_tests.sh:ro" --volume "$ca:/session-ca.crt:ro" \
+    --volume "$state:/work" --volume "$self:/cloud_tests.sh:ro" --volume "$ca:/session-ca.crt:ro" \
     "$image" bash /cloud_tests.sh in-container "$@"
 }
 
@@ -96,7 +99,7 @@ run_container() {
 # In the container, as the ordinary user: tests.yml's install steps and its pytest command.
 run_tests() {
   local commit="$1" shard="$2" shards="$3" venv="$RUNNER_TEMP/test-venv" work="$RUNNER_TEMP/pytest"
-  local dist="$RUNNER_TEMP/dist" prefix started code=0
+  local dist="$RUNNER_TEMP/dist" prefix path started code=0
   shift 3
   cd "$state/repo"
   export UV_PYTHON_PREFERENCE=only-managed
@@ -113,14 +116,22 @@ run_tests() {
     "$venv/bin/python" -I -c 'import pathlib, sys; from lu_machinery.agent_runtime.adapters.acpx import seal_node_dependencies as s; s(cache=pathlib.Path(sys.argv[1]))' "$RUNNER_TEMP/npm"
   fi
 
-  if [ "$#" -eq 0 ]; then
-    awk '$0 == "# [run]" {run = 1; next} /^# \[[a-z]+\]$/ {run = 0} run && /^tests\//' tests/machinery_tests.txt |
-      sort > "$work/all"
-    "$venv/bin/python" -I -B -m lu_machinery.ci.split_tests split --shard "$shard" --of "$shards" \
-      --durations tests/pytest_shard_weights.json --history /dev/null < "$work/all" > "$work/files"
-  else
-    printf '%s\n' "$@" > "$work/files"
+  # The manifest's [run] files, as in tests.yml: all of them, or those named or in a named folder.
+  awk '$0 == "# [run]" {run = 1; next} /^# \[[a-z]+\]$/ {run = 0} run && /^tests\//' tests/machinery_tests.txt |
+    sort > "$work/all"
+  if [ "$#" -gt 0 ]; then
+    for path in "$@"; do
+      awk -v path="${path%/}" '$0 == path || index($0, path "/") == 1' "$work/all" > "$work/match"
+      if [ ! -s "$work/match" ]; then
+        echo "$path names no [run] file of tests/machinery_tests.txt" >&2
+        return 1
+      fi
+      cat "$work/match"
+    done | sort -u > "$work/chosen"
+    mv "$work/chosen" "$work/all"
   fi
+  "$venv/bin/python" -I -B -m lu_machinery.ci.split_tests split --shard "$shard" --of "$shards" \
+    --durations tests/pytest_shard_weights.json --history /dev/null < "$work/all" > "$work/files"
   mapfile -t files < "$work/files"
   [ "${#files[@]}" -gt 0 ]
 
@@ -135,7 +146,7 @@ run_tests() {
     --rootdir="$PWD" -o addopts= "${limits[@]}" -o faulthandler_timeout=0 \
     -W ignore::DeprecationWarning -q --tb=short --junitxml="$work/pytest.xml" "${files[@]}" || code=$?
   "$venv/bin/python" -I - "$commit" "$shard" "$shards" "$code" "$((SECONDS - started))" "${#files[@]}" \
-    "$work/pytest.xml" "$local_bin/bwrap" > "$state/result.json" <<'PY'
+    "$work/pytest.xml" "$local_bin/bwrap" > "$RUNNER_TEMP/result.json" <<'PY'
 import collections
 import json
 import pathlib
@@ -172,7 +183,7 @@ import zlib
 
 state, seconds, commit, shard, shards = pathlib.Path(sys.argv[1]), *sys.argv[2:6]
 try:
-    result = json.loads((state / "result.json").read_text())
+    result = json.loads((state / "runner" / "result.json").read_text())
 except (OSError, ValueError):
     tail = (state / "log").read_text(errors="replace")[-3000:]
     result = {"commit": commit, "shard": int(shard), "shards": int(shards), "error": re.sub(r"//[^@/\s]*@", "//", tail)}
@@ -191,7 +202,7 @@ case "${1:-}" in
   as-runner) shift; run_tests "$@" ;;
   *)
     if [ "${CLAUDE_CODE_REMOTE:-}" != true ]; then
-      echo "cloud_tests.sh runs only in a Claude cloud session; start one with lu_machinery.ci.cloud_test_run" >&2
+      echo "cloud_tests.sh runs only in a Claude cloud session" >&2
       exit 2
     fi
     if ! [[ "$#" -ge 3 && "$1" =~ ^[0-9a-f]{40}$ && "$2" =~ ^[0-9]+$ && "$3" =~ ^[0-9]+$ ]]; then

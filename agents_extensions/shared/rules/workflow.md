@@ -672,9 +672,6 @@ Every task follows this workflow. No exceptions for non-trivial changes.
    pytest shards. Merge-group CI Gate runs the full supported pytest suite on the real
    queue candidate. Nightly and opt-in manual runs also run the full suite.
    Operator decision, 2026-10-29.
-   Workers run only the test files they changed on our machines. Everything larger runs on
-   GitHub after a push or, when no PR is wanted yet, in the Claude cloud with
-   `lu_machinery.ci.cloud_test_run` (`docs/runbooks/cloud-test-runs.md`; public repositories only).
    A failing test node is never a service failure: fix the test or the code, or delete the
    test with the reason in the commit and a note on its issue (rules core P4). For a failure
    with no failing test node, queue failure recovery must diagnose the whole group's original
