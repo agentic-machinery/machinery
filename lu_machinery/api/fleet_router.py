@@ -371,16 +371,6 @@ def _safe_plane_status(ctx: MonitorContext | None = None) -> dict[str, Any]:
     }
 
 
-# The bottleneck slice is lifecycle statistics over every task record: a few seconds
-# old is fine, and a cold scan of today's ledger outlasts the request timeout. Serve it
-# stale-while-revalidate; the stored copy is refreshed by one background flight.
-BOARD_BOTTLENECK_TTL_S = 60.0
-# A cold process waits this long for the first scan, then reports the probe as warming.
-BOARD_BOTTLENECK_WAIT_S = 2.0
-# ``gh pr list`` is a network round trip on every board; the five newest PRs may lag this much.
-BOARD_PR_LIST_TTL_S = 30.0
-
-
 # Dead letters the authority writes while cleaning up as designed (an operator's expire-stale
 # run, or mail to a task that has settled) are not faults. The health projection skips them.
 _EXPECTED_CLEANUP_REASONS = EXPECTED_CLEANUP_REASONS

@@ -150,15 +150,12 @@ def test_live_worker_shown_without_its_server() -> None:
     assert html.count('<td>starting-turn</td>') == 1
 
 
-def test_observer_fresh_reporter_and_missing_report_render_distinct_counts() -> None:
+def test_fresh_reporter_and_missing_report_render_distinct_counts() -> None:
     """Defect class: hiding the cause of unknown worker freshness makes a reporting fault look routine."""
-    observer = {"host_id": "observer", "freshness": "unknown", "workers_status": "reported",
-                "reason": "observer_only", "workers": []}
     reported_empty = {"host_id": "host-a", "freshness": "fresh", "workers_status": "reported", "workers": []}
     unreported = {"host_id": "host-b", "freshness": "unknown", "workers_status": "unreported",
                   "reason": "worker_report_missing", "workers": []}
-    html = _render_worker_panel(observer, reported_empty, unreported)
-    assert '<td>observer</td><td data-label="Live agents" class="num">—</td><td data-label="Freshness">Observer only</td>' in html
+    html = _render_worker_panel(reported_empty, unreported)
     assert '<td>host-a</td><td data-label="Live agents" class="num">0</td><td data-label="Freshness">Fresh</td>' in html
     assert '<td>host-b</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness" class="warn">Worker report missing (Infra)</td>' in html
     assert "Missing worker report on host-b — Infrastructure role to check reporter. Excluded from active totals (never counted as zero)." in html
@@ -166,12 +163,12 @@ def test_observer_fresh_reporter_and_missing_report_render_distinct_counts() -> 
     assert '<td>host-a</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness" class="bad">Stale</td>' in stale
 
 
-def test_active_observer_preserves_live_count_and_snapshot_freshness() -> None:
-    """Defect class: the observer-only label hides a measured live count or stale snapshot."""
+def test_snapshot_freshness_decides_the_shown_live_count() -> None:
+    """Defect class: a stale or unknown snapshot shows its old live count as current."""
     hosts = [
-        {"host_id": host, "worker_freshness": "fresh", "workers_status": "reported", "reason": "observer_only",
-         "workers": [{"id": f"{host}-seat", "agent": "codex", "kind": "observer", "state": "live"}]}
-        for host in ("cloud-observer", "mac-operator")
+        {"host_id": host, "worker_freshness": "fresh", "workers_status": "reported",
+         "workers": [{"id": f"{host}-seat", "agent": "codex", "kind": "job", "state": "live"}]}
+        for host in ("host-a", "host-b")
     ]
     for snapshot, count, tone, label in (
         ("fresh", "1", "", "Fresh"),
@@ -203,7 +200,7 @@ const fleet = {
   hosts: [
     {host_id: "host-a", worker_freshness: "fresh", workers_status: "reported", workers: [
       {id: "task-review-42-r1", agent: "codex", source: "delegate", state: "live", age_s: 90},
-      {id: "obs-seat", agent: "codex", kind: "observer", source: "observer", state: "live", age_s: 30},
+      {id: "job-seat", agent: "codex", kind: "job", source: "job", state: "live", age_s: 30},
     ]},
     {host_id: "host-b", freshness: "unknown", workers_status: "unreported", reason: "worker_report_missing", workers: []},
   ],
@@ -245,7 +242,7 @@ process.stdout.write(JSON.stringify({workersHtml, missingOnlyHtml, hiddenRecentH
     assert '<td data-label="Limit hit">load, write workers</td>' in data["workersHtml"]
     assert '<td data-label="Waiting" class="num">5m</td>' in data["workersHtml"]
     assert '<td data-label="Limit hit" class="bad">Waiting process gone</td>' in data["workersHtml"]
-    # F6: observer counts as "other", never as "driver".
+    # F6: a job counts as "other", never as "driver".
     assert "2 agents working now (1 dispatched, 1 other) across 1 reporting server." in data["workersHtml"]
     assert "Missing worker report on host-b — Infrastructure role to check reporter" in data["workersHtml"]
     # F4: missing-only host never claims "No agents working right now."

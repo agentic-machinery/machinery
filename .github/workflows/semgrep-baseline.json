@@ -710,26 +710,6 @@
    "sha256": "26dc666b6fdd147facb9906e6fb9bbdab109a932844e9497d64d943464f56a0c"
   },
   {
-   "path": "lu_machinery/api/observer_presence.py",
-   "rule": "python.lang.maintainability.is-function-without-parentheses",
-   "sha256": "81968189add7a5f1445a42bc29121a860a7df04ca204ff49b39dfcb784678a03"
-  },
-  {
-   "path": "lu_machinery/api/observer_presence.py",
-   "rule": "python.lang.maintainability.is-function-without-parentheses",
-   "sha256": "b35d20df91c3e8e8212be56ea2ca51623c3704bedbd4c572a7f87f32157c1feb"
-  },
-  {
-   "path": "lu_machinery/api/observer_presence.py",
-   "rule": "python.lang.maintainability.is-function-without-parentheses",
-   "sha256": "b87eab4bb91d9105941b102e965d46324701eaaf877bff7565e27cef86205f64"
-  },
-  {
-   "path": "lu_machinery/api/observer_presence.py",
-   "rule": "python.lang.maintainability.is-function-without-parentheses",
-   "sha256": "c49af43d3fc0744e170c7b9aace4cf43be9a4c553dc4fc3ae62dab6a8c27b734"
-  },
-  {
    "path": "lu_machinery/api/runtime_router.py",
    "rule": "python.lang.maintainability.is-function-without-parentheses",
    "sha256": "81968189add7a5f1445a42bc29121a860a7df04ca204ff49b39dfcb784678a03"

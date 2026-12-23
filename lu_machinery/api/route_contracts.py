@@ -913,27 +913,14 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/occupancy",
         "exact",
         "http",
-        "Opaque host occupancy: load fields, sanitized occupants {kind, agent, task_id, epic, optional instance_id}, burn_state in {active, idle, unknown}, top-level attention items empty_host_underused:<host_id> and empty_host_unknown_capacity:<host_id>; burn_sources has exactly atlas_job, driver, foundry, service, and observer, each with state in {active, clear, unknown} and non-negative observation_age_s. Default glance always includes host-teacher and observer-only mac-operator; host-job is a retired batch-host role and never appears, even if a MONITOR_OCCUPANCY_HOST_IDS mapping still points a canonical alias at it; empty-map Linux API fills host-teacher in-process; live observer heartbeats merge into that Mac row, and legacy cloud-observer stays presence-gated with honest presence age.",
-        "In-process atlas-jobs load cache plus local atlas-jobs registry, local session-stream driver leases, optional occupancy markers, and the in-process observer presence store keyed by (host, agent, instance); host keys from MONITOR_OCCUPANCY_HOST_IDS (or empty-map API self-fill).",
+        "Opaque host occupancy: load fields, sanitized occupants {kind, agent, task_id, epic, optional instance_id}, burn_state in {active, idle, unknown}, top-level attention items empty_host_underused:<host_id> and empty_host_unknown_capacity:<host_id>; burn_sources has exactly atlas_job, driver, foundry and service, each with state in {active, clear, unknown} and non-negative observation_age_s. Default glance always includes host-teacher and mac-operator; host-job is a retired batch-host role and never appears, even if a MONITOR_OCCUPANCY_HOST_IDS mapping still points a canonical alias at it; empty-map Linux API fills host-teacher in-process.",
+        "In-process atlas-jobs load cache plus local atlas-jobs registry, local session-stream driver leases and optional occupancy markers; host keys from MONITOR_OCCUPANCY_HOST_IDS (or empty-map API self-fill).",
         "Stale-while-revalidate via the existing HOST_LOAD_FRESH_S and HOST_LOAD_MAX_STALE_S load-cache constants; local marker TTL is DEFAULT_MARKER_TTL_S (15 minutes); never probes SSH on the request path.",
         ("operators", "dispatch", "tests", "qa-engineer", "grok-bot"),
-        "Reuses GET /api/atlas-jobs/load cache; does not add a second probe board. Observer presence is not a RAM lease.",
+        "Reuses GET /api/atlas-jobs/load cache; does not add a second probe board.",
         "low",
         "keep",
         mutates=False,
-    ),
-    RouteContract(
-        "/api/observer/presence",
-        "exact",
-        "http",
-        "Loopback-only observer heartbeat: grok-bot/QA/Cursor/Codex/Claude report current task or notebook session without a RAM lease; optional opaque host, instance, and bounded context counters are validated.",
-        "In-process TTL store keyed by (opaque host, observer agent, instance); occupancy partitions live rows and the fresh matching instance can supply notebook-presence telemetry.",
-        "Upsert immediately; row expires after 15 minutes without a heartbeat; Monitor restart drops the store.",
-        ("qa-engineer", "grok-bot", "cursor", "codex", "tests"),
-        "Not a fleet seat and never writes fleet-comms.",
-        "low with loopback-only mutation and a short TTL",
-        "keep",
-        mutates=True,
     ),
     RouteContract(
         "/api/fleet/projects/v1",
@@ -966,8 +953,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/fleet/workers/v1",
         "exact",
         "http",
-        "Per opaque host AI worker map: one row per source identity (driver, delegate, observer, job, marker, project_state), host freshness plus its own report age_s, workers_status reported|unreported, unattributed host bucket for hostless leases, related links only with proof. Every configured placement server, and any server a live placed run recorded, is a host with its placed delegate runs (added to its own reported rows); unreadable placement settings add attention placement_settings_unreadable and a server name that is not a publishable opaque ID (or is reserved: local, unattributed, unknown, main) adds placement_server_not_opaque (its runs stay in unmapped_workers), in every host projection.",
-        "Cache-only adapters: session-stream leases, local batch_state delegate tasks (placed runs under their placement server), placement settings, observer presence, atlas-job registry, occupancy markers, and pushed project-state workers; never calls occupancy load refresh or SSH probes.",
+        "Per opaque host AI worker map: one row per source identity (driver, delegate, job, marker, project_state), host freshness plus its own report age_s, workers_status reported|unreported, unattributed host bucket for hostless leases, related links only with proof. Every configured placement server, and any server a live placed run recorded, is a host with its placed delegate runs (added to its own reported rows); unreadable placement settings add attention placement_settings_unreadable and a server name that is not a publishable opaque ID (or is reserved: local, unattributed, unknown, main) adds placement_server_not_opaque (its runs stay in unmapped_workers), in every host projection.",
+        "Cache-only adapters: session-stream leases, local batch_state delegate tasks (placed runs under their placement server), placement settings, atlas-job registry, occupancy markers, and pushed project-state workers; never calls occupancy load refresh or SSH probes.",
         "Context-owned snapshot warmed during startup; one background writer waits 5 seconds between collections. A read that wakes it after two unread minutes waits at most 0.5 s for that collection. X-Snapshot-Age-S includes collection time and grows after refresh failures. Before the first successful collection: 503, unknown age, Retry-After 2. Requests retain the last good snapshot. Fresh hosts count toward counts.live; expired project-state reports yield freshness unknown and workers unreported; stale upstream does not synthesize worker rows.",
         ("operators", "dispatch", "tests"),
         "Complements GET /api/occupancy burn board without merging identities across sources.",
@@ -1117,7 +1104,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "fleet.html",
         "/fleet",
         "Fleet: agents at work first (plain-English role, project, model, account, running time, optional open-PR title "
-        "and status, and server reporting distinguishing observer-only, fresh, and missing Infra reports), then "
+        "and status, and server reporting distinguishing fresh, stale, and missing Infra reports), then "
         "recently finished dispatches, external coordinators and the cloud sessions our tools started; folded keep/close decisions, Fleet Comms counters, seats, a link to "
         "/model-stats#token-use, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only reader "
         "for ACP discussions with best-effort secrets-and-paths redaction.",

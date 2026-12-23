@@ -31,7 +31,6 @@ def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
     workers_collect._build_workers_payload(
         tasks_dir=delegate_router._tasks_dir(ctx),
         session_db=ctx.roots.session_streams_db_path,
-        presence_store=ctx.stores.presence_store,
         report_store=ctx.stores.report_store,
         host_payloads=payloads,
     )

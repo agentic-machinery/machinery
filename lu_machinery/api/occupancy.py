@@ -4,10 +4,7 @@ Sibling of ``GET /api/atlas-jobs/load`` — one occupancy board, no second probe
 path. Canonical SSH aliases never appear as JSON keys. Map them with
 ``MONITOR_OCCUPANCY_HOST_IDS`` (``alias=opaque-id,...``). Occupants come from
 the atlas-job registry, the cached job unit, local session-stream driver
-leases, and optional occupancy markers. Observer heartbeats from
-``POST /api/observer/presence`` are partitioned by opaque host id; legacy rows
-remain under ``cloud-observer`` and reuse the same ``burn_state`` /
-``burn_sources`` occupancy shape (no RAM lease, no host probe).
+leases, and optional occupancy markers.
 """
 
 from __future__ import annotations
@@ -28,14 +25,8 @@ from fastapi.responses import JSONResponse
 
 from lu_machinery.api import config
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
-from lu_machinery.api.observer_presence import (
-    PRESENCE_FRESHNESS_SECONDS,
-    ObserverPresence,
-    PresenceStore,
-    list_live,
-)
 from lu_machinery.api.occupancy_local import OccupancyRead, read_markers, read_session_streams
-from lu_machinery.api.occupancy_sanitize import CLOUD_OBSERVER_HOST_ID, RETIRED_HOST_IDS
+from lu_machinery.api.occupancy_sanitize import RETIRED_HOST_IDS
 from lu_machinery.api.occupancy_sanitize import occupant as _occupant
 from lu_machinery.api.occupancy_sanitize import opaque_host_id as _opaque_host_id
 from lu_machinery.api.product_contribution import atlas_provider
@@ -69,7 +60,7 @@ PRODUCTION_LINUX_HOST_ID = DEFAULT_GLANCE_HOST_IDS[0]
 # Queryable defaults besides whatever the env map contributes.
 QUERYABLE_DEFAULT_HOST_IDS = frozenset({PRODUCTION_LINUX_HOST_ID})
 MAC_OPERATOR_HOST_ID = "mac-operator"
-_BURN_SOURCE_NAMES = ("atlas_job", "driver", "foundry", "service", "observer")
+_BURN_SOURCE_NAMES = ("atlas_job", "driver", "foundry", "service")
 _BURN_SOURCE_STATES = frozenset({"active", "clear", "unknown"})
 EMPTY_HOST_IDLE_THRESHOLD_S = 15 * 60
 _BOOT_MONO = time.monotonic()
@@ -83,7 +74,6 @@ class OccupancySnapshot:
     """Immutable per-request inputs shared across every host shape."""
 
     host_id_map: dict[str, str]
-    live_presence: tuple[ObserverPresence, ...]
     now_mono: float
     now: datetime
 
@@ -134,8 +124,6 @@ def _evaluate_attention(
     clock = now or datetime.now(UTC)
     attention: list[str] = []
     for host_id, host in hosts.items():
-        if host_id == CLOUD_OBSERVER_HOST_ID:
-            continue
         if host.get("status") == "unavailable":
             continue
         if not host.get("idle_or_empty"):
@@ -277,7 +265,6 @@ def parse_host_id_map(raw: str | None = None) -> dict[str, str]:
 
 def _build_snapshot(
     *,
-    presence_store: PresenceStore | None = None,
     host_id_map: dict[str, str] | None = None,
     now_mono: float | None = None,
     now: datetime | None = None,
@@ -285,7 +272,6 @@ def _build_snapshot(
     stamp = time.monotonic() if now_mono is None else now_mono
     return OccupancySnapshot(
         host_id_map=dict(host_id_map if host_id_map is not None else parse_host_id_map()),
-        live_presence=tuple(list_live(now_mono=stamp, store=presence_store)),
         now_mono=stamp,
         now=now or datetime.now(UTC),
     )
@@ -432,16 +418,6 @@ def _is_foundry_occupant(occupant: dict[str, str | None]) -> bool:
     return occupant.get("agent") in _FOUNDRY_AGENTS or occupant.get("task_id") in _FOUNDRY_TASK_IDS
 
 
-def _active_observer_occupants(
-    occupants: list[dict[str, str | None]],
-) -> list[dict[str, str | None]]:
-    return [
-        occupant
-        for occupant in occupants
-        if occupant.get("kind") == "observer" and occupant.get("status") != "idle"
-    ]
-
-
 def _burn_state(burn_sources: dict[str, dict[str, Any]]) -> str:
     states = {str(source.get("state")) for source in burn_sources.values()}
     if "active" in states:
@@ -486,151 +462,11 @@ def _shape_host(
     return shaped
 
 
-def _occupants_from_observers(
-    host_id: str,
-    *,
-    snapshot: OccupancySnapshot,
-) -> list[dict[str, str | None]]:
-    occupants: list[dict[str, str | None]] = []
-    for row in snapshot.live_presence:
-        if row.host_id != host_id:
-            continue
-        occupant = _occupant(
-            kind="observer",
-            agent=row.agent,
-            task_id=row.task_id,
-            epic=row.epic,
-            status=row.status,
-            instance_id=row.instance_id,
-        )
-        if occupant is not None:
-            occupants.append(occupant)
-    return occupants
-
-
-def _presence_age_s(host_id: str, *, snapshot: OccupancySnapshot) -> float:
-    ages = [
-        max(0.0, snapshot.now_mono - row.updated_at_mono)
-        for row in snapshot.live_presence
-        if row.host_id == host_id
-    ]
-    if not ages:
-        return 0.0
-    return _safe_age(min(ages))
-
-
-def _bind_observer_sessions(
-    observers: list[dict[str, str | None]], driver_read: OccupancyRead, *, fresh: bool,
-    fresh_instances: set[tuple[str, str]],
-) -> list[dict[str, str | None]]:
-    """Attest a presence only with one matching canonical lease on this host."""
-    if not fresh or not driver_read.readable:
-        return observers
-    bound = []
-    for observer in observers:
-        matches = [row for row in driver_read.occupants
-                   if row.get("kind") == "driver" and row.get("agent") == observer.get("agent")]
-        duplicates = [row for row in observers if row.get("agent") == observer.get("agent")
-                      and row.get("instance_id") == observer.get("instance_id")]
-        if (len(matches) == len(duplicates) == 1
-                and (observer.get("agent"), observer.get("instance_id")) in fresh_instances
-                and matches[0].get("instance_id") == observer.get("instance_id")
-                and observer.get("agent")
-                and observer.get("instance_id") and matches[0].get("session_id")):
-            observer = {**observer, "session_id": matches[0]["session_id"]}
-        bound.append(observer)
-    return bound
-
-
-def _observer_source_payload(
-    observer_occupants: list[dict[str, str | None]],
-    *,
-    observation_age_s: float,
-) -> dict[str, Any]:
-    return {
-        "state": _source_state(
-            readable=True,
-            occupants=_active_observer_occupants(observer_occupants),
-        ),
-        "observation_age_s": _safe_age(observation_age_s),
-    }
-
-
-def _clear_probe_sources(*, observation_age_s: float = 0.0) -> dict[str, dict[str, Any]]:
-    """Atlas/driver/foundry/service do not apply to the presence-only observer bucket."""
-    age = _safe_age(observation_age_s)
-    return {
-        name: {"state": "clear", "observation_age_s": age}
-        for name in ("atlas_job", "driver", "foundry", "service")
-    }
-
-
-def _presence_load_entry(
-    host_id: str,
-    *,
-    snapshot: OccupancySnapshot,
-) -> dict[str, Any]:
-    rows = [row for row in snapshot.live_presence if row.host_id == host_id]
-    if not rows:
-        return _unavailable_load_entry(now=snapshot.now)
-    newest = max(rows, key=lambda row: row.updated_at_mono)
-    age = _safe_age(snapshot.now_mono - newest.updated_at_mono)
-    status = "fresh" if age <= PRESENCE_FRESHNESS_SECONDS else "stale"
-    return {
-        "status": status,
-        "observed_at": newest.updated_at,
-        "age_seconds": age,
-    }
-
-
-def _shape_cloud_observer(
-    occupants: list[dict[str, str | None]],
-    *,
-    snapshot: OccupancySnapshot,
-) -> dict[str, Any]:
-    """Presence-gated observer bucket — same occupancy shape as probed hosts.
-
-    No host probe, no RAM lease, no load metrics. Burn derives only from
-    ``burn_sources``: probe sources stay clear, and the ``observer`` source
-    explains working/blocked heartbeats.
-    """
-    load_entry = _presence_load_entry(CLOUD_OBSERVER_HOST_ID, snapshot=snapshot)
-    age = _safe_age(load_entry.get("age_seconds"))
-    burn_sources = _clear_probe_sources(observation_age_s=age)
-    burn_sources["observer"] = _observer_source_payload(occupants, observation_age_s=age)
-    return _shape_host(
-        CLOUD_OBSERVER_HOST_ID,
-        load_entry,
-        occupants,
-        _burn_state(burn_sources),
-        burn_sources,
-    )
-
-
-def _attach_cloud_observer(
-    payload: dict[str, Any],
-    host_id: str | None,
-    *,
-    snapshot: OccupancySnapshot,
-) -> dict[str, Any]:
-    if host_id is not None and host_id != CLOUD_OBSERVER_HOST_ID:
-        return payload
-    occupants = _occupants_from_observers(CLOUD_OBSERVER_HOST_ID, snapshot=snapshot)
-    if not occupants and host_id is None:
-        return payload
-    payload["hosts"][CLOUD_OBSERVER_HOST_ID] = _shape_cloud_observer(
-        occupants, snapshot=snapshot
-    )
-    return payload
-
-
 def _selected_hosts(
     host_id: str | None,
     *,
     snapshot: OccupancySnapshot,
 ) -> dict[str, str | None]:
-    if host_id == CLOUD_OBSERVER_HOST_ID:
-        return {}
     if host_id in RETIRED_HOST_IDS:
         # Belt-and-suspenders: parse_host_id_map already drops a mapping onto
         # a retired id, so `reverse` never has one. Reject the query directly
@@ -657,20 +493,10 @@ def _selected_hosts(
     for opaque, canonical in reverse.items():
         if opaque not in selected:
             selected[opaque] = canonical
-    # Always keep the Mac glance row. Observer presence is an in-process TTL
-    # store, so a quiet or freshly restarted Monitor must not drop the seat.
-    # Load stays unknown unless a later occupant/load source exists.
+    # Always keep the Mac glance row. Its load stays unknown unless a later
+    # occupant/load source exists.
     selected[MAC_OPERATOR_HOST_ID] = None
     return selected
-
-
-def _empty_payload(*, now: datetime) -> dict[str, Any]:
-    return {
-        "schema": OCCUPANCY_SCHEMA,
-        "observed_at": now.isoformat().replace("+00:00", "Z"),
-        "hosts": {},
-        "attention": [],
-    }
 
 
 def _burn_sources_for_host(
@@ -680,8 +506,6 @@ def _burn_sources_for_host(
     marker_read: OccupancyRead,
     foundry_occupants: list[dict[str, str | None]],
     service_occupants: list[dict[str, str | None]],
-    observer_occupants: list[dict[str, str | None]],
-    observer_age_s: float,
 ) -> dict[str, dict[str, Any]]:
     return dict(
         zip(
@@ -691,7 +515,6 @@ def _burn_sources_for_host(
                 _local_source_payload(driver_read),
                 _local_source_payload(marker_read, occupants=foundry_occupants),
                 _local_source_payload(marker_read, occupants=service_occupants),
-                _observer_source_payload(observer_occupants, observation_age_s=observer_age_s),
             ),
             strict=True,
         )
@@ -740,16 +563,7 @@ def _payload_from_entries(
             now=snapshot.now,
         )
         marker_read = read_markers(host_id=opaque, now=snapshot.now)
-        observer_occupants = _occupants_from_observers(opaque, snapshot=snapshot)
-        observer_occupants = _bind_observer_sessions(
-            observer_occupants, driver_read,
-            fresh=load_entry.get("status") == "fresh"
-            and _presence_age_s(opaque, snapshot=snapshot) <= PRESENCE_FRESHNESS_SECONDS,
-            fresh_instances={(row.agent, row.instance_id) for row in snapshot.live_presence
-                             if row.host_id == opaque
-                             and 0 <= snapshot.now_mono - row.updated_at_mono <= PRESENCE_FRESHNESS_SECONDS},
-        )
-        groups = [atlas_occupants, driver_read.occupants, marker_read.occupants, observer_occupants]
+        groups = [atlas_occupants, driver_read.occupants, marker_read.occupants]
         occupants = _merge_occupants(*groups)
         foundry_occupants = [
             occupant for occupant in marker_read.occupants if _is_foundry_occupant(occupant)
@@ -763,8 +577,6 @@ def _payload_from_entries(
             marker_read=marker_read,
             foundry_occupants=foundry_occupants,
             service_occupants=service_occupants,
-            observer_occupants=observer_occupants,
-            observer_age_s=_presence_age_s(opaque, snapshot=snapshot),
         )
         hosts[opaque] = _shape_host(
             opaque,
@@ -783,12 +595,10 @@ def _payload_from_entries(
 
 def _finalize_payload(
     payload: dict[str, Any],
-    host_id: str | None,
     *,
     snapshot: OccupancySnapshot,
     report_store: ReportStore | None = None,
 ) -> dict[str, Any]:
-    payload = _attach_cloud_observer(payload, host_id, snapshot=snapshot)
     payload["attention"] = _evaluate_attention(
         payload.get("hosts", {}),
         now_mono=snapshot.now_mono,
@@ -805,18 +615,9 @@ def occupancy_payload(
     ctx: MonitorContext | None = None,
 ) -> dict[str, Any]:
     """Build the synchronous cache-only payload for non-HTTP callers."""
-    presence_store = None if ctx is None else ctx.stores.presence_store
     report_store = None if ctx is None else ctx.stores.report_store
-    snapshot = _build_snapshot(presence_store=presence_store)
+    snapshot = _build_snapshot()
     selected = _selected_hosts(host_id, snapshot=snapshot)
-    if not selected:
-        return _finalize_payload(
-            _empty_payload(now=snapshot.now),
-            host_id,
-            snapshot=snapshot,
-            report_store=report_store,
-        )
-
     load_entries: dict[str, dict[str, Any]] = {}
     for opaque, canonical in selected.items():
         load_entries[opaque] = _load_entry_for_selected(
@@ -828,7 +629,6 @@ def occupancy_payload(
         )
     return _finalize_payload(
         _payload_from_entries(selected, load_entries, snapshot=snapshot),
-        host_id,
         snapshot=snapshot,
         report_store=report_store,
     )
@@ -840,18 +640,9 @@ async def _occupancy_payload_async(
     fresh: bool = False,
     ctx: MonitorContext | None = None,
 ) -> dict[str, Any]:
-    presence_store = None if ctx is None else ctx.stores.presence_store
     report_store = None if ctx is None else ctx.stores.report_store
-    snapshot = await asyncio.to_thread(_build_snapshot, presence_store=presence_store)
+    snapshot = await asyncio.to_thread(_build_snapshot)
     selected = _selected_hosts(host_id, snapshot=snapshot)
-    if not selected:
-        return await asyncio.to_thread(
-            _finalize_payload, _empty_payload(now=snapshot.now),
-            host_id,
-            snapshot=snapshot,
-            report_store=report_store,
-        )
-
     tasks = []
     keys = []
     for opaque, canonical in selected.items():
@@ -870,7 +661,6 @@ async def _occupancy_payload_async(
     load_entries = dict(zip(keys, entries, strict=True))
     return await asyncio.to_thread(lambda: _finalize_payload(
         _payload_from_entries(selected, load_entries, snapshot=snapshot),
-        host_id,
         snapshot=snapshot,
         report_store=report_store,
     ))

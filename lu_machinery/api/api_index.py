@@ -25,7 +25,7 @@ GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
     ("work", "Dispatched tasks, coordinators, session streams and epic leases.",
      frozenset({"delegate", "session-streams", "epics"})),
     ("fleet", "Fleet Comms message plane, inbox counts, deliveries, seats, requests, dead letters, "
-              "hosts, workers and model statistics.", frozenset({"comms", "fleet", "observer", "occupancy"})),
+              "hosts, workers and model statistics.", frozenset({"comms", "fleet", "occupancy"})),
     ("github", "Pull requests, branch cleanup, issues, milestones, worktrees and releases.",
      frozenset({"git", "issues", "milestones", "worktrees", "releases"})),
     ("runtime", "Agent runtime and ACP conversations, subscription usage, pace, routing budget and "

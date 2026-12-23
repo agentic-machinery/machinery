@@ -49,7 +49,6 @@ def _loopback_client(target_app=app) -> TestClient:
         ("POST", "/api/epics/v1/sample/handoff", 422),
         ("POST", "/api/epics/v1/sample/release", 422),
         ("POST", "/api/fleet/projects/v1/report", 422),
-        ("POST", "/api/observer/presence", 422),
         ("POST", "/api/telemetry/tool-timings", 422),
         ("GET", "/api/delegate/tasks/sample", 404),
     ],
