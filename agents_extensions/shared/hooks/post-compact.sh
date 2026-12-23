@@ -96,7 +96,7 @@ emit_context() {
 if [ "$CTO_COMPACT" = 0 ] && { [ -n "${GROK_AGENT:-}" ] || [ "${SESSION_HANDOFF_AGENT:-}" = "grok" ] \
   || [ "${SESSION_HANDOFF_AGENT:-}" = "grok-build" ]; }; then
   _grok_ctx="KEY REMINDERS (Grok post-compact, thin path):
-  - Fleet driver: dispatch with ROUTING_CARD_V1; default code author = Claude (Opus 5.5), reviewed by the resolver's pick; Ukrainian content authored by Sol 6.2; use the review-loop Ukrainian profile for independent Sources-backed review by Neon High, Sol or native Opus 5.5; Sol at high is an eligible code worker only when the routing card says why; explicit Luna/Flash bounded routes require a Sol advisory envelope.
+  - Fleet driver: dispatch with ROUTING_CARD_V1; default code author = Claude (Opus 5.6), reviewed by the resolver's pick; Ukrainian content authored by Sol 6.2; use the review-loop Ukrainian profile for independent Sources-backed review by Neon High, Sol or native Opus 5.6; Sol at high is an eligible code worker only when the routing card says why; explicit Luna/Flash bounded routes require a Sol advisory envelope.
   - Heavy atlas compute on VPS (atlas-runner), not the Mac.
   - Tool-backed claims only; breadth report before handoff.
   - Epic=${SESSION_EPIC:-none}"

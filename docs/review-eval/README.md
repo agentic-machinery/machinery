@@ -5,9 +5,11 @@ A frozen set for measuring recall on known defects and false alarms on clean con
 `lu_machinery/bakeoff/review_eval.py` runs it. Paid runs start only after the CTO approves the
 frozen criteria below.
 
-The 2026-12-05 protocol moves Grok to the native CLI. Give this protocol its own output directory
-and run label and get fresh run approval. The AGY and Grok planning figures carry over from earlier
-protocols and need measurement in the canary. Live formal Grok runs also require the catalog's
+The 2026-12-23 protocol moves the Opus review seat and judge to Opus 5.6 (#3160). It has no run approval
+yet: before a paid run, give it its own output directory and run label and get fresh approval. The
+2026-12-05 protocol, which moved Grok to the native CLI and ran Opus 5.5, stays in Git history for its
+results. The AGY and Grok planning figures carry over from earlier protocols and need measurement in
+the canary. Live formal Grok runs also require the catalog's
 `review_scheduler.endpoints.grok.formal_review_eligible` switch.
 
 | File | Content |
