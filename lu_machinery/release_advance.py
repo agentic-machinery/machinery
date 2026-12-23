@@ -1425,11 +1425,12 @@ def release_ci_wait(
 ) -> AdvanceReport | None:
     """Only a successful required check at this head admits either dispatch or enqueue."""
     from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
-    from lu_machinery.github_check_rollup import collapse_status_rollup
     from lu_machinery.orchestration.integration_sweep import REQUIRED_CHECKS
     from lu_machinery.publish.merge_guard import bound_rollup_judgment
 
-    judged = bound_rollup_judgment(bound, head_sha, repository, get_json)
+    # The rows the guard judged, after it rebound duplicate names to their workflow runs.
+    passing: list[dict[str, Any]] = []
+    judged = bound_rollup_judgment(bound, head_sha, repository, get_json, on_passing_row=passing.append)
     if judged is None:
         raise AdvanceStopError(
             f"{step_prefix}_ci",
@@ -1456,13 +1457,12 @@ def release_ci_wait(
         )
         return AdvanceReport(status="waiting", step=f"{step_prefix}_ci", detail=detail, version=version)
 
-    rows = collapse_status_rollup(bound["statusCheckRollup"])
-    successful = {
-        str(row.get("name") or row.get("context") or "").strip()
-        for row in rows
-        if str(row.get("conclusion") or row.get("state") or "").upper() == "SUCCESS"
-    }
-    missing_required = [name for name in REQUIRED_CHECKS if name not in successful]
+    conclusions: dict[str, set[str]] = {}
+    for row in passing:
+        name = str(row.get("name") or row.get("context") or "").strip()
+        conclusions.setdefault(name, set()).add(str(row.get("conclusion") or row.get("state") or "").strip().upper())
+    # The guard passes a skipped or neutral check; a required one must have succeeded in every row it kept.
+    missing_required = [name for name in REQUIRED_CHECKS if conclusions.get(name) != {"SUCCESS"}]
     if missing_required:
         return AdvanceReport(
             status="waiting",
