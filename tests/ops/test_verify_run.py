@@ -2354,6 +2354,8 @@ def test_host_area_names_a_checkout_without_a_usable_worktree_registry(tmp_path,
 ])
 def test_host_receipt_survives_a_registry_that_cannot_be_looked_up(tmp_path, monkeypatch, catalog, target, detail) -> None:
     """Defect class (#3323): the installed command, run from a shell without checkout roots, dies before any unit check."""
+    from types import SimpleNamespace
+
     from lu_machinery.common import repo_root
     from lu_machinery.dispatcher import git
     from lu_machinery.orchestration import dispatch_isolation
