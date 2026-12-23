@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.lint import ruff_ratchet as ratchet
+from lu_machinery.lint.local_rules import unchecked_membership
 from lu_machinery.lint.ruff_ratchet import (
     RuffFinding,
     evaluate,
@@ -526,3 +527,74 @@ def test_relative_ruff_bin_resolves_to_absolute_for_other_root(
     rc_env = ratchet.main(["--root", str(root), "--baseline", str(baseline)])
     assert rc_env == 0
 
+
+
+@pytest.mark.parametrize(
+    ("body", "rows"),
+    [
+        ("return data.get('state') in {'a', 'b'}", [6]),
+        ("return data.get('state') not in KNOWN", [6]),
+        ("return data.get('state') in store.ACTIVE", [6]),
+        ("state = data.get('state')\n    return state in KNOWN and isinstance(state, str)", [7]),
+        ("return (state := data.get('state')) in KNOWN or state", [6]),
+        ("try:\n        return data.get('state') in KNOWN\n    except ValueError:\n        return None", [7]),
+        # A rebound name loses its earlier check.
+        ("s = data.get('a')\n    assert type(s) is str\n    s = data.get('b')\n    return s in KNOWN", [9]),
+        ("return isinstance(data.get('state'), str) and data.get('state') in KNOWN", []),
+        ("state = data.get('state')\n    if not isinstance(state, str):\n        return None\n    return state in KNOWN", []),
+        ("return data.get('state') in ('a', 'b') or data.get('state') in ORDERED", []),
+        ("return os.environ.get('MODE') in KNOWN", []),
+        ("state = data.get('state')\n    state = str(state)\n    return state in KNOWN", []),
+        ("try:\n        return data.get('state') in KNOWN\n    except (KeyError, TypeError):\n        return None", []),
+    ],
+)
+def test_unchecked_membership_sites(body: str, rows: list[int]) -> None:
+    """Defect class: a JSON list in a field crashes a set membership test (#1232, #1482, #1824), or a checked one fails."""
+    source = f"import os\nfrom app import store\nKNOWN = frozenset({{'a'}})\nORDERED = ('a',)\ndef f(data):\n    {body}\n"
+    assert [row for row, _column in unchecked_membership(source, "sample.py")] == rows
+
+
+def test_local_rule_freezes_existing_sites_once_and_then_only_shrinks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Defect class: a new local rule cannot land over old sites, or its baseline rows can be grown afterwards."""
+    root, baseline = _fixture_tree(tmp_path, prod_source="def f(data):\n    return data.get('a') in {'x'}\n")
+    args = ["--root", str(root), "--baseline", str(baseline), "--ruff-bin", str(_make_fake_ruff(tmp_path / "ruff"))]
+    baseline.write_text(json.dumps({"schema": ratchet.SCHEMA, "entries": []}), encoding="utf-8")
+    git = ["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+    for command in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "before the rule"]):
+        subprocess.run([*git, *command], check=True, capture_output=True, timeout=30)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, timeout=30)
+
+    def commit(message: str) -> None:
+        for command in (["add", "-A"], ["commit", "-q", "-m", message]):
+            subprocess.run([*git, *command], check=True, capture_output=True, timeout=30)
+
+    def add_site(name: str) -> None:
+        sample = root / "lu_machinery" / "sample.py"
+        source = sample.read_text(encoding="utf-8")
+        sample.write_text(f"{source}\n\ndef {name}(data):\n    return data.get('a') in {{'x'}}\n", encoding="utf-8")
+
+    assert ratchet.main(args) == 1
+    assert "new LU001 in f occurrence 0" in capsys.readouterr().err
+    assert ratchet.main([*args, "--write-baseline"]) == 0
+    commit("freeze")
+    # Until the rule lands, a branch that merged a newer main freezes the sites main gained.
+    add_site("from_main")
+    assert ratchet.main([*args, "--write-baseline"]) == 0
+    # The merge queue lands one squashed commit on top of the old main.
+    subprocess.run([*git, "reset", "-q", "--soft", "refs/remotes/origin/main"], check=True, timeout=30)
+    commit("landed")
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, timeout=30)
+    assert ratchet.main(args) == 0
+
+    add_site("after_landing")
+    capsys.readouterr()
+    assert ratchet.main([*args, "--write-baseline"]) == 1
+    assert "new LU001 in after_landing" in capsys.readouterr().err
+    # Neither rows written by hand nor a removed marker reopen the freeze.
+    current, _fatal = ratchet.collect(root, Path(args[-1]))
+    write_baseline(baseline, current, ruff_version="0.15.21")
+    baseline.write_text(baseline.read_text(encoding="utf-8").replace('"LU001"\n  ]', "]"), encoding="utf-8")
+    assert ratchet.main(args) == 1
+    assert "baseline may only shrink" in capsys.readouterr().err
