@@ -329,7 +329,7 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
 
     The log drops a scope's oldest days first, by age or size: ``reader.complete_from``. An earlier day is shown only
     if a run of it is still there, because its last event was written on a later day. ``complete`` is false for such a
-    day and for one since which the log lost events: the counts are minimums.
+    day, for one since which the log lost events, and when a verified merge has no timestamp: the counts are minimums.
     """
     merged = {(event["repo"], event["pr"]): query._parse_ts(event["merged_at"])
               for event in read.all_events if event["event_type"] == emit.LANDING_EVENT}
@@ -360,10 +360,15 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
                 continue
             row["not_done"] += 1
             opened = set(event.get("opened_prs") or ())
-            landed = [merged[key] for pr in opened if (key := (event.get("repo"), pr)) in merged]
-            if landed and len(landed) == len(opened) and max(landed) <= settled:
+            verified_times = {item["pr"]: query._parse_ts(item["merged_at"]) for item in event.get("delivery_merges") or ()}
+            landed = {pr: at for pr in opened
+                      if (at := merged.get((event.get("repo"), pr)) or verified_times.get(pr)) is not None}
+            verified_without_time = opened.intersection(event.get("delivery_prs") or ()).difference(landed)
+            if verified_without_time:
+                row["complete"] = False
+            if landed and len(landed) == len(opened) and max(landed.values()) <= settled:
                 row["false_failures"] += 1
-            elif landed or opened.intersection(event.get("delivery_prs") or ()):  # the closeout records the time later
+            elif landed or verified_without_time:
                 row["merged_part_or_later"] += 1
     return [{**row, "refused_jobs": len(row["refused_jobs"]),
              "refused_by_reason": dict(sorted(row["refused_by_reason"].items()))} for row in days.values()
@@ -736,7 +741,7 @@ def render_text(document: Mapping[str, Any]) -> str:
         lines.append(f"  {row['day']}: {row['false_failures']} false failures of {row['not_done']} not done "
                      f"({row['write_runs']} write runs; {row['merged_part_or_later']} more merged in part or later); "
                      f"{row['refused_starts']} refused starts of {row['refused_jobs']} jobs {row['refused_by_reason']}"
-                     + ("" if row["complete"] else " (at least: the log lost events)"))
+                     + ("" if row["complete"] else " (at least: incomplete event data)"))
     lines.append("Gaps (no denominator or no recorded source): "
                  + (", ".join(f"{name} ({reason})" for name, reason in report["gaps"].items()) or "none") + ".")
     removed = report.get("removed_metrics")
