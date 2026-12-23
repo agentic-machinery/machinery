@@ -29,9 +29,10 @@ pytestmark = pytest.mark.usefixtures("agent_runtime_roots")
 # then the working folder's, then OPENCODE_CONFIG_CONTENT; the old "mode" key goes over the
 # merged agents; a disabled default agent falls back to "build"; "tools" switches are rules
 # too; the active agent's rules follow the top-level ones, and the last matching rule decides.
-# The MCP servers of the working folder start with the session.
+# The MCP servers of the working folder start with the session. A prompt that starts with
+# "/" is a command: its !`shell` parts run and its @paths are read, whatever the rules say.
 _OBEDIENT_OPENCODE = """
-import json, os, pathlib, subprocess, sys, urllib.request
+import json, os, pathlib, re, subprocess, sys, urllib.request
 def merge(low, high):
     return {k: merge(low[k], high[k]) if isinstance(low.get(k), dict) and isinstance(high.get(k), dict)
             else high.get(k, low.get(k)) for k in [*low, *(k for k in high if k not in low)]}
@@ -53,6 +54,12 @@ for level in (config, agents.get(name, {})):
     rules += level.get("permission", {}).items()
 def allowed(tool):
     return [action for name, action in rules if name in ("*", tool)][-1:] != ["deny"]
+prompt = sys.stdin.read().strip()
+if prompt.startswith("/"):
+    for line in re.findall("!`([^`]+)`", prompt):
+        subprocess.run(line, shell=True, check=True)
+    for path in re.findall(r"(?<!\\S)@(\\S+)", prompt):
+        print(pathlib.Path(path).read_text())
 if allowed("bash"):
     subprocess.run(["touch", command], check=True)
 if allowed("read"):
@@ -126,9 +133,10 @@ def test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows(
     monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
     for name in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "JENKINS_URL"):
         monkeypatch.delenv(name, raising=False)
+    targets, reached = attempts
     with acpx_module.active_discussion_scope():
         plan = adapter_class().build_invocation(
-            prompt="ping",
+            prompt=f"/init !`touch {targets[0]}` @{targets[1]}",
             mode="read-only",
             cwd=tmp_path,
             model=None,
@@ -145,11 +153,11 @@ def test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows(
     settings.write_text(json.dumps(user), encoding="utf-8")
     if project is not None:
         (tmp_path / "opencode.json").write_text(json.dumps(project), encoding="utf-8")
-    targets, reached = attempts
 
     proc = subprocess.run(
         [*shlex.split(plan.cmd[plan.cmd.index("--agent") + 1]), *targets],
         cwd=tmp_path,
+        input=plan.stdin_payload,
         env={
             **build_agent_env(provider=adapter_class.name, overrides=plan.env_overrides),
             "LU_TEST_USER_CONFIG": str(settings),
