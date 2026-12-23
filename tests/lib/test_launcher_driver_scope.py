@@ -80,13 +80,13 @@ def test_forwarder_finishes_close_and_reaps_children_after_repeated_signal(
     shutil.copy2(machinery_path("lib/project_interpreter.sh"), core.with_name("project_interpreter.sh"))
     provider = _write(tmp_path / "provider.py", """import signal, sys
 from pathlib import Path
-def stop(sig, frame):
-    Path(sys.argv[2]).write_text(str(sig))
-    raise SystemExit(0)
-for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-    signal.signal(sig, stop)
+# Blocked, a signal that arrives before the wait stays pending; signal.pause() would sleep through it.
+signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+for sig in signals:
+    signal.signal(sig, signal.SIG_DFL)
 Path(sys.argv[1]).write_text('ready')
-signal.pause()
+Path(sys.argv[2]).write_text(str(int(signal.sigwait(signals))))
 """)
     # Only this disposable helper can receive the real close function's call.
     _write(tmp_path / ".venv/bin/python", """#!/usr/bin/env bash

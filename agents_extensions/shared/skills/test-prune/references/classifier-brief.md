@@ -1,9 +1,7 @@
 # Classifier brief (Haiku swarm)
 
-Dispatch one read-only `claude-haiku-5-5` task per batch of about 25 test files, at most 8 at
-once, with this brief (fill the braces) and the schema below (`--output-schema`). Never put
-security-area or keep-list files in a batch. The output is a proposal list for the frontier
-check, never a deletion.
+Dispatch the swarm of the [skill](../SKILL.md#inputs-and-limits) with this brief (fill the braces) and the schema below
+(`--output-schema`).
 
 ```bash
 "$PY" -m lu_machinery.dispatch dispatch --agent claude --model claude-haiku-5-5 --effort high \
@@ -14,8 +12,6 @@ check, never a deletion.
 ```
 
 A refusal by host admission (exit 3) is retryable: wait for a running batch to settle.
-
-Feed the measured candidates straight to the frontier check: most tests cite an issue number, so the swarm alone proposes little.
 
 ## Brief
 

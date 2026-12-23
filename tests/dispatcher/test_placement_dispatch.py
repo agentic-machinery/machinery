@@ -173,8 +173,9 @@ class Hands(placement.InProcessHands):
             **self.capabilities,
         }
 
-    def can_run(self, origin_url, head, mode):
+    def can_run(self, origin_url, head, mode, push_gate=None, branch=None):
         self.asked.append((origin_url, head, mode))
+        self.push_gate, self.branch = push_gate, branch
         if isinstance(self.cannot_run, Exception):
             raise self.cannot_run
         return self.cannot_run
@@ -1303,7 +1304,7 @@ GATE = {"pre-push": store.digest(HOOK)}
 
 
 def declare_push_gate(world, gates):
-    config = world.enable(("codex:workspace-write",), weight="normal")
+    config = world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
     config.write_text(json.dumps({**json.loads(config.read_text()), "push_gates": gates}))
 
 
@@ -1339,34 +1340,149 @@ def test_a_write_starts_on_main_only_with_its_declared_push_gate(world, local_or
     assert world.dispatch("--server", "main", "--dry-run", task="reader")[0] == 0  # a read-only task never pushes
 
 
+def test_a_write_skips_a_peer_without_the_push_gate(world, local_origin):
+    """Defect class: a write is placed on a server whose clone lacks the gate, or an explicit choice of that server
+    silently runs elsewhere (#2883)."""
+    declare_push_gate(world, {"machinery": GATE})
+    write = ("--mode", "workspace-write", "--base", "origin/main", "--dry-run")
+    code, output = world.dispatch(*write)  # main has no gate either, and is not asked
+    plan = json.loads(output.out)
+    assert code == 0 and plan["server"] == PEER and world.hands.push_gate == GATE, output.err
+    assert world.hands.branch == f"codex/{TASK}"
+    world.hands.cannot_run = missing = "push_gate_missing: pre-push"
+    code, output = world.dispatch(*write, "--server", PEER)
+    assert code == 2 and f"placement_server_ineligible: {PEER}: {missing}" in output.err
+    code, output = world.dispatch(*write)
+    assert code == 2 and missing in output.err  # no server qualifies
+    install_hook(world.repo / ".git/hooks")
+    code, output = world.dispatch(*write)
+    plan = json.loads(output.out)
+    assert plan["server"] == placement.MAIN and plan["placement"]["refused"] == {PEER: missing}
+    world.hands.cannot_run = None
+    code, output = world.dispatch("--dry-run")  # a read-only task asks for no gate
+    assert code == 0 and json.loads(output.out)["server"] == PEER and world.hands.push_gate is None, output.err
+
+
+@pytest.mark.parametrize("server", ["main", PEER])
+def test_a_write_is_judged_by_its_own_repositorys_gate(world, local_origin, server):
+    """Defect class: a repository is held to the gate that the settings declare for another one (#2883)."""
+    other = {"pre-push": "0" * 64}
+    declare_push_gate(world, {"machinery": GATE, "other": other})
+    install_hook(world.repo / ".git/hooks")
+    write = ("--mode", "workspace-write", "--base", "origin/main", "--server", server, "--dry-run")
+    assert world.dispatch(*write)[0] == 0
+    world.metadata["key"] = "other"
+    code, output = world.dispatch(*write)
+    if server == PEER:
+        assert code == 0 and world.hands.push_gate == other, output.err
+    else:
+        assert code == 2 and "push_gate_differs: pre-push" in output.err
+
+
 @pytest.mark.parametrize(("hooks_path", "installed", "reason"), [
     (None, ".git/hooks", None), (".githooks", "commit", None), ("ABSOLUTE", ".githooks", None),
     (".githooks", ".githooks", "push_gate_missing: pre-push"), (".git/hooks", ".git/hooks", "push_gate_missing: pre-push"),
     ("./.git/hooks", ".git/hooks", "push_gate_missing: pre-push"), ("", ".git/hooks", "push_gate_missing: hooks path"),
+    ("onbranch:topic", ".git/hooks", "push_gate_missing: pre-push"),
+    ("gitdir:**/.git/worktrees/**", ".git/hooks", "push_gate_missing: pre-push"),
+    ("gitdir:**/.git", ".git/hooks", None), ("worktree", ".git/hooks", "push_gate_missing: pre-push"),
+    ("CONVERTED", "commit", "push_gate_differs: pre-push"),
 ])
 def test_the_push_gate_check_agrees_with_what_git_runs(world, tmp_path, hooks_path, installed, reason):
     """Defect class: the check looks at a hook that a push from the new worktree does not run, or blocks a repository
     whose correct gate is not the usual one (#2883). A real push from a real worktree decides."""
     repo, tracked = world.repo, installed == "commit"
-    body = f"#!/bin/sh\ntouch {tmp_path}/ran\n".encode()
+    body = f"#!/bin/sh\n# $Id$\ntouch {tmp_path}/ran\n".encode()
     gate = {"pre-push": store.digest(body)}
     directory = repo / (".githooks" if tracked else installed)
     install_hook(directory, body)
     if tracked:
+        if hooks_path == "CONVERTED":  # the checkout's file is not the committed one
+            (repo / ".gitattributes").write_text("pre-push ident\n")
+            run_git(repo, "add", ".gitattributes")
         run_git(repo, "add", ".githooks")
         run_git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qnm", "Add hook")
         install_hook(directory, b"changed after the commit")
-    if hooks_path is not None:
-        run_git(repo, "config", "core.hooksPath", str(directory) if hooks_path == "ABSOLUTE" else hooks_path)
+    if hooks_path and ":" in hooks_path:  # a condition that differs between the primary checkout and the worktree
+        (tmp_path / "off").write_text("[core]\n\thooksPath = /dev/null\n")
+        run_git(repo, "config", f"includeIf.{hooks_path}.path", str(tmp_path / "off"))
+    elif hooks_path == "worktree":  # a value of the primary checkout alone, which Git copies to a new worktree
+        run_git(repo, "config", "extensions.worktreeConfig", "true")
+        run_git(repo, "config", "--worktree", "core.hooksPath", "/dev/null")
+    elif hooks_path is not None:
+        run_git(repo, "config", "core.hooksPath", {"ABSOLUTE": str(directory), "CONVERTED": ".githooks"}.get(hooks_path, hooks_path))
     start = run_git(repo, "rev-parse", "HEAD").strip()
-    assert git.push_gate_refusal(repo, gate, start) == reason
+
+    def traces():  # nothing of the check's own worktree may stay behind
+        return run_git(repo, "worktree", "list"), run_git(repo, "for-each-ref"), list((repo / ".git").glob("worktrees/*"))
+
+    before = traces()
+    assert git.push_gate_refusal(repo, gate, start, "topic") == reason
+    assert traces() == before
 
     worktree, remote = tmp_path / "worktree", tmp_path / "remote.git"
     run_git(tmp_path, "init", "-q", "--bare", str(remote))
-    run_git(repo, "worktree", "add", "-q", "--detach", str(worktree), start)
+    run_git(repo, "worktree", "add", "-q", "-b", "topic", str(worktree), start)
     subprocess.run([git.GIT_BINARY, "-C", str(worktree), "push", "-q", str(remote), "HEAD:refs/heads/x"], check=True)
-    assert (tmp_path / "ran").exists() is (reason is None)
-    assert (git.push_gate_refusal(worktree, gate) is None) is (reason is None)  # the same answer for that worktree
+    assert (tmp_path / "ran").exists() is (reason is None or "differs" in reason)
+    assert (git.push_gate_refusal(worktree, gate) or "").partition(":")[0] == (reason or "").partition(":")[0]
+
+
+@pytest.mark.parametrize("server", ["main", PEER])
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_write_ends_before_its_provider_without_the_gate_in_its_own_checkout(
+        world, local_origin, tmp_path, monkeypatch, server, lost):
+    """Defect class: admission cannot know what only the real checkout shows, here a configuration for its exact Git
+    directory, and the provider starts where a push runs no hook (#2883)."""
+    declare_push_gate(world, {"machinery": GATE})
+    install_hook(world.repo / ".git/hooks")
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path)
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+
+    reached, real_popen, real_start = [], subprocess.Popen, worker.scratch.start
+
+    def start(*args):  # the next step of a provider start, on main and on the peer
+        reached.append(args)
+        return real_start(*args)
+
+    if lost:
+        (tmp_path / "off").write_text("[core]\n\thooksPath = /dev/null\n")
+        run_git(world.repo, "config", f"includeIf.gitdir:**/worktrees/{TASK if server == 'main' else 'checkout'}.path",
+                str(tmp_path / "off"))
+    code, output = world.dispatch("--mode", "workspace-write", "--base", "origin/main", "--server", server)
+    assert code == 0, output.err  # admission sees the gate either way
+    missing = "push_gate_missing: pre-push"
+    monkeypatch.setattr(worker.scratch, "start", start)
+    world.hands.exec_refusal = missing if lost else None
+
+    def write(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        Path(argv[1]).write_text('Done.\nchanges: "none"')
+        return SimpleNamespace(returncode=0)
+
+    world.hands.write, world.hands.commits = write, False
+    record = world.supervise()
+    assert bool(reached) is not lost and (missing in str(record["error"])) is lost, record["error"]
+    if lost and server == "main":
+        assert (record["refusal_reason"], record["never_started_reason"]) == ("push_gate", "boundary_refusal")
+
+
+@pytest.mark.parametrize("attribute", ["filter=host", "filter", "-filter"])
+def test_the_push_gate_check_runs_no_filter_an_unreviewed_commit_names(world, tmp_path, attribute):
+    """Defect class: choosing a server runs a host program that an unreviewed commit picks for its hook (#2883)."""
+    repo = world.repo
+    install_hook(repo / ".githooks")
+    (repo / ".gitattributes").write_text(f"pre-push {attribute}\n")
+    run_git(repo, "add", ".githooks", ".gitattributes")
+    run_git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qnm", "Add hook")
+    run_git(repo, "config", "core.hooksPath", ".githooks")
+    for name in ("host", "true"):
+        run_git(repo, "config", f"filter.{name}.smudge", f"touch {tmp_path}/ran; cat")
+    refusal = git.push_gate_refusal(repo, GATE, run_git(repo, "rev-parse", "HEAD").strip(), "topic")
+    assert refusal == (None if attribute == "-filter" else "push_gate_unreadable: pre-push")
+    assert not (tmp_path / "ran").exists()
 
 
 def test_a_repository_that_declares_no_hook_starts_without_one(world):
@@ -1376,7 +1492,7 @@ def test_a_repository_that_declares_no_hook_starts_without_one(world):
 
 
 @pytest.mark.parametrize("gates", [None, [], {"machinery": None}, {"machinery": {"pre-push": "short"}},
-                                   {"machinery": {"../pre-push": "0" * 64}}])
+                                   {"machinery": {"../pre-push": "0" * 64}}, {"machinery": {"post-commit": "0" * 64}}])
 def test_a_malformed_push_gate_setting_refuses_instead_of_checking_nothing(world, gates):
     """Defect class: a typing error in the settings switches the push gate check off (#2883)."""
     declare_push_gate(world, gates)

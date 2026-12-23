@@ -151,6 +151,7 @@ def _judge_status_rollup_rows(
     rows: object, *,
     on_review_incoherence: Callable[[str], None] | None = None,
     on_failing_row: Callable[[dict], None] | None = None,
+    on_passing_row: Callable[[dict], None] | None = None,
 ) -> tuple[list[str], list[str], int] | None:
     """``(failing, pending, judged)``: ``judged`` counts the blocking checks, whatever their result.
 
@@ -199,6 +200,8 @@ def _judge_status_rollup_rows(
                 on_failing_row(row)
         elif result == "PENDING":
             pending.append(name)
+        elif on_passing_row is not None:
+            on_passing_row(row)
     return failing, pending, len(latest)
 
 
@@ -214,6 +217,7 @@ def bound_rollup_judgment(
     bound: object, head: object, repo: object, get_json: Callable[[str], object], *,
     on_review_incoherence: Callable[[str], None] | None = None,
     on_failing_row: Callable[[dict], None] | None = None,
+    on_passing_row: Callable[[dict], None] | None = None,
 ) -> tuple[list[str], list[str], int] | None:
     """Judge a ``headRefOid,statusCheckRollup`` read whose own head is the judged ``head``.
 
@@ -224,6 +228,8 @@ def bound_rollup_judgment(
     Review admission can collect the names of stale in-progress rows with terminal
     success evidence and require the rest of the rollup to pass. It can also collect
     the latest failing rows for recovery proof, using them only if judgment succeeds.
+    The release gate collects the latest passing rows, skipped and neutral ones included,
+    to require an actual success of a named check.
     Merge callers use the strict default.
     """
     if (
@@ -272,6 +278,7 @@ def bound_rollup_judgment(
         rows = project_check_runs(runs) + [row for row in rows if row.get("__typename") != "CheckRun"]
     return _judge_status_rollup_rows(
         rows, on_review_incoherence=on_review_incoherence, on_failing_row=on_failing_row,
+        on_passing_row=on_passing_row,
     )
 
 

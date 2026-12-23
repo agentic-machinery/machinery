@@ -3097,6 +3097,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     # checkout of the start head, and publishes its own branch and pull request; its commits on that head also leave
     # as a bundle, which main lands only when the worker did not publish them (``_land_placed_commits``).
     start = _placed_write_start(worktree, requires_sources=needs_sources) if spec.mode != "read-only" else None
+    if refusal := _push_gate_refusal(spec):
+        raise placement.PlacementError(refusal)
     if needs_sources:
         _require_placed_sources(spec)
     try:
@@ -3227,6 +3229,15 @@ def _placed_write_invocation(invocation: Invocation, worktree: Path) -> Invocati
         raise placement.PlacementError("placement_write_relay_missing")
     return replace(invocation, env={**invocation.env, peer_relay.RELAY_ENV: alias,
                                     ownership.PLACED_WORKTREE_ENV: str(worktree)})
+
+
+def _push_gate_refusal(spec: TaskSpec) -> str | None:
+    """What the run's own checkout lacks of the push gate its dispatch was admitted with (#2883).
+
+    Admission chose the server before this checkout existed. Only here is the hook that Git will run known for certain.
+    """
+    declared = spec.options.get("push_gate")
+    return git.push_gate_refusal(spec.worktree, json_depth.loads(declared, max_depth=1)) if declared else None
 
 
 def _placed_write_start(worktree: Path, *, requires_sources: bool = False) -> str:
@@ -3991,6 +4002,10 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             start_refusal = StartRefusal.SETUP
             return
         if placed_server is None:
+            if (refusal := _push_gate_refusal(spec)) is not None:
+                status, error, start_refusal = "failed", refusal, StartRefusal.BOUNDARY
+                refusal_reason = store.RefusalReason.PUSH_GATE
+                return
             record["audit_before"] = change_capture.snapshot(spec.worktree)
         if record.get("review_attempt"):
             # A bound formal attempt runs only inside the agent runtime's attempt boundary, with the rendered
