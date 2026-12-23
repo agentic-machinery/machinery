@@ -61,14 +61,31 @@ def waiting(tmp_path, monkeypatch):
     return SimpleNamespace(tasks=tasks, spawned=spawned)
 
 
-def _refusal(*limits, reason=FULL):
-    return host_admission.Refused("❌ refused", 3, admission_record={"limits_hit": list(limits or ["load"])},
-                                  refusal_reason=reason)
+def _refusal(*limits, reason=FULL, **admission_record):
+    return host_admission.Refused("❌ refused", 3, refusal_reason=reason,
+                                  admission_record={"limits_hit": list(limits or ["load"]), **admission_record})
+
+
+def _paced(tmp_path, defer="cadence"):
+    """Admission's real refusal of a start on ``codex:b``: one started there a moment ago, or its cap is reached."""
+    tasks = tmp_path / "admission"
+    tasks.mkdir(exist_ok=True)
+    (tasks / "last.json").write_text(json.dumps({
+        "task_id": "last", "status": "running", "mode": "workspace-write", "agent": "codex", "codex_account": "b-sub",
+        "pid": os.getpid(), "started_at": store.now()}))
+    limits = adm.Thresholds(9, 99.0, 0.0, max_live_write_workers_per_meter=1 if defer == "cap" else 9,
+                            max_live_write_workers_per_meter_unknown=9, min_meter_launch_interval_s=60)
+    decision = adm.evaluate("workspace-write", tasks, thresholds=limits, meter="codex:b", placed=True,
+                            pid_alive=lambda _pid: True)
+    record = decision.to_record()
+    assert (record["limits_hit"], record["meter_defer"]) == (["subscription"], defer)
+    return host_admission.Refused("❌ refused", 3, admission_record=record,
+                                  refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
 
 
 def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-write", refusal=None, repo="public",
             decision=None, confirmed=None, head="a", meanwhile=None, early=None, paced=False,
-            stopped=None):
+            stopped=None, meter=None):
     """Run one dispatch through the queue's real hooks up to its creation hold; returns what the submitter is told."""
     argv = ["dispatch", "--agent", "codex", "--model", model, "--mode", mode, "--task-id", task_id,
             "--prompt", brief.decode(), *flags]
@@ -88,7 +105,7 @@ def _submit(task_id, *flags, brief=BRIEF, model="gpt-6.2-sol", mode="workspace-w
                 meanwhile()
             if refusal is not None:  # as the full check does, before anything is published
                 raise refusal
-            with submission.publishing("main" if decision is None else decision.server):
+            with submission.publishing("main" if decision is None else decision.server, meter):
                 _hold(task_id, submission.run_nonce or "own")
             if paced:  # as ``host_admission.reserve`` does, which then drops its hold
                 store.record_path(task_id).unlink()
@@ -556,6 +573,36 @@ def test_a_waiting_review_goes_before_every_other_start_on_its_server(waiting, l
     assert [(ticket["task_id"], queue.view(ticket)["position"]) for ticket in queue.tickets()] == [("review", 1), ("older", 2)]
     queue.cancel("older")
     assert _submit("newer", brief=b"3", mode=later).ticket["limits"] == ["queue_order"]
+
+
+@pytest.mark.parametrize("defer", ["cadence", "cap"])
+def test_a_start_waits_for_its_turn_on_a_subscription_and_in_order(waiting, monkeypatch, tmp_path, defer):
+    """Defect class (#3325): a start 21 s too early is dropped, or a later one takes the turn it waited for."""
+    first = _submit("first", brief=b"1", refusal=_paced(tmp_path, defer)).ticket
+    second = _submit("second", brief=b"2", meter="codex:b").ticket  # the interval is over, but it is not first
+    assert (second["limits"], queue.view(second)["position"]) == (["subscription_pace"], 2)
+    # Nobody else waits: not on another subscription, not where no such limit holds, and not a forced start.
+    assert isinstance(_submit("other", brief=b"3", meter="codex:a"), queue.Submission)
+    assert isinstance(_submit("reader", brief=b"4", mode="read-only"), queue.Submission)
+    assert isinstance(_submit("forced", "--force-admission", "operator order", brief=b"5", meter="codex:b"), queue.Submission)
+    assert _retry(monkeypatch, second, meter="codex:b").again
+    assert isinstance(_retry(monkeypatch, first, meter="codex:b"), queue.Submission)
+    assert isinstance(_retry(monkeypatch, second, meter="codex:b"), queue.Submission)
+
+
+def test_a_waiting_review_takes_the_next_turn_on_its_subscription(waiting, tmp_path):
+    """Defect class (#3325): on one subscription a writer that came first starts before a review."""
+    _submit("writer", brief=b"1", refusal=_paced(tmp_path))
+    review = _submit("review", "--review-profile", "code", brief=b"2", mode="read-only", refusal=_paced(tmp_path)).ticket
+    assert queue.view(review)["position"] == 1
+    assert [ticket["task_id"] for ticket in queue.tickets()] == ["review", "writer"]
+
+
+def test_a_start_that_waits_for_more_than_its_turn_leaves_the_turn_to_others(waiting):
+    """Defect class (#3325): a subscription stands idle, because the first in line could not start anyway."""
+    ticket = _submit("both", brief=b"1", refusal=_refusal("subscription", "load", meter="codex:b", meter_defer="cadence")).ticket
+    assert ticket["waits_for"] == ["load", "subscription_pace"]
+    assert isinstance(_submit("fits", brief=b"2", meter="codex:b"), queue.Submission)
 
 
 def test_a_reader_waits_behind_an_older_writer_only_for_what_both_need(waiting):

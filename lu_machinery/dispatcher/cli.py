@@ -1839,7 +1839,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
-                else submission.publishing(str(gate_fields["server"])))
+                else submission.publishing(str(gate_fields["server"]),
+                                           None if decision is None or decision.meter is None else decision.meter.meter))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         if submission is not None and submission.run_nonce is not None:
             queued["run_nonce"] = submission.run_nonce
