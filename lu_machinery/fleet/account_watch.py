@@ -890,7 +890,8 @@ def tick(
                 elapsed = time.monotonic() - began
                 at = now + dt.timedelta(seconds=elapsed)
                 reset, expiry = _moment(fc["window_resets_at"]), _moment(item["expires_at"])
-                assert reset is not None and expiry is not None
+                if reset is None or expiry is None:
+                    continue
                 duration = item["max_duration_s"]
                 left = (reset - at).total_seconds()
                 if (elapsed > TICK_BUDGET_S - DISPATCH_TIMEOUT_S or _snapshot_stale(budget, at)

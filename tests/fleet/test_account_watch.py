@@ -1203,9 +1203,10 @@ def test_crash_between_count_and_queue_writes_cannot_lose_or_double_charge(tmp_p
         write(directory, filename, data)
 
     pools = {"codex:a": _pool_row(now, used_pct=35)}
-    with monkeypatch.context() as patch, pytest.raises(OSError, match="interrupted"):
+    with monkeypatch.context() as patch:
         patch.setattr(aw, "_write_json", stop)
-        _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
+        with pytest.raises(OSError, match="interrupted"):
+            _cycle(tmp_path, pools, _capture_dispatch(calls, now=now), now)
     for _ in range(2):
         _cycle(tmp_path, pools, pytest.fail, now)
         assert _state(tmp_path)["totals"] == {"codex:a": 1} and aw.load_queue(state) == []
