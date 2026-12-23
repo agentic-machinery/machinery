@@ -116,8 +116,6 @@ def run_intake(
     dry_run: bool = False,
     no_llm: bool = False,
     baseline: bool = False,
-    qualify_helium: bool = False,
-    qualify_log_path: Path | None = None,
     include_dpkg: bool = False,
     inventory_path: Path | None = None,
     kubedojo_repo: Path | None = None,
@@ -211,7 +209,6 @@ def run_intake(
                 "dry_run": dry_run,
                 "no_llm": no_llm,
                 "baseline": baseline,
-                "qualify_helium": qualify_helium,
                 "collectors": [r.to_dict() for r in collector_results],
                 "collected_total": len(all_items),
                 "unseen_total": 0,
@@ -235,8 +232,6 @@ def run_intake(
     verdicts, triage_stats = triage_items(
         unseen_items,
         no_llm=no_llm,
-        qualify_helium=qualify_helium,
-        qualify_log_path=qualify_log_path,
         llm_runner=llm_runner,
     )
 
@@ -288,7 +283,6 @@ def run_intake(
         "dry_run": dry_run,
         "no_llm": no_llm,
         "baseline": baseline,
-        "qualify_helium": qualify_helium,
         "collectors": [r.to_dict() for r in collector_results],
         "collected_total": len(all_items),
         "unseen_total": len(unseen_items),
@@ -326,12 +320,6 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--dry-run", action="store_true", help="Validate and preview items without persisting or alerting")
     run_p.add_argument("--no-llm", action="store_true", help="Use deterministic rule-based impact triage (zero LLM spend)")
     run_p.add_argument("--baseline", action="store_true", help="Run CLI watch in baseline mode (installed->latest + 90d features)")
-    run_p.add_argument(
-        "--qualify-helium",
-        action="store_true",
-        help="Week-1 qualification: run both Gemini Helium and Haiku on unseen items and log comparison",
-    )
-    run_p.add_argument("--qualify-log", type=Path, help="JSONL file path for --qualify-helium dual-run records")
     run_p.add_argument(
         "--include-dpkg",
         action="store_true",
@@ -405,8 +393,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=args.dry_run,
         no_llm=args.no_llm,
         baseline=args.baseline,
-        qualify_helium=args.qualify_helium,
-        qualify_log_path=args.qualify_log,
         include_dpkg=args.include_dpkg,
         inventory_path=args.inventory_path,
         kubedojo_repo=args.kubedojo_repo,

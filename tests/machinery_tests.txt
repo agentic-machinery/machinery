@@ -89,6 +89,7 @@ tests/agent_runtime/adapters/test_kimi_adapter.py
 tests/agent_runtime/test_ab_discuss_read_only.py
 tests/agent_runtime/test_accounting.py
 tests/agent_runtime/test_acp_health.py
+tests/agent_runtime/test_acp_text_only_tools.py
 tests/agent_runtime/test_acpx_adapter.py
 tests/agent_runtime/test_acpx_claude_host_executable.py
 tests/agent_runtime/test_acpx_discuss.py

@@ -28,9 +28,6 @@ Optional flags:
 - `--no-llm`: deterministic rule-based impact scoring (`rules-v1`) with zero LLM calls.
 - `--baseline`: run the `cli` collector in baseline mode (`cli-baseline:<cli>:<version>`),
   covering installed-to-latest deltas and 90-day release feature highlights.
-- `--qualify-helium --qualify-log <path.jsonl>`: week-1 qualification mode running both
-  Gemini Helium (`gemini-helium-medium` via `agy`) and `claude-haiku-5-5`
-  (`mechanical_classification`) on unseen items and appending structured comparison JSONL.
 - `--include-dpkg`: include installed OS packages from `dpkg-query` for `advisories` matching
   and Ubuntu USN filtering in `secnews`.
 - `--inventory-path <path.json>`: optional OS/kernel inventory JSON forwarded to `advisories`
@@ -98,18 +95,16 @@ enforces this guard automatically in CI on `machinery`.
   `<?xml-stylesheet`, null bytes, and excessive nesting depth or payload size.
 - **Untrusted data framing & LLM isolation (`triage.py`):** External RSS/release text is
   stripped, sanitized, wrapped inside `<<<BEGIN_UNTRUSTED_EXTERNAL_DATA>>>` /
-  `<<<END_UNTRUSTED_EXTERNAL_DATA>>>` markers, and passed on stdin only. Both LLM runners
-  execute in a fresh empty `0700` temporary working directory with a stripped environment
-  (`PATH`/`HOME`/`LANG` only, plus `CLAUDE_CONFIG_DIR` for Claude login when set; no
-  repository cwd or ambient secrets). Primary Helium (`agy`) runs via stream-json stdin/stdout
-  (`--mode plan --input-format stream-json --output-format stream-json
-  --disable-slash-commands --no-server --sandbox --settings <deny-all-tools-and-mcp>`) inside
-  a minimal read-only `bwrap` boundary that masks `$HOME/.gemini/config/mcp_config.json` with
-  an empty `{"mcpServers":{}}` file and mounts the host/repo read-only (failing closed to
-  locked-down Haiku whenever `bwrap` is unavailable); fallback Haiku (`claude`) disables all
-  built-in tools (`--tools ""`), ambient MCP servers
+  `<<<END_UNTRUSTED_EXTERNAL_DATA>>>` markers, and passed on stdin only. The model
+  (`claude-haiku-5-5`, `mechanical_classification`) runs in a fresh empty `0700` temporary
+  working directory with a stripped environment (`PATH`/`HOME`/`LANG` only, plus
+  `CLAUDE_CONFIG_DIR` for Claude login when set; no repository cwd or ambient secrets) and
+  has no tool: no built-in tools (`--tools ""`), ambient MCP servers
   (`--strict-mcp-config --mcp-config <empty-json>`), settings (`--setting-sources ""`),
-  slash commands (`--disable-slash-commands`), and session persistence (`--no-session-persistence`).
+  files that the text names as `@path` (a `Read` deny in `--settings`),
+  slash commands (`--disable-slash-commands`) or session persistence
+  (`--no-session-persistence`). When it fails, the rules (`rules-v1`) score the item. AGY
+  must not read this text: its web search runs against every deny rule in its settings.
 - **Proposals only:** Intake never auto-upgrades pins or edits host state; every
   `suggested_action` is explicitly tagged `[proposal - awaiting security review]`.
 - **OPSEC (P8):** All persisted titles, summaries, and CTO alerts are scrubbed via

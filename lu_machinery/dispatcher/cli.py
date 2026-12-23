@@ -331,6 +331,9 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--worklist-intake", action="store_true", default=argparse.SUPPRESS,
                           help="With --dry-run, --task-card and --brief-sha256, validate future work even on a "
                                "busy host and print a digest receipt (default: off). See docs/runbooks/account-watch.md.")
+    dispatch.add_argument("--worklist-start", action="store_true", default=argparse.SUPPRESS,
+                          help="Revalidate an open worklist card for immediate dispatch with --no-queue "
+                               "and --brief-sha256 (default: off). See docs/runbooks/account-watch.md.")
     dispatch.add_argument("--print-advisory-binding", action="store_true",
                           help="Print this request's envelope binding; needs --task-id, creates nothing (default: off)")
     dispatch.add_argument(
@@ -912,7 +915,7 @@ def _announce(task_id: str, run_nonce: str) -> None:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
-def _dispatch(args, submission: Submission | None = None) -> int:
+def _dispatch(args, submission: Submission | None = None, *, worklist: dict | None = None) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
     # through the TRACEPARENT it inherited; an invalid one refuses (TRACETEL-1128 Slice 3).
@@ -954,7 +957,12 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                    or any(pin is not None for pin in (args.codex_account, args.claude_account, args.agy_account))):
         raise ValueError("--worklist-intake requires --dry-run, --task-card, --brief-sha256, "
                          "--job-kind and no overrides")
-    if intake:
+    if worklist is not None and (args.dry_run or not args.task_card or not expected_digest
+                                 or not getattr(args, "no_queue", False) or args.force_admission is not None
+                                 or args.print_advisory_binding or args.allow_open_dependency):
+        raise ValueError("--worklist-start requires immediate dispatch with --no-queue, --task-card, "
+                         "--brief-sha256 and no overrides")
+    if intake or worklist is not None:
         checks.check_worklist_job(args.agent, args.model, args.mode, getattr(args, "job_kind", None), args.owned_path)
     trace = emit.mint_trace()
     # Keep runtime telemetry out of args, which is hashed by the advisory binding.
@@ -1026,7 +1034,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         brief = prompt.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("brief_text_invalid: prompt must be UTF-8") from None
-    if intake and not brief.strip():
+    if (intake or worklist is not None) and not brief.strip():
         raise ValueError("brief_text_invalid: empty worklist brief")
     # Freeze the selection before side effects. A peer and a correction run must
     # use the same release text even if the rollout switch has since changed.
@@ -1467,7 +1475,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if args.task_card:
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
             gate_fields["task_card"] = checks.check_task_card(
-                args.task_card, args.allow_open_dependency, info.get("github"), require_open_issue=intake,
+                args.task_card, args.allow_open_dependency, info.get("github"), require_open_issue=intake or worklist is not None,
             )
     if args.mode != "read-only" and args.owned_path:
         overlap, not_checked = checks.owned_path_overlap(args.owned_path, task_id, info["key"])
@@ -1475,8 +1483,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             print(f"dispatcher: owned-path overlap not checked (pattern): {'; '.join(not_checked)}", file=sys.stderr)
         if overlap:
             print(f"dispatcher: owned paths overlap live write tasks: {', '.join(overlap)}", file=sys.stderr)
-            if args.refuse_on_overlap:
-                raise ValueError(f"owned_path_overlap_refused: owned paths overlap live write tasks {', '.join(overlap)}")
+            if args.refuse_on_overlap or worklist is not None:
+                with record_refusal(args, agent, StartRefusal.ELIGIBILITY) if worklist is not None else contextlib.nullcontext():
+                    raise ValueError(f"owned_path_overlap_refused: owned paths overlap live write tasks {', '.join(overlap)}")
         gate_fields.update(owned_path_overlap=overlap, owned_path_overlap_not_checked=not_checked)
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
         if submission is not None:
@@ -2006,6 +2015,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued,
                 placement_decision=placement_decision, peer_room=peer_room,
+                write_scope=(info["key"], args.owned_path, args.refuse_on_overlap or worklist is not None)
+                if args.mode == "workspace-write" and args.owned_path else None,
                 review=read_only_review, observation=observation,
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
                 on_published=lambda published: _announce(task_id, published["run_nonce"]),
@@ -2144,7 +2155,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                             task_id, verified_task_inputs, tasks_root=path.parent, create_dir=True, repo_root=repo,
                             extra_existing=len(bound_inputs),
                         )
-                # Only a turn's lease release reads the launch progress (host_admission.reserve).
+                if worklist is not None:
+                    worklist["launch_attempted"] = True
                 try:
                     if orchestrator is None:
                         worker.start(spec, record, prompt, args.hard_timeout, **launch_limits)
@@ -2656,6 +2668,16 @@ def main(
             # Any other in-process caller gets the refusal at once and retries by its own rules.
             submission = (queue.submission(words, writer_run)
                           if (refusal_out is None or writer_run is not None) and initialize_process else None)
+            if vars(args).pop("worklist_start", False):
+                # Exit codes alone cannot distinguish a refusal from losing the worker's reply.
+                progress: dict = {}
+                try:
+                    with submission.trying() if submission is not None else contextlib.nullcontext():
+                        return _dispatch(args, submission, worklist=progress)
+                except (OSError, ValueError, subprocess.SubprocessError, RateLimitedError):
+                    if not progress and args.task_id:
+                        print(f"worklist_refused {args.task_id}", flush=True)
+                    raise
             if submission is None:
                 return _dispatch(args)
             with submission.trying():
