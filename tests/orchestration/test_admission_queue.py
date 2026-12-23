@@ -9,6 +9,7 @@ import io
 import json
 import os
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -66,19 +67,22 @@ def _refusal(*limits, reason=FULL, **admission_record):
                                   admission_record={"limits_hit": list(limits or ["load"]), **admission_record})
 
 
-def _paced(tmp_path, defer="cadence"):
+def _paced(tmp_path, defer="cadence", *, cap=1, release_hold=False):
     """Admission's real refusal of a start on ``codex:b``: one started there a moment ago, or its cap is reached."""
     tasks = tmp_path / "admission"
     tasks.mkdir(exist_ok=True)
     (tasks / "last.json").write_text(json.dumps({
         "task_id": "last", "status": "running", "mode": "workspace-write", "agent": "codex", "codex_account": "b-sub",
         "pid": os.getpid(), "started_at": store.now()}))
-    limits = adm.Thresholds(9, 99.0, 0.0, max_live_write_workers_per_meter=1 if defer == "cap" else 9,
+    limits = adm.Thresholds(9, 99.0, 0.0, max_live_write_workers_per_meter=cap if defer == "cap" else 9,
                             max_live_write_workers_per_meter_unknown=9, min_meter_launch_interval_s=60)
+    if release_hold:
+        now = time.time()
+        adm.write_release_hold(tasks, nonce="a" * 32, head="c" * 40, expires_at=now + 600, window_s=600.0, now=now)
     decision = adm.evaluate("workspace-write", tasks, thresholds=limits, meter="codex:b", placed=True,
                             pid_alive=lambda _pid: True)
     record = decision.to_record()
-    assert (record["limits_hit"], record["meter_defer"]) == (["subscription"], defer)
+    assert (record["limits_hit"], record["meter_defer"]) == (["release_hold"] * release_hold + ["subscription"], defer)
     return host_admission.Refused("❌ refused", 3, admission_record=record,
                                   refusal_reason=store.RefusalReason.SUBSCRIPTION_CAPACITY)
 
@@ -588,6 +592,29 @@ def test_a_start_waits_for_its_turn_on_a_subscription_and_in_order(waiting, monk
     assert _retry(monkeypatch, second, meter="codex:b").again
     assert isinstance(_retry(monkeypatch, first, meter="codex:b"), queue.Submission)
     assert isinstance(_retry(monkeypatch, second, meter="codex:b"), queue.Submission)
+
+
+@pytest.mark.parametrize("beside", [{"defer": "cap", "cap": 0}, {"release_hold": True}], ids=["cap of zero", "release hold"])
+def test_a_turn_that_no_wait_brings_is_refused_at_once(waiting, tmp_path, beside):
+    """Defect class (#3325): a start queues for a turn that never comes, and every later one waits behind it."""
+    with pytest.raises(host_admission.Refused):
+        _submit("never", brief=b"1", refusal=_paced(tmp_path, **beside))
+    assert queue.tickets() == []
+    assert isinstance(_submit("later", brief=b"2", meter="codex:b"), queue.Submission)
+
+
+@pytest.mark.parametrize("host_was_full", [False, True])
+def test_a_start_whose_subscription_closes_while_it_waits_for_its_turn_ends(waiting, monkeypatch, tmp_path, host_was_full):
+    """Defect class (#3325): the submitter waits on without an answer while the subscription stays closed."""
+    ticket = _submit("job", brief=b"1", refusal=_paced(tmp_path)).ticket
+    if host_was_full:
+        assert _retry(monkeypatch, ticket, early=_full).again
+    closed = _refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY, meter="codex:b", meter_defer="conserve")
+    with pytest.raises(host_admission.Refused):
+        _retry(monkeypatch, ticket, closed)
+    kept = queue._held(ticket)  # what the process behind the ticket then writes into the final record
+    assert (kept["limits"], kept["refusal_reason"], kept["tries"]) == (
+        ["subscription"], "subscription_capacity", 1 + host_was_full)
 
 
 def test_a_waiting_review_takes_the_next_turn_on_its_subscription(waiting, tmp_path):

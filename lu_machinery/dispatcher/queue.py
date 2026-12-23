@@ -55,7 +55,7 @@ DIRECTORY = "admission-queue"
 _HOST_LIMITS = frozenset({"load", "host_memory", "memory_pressure", "worker_memory_pool", "write_workers", "test_slots",
                           "queue_order"})
 # A start waits for its turn on one subscription too: ``meter`` in its ticket names that subscription. A few seconds
-# or another job's end clear these two of its limits, and nothing here clears the others.
+# or another job's end clear these two of its limits, and nothing here clears the others, or a cap of zero.
 _PACE = "subscription_pace"
 _PACE_DEFERS = ("cap", "cadence")
 # No other job's end clears these. ``host_reading``: the host's state cannot be read, so nobody knows that it is full.
@@ -333,7 +333,7 @@ def _limits(exc: BaseException) -> list[str]:
     if isinstance(exc, placement.PlacementError):
         return [str(exc).rpartition(": ")[2]]
     record = getattr(exc, "admission_record", None) or {}
-    paced = record.get("meter_defer") in _PACE_DEFERS
+    paced = record.get("meter_defer") in _PACE_DEFERS and record.get("meter_effective_cap") != 0
     return [_PACE if paced and name == "subscription" else name for name in record.get("limits_hit") or ()]
 
 
@@ -341,7 +341,8 @@ def _host_full(exc: BaseException) -> bool:
     limits = _limits(exc)
     if isinstance(exc, placement.PlacementError):
         return exc.code == "placement_server_ineligible" and _PEER_FULL.issuperset(limits)
-    return bool((_HOST_LIMITS | {_PACE}).intersection(limits)) and not _HARD_LIMITS.intersection(limits)
+    # Its turn on a subscription queues a start only by itself: a release hold beside it still refuses at once.
+    return limits == [_PACE] or (bool(_HOST_LIMITS.intersection(limits)) and not _HARD_LIMITS.intersection(limits))
 
 
 def enabled() -> bool:
@@ -530,6 +531,8 @@ class Submission:
             return False
         limits = _limits(exc) or [str(reason or bucket)]
         known = set(cast("Ticket", self.ticket or self.request)["waits_for"])
+        # It waited for its turn, and now the subscription is closed or used up: refused, as a new start would be.
+        turn_lost = _PACE in known and "subscription" in limits and not full
         if hold is not None:
             known.discard(_PACING)  # the reservation is made, so pacing admitted it
         seen = set(_limits(exc)) - {"queue_order", "release_pause"}
@@ -560,7 +563,7 @@ class Submission:
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
-        if full or (reason is not None and reason.retryable and "host_reading" not in limits):
+        if full or (reason is not None and reason.retryable and "host_reading" not in limits and not turn_lost):
             raise Queued(self.ticket, again=True) from None
         return True
 
