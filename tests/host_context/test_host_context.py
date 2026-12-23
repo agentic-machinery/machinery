@@ -205,6 +205,17 @@ def test_an_isolated_entry_checks_its_own_interpreter_like_the_probe(host_layout
     assert codes[0] == codes[1] and bool(codes[0]) == bool(damage), codes
 
 
+def test_a_process_that_only_names_the_bound_interpreter_starts_the_probe(host_layout):
+    """Defect class: an isolated process on another interpreter vouching for the bound one."""
+    script = ("import subprocess, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
+              "from lu_machinery import host_context\n"
+              "subprocess.run = lambda *a, **k: sys.exit('started a probe')\n"
+              "sys.executable = sys.argv[2]\nhost_context._check_python(Path(sys.executable), 'any')\n")
+    done = subprocess.run([sys.executable, "-I", "-c", script, str(Path(host_context.__file__).parents[1]), host_layout.python],
+                          capture_output=True, text=True, check=False, cwd="/", env={}, timeout=60)
+    assert (done.returncode, done.stderr.strip()) == (1, "started a probe")
+
+
 def _check_delegators(consumer, worker, python, release, *, legacy):
     """Cover shared installation, old shell exports and pre-commit's nested post-checkout."""
     hooks = consumer / ".githooks"

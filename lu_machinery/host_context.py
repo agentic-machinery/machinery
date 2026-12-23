@@ -561,8 +561,9 @@ def _check_python(path: Path, version: str) -> None:
     if not path.is_file() or not os.access(path, os.X_OK):
         raise HostContextError("invalid_interpreter", "configured Python must be an executable file")
     try:
-        if sys.flags.isolated and path == Path(sys.executable):
+        if sys.flags.isolated and path == Path(sys.executable) and path.parents[1] == Path(sys.prefix):
             # This process already is the probe: the same interpreter, isolated the same way.
+            # The prefix is fixed at start and proves it; the executable's name alone does not.
             if _own_version() != version:
                 raise HostContextError("interpreter_version_mismatch", "configured Python reports a different machinery version")
             return
