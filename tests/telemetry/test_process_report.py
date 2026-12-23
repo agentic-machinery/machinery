@@ -6,7 +6,6 @@ unrecorded lead time, an unbound CI attempt, an unrecorded queue timeline or a m
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
 from collections import Counter
@@ -1287,28 +1286,29 @@ def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkey
         now=at, repos=REPOS)) for repo in ("pub", "priv") for days in (1, 3, 5)])
     _counted(root, LAST_WEEK)
 
-    def rows(caller: query.Caller = query.TRUSTED_CALLER) -> dict[int, tuple[int, bool]]:
+    def rows() -> dict[int, tuple[int, bool]]:
         return {(NOW.date() - date.fromisoformat(row["day"])).days: (row["not_done"], row["complete"])
-                for row in _report(root, caller)["result"]["daily_outcomes"]}
+                for row in _report(root)["result"]["daily_outcomes"]}
 
     assert rows() == {5: (2, True), 4: (0, True), 3: (2, True), 2: (0, True), 1: (2, True)}
     (emit_mod.events_root(root) / "private" / f"{NOW - timedelta(days=5):%Y-%m-%d}.jsonl").unlink()
     assert rows() == {3: (2, True), 2: (0, True), 1: (2, True)}
-    assert rows(query.PUBLIC_CALLER)[5] == (1, True)  # its own scope is whole
 
     # A full segment or disk loses events of a day that others remain of.
     _counted(root, NOW - timedelta(days=2), segment_full=1)
     assert rows() == {3: (2, False), 2: (0, False), 1: (2, True)}
     assert "(at least: the log lost events)" in process_report.render_text(_report(root))
+    assert _report(root, query.PUBLIC_CALLER)["result"]["daily_outcomes"] is None  # its days would date private work
 
 
-def test_the_daily_counts_do_not_date_work_that_is_no_longer_public(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: the first day shown to everyone is the day of an event they may no longer see."""
+def test_a_settlement_written_again_after_midnight_keeps_its_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the log keeps a run's last event only, written the day after its end, and the report drops the day."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
-    both = {**REPOS, "was": dataclasses.replace(REPOS["pub"], key="was", github="example-org/was")}
-    _write(tmp_path, [(at := NOW - timedelta(days=days), emit_mod.settlement_event(
-        {"task_id": repo, "run_nonce": "n1", "status": "failed", "mode": "workspace-write", "repo": repo},
-        now=at, repos=both)) for repo, days in (("was", 5), ("pub", 2))])
-    assert (emit_mod.events_root(tmp_path) / "public" / f"{NOW - timedelta(days=5):%Y-%m-%d}.jsonl").exists()
-    days = [row["day"] for row in _report(tmp_path, query.PUBLIC_CALLER)["result"]["daily_outcomes"]]
-    assert days == [(NOW - timedelta(days=back)).date().isoformat() for back in (2, 1)]
+    end = NOW.replace(hour=23, minute=59) - timedelta(days=2)
+    record = {"task_id": "late", "run_nonce": "n1", "status": "failed", "mode": "workspace-write", "repo": "pub",
+              "finished_at": end.isoformat()}
+    _write(tmp_path, [(at, emit_mod.settlement_event(record, now=at, repos=REPOS)) for at in (end, end + timedelta(minutes=5))])
+    rows = _report(tmp_path)["result"]["daily_outcomes"]
+    assert [(row["day"], row["not_done"]) for row in rows] == [
+        (end.date().isoformat(), 1), ((end + timedelta(days=1)).date().isoformat(), 0)]

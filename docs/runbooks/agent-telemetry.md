@@ -238,9 +238,10 @@ The daily improvement loop's data pack (#1880, #1938):
   false failures and the refused starts. A false failure is a write run that settled other than `done` or `cancelled`
   although every pull request it opened had merged by then. `merged_part_or_later` counts the runs of which only some
   had merged, or merged after the end or at a time not recorded yet. `refused_starts` over `refused_jobs` shows how
-  often callers submitted the same task again. The days start with the first one of which every scope the caller reads
-  still has an event. `complete` is false where the log lost events that day or later: the counts are then minimums.
-  Not covered: a task that delivers only a reply, and one that only finished another task's pull request.
+  often callers submitted the same task again. The days start with the first one of which every scope still has
+  a segment. `complete` is false where the log lost events that day or later: the counts are then minimums.
+  Not covered: a task that delivers only a reply, and one that only finished another task's pull request. Only the
+  trusted caller gets them.
 - **Sources.** Telemetry metrics read the event log. First-pass approval and worker outcomes read the durable
   model-stats ledgers, which mix private repositories, so only the trusted caller (`--scope all` or the local
   Monitor caller) gets them. Everyone else gets `null` with `trusted_scope_only`.

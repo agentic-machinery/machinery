@@ -38,7 +38,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from lu_machinery.telemetry import emit, query
+from lu_machinery.telemetry import emit, query, reader
 
 if TYPE_CHECKING:
     from lu_machinery.review.first_pass_report import FirstPassInputs, Rows
@@ -327,19 +327,17 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
     finished the work: counted apart in ``merged_part_or_later``. A refused start never ran; ``refused_jobs`` counts
     the task ids its callers asked for, so the difference is repeated submissions.
 
-    The log drops a scope's oldest days first, by age or size. So the days start with the first one that each scope
-    still has an event of. ``complete`` is false for a day since which the log lost events: its counts are minimums.
+    The log drops a scope's oldest days first, by age or size: ``reader.complete_from``. ``complete`` is false for a day since which the log lost events: its counts are minimums.
     """
     merged = {(event["repo"], event["pr"]): query._parse_ts(event["merged_at"])
               for event in read.all_events if event["event_type"] == emit.LANDING_EVENT}
-    first_days: dict[str, date] = {}
-    for event in read.all_events:  # oldest first
-        first_days.setdefault(event["visibility"], query._parse_ts(event["ts"]).astimezone(UTC).date())
+    # After the read above: a segment removed in between then hides its day, never empties it.
+    whole_from = reader.complete_from(read.batch_state, read.caller.scopes, limits=read._source[1], today=read._source[2])
     midnight = end.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     days: dict[date, dict[str, Any]] = {}
     for back in range(WEEK.days, 0, -1):
         start = midnight - timedelta(days=back)
-        if first_days and start.date() >= max(first_days.values()):
+        if whole_from is not None and start.date().isoformat() >= whole_from:
             days[start.date()] = {
                 "day": start.date().isoformat(), "complete": read.nothing_lost_since(start), "write_runs": 0,
                 "not_done": 0, "false_failures": 0, "merged_part_or_later": 0, "refused_starts": 0,
@@ -627,7 +625,7 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "removed_metrics": dict(REMOVED_METRICS),
         "metrics": metrics,
         "events_by_host": query.event_counts_by_host(report_events),
-        "daily_outcomes": None if log_missing else _daily_outcomes(read, end),
+        "daily_outcomes": _daily_outcomes(read, end) if trusted and not log_missing else None,
         "anomaly": _anomaly(read, trusted, inputs, end, withheld_reason, pool_pace),
         "coordinator_shifts": _coordinator_shifts(
             read,
@@ -730,7 +728,7 @@ def render_text(document: Mapping[str, Any]) -> str:
                      f"(complete splits only): {stages['stage_p50_s']}.")
     daily = report["daily_outcomes"]
     lines.append("False failures and refused starts per UTC day"
-                 + (": unknown (telemetry_log_missing)." if daily is None else ":"))
+                 + (": unknown (no telemetry log, or not a trusted caller)." if daily is None else ":"))
     for row in daily or ():
         lines.append(f"  {row['day']}: {row['false_failures']} false failures of {row['not_done']} not done "
                      f"({row['write_runs']} write runs; {row['merged_part_or_later']} more merged in part or later); "
