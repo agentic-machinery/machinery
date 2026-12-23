@@ -227,6 +227,20 @@ class _Read:
         events.sort(key=lambda event: _parse_ts(event["ts"]))
         return events
 
+    def nothing_lost_since(self, start: datetime | None) -> bool:
+        """Whether the caller's scopes counted every loss since ``start`` (None: ever) and there was none."""
+        def whole(counters: Mapping[str, Any]) -> bool:
+            # Counts are lifetime totals; ``last_loss_at`` dates the latest, so a window that starts after it
+            # lost nothing even while the totals stay non-zero.
+            last_loss, since = counters.get("last_loss_at"), counters.get("counted_since")
+            if start is not None and last_loss is not None and _parse_ts(last_loss) < start:
+                return True
+            # A window that starts before counting began may hold a drop the reserve refused to count.
+            uncounted = start is not None and since is not None and _parse_ts(since) > start
+            return not any(counters["dropped"].values()) and not counters["emit_errors"] and not uncounted
+
+        return all(counters is not None and whole(counters) for counters in self.counters.values())
+
     def envelope(self, query: str, result: dict[str, Any], *, window: tuple[datetime, datetime] | None = None,
                  considered: int | None = None,
                  dataset_events: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
@@ -238,21 +252,13 @@ class _Read:
             else None
         )
         dropped: dict[str, Any] = {}
-        complete = True
         for scope, counters in self.counters.items():
             if counters is None:
                 dropped[scope] = None
-                complete = False
             else:
-                # Counts are lifetime totals; ``last_loss_at`` dates the latest, so a window that starts after it
-                # lost nothing even while the totals stay non-zero.
                 lost = {reason: count for reason, count in counters["dropped"].items() if count}
-                last_loss, since = counters.get("last_loss_at"), counters.get("counted_since")
-                dropped[scope] = {"dropped": lost, "emit_errors": counters["emit_errors"], "last_loss_at": last_loss}
-                before_window = window is not None and last_loss is not None and _parse_ts(last_loss) < window[0]
-                # A window that starts before counting began may hold a drop the reserve refused to count.
-                uncounted = window is not None and since is not None and _parse_ts(since) > window[0]
-                complete = complete and (before_window or (not lost and not counters["emit_errors"] and not uncounted))
+                dropped[scope] = {"dropped": lost, "emit_errors": counters["emit_errors"],
+                                  "last_loss_at": counters.get("last_loss_at")}
         return {
             "schema": QUERY_SCHEMA,
             "query": query,
@@ -263,7 +269,8 @@ class _Read:
             "window": None if window is None else {"since": _iso(window[0]), "until": _iso(window[1])},
             "freshness": {"events_last_ts": events_last_ts, "dataset_last_ts": dataset_last_ts},
             "denominators": {"events_read": len(events), "events_considered": considered,
-                             "log_loss": dropped, "log_complete": complete},
+                             "log_loss": dropped,
+                             "log_complete": self.nothing_lost_since(None if window is None else window[0])},
             "provenance": {"source": [f"{emit.EVENT_SCHEMA_V2}:{scope}" for scope in self.caller.scopes]},
             "result": result,
         }
