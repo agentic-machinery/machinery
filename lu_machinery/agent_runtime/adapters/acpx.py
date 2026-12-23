@@ -2876,6 +2876,11 @@ def _attest_claude_code_child(parsed: ParseResult, *, plan: InvocationPlan | Non
     return parsed
 
 
+# An explicit MCP config replaces the servers of the user's and the working folder's
+# ACPX config files, which ACPX would otherwise start and offer to the model (#3410).
+_NO_MCP_SERVERS_CONFIG = machinery_path("agent_runtime/acp_no_mcp_servers.json")
+
+
 def _confinement_prefix_argv(
     binary: str,
     cwd: Path,
@@ -2886,7 +2891,7 @@ def _confinement_prefix_argv(
     auth_policy: str = "fail",
 ) -> list[str]:
     """Shared confinement, optionally admitting only sealed review tools."""
-    permission_args = ["--deny-all", "--allowed-tools", ""]
+    permission_args = ["--deny-all", "--allowed-tools", "", "--mcp-config", str(_NO_MCP_SERVERS_CONFIG)]
     if sealed_review_mcp_config is not None:
         allowed_tools = _SEALED_REVIEW_TOOL_NAMES if sealed_review_tool_names is None else sealed_review_tool_names
         if not allowed_tools or not set(allowed_tools).issubset(_SEALED_REVIEW_TOOL_NAMES):

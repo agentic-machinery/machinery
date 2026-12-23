@@ -39,7 +39,8 @@ stat=/usr/bin/gnustat
 # every mode (an adapter can still switch a running session to Accept edits) and
 # against tools a newer Claude Code adds. Text-only talk is the default and gets
 # no tool: an empty list, and --strict-mcp-config keeps out the MCP servers of
-# the user's own settings, which --tools leaves as they are (#3410). Only a
+# the user's own settings, which --tools leaves as they are (#3410). It does not
+# keep out servers named with --mcp-config, so text-only talk refuses that. Only a
 # sealed review, which the adapter marks, gets Read, Glob and Grep for the
 # worktree and ToolSearch to find its sealed MCP tool. The SDK sends --permission-mode=<mode>
 # and --tools=<list> as one argument each (option values that start with "-" are
@@ -48,6 +49,13 @@ stat=/usr/bin/gnustat
 # The word list is expanded once, before the loop rebuilds "$@".
 for arg in "$@"; do
     shift
+    case $sealed:$arg in
+        1:*) ;;
+        *:--mcp-config | *:--mcp-config=*)
+            echo "claude_acp_exec: refusing the SDK argument ${arg%%=*} in text-only talk" >&2
+            exit 126
+            ;;
+    esac
     case $arg in
         --permission-mode=* | --tools=*) ;;
         --permission-mode | --tools | --dangerously-skip-permissions | --dangerously-skip-permissions=*)
