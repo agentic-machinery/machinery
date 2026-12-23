@@ -1073,15 +1073,16 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
         failed: set[int] = set()
         head_runs = fetch("head-runs", sha=head)
         for candidate in head_runs:
-            associations = candidate.get("pull_requests")
-            if candidate.get("event") not in recovery.PR_WORKFLOW_EVENTS or not any(
+            associations, event = candidate.get("pull_requests"), candidate.get("event")
+            if not isinstance(event, str) or event not in recovery.PR_WORKFLOW_EVENTS or not any(
                 isinstance(row, dict) and row.get("number") == number
                 for row in (associations if isinstance(associations, list) else [])
             ):
                 continue
-            workflow = (candidate.get("workflow_id"), candidate["event"])
+            workflow = (candidate.get("workflow_id"), event)
             latest[workflow] = max(candidate["id"], latest.get(workflow, 0))
-            if candidate.get("conclusion") in failed_run_conclusions:
+            conclusion = candidate.get("conclusion")
+            if isinstance(conclusion, str) and conclusion in failed_run_conclusions:
                 failed.add(candidate["id"])
         if failed <= {run_id}:
             return []
@@ -1415,7 +1416,8 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
                     raise gate.PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
         # A run pinned to the PR head can share its outage with the head's other failed runs.
         if (
-            failed_run.get("event") in recovery.PR_WORKFLOW_EVENTS
+            verb == "run-rerun"
+            and is_pr_event
             and failed_run.get("head_sha") == head
             and (proofs := prove_failed_runs(jobs))
         ):
