@@ -1870,6 +1870,33 @@ def _structured_source_texts(value: Any) -> Iterator[str]:
             yield from _structured_source_texts(child)
 
 
+def _echo_key(text: str) -> str:
+    """One spelling for comparing a claim with a query: Sources may change its case, stress marks or line breaks."""
+    return _LINE_BREAK.sub(" ", _result_word_key(text)).strip()
+
+
+def _only_repeats_query(claim: str, event: Mapping[str, Any], matches: _ClaimMatcher) -> bool:
+    """Whether ``claim`` is the reviewer's own query text and not something the call found (#3003 review F14).
+
+    Sources repeats the query in its answer even on a miss. A claim that occurs in the call's arguments is
+    therefore supported only by a passage the call found. A bare citation or single word asserts nothing.
+    """
+    claim = re.sub(r"\A\W+|\W+\Z", "", claim)
+    if " " not in _cited_fact().sub("", _echo_key(claim)).strip():
+        return False
+    asked = [
+        spelling for text in _structured_source_texts(_result_arguments(event.get("arguments")))
+        for spelling in (text, json.dumps(text, ensure_ascii=False), json.dumps(text))
+    ]
+    if not any(_echo_key(claim) in _echo_key(text) for text in asked):
+        return False
+    return not any(
+        matches(claim, passage)
+        for key in ("hits", "matched_lines") for view in _result_views(event, key)
+        for passage in _structured_source_texts(view[key])
+    )
+
+
 def _json_text_block_values(text: str) -> Iterator[str]:
     """Decoded non-empty string values from a JSON text block, kept separate."""
     stripped = text.lstrip(" \t\n\r")
@@ -2273,6 +2300,7 @@ def validate_item_claims(
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"
                     and any(claim_matches(clause, text) for text in result_texts(event))
+                    and not _only_repeats_query(clause, event, claim_matches)
                     for event in candidates
                 ):
                     continue

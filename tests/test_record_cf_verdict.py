@@ -6251,6 +6251,53 @@ def test_claim_units_split_in_linear_time_on_long_whitespace():
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("field", ["summary", "sources"])
+@pytest.mark.parametrize("query,claim", [
+    ("verify_words found хліб", "verify_words found хліб"),
+    ("VESUM lists хліб as a verb", "VESUM lists хліб as a verb"),
+    ("Note: VESUM lists хліб as a verb, always", "VESUM lists хліб as a verb"),
+    ("VESUM lists хліб as a verb", '"VESUM lists хліб as a verb"'),
+    ("ВЕСУМ: хліб — дієслово", "весум: хліб — дієслово"),
+    ("VESUM lists\nхліб as a verb", "VESUM lists хліб as a verb"),
+    ("VESUM lists\nхліб as a verb", "VESUM lists\\nхліб as a verb"),
+], ids=["result-form", "authority", "part-of-query", "quoted", "lowercased", "folded", "json-escaped"])
+def test_query_repeated_in_a_sources_answer_is_not_evidence(field, query, claim):
+    """Defect class (#3003 F14): Sources repeats the query in its answer even on a miss, so a reviewer's own
+    assertion, sent as a query, is accepted as a literal excerpt although nothing was found.
+    """
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    def unsupported(hits):
+        answer = {"status": "ok" if hits else "empty", "query": {"query": query}, "hits": hits,
+                  "search_normalized": {"text_query": query.lower()}, "summary_prose": f'Results for: "{query}"'}
+        text = json.dumps(answer, ensure_ascii=False)
+        events = captured_sources_events(_relay_line("search_text", {"query": query}, text, answer), trusted_relay=True)
+        reply = json.dumps({"summary": "Fine.", "sources": "none", field: claim}, ensure_ascii=False)
+        return validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```json\n{reply}\n```\n", tool_events=events)[1]
+
+    result = unsupported([])
+    assert [dropped["reason"] for dropped in result.dropped_claims] == ["claim_not_in_captured_output"]
+    # The same words are evidence once the call found a passage that holds them.
+    assert unsupported([{"text": f"p. 4: {claim}."}]).claims_unsupported == 0
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+@pytest.mark.parametrize("excerpt", ["§ 82", "щодня", '"word": "щодня"'])
+def test_locator_word_or_result_field_equal_to_the_query_stays_an_excerpt(excerpt):
+    """Defect class (#3003 F14): the query-echo rule refuses a locator, word or JSON field that asserts nothing."""
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    answer = {"query": {"topic": "§ 82"}, "word": "щодня", "locator": "§ 82, с. 124"}
+    events = captured_sources_events(
+        _relay_line("query_pravopys", {"topic": "§ 82", "word": "щодня"}, json.dumps(answer, ensure_ascii=False)),
+        trusted_relay=True,
+    )
+    reply = json.dumps({"summary": "Fine.", "sources": excerpt}, ensure_ascii=False)
+    _, result = validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```json\n{reply}\n```\n", tool_events=events)
+    assert result.claims_unsupported == 0, result.dropped_claims
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
 def test_tool_result_paraphrase_is_not_a_literal_sources_excerpt():
     """Defect class (#3003 non-goal): a ``sources`` excerpt stops having to be literal captured output."""
     from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
