@@ -311,9 +311,12 @@ def test_acp_claude_launcher_reaches_the_child_with_every_control(
         "--disallowedTools",
         ",".join(HEADLESS_BACKGROUND_TOOL_DENIES),
         "--permission-mode=default",
-        # Text-only talk: no tool and no MCP server of the user's own settings (#3410).
+        # Text-only talk: no tool, no MCP server of the user's own settings, no command, no @path mention (#3410).
         "--tools=",
         "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--settings",
+        '{"permissions":{"deny":["Read"]}}',
         *_SDK_CHILD_ARGS,
     ]
     assert child["env"][SWITCH] == "1"
