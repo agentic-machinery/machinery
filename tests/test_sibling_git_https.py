@@ -399,6 +399,7 @@ def test_ambient_credentials_never_reach_git(https_world, tmp_path, monkeypatch)
     [
         ("GnuTLS, handshake failed: The TLS connection was non-properly terminated.", "TLS handshake failed"),
         ("GnuTLS, handshake failed: An unexpected TLS packet was received.", "TLS handshake failed"),
+        ("Failed to connect to host port 443 after 0 ms: Couldn't connect to server", "connection failed"),
         ("Recv failure: Connection reset by peer", "connection reset"),
         ("Send failure: Connection reset by peer", "connection reset"),
         ("GnuTLS recv error (-110): The TLS connection was non-properly terminated.", "connection closed before a complete response"),
@@ -439,10 +440,8 @@ _PRE_RESPONSE_ENDINGS = {
     # Closing with a ClientHello already received but unread makes the kernel send a reset,
     # so whether Git sees a close or a reset depends on scheduling; both are named.
     "close-before-handshake": (False, lambda raw, tls: raw.close(), {"TLS handshake failed", "connection reset"}),
-    # A reset that arrives before curl has checked its connect makes the connect itself fail.
-    "reset-before-hello": (
-        False, lambda raw, tls: _reset(raw), {"connection reset", "TLS handshake failed", "connection failed"},
-    ),
+    # The ClientHello proves that curl's connect is over, so the reset can only end the handshake.
+    "reset-during-handshake": (False, lambda raw, tls: (raw.recv(65536), _reset(raw)), {"connection reset"}),
     "plain-http-peer": (
         False,
         lambda raw, tls: (raw.recv(65536), raw.sendall(b"HTTP/1.0 400 Bad\r\n\r\n"), raw.close()),
