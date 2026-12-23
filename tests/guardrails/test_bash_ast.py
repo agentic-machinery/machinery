@@ -83,6 +83,23 @@ SCRIPTS = {
     # What a word becomes.
     "tilde after equals": "p a of=~/x --o=~/y; A=/b:~/x; p b \"$A\"; B=/x; p c ~/$B ~$B ~/\"$B\" ~\"/x\"",
     "other white space": "A='x\u00a0y'; p a $A",
+    # Review of the first version: forms that gave an old value or another word.
+    "prefix assignment without a program": "A=1; E=; A=2 $E; p a $A; B=1; B=2 $UNSET; p b $B",
+    "prefix assignment for eval": "A=1; A=2 eval 'B=$A'; p a $B",
+    "attached option values": "A=1; read -pprompt A <<< 2; p a $A; B=1; read -dn B <<< 2n3; p b $B; C=1; mapfile -dn C <<< 2n3; p c $C",
+    "option that takes a name": "A=1; N=A; read -a \"$N\" <<< 2; p a $A",
+    "mapfile callback": "A=1; mapfile -c 1 -C 'unset A #' <<< x; p a z $A",
+    "eval after two dashes": "A=1; eval -- A=2; p a $A",
+    "quoted declaration": "A=1; builtin declare -n R=A; R=2; p a $A; B=1; 'export' x=$(echo '1 B=2'); p b $B; C=1; export \"y\"=$(echo '1 C=2'); p c $C",
+    "sourced text before a fallthrough": "A=1; case a in a) . /dev/stdin <<< 'A=2' ;& b) p a $A;; esac",
+    "several programs after command": "A=1; if [ $$ -gt 0 ]; then C=read; else C=echo; fi; command $C \"$(echo A)\" <<< 2; p a $A; for C in 1 2 3 4 5 6 7 8 read; do $C \"$(echo B)\" <<< 2; B=1; done 2>/dev/null; p b $B",
+    "decrement at the start of a word": "A=1; [[ 0 -eq --A ]]; p a $A; B=1; builtin let '--B'; p b $B",
+    "home of the account": "unset HOME; p a ~/x; HOME=/tmp",
+    "patterns": "B='a]'; cd /tmp && cd \"$(mktemp -d)\" && touch ax a ]; p a [$B\"x\"; p b []a]; p c {a{x},b} {a,\"b\"}; rm ax a ]; rmdir \"$PWD\"",
+    "names the shell sets": "PIPESTATUS=5; true; p a $PIPESTATUS; BASH_SUBSHELL=9; (p b $BASH_SUBSHELL); UID=7; p c $UID; A=1; exec {A[0]}>/dev/null; p d $A",
+    "declaration with several names": "A=1; export A=2 B=$A; p a $A \"$B\"; export C={a,b}; p b $C; D=1; local D=2; p c $D",
+    "redirection that fails": "A=1; { A=2; } < /missing/x; p a $A; A=3 > /missing/x; p b $A",
+    "posix mode by a variable": "POSIXLY_CORRECT=1; A=1; A=2 :; p a $A of=$A",
 }
 
 
@@ -106,10 +123,10 @@ def test_reported_words_are_the_words_bash_passes(script: str, tmp_path: Path):
     for argv in passed:
         words = reported[argv[0]]
         if len(words) != len(argv):  # only an unquoted unknown word may split or vanish
-            assert any(None in value for word in words for value in word.values), (argv, words)
+            assert any(word.pattern or None in value for word in words for value in word.values), (argv, words)
             continue
         for actual, word in zip(argv, words, strict=True):
-            assert (actual,) in word.values or any(None in value for value in word.values), (argv, words)
+            assert (actual,) in word.values or word.pattern or any(None in value for value in word.values), (argv, words)
 
 
 def _texts(script: str, **inherited: str) -> list[list[str | None]]:
@@ -140,7 +157,7 @@ def test_directory_follows_cd_and_is_unknown_when_it_may_change(tmp_path: Path):
     a = tmp_path.resolve() / "a"
     (a / "b").mkdir(parents=True)
     script = "cd a; p; (cd b; p); p; cd $X; p; cd ./b; p; cd /; for i in 1 2; do p; cd usr; done; p"
-    found = bash_ast.commands(script, cwd=str(a.parent), inherited={})
+    found = bash_ast.commands(script, cwd=str(a.parent), inherited={}, environment=())
     assert [command.cwd for command in found if command.words[0].text == "p"] == [str(a), str(a / "b"), str(a), *[None] * 4]
     # ``cd`` into a missing directory fails, and the next command runs where it was.
     assert bash_ast.commands("cd missing; p", cwd=str(a), inherited={})[-1].cwd is None
@@ -151,14 +168,18 @@ def test_directory_is_the_one_bash_changes_to(tmp_path: Path):
     root = tmp_path.resolve()
     (root / "a/b").mkdir(parents=True)
     (root / "link").symlink_to("a/b")
-    steps = ("cd link", "cd link; cd ..", "cd -P link; cd ..", "pushd -n a", "pushd a", "cd a; cd -", "C=cd; f() { $C a; }; f", "eval cd a", "trap 'cd a' USR1; kill -USR1 $$; :", "cd a | :", "cd -- a", "read CDPATH <<< $PWD/a; cd b")
+    steps = ("cd link", "cd link; cd ..", "cd -P link; cd ..", "pushd -n a", "pushd a", "cd a; cd -", "C=cd; f() { $C a; }; f", "eval cd a", "trap 'cd a' USR1; kill -USR1 $$; :", "cd a | :", "cd -- a", "read CDPATH <<< $PWD/a; cd b",
+        "mkdir -p b; CDPATH=$PWD/a cd b", "case x in x) cd a;& y) :;; esac", "shopt -s lastpipe; : | cd a", "cd a -- || :", "E=; C=echo; [ -d a ] && C=cd; $E $C a",
+        "command $(echo) cd a", "cd() { :; }; cd a", "cd a >/missing/x || :", "eval -- cd a", "mapfile -c 1 -C 'cd a #' <<< x")
     known = 0
     for step in steps:
         done = subprocess.run(["bash", "-c", f"{{ {step}; }} >/dev/null; pwd -P"], cwd=root, check=True, capture_output=True, text=True, timeout=20)
-        reported = bash_ast.commands(f"{step}; p", cwd=str(root), inherited={})[-1].cwd
+        reported = bash_ast.commands(f"{step}; p", cwd=str(root), inherited={}, environment=())[-1].cwd
         assert reported is None or os.path.realpath(reported) == done.stdout.strip(), step
         known += reported is not None
-    assert known == 5  # ``cd link``, ``pushd a``, ``eval cd a``, ``cd a | :`` and ``cd -- a``
+    assert known == 6  # ``cd link``, ``pushd a``, ``eval cd a``, ``cd a | :``, ``cd -- a`` and ``eval -- cd a``
+    # ``CDPATH`` may be set when the caller does not say which variables exist.
+    assert bash_ast.commands("cd a; p", cwd=str(root), inherited={})[-1].cwd is None
     # A function runs in the directory of its call.
     assert bash_ast.commands("f() { p; }; cd a; f", cwd=str(root), inherited={})[0].cwd is None
 

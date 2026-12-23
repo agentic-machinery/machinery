@@ -4,16 +4,16 @@ The write guard asks two questions its own tokenizer cannot answer: which word o
 program, and which value a variable has there. ``commands`` answers both from the syntax tree of
 the pinned ``machinery-shfmt`` wheel. See ``docs/design/guard-parser-spike/report.md``.
 
-Only two ways to set a variable are followed: ``NAME=value``, also after ``export`` or ``readonly``,
-and ``for NAME in``. A name that the command sets in any other way, in any place, is never known.
-When such a name is itself computed (a nameref, ``read "$N"``), no variable is. After text that is not
+Only two ways to set a variable are followed: ``NAME=value``, also after ``export`` or ``readonly``
+without options, and ``for NAME in``. A name that the command sets in any other way, in any place, is
+never known; ``NAME=value program`` is such a way. When such a name is itself computed (a nameref, ``read "$N"``), no variable is. After text that is not
 known (``source``, ``eval "$X"``) only what the command sets again is known. A form this module does not
 follow therefore costs knowledge and does not give a wrong value.
 
-Four forms are not seen, because only a command written to deceive needs them: an unknown program
-that is ``eval`` or ``source``, a function or ``trap`` from a sourced file that changes a variable of the
-command, a name built inside arithmetic (``A="$B=5"; ((A))``), and a line that Bash gives up half way
-after an arithmetic error.
+Five forms are not seen, because only a command written to deceive needs them: an unknown program
+that is ``eval``, ``source`` or ``cd``, a function or ``trap`` from a sourced file that changes a variable of the
+command, a name built inside arithmetic (``A="$B=5"; ((A))``), ``set -k``, and a line that Bash gives up half
+way after an arithmetic error.
 """
 
 from __future__ import annotations
@@ -43,28 +43,34 @@ Env = dict[str, frozenset[Value]]
 _CWD = "/cwd"  # not a variable name, so it shares the environment's scoping
 _FUNCTION, _ANYWHERE = -1, -2  # places that may change the directory, beside the loops, named by their offsets
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-# An active glob or brace expansion; a lone ``[`` is the test program.
-PATTERN = re.compile(r"[*?]|\[[^\]]+\]|\{[^}]*(?:,|\.\.)[^}]*\}")
-# ``n=5``, ``n[1]+=5``, ``n++`` or ``++n`` inside a word; ``--name`` at the start of a word is an option.
+# ``n=5``, ``n[1]+=5``, ``n++`` or ``++n`` inside a word.
 _SETS = re.compile(
-    r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:\+\+|--|<<=|>>=|[-+*/%&|^]?=(?!=))|(?:\+\+|(?<=.)--)\s*([A-Za-z_]\w*)"
+    r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:\+\+|--|<<=|>>=|[-+*/%&|^]?=(?!=))|(?:\+\+|--)\s*([A-Za-z_]\w*)"
 )
 # Programs that evaluate ``name[subscript]`` operands or arithmetic.
 _ARITHMETIC = frozenset({"let", "read", "unset", "printf", "test", "[", "wait", "mapfile", "readarray", "getopts"})
 _MOVERS = frozenset({"cd", "pushd", "popd"})
 # Builtins that set the names they are given, with the letters of their options that take another value.
 _BINDERS = {
-    "read": "dinNptu", "mapfile": "dnOsucC", "readarray": "dnOsucC", "getopts": "", "unset": "", "let": "",
+    "read": "dinNptu", "mapfile": "dnOsuc", "readarray": "dnOsuc", "getopts": "", "unset": "", "let": "",
     "export": "", "readonly": "", "declare": "", "typeset": "", "local": "",
 }
 _BINDING_OPTION = {"printf": "v", "wait": "p", "compgen": "V"}  # these set only the name after this option
 # Modes of ``set`` and ``shopt`` that change what an assignment, a pipeline or a program name does.
 _MODES = frozenset({"lastpipe", "expand_aliases", "posix"})
+# Programs that change the shell they run in.
+_CHANGERS = frozenset({
+    *_MOVERS, *_BINDERS, *_BINDING_OPTION, "source", ".", "eval", "trap", "set", "shopt", "enable", "command", "builtin",
+})
 # Variables that Bash sets itself, at the start or while the command runs.
 _SHELL_SETS = frozenset({
-    "_", "BASH", "BASHPID", "BASH_ARGV0", "BASH_COMMAND", "BASH_REMATCH", "COPROC", "COPROC_PID", "DIRSTACK",
-    "EPOCHREALTIME", "EPOCHSECONDS", "FUNCNAME", "GROUPS", "HISTCMD", "IFS", "LINENO", "MAPFILE", "OLDPWD",
-    "OPTARG", "OPTIND", "PWD", "RANDOM", "READLINE_LINE", "REPLY", "SECONDS", "SHELL", "SRANDOM",
+    "_", "BASH", "BASHOPTS", "BASHPID", "BASH_ALIASES", "BASH_ARGC", "BASH_ARGV", "BASH_ARGV0", "BASH_CMDS",
+    "BASH_COMMAND", "BASH_EXECUTION_STRING", "BASH_LINENO", "BASH_MONOSECONDS", "BASH_REMATCH", "BASH_SOURCE",
+    "BASH_SUBSHELL", "BASH_TRAPSIG", "BASH_VERSINFO", "BASH_VERSION", "COLUMNS", "COMP_WORDBREAKS", "COPROC",
+    "COPROC_PID", "DIRSTACK", "EPOCHREALTIME", "EPOCHSECONDS", "EUID", "FUNCNAME", "GROUPS", "HISTCMD",
+    "HOSTNAME", "HOSTTYPE", "IFS", "LINENO", "LINES", "MACHTYPE", "MAPFILE", "OLDPWD", "OPTARG", "OPTERR",
+    "OPTIND", "OSTYPE", "PATH", "PIPESTATUS", "PPID", "PS4", "PWD", "RANDOM", "READLINE_LINE", "REPLY",
+    "SECONDS", "SHELL", "SHELLOPTS", "SHLVL", "SRANDOM", "TERM", "UID",
 })
 _LITERAL_PARTS = frozenset({"Lit", "SglQuoted", "DblQuoted"})
 _PLAIN_EXPANSION = frozenset({"Type", "Pos", "End", "Dollar", "Rbrace", "Short", "Param"})  # ``$NAME`` or ``${NAME}``
@@ -129,7 +135,7 @@ def parse(command: str) -> dict:
     if result.returncode == 1 and re.match(rb"\d+:\d+: ", result.stderr):  # line:column: problem
         raise BashParseError(result.stderr.decode("utf-8", "replace").strip()[:200])
     try:
-        tree = json_depth.loads(result.stdout, max_depth=_MAX_DEPTH)
+        tree = None if result.returncode else json_depth.loads(result.stdout, max_depth=_MAX_DEPTH)
     except RecursionError as exc:
         raise BashParseError("the command is nested too deeply to read") from exc
     except ValueError:
@@ -139,6 +145,16 @@ def parse(command: str) -> dict:
     return tree
 
 
+def pattern_start(text: str) -> int | None:
+    """Where a glob or brace expansion may start in unquoted text; a lone ``[`` is the test program."""
+    glob = re.search(r"(?s)[*?(]|\[.", text)
+    starts = [glob.start()] if glob else []
+    first, last = text.find("{"), text.rfind("}")
+    if 0 <= first < last and ("," in text[first:last] or ".." in text[first:last]):
+        starts.append(first)
+    return min(starts, default=None)
+
+
 def commands(
     command: str, *, cwd: str | None, inherited: Mapping[str, str], environment: Container[str] | None = None
 ) -> list[Command]:
@@ -146,6 +162,8 @@ def commands(
 
     ``inherited`` holds the variables whose value the shell is known to start with. With ``environment``, the
     names the shell inherits, a variable that the command sets and that is not among them starts empty.
+    Without it any variable may be set, ``CDPATH`` included, so a relative ``cd`` is followed only when
+    ``inherited`` holds that one.
     """
     tree = parse(command)
     assigned = _assigned(tree)
@@ -154,10 +172,12 @@ def commands(
     start[_CWD] = HOLE if cwd is None else frozenset({(cwd,)})
     unset: set[str] = set()
     if environment is not None:
-        unset = {name for name in assigned if name not in environment and name not in inherited}
+        # ``CDPATH`` counts for every ``cd``. Without ``HOME``, ``~`` is the home directory of the account.
+        unset = {n for n in ("CDPATH", *assigned) if n not in environment and n not in inherited and n != "HOME"}
         start.update(dict.fromkeys(unset, frozenset({("",)})))
     later = {name for name in assigned if assigned.count(name) > 1 or name in inherited}
-    facts = _Facts(set(otherwise | _SHELL_SETS), new_ifs="IFS" in otherwise or _assigns_ifs(tree))
+    new_ifs = "IFS" in inherited or "IFS" in otherwise or _assigns_ifs(tree)
+    facts = _Facts(set(otherwise | _SHELL_SETS), opaque="POSIXLY_CORRECT" in otherwise.union(assigned), new_ifs=new_ifs)
     try:
         for attempt in itertools.count(1):
             walk = _Walk(facts, start, later=later, unset=unset)
@@ -227,13 +247,19 @@ def _set_otherwise(tree: dict) -> set[str]:
             names.update(m.group() for part in _nodes(item["X"]) if (m := _NAME.match(str(part.get("Value", "")))))
         elif kind == "CoprocClause" and (name := _text(item.get("Name") or {})):
             names.update((name, f"{name}_PID"))
+        elif kind == "CallExpr" and item.get("Args"):
+            # It lasts when the program is empty and counts inside ``eval`` and ``cd``. For ``IFS`` see ``_assigns_ifs``.
+            names.update({assign["Name"]["Value"] for assign in item.get("Assigns") or []} - {"IFS"})
         elif kind == "DeclClause":
             names.update(assign["Name"]["Value"] for assign in item.get("Assigns") or [] if assign.get("Name"))
-            if item["Variant"]["Value"] == "readonly" or any("r" in (_text(o) or "r") for o in _options(item)):
-                frozen += _assigned(item)
-                names.update(assign["Name"]["Value"] for assign in item.get("Args") or [] if assign.get("Name") and assign.get("Naked"))
+            named = [assign for assign in item.get("Args") or [] if assign.get("Name")]
+            if not _keeps_value(item) or _options(item):  # ``local`` fails outside a function; options change values
+                names.update(assign["Name"]["Value"] for assign in named)
+            elif item["Variant"]["Value"] == "readonly":
+                frozen += [assign["Name"]["Value"] for assign in named]
+                names.update(assign["Name"]["Value"] for assign in named if assign.get("Naked"))
         elif "Op" in item and (descriptor := str((item.get("N") or {}).get("Value", ""))).startswith("{"):
-            names.add(descriptor.strip("{}"))
+            names |= _names([descriptor[1:]])
     # A second assignment to a ``readonly`` variable fails, and the command may go on.
     counts = _assigned(tree)
     return names | {name for name in frozen if counts.count(name) > 1}
@@ -259,7 +285,7 @@ def _evaluates(item: dict) -> bool:
     if kind in ("BinaryTest", "UnaryTest"):
         return item["Op"] in ("-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-v")
     if kind == "DeclClause":
-        return not _plain_flags(item)
+        return bool(_options(item))
     return kind in ("ArithmExp", "ArithmCmd", "LetClause", "CStyleLoop") or bool(item.get("Index") or item.get("Slice"))
 
 
@@ -284,11 +310,6 @@ def _bare(words: list[str | None]) -> list[str | None]:
         options = list(itertools.takewhile(lambda word: word and word.startswith("-"), words[1:]))
         words = [] if {"-v", "-V"}.intersection(options) else words[1 + len(options) :]
     return words
-
-
-def _plain_flags(clause: dict) -> bool:
-    """Whether a ``declare`` or ``export`` stores its values as written."""
-    return all(re.fullmatch("-[gprx]+", _text(option) or "") for option in _options(clause))
 
 
 def _options(clause: dict) -> list[dict]:
@@ -322,6 +343,30 @@ def _names(texts: Iterable[str]) -> set[str]:
     return {match.group() for start in starts if (match := _NAME.match(start))}
 
 
+def _option_values(name: str, operands: list[str | None]) -> set[int]:
+    """The places of the operands that belong to the option before them, as in ``read -t 5``."""
+    takes = _BINDERS[name] and re.compile(rf"-[^a{_BINDERS[name]}]*[{_BINDERS[name]}]")  # ``-a`` takes a name
+    places, place = set(), 0
+    while takes and place < len(operands) and (operands[place] or "").startswith("-") and operands[place] != "--":
+        if takes.fullmatch(operands[place] or ""):
+            place += 1
+            places.add(place)
+        place += 1
+    return places
+
+
+def _changes_mode(name: str, operands: list[str | None]) -> bool:
+    """Whether this ``set``, ``shopt`` or ``enable`` may change how the rest of the command is read."""
+    options = list(itertools.takewhile(lambda word: word != "--", operands))
+    return name == "enable" or None in options or not _MODES.isdisjoint(options)
+
+
+def _may_fail(redirection: dict) -> bool:
+    """Whether the shell may be unable to open this, so that it skips the command."""
+    to, op = _text(redirection.get("Word") or {}), redirection["Op"]
+    return not (op.startswith("<<") or to == "/dev/null" or (op in (">&", "<&") and to in ("1", "2", "-")))
+
+
 def _waits_for_signal(operands: list[str | None]) -> bool:
     """Whether this ``trap`` may run its text before the shell ends."""
     operands = operands[1:] if operands[:1] == ["--"] else operands
@@ -353,7 +398,7 @@ class _Walk:
         return HOLE if self.facts.opaque or name in self.facts.never else self.env.get(name, HOLE)
 
     def _here(self) -> str | None:
-        return None if _FUNCTION in self.facts.moves else next(iter(self.env[_CWD]))[0]
+        return None if self.facts.opaque or _FUNCTION in self.facts.moves else next(iter(self.env[_CWD]))[0]
 
     def _part(self, part: dict, *, quoted: bool, whole: bool) -> frozenset[Value]:
         kind = part["Type"]
@@ -371,7 +416,7 @@ class _Walk:
                 if default and ("",) in values:
                     return HOLE
                 # Unquoted, a value may split into several words or match files.
-                splits = self.facts.new_ifs or any(re.search(r"[\s*?\[]", piece) for v in values for piece in v if piece)
+                splits = self.facts.new_ifs or any(re.search(r"[\s*?\[(]", piece) for v in values for piece in v if piece)
                 if whole or not splits:
                     return values
             return HOLE
@@ -391,6 +436,7 @@ class _Walk:
         """One word; ``whole`` where the shell never splits it, as in an assignment."""
         parts = word.get("Parts") or []
         bare = [part.get("Value", "") for part in parts if part["Type"] == "Lit"]
+        outline = "".join(re.sub(r"(?s)\\.", "x", part.get("Value", "")) if part["Type"] == "Lit" else "x" for part in parts)
         if tilde := next((text for text in bare if re.search(r"(?:^|[=:])~", text)), None):
             # ``~`` and ``~/x`` are the home directory, also in ``of=~/x``; other places and users are not followed.
             tails = self._join(parts[1:] if parts[0].get("Value") == tilde else parts, whole=whole)
@@ -406,7 +452,7 @@ class _Walk:
             word["Pos"]["Offset"],
             word["End"]["Offset"],
             literal={str(item["Type"]) for item in _nodes(parts) if "Type" in item} <= _LITERAL_PARTS,
-            pattern=bool(PATTERN.search("x".join(re.sub(r"(?s)\\.", "", text) for text in bare))),
+            pattern=pattern_start(outline) is not None,
         )
 
     def _readings(self, node: dict, word: Word) -> list[list[Word]]:
@@ -422,7 +468,7 @@ class _Walk:
         readings = []
         for value in sorted(self._join(parts, whole=True), key=lambda value: (value == ("",), str(value))):
             text = Word(frozenset({value}), 0, 0, literal=False, pattern=False).text
-            if text is None or PATTERN.search(text):
+            if text is None or pattern_start(text) is not None:
                 known = value if text is None and not any(re.search(r"\s", piece) for piece in value if piece) else (None,)
                 readings.append([replace(word, values=frozenset({known}))])
             else:
@@ -441,35 +487,29 @@ class _Walk:
 
     # -- effects -------------------------------------------------------------
 
-    def _assign(self, assign: dict) -> None:
+    def _value(self, assign: dict) -> frozenset[Value]:
         self.visit(assign.get("Index"), assign.get("Array"))
         value = self._word(assign["Value"], whole=True).values if assign.get("Value") else frozenset({("",)})
-        if assign.get("Append") or assign.get("Index") or assign.get("Array") or assign.get("Naked"):
-            value = HOLE
-        if assign.get("Name"):
-            self.env[assign["Name"]["Value"]] = value
+        return HOLE if any(assign.get(key) for key in ("Append", "Index", "Array", "Naked")) else value
 
     def _declare(self, clause: dict) -> None:
         """``export``, ``readonly``, ``declare``, ``typeset`` or ``local``."""
-        plain = _plain_flags(clause)
+        values = {}  # the shell expands every word before it sets the first name
         for assign in clause.get("Args") or []:
             if assign.get("Name") and not (assign.get("Naked") and _keeps_value(clause)):
-                self._assign(assign)
-                if not plain:
-                    self.facts.never.add(assign["Name"]["Value"])
+                values[assign["Name"]["Value"]] = self._value(assign)
+                if assign.get("Value") and self._word(assign["Value"]).pattern:  # braces expand here
+                    values[assign["Name"]["Value"]] = HOLE
             elif assign.get("Value"):
-                word = self._word(assign["Value"])
-                self._bind([word])
-                if (word.text or "").startswith("-") and "n" in (word.text or "") and clause["Variant"]["Value"] != "export":
-                    self.facts.opaque = True  # a nameref: its name stands for another one
+                self._bind([self._word(assign["Value"])], nameref=clause["Variant"]["Value"] != "export")
+        self.env.update(values)
 
-    def _bind(self, targets: list[Word]) -> None:
-        """A builtin sets the variables that these words name."""
+    def _bind(self, targets: list[Word], *, nameref: bool = False) -> None:
+        """A builtin sets the variables that these words name; with ``nameref``, ``-n`` makes one stand for another."""
         for word in targets:
             for value in word.values:
                 known = value[0] or ""
-                if word.pattern or (None in value and not re.match(rf"{_NAME.pattern}(?:\[|\+?=)", known)):
-                    self.facts.opaque = True
+                self.facts.opaque |= word.pattern or None in value or (nameref and bool(re.match(r"-\w*n", known)))
                 names = _names([known])
                 self.facts.never |= names
                 self.facts.new_ifs |= "IFS" in names
@@ -479,7 +519,7 @@ class _Walk:
         texts = _bare([None if word.pattern else word.text for word in words])
         if not texts:
             return
-        name, operands, targets = texts[0], texts[1:], words[len(words) - len(texts) + 1 :]
+        name, operands, (program, *targets) = texts[0], texts[1:], words[len(words) - len(texts) :]
         if name in _ARITHMETIC:
             self.facts.never |= {found for text in operands if text for found in _set_by_arithmetic(text)}
         if name in _MOVERS:
@@ -487,12 +527,14 @@ class _Walk:
         elif name in ("source", "."):
             self._run_text(None)
         elif name == "eval":
-            self._run_text(None if None in operands else " ".join(map(str, operands)))
+            self._run_text(None if None in operands else " ".join(map(str, operands[operands[:1] == ["--"] :])))
         elif name == "trap" and _waits_for_signal(operands):
             self._run_text(operands[operands[0] == "--"], at_any_time=True)
-        elif name in ("set", "shopt"):
-            self.facts.opaque |= not _MODES.isdisjoint(operands)
+        elif name in ("set", "shopt", "enable"):
+            self.facts.opaque |= _changes_mode(name, operands)
         elif name is None:
+            # It may be one of several known programs, or empty, so that the next word is the program.
+            self.facts.opaque |= any(value[0] in _CHANGERS for word in (program, *targets) for value in word.values if len(value) == 1)
             # An unknown program changes what its operands name; that it is ``source`` is not assumed.
             self.facts.never |= _names(text for text in operands if text)
         elif name in _BINDING_OPTION:
@@ -500,9 +542,10 @@ class _Walk:
             after = [word for before, word in itertools.pairwise(targets) if option.fullmatch(before.text or "")]
             self._bind(after + [word for word in targets if option.match(word.text or "")])
         elif name in _BINDERS:
-            takes_value = re.compile(rf"-\w*[{_BINDERS[name]}]" if _BINDERS[name] else r"(?!)")
-            pairs = zip(["", *operands], targets, strict=False)
-            self._bind([word for before, word in pairs if not takes_value.fullmatch(before or "")])
+            if name in ("mapfile", "readarray") and any(text is None or re.match(r"-\w*C", text) for text in operands):
+                self._run_text(None, at_any_time=True)  # ``-C`` runs a command for the lines it reads
+            skipped = _option_values(name, operands)
+            self._bind([word for place, word in enumerate(targets) if place not in skipped], nameref=name in ("declare", "typeset", "local"))
 
     def _run_text(self, text: str | None, *, at_any_time: bool = False) -> None:
         """Text that this shell runs although it is no part of the tree; None when it is not known."""
@@ -530,12 +573,11 @@ class _Walk:
         """``cd``, ``pushd`` or ``popd``: follow it into a directory that exists, else lose the directory."""
         self.facts.moves.update([*self.around, _ANYWHERE])
         here = self._here()
-        targets = [text for text in operands if text != "--"]
+        targets = operands[operands[:1] == ["--"] :]
         to = targets[0] if name != "popd" and len(targets) == 1 else None
         there = None
         if to and not to.startswith(("-", "+")) and (to.startswith("/") or here is not None):
-            elsewhere = "CDPATH" in self.env or "CDPATH" in self.facts.never or self.facts.opaque
-            searched = elsewhere and not re.match(r"\.{0,2}/|\.{1,2}$", to)
+            searched = self._lookup("CDPATH") != frozenset({("",)}) and not re.match(r"\.{0,2}/|\.{1,2}$", to)
             joined = os.path.join(here or "/", to)
             # The shell drops ``x/..`` from the text, the system follows a link ``x`` first: both must agree.
             if not searched and os.path.realpath(joined) == os.path.realpath(os.path.normpath(joined)):
@@ -596,8 +638,12 @@ class _Walk:
                 self.subshell([{**statement, "Background": False, "Coprocess": False}])
                 continue
             # Redirections and heredoc bodies expand before the command changes anything.
-            self.visit(statement.get("Redirs"))
+            redirections = statement.get("Redirs") or []
+            self.visit(redirections)
+            before = dict(self.env)
             self._command(statement.get("Cmd") or {})
+            if any(map(_may_fail, redirections)):
+                self._meet(before, self.env)
 
     def _command(self, node: dict) -> None:
         kind = node.get("Type")
@@ -634,7 +680,7 @@ class _Walk:
             self.visit(node.get("Word"))
             paths = []
             if any(item["Op"] != ";;" for item in node.get("Items") or []):
-                self._forget(_assigned(node))  # an item may run after another one
+                self._forget(self.env)  # an item may run after another one
             for item in node.get("Items") or []:
                 self.visit(item.get("Patterns"))
                 paths.append(self.branch(item.get("Stmts")))
@@ -642,6 +688,7 @@ class _Walk:
         elif kind in ("ForClause", "WhileClause"):
             self._loop(node)
         elif kind == "FuncDecl":
+            self.facts.opaque |= node["Name"]["Value"] in _CHANGERS  # it takes the place of the builtin
             outer, self.env = self.env, dict(self.env)
             # The body runs where and when it is called, not here.
             self._forget(self.env if self.facts.unseen else self.later | {n for n in self.unset if ("",) in self._lookup(n)})
@@ -656,12 +703,13 @@ class _Walk:
         """A simple command, or assignments without one."""
         if not node.get("Args"):
             for assign in node.get("Assigns") or []:
-                self._assign(assign)
+                self.env[assign["Name"]["Value"]] = self._value(assign)
             return
         self.visit(node.get("Assigns"))
         first = self._word(node["Args"][0])
         programs = self._readings(node["Args"][0], first)
         if len(programs) > _MAX_PROGRAMS:
+            self.facts.opaque |= any(program and program[0].text in _CHANGERS for program in programs)
             programs = [[replace(first, values=HOLE)]]
         operands = [(word, self._fields(word)) for word in node["Args"][1:]]
         rest = [word for _, split in operands for word in split]
