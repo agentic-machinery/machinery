@@ -778,6 +778,8 @@ def _fake_holder_probe(tmp_path, monkeypatch, *, output=b"", status=0, sleep=0.0
         ("timeout", "preserve", {"outcome": "failed", "reason": "timeout", "records": 0}),
         ("malformed", "preserve", {"outcome": "failed", "reason": "malformed_output", "records": 0}),
         ("out_of_scope", "preserve", {"outcome": "out_of_scope", "reason": "location_outside_probe_areas", "records": 0}),
+        ("whole_host", "quarantined", {"outcome": "complete", "reason": None, "records": 16}),
+        ("whole_host_holders", "preserve", {"outcome": "complete", "reason": None, "records": 18}),
         ("unset", "preserve", {"outcome": "unset", "reason": None, "records": 0}),
     ],
 )
@@ -799,7 +801,9 @@ def test_holder_probe_completes_liveness_only_on_a_clean_run(inventory, tmp_path
         "holders": b"4242\tfd\t" + held + b"\0" + b"7\tcwd\t/tmp\0" + host_records,
         "no_holders": host_records,
         "malformed": b"4242\tfd\t" + held + b"\0" + b"0\troot\t/\0",
+        "out_of_scope": f"4242\tcwd\t{sweep.HOLDER_PROBE_AREAS[1]}/x\0".encode(),  # first helper version: temp paths only
     }
+    outputs |= {"whole_host": outputs["no_holders"], "whole_host_holders": outputs["holders"]}
     if scenario != "unset":
         _fake_holder_probe(
             tmp_path, monkeypatch, output=outputs.get(scenario, b""),
@@ -807,15 +811,18 @@ def test_holder_probe_completes_liveness_only_on_a_clean_run(inventory, tmp_path
         )
     if scenario == "timeout":
         monkeypatch.setattr(sweep, "HOLDER_PROBE_TIMEOUT_S", 0.5)
-    if scenario == "out_of_scope":
+    if scenario in {"out_of_scope", "whole_host", "whole_host_holders"}:  # as for batch_state
         monkeypatch.setattr(sweep, "HOLDER_PROBE_AREAS", (Path("/var/tmp"),))
     report = inventory.run(apply=True)
     row = report["rows"][0]
     complete = probe["outcome"] == "complete"
     assert report["holder_probe"] == probe and report["process_probe_complete"] is complete
-    reason = {"holders": "live_process", "no_holders": "dead_attributed_task"}.get(scenario, "liveness_unknown")
+    reason = {
+        "holders": "live_process", "whole_host_holders": "live_process",
+        "no_holders": "dead_attributed_task", "whole_host": "dead_attributed_task",
+    }.get(scenario, "liveness_unknown")
     assert (row["decision"], row["reason"]) == (decision, reason)
-    assert row["live_pids"] == ([4242] if scenario == "holders" else [])
+    assert row["live_pids"] == ([4242] if reason == "live_process" else [])
     assert path.exists() is (decision == "preserve")
 
 

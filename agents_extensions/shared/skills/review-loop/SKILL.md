@@ -6,13 +6,11 @@ argument-hint: "<branch> [pr <number>]"
 
 # Review loop
 
-Take one pushed change to a recorded exact-head verdict within its rounds. The [policy](references/policy.md)
-is the single source for tiers, findings, rounds and recording: read it before every round. `"$PY"` is the
-[bound interpreter](../full-send/references/delivery.md#interpreter); run every recorder command with `-I`,
-which loads the installed recorder instead of the worktree's.
-
-The worker that owns the brief, the driver, the integration owner or the CTO runs this as soon as the head is
-pushed and the PR is open, in parallel with CI. ACP discussion is never review.
+The [policy](references/policy.md) is the single source for tiers, findings, rounds and recording: read it before every
+round. `"$PY"` is the [bound interpreter](../full-send/references/delivery.md#interpreter); run every recorder command
+with `-I`, which loads the installed recorder instead of the worktree's. The owner of the brief, the driver, the
+integration owner or the CTO runs this as soon as the head is pushed and the PR is open, in parallel with CI. ACP
+discussion is never review.
 
 **Read the tier first:**
 

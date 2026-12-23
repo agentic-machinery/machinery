@@ -19,7 +19,7 @@ machinery; you do not need it for a run.
 - **Excluded:** everything on the operator keep-list (OpenRouter, OpenCode, Gemma, DeepSeek, open-model-data). Never delete those tests here.
 - **[Protected](references/categories.md#protected)** tests stay, unless the PR names a stronger test that kills every mutant the protected one kills.
 - **Swarm:** `claude-haiku-5-5`, read-only, about 25 test files per task, at most 8 in parallel, through the dispatcher, never on security-area
-  files. `gpt-6.2-sol` or `claude-opus-5-5` checks every proposed batch against the evidence before it enters a PR.
+  files. `gpt-6.2-sol` or `claude-opus-5-6` checks every proposed batch against the evidence before it enters a PR.
 - **Pull requests:** one per category, merges included, each through `full-send`, within the brief's follow-up cap.
 
 ## Steps

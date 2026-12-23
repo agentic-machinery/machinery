@@ -13,10 +13,10 @@ learner contracts stated in the brief. The author identifies those contracts fro
 | Author families | Required approvals |
 | --- | --- |
 | Missing or unresolved attribution (evaluated first) | Gemini and Sol, with any attested author family excluded (historical pair rule) |
-| OpenAI alone | One from Gemini or native Opus 5.5 |
-| Google alone | One from Sol or native Opus 5.5 |
+| OpenAI alone | One from Gemini or native Opus 5.6 |
+| Google alone | One from Sol or native Opus 5.6 |
 | Anthropic alone | Gemini and Sol |
-| Two-family authorship (any pair of OpenAI, Google, Anthropic) | The one remaining eligible family (OpenAI+Google: native Opus 5.5; OpenAI+Anthropic: Gemini; Google+Anthropic: Sol), approving the entire exact head with Sources MCP evidence and full item coverage |
+| Two-family authorship (any pair of OpenAI, Google, Anthropic) | The one remaining eligible family (OpenAI+Google: native Opus 5.6; OpenAI+Anthropic: Gemini; Google+Anthropic: Sol), approving the entire exact head with Sources MCP evidence and full item coverage |
 | All three (OpenAI, Google, Anthropic) | Fails closed (`no-independent-ukrainian-seat`): no eligible independent Ukrainian review seat remains |
 | Other attested author families | Two independent eligible reviewer families |
 
@@ -131,10 +131,7 @@ repository-relative citations, or the reason the review is blocked, in the `summ
 Put literal captured Sources excerpts, separated by semicolons, in the `sources` string.
 Use `none` for that string when the reply makes no source claim. Keep source excerpts in
 `sources` and retain their punctuation. Any semicolon-separated clause in `summary`
-that names a source term from the trigger list above (source acronyms outside lowercase CLI flag
-arguments, named authorities, Sources tool names, structured POS tags, `rule <N>`, `§ <N>`, page
-citations, `soft-group`/`hard-group`, `source:`/`citation:`/`reference:` markers, Cyrillic
-dictionary/rule/tag terms, or a Ukrainian word paired with a gloss) is checked by sentence as for
+that names a source term (the trigger list above) is checked by sentence as for
 item-packet findings above: each claim clause occurs literally in captured output, or each of its
 sentences uses one of the result forms.
 A bound attempt can cite the captured receipt in an `evidence` array. Each entry contains
