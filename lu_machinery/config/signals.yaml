@@ -569,6 +569,7 @@ signals:
       - {kind: ui_predicate, ref: "comms.html:renderUnresolved"}
       - {kind: ui_predicate, ref: "comms.html:renderChips"}
       - {kind: ui_predicate, ref: "fleet.html:renderWorkers"}
+      - {kind: ui_predicate, ref: "fleet.html:renderQueued"}
       - {kind: ui_predicate, ref: "fleet.html:renderRecent"}
       - {kind: ui_predicate, ref: "fleet.html:renderDecisions"}
       - {kind: ui_predicate, ref: "fleet.html:renderComms"}

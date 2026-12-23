@@ -1,6 +1,6 @@
 """Dispatches that wait for host capacity instead of being refused and dropped (#2996).
 
-Off unless ``admission.queue_starts`` is true in ``admission_limits.json``.
+``admission.queue_starts`` in ``admission_limits.json`` turns this off.
 
 A start the admission checks refuse for host capacity becomes a ticket: one JSON file in the task store's
 ``admission-queue`` directory, named by its brief and route, so a repeated submission joins the first. The ticket
@@ -41,7 +41,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any, cast
 
-from lu_machinery import config
+from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, store
@@ -133,9 +133,9 @@ def _order(ticket: Ticket) -> tuple[bool, bool, str]:
     return not ticket["review"], queued_at is None, queued_at or ""
 
 
-def tickets() -> list[Ticket]:
-    """Every ticket, first in line first."""
-    found = [_load(path) for path in directory().glob("*.json")]
+def tickets(tasks: Path | None = None) -> list[Ticket]:
+    """Every ticket, first in line first; of another task store than this process's own with ``tasks``."""
+    found = [_load(path) for path in ((tasks or tasks_dir()) / DIRECTORY).glob("*.json")]
     return sorted((ticket for ticket in found if ticket is not None), key=_order)
 
 
@@ -148,8 +148,8 @@ def _alive(ticket: Ticket) -> bool:
     return ticket["process_start"] is not None and worker_liveness(seen) is not False
 
 
-def _own_record(ticket: Ticket) -> dict[str, Any] | None:
-    record = store.read(ticket["task_id"], missing_ok=True)
+def _own_record(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any] | None:
+    record = store.read(ticket["task_id"], missing_ok=True, tasks_root=tasks)
     return record if record is not None and record.get("run_nonce") == ticket["run_nonce"] else None
 
 
@@ -158,7 +158,7 @@ def _answered(record: Mapping[str, Any] | None) -> bool:
     return record is not None and (record.get("pid") is not None or record["status"] not in store.ACTIVE)
 
 
-def _ahead(ticket: Ticket, servers: Iterable[str]) -> list[Ticket]:
+def _ahead(ticket: Ticket, servers: Iterable[str], tasks: Path | None = None) -> list[Ticket]:
     """The earlier tickets that wait for capacity this one would take on one of ``servers``."""
     def same_capacity(other: Ticket) -> bool:
         both = wanted.intersection(other["servers"])
@@ -167,10 +167,10 @@ def _ahead(ticket: Ticket, servers: Iterable[str]) -> list[Ticket]:
         return bool(both)
 
     wanted = set(servers)
-    return [other for other in tickets()
+    return [other for other in tickets(tasks)
             if other["file"] != ticket["file"] and _order(other) < _order(ticket) and other["holds_back"]
             and same_capacity(other)
-            and _own_record(other) is None and _alive(other)]  # with a record it has its capacity, or is over
+            and _own_record(other, tasks) is None and _alive(other)]  # with a record it has its capacity, or is over
 
 
 def _needs_later_checks(ticket: Ticket) -> bool:
@@ -178,14 +178,20 @@ def _needs_later_checks(ticket: Ticket) -> bool:
     return not _FREED_BY_JOBS.issuperset(ticket["waits_for"]) or (bool(ticket["unfit"]) and ticket["pinned_head"] is None)
 
 
-def view(ticket: Ticket) -> dict[str, Any]:
+def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
     """The ticket as ``status`` and ``wait`` show it."""
     return {
         **{name: ticket[name] for name in ("task_id", "run_nonce", "agent", "model", "mode", "repo", "server", "submitter",
                                            "brief_sha256", "queued_at", "limits", "tries", "cancelling")},
         "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
-        "position": len(_ahead(ticket, ticket["servers"])) + 1, "writer_run": ticket.get("writer_run"),
+        "position": len(_ahead(ticket, ticket["servers"], tasks)) + 1,
+        "writer_run": ticket.get("writer_run"),
     }
+
+
+def rows(tasks: Path) -> list[dict[str, Any]]:
+    """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
+    return [view(ticket, tasks) for ticket in tickets(tasks) if not _answered(_own_record(ticket, tasks))]
 
 
 def _settle(ticket: Ticket, error: str) -> bool:
@@ -332,10 +338,25 @@ def _host_full(exc: BaseException) -> bool:
     return bool(_HOST_LIMITS.intersection(limits)) and not _HARD_LIMITS.intersection(limits)
 
 
+def _bad_settings(exc: BaseException | None) -> bool:
+    """Whether a settings file that no last good copy stands in for ended a try. That stops every start and tells nothing about this one."""
+    while exc is not None and not isinstance(exc, config_layer.ConfigLayerError):
+        exc = exc.__cause__ or exc.__context__  # a check that names its own refusal drops the cause, not the context
+    return exc is not None
+
+
 def enabled() -> bool:
     from lu_machinery.orchestration.dispatch_admission import limits_section
 
     return bool(limits_section(None)["queue_starts"])
+
+
+def _setting() -> bool | None:
+    """``enabled``, or None while the limits file is unusable and no last good copy stands in for it."""
+    try:
+        return enabled()
+    except (OSError, ValueError):
+        return None
 
 
 def submission(argv: Sequence[str], writer_run: str | None = None) -> Submission | None:
@@ -368,6 +389,16 @@ class Submission:
     @property
     def run_nonce(self) -> str | None:
         return None if self.ticket is None else self.ticket["run_nonce"]
+
+    @contextlib.contextmanager
+    def trying(self) -> Iterator[None]:
+        """Around the whole dispatch: a waiting process's try that malformed settings ended goes on waiting."""
+        try:
+            yield
+        except (OSError, ValueError) as exc:
+            if self.ticket is not None and _bad_settings(exc):
+                raise Queued(self.ticket, again=True) from None
+            raise
 
     def bind(self, args: argparse.Namespace, agent: str, repo: str, task_id: str, brief: bytes) -> None:
         """Name the job by what it resolves to. A repeat of a queued one joins it; one id cannot name two jobs."""
@@ -534,8 +565,9 @@ class Submission:
             known = seen | (known & {_PACING} if self.decides else known)
         waits_for = sorted(known)
         # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
-        # A release pause or a busy admission lock ends a try before it learns anything.
-        learned_nothing = reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
+        # A release pause, a busy admission lock or malformed settings end a try before it learns anything.
+        learned_nothing = (reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
+                           or _bad_settings(exc))
         holds_back = (full or learned_nothing) and _FREED_BY_JOBS.issuperset(waits_for)
         if self.ticket is None:
             try:
@@ -621,8 +653,10 @@ def main(argv: Sequence[str]) -> int:
             return 0
         if ticket["cancelling"]:
             break
+        if (queues := _setting()) is None:
+            continue
         # Only for a start pinned to one server: for another, placement may find one that its last try could not use.
-        if (ticket["server"] is not None and enabled() and not _needs_later_checks(ticket)
+        if (ticket["server"] is not None and queues and not _needs_later_checks(ticket)
                 and _ahead(ticket, [ticket["server"]])):
             continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")

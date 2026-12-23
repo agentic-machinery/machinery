@@ -172,6 +172,16 @@ function projectOf(task) {
   return task && typeof task.project === "string" && task.project ? task.project : null;
 }
 
+function renderQueued(queued) {
+  if (!Array.isArray(queued) || !queued.length) return "";
+  return "<h3>Waiting for capacity</h3>" + table(["Task", "Agent", "Model", "Priority", "Position", "Waiting", "Limit hit"],
+    queued.map(row => [
+      text(row.task_id), text(displayAgent(row.agent)), text(row.model), text(row.priority), text(row.position, "num"),
+      text(span(row.age_s), "num"),
+      text(row.waiter_alive ? row.limits.join(", ").replaceAll("_", " ") : "Waiting process gone", row.waiter_alive ? "" : "bad"),
+    ]), true);
+}
+
 function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   if (!Array.isArray(fleet?.hosts)) return unknown("server observations unavailable");
   const taskDetails = new Map((Array.isArray(active?.tasks) ? active.tasks : []).map(task => [task.task_id, task]));
@@ -283,6 +293,7 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
       : '<p class="muted">Working agent count is unknown until all reporting servers answer cleanly.</p>';
   return leadParts.join("")
     + workersBody
+    + renderQueued(active?.queued)
     + '<h3>Server reporting</h3>'
     + table(["Server", "Live agents", "Freshness"], summaries, true);
 }
