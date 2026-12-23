@@ -149,9 +149,9 @@ def _own(ticket):
     return f"{ticket['file']}:{ticket['run_nonce']}"
 
 
-def _retry(monkeypatch, ticket, refusal=None, **options):
+def _retry(monkeypatch, ticket, refusal=None, *flags, **options):
     monkeypatch.setenv(queue.TICKET_ENV, _own(ticket))
-    return _submit(ticket["task_id"], refusal=refusal, **options)
+    return _submit(ticket["task_id"], *flags, refusal=refusal, **options)
 
 
 def _wait_on(monkeypatch, waiting, index, ticket):
@@ -233,7 +233,7 @@ def test_a_full_peer_queues_the_start_it_was_pinned_to(waiting):
     """Defect class: only main's own refusals wait, so a start pinned to a full server is still dropped."""
     full = placement.PlacementError("placement_server_ineligible", "peer: does_not_fit")
     assert isinstance(_submit("pinned", "--server", "peer", refusal=full), queue.Queued)
-    for code in ("hello_mismatch", "pressure_unknown"):  # its state is unknown, which is not full
+    for code in ("hello_mismatch", "pressure_unknown", "load_unknown"):  # its state is unknown, which is not full
         with pytest.raises(placement.PlacementError):
             _submit("broken", "--server", "peer", brief=b"other",
                     refusal=placement.PlacementError("placement_server_ineligible", f"peer: {code}"))
@@ -242,10 +242,17 @@ def test_a_full_peer_queues_the_start_it_was_pinned_to(waiting):
 def test_a_start_waits_while_both_servers_are_above_the_load_aim(waiting, monkeypatch):
     """Defect class: a start is dropped, or waits for main only, when main and the peer are both too busy (#2798)."""
     busy = placement.PlacementError("placement_server_ineligible", "peer: load_above_aim")
-    assert isinstance(_submit("pinned", "--server", "peer", brief=b"other", refusal=busy), queue.Queued)
+    pinned = _submit("pinned", "--server", "peer", brief=b"other", refusal=busy).ticket
+    # A reading that goes missing neither ends that wait nor gives its place away.
+    unknown = placement.PlacementError("placement_server_ineligible", "peer: load_unknown")
+    assert isinstance(_retry(monkeypatch, pinned, unknown, "--server", "peer", brief=b"other"), queue.Queued)
+    held = queue._held(pinned)
+    assert (held["limits"], held["waits_for"], held["holds_back"]) == (["load_unknown"], ["load_above_aim"], True)
     queue.cancel("pinned")
-    ticket = _submit("job", refusal=_refusal("load"), decision=_placed("main", peer="load_above_aim")).ticket
-    assert ticket["servers"] == ["main", "peer"]
+    # Also when the peer passed the aim only while it checked the commit: that says nothing against the commit.
+    ticket = _submit("job", refusal=_refusal("load"), decision=_placed("peer"),
+                     confirmed=_placed("main", peer="load_above_aim")).ticket
+    assert (ticket["servers"], ticket["unfit"]) == (["main", "peer"], {})
     assert isinstance(_retry(monkeypatch, ticket, decision=_placed("peer")), queue.Submission)
     assert store.read("job")["run_nonce"] == ticket["run_nonce"]
 

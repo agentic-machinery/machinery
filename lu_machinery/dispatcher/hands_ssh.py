@@ -181,7 +181,7 @@ class SshHands:
         if returncode != 0 or not newline or len(line) > self.reply_max_bytes:
             raise HandsReplyLost(verb)
         try:
-            header = json_depth.loads(line.decode("utf-8"), max_depth=8)
+            header = json_depth.loads(line.decode("utf-8"), max_depth=8, object_pairs_hook=_unique_fields)
         except (UnicodeDecodeError, ValueError, RecursionError):
             raise HandsReplyLost(verb) from None
         if not isinstance(header, dict) or not isinstance(header.get("ok"), bool):
@@ -299,6 +299,14 @@ class SshHands:
         if not isinstance(runs, dict):
             return cast("Mapping[str, Inventory]", runs)  # placement._inventory refuses a non-mapping
         return {h: _inventory_row(row) for h, row in runs.items()}
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Refuse a reply that names one field twice: only the last value would be checked."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
 
 
 def _launch_key(key: str) -> int | str:

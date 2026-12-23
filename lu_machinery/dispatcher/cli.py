@@ -1601,7 +1601,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
             placement_decision = host_admission.confirm_placement(
                 placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode,
-                push_gate=push_gate, branch=branch)
+                push_gate=push_gate, branch=branch, forced=args.force_admission is not None)
         placed = placement_decision.server != placement.MAIN  # main's own capacity is then checked below
         gate_fields.update(server=placement_decision.server, placement=placement_decision.to_record())
     if push_gate is not None and not placed:

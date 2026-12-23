@@ -353,6 +353,15 @@ def _snapshot_pressure_refusal(
     return None
 
 
+def load_refusal(snap: Snapshot, max_load_per_cpu: float | None) -> str | None:
+    """Why the peer's load holds a new start back (#2798): ``load_unknown`` or ``load_above_aim``. No aim: no check."""
+    if max_load_per_cpu is None:
+        return None
+    if snap.load_per_cpu is None:
+        return "load_unknown"
+    return "load_above_aim" if snap.load_per_cpu > max_load_per_cpu else None
+
+
 @dataclass(frozen=True)
 class ClassReserve:
     name: str
@@ -569,6 +578,7 @@ class Decision:
     reason: str
     scores: Mapping[str, float] = field(default_factory=dict)
     refused: Mapping[str, str] = field(default_factory=dict)
+    overridden: str | None = None  # the chosen peer's load refusal that --force-admission passed
 
     def to_record(self) -> dict:
         return asdict(self)
@@ -843,10 +853,8 @@ def place(
             refused[name] = "below_memory_floor"
         elif fit(snap) < 1.0:
             refused[name] = "does_not_fit"
-        elif max_load_per_cpu is not None and snap.load_per_cpu is None:
-            refused[name] = "load_unknown"
-        elif max_load_per_cpu is not None and snap.load_per_cpu is not None and snap.load_per_cpu > max_load_per_cpu:
-            refused[name] = "load_above_aim"
+        elif (over_aim := load_refusal(snap, max_load_per_cpu)) is not None:
+            refused[name] = over_aim
         elif snap.weight == "manual_only":
             scores[name] = fit(snap)
         else:

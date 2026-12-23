@@ -1491,6 +1491,17 @@ def test_ssh_hello_accepts_only_a_usable_load(monkeypatch, value):
             hands.hello()
 
 
+def test_a_reply_that_names_a_field_twice_is_no_answer(monkeypatch):
+    """Defect class (#2798): JSON keeps the last of two equal keys, so a contradictory load report passes as idle."""
+    hands = SshHands.__new__(SshHands)
+    hands.server, hands.timeout_s, hands.reply_max_bytes, hands.alive_count_max = SERVER, 1.0, 4096, 1
+    monkeypatch.setattr(hands, "argv", lambda *_a, **_k: [])
+    monkeypatch.setattr("lu_machinery.dispatcher.hands_ssh._run", lambda *_: (
+        0, b'{"ok": true, "load_per_cpu": 9.0, "load_per_cpu": 0.1}\n', True))
+    with pytest.raises(pl.HandsReplyLost):
+        hands.hello()
+
+
 def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#2313): a dashed slice name is read as one flat cgroup directory. systemd nests
     ``actions-runners.slice`` under ``actions.slice``, so the flat read finds nothing, ``hello`` reports 0 bytes of

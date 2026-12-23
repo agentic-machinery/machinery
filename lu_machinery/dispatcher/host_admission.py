@@ -16,6 +16,7 @@ import time
 import urllib.error
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -430,20 +431,28 @@ def plan_placement(
     chosen = snapshots.get(decision.server)
     if chosen is None:
         return decision, no_room
+    if forced:
+        decision = replace(decision, overridden=placement.load_refusal(chosen, limits.max_load_per_cpu))
     return decision, (int(placement.memory_fit(chosen, task_class, floor_bytes)), covered[decision.server])
 
 
 def confirm_placement(
     decision: placement.Decision, *, config: placement.PlacementConfiguration, server: str | None, origin: str,
-    head: str, mode: str, push_gate: Mapping[str, str] | None = None, branch: str | None = None,
+    head: str, mode: str, push_gate: Mapping[str, str] | None = None, branch: str | None = None, forced: bool = False,
 ) -> placement.Decision:
     """Ask the chosen peer to check this exact commit with its own import code, before anything is reserved (#3162).
 
     ``hello`` cannot answer this: the review environment and the site packages depend on the start commit. A peer
     that refuses, or does not answer, leaves automatic work on main with the reason; an explicit peer is refused.
+    The check can take longer than a snapshot is valid, so the peer's load is read again after it (#2798).
     """
+    hands = config.hands(decision.server)
     try:
-        reason = config.hands(decision.server).can_run(origin, head, mode, push_gate, branch)
+        reason = hands.can_run(origin, head, mode, push_gate, branch)
+        if reason is None:
+            reason = placement.load_refusal(config.snapshot(hands), legacy.load_thresholds().max_load_per_cpu)
+            if forced:
+                return replace(decision, overridden=reason)
     except placement.HandsRefused as exc:
         reason = exc.code
     except (placement.HandsUnreachable, placement.HandsReplyLost):
@@ -1301,6 +1310,11 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         if getattr(spec, "agy_account", None) is not None:
                             hold["agy_account"] = spec.agy_account
                     hold["admission"] = current.to_record(force_reason=force_reason)
+                    if placement_decision is not None and placement_decision.overridden is not None:
+                        # Main's own check admitted it; the override passed the peer's load.
+                        hold["admission"].update(
+                            admitted=False, forced=True, limits_hit=[*current.limits_hit, "load"],
+                            failures=[*current.failures, f"{placement_decision.server}: {placement_decision.overridden}"])
                     if placement_decision is not None:
                         hold["placement"] = placement_decision.to_record()
                     path = store.record_path(task_id)

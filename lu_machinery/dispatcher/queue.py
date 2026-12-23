@@ -535,7 +535,7 @@ class Submission:
         if decision is not None and self.asked != placement.MAIN and (
                 code := decision.refused.get(self.asked)) not in _NO_ANSWER:
             unfit.pop(self.asked, None)
-            if code is not None:
+            if code is not None and code not in _PEER_FOR_NOW:  # its load says nothing about the commit
                 unfit[self.asked] = head
         self.request["unfit"] = unfit
         self._can_use(decision)
@@ -610,7 +610,7 @@ class Submission:
         turn_lost = bool(before.get("for_turn")) and "subscription" in limits and not full
         if hold is not None:
             known.discard(_PACING)  # the reservation is made, so pacing admitted it
-        seen = set(_limits(exc)) - {"queue_order", "release_pause"}
+        seen = set(_limits(exc)) - {"queue_order", "release_pause", "load_unknown"}
         if not _limits(exc) and reason is store.RefusalReason.SUBSCRIPTION_CAPACITY:
             seen = {_PACING}
         if seen and (full or self.decides):
@@ -621,7 +621,9 @@ class Submission:
             meter = (getattr(exc, "admission_record", None) or {}).get("meter")
         # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
         # A release pause, a busy admission lock or malformed settings end a try before it learns anything.
-        learned_nothing = (reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
+        # So does a pinned peer that no longer says its load: the start waits on for the next reading.
+        load_unknown = limits == ["load_unknown"]
+        learned_nothing = (load_unknown or reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
                            or _bad_settings(exc))
         holds_back = (full or (learned_nothing and bool(waits_for))) and _FREED_BY_JOBS.issuperset(waits_for)
         # The same for the subscription: a try that ended anywhere else, as at its turn's child cap, could not use it.
@@ -644,7 +646,7 @@ class Submission:
                        "tries": held["tries"] + 1, "never_started_reason": str(bucket),
                        "refusal_reason": None if reason is None else str(reason)})
         # Host state that could be read when the wait began may not be readable now. That is no wait for capacity.
-        if full or (reason is not None and reason.retryable and "host_reading" not in limits and not turn_lost):
+        if full or load_unknown or (reason is not None and reason.retryable and "host_reading" not in limits and not turn_lost):
             raise Queued(self.ticket, again=True) from None
         return True
 
