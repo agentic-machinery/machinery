@@ -578,6 +578,36 @@ def test_orchestrator_settle_records_delegated_children(batch_state: Path) -> No
     assert (worker["delegated_children"], worker["settle_cause"]) == (None, "no_commits_or_unknown")
 
 
+@pytest.mark.parametrize(("error", "cause"), [
+    ("changes_report_missing_or_invalid", "changes_report_missing_or_invalid"),
+    ("worker_memory_cap_oom: cgroup oom_kill=1", "worker_memory_cap_oom"),
+    ("placement_landing_refused:outside_owned_paths", "outside_owned_paths"),
+    ("placement_import_refused:receipt: write_boundary_refused: review_test_environment_stale: uv.lock differs",
+     "review_test_environment_stale"),
+    ("placement_import_refused:seal_invalid: no receipt; hands_serve: exec_failed: ValueError", "exec_failed"),
+    ("codex: exited with status 2: hands_serve: placed_site_deps_invalid", "placed_site_deps_invalid"),
+    ("codex: exited with status 2: hands_serve: Refused", None),
+    ("claude: exited with status 1: my_private_word: text", None),
+    ("review_setup_failed: my_private_word: text", "review_setup_failed"),
+    ("plain words", None),
+    (None, None),
+])
+def test_failed_run_records_the_dispatchers_own_code(error: str | None, cause: str | None) -> None:
+    """Defect class: a failed run settles without a cause although its record names one, so failures cannot be
+    grouped; or text a provider wrote is published as a cause."""
+    event = emit_mod.settlement_event({**_record(), "status": "failed", "error": error}, repos=REPOS)
+    assert event["settle_cause"] == cause
+    assert "invalid_fields" not in event
+
+
+@pytest.mark.parametrize("extra", [{"status": "done"}, {"status": "cancelled"},
+                                   {"status": "failed", "never_started_reason": "setup_refusal"}])
+def test_only_a_started_undelivered_run_takes_its_error_code(extra: dict) -> None:
+    """Defect class: a finished, cancelled or never started run is counted under a run failure's cause."""
+    event = emit_mod.settlement_event({**_record(), "error": "placement_commits_missing", **extra}, repos=REPOS)
+    assert event["settle_cause"] is None
+
+
 def test_author_settle_records_its_pr(batch_state: Path) -> None:
     """Defect class: an author task whose verified delivery merged as a PR settles with pr null, so its run cannot
     be joined to its PR; or a delivery in another repository is credited as this task's PR."""

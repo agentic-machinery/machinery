@@ -231,6 +231,9 @@ _LABEL_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}\Z")
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _TICKET_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/(?!\.{1,2}#)[A-Za-z0-9_.-]+#[1-9][0-9]{0,18}")
 _SETTLE_CAUSE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# A code of the dispatcher's own in a record's error: lowercase words joined by "_".
+_ERROR_CODE = re.compile(r"(?=[a-z0-9_]{1,64}\Z)[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
+_PLACED_START_REFUSED = re.compile(r"[a-z]+: exited with status \d+: hands_serve: ")
 ORCHESTRATOR_ORPHANED_CHILDREN = "orchestrator_orphaned_children"
 _WATCHDOG_TIMEOUT_CODES = frozenset({"initial_response_timeout", "stdout_silence_timeout", "scope_runtime_max_timeout"})
 _TIMEOUT_CODES = _WATCHDOG_TIMEOUT_CODES | {
@@ -797,13 +800,35 @@ def _settled_pr(record: Mapping[str, Any], repos: Mapping[str, Any] | None) -> t
 def _settle_cause(record: Mapping[str, Any]) -> object:
     """The typed cause of a settlement: ``orchestrator_orphaned_children`` for an orchestrator turn that settled with
     live children (whatever its status), else the code of the dispatcher's typed ``no_deliverable_reason`` (the text
-    before its first ``:``), else None. A code that is not a lowercase identifier fails validation (named invalid)."""
+    before its first ``:``), else for a run that started and did not deliver ``_error_code``, else None. A code that
+    is not a lowercase identifier fails validation (named invalid)."""
     if "orchestrator" in record and record.get("orphaned_child_tasks"):
         return ORCHESTRATOR_ORPHANED_CHILDREN
     reason = record.get("no_deliverable_reason")
     if reason is None:
-        return None
+        started = record.get("never_started_reason") is None
+        return _error_code(record.get("error")) if started and record.get("status") in _UNDELIVERED else None
     return reason.partition(":")[0] if isinstance(reason, str) else reason
+
+
+_UNDELIVERED = ("failed", "crashed", "no_deliverable", "rate_limited")
+
+
+def _error_code(error: object) -> str | None:
+    """The code the dispatcher wrote at the start of ``error``, or None. A placed run's error is a chain of codes and
+    its last one says what went wrong. Any other text can come from a provider and is never read."""
+    if not isinstance(error, str):
+        return None
+    text = _PLACED_START_REFUSED.sub("placement_start: ", error, count=1) if _PLACED_START_REFUSED.match(error) else error
+    text = text.replace(":receipt: ", ":", 1).replace(": no receipt; hands_serve: ", ":", 1)
+    codes: list[str] = []
+    for part in text.split(":"):
+        if not _ERROR_CODE.fullmatch(part.strip()):
+            break
+        codes.append(part.strip())
+        if not codes[0].startswith("placement_"):
+            break
+    return codes[-1] if codes and codes != ["placement_start"] else None
 
 
 def _settlement_timeout_code(record: Mapping[str, Any]) -> str | None:
