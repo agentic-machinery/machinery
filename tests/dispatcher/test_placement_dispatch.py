@@ -27,7 +27,7 @@ from lu_machinery.dispatcher import cli, environment, git, hands_serve, placemen
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.ops import verify_run
-from lu_machinery.orchestration import dispatch_admission
+from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
 from lu_machinery.review import review_lineage
 from lu_machinery.telemetry import reader
 from tests.dispatcher.conftest import CURRENT_SOL, run_git
@@ -527,6 +527,79 @@ def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resou
     assert code == 2 and expected_reason in output.err
 
 
+def test_automatic_placement_leaves_a_peer_to_the_start_that_waits_for_it(world, monkeypatch):
+    """Defect class: small jobs keep taking the peer a queued one waits for, so that one never fits (#2996)."""
+    world.enable(weight="normal")
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    hello = world.hands.hello()
+    with monkeypatch.context() as full:
+        full.setattr(world.hands, "hello", lambda: {**hello, "available_memory_bytes": 5 * 1024**3})
+        code, output = world.dispatch("--server", PEER, task="big", initialize_process=True)
+    assert code == 0 and "queued at position 1 (limit hit: does_not_fit)" in output.err, output.err
+    code, output = world.dispatch("--prompt", "Another job.", task="small", initialize_process=True)
+    assert code == 0, output.err
+    assert (store.read("small")["server"], store.read("small")["placement"]["refused"]) == ("main", {PEER: "queue_order"})
+
+
+def test_a_waiting_start_does_not_hold_a_peer_that_refused_its_commit(world, monkeypatch):
+    """Defect class (F19): a start waiting for main keeps others off an idle peer that cannot run it (#2996)."""
+    world.enable(weight="normal")
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    world.hands.cannot_run = "placed_site_deps_invalid"
+    code, output = world.dispatch(task="waits", initialize_process=True)
+    assert code == 0 and "queued at position 1 (limit hit: host_memory)" in output.err, output.err
+    [ticket] = queue.tickets()
+    assert ticket["servers"] == ["main"]
+    with monkeypatch.context() as again:  # its next try finds the peer full, so nobody asks it again
+        hello = world.hands.hello()
+        again.setattr(world.hands, "hello", lambda: {**hello, "available_memory_bytes": 5 * 1024**3})
+        again.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+        again.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"Review this public checkout.")))
+        assert world.dispatch(task="waits", initialize_process=True)[0] == os.EX_TEMPFAIL
+    [ticket] = queue.tickets()
+    assert (ticket["servers"], ticket["tries"]) == (["main"], 1)
+    world.hands.cannot_run = None
+    code, output = world.dispatch("--server", PEER, "--prompt", "Another job.", task="on-peer", initialize_process=True)
+    assert code == 0 and store.read("on-peer")["server"] == PEER, output.err
+
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_a_waiting_start_claims_the_peer_again_once_its_commit_moved(world, local_origin, monkeypatch, mode):
+    """Defect class (F19): each try ends at the full host before it reads the new commit, so an old refusal stays (#2996)."""
+    world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    flags = ("--mode", mode, "--base", "origin/main", *(("--worktree",) if mode == "workspace-write" else ()))
+    world.hands.cannot_run = "placed_site_deps_invalid"
+    code, output = world.dispatch(*flags, task="waits", initialize_process=True)
+    assert code == 0 and "queued at position 1" in output.err, output.err
+    hello = world.hands.hello()
+    monkeypatch.setattr(world.hands, "hello", lambda: {**hello, "available_memory_bytes": 5 * 1024**3})  # now it is full
+
+    def servers_after_a_try():
+        [ticket] = queue.tickets()
+        with monkeypatch.context() as again:
+            again.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+            again.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"Review this public checkout.")))
+            code, output = world.dispatch(*flags, task="waits", initialize_process=True)
+        assert code == os.EX_TEMPFAIL, output.err
+        return queue.tickets()[0]["servers"]
+
+    assert servers_after_a_try() == ["main"]
+    run_git(world.repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-m", "Moved")
+    run_git(local_origin, "fetch", "-q", str(world.repo), "+main:main")
+    assert servers_after_a_try() == ["main", PEER]
+
+
 @pytest.mark.parametrize("case", ["branch", "pr", "fifo", "write-inputs", "symlink", "not-directory", "link", "hardlink", "unreadable",
                                 "traversal", "count", "budget", "control"])
 def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
@@ -680,7 +753,8 @@ def test_a_supervisor_starts_no_worker_for_a_start_cancelled_while_queued(world,
     """Defect class (#2996): every queue process dies after a cancel, and the supervisor runs the cancelled job."""
     world.enable()
     assert world.dispatch("--server", server)[0] == 0
-    ticket = {"file": "a.json", "task_id": TASK, "run_nonce": store.read(TASK)["run_nonce"], "queued_at": "", "cancelling": True}
+    ticket = {"file": "a.json", "task_id": TASK, "run_nonce": store.read(TASK)["run_nonce"], "queued_at": "", "cancelling": True,
+              "review": False}
     queue.directory().mkdir()
     (queue.directory() / "a.json").write_text(json.dumps(ticket))
     monkeypatch.setattr(worker.headroom, "check_plan", lambda *a, **k: pytest.fail("prepared a cancelled run"))
@@ -704,7 +778,7 @@ def test_a_dispatch_settles_the_queue_before_it_frees_the_id(world):
     queue.directory().mkdir()
     ticket = queue.directory() / "a.json"
     ticket.write_text(json.dumps({"file": ticket.name, "task_id": TASK, "run_nonce": ended["run_nonce"], "queued_at": "",
-                                  "cancelling": False}))
+                                  "cancelling": False, "review": False}))
     code, output = world.dispatch()
     assert code == 0, output.err
     assert not ticket.exists() and store.read(TASK)["run_nonce"] != ended["run_nonce"]
