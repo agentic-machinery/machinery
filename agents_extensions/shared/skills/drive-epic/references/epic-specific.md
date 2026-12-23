@@ -14,7 +14,8 @@ Read before the first action on the named epic. Other epics skip this file.
 - **Before you call a handoff clean**, run `.venv/bin/python -m lu_machinery.fleet.hramatka_hygiene_check`. Only exit 0 is a
   pass; exit 2 (`unknown`, GitHub unreachable) is never clean.
 - **Host actions** follow the §7-rollout table in [review-merge-cleanup](review-merge-cleanup.md). A release rollover on the
-  live-serving host is a production cutover: it needs a present-tense operator GO for that rollover, and the private deployment
+  live-serving host is a production cutover: it needs a present-tense operator GO for that rollover (an earlier or
+  closed issue's GO does not count), and the private deployment
   runbook applies only after it.
 
 ## §0d. Core fresh lesson-based build (epic #7994, sub-epic #8397)

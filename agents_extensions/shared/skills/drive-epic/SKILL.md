@@ -67,7 +67,8 @@ Record every order, in-flight task (with its full run nonce), blocker, decision 
 7. **§4a Inbox drain**, then **§4 Dispatch** only with a green task card and preflight, explicit model, research metadata
    and `--owned-path`.
 8. **§5 Settle.** Arm `.venv/bin/python -m lu_machinery.dispatch wait <task-id> --run-nonce <nonce>` (or Monitor) in the
-   dispatch turn. State a worker's status only after `dispatch status <task-id>` this turn, and record task ID, full nonce,
+   dispatch turn. State a worker's status only after
+   `.venv/bin/python -m lu_machinery.dispatch status <task-id>` this turn, and record task ID, full nonce,
    status and head in its tracker item. For a worker that did not end `done` or stalled, read
    `/api/telemetry/v1/trace/<task-id>` first (`docs/runbooks/agent-telemetry.md`). An empty, partial or unknown telemetry
    answer never shows that nothing failed: then read the task record, failed-job logs or JUnit.
@@ -84,7 +85,8 @@ adjustments are in [model-deltas](references/model-deltas.md). Only the CTO star
 
 ## Escalate — do NOT decide these solo
 
-Ask Opus 5.5 or Sol 6.2 for critique and design input. Rules core P6 decides who approves:
+Ask Opus 5.5 or Sol 6.2 for critique and design input. Never resolve these from the loop; rules core P6 decides who
+approves:
 
 - an architecture, layout or process change, and a fragile fix whose right layer is unclear;
 - a contested review verdict (author and reviewer disagree, or two reviewers split);

@@ -58,7 +58,7 @@ silence.
    `stage-result`, `grant-paths` and `handoff-receipt` still work.
 3. **Finish the decision in hand and dispatch nothing new.** Write your one handoff note with the `active_children` and
    `settled_children` from the request, record `dispatch handoff-receipt --outcome handoff`, and end.
-4. **Past the grace time or the hard ceiling** the watchdog ends only the coordinator process
+4. **Past the grace time or the hard ceiling, without a recorded handoff receipt,** the watchdog ends only the coordinator process
    (`coordinator_handoff_grace_timeout`, `coordinator_handoff_hard_ceiling`). Children keep running, with their handles in
    the request.
 

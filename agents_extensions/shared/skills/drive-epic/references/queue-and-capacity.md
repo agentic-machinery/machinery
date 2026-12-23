@@ -10,7 +10,7 @@ unrelated directive is not one. Record superseded instructions and unresolved co
 
 Check the stream tail and handoff, the epic's open issues, the build and review queue, and Monitor's project, milestone
 and PR views ([orient](orient.md)). Before any dispatch run `gh pr list --state all --search "<issue-nr>"`: an open issue is
-not an unfixed one. `/api/issues/upkeep` adds leads on issues already fixed or duplicated (check `generated_at`).
+not an unfixed one, and a PR missing from the cached `/api/git/pull-requests` proves nothing. `/api/issues/upkeep` adds leads on issues already fixed or duplicated (check `generated_at`).
 
 **Friction report.** Each cycle, after checking the lane's work, send the CTO one Fleet Comms report that supersedes the
 earlier one: the affected outcome, sanitized evidence, cause (known or unknown), waste only when measured, the working
@@ -23,13 +23,14 @@ private operational evidence.
    incomplete coverage is unknown.
 2. **Dispose of each one**: **in_flight** (task ID and head), **dispatch now** (routing card, capacity pick, explicit
    model) or a **named hold** with one §2c code. An open issue without a disposition is a driver failure.
-3. Finish merge hygiene for any clean approved PR on the next live turn.
+3. While review or CI runs on unit N, dispatch the next ready child or record a §2c code in the same turn.
+4. Re-read checks, and finish merge hygiene for any clean approved PR on the next live turn.
 
 ## §2a. No fabricated done
 
 Never invent acceptance thresholds. A measured residual in the same mandate means not done, unless tools prove it
 impossible or the operator accepted it on the issue. Quote the tool's residual count before "done" or handback; above
-zero, dispatch the next work in this session.
+zero, dispatch the next work in this session. Never end on "when you want" or an "optional next" for it.
 
 ## §2b. Eggbot QA seat
 

@@ -4,7 +4,8 @@ For a proposal that needs approval, and for a new multi-PR brief. Keep only what
 Every claim cites a command, file:line, run ID, SHA or tracker item, or says NOT CHECKED with its command.
 
 - **How it was made:** who drafted independently (model, family, harness) and why the losing drafts lost.
-- **What it is:** the outcome in one paragraph, then its parts, owners and paths, and the files and copies it replaces.
+- **What it is:** the outcome in one paragraph, then its parts, owners and paths, the one file that
+  owns each procedure, and the files and copies it replaces.
 - **What keeps it safe:** assume it failed and list why. Each credible cause becomes a check, a stop condition or a
   change of order.
 - **Rollout and proof of use:** the PR order and why, the deploy step, and evidence that agents use it.
