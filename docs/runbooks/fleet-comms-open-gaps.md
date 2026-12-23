@@ -78,7 +78,7 @@ Grok is closed for the fleet. Use `cursor-agent` only on the designated primary 
 | seat | model_id | effort | escalate_model_id | escalate_effort |
 | --- | --- | --- | --- | --- |
 | agy | gemini-4-hydrogen | medium | gemini-4-hydrogen | medium |
-| claude | claude-opus-5-5 | high | gpt-6.2-sol | high |
+| claude | claude-opus-5-6 | high | gpt-6.2-sol | high |
 | codex | gpt-6.2-sol | high | gpt-6.2-sol | high |
 <!-- fleet-roster-projection:end orchestrator_seats -->
 
@@ -265,10 +265,6 @@ caller inventory; do not infer inactivity from HTTP route counts or retire them
 from a source search alone. This task does not authorize enabling the old MCP server, or running retention helpers such as `bin/services`
 queue cleanup.
 
-The canonical read-only home for zombie, batch-progress, and broker-health
-diagnostics is `GET /api/fleet/operations`.
-`lu_machinery/api/route_contracts.py` documents both contracts. These diagnostics are
-historical projections, not authority or proof that Fleet is healthy.
 `dashboards/comms.html` and `dashboards/channels.html` retain their compatibility
 redirects; channel/thread/delivery GET projections remain available. A source
 audit or a local API test does not establish deployed browser behavior.

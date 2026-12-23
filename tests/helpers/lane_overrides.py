@@ -31,8 +31,9 @@ def override_directory(tmp_path: Path, changes: dict[str, dict[str, Any]]) -> Pa
     directory.mkdir(mode=0o755)
     seat = load_config("model_catalog.yaml", env={}).data["models"]["claude-opus-5-6"]
     base = {key: value for key, value in seat.items() if key != "notes"}
+    seat_roles = [role for role in seat["roles"] if role != "ukrainian_review"]  # one Anthropic model may hold it
     models = {}
-    for model, roles in ((INVENTED_MODEL, seat["roles"]), (UNCERTIFIED_MODEL, ["readonly_recon"])):
+    for model, roles in ((INVENTED_MODEL, seat_roles), (UNCERTIFIED_MODEL, ["readonly_recon"])):
         models[model] = {
             **base, "roles": roles, "transports": ["native_claude"], "routing_wire_ids": {"native_claude": model},
         }

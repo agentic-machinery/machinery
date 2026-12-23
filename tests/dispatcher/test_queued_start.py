@@ -20,7 +20,7 @@ def host(sandbox):
 
     def limit(writers):
         limits = json.loads(path.read_text())
-        limits["admission"].update(queue_starts=True, max_live_write_workers=writers, min_meter_launch_interval_s=0.0)
+        limits["admission"].update(max_live_write_workers=writers, min_meter_launch_interval_s=0.0)
         limits["admission"]["memory_psi"]["max_sample_age_s"] = 1.0  # with the interval, how soon a start tries again
         path.write_text(json.dumps(limits))
 

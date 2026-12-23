@@ -201,6 +201,11 @@ def _defect_reports(path: Path, kind: str = "queue-test-defect") -> list[str]:
     return [entry["body"] for entry in json.loads(path.read_text()).get("cto_outbox", []) if entry["kind"] == kind]
 
 
+def _exit_reports(path: Path) -> list[str]:
+    """CTO inbox reports of a queue exit, whether or not its cause is known."""
+    return _defect_reports(path, "queue-ejection") + _defect_reports(path, "queue-exit-unknown")
+
+
 def recorded(verdict: str, started: str, head: str = HEAD_A, *, review_mode: str = "cross_family") -> dict[str, Any]:
     return {
         "body": build_comment(
@@ -721,7 +726,7 @@ def test_legacy_drop_history_holds_new_head_for_owner(tmp_path: Path) -> None:
     keeper.run(fake, path, apply=True)
     assert "enqueue" not in mutations(fake)
     assert f"42:{HEAD_A}" in json.loads(path.read_text())["ejection_alerts"]
-    assert _defect_reports(path, "queue-ejection") == []
+    assert _exit_reports(path) == []
 
 
 def test_moved_head_before_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -793,7 +798,7 @@ def test_help_epilog_documents_hold_mechanisms() -> None:
 
 def test_ejected_head_stops_and_comments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("queued.json", "state.json"):
-        (tmp_path / name).write_text(json.dumps({"queued": {}, "drops": {}, "ejections": {f"42:{HEAD_A}": []}}))
+        (tmp_path / name).write_text(json.dumps({"queued": {}, "drops": {}, "ejections": {f"42:{HEAD_A}": [111]}}))
     requeued_by_hand = FakeGitHub(pr(isInMergeQueue=True))
     run(requeued_by_hand, tmp_path / "queued.json", monkeypatch)
     assert mutations(requeued_by_hand) == []  # A head the owner re-enqueued is left alone.
@@ -1124,14 +1129,14 @@ def test_ejection_is_never_requeued(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert "enqueue" not in mutations(fake)
     [comment] = [body for kind, body in fake.actions if kind == "comment"]
     assert "was not queued because queued-before." in comment and keeper.EJECTED_NOTE in comment
-    assert _defect_reports(path, "queue-ejection") == []  # No pass saw this head leave the queue.
+    assert _exit_reports(path) == []  # No pass saw this head leave the queue.
     # Later passes keep it out with no new comments or reports.
     for _ in range(2):
         lines, failed = run(fake, path, monkeypatch)
         assert not failed and "reason=queued-before" in lines[0]
     assert "enqueue" not in mutations(fake)
     assert len([kind for kind, _ in fake.actions if kind == "comment"]) == 1
-    assert _defect_reports(path, "queue-ejection") == []
+    assert _exit_reports(path) == []
 
 
 @pytest.mark.parametrize("seen", [True, False], ids=["exit-seen-by-a-pass", "unsampled-exit"])
@@ -1285,7 +1290,7 @@ def test_drop_lookup_error_is_not_reported_as_unknown(tmp_path, monkeypatch) -> 
 
     monkeypatch.setattr(fake, "runs", unavailable)
     run(fake, path, monkeypatch)
-    comments = [body for kind, body in fake.actions if kind == "comment" and "reason=ejected" not in body]
+    comments = [body for kind, body in fake.actions if kind == "comment" and "reason=queue-exit-unknown" not in body]
     assert "diagnosis lookup failed: merge_group run page incomplete" in comments[0]
     assert "diagnosis unknown" not in comments[0]
     assert f"42:{HEAD_A}" in json.loads(path.read_text())["undiagnosed"]
@@ -2442,7 +2447,7 @@ def test_queue_history_at_any_head_prevents_automatic_reentry(tmp_path, monkeypa
         prior_lines, prior_failed = run(prior, path, monkeypatch)
         assert not prior_failed and "enqueue" not in mutations(prior), prior_lines
         state = json.loads(path.read_text())
-        assert _defect_reports(path, "queue-ejection") == []
+        assert _exit_reports(path) == []
     else:
         reads = iter([[], [removal]])
         monkeypatch.setattr(fake, "timeline", lambda number: next(reads, [removal]))
@@ -2467,7 +2472,7 @@ def test_queue_history_at_any_head_prevents_automatic_reentry(tmp_path, monkeypa
             owner_ejected = FakeGitHub()
             lines, failed = run(owner_ejected, path, monkeypatch)
             assert not failed and "enqueue" not in mutations(owner_ejected), lines
-            assert len(_defect_reports(path, "queue-ejection")) == 1
+            assert len(_defect_reports(path, "queue-exit-unknown")) == 1
 
 
 def test_job_named_like_test_node_does_not_borrow_node_evidence(tmp_path, monkeypatch):

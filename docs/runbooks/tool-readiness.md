@@ -13,7 +13,7 @@ needs. Steps live in `CHECKS` in `lu_machinery/ops/tool_readiness.py`.
 | `sources` | Sources MCP `verify_word` | the word it asked for |
 | `github` | `gh pr view` | exit 0 and a PR number |
 | `tests` | `pytest` on a test the step writes itself, isolated from the checkout, with its `.venv` or else the interpreter the worker was given | exit 0 and that one test passed |
-| `browser` | Playwright opens a page in Chrome | exit 0 and the title the page computed |
+| `browser` | Playwright opens a built page at 390 and 1440 in the [sandboxed browser](page-browser.md) | exit 0 and the width each page measured |
 | `push` | `git push --dry-run` | exit 0; nothing is published |
 | `fleet` | `fleet_comms deliveries receive` | exit 0 and a delivery answer |
 

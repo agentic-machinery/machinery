@@ -1725,6 +1725,35 @@ def _result_views(event: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]
     return found
 
 
+# The text of a verify_words answer. AGY keeps only this text of a call, without the structured result.
+_VERIFY_WORDS_TEXT = re.compile(
+    r"\s*(?:\d+ analys[ie]s [^\n]*\n+)?(?:Batch verification: \d+ words\n+)?Found: \d+/\d+\n+(?P<lines>.+)", re.DOTALL,
+)
+_VERIFY_WORDS_LINE = re.compile(r"- \*\*(?P<word>[^*\n]+)\*\* — (?P<found>FOUND|NOT FOUND)(?: \([^\n]*)?")
+
+
+def _verify_words_views(call: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """A verify_words call's word results: its JSON, or else the word list in its text (#3003).
+
+    The text repeats each word that was sent, so a word written to look like a result line could add one. The list
+    counts only when its words are exactly the words of the call; otherwise the view is unreadable and refuses.
+    """
+    views = _result_views(call, "matches")
+    text = call.get("result")
+    answer = _VERIFY_WORDS_TEXT.fullmatch(text) if not views and isinstance(text, str) else None
+    if answer is None:
+        return views
+    rows = [_VERIFY_WORDS_LINE.fullmatch(line) for line in answer["lines"].rstrip().split("\n")]
+    args = _result_arguments(call.get("arguments"))
+    sent = args.get("words") if isinstance(args, Mapping) else None
+    listed = [(_result_word_key(row["word"].strip()), row["found"] == "FOUND") for row in rows if row]
+    if len(listed) != len(rows) or not isinstance(sent, list) or {word for word, _ in listed} != {
+        _result_word_key(str(word).strip()) for word in sent
+    }:
+        return [{"matches": None}]
+    return [{"words": [word], "matches": {word: [text] if found else []}} for word, found in listed]
+
+
 def _result_segment_holds(
     tool: str, match: re.Match[str], cited: list[str], calls: Sequence[Mapping[str, Any]],
 ) -> bool:
@@ -1734,7 +1763,7 @@ def _result_segment_holds(
         for key in keys:
             outcomes = []
             for call in calls:
-                for view in _result_views(call, "matches"):
+                for view in _verify_words_views(call):
                     matches = view["matches"]
                     # The result lists every word it checked; a provider stream can cut the arguments (review F15).
                     args = _result_arguments(call.get("arguments"))

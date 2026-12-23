@@ -435,7 +435,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ask_claude_parser.add_argument(
         "--type",
         default="query",
-        help="Message type (default: query; use advisory to pin claude-opus-5-5)",
+        help="Message type (default: query; use advisory to pin claude-opus-5-6)",
     )
     ask_claude_parser.add_argument("--data", help="Path to data file to attach")
     ask_claude_parser.add_argument(
@@ -836,7 +836,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Dispatch an adversarial Claude Opus read-only review run",
         description=(
             "Dispatch an adversarial Claude review using the hardcoded model "
-            "assignment for deep PR review: read-only Opus 5.5, xhigh "
+            "assignment for deep PR review: read-only Opus 5.6, xhigh "
             "effort by default."
         ),
         epilog=(

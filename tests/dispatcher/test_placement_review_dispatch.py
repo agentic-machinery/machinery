@@ -104,7 +104,7 @@ def test_review_relay_refuses_unowned_or_moved_pr(authority, changes, code, caps
     authority.update(changes)
     request = {
         "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD,
-        "repo": "machinery", "branch": BRANCH, "agent": "agy", "model": "claude-opus-5-5",
+        "repo": "machinery", "branch": BRANCH, "agent": "agy", "model": "gemini-4-neon-high",
         "effort": "high", "profile": "infra", "risk": "critical", "dry_run": True,
     }
     assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief")) == 3
@@ -376,7 +376,7 @@ def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authori
     monkeypatch.setattr(cli, "_dispatch", admit)
     monkeypatch.setattr(peer_relay, "_ssh", ssh)
     assert cli.main([
-        "dispatch", "--agent", "agy", "--model", "claude-opus-5-5", "--effort", "high", "--worktree",
+        "dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--effort", "high", "--worktree",
         "--mode", "read-only", "--require-review-verdict", "--review-profile", "infra", "--risk", "critical",
         "--repo", "machinery", "--pr", "17", "--pinned-head", HEAD, "--branch", BRANCH,
         "--prompt", "Read-only review brief.", "--dry-run",
@@ -586,7 +586,7 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
         model_stats_rows.verdict_outcome(
             task_id="review-round-1", repository=repository, pr=17, head=round1_head,
             started_at="2026-12-16T04:00:00Z", recorded_at="2026-12-16T04:05:00Z",
-            finding_ids=[], reviewer_model="claude-opus-5-5",
+            finding_ids=[], reviewer_model="claude-opus-5-6",
         ),
         model_stats_rows.verdict_outcome(
             task_id="review-round-1", repository=repository, pr=17, head=round1_head,
@@ -645,7 +645,7 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
     monkeypatch.setattr(worker, "start", fake_start)
     request = {
         "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD,
-        "repo": "machinery", "branch": BRANCH, "agent": "claude", "model": "claude-opus-5-5",
+        "repo": "machinery", "branch": BRANCH, "agent": "claude", "model": "claude-opus-5-6",
         "effort": "high", "profile": "infra", "risk": "medium", "review_task": "review-round-2",
     }
     with monkeypatch.context() as context:

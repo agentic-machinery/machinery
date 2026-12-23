@@ -592,7 +592,7 @@ def test_unresolvable_x_agent_is_refused_at_parse_time(monkeypatch, capsys):
         assert caught.value.code == 2
         error = capsys.readouterr().err
         assert "claude/claude-cto" in error
-        assert "claude/claude-opus-5-5" in error
+        assert "claude/claude-opus-5-6" in error
         assert "author family" in error
 
 
@@ -4190,6 +4190,8 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     tokens = [str(part) for part in argv]
     assert "--mode" in tokens and tokens[tokens.index("--mode") + 1] == "read-only"
     assert "--require-review-verdict" in tokens
+    # Defect class (#2996): a review that waits in the start queue has no record, and release advance stops for good.
+    assert "--no-queue" in tokens
     assert "--account-reason" not in tokens
     assert release_cut._DISPATCH_FORBIDDEN_FLAGS.isdisjoint(tokens)
     assert "pr-merge" not in tokens
@@ -4950,6 +4952,43 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
                 ownership_path=ownership_path, task_root=tasks,
             )
         assert refused_dispatches == []
+
+
+@pytest.mark.parametrize("posted", [True, False])
+def test_release_review_resumes_a_verdict_posted_before_its_model_left_the_seat(tmp_path, monkeypatch, posted):
+    """Defect class: a seat move hides a release review whose verdict comment is already on the PR, so its
+    interrupted publication cannot resume; or an unposted verdict of the former seat counts as recordable."""
+    from lu_machinery.review import record_cf_verdict
+
+    tasks = tmp_path / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    head, branch, slug, task_id = "a" * 40, "release/start-0.1.99", "agentic-machinery/machinery", "release-review"
+    reply = _approved_structured_reply()
+    record = {
+        "schema_version": 2, "task_id": task_id, "run_nonce": "2" * 32, "status": "done", "agent": "claude",
+        "model": "claude-opus-5-5", "mode": "read-only", "repository": slug, "pr": 2199, "review_branch": branch,
+        "pinned_head": head, "worktree_base_sha": head, "started_at": "2026-12-06T13:00:00+00:00",
+        "result_sha256": hashlib.sha256(reply.encode()).hexdigest(), "require_review_verdict": True,
+        "review_mode": "cross_family", "review_profile": "infra", "review_risk": "critical",
+        "review_author_model": "gpt-6.2-sol",
+    }
+    (tasks / f"{task_id}.json").write_text(json.dumps(record), encoding="utf-8")
+    (tasks / f"{task_id}.result").write_text(reply, encoding="utf-8")
+    verdict = record_cf_verdict._task_verdict(dict(record), reply)
+    comment = {
+        "body": record_cf_verdict.build_comment(
+            sha=head, task_id=task_id, started=verdict.started, verdict="APPROVED", model="claude-opus-5-5",
+            family="anthropic", reply=reply, review_mode="cross_family",
+        ),
+        "user": {"login": "fleet"}, "author_association": "MEMBER",
+        "created_at": "2026-12-06T13:30:00Z", "updated_at": "2026-12-06T13:30:00Z",
+    }
+    existing, _ = release_cut._existing_head_review(
+        tasks, repository=slug, pr_number=2199, branch=branch, head=head, risk="critical",
+        author_model="gpt-6.2-sol", comments=[comment] if posted else [], login="fleet",
+    )
+    assert (existing and existing[:3]) == (("already_completed", task_id, "2" * 32) if posted else None)
 
 
 @pytest.mark.parametrize(

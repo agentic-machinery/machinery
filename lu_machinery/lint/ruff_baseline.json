@@ -1176,41 +1176,6 @@
     },
     {
       "path": "lu_machinery/api/fleet_router.py",
-      "code": "BLE001",
-      "scope": "_sqlite_overview_snapshot",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "BLE001",
-      "scope": "fleet_operations",
-      "line_fingerprint": "736d0b928d3d2908f324f468405551af4cbff5c6cb02fbc5417b1a9b6ac7d010",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "LU001",
-      "scope": "_safe_authority_failure",
-      "line_fingerprint": "5e7b0841ee4a454f5d89a93c792705e344b837f6b277f175ed7ba9e03a36f0c1",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "LU001",
-      "scope": "_safe_authority_failure",
-      "line_fingerprint": "dc9ea097e9bfcd4f44691d9409656c5a00b5ba8b9aea845b3fb429fde9a0cdd4",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "LU001",
-      "scope": "_safe_batch_projection",
-      "line_fingerprint": "db1eca47df82fe2c56e6a2aa9dd0e7b4c7c662a34c99de4d8e0b6707e7e6b089",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
       "code": "PLW2901",
       "scope": "fleet_deliveries",
       "line_fingerprint": "4730af7c6df761c2b4f284a67631a59f98acd17fc3ea2ee43fdf92f85dc5fd7f",
@@ -1240,22 +1205,8 @@
     {
       "path": "lu_machinery/api/fleet_router.py",
       "code": "S608",
-      "scope": "_count_by_state",
-      "line_fingerprint": "5e12492c4a052d276a4201a3bd255b2de73f51d1c8e2babf1729d10df6695fd6",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "S608",
       "scope": "_count_by_state_where",
       "line_fingerprint": "4154a82c405ad106c71a62523bb1058194e1670598caf684c03a0e0c26358aeb",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
-      "code": "S608",
-      "scope": "_populate_fleet_overview",
-      "line_fingerprint": "7b3ca7610a414e2fe5f812d454657b1c23ada292ed21cf8d773b3693ea8fc28a",
       "occurrence": 0
     },
     {

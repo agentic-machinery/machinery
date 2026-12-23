@@ -246,10 +246,10 @@ def test_review_deep_for_pr_target_generates_prompt_and_dry_run_state(monkeypatc
     command = state["command"]
     assert state["agent"] == "claude"
     assert state["mode"] == "read-only"
-    assert state["model"] == "claude-opus-5-5"
+    assert state["model"] == "claude-opus-5-6"
     assert state["effort"] == "xhigh"
     assert _option(command, "--agent") == "claude"
-    assert _option(command, "--model") == "claude-opus-5-5"
+    assert _option(command, "--model") == "claude-opus-5-6"
     assert _option(command, "--effort") == "xhigh"
     assert _option(command, "--task-id").startswith("review-1740-")
     from lu_machinery.dispatcher.cli import build_parser
@@ -257,7 +257,7 @@ def test_review_deep_for_pr_target_generates_prompt_and_dry_run_state(monkeypatc
     assert command[:5] == [sys.executable, "-I", "-m", "lu_machinery.dispatch", "dispatch"]
     parsed = build_parser().parse_args(command[4:])
     assert (parsed.agent, parsed.model, parsed.mode, parsed.effort) == (
-        "claude", "claude-opus-5-5", "read-only", "xhigh",
+        "claude", "claude-opus-5-6", "read-only", "xhigh",
     )
     assert parsed.full_checkout is True
     assert parsed.pinned_head == "deadbeef" * 5

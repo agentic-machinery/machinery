@@ -316,12 +316,25 @@ def test_explicit_interactive_opus_is_admitted_below_the_stop(model, via_env, la
                                         ("start-claude-cto.sh", "epics")))
 @pytest.mark.parametrize("via_env", (False, True))
 def test_explicit_driver_opus_is_admitted(name, lane, via_env, launch_with_usage) -> None:
-    model = "claude-opus-5-5"
+    model = "claude-opus-5-6"
     result = launch_with_usage("98.999", "--epic", lane, *(() if via_env else ("--model", model)), name=name,
                                env={"LAUNCHER_MODEL": model} if via_env else None)
     assert result.returncode == 0, result.stderr
     command = shlex.split(_exec_line(result.stdout))
     assert command[command.index("--model") + 1] == model
+
+
+@pytest.mark.rules_core_absent
+@pytest.mark.parametrize("name, lane", (("start-claude-driver.sh", "infra"), ("start-claude-cto.sh", "epics")))
+@pytest.mark.parametrize("model", ("claude-opus-5-5", "claude-opus-5-5[1m]", "opus-5.5"))
+@pytest.mark.parametrize("via_env", (False, True))
+def test_the_previous_opus_never_drives_a_lane(name, lane, model, via_env, launch_with_usage) -> None:
+    """#3160 defect class: a leftover pin starts a driver on the Opus that lost its seat."""
+    result = launch_with_usage("0", "--epic", lane, *(() if via_env else ("--model", model)), name=name,
+                               env={"LAUNCHER_MODEL": model} if via_env else None)
+    assert result.returncode != 0
+    assert "is not certified for the claude driver" in result.stderr
+    assert "would exec" not in result.stdout
 
 
 @pytest.mark.rules_core_absent
@@ -355,11 +368,11 @@ def test_an_empty_model_flag_never_clears_the_opus_pin(name, launch_with_usage) 
 @pytest.mark.parametrize(
     ("model", "expected"),
     (
-        ("claude-opus-5-5", "claude-opus-5-5"),
-        ("claude-opus-5-5[1m]", "claude-opus-5-5[1m]"),
+        ("claude-opus-5-6", "claude-opus-5-6"),
+        ("claude-opus-5-6[1m]", "claude-opus-5-6[1m]"),
         ("opus", "claude-opus-5-6"),
-        ("opus-5-5", "claude-opus-5-5"),
-        ("opus-5.5", "claude-opus-5-5"),
+        ("opus-5-6", "claude-opus-5-6"),
+        ("opus-5.6", "claude-opus-5-6"),
         ("opus-5-6[1m]", "claude-opus-5-6[1m]"),
     ),
 )

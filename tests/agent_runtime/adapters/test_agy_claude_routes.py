@@ -206,10 +206,10 @@ def test_review_route_denies_commands_and_writes_with_explicit_effort(tmp_path, 
     assert "write_file(*)" in permissions["deny"]
 
 
-@pytest.mark.parametrize("author", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize("author", ["claude-opus-5-6", "claude-sonnet-5-5"])
 def test_anthropic_agy_fixture_candidate_cannot_review_anthropic_author(author):
     candidate = replace(
-        REVIEW_CANDIDATES["claude-opus-5-5"],
+        REVIEW_CANDIDATES["claude-opus-5-6"],
         name="fixture-anthropic-agy",
         concrete_model="claude-opus-5-5-high",
         route="agy",

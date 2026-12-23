@@ -22,13 +22,15 @@ from lu_machinery.review.model_catalog import (
     load_model_catalog,
     require_execution_model,
 )
-from tests.helpers import machinery_package
+from tests.helpers import current_opus, machinery_package
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/routing_baseline"
 BASELINE = json.loads(gzip.decompress((FIXTURE / "baseline.json.gz").read_bytes()))
 INPUTS = json.loads((FIXTURE / "inputs.json").read_bytes())
 FIXED_NOW = datetime(2026, 10, 6, 12, tzinfo=UTC)
+
+CURRENT_OPUS = current_opus()
 
 
 def plain(value):
@@ -71,7 +73,7 @@ def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monke
         "--repo-root", str(repo.root),
     ]) == 0
     status = closeout_cli.main([
-        *state, "resolve-reviewer", "--author-model", "claude-opus-5-5", "--repository", REPOSITORY,
+        *state, "resolve-reviewer", "--author-model", CURRENT_OPUS, "--repository", REPOSITORY,
         "--task-root", str(tmp_path / "tasks"), "--review-profile", "infra", "--risk", "critical",
         "--routing-snapshot-file", str(snapshot),
     ])
@@ -1013,8 +1015,10 @@ def test_hook_failure_overlay_changes_only_worker_guard_settings(configuration):
         assert [row[1] for row in new_policy if row[3] is None] == ["heal-core-bare.py"]
 
 
-def test_catalog_authorizes_no_claude_review_through_cursor():
+@pytest.mark.usefixtures("configured_roots")
+def test_catalog_authorizes_no_claude_review_through_cursor(monkeypatch, tmp_path):
     """#10464 AC-01/AC-02: no Claude review seat on Cursor; #2643: retired Sonnet on no ladder or transport."""
+    monkeypatch.setenv("LU_CONFIG_DIR", str(tmp_path))  # the packaged catalog, without a host's override
     catalog = load_model_catalog()
     candidates = catalog["review_candidates"]
     family = {name: catalog["models"][row["model_id"]]["family"] for name, row in candidates.items()}
@@ -1028,7 +1032,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
                 assert not (family[name] == "anthropic" and candidates[name]["transport"] == "cursor"), (risk, name)
         on_ladder = {name for rung in ladders[risk] for name in rung}
         assert not [name for name in on_ladder if "sonnet" in name], risk
-        assert "claude-opus-5-5" in on_ladder, risk
+        assert CURRENT_OPUS in on_ladder, risk
         # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
         assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
         assert "grok-4.7-native" in on_ladder, risk
@@ -1036,12 +1040,12 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
         routes = catalog["roles"][f"code_review_{risk}"]["routes"]
         assert not [route for route in routes if route.endswith("/cursor_fallback")]
         assert "xai_reviewer/native" in routes
-    assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native", "agy"]
+    assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native"]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
-    opus = catalog["models"]["claude-opus-5-5"]
+    opus = catalog["models"][CURRENT_OPUS]
     assert (opus["routing_wire_ids"], opus["transports"]) == (
-        {"native_claude": "claude-opus-5-5", "agy": "claude-opus-5-5-high"},
-        ["native_claude", "agy"],
+        {"native_claude": CURRENT_OPUS},
+        ["native_claude"],
     )
     # No Cursor substitution row exists, so no Claude model substitutes onto Cursor (GROK-CANCEL-1110).
     assert "cursor" not in catalog["budget_substitution_models"]
@@ -1054,7 +1058,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "de901080c9145a204f38698571242a55e29c205fd7cc4a674d24679e382e73bd",
+    "v2-baseline.json.gz": "656effbda07157bd4900d2e7156ee3d21f7d9f4b8221de2cdfdbdcb32eb47c26",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
