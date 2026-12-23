@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -133,23 +134,26 @@ def test_a_packaged_catalog_with_a_roleless_ukrainian_route_is_refused(tmp_path:
     catalog["models"]["claude-opus-5-6"]["roles"].remove("ukrainian_review")
     path = tmp_path / "model_catalog.yaml"
     path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    overrides = _make_override_dir(tmp_path)
+    _write_override(overrides, "model_catalog.yaml", yaml.safe_dump({"models": {"claude-opus-5-6": {"roles": catalog["models"]["claude-opus-5-6"]["roles"]}}}))
+    with pytest.raises(ConfigOverrideError, match="not an eligible Ukrainian review route"):
+        load_config("model_catalog.yaml", base_path=path, override_dir=overrides)
     with patch("sys.argv", ["lint_model_catalog", "--catalog", str(path), "--as-of", str(catalog["reviewed_on"])]):
         assert lint_model_catalog.main() == 1
     assert "not an eligible Ukrainian review route" in json.loads(capsys.readouterr().out)["error"]
 
 
-def test_an_override_that_asks_for_a_roleless_ukrainian_route_is_refused(tmp_path: Path) -> None:
-    """Defect class: an override that lists Ukrainian review for a model without the role loses it silently."""
-    path = _write_override(_make_override_dir(tmp_path), "model_catalog.yaml", """
-models:
-  claude-opus-5-6:
-    roles: [orchestration, architecture, agentic_coding, standard_review, critical_review, security_review]
-seats:
-  anthropic_authority:
-    routes:
-      native:
-        review_profiles: [code, infra, ukrainian]
-""")
+@pytest.mark.parametrize("fault", [
+    {"seats": {"anthropic_authority": {"routes": {"native": {"review_profiles": ["code", "infra", "ukrainian"]}}}}},
+    {"seats": {"anthropic_authority": {"routes": {"native": {"route": "codex"}}}}},
+    {"models": {"claude-opus-5-6": {"family": "openai"}}},
+], ids=["asks-for-the-route", "wrong-endpoint", "wrong-family"])
+def test_the_old_roles_exception_hides_no_other_fault_of_the_override(tmp_path: Path, fault: dict[str, Any]) -> None:
+    """Defect class: an override that lacks the role gets a second mistake accepted, because the check that finds it is gone."""
+    fault.setdefault("models", {}).setdefault("claude-opus-5-6", {})["roles"] = [
+        "orchestration", "architecture", "agentic_coding", "standard_review", "critical_review", "security_review",
+    ]
+    path = _write_override(_make_override_dir(tmp_path), "model_catalog.yaml", yaml.safe_dump(fault))
     with pytest.raises(ConfigOverrideError, match="not an eligible Ukrainian review route"):
         load_config("model_catalog.yaml", override_dir=path.parent)
 

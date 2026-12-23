@@ -772,28 +772,38 @@ def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
         )
 
 
-def narrow_overridden_ukrainian_seats(catalog: dict[str, Any], sources: dict[str, str], override: str) -> None:
-    """Take ``ukrainian`` off a packaged seat route whose model lost ``ukrainian_review`` to a host override, in place.
+def narrow_overridden_ukrainian_seats(
+    catalog: dict[str, Any], packaged: dict[str, Any], sources: dict[str, str], override: str,
+) -> None:
+    """Take ``ukrainian`` off a seat route whose model lost ``ukrainian_review`` to a host override, in place.
 
     The override replaces the whole ``roles`` list. One written before the seat moved to its model lacks the role,
-    and that may cost the host this one review route, not every dispatch (#3160). ``sources`` names the origin of
-    each merged value, so a packaged mismatch, or an override that asks for the route itself, is still refused.
+    and that may cost the host this one review route, not every dispatch (#3160). Only that is excused: the catalog
+    must pass validation with the role put back, so any other fault in the override is still refused.
     """
-    seats, models = catalog.get("seats"), catalog.get("models")
-    if not isinstance(seats, dict) or not isinstance(models, dict):
+    models, shipped, seats = catalog.get("models"), packaged.get("models"), catalog.get("seats")
+    if not isinstance(models, dict) or not isinstance(shipped, dict) or not isinstance(seats, dict):
+        return
+    restored: dict[str, Any] = {}
+    for model_id, model in models.items():
+        held = shipped[model_id].get("roles", ()) if model_id in shipped else ()
+        roles = model.get("roles") if isinstance(model, dict) else None
+        if "ukrainian_review" in held and isinstance(roles, list) and "ukrainian_review" not in roles:
+            restored[model_id] = {**model, "roles": [*roles, "ukrainian_review"]}
+    if not restored:
+        return
+    try:
+        validate_catalog({**catalog, "models": {**models, **restored}})
+    except ModelCatalogError:
         return
     for seat_name, seat in seats.items():
-        model_id = seat.get("model_id") if isinstance(seat, dict) else None
-        model = models.get(model_id) if isinstance(model_id, str) else None
-        if not isinstance(model, dict) or sources.get(f"models.{model_id}.roles") != override:
+        model_id = seat["model_id"]
+        if model_id not in restored:
             continue
-        roles, routes = model.get("roles"), seat.get("routes")
-        if not isinstance(roles, list) or "ukrainian_review" in roles or not isinstance(routes, dict):
-            continue
-        for route_name, route in routes.items():
+        for route_name, route in seat["routes"].items():
             field = f"seats.{seat_name}.routes.{route_name}.review_profiles"
-            profiles = route.get("review_profiles") if isinstance(route, dict) else None
-            if not isinstance(profiles, list) or "ukrainian" not in profiles or sources.get(field) == override:
+            profiles = route.get("review_profiles", [])
+            if "ukrainian" not in profiles or sources[field] == override:
                 continue
             route["review_profiles"] = [profile for profile in profiles if profile != "ukrainian"]
             sources[field] = override

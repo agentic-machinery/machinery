@@ -671,7 +671,7 @@ def _resolve(
                     if safe_name == "model_catalog.yaml":
                         from lu_machinery.review.model_catalog import narrow_overridden_ukrainian_seats
 
-                        narrow_overridden_ukrainian_seats(merged_data, sources, override_source)
+                        narrow_overridden_ukrainian_seats(merged_data, base_data, sources, override_source)
             else:
                 merge_mode = "replace"
                 merged_data = override_data
