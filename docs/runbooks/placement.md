@@ -149,8 +149,10 @@ create the repository's `.venv`.
 
 A placed run that ends with `hands_serve: exec_failed: ValueError` names the check that refused it:
 `code=` is the check's own code, and `check=` is the function when it has none. For example,
-`code=UKRAINIAN_REVIEW_SEAT_REFUSED` means that the peer's `model_catalog.yaml` override lists the
-model's `roles` without `ukrainian_review`. An override replaces that whole list, so add the role there.
+`code=UKRAINIAN_REVIEW_SEAT_REFUSED` means that the peer has no review route for that model with the
+`ukrainian` profile. Look in the peer's `model_catalog.yaml` override: a list there replaces the whole
+packaged list, so an older one can lack `ukrainian_review` in the model's `roles` or `ukrainian` in the
+route's `review_profiles`.
 
 The machinery test environment needs the uv version that `pyproject.toml` requires. The
 launcher tries the user's and the system's uv, then any uv on the unit's `PATH` whose file and
