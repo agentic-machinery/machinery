@@ -116,6 +116,7 @@ def test_card_dependencies_accepts_none_plain_prose_and_refuses_issue_refs_in_no
         "None; standalone change.",
         "None (new file only).",
         "None — no blockers.",
+        "None - no blockers.",
     ):
         card = _card(tmp_path, accepted)
         assert checks.card_dependencies(f"## Dependencies\n- {accepted}\n") == []
@@ -137,6 +138,11 @@ def test_card_dependencies_accepts_none_plain_prose_and_refuses_issue_refs_in_no
         "None. Waits for issue number 575.",
         "None. Waits for www.example.com/tracker.",
         "None of the upstream blockers are closed.",
+        "None except the parser work.",
+        "None until the parser work lands.",
+        "None, except the parser work.",
+        "None: the parser work is still open.",
+        "None needed for this change.",
     ):
         card = _card(tmp_path, refused)
         assert checks.card_dependencies(f"## Dependencies\n- {refused}\n") == [refused]

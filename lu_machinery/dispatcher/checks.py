@@ -823,13 +823,14 @@ def check_branch_author_families(
 _ISSUE_REF = re.compile(r"(?:([A-Za-z0-9][\w.-]*/[\w.-]+))?#([1-9][0-9]*)", re.ASCII)
 _SLUG = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+", re.ASCII)
 _DEPENDENCIES = re.compile(r"^##[ \t]+Dependencies[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)", re.MULTILINE | re.DOTALL)
-_NONE_DEPENDENCY = re.compile(r"^none(?:\s*$|[.,;:\u2014\u2013]|\s*(?:\(|[\u2014\u2013])|\s+-)", re.I)
+# ``None`` as a finished statement. Words right after it, or after a comma, can limit it: "None except ...".
+_NONE_DEPENDENCY = re.compile(r"^none(?:\s*$|[.;]|\s*[(\u2014\u2013]|\s+-)", re.I)
 # Anything in ``None`` prose that could be a link or a numbered reference.
 _DEPENDENCY_REFERENCE = re.compile(r"[\d\[\]<>]|://|\bwww\.", re.I)
 
 
 def _is_none_dependency(line: str) -> bool:
-    """True for ``None`` alone or followed by plain prose without a digit, bracket, tag or URL."""
+    """True for ``None`` alone, or finished by punctuation and followed by prose without a digit, bracket, tag or URL."""
     return bool(_NONE_DEPENDENCY.match(line)) and not _DEPENDENCY_REFERENCE.search(line)
 
 
@@ -863,9 +864,9 @@ def check_task_card(card: str, allowed: list[str], repo: str | None) -> dict:
 
     ``card`` is ``#N`` or ``owner/repo#N`` (the issue body is the card) or a card file. Each entry of its
     ``## Dependencies`` section must be ``#N`` (in the card's repository) or ``owner/repo#N`` alone on its line,
-    or ``none``, alone or followed by plain prose without a digit, bracket, tag or URL. An entry that is open,
-    unreadable or not such a reference refuses unless ``allowed`` (``--allow-open-dependency``) names it.
-    Returns the ``task_card`` record field.
+    or ``none``, alone or as a finished statement ("None. ...") before prose without a digit, bracket, tag or URL.
+    An entry that is open, unreadable or not such a reference refuses unless ``allowed``
+    (``--allow-open-dependency``) names it. Returns the ``task_card`` record field.
     """
     match = _ISSUE_REF.fullmatch(card.strip())
     try:
