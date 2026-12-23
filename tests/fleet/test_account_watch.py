@@ -1173,7 +1173,10 @@ def test_invalid_track_shares_are_refused_by_both_config_readers(shares):
     assert error.value.field == "account_watch.track_shares"
 
 
-@pytest.mark.parametrize("service", [[], {"floor": "1/0", "passes": {}}])
+@pytest.mark.parametrize("service", [
+    [], {"floor": "1/0", "passes": {}, "eligible": []},
+    {"floor": "0", "passes": {}, "eligible": ["history"]},
+])
 def test_invalid_track_service_pauses_before_launch(tmp_path, service):
     """Malformed persisted counters must not become an alternative schedule."""
     now = dt.datetime.now(dt.UTC)
@@ -1215,9 +1218,11 @@ def test_track_shares_preserve_fifo_without_debt_for_an_unavailable_track(tmp_pa
         report = _cycle(tmp_path, pools, _capture_dispatch([], now=at), at,
                         shares={"history": 1 if late_biography else 2, "biography": 1})
         results.append([row["item_id"] for row in report["dispatches"]])
-    expected = [["h1", "h2"], ["h3", "h4"], ["b1", "h5"], ["b2", "h6"]] if late_biography else [
-        ["h1", "b1"], ["h2", "h3"], ["b2", "h4"],
-    ]
+    expected = {
+        "active": [["h1", "b1"], ["h2", "h3"], ["b2", "h4"]],
+        "absent": [["h1", "h2"], ["h3", "h4"], ["h5", "b1"], ["h6", "b2"]],
+        "blocked": [["h1", "h2"], ["h3", "h4"], ["b1", "h5"], ["b2", "h6"]],
+    }[biography]
     assert results == expected
 
 
@@ -1267,6 +1272,44 @@ def test_track_shares_hold_when_provider_confirmation_arrives_after_dispatch(tmp
         assert abs(history - (len(starts) - history)) <= 1
     else:
         assert history == expected
+
+
+def test_stuck_launch_does_not_give_a_returning_track_catchup_starts(tmp_path):
+    """An unresolved launch keeps its hold while another track returns at current service."""
+    now = dt.datetime.now(dt.UTC)
+    state = tmp_path / "state"
+    writer = _writer(tmp_path)
+    shares = {"history": 1, "biography": 1}
+
+    def enqueue(track, count):
+        for number in range(count):
+            name = f"{track}-{number}"
+            aw.enqueue_item(state, {**writer, "item_id": name, "track": track, "owned_paths": [f"docs/{name}"]})
+
+    enqueue("history", 20)
+    first = []
+
+    def hold_first(cmd):
+        if not first:
+            first.append(cmd)
+            return 124, ""
+        return _record(cmd, now)
+
+    starting_pools = {pool: _pool_row(now, hours_left=48, used_pct=30) for pool in ("codex:a", "codex:b")}
+    starting_pools["codex:a"]["pace_deficit_pct_per_hour"] = 1.0
+    _cycle(tmp_path, starting_pools, hold_first, now, shares=shares)
+    picks = []
+    for cycle in range(1, 14):
+        if cycle == 8:
+            enqueue("biography", 10)
+        at = now + dt.timedelta(hours=cycle)
+        pools = {p: _pool_row(at, hours_left=48, used_pct=30) for p in ("codex:a", "codex:b")}
+        result = _cycle(tmp_path, pools, _capture_dispatch([], now=at), at, shares=shares)
+        if cycle >= 8:
+            picks.extend(row["item_id"].split("-")[0] for row in result["dispatches"])
+
+    assert _state(tmp_path)["dispatches"]["codex:a"]["status"] == "timeout_uncertain"
+    assert len(picks) == 6 and picks.count("biography") == 3
 
 
 @pytest.mark.parametrize("other", ["site/src/components/button", "site/src/components", "site/src",

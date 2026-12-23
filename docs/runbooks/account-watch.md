@@ -75,10 +75,10 @@ Set positive integer weights in `account_watch.track_shares` in `pool_pace.yaml`
 history and biography equal shares. Unlisted tracks and older read-only entries get weight 1.
 Each confirmed start advances its track by the reciprocal of its weight. The next eligible track
 with the lowest share-adjusted service goes first. Ties and jobs within a track follow the coordinator's
-list order. A track that becomes eligible joins at the current service floor, so idle time creates
-no catch-up demand. An absent or empty `track_shares` mapping preserves list order across tracks.
-Pending launches reserve share during selection. The watch charges each confirmed launch once. A
-selection can move the service floor once confirmed if it was made without pending share reservations.
+list order. A track that becomes eligible joins at the least confirmed service of the tracks that
+remain eligible, so idle time creates no catch-up demand. An absent or empty `track_shares` mapping
+preserves list order across tracks. Pending launches reserve share during selection. The watch
+charges the track once the launch is confirmed.
 
 ## Limits
 

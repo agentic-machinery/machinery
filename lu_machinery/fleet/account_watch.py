@@ -687,37 +687,44 @@ def _launch_result(attempt: dict, reply: tuple[int, str] | None, queue: list[dic
 
 
 def _validate_track_service(state: dict) -> None:
-    service = state.get("track_service", {"floor": "0", "passes": {}})
-    if not isinstance(service, dict) or service.keys() != {"floor", "passes"} or not isinstance(service["passes"], dict):
+    service = state.get("track_service", {"floor": "0", "passes": {}, "eligible": []})
+    if (not isinstance(service, dict) or service.keys() != {"floor", "passes", "eligible"}
+            or not isinstance(service["passes"], dict) or not isinstance(service["eligible"], list)
+            or any(not isinstance(track, str) or track not in service["passes"] or (track and track not in WORKLIST_TRACKS)
+                   for track in service["eligible"])):
         raise AccountWatchError("invalid_track_service")
     try:
         values = [service["floor"], *service["passes"].values()]
         for attempt in state.get("dispatches", {}).values():
-            if "share_debit" in attempt:
-                debit = attempt["share_debit"]
+            if "share_stride" in attempt:
+                stride = attempt["share_stride"]
                 track = attempt.get("track")
                 if (not isinstance(track, str) or (track and track not in WORKLIST_TRACKS)
-                        or not isinstance(debit, list) or len(debit) != 3):
-                    raise ValueError("invalid share debit")
-                if not isinstance(debit[1], str) or Fraction(debit[1]) <= 0:
-                    raise ValueError("invalid share advance")
-                values.extend(debit[:2])
-                if debit[2] is not None:
-                    values.append(debit[2])
+                        or not isinstance(stride, str) or Fraction(stride) <= 0):
+                    raise ValueError("invalid share stride")
         if any(not isinstance(value, str) or Fraction(value) < 0 for value in values):
             raise ValueError("invalid service counter")
     except (ValueError, ZeroDivisionError) as exc:
         raise AccountWatchError("invalid_track_service") from exc
 
 
-def _track_pass(state: dict, track: str) -> Fraction:
-    service = state.get("track_service", {})
-    return max(Fraction(service.get("floor", "0")), Fraction(service.get("passes", {}).get(track, "0")))
+def _update_eligible_tracks(state: dict, tracks: set[str]) -> None:
+    service = state.setdefault("track_service", {"floor": "0", "passes": {}, "eligible": []})
+    previous = set(service["eligible"])
+    passes = service["passes"]
+    floor = Fraction(service["floor"])
+    # A track joining the competition starts alongside confirmed service from
+    # the tracks already eligible. Unresolved launches affect selection only.
+    continuing = (previous & tracks) or previous
+    floor = max(floor, min((Fraction(passes[track]) for track in continuing), default=floor))
+    for track in tracks - previous:
+        passes[track] = str(max(floor, Fraction(passes.get(track, "0"))))
+    service.update(floor=str(floor), eligible=sorted(tracks))
 
 
-def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> Iterator[tuple[dict, list[str | None]]]:
+def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> Iterator[dict]:
     if not shares:
-        yield from ((row, []) for row in queue.copy())
+        yield from queue.copy()
         return
     tracks: dict[str, deque[tuple[int, dict]]] = {}
     for position, row in enumerate(queue):
@@ -725,35 +732,24 @@ def _work_order(queue: list[dict], state: dict, shares: Mapping[str, int]) -> It
         key = track if isinstance(track, str) and track in WORKLIST_TRACKS else ""
         tracks.setdefault(key, deque()).append((position, row))
     while tracks:
-        # A detached launch may not have a provider receipt yet. Reserve its
-        # service for selection without persisting a charge before confirmation.
-        service = state.get("track_service", {"floor": "0", "passes": {}})
-        projected = {"track_service": copy.deepcopy(service)}
-        pending = [attempt for attempt in state.get("dispatches", {}).values()
-                   if attempt["status"] != "dispatched" and "share_debit" in attempt]
-        for attempt in pending:
-            _charge_track(projected, attempt, confirmed=False)
-        # A track returning to eligibility starts at the current floor. Its
-        # former position never gives it credit for time spent out of rotation.
-        selected = min(tracks, key=lambda track: (_track_pass(projected, track), tracks[track][0][0]))
+        service = state["track_service"]
+        projected = {track: Fraction(service["passes"].get(track, service["floor"])) for track in tracks}
+        for attempt in state.get("dispatches", {}).values():
+            if attempt["status"] != "dispatched" and "share_stride" in attempt and attempt["track"] in projected:
+                projected[attempt["track"]] += Fraction(attempt["share_stride"])
+        selected = min(tracks, key=lambda track: (projected[track], tracks[track][0][0]))
         _, row = tracks[selected].popleft()
         if not tracks[selected]:
             del tracks[selected]
-        # A choice affected by tentative reservations cannot set the global
-        # floor. A refusal must be able to remove every effect of that reservation.
-        anchor = None if pending else str(_track_pass(state, selected))
-        yield row, [service["floor"], str(Fraction(1, shares.get(selected, 1))), anchor]
+        yield row
 
 
-def _charge_track(state: dict, attempt: dict, *, confirmed: bool = True) -> None:
-    if "share_debit" in attempt:
+def _charge_track(state: dict, attempt: dict) -> None:
+    if "share_stride" in attempt:
         track = attempt["track"]
-        floor, advance, anchor = attempt["share_debit"]
-        service = state.setdefault("track_service", {"floor": "0", "passes": {}})
-        previous = max(Fraction(floor), Fraction(service["passes"].get(track, "0")))
-        service["passes"][track] = str(previous + Fraction(advance))
-        if confirmed and anchor is not None:
-            service["floor"] = str(max(Fraction(anchor), Fraction(service["floor"])))
+        service = state["track_service"]
+        previous = Fraction(service["passes"].get(track, service["floor"]))
+        service["passes"][track] = str(previous + Fraction(attempt["share_stride"]))
 
 
 def _settle(state_dir: Path, state: dict, pool: str, queue: list[dict], reply: tuple[int, str] | None = None) -> str:
@@ -978,32 +974,56 @@ def tick(
             return pool_pace.rank_key(fc["final_day"], _number(pools_map[pool].get("pace_deficit_pct_per_hour")) or 0.0,
                                       _moment(fc["window_resets_at"]), fc["remaining_pct"])
 
-        starts = 0
-        for raw, share_debit in _work_order(queue, state, shares):
-            if starts >= 2 or not eligible or time.monotonic() - began > TICK_BUDGET_S - DISPATCH_TIMEOUT_S:
-                break
+        def candidate(raw: dict) -> tuple[dict, list[str]] | None:
             try:
                 item = validate_queue_item(raw, legacy=True)
             except AccountWatchError:
-                continue
+                return None
             paths, _ = scope.with_generated_outputs(item.get("owned_paths", ()), item["repo"])
-            if item["item_id"] in refused or _conflicts(item, paths, holds):
+            return None if _conflicts(item, paths, holds) else (item, paths)
+
+        def pool_fits(item: dict, pool: str, at: dt.datetime) -> bool:
+            if not pool_matches_item(pool, item):
+                return False
+            reset = _moment(report["pools"][pool]["window_resets_at"])
+            expiry = _moment(item["expires_at"])
+            if reset is None or expiry is None:
+                return False
+            duration = item["max_duration_s"]
+            left = (reset - at).total_seconds()
+            return (expiry > at and duration < min(eligible[pool], left - STOP_MINUTES * 60)
+                    and (left > FINAL_WINDOW_HOURS * 3600 or duration <= FINAL_MAX_DURATION_S))
+
+        ready_queue = queue
+        if shares:
+            tracks: set[str] = set()
+            ready_queue = []
+            if eligible:
+                for raw in queue:
+                    entry = candidate(raw)
+                    if entry is not None and any(pool_fits(entry[0], pool, now) for pool in eligible):
+                        tracks.add(entry[0].get("track", ""))
+                        ready_queue.append(raw)
+            _update_eligible_tracks(state, tracks)
+
+        starts = 0
+        for raw in _work_order(ready_queue, state, shares):
+            if starts >= 2 or not eligible or time.monotonic() - began > TICK_BUDGET_S - DISPATCH_TIMEOUT_S:
+                break
+            entry = candidate(raw)
+            if entry is None:
+                continue
+            item, paths = entry
+            if item["item_id"] in refused:
                 continue
             for pool in sorted(eligible, key=rank):
-                if not pool_matches_item(pool, item):
-                    continue
-                fc = report["pools"][pool]
                 elapsed = time.monotonic() - began
                 at = now + dt.timedelta(seconds=elapsed)
-                reset, expiry = _moment(fc["window_resets_at"]), _moment(item["expires_at"])
-                if reset is None or expiry is None:
-                    continue
-                duration = item["max_duration_s"]
-                left = (reset - at).total_seconds()
                 if (elapsed > TICK_BUDGET_S - DISPATCH_TIMEOUT_S or _snapshot_stale(budget, at)
-                        or expiry <= at or duration >= min(eligible[pool], left - STOP_MINUTES * 60)
-                        or (left <= FINAL_WINDOW_HOURS * 3600 and duration > FINAL_MAX_DURATION_S)):
+                        or not pool_fits(item, pool, at)):
                     continue
+                fc = report["pools"][pool]
+                duration = item["max_duration_s"]
                 task_id = f"aw-{uuid.uuid4().hex}"
                 cmd = _build_dispatch_command(pool, item, task_id, py)
                 reset_key = state["windows"][pool]
@@ -1011,8 +1031,9 @@ def tick(
                                repo=item["repo"], owned_paths=paths, issue_ref=item["issue_ref"],
                                owner_coordinator=item["owner_coordinator"], window_resets_at=reset_key,
                                status="launching", dispatched_at=_utc(at), max_duration_s=duration)
-                if share_debit:
-                    attempt.update(track=item.get("track", ""), share_debit=share_debit)
+                if shares:
+                    track = item.get("track", "")
+                    attempt.update(track=track, share_stride=str(Fraction(1, shares.get(track, 1))))
                 if dry_run:
                     _charge_track(state, attempt)
                     fc.update(action="would_dispatch", reason=item["item_id"])
