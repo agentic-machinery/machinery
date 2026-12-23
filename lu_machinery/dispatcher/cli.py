@@ -2493,7 +2493,10 @@ def main(
             pin_accounts_override(os.environ)
             # A relayed or in-process caller gets the refusal at once and retries by its own rules.
             submission = queue.submission(words) if refusal_out is None and initialize_process else None
-            return _dispatch(args) if submission is None else _dispatch(args, submission)
+            if submission is None:
+                return _dispatch(args)
+            with submission.trying():
+                return _dispatch(args, submission)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))
             return 0

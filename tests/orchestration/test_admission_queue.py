@@ -611,7 +611,7 @@ def test_a_start_is_tried_when_its_last_try_no_longer_tells_where_it_can_run(wai
 
 
 def test_a_malformed_limits_file_does_not_end_a_wait(waiting, tmp_path, monkeypatch):
-    """Defect class: one typo in the limits file, before or during a try, ends every waiting start as failed."""
+    """Defect class: one typo in the limits file ends every waiting start as failed, or hides a start's final answer."""
     override = tmp_path / "config" / "admission_limits.json"
     override.parent.mkdir(mode=0o700)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override.parent))
@@ -622,19 +622,18 @@ def test_a_malformed_limits_file_does_not_end_a_wait(waiting, tmp_path, monkeypa
 
     def sleep(_seconds):
         looked.append(len(tries))
-        if len(looked) in (3, 5):
+        if len(looked) == 3:
             override.unlink()
 
     def attempt(*_args):
         tries.append(True)
-        if len(tries) == 1:
-            override.write_text("{")
+        override.write_text("{")  # too late to be why this try failed
         return subprocess.CompletedProcess([], 2, b"", b"its own answer")
 
     monkeypatch.setattr(queue.time, "sleep", sleep)
     monkeypatch.setattr(queue, "_attempt", attempt)
     _wait_on(monkeypatch, waiting, 0, job)
-    assert looked == [0, 0, 0, 1, 1] and len(tries) == 2
+    assert looked == [0, 0, 0] and len(tries) == 1
     assert "its own answer" in store.read("job")["error"]
 
 

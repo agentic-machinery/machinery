@@ -333,12 +333,19 @@ def _host_full(exc: BaseException) -> bool:
     return bool(_HOST_LIMITS.intersection(limits)) and not _HARD_LIMITS.intersection(limits)
 
 
+def _bad_settings(exc: BaseException | None) -> bool:
+    """Whether a malformed configuration file ended a try. That stops every start and tells nothing about this one."""
+    while exc is not None and not isinstance(exc, config_layer.ConfigLayerError):
+        exc = exc.__cause__
+    return exc is not None
+
+
 def enabled() -> bool:
     return bool(config_layer.load_config("admission_limits.json").data["admission"]["queue_starts"])
 
 
 def _setting() -> bool | None:
-    """``enabled``, or None while the limits file is malformed: that stops every start and tells nothing about one."""
+    """``enabled``, or None while the limits file is malformed."""
     try:
         return enabled()
     except (OSError, ValueError):
@@ -374,6 +381,16 @@ class Submission:
     @property
     def run_nonce(self) -> str | None:
         return None if self.ticket is None else self.ticket["run_nonce"]
+
+    @contextlib.contextmanager
+    def trying(self) -> Iterator[None]:
+        """Around the whole dispatch: a waiting process's try that malformed settings ended goes on waiting."""
+        try:
+            yield
+        except (OSError, ValueError) as exc:
+            if self.ticket is not None and _bad_settings(exc):
+                raise Queued(self.ticket, again=True) from None
+            raise
 
     def bind(self, args: argparse.Namespace, agent: str, repo: str, task_id: str, brief: bytes) -> None:
         """Name the job by what it resolves to. A repeat of a queued one joins it; one id cannot name two jobs."""
@@ -521,8 +538,9 @@ class Submission:
             known = seen | (known & {_PACING} if self.decides else known)
         waits_for = sorted(known)
         # With another limit beside the host's, freed capacity would not start it, so it must not hold others back.
-        # A release pause or a busy admission lock ends a try before it learns anything.
-        learned_nothing = reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
+        # A release pause, a busy admission lock or malformed settings end a try before it learns anything.
+        learned_nothing = (reason in (store.RefusalReason.RELEASE_PAUSED, store.RefusalReason.ADMISSION_LOCK)
+                           or _bad_settings(exc))
         holds_back = (full or learned_nothing) and _FREED_BY_JOBS.issuperset(waits_for)
         if self.ticket is None:
             try:
@@ -613,8 +631,6 @@ def main(argv: Sequence[str]) -> int:
                 and _ahead(ticket, [ticket["server"]])):
             continue
         tried = _attempt(payload, brief, f"{name}:{run_nonce}")
-        if tried.returncode and _setting() is None and _own_record(ticket) is None:
-            continue  # the file broke during the try, which would fail whatever the job
         if tried.returncode != os.EX_TEMPFAIL:
             error = (tried.stderr.decode(errors="replace").strip().splitlines() or [error])[-1]
             break

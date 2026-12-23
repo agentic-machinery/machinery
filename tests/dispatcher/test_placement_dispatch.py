@@ -23,6 +23,7 @@ import pytest
 from lu_machinery import host_context
 from lu_machinery.agent_runtime import codex_accounts
 from lu_machinery.common.task_scratch import TaskScratchError
+from lu_machinery.config_layer.loader import CONFIG_DIR_ENV, clear_runtime_cache
 from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, queue, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
@@ -30,7 +31,7 @@ from lu_machinery.ops import verify_run
 from lu_machinery.orchestration import dispatch_admission, dispatch_isolation
 from lu_machinery.review import review_lineage
 from lu_machinery.telemetry import reader
-from tests.dispatcher.conftest import CURRENT_SOL, run_git
+from tests.dispatcher.conftest import CURRENT_SOL, run_git, write_non_spend_down_codex_a_config
 from tests.dispatcher.test_agy_accounts import account_b as account_b
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import build_host_layout
@@ -598,6 +599,31 @@ def test_a_waiting_start_claims_the_peer_again_once_its_commit_moved(world, loca
     run_git(world.repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-m", "Moved")
     run_git(local_origin, "fetch", "-q", str(world.repo), "+main:main")
     assert servers_after_a_try() == ["main", PEER]
+
+
+@pytest.mark.parametrize("reader", ["queue", "admission"])
+def test_a_try_that_a_malformed_limits_file_ended_goes_on_waiting(world, local_origin, tmp_path, monkeypatch, reader):
+    """Defect class: a file broken during a try and mended before anyone looks again ends the waiting start as failed."""
+    config = write_non_spend_down_codex_a_config(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
+                        lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), None))
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=0, cpu_count=1, proc_available=True))
+    flags = ("--server", "main", "--mode", "workspace-write", "--worktree", "--base", "origin/main")
+    code, output = world.dispatch(*flags, task="waits", initialize_process=True)
+    assert code == 0 and "queued at position 1" in output.err, output.err
+    [ticket] = queue.tickets()
+    (config / "admission_limits.json").write_text("{")
+    clear_runtime_cache("admission_limits.json")  # each try is a new process, which has no last good value
+    if reader == "admission":  # the file breaks after the queue read its own setting
+        monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setenv(queue.TICKET_ENV, f"{ticket['file']}:{ticket['run_nonce']}")
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"Review this public checkout.")))
+    code, output = world.dispatch(*flags, task="waits", initialize_process=True)
+    assert code == os.EX_TEMPFAIL, output.err
+    [still] = queue.tickets()
+    assert still["holds_back"] and still["waits_for"] == ticket["waits_for"] and store.read("waits", missing_ok=True) is None
 
 
 @pytest.mark.parametrize("case", ["branch", "pr", "fifo", "write-inputs", "symlink", "not-directory", "link", "hardlink", "unreadable",

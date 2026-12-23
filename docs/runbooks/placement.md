@@ -242,9 +242,9 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   queued: cancel that one first. `--no-queue` keeps the order; `--force-admission` passes it.
 
 One small process per queued start holds the command, brief and environment in memory. The ticket in `admission-queue/`
-under the task store holds neither the brief nor any environment value. The process tries again every
-`min_meter_launch_interval_s` seconds, or `max_sample_age_s` of memory pressure if that is longer
-(`admission_limits.json`). A start pinned to one server is tried only while it is first in line there.
+under the task store holds neither the brief nor any environment value. The process pauses
+between tries for the larger of the packaged `min_meter_launch_interval_s` and `memory_psi.max_sample_age_s`; an override
+does not change that pause. A start pinned to one server is tried only while it is first in line there.
 
 While `admission_limits.json` is malformed, nothing starts and nothing is lost: waiting starts go on once it is mended.
 
