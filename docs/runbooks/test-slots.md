@@ -6,7 +6,10 @@ The pre-push gate takes none: it runs no tests (#11276). A run that cannot get s
 waits in a first-come-first-served queue and prints its position. It never starts and piles up.
 
 Code: `lu_machinery/common/test_slots.py`. Status: `.venv/bin/python -m lu_machinery.common.test_slots status` or
-`GET /api/ops/v1/test-slots`.
+`GET /api/ops/v1/test-slots`. The route also reports `pool_size`, `slots_in_use` and `queue_depth` of each
+placement server under `placement_servers`. A `null` value means the counts are unavailable for that server.
+`status: incomplete` means a configured server has a name the Monitor may not publish, and `status: unknown`
+means the configuration could not be read. Peer reads share a five-second budget and are cached for 30 seconds.
 
 ## How a run takes slots
 

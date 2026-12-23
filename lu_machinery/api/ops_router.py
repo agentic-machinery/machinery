@@ -9,13 +9,17 @@ import math
 import re
 import time
 import urllib.parse
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
 from lu_machinery.common import json_depth, test_slots
+from lu_machinery.config_layer import load_config_data
+from lu_machinery.dispatcher import placement
 from lu_machinery.hygiene import disk_census
 from lu_machinery.ops import tool_readiness
 
@@ -31,14 +35,45 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ops"])
 
 
+_SERVER_SLOTS: Mapping[str, Any] = load_config_data("monitor_schedule.yaml")["server_test_slots"]
+SERVER_SLOTS_INTERVAL_S = float(_SERVER_SLOTS["interval_s"])
+SERVER_SLOTS_TIMEOUT_S = float(_SERVER_SLOTS["timeout_s"])
+
+
+def _server_slots() -> dict[str, object]:
+    """Test-slot counts of each placement server, or None for one that does not answer with them.
+
+    A server whose configured name may not be published is not named: the status is then ``incomplete``.
+    """
+    counts: dict[str, object] = {}
+    try:
+        config = placement.PlacementConfiguration.load()
+    except placement.PlacementError:
+        return {"status": "unknown", "servers": counts}
+    names = [name for name in sorted(config.servers) if opaque_host_id(name)]
+    deadline = time.monotonic() + SERVER_SLOTS_TIMEOUT_S
+    for index, name in enumerate(names):
+        counts[name] = None
+        # A slow peer cannot consume the next peer's share of the request budget.
+        timeout = (deadline - time.monotonic()) / (len(names) - index)
+        if timeout <= 0:
+            continue
+        try:
+            counts[name] = config.hands(name).test_slots(timeout=timeout)
+        except (placement.PlacementError, placement.HandsUnreachable, placement.HandsReplyLost, placement.HandsRefused):
+            continue
+    return {"status": "ok" if len(names) == len(config.servers) else "incomplete", "servers": counts}
+
+
 @router.get("/v1/test-slots")
-def test_slots_status(_ctx: MonitorContext = Depends(get_ctx)) -> dict:
+def test_slots_status(ctx: MonitorContext = Depends(get_ctx)) -> dict:
     """Host test-slot pool (#10662): holders by task, the FIFO queue and wait times; never a path.
 
     A plain ``def``: the status read touches files, so FastAPI runs it off the event loop.
     ``observed_at`` and ``age_s`` describe the source observation. A failed read
     leaves both unknown instead of presenting the request time as freshness;
-    ``requested_at`` records the request separately.
+    ``requested_at`` records the request separately. ``placement_servers`` has the slot counts of
+    each other server, cached for ``SERVER_SLOTS_INTERVAL_S``; the rest of the payload is this host's.
     """
     requested_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     payload = test_slots.status()
@@ -49,6 +84,8 @@ def test_slots_status(_ctx: MonitorContext = Depends(get_ctx)) -> dict:
     else:
         payload["observed_at"] = None
         payload["age_s"] = None
+    payload["placement_servers"] = cache_get_or_compute(
+        ctx_scoped_ttl_key(ctx, "ops", "server-test-slots"), SERVER_SLOTS_INTERVAL_S, _server_slots)
     return payload
 
 

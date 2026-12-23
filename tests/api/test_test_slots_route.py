@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from lu_machinery.api import ops_router
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.ops_router import router
 from lu_machinery.common import test_slots
+from lu_machinery.dispatcher import placement
 
 ROUTE = "/api/ops/v1/test-slots"
 
@@ -23,6 +26,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv(test_slots.DIR_ENV, str(tmp_path / "pool"))
     monkeypatch.setenv(test_slots.COUNT_ENV, "3")
     monkeypatch.delenv(test_slots.HOLDER_ENV, raising=False)
+    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(servers={}))
     app = FastAPI()
     app.state.ctx = fixture_context(tmp_path)
     app.include_router(router, prefix="/api/ops")
@@ -220,3 +224,47 @@ def test_alert_copy_and_owner_role_reuse_token_data_stale_text() -> None:
     assert ops_router.alert_owner_role("SecretAgeUnknown") == "Operator"
     assert ops_router.alert_copy("NotARealAlert") is None
     assert ops_router.alert_owner_role("UnrecognizedAlert") is None
+
+
+@pytest.mark.parametrize(("unpublishable", "status"), [(None, "ok"), ("Peer_1", "incomplete")])
+def test_route_reports_every_placement_server(client: TestClient, monkeypatch, unpublishable, status) -> None:
+    """Defect class (#3227): the second server's pool is full or bypassed and the Monitor shows only this host's."""
+    counts = {"pool_size": 8, "slots_in_use": 5, "queue_depth": 1}
+
+    def answers(*, timeout: float) -> dict:
+        return counts
+
+    def older_release(*, timeout: float) -> dict:
+        raise placement.HandsRefused("verb_unknown")
+
+    hands = {"peer-1": SimpleNamespace(test_slots=answers), "peer-2": SimpleNamespace(test_slots=older_release)}
+    if unpublishable:
+        hands[unpublishable] = SimpleNamespace(test_slots=answers)
+    monkeypatch.setattr(placement.PlacementConfiguration, "load",
+                        lambda: SimpleNamespace(servers=hands, hands=hands.__getitem__))
+    assert client.get(ROUTE).json()["placement_servers"] == {
+        "status": status, "servers": {"peer-1": counts, "peer-2": None}}
+
+
+def test_slow_peer_leaves_time_for_the_next_peer(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: one timed-out peer exhausts the route budget before a healthy peer can answer."""
+    budget = ops_router.SERVER_SLOTS_TIMEOUT_S
+    clock = 0.0
+    counts = {"pool_size": 8, "slots_in_use": 0, "queue_depth": 0}
+    monkeypatch.setattr(ops_router, "time", SimpleNamespace(monotonic=lambda: clock))
+
+    def times_out(*, timeout: float) -> None:
+        nonlocal clock
+        assert timeout == budget / 2
+        clock += timeout
+        raise placement.HandsReplyLost("test_slots")
+
+    def answers(*, timeout: float) -> dict:
+        assert timeout == budget / 2
+        return counts
+
+    hands = {"peer-1": SimpleNamespace(test_slots=times_out), "peer-2": SimpleNamespace(test_slots=answers)}
+    monkeypatch.setattr(placement.PlacementConfiguration, "load",
+                        lambda: SimpleNamespace(servers=hands, hands=hands.__getitem__))
+    assert client.get(ROUTE).json()["placement_servers"] == {
+        "status": "ok", "servers": {"peer-1": None, "peer-2": counts}}

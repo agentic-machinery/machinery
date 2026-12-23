@@ -32,7 +32,7 @@ import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
-from lu_machinery.common import git_credentials
+from lu_machinery.common import git_credentials, test_slots
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
 from lu_machinery.dispatcher import environment, hands_ssh, ownership, site_deps, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
@@ -1734,6 +1734,32 @@ def quiet_peer(sshd: Sshd) -> Any:
             os.kill(pid, signal.SIGKILL)
 
 
+def test_a_peer_reports_its_test_slots_as_counts_only(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3227): a holder leaves the peer, an unreadable pool or a malformed reply reads as counts, or
+    ``hello`` gains a field, which a main server on an older release refuses."""
+    counts = {"pool_size": 8, "slots_in_use": 5, "queue_depth": 1}
+    report = {**counts, "error": None, "holders": [{"task_id": "other"}]}
+    monkeypatch.setattr(test_slots, "status", lambda: report)
+    reply, _ = peer.call("test_slots")
+    assert reply == {"ok": True, **counts}
+    monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
+    monkeypatch.setattr(hs, "runnable_accounts", lambda: [])
+    monkeypatch.setattr(hs, "runnable_models", lambda: [])
+    monkeypatch.setattr(hs, "sources_available", lambda: False)
+    assert set(peer.call("hello")[0]) == {"ok", "server", *hands_ssh.HELLO_FIELDS}
+
+    hands = SshHands.__new__(SshHands)
+    monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout: (reply, b""))
+    assert hands.test_slots(timeout=1) == counts
+    for bad in ({"slots_in_use": True}, {"queue_depth": -1}, {"holders": []}):
+        monkeypatch.setattr(hands, "_call", lambda _verb, *, timeout, bad=bad: ({**reply, **bad}, b""))
+        with pytest.raises(pl.HandsReplyLost):
+            hands.test_slots(timeout=1)
+
+    report["error"] = {"reason": "pool_unavailable"}
+    assert peer.call("test_slots")[0] == {"ok": False, "code": "test_slots_unavailable"}
+
+
 def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: an SSH call without a liveness bound (#2884), or one that ignores the placement settings."""
     started: list[list[str]] = []
@@ -1746,7 +1772,7 @@ def test_every_ssh_call_carries_the_configured_liveness_bound(monkeypatch: pytes
     calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
         ("hello", (), {}), ("can_run", (ORIGIN, "0" * 40, "read-only"), {}), ("prepare", (H, TASK, NONCE, {}), {}), ("start", (H, 1, WHEEL), {}), ("check", (H,), {}),
         ("put", (H, "spec", WHEEL, 1, 0, b"x"), {"timeout": 1}), ("get", (H, 1, "final", 0, 1), {"timeout": 1}),
-        ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}),
+        ("stop", (H,), {}), ("release", (H,), {}), ("list", (), {}), ("test_slots", (), {"timeout": 1}),
     ]
     for settings, interval, count in (({}, 15, 3), ({"ssh_alive_interval_s": 7, "ssh_alive_count_max": 2}, 7, 2)):
         started.clear()
