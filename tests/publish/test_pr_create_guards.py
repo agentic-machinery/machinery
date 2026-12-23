@@ -398,8 +398,9 @@ def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tm
     ("## Dependencies\nNone. A new file only.\n", [], "None. A new file only.\n"),
     ("Dependencies are pinned in the lock file.", [], "Dependencies are pinned in the lock file.\n\n"),
     ("```text\nDepends on #12\n```", [], "Depends on #12\n```\n\n"),
+    ("**No dependencies.** Build on merged #12.", [], "merged #12.\n\n"),
     ("Dependencies are pinned in the lock file. See #12 for background.", [], "See #12 for background.\n\n"),
-    ("It depends on the parser. See #12 for background.", [], "See #12 for background.\n\n"),
+    ("Body\n\n<!--\n## Notes\nDepends on #12\n-->", [], "Depends on #12\n-->\n\n"),
     ("Fix #12: the page lists its dependencies twice.", [], "twice.\n\n"),
     ("Depends on #12\n\n## Dependencies\nNone. It can start now.\n", [], "Depends on #12\n\n"),
     ("## Dependencies\n- #12\n---\n```sh\n# note\n```\n## Notes", ["#12", "---", "sh", "# note"], "## Notes"),
@@ -436,7 +437,9 @@ def test_issue_create_does_not_take_an_example_heading_for_the_section(example):
                                   "Dependencies:\n- #12", "Depends on https://github.com/unit/public/issues/12",
                                   "- [ ] Depends on #12", "- [x] **Blocked by** #12", "1. Depends on #12", "| Depends on | #12 |",
                                   "This card depends on the parser work in #12.", "The page is blocked by\n#12.",
-                                  "Dependencies are #12 and #13", "```text\nleft open"])
+                                  "Dependencies are #12 and #13", "Dependencies include #12.",
+                                  "Its dependencies, e.g. #12, come first.", "Depends on the parser. Tracked in #12.",
+                                  "```text\nleft open"])
 @pytest.mark.parametrize("section", ["", "\n## Dependencies\n\n## Notes\n"], ids=["no-section", "empty-section"])
 def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, section, tmp_path):
     """Defect: the added section says None while the body names an open dependency, and dispatch starts the work early."""

@@ -1427,14 +1427,13 @@ def _refuse_unreadable_criteria(body, *, creating=False):
             )
 
 
-# A dependency stated outside the section dispatch reads: a label or heading of its own, "dependencies" right before a
-# reference, or "depends on" / "blocked by" with a reference in the same sentence. Other prose is not one.
-_REFERENCE = r"(?:(?:[\w.-]{1,100}/[\w.-]{1,100})?\#[0-9]|https?://\S{1,200}/(?:issues|pull)/[0-9])"
+# A dependency stated outside the section dispatch reads: a label or heading of its own, or the wording with a reference
+# after it. "Dependencies" alone reaches to the end of its sentence, so "... are pinned. See #12" is not one.
 _LOOSE_DEPENDENCY = re.compile(
-    rf"""^(?:\[[xX]\]|[^A-Za-z\n])*(?:dependenc(?:y|ies)|depends[ ]on|blocked[ ]by)\b[*_ \t]*(?::|\r?$)
-    | \bdependenc(?:y|ies)\b(?:[^A-Za-z\n]{{0,40}}(?:on|are|is)\b)?[^A-Za-z\n#]{{0,40}}{_REFERENCE}
-    | \b(?:depends?[ ]on|blocked[ ]by)\b(?:(?![.;!?][ \t])[^\n]){{0,300}}?{_REFERENCE}
-    | \b(?:depends?[ ]on|blocked[ ]by)[*_ \t]*\r?\n[ \t>*+-]*{_REFERENCE}""", re.I | re.M | re.X)
+    r"""^(?:\[[xX]\]|[^A-Za-z\n])*(?:dependenc(?:y|ies)|depends[ ]on|blocked[ ]by)\b[*_ \t]*(?::|\r?$)
+    | (?:\bdependenc(?:y|ies)\b(?:(?![.!?][*_]*[ \t]+(?-i:[A-Z]))[^\n]){0,2000}?
+        | \b(?:depends?[ ]on|blocked[ ]by)\b(?:[^\n]{0,2000}?|[*_ \t]*\r?\n[^\n]{0,200}?)
+      )(?:\#|/issues/|/pull/)[0-9]""", re.I | re.M | re.X)
 
 
 def _with_dependencies(body):
@@ -1451,7 +1450,7 @@ def _with_dependencies(body):
     # ``None.`` is about to be written: the empty section's own heading is the one label that states nothing.
     section = checks._dependencies_section(body)
     outside = body if section is None else body[:section[0]].rstrip().rpartition("\n")[0] + "\n\n" + body[section[1]:]
-    if loose := _LOOSE_DEPENDENCY.search(_without_code_fences(outside, keep_unclosed=False)):
+    if loose := _LOOSE_DEPENDENCY.search(_HTML_COMMENT_RE.sub(" ", _without_code_fences(outside, keep_unclosed=False))):
         raise gate.PublishBlocked(
             f"DEPENDENCIES_REFUSED: move {loose[0].strip()[:80]!r} into a `## Dependencies` section, one `#N` or "
             "`owner/repo#N` per line, or write `None.` there if the work can start now. Nothing was created."
