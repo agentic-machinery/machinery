@@ -85,6 +85,9 @@ def probe_acp_health(cwd: Path) -> dict[str, dict[str, Any]]:
                 target = participants[lane]["agent"]
                 help_text = acpx._probe_cli_help(binary, target, "exec")
                 missing = not (f"{target} " in root_help and "--file" in help_text)
+                if lane == "codex" and not missing:
+                    # The pinned bridge cannot request a tool-free thread (AcpxAdapter).
+                    return lane, result(code="acp_adapter_incompatible")
                 if lane == "claude":
                     acpx._require_local_claude_acp_adapter(binary, adapter_label="ACP routing")
                     # The seat launches the host Claude Code; per-model floors apply per ask.
