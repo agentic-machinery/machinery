@@ -339,13 +339,18 @@ def test_slow_github_ends_the_pass_in_time_and_the_next_one_goes_on(tmp_path: Pa
     """Defect class: with many open PRs or slow answers a pass outlives its time limit and starts over (#3379)."""
     fake = SlowGitHub(range(1, 41), seconds=2.0, drafts=range(41, 101))
     path = tmp_path / "state.json"
-    old = "b" * 40  # 1 left the queue since the last pass, and this pass has no time for it
-    path.write_text(json.dumps({"queued": {"1": old}, "observed": "2026-09-23T12:00:00+00:00", "approved": {"2": old}}))
+    old = "b" * 40  # since the last pass 1 left the queue and 3 came back into it; this pass has no time for them
+    fake.rows[3]["isInMergeQueue"], back = True, fake.rows[3]["headRefOid"]
+    path.write_text(json.dumps({
+        "queued": {"1": old, "3": old}, "observed": "2026-09-23T12:00:00+00:00", "approved": {"2": old},
+        "ejection_alerts": {f"3:{back}": "2026-09-23T11:00:00+00:00"},
+    }))
 
     read, seconds = fake.pass_(path)
     state = json.loads(path.read_text())
     assert seconds <= 180 and read == list(range(40, 40 - len(read), -1)) and 3 < len(read) < 39
-    assert state["resume_at"] == read[-1] - 1 and set(state["queued"]) == {"1", *map(str, read)}
+    assert state["resume_at"] == read[-1] - 1 and set(state["queued"]) == {"1", "3", *map(str, read)}
+    assert state["queued"]["3"] == back and state["ejection_alerts"] == {}  # so a later exit of 3 is reported
     assert state["undiagnosed"] == {f"1:{old}": "2026-09-23T12:00:00+00:00"} and state["approved"]["2"] == old
 
     seen = list(read)
@@ -366,8 +371,11 @@ def test_killed_pass_keeps_what_it_finished(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         fake.pass_(path)
     assert set(json.loads(path.read_text())["queued"]) == {"5", "4"}
+    fake.killed_in = 2  # the first one of the next pass
+    with pytest.raises(SystemExit):
+        fake.pass_(path)
     fake.killed_in = None
-    assert fake.pass_(path)[0] == [2, 1, 5, 4, 3]  # the one it was killed in comes last
+    assert fake.pass_(path)[0] == [1, 5, 4, 3, 2]  # the one it was killed in comes last
 
 
 def test_queued_without_cf_at_head_is_revoked(tmp_path: Path) -> None:

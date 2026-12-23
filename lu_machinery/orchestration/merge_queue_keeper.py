@@ -3333,6 +3333,11 @@ def run(
         approved_before = previous.get("approved", {}).get(key) == head
         queued = pr.get("isInMergeQueue")
         armed = _auto_merge_armed(pr)
+        if queued is True:
+            queued_now[key] = head
+            if f"{number}:{head}" not in previous.get("ejections", {}):
+                # Owner reentry ends a keeper-removal suppression; a later real exit may alert.
+                previous.get("ejection_alerts", {}).pop(f"{number}:{head}", None)
         queue_enabled = snap["queues"].get(base_name)
         direct_candidate = direct_config is not None and queue_enabled is False
         blocked_as = "draft" if pr.get("isDraft") is True else "hold" if _hold(pr) is True else None
@@ -3351,8 +3356,8 @@ def run(
                 f"#{number} head={head[:12]} state=blocked {blocked_as} reason={blocked_as} queued=False armed=False"
             )
             continue
-        if apply and read:
-            if resume_at is None and clock() - started >= READ_SECONDS:
+        if apply:
+            if resume_at is None and read and clock() - started >= READ_SECONDS:
                 resume_at = number
             if resume_at is not None:
                 if key in previous.get("approved", {}):
@@ -3369,12 +3374,7 @@ def run(
                 "resume_at": number - 1,
             })
         read += 1
-        if queued is True:
-            queued_now[key] = head
-            if f"{number}:{head}" not in previous.get("ejections", {}):
-                # Owner reentry ends a keeper-removal suppression; a later real exit may alert.
-                previous.get("ejection_alerts", {}).pop(f"{number}:{head}", None)
-        elif queued is False:
+        if queued is False:
             queued_now.pop(key, None)
         comment_safe = True
         # Whether the PR changes learner content, which takes the Ukrainian seats; None when unread.
