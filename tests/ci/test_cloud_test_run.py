@@ -19,7 +19,7 @@ from lu_machinery.common.repo_root import machinery_path
 
 COMMIT = "a" * 40
 RUN = "run-0123456789ab"
-RESULT = {"commit": COMMIT, "shard": 1, "shards": 1, "paths": ["tests/a.py"], "exit": 1, "test_seconds": 7, "seconds": 60, "files": 1,
+RESULT = {"commit": COMMIT, "shard": 1, "shards": 1, "paths": ["tests/a.py"], "exit": 1, "stopped": True, "test_seconds": 7, "seconds": 60, "files": 1,
           "counts": {"passed": 2, "failed": 1},
           "failures": [{"test": "tests/a.py::test_b", "outcome": "failed", "reason": "assert 0"}]}
 
@@ -296,12 +296,47 @@ def test_long_result_survives_a_log_that_dropped_its_beginning(monkeypatch: pyte
     assert results == {"s": RESULT} and free == {"s"}
 
 
-def test_session_whose_setup_failed_is_free_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: every retry during an outage leaves one more finished session behind."""
+@pytest.mark.parametrize(("container", "docker", "stopped"), [
+    ("", "exit 1", True),  # the setup failed before Docker started
+    ("box", "exit 0", True),
+    ("box", "echo box", False),
+    ("box", "exit 1", False),  # Docker itself is gone
+])
+def test_session_with_a_container_left_is_not_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, container: str, docker: str, stopped: bool,
+) -> None:
+    """Defect class: a retry after a timeout runs beside the old container and loses its port and state, or every retry
+    during an outage leaves one more finished session behind."""
+    state, tool = tmp_path / "state", tmp_path / "docker"
+    state.mkdir()
+    tool.write_text(f"#!/bin/sh\n{docker}\n")
+    tool.chmod(0o755)
+    text, start = machinery_path("ci/cloud_tests.sh").read_text(encoding="utf-8"), 'bash "$self" on-host "$@"'
+    assert text.count("state=/tmp/cloud-tests ") == 1 and text.count(start) == 1
+    (tmp_path / "script.sh").write_text(text.replace("state=/tmp/cloud-tests ", f"state={state} ").replace(
+        start, f"bash -c '[ -z \"{container}\" ] || echo {container} > {state}/container; kill -KILL $$'"))
+    subprocess.run(["bash", str(tmp_path / "script.sh"), "detached", COMMIT, "1", "1"], check=True, timeout=30,
+                   env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    lines = "".join(f"[t] tool_result: CLOUD-TESTS {RUN} {line}\n" for line in (state / "parts").read_text().splitlines())
     monkeypatch.setattr(run, "POLL_S", 0)
-    failed = {"commit": COMMIT, "error": "no network"}
-    assert run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: {"s": _log(failed)}) == (
-        {"s": failed}, {"s"})
+    results, free = run.collect(["s"], RUN, deadline=time.monotonic() + 60, read=lambda sessions: {"s": f"{lines}[t] result: x"})
+    assert "error" in results["s"] and results["s"]["stopped"] is stopped and free == ({"s"} if stopped else set())
+
+
+def test_failed_fetch_never_runs_the_script_of_an_earlier_run(tmp_path: Path, fake_git) -> None:
+    """Defect class: a used session tests with the previous script and the result counts for the new one."""
+    checkout, steps = tmp_path / "checkout", []
+    checkout.mkdir()
+    for run_id in ("run-ba9876543210", RUN):
+        prompt = run.session_prompt(run_id, "c" * 40, COMMIT, 1, 1, [])
+        steps.append([line.split(": ", 1)[1] for line in prompt.splitlines() if line.startswith(("1. ", "2. "))])
+    fake_git("echo passed", 0)
+    outputs = []
+    for fetch, test in steps:
+        subprocess.run(["bash", "-c", fetch], cwd=checkout, check=False, timeout=30)
+        outputs.append(subprocess.run(["bash", "-c", test], cwd=checkout, capture_output=True, text=True, check=False, timeout=30).stdout)
+        (tmp_path / "bin" / "git").write_text("#!/bin/sh\necho 'echo passed'\nexit 128\n")
+    assert outputs == ["passed\n", ""]
 
 
 def test_any_branch_is_tested_with_the_script_of_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -314,7 +349,7 @@ def test_any_branch_is_tested_with_the_script_of_main(tmp_path: Path, monkeypatc
     monkeypatch.setattr(run, "POLL_S", 0)
     assert run.main(["--branch", "old", "--out", str(tmp_path / "result.json"), "tests/a.py"]) == 1
     assert f"git show {'c' * 40}:lu_machinery/ci/cloud_tests.sh" in prompts[0]
-    assert f"bash ../cloud_tests.sh {RUN} {COMMIT} 1 1 tests/a.py" in prompts[0]
+    assert f"bash ../cloud_tests-{RUN}.sh {RUN} {COMMIT} 1 1 tests/a.py" in prompts[0]
 
 
 def test_session_is_done_only_when_its_turn_has_ended(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -95,12 +95,15 @@ def manifest_paths(paths: Sequence[str], *, root: Path) -> list[str]:
 
 
 def session_prompt(run_id: str, runner: str, commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
-    script = "../cloud_tests.sh"  # not-a-parameter: beside the session's own checkout
+    # Beside the session's own checkout. The name is new in each run and appears only once the file is complete, so a
+    # failed fetch leaves nothing to run, least of all the script of an earlier run.
+    script = f"../cloud_tests-{run_id}.sh"
     run = shlex.join(["bash", script, run_id, commit, str(shard), str(shards), *paths])
     return (
         f"{run_id}: run a test suite with one shell command, repeated. Change no files, install nothing, push nothing and do not "
         "investigate failures.\n"
-        f"1. Run: git fetch -q origin {runner} && git show {runner}:lu_machinery/ci/cloud_tests.sh > {script}\n"
+        f"1. Run: git fetch -q origin {runner} && git show {runner}:lu_machinery/ci/cloud_tests.sh > {script}.new "
+        f"&& mv {script}.new {script}\n"
         f"2. Run in the foreground with a timeout of 600000 ms: {run}\n"
         "3. The command prints one line. If it says running, or part I/N with I smaller than N, run the command of step 2 "
         "again, unchanged. Stop when it prints part N/N. Reply only: done"
@@ -251,8 +254,8 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> t
     """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
     read starts at the deadline.
 
-    Also returns the sessions that are free for the next run: their tests handed out a whole result, be it an error,
-    and their turn has ended. Each line of the script names its run, so an earlier result in the log never counts."""
+    Also returns the sessions that are free for the next run: they handed out a whole result, be it an error,
+    which says that their container is gone, and their turn has ended. Each line of the script names its run, so an earlier result in the log never counts."""
     part, free = re.compile(PART.format(run_id)), set()
     parts: dict[str, dict[int, str]] = {session: {} for session in sessions}
     totals = dict.fromkeys(sessions, 0)
@@ -273,7 +276,7 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> t
             _, seen, rest = log.rpartition(run_id)  # the prompt and every command name the run
             if seen and ENDED.search(rest):
                 result = join_parts(parts[session], totals[session])
-                if result:
+                if result and result.get("stopped") is True:
                     free.add(session)
                 results[session] = result or {"error": "the session ended without a complete result"}
                 print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
