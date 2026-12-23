@@ -752,6 +752,7 @@ def test_codex_exec_shell_keeps_the_dispatcher_task_binding(tmp_path, mode, conf
 
 
 @pytest.mark.parametrize("agent", ["agy", "cursor"])
+@pytest.mark.usefixtures("grok_open")
 def test_agy_and_cursor_workspace_sources_fail_closed_for_ukrainian_and_warn_otherwise(
     tmp_path, monkeypatch, caplog, capsys, agent,
 ):

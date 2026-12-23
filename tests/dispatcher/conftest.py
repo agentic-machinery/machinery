@@ -65,6 +65,18 @@ def hermetic_monitor(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pyte
 
 
 @pytest.fixture
+def grok_open(hermetic_monitor) -> None:
+    """Reopen the closed ``grok-4.7`` row (``modes: []``) through a host override.
+
+    For tests of the Cursor and Grok transports and of old Grok records, which must keep working while the
+    fleet keeps Grok closed.
+    """
+    override = Path(os.environ["LU_CONFIG_DIR"]) / "model_catalog.yaml"
+    override.write_text("models:\n  grok-4.7:\n    modes: [danger, read-only, workspace-write]\n", encoding="utf-8")
+    override.chmod(0o600)
+
+
+@pytest.fixture
 def sources_product_root(configured_roots, tmp_path_factory, monkeypatch):
     """Keep Sources MCP data local to these dispatcher cases, away from other tranches."""
     from lu_machinery.review import product_hooks
