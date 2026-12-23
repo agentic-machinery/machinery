@@ -191,7 +191,7 @@ def test_eligibility_needs_the_sample_a_first_review_on_the_manifest_and_a_third
         manifest_sha256="ab" * 32,
         first_attempt=None,
         writer="openai",
-        second_family=ss.concrete_family("claude-opus-5-5", what="second reviewer"),
+        second_family=ss.concrete_family("claude-opus-5-6", what="second reviewer"),
     )
     with pytest.raises(ss.SecondSeatError, match="no first-seat review"):
         ss.check_eligible(conn, params=all_lessons, **kwargs)
@@ -295,7 +295,7 @@ def _build_policy(schema_version: int):
             {
                 "route": "claude",
                 "family": "anthropic",
-                "model": "claude-opus-5-5",
+                "model": "claude-opus-5-6",
                 "transport": "native_claude",
                 "requires_sources": True,
             },
@@ -331,7 +331,7 @@ def test_every_gpt_gemini_pairing_has_an_eligible_anthropic_second_seat(conn) ->
     expected_seat = pp.ReviewSeat(
         route="claude",
         family="anthropic",
-        model="claude-opus-5-5",
+        model="claude-opus-5-6",
         transport="native_claude",
         requires_sources=True,
     )

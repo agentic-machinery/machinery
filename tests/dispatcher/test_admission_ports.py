@@ -177,7 +177,7 @@ def test_exhausted_api_account_is_refused_before_worktree(tmp_path, monkeypatch,
         "returncode": 1, "error": "Credit balance is too low",
     }))
     assert cli.main(["dispatch", "--agent", "claude", "--claude-account", "kk",
-                     "--model", "claude-opus-5-5", "--worktree", "--prompt", "test"]) == 2
+                     "--model", "claude-opus-5-6", "--worktree", "--prompt", "test"]) == 2
     assert "credit_exhausted" in capsys.readouterr().err
     [refused] = [json.loads(p.read_text()) for p in tasks.glob("*.json") if p.stem != "spent"]
     assert refused["never_started_reason"] == "account_check"
@@ -333,7 +333,7 @@ def test_review_admission_refusal_persists_reason_text_in_task_record(tmp_path, 
         data_class=None,
         review_profile="infra",
         risk="critical",
-        review_author_model="claude-opus-5-5",
+        review_author_model="claude-opus-5-6",
     )
 
     with (
@@ -444,16 +444,16 @@ def headroom_box(tmp_path, monkeypatch, sandbox):
                 },
                 "claude_gpt_windows": windows,
             }
-        monkeypatch.setattr(model_pause.urllib.request, "urlopen", lambda *_a, **_k: io.StringIO(json.dumps(payload)))
+        monkeypatch.setattr(model_pause.urllib.request, "urlopen", lambda *_a, **_k: io.BytesIO(json.dumps(payload).encode()))
 
     def set_policy(value):
         policy.write_text(json.dumps(value))
 
-    def dispatch(*flags, agent="claude", model="claude-opus-5-5"):
+    def dispatch(*flags, agent="claude", model="claude-opus-5-6"):
         return cli.main(["dispatch", "--agent", agent, "--model", model, "--prompt", "Explain the result",
                          "--dry-run", *flags])
 
-    def supervise(label="a", *, agent="claude", model="claude-opus-5-5", mode="read-only"):
+    def supervise(label="a", *, agent="claude", model="claude-opus-5-6", mode="read-only"):
         prompt = tmp_path / "prompt"
         prompt.write_text("Explain the result")
         spec = TaskSpec("headroom-worker", agent, model, None, mode, tmp_path, prompt, tmp_path / "result", label)
@@ -481,13 +481,13 @@ def test_plan_headroom_stop_cannot_be_bypassed_by_pin_or_host_override(headroom_
     assert box.dispatch("--mode", mode, "--claude-account", label, "--account-reason", "pinned account", *force) == 2
     captured = capsys.readouterr()
     assert captured.out == ""  # A refused pin must not emit a successful plan or launch receipt.
-    assert captured.err == "❌ MODEL_HEADROOM: claude-opus-5-5 is held for plan headroom\n"
+    assert captured.err == "❌ MODEL_HEADROOM: claude-opus-5-6 is held for plan headroom\n"
     assert box.launches == []
     assert list(box.tasks.glob("*.json")) == []
 
 
 @pytest.mark.parametrize("block", ["pause", "headroom", "runtime"])
-@pytest.mark.parametrize("agent,model", [("claude", "claude-opus-5-5"), ("codex", CURRENT_SOL)])
+@pytest.mark.parametrize("agent,model", [("claude", "claude-opus-5-6"), ("codex", CURRENT_SOL)])
 def test_paused_or_exhausted_lane_never_silently_substitutes(headroom_box, capsys, block, agent, model):
     """Granted D6 defect class: a refused/exhausted v2 route silently launches a different model."""
     box = headroom_box
@@ -522,13 +522,13 @@ def test_worker_admission_reads_the_records_claude_account(headroom_box, label, 
     record = headroom_box.supervise(label)
     assert record["status"] == ("failed" if refused else "done"), record.get("error")
     if refused:
-        assert record["error"] == "MODEL_HEADROOM: claude-opus-5-5 is held for plan headroom"
+        assert record["error"] == "MODEL_HEADROOM: claude-opus-5-6 is held for plan headroom"
         assert record["never_started_reason"] == "headroom"
         assert record["provider_pgid"] is None and record["usage"] is None
         assert headroom_box.launches == []
     else:
-        assert headroom_box.launches == [("claude", "claude-opus-5-5", "b")]
-        assert record["resolved_model"] == "claude-opus-5-5"
+        assert headroom_box.launches == [("claude", "claude-opus-5-6", "b")]
+        assert record["resolved_model"] == "claude-opus-5-6"
 
 
 def test_invoke_rate_limit_short_circuit(headroom_box, monkeypatch):
@@ -550,8 +550,8 @@ def test_headroom_stop_refuses_matching_models_only(headroom_box, capsys, monkey
     from lu_machinery.dispatcher import headroom
     from lu_machinery.fleet.claude_account_lane import no_claude_account
 
-    assert headroom_box.dispatch(model="claude-opus-5-5") == 2
-    assert "MODEL_HEADROOM: claude-opus-5-5" in capsys.readouterr().err
+    assert headroom_box.dispatch(model="claude-opus-5-6") == 2
+    assert "MODEL_HEADROOM: claude-opus-5-6" in capsys.readouterr().err
     assert headroom_box.dispatch(agent="codex", model=CURRENT_SOL) == 0
     # A Claude model on another route is outside the native plan cap.
     for model in ("claude-opus-5-5-high",):
@@ -718,7 +718,7 @@ def test_trial_shadow_requires_qualified_matching_task(headroom_box, monkeypatch
              "decided_by": "cto", "evidence": {"window_start": (now - timedelta(days=2)).isoformat(),
                  "window_end": (now - timedelta(days=1)).isoformat(), "dispatch_records": []}}
     (box.root / "model-roles.json").write_text(json.dumps({"bans": [], "trials": [entry]}))
-    qualified = {"task_id": "qualified", "run_nonce": "qualified-run", "model": "claude-opus-5-5",
+    qualified = {"task_id": "qualified", "run_nonce": "qualified-run", "model": "claude-opus-5-6",
                  "agent": "claude", "mode": "read-only", "research_role": "authoring", "status": "done",
                  "repository_id": "example/repo", "worktree_base_sha": "a" * 40,
                  "prompt_sha256": store.digest(b"Explain the result")}
@@ -829,7 +829,7 @@ def test_unpinned_dispatch_goes_to_the_pool_behind_pace_not_one_ahead_of_it(monk
     monkeypatch.setattr(admission, "default_account", lambda agent: ("a", "builtin"))
     monkeypatch.setattr(admission, "account_refusal", lambda agent, model, label, record: None)
 
-    args = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--prompt", "x"])
+    args = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-6", "--prompt", "x"])
     record = cli.choose_account(args, "claude")
 
     assert (record["chosen"], record["source"], record["reason"], args.claude_account) == ("b", "pace", "largest_deficit", "b")
@@ -840,7 +840,7 @@ def test_unpinned_dispatch_goes_to_the_pool_behind_pace_not_one_ahead_of_it(monk
     target = datetime.fromisoformat(budget["pools"]["claude:b"]["target_at"].replace("Z", "+00:00"))
     assert target == now + timedelta(hours=36)
 
-    pinned = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5",
+    pinned = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-opus-5-6",
                                             "--prompt", "x", "--claude-account", "a", "--account-reason", "owner order"])
     assert cli.choose_account(pinned, "claude") | {"schema": None} == {
         "schema": None, "agent": "claude", "chosen": "a", "source": "explicit", "reason": "owner order"}

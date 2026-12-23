@@ -834,11 +834,6 @@
     },
     {
       "path": "lu_machinery/api/fleet_router.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"list[str]\", target has type \"None | dict[str, int] | int | list[dict[str, Any]] | str\")"
-    },
-    {
-      "path": "lu_machinery/api/fleet_router.py",
       "code": "union-attr",
       "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
     },

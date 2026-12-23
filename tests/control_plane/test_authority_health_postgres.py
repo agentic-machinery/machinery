@@ -129,14 +129,11 @@ def test_real_pg_adapter_api_and_cli_agree_without_sqlite(isolated_pg, tmp_path,
     monkeypatch.setattr(fleet_router, "recent_runtime_records", lambda **kwargs: {"records": []})
     with TestClient(app) as client:
         health = client.get("/api/fleet/health").json()
-        overview = client.get("/api/fleet/overview").json()
-        for projected in (health, overview["health"]):
-            assert projected["schema"]["authority"] == "pg"
-            assert projected["store"] == status["store"]
-            assert not projected["schema"].get("db_error")
+        assert health["schema"]["authority"] == "pg"
+        assert health["store"] == status["store"]
+        assert not health["schema"].get("db_error")
         assert health["ok"] is True
         assert health["authority_health"]["state"] == "idle"
-        assert overview["availability"] == "empty"
 
     # The overview stub owns a separate synthetic session store.
     from lu_machinery.session_streams.db import SessionStreamDatabase

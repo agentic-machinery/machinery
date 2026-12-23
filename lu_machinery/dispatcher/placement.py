@@ -39,7 +39,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from subprocess import TimeoutExpired
-from typing import Any, Protocol, TypeGuard
+from typing import Any, Protocol, TypeGuard, cast
 
 from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth
@@ -252,7 +252,7 @@ class Hands(Protocol):
 
     def get(self, h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes: ...
 
-    def release(self, h: str) -> None: ...
+    def release(self, h: str, *, keep: bool = False) -> None: ...
 
     def list(self) -> Mapping[str, Inventory]: ...
 
@@ -682,7 +682,8 @@ def _artifact_paths(files: Mapping[str, Any], staged: Path, *, bounded: bool) ->
     for index, row in enumerate(manifest):
         blob = files.get(f"artifact-{index}")
         if (not blob or not isinstance(row, dict) or not _safe_relative(path := row.get("path"))
-                or type(row.get("size")) is not int
+                or type(row.get("size")) is not int or row["size"] < 0
+                or not isinstance(row.get("sha256"), str) or not _SHA256.fullmatch(row["sha256"])
                 or row != {"path": path, "size": blob["size"], "sha256": blob["sha256"]}):
             raise PlacementImportRefused("artifacts_invalid")
         paths.append(path)
@@ -1746,6 +1747,94 @@ class PlacementRun:
         assert delivery is not None  # ``_promote`` settles a run that publishes nothing
         return self._publish(delivery)
 
+    def collect_artifacts(self) -> dict[str, Any]:
+        """Copy the worker's artifact files off the quiet server before its run directory goes, however the run
+        ended (#3362), and record the outcome once.
+
+        ``promoted``: every file is on main under the digest the server listed. ``none``: there was no file.
+        ``kept``: the copy failed, so the server must keep the run directory. An unanswered call, or a launch that
+        still runs, raises ``HandsReplyLost`` or ``HandsUnreachable`` and records nothing: the caller asks again.
+        """
+        staged = self.path.with_name(self.path.name.removesuffix(".placement.json") + ".collect")
+        # Its own lock, never the record's: a second collector waits for the first and then reads its outcome.
+        with task_state_lock(staged):
+            record = self.read()
+            outcome: dict[str, Any] | None = record.get("artifacts")
+            if outcome is None:
+                n = record.get("current_launch")
+                try:
+                    outcome = {"state": "none"} if n is None else self._collect(record, n, staged)
+                except (PlacementError, OSError) as exc:
+                    code = exc.code if isinstance(exc, PlacementError) else "placement_artifact_store_unavailable"
+                    outcome = {"state": "kept", "error": code, "server": record["server"], "run": record["h"]}
+                finally:
+                    shutil.rmtree(staged, ignore_errors=True)
+                with self._locked() as record:
+                    record["artifacts"] = outcome
+            return outcome
+
+    def _collect(self, record: Mapping[str, Any], n: int, staged: Path) -> dict[str, Any]:
+        """Fetch, verify and install one launch's artifact files as ``<task>.artifacts/placed-<nonce>/``: a directory
+        of its own, because the relay and the settlement write into ``<task>.artifacts`` too."""
+        h, deadline = record["h"], self.clock.now() + self.settings.import_seconds
+        shutil.rmtree(staged, ignore_errors=True)  # a killed collector's leftover
+        _mkdir_durable(staged, self.path.parent)
+        try:
+            raw = self._get_all(h, n, ARTIFACT_MANIFEST, None, self.settings.control_doc_bytes, deadline,
+                                staged=staged, settled=True)
+        except PlacementImportRefused as exc:
+            reason = exc.code.rpartition(":")[2]
+            if reason in {"get_not_listed", "get_released"}:  # the launch left no file, or never existed there
+                return {"state": "none"}
+            if reason == "get_not_collected":
+                raise HandsReplyLost("get") from None
+            raise
+        (staged / ARTIFACT_MANIFEST).write_bytes(raw)
+        files: dict[str, dict[str, Any]] = {ARTIFACT_MANIFEST: {"size": len(raw), "sha256": _sha256(raw)}}
+        try:
+            for index, row in enumerate(cast("list[Any]", _load_json(raw, "artifacts_invalid"))):
+                files[f"artifact-{index}"] = {"size": row["size"], "sha256": row["sha256"]}
+        except (KeyError, TypeError):
+            raise PlacementImportRefused("artifacts_invalid") from None
+        paths = _artifact_paths(files, staged, bounded=True)
+        entries = [files[f"artifact-{index}"] for index in range(len(paths))]
+        total = sum(entry["size"] for entry in entries)
+        if total > self.settings.import_budget_bytes:
+            raise PlacementImportRefused("import_budget")
+        _check_artifact_space(self.result_root, total, self.settings.import_free_floor_bytes)
+        for index, entry in enumerate(entries):
+            self._get_all(h, n, f"artifact-{index}", entry, entry["size"], deadline, staged=staged, settled=True)
+        tree, name = staged / "tree", f"placed-{record['nonce']}"
+        self._link_artifacts(tree, staged, paths, files)
+        task = self.result_root / f"{record['task_id']}.json"
+        with _record_artifact_directory(task, create=True) as target:
+            try:
+                os.rename(tree, name, dst_dir_fd=target)
+            except OSError as exc:
+                # Only a collector of this run makes this name, in one rename: it died before it recorded that.
+                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                    raise
+            os.fsync(target)
+        return {"state": "promoted", "count": len(paths), "bytes": total,
+                "manifest_sha256": files[ARTIFACT_MANIFEST]["sha256"],
+                "path": f"{task.with_suffix('.artifacts').name}/{name}"}
+
+    @staticmethod
+    def _link_artifacts(tree: Path, staged: Path, paths: list[str], files: Mapping[str, Any]) -> None:
+        """Rebuild the worker's tree from its verified blobs."""
+        tree.mkdir(mode=0o700)
+        for index, path in enumerate(paths):
+            name = f"artifact-{index}"
+            source = staged / name
+            if not stat.S_ISREG(source.lstat().st_mode):
+                raise PlacementError("placement_import_changed")
+            _verify_file(source, files[name])
+            target = tree / path
+            _mkdir_durable(target.parent, tree)
+            os.link(source, target, follow_symlinks=False)
+            _fsync_dir(target.parent)
+        _fsync_dir(staged)
+
     def _prepare_artifacts(self, record: dict, staged: Path, paths: list[str], files: Mapping[str, Any]) -> None:
         """Build the whole tree in private staging before the claim. Only a fresh directory may receive it."""
         dest = self.result_root / f"{record['task_id']}.artifacts"
@@ -1753,18 +1842,7 @@ class PlacementRun:
             raise PlacementError("placement_artifacts_exist")
         tree = staged / f".artifacts-{uuid.uuid4().hex}"
         try:
-            tree.mkdir(mode=0o700)
-            for index, path in enumerate(paths):
-                name = f"artifact-{index}"
-                source = staged / name
-                if not stat.S_ISREG(source.lstat().st_mode):
-                    raise PlacementError("placement_import_changed")
-                _verify_file(source, files[name])
-                target = tree / path
-                _mkdir_durable(target.parent, tree)
-                os.link(source, target, follow_symlinks=False)
-                _fsync_dir(target.parent)
-            _fsync_dir(staged)
+            self._link_artifacts(tree, staged, paths, files)
             # The rename consumes no second copy. Recheck after the transfer and directory allocation.
             _check_artifact_space(self.result_root, 0, self.settings.import_free_floor_bytes)
             record["artifact_tree"] = {"name": tree.name, "inode": tree.stat().st_ino, "count": len(paths),
@@ -2031,8 +2109,9 @@ class PlacementRun:
         return stderr_tail(data.decode("utf-8", "replace"), last_line=True)
 
     def _get_all(self, h: str, n: int, name: str, entry: Mapping[str, Any] | None, limit: int, deadline: float,
-                 *, staged: Path | None = None) -> bytes:
+                 *, staged: Path | None = None, settled: bool = False) -> bytes:
         """Fetch one blob in chunks; ``.part`` keeps progress so a cut transfer resumes where it stopped.
+        ``settled``: the run may be over (``collect_artifacts``), and a lost reply is the caller's to repeat.
 
         Each request carries what is left of the transfer budget, and a reply that arrives after it is refused
         rather than accepted.
@@ -2042,7 +2121,7 @@ class PlacementRun:
             os.close(os.open(part, os.O_CREAT | os.O_WRONLY, 0o600))
         data = bytearray(part.read_bytes() if part is not None else b"")
         while True:
-            if _over(self.read()):
+            if not settled and _over(self.read()):
                 raise _RunOver
             remaining = deadline - self.clock.now()
             if remaining <= 0:
@@ -2054,6 +2133,8 @@ class PlacementRun:
                     raise PlacementImportRefused("seal_missing") from None
                 raise PlacementImportRefused(f"get_{exc.code}", name) from None
             except (HandsReplyLost, HandsUnreachable):
+                if settled:
+                    raise
                 self.clock.sleep(self.settings.retry_interval_s)
                 continue
             if self.clock.now() > deadline:
@@ -2348,16 +2429,13 @@ def _inventory(hands: Hands) -> Mapping[str, Inventory]:
     return reply
 
 
-def _quiesce_and_release(hands: Hands, h: str) -> bool:
-    """Fenced stop (so a delayed start or prepare meets the fence), check, release. True only when confirmed."""
+def _quiesce(hands: Hands, h: str) -> bool:
+    """Fenced stop (so a delayed start or prepare meets the fence), then check. True only when proven quiet."""
     hands.stop(h)
     reply = hands.check(h)
     if not _check_reply_valid(reply):
         raise _ReplyInvalid("check")
-    if not all(state.quiet for state in reply.launches.values()):
-        return False
-    hands.release(h)
-    return h not in _inventory(hands)
+    return all(state.quiet for state in reply.launches.values())
 
 
 def _reconcile_charge(
@@ -2367,13 +2445,15 @@ def _reconcile_charge(
     read_record: Callable[[str, str], Mapping[str, Any] | None],
     creator_alive: Callable[[Charge], bool],
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
+    collect: Callable[[Charge], bool],
 ) -> str:
     """One index entry: ``released`` once the server confirmed the run's objects gone and the entry is deleted,
     ``kept`` on an answered pass that must keep it, ``incomplete`` when a remote call went unanswered.
 
     A live creator (still handing a spawning hold to its supervisor) or a live supervisor keeps the charge. The
     creator is asked first and the record read only after its death: a handoff completed before that death is
-    then visible.
+    then visible. ``collect`` copies the quiet run's artifact files to main; when it answers False, the server
+    keeps the run's files outside its inventory instead of deleting them.
     """
     if creator_alive(charge):
         return "kept"
@@ -2382,11 +2462,10 @@ def _reconcile_charge(
         return "kept"
     try:
         inventory = _inventory(hands).get(charge.h)
-        if inventory is None or inventory.empty:
-            hands.release(charge.h)
-            released = charge.h not in _inventory(hands)
-        else:
-            released = _quiesce_and_release(hands, charge.h)
+        if inventory is not None and not inventory.empty and not _quiesce(hands, charge.h):
+            return "kept"
+        hands.release(charge.h, keep=not collect(charge))
+        released = charge.h not in _inventory(hands)
     except HandsReplyLost:
         return "incomplete"  # the next cycle asks again; "gone" counts as released
     except HandsRefused:
@@ -2414,6 +2493,7 @@ def reconcile(
     read_record: Callable[[str, str], Mapping[str, Any] | None],
     creator_alive: Callable[[Charge], bool],
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
+    collect: Callable[[Charge], bool],
 ) -> ReconcileReport:
     """Index first, then remote inventory. Records are read without locks; no lock is held during a remote call.
 
@@ -2435,7 +2515,8 @@ def reconcile(
         pending = [f"{server}/{charge.task_id}.{charge.nonce}" for charge in scanned]
         try:
             for charge in scanned:
-                outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive)
+                outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive,
+                                            collect)
                 label = pending.pop(0)
                 complete = complete and outcome != "incomplete"
                 (report.released if outcome == "released" else report.kept).append(label)
@@ -2730,8 +2811,8 @@ class InProcessHands:
             raise HandsReplyLost("get")
         return chunk
 
-    def release(self, h: str) -> None:
-        self._enter("release", h)
+    def release(self, h: str, *, keep: bool = False) -> None:
+        self._enter("retain" if keep else "release", h)
         with self._lock:
             run = self.runs.get(h)
             if run is not None:

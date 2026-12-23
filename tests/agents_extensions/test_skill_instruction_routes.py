@@ -271,11 +271,7 @@ def test_orientation_sources_do_not_direct_agents_to_a_retired_queue():
 
 
 # The product adds these routes, and a machinery checkout has no product to ask.
-PRODUCT_ROUTES = {
-    "/api/artifacts/{}/{}/drift", "/api/artifacts/{}/{}/files", "/api/artifacts/{}/{}/force-preview",
-    "/api/artifacts/{}/{}/review-snapshot", "/api/site/deployments", "/api/state/module/{}/slug/{}",
-    "/api/state/range/{}",
-}
+PRODUCT_ROUTES = {"/api/dashboard/track/{}", "/api/dashboard/module/{}/{}"}
 
 
 def test_instructions_name_only_routes_the_monitor_serves(tmp_path: Path) -> None:
