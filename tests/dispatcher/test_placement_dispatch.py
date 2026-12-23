@@ -608,6 +608,7 @@ def test_a_try_that_a_malformed_limits_file_ended_goes_on_waiting(world, local_o
     """Defect class: a file broken during a try and mended before anyone looks again ends the waiting start as failed."""
     config = write_non_spend_down_codex_a_config(tmp_path)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(config))
+    monkeypatch.setattr(dispatch_admission, "keep_last_good", lambda *_: None)  # no copy stands in for the file
     monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker",
                         lambda *_a, **_k: (SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO()), {}))
     room = dispatch_admission.probe_host
@@ -619,7 +620,6 @@ def test_a_try_that_a_malformed_limits_file_ended_goes_on_waiting(world, local_o
     [ticket] = queue.tickets()
     (config / "admission_limits.json").write_text("{")
     clear_runtime_cache("admission_limits.json")  # each try is a new process
-    monkeypatch.setattr(dispatch_admission, "_last_good_limits_path", lambda _env: None)  # no copy stands in for it
     if reader == "admission":  # the file breaks after the queue read its own setting
         monkeypatch.setattr(queue, "enabled", lambda: True)
     if reader == "launch":  # there is room again, and the file breaks after admission read it

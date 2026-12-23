@@ -615,7 +615,7 @@ def test_a_malformed_limits_file_does_not_end_a_wait(waiting, tmp_path, monkeypa
     override.parent.mkdir(mode=0o700)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override.parent))
     monkeypatch.setattr(queue, "enabled", _ENABLED)
-    monkeypatch.setattr(adm, "_last_good_limits_path", lambda _env: None)  # no copy stands in for it
+    monkeypatch.setattr(adm, "keep_last_good", lambda *_: None)  # no copy stands in for it
     job = _submit("job", "--server", "main", refusal=_refusal()).ticket
     override.write_text("{")
     tries, looked = [], []
