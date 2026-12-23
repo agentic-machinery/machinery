@@ -626,10 +626,10 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
     if preview:
         if os.path.lexists(path):
             raise ValueError(f"worktree path already exists: {path}")
-        if branch_goes:
-            return
         with suppress(subprocess.SubprocessError):  # a repository that cannot be listed fails on its own in the start
-            if f"refs/heads/{branch}" in _git(
+            if f"worktree {path}" in _git(repo, "worktree", "list", "--porcelain", isolate=True).splitlines():
+                raise ValueError(f"worktree path is missing but still registered in Git: {path}")
+            if not branch_goes and f"refs/heads/{branch}" in _git(
                     repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}", isolate=True).splitlines():
                 raise ValueError(f"branch already exists: {branch}")
         return

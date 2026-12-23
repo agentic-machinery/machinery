@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -651,6 +652,7 @@ def test_a_write_based_on_an_open_prs_head_needs_the_branch_it_publishes(admissi
     ("budget", 2, "REVIEW_BUDGET_EXHAUSTED: fixture"),
     ("path", 2, "worktree path already exists"),
     ("branch", 2, "branch already exists: codex/adm-worker"),
+    ("registered", 2, "worktree path is missing but still registered in Git"),
     ("queued", 2, "task id already queued for another job"),
 ])
 def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkeypatch, capsys, gate, status, message):
@@ -676,6 +678,10 @@ def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkey
         (repo / ".worktrees/dispatch/codex/adm-worker").mkdir(parents=True)
     elif gate == "branch":
         run_git(repo, "branch", "codex/adm-worker", head)
+    elif gate == "registered":
+        path = repo / ".worktrees/dispatch/codex/adm-worker"
+        run_git(repo, "worktree", "add", "-q", "-b", "other", str(path), head)
+        shutil.rmtree(path)
     elif gate == "queued":
         queue.directory().mkdir(parents=True)
         waiting = {"task_id": "adm-worker", "run_nonce": "0" * 32, "file": "waiting.json"}
@@ -696,7 +702,7 @@ def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkey
     assert not list(admission_dispatch.tasks.glob("*.json"))
     assert admission_dispatch.dispatch(*flags) == status and not admission_dispatch.spawned
     # Git itself refuses a taken path or branch in the start, in its own words.
-    assert gate in ("path", "branch") or message in capsys.readouterr().err
+    assert gate in ("path", "branch", "registered") or message in capsys.readouterr().err
 
 
 def test_dry_run_reads_branches_from_the_repository_the_start_uses(tree, tmp_path, monkeypatch):
