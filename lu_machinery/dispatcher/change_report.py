@@ -7,7 +7,6 @@ import re
 from pathlib import PurePosixPath
 
 from lu_machinery.common import json_depth
-from lu_machinery.dispatcher.change_capture import outside_id
 
 INSTRUCTION = (
     "Dispatch change-report-v1. Report persistent changes, including committed and untracked files "
@@ -100,6 +99,8 @@ def filename(value: object) -> bool:
 
 def normalize(value: object) -> dict:
     """Two empty lists say "none". An outside name in another form is kept as its opaque ID, never in clear."""
+    from lu_machinery.dispatcher.change_capture import outside_id  # lazy-ok: most readers need only the instruction
+
     if value == "none":
         return {"files": [], "outside": []}
     if not isinstance(value, dict) or set(value) != {"files", "outside"}:

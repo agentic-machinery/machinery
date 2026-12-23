@@ -3294,6 +3294,29 @@ def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
         print(f"placement: commits_bundle_failed: {type(exc).__name__}", file=sys.stderr)
 
 
+def _merged_without_commits(record: dict) -> bool:
+    """Whether merged pull requests carry the work of a placed run that has no commit of its own left to land."""
+    return git.merged_delivery(dict(record, head_sha=record["worktree_start_sha"], commits_ahead=0)) is not None
+
+
+def _merged_and_moved_on(record: dict, tree: Path, bundle: Path) -> bool:
+    """Whether a placed run's tip is already on the default branch and merged pull requests carry its work.
+
+    A worker that merged its pull requests and moved to new main has nothing left to land, and no pull request has
+    that tip as its head. Settlement then reads the merged delivery itself, owned paths included.
+    """
+    remote = record["worktree_remote_url"]
+    try:
+        tip = git._verification_git(tree, "bundle", "list-heads", str(bundle)).split()[0]
+        _, upstream = git.remote_default(record)
+        git._verification_git(tree, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote, upstream,
+                              credential_remote=remote, timeout=git.VERIFICATION_FETCH_TIMEOUT)
+        git._verification_git(tree, "merge-base", "--is-ancestor", tip, upstream)
+    except (OSError, ValueError, IndexError, TaskScratchError, subprocess.SubprocessError):
+        return False  # own commits, or no proof that there are none: the refusal stands
+    return _merged_without_commits(record)
+
+
 def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:
     """Land a successful placed write run's commits on the task branch; a refusal code, or None.
 
@@ -3330,6 +3353,10 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
             record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
                                                                          outside)
         except git.PlacedLandingRefused as exc:
+            if (exc.code in {"placement_landing_refused:publication_unverifiable",
+                             "placement_landing_refused:paths_unverifiable"}
+                    and _merged_and_moved_on(record, spec.worktree, Path(stream.name))):
+                return None
             if exc.pushed is not None:
                 record["placement_landing_unconfirmed"] = exc.pushed  # the ref and tip a push may have published
             return exc.code
@@ -3620,6 +3647,12 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     store.replace(record, store.record_path(spec.task_id), require_existing=True)
     if "orchestrator" not in record and spec.mode == "workspace-write":
         if run.imported_output(n, placement.COMMITS_BLOB) is None:
+            # Only a peer still at its start head has nothing unpublished: a bundle can also be missing by failure.
+            peer = run.read()["launches"][str(n)].get("change_capture")
+            head = peer.get("head") if isinstance(peer, dict) else None
+            if head and head == record.get("worktree_start_sha") and _merged_without_commits(record):
+                run.commit(spec.final_file, response=text.encode())
+                return
             run.abandon("no_deliverable", "placement_commits_missing")
             return
         # The landing runs inside the run's durable commit claim: a cancel accepted before it settles the run with
