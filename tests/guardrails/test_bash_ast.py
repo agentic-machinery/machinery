@@ -33,6 +33,9 @@ SCRIPTS = {
     "function moves": "f() { cd /; }; f; p a $A",
     "arithmetic": "A=1; ((A++)); p a $A; B=1; p b $((B=5)); p c $B; let C=7; p d $C; D=${X[E=2]}; p e $E",
     "integer attribute": "declare -i N; N=1+1; p a $N; declare -u U; U=x; p b $U; declare V=ok; p c $V",
+    "arithmetic in a test": "A=1; [[ 1 -eq A++ ]]; p a $A; B=1; [[ -v X[B=2] ]]; p b $B; C=1; [ -v 'X[C=2]' ]; p c $C",
+    "arithmetic in a word": "A=1; let 'A=5'; p a $A; B=1; C='B=5'; ((C)); p b $B; D=1; read 'X[D=2]' <<< 1; p c $D",
+    "computed name": "A=1; K=A; export \"$K=2\"; p a $A; O=-i; declare $O N; N=1+1; p b $N",
     "nameref": "A=1; B=1; declare -n R=A; R=2; p a $A $B",
     "read and printf": "A=1; read A <<< 2; p a $A; printf -v A 3; p b $A; printf '%s' A >/dev/null; p c $A",
     "assigning expansion": ": ${A:=1}; p a $A; A=; B=${A:=2}; p b $A",
@@ -87,11 +90,15 @@ def test_words_after_a_substitution_belong_to_the_command_around_it():
     assert _texts('$X "$(date)" time [[ y') == [["date"], [None, None, "time", "[[", "y"]]
 
 
-def test_directory_follows_cd_and_is_unknown_when_it_may_change():
+def test_directory_follows_cd_and_is_unknown_when_it_may_change(tmp_path: Path):
     """Defect class: a relative path is judged from a directory the command has left."""
-    script = "cd /a; p; (cd b; p); p; cd $X; p; cd ./c; p; cd /d; for i in 1 2; do p; cd e; done; p"
-    found = bash_ast.commands(script, cwd="/w", inherited={})
-    assert [command.cwd for command in found if command.words[0].text == "p"] == ["/a", "/a/b", "/a", None, None, None, None]
+    a = tmp_path.resolve() / "a"
+    (a / "b").mkdir(parents=True)
+    script = "cd a; p; (cd b; p); p; cd $X; p; cd ./b; p; cd /; for i in 1 2; do p; cd usr; done; p"
+    found = bash_ast.commands(script, cwd=str(a.parent), inherited={})
+    assert [command.cwd for command in found if command.words[0].text == "p"] == [str(a), str(a / "b"), str(a), *[None] * 4]
+    # ``cd`` into a missing directory fails, and the next command runs where it was.
+    assert bash_ast.commands("cd missing; p", cwd=str(a), inherited={})[-1].cwd is None
 
 
 def test_broken_parser_and_broken_text_are_told_apart(tmp_path: Path):

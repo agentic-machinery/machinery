@@ -31,6 +31,12 @@ _CWD = "/cwd"  # not a variable name, so it shares the environment's scoping
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # An active glob or brace expansion; a lone ``[`` is the test program.
 PATTERN = re.compile(r"[*?]|\[[^\]]+\]|\{[^}]*(?:,|\.\.)[^}]*\}")
+# ``n=5``, ``n[1]+=5``, ``n++`` or ``++n`` inside a word; ``--name`` at the start of a word is an option.
+_SETS = re.compile(
+    r"([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:\+\+|--|<<=|>>=|[-+*/%&|^]?=(?!=))|(?:\+\+|(?<=.)--)\s*([A-Za-z_]\w*)"
+)
+# Programs that take ``name[subscript]`` operands.
+_SUBSCRIPTS = frozenset({"read", "unset", "printf", "test", "[", "wait", "mapfile", "readarray", "getopts"})
 # Programs that run text the walk does not see in this shell, and programs that set the names they get.
 _MOVERS = frozenset({"cd", "pushd", "popd"})
 _OPAQUE = frozenset({"source", ".", "eval", "trap"})
@@ -123,14 +129,14 @@ def commands(command: str, *, cwd: str | None, inherited: Mapping[str, str]) -> 
     return walk.found
 
 
-def _nodes(node: object) -> Iterator[dict]:
-    """Every tree node at or below ``node``, in no particular order."""
+def _nodes(node: object, *, skip: str = "") -> Iterator[dict]:
+    """Every tree node at or below ``node``, in no particular order; ``skip`` leaves out one field."""
     pending = [node]
     while pending:
         item = pending.pop()
         if isinstance(item, dict):
             yield item
-            pending.extend(item.values())
+            pending.extend(value for key, value in item.items() if key != skip)
         elif isinstance(item, list):
             pending.extend(item)
 
@@ -155,6 +161,35 @@ def _bound_here(item: dict) -> list[str]:
     if kind in ("BinaryArithm", "UnaryArithm") and re.fullmatch(r"[^=!<>]*=|<<=|>>=|\+\+|--", item["Op"]):
         return [m.group() for part in _nodes(item["X"]) if (m := _NAME.match(str(part.get("Value", ""))))]
     return []
+
+
+def _evaluates(item: dict) -> bool:
+    """Whether this node evaluates words as arithmetic, which runs any assignment in their text."""
+    kind = item.get("Type")
+    if kind == "CallExpr":
+        words = _argv(item)
+        return bool(words) and (words[0] == "let" or words[0] in _SUBSCRIPTS)
+    if kind in ("BinaryTest", "UnaryTest"):
+        return item["Op"] in ("-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-v")
+    if kind == "DeclClause":
+        return not _plain_flags(item)
+    return kind in ("ArithmExp", "ArithmCmd", "LetClause", "CStyleLoop") or bool(item.get("Index") or item.get("Slice"))
+
+
+def _set_in_text(tree: dict) -> set[str]:
+    """Names that arithmetic may set from inside a word: ``[[ 1 -eq n++ ]]``, ``A='n=5'; ((A))``.
+
+    A name that is itself computed (``A="$B=5"``) is not found.
+    """
+    if not any(map(_evaluates, _nodes(tree))):
+        return set()
+    texts = [str(item["Value"]) for item in _nodes(tree, skip="Hdoc") if item.get("Type") in ("Lit", "SglQuoted") and item.get("Value")]
+    return {name for text in texts for pair in _SETS.findall(text) for name in pair if name}
+
+
+def _computed(clause: dict) -> bool:
+    """Whether a ``declare`` or ``export`` gets a word that only the run knows."""
+    return any(_static(word) is None for word in _operands(clause))
 
 
 def _argv(call: dict) -> list[str | None]:
@@ -187,8 +222,12 @@ def _programs(node: object) -> set[str | None]:
 
 def _plain_flags(clause: dict) -> bool:
     """Whether a ``declare`` or ``export`` stores its values as written."""
-    options = [arg["Value"] for arg in clause.get("Args") or [] if arg.get("Naked") and arg.get("Value")]
-    return all(re.fullmatch("-[gprx]+", _static(option) or "") for option in options)
+    return all(re.fullmatch("-[gprx]+", _static(option) or "") for option in _operands(clause))
+
+
+def _operands(clause: dict) -> list[dict]:
+    """The options and computed words of a ``declare`` or ``export``; a plain name is not among them."""
+    return [arg["Value"] for arg in clause.get("Args") or [] if arg.get("Naked") and arg.get("Value")]
 
 
 def _static(word: dict) -> str | None:
@@ -219,7 +258,10 @@ class _Walk:
         functions = [item for item in _nodes(tree) if item.get("Type") == "FuncDecl"]
         flagged = [item for item in _nodes(tree) if item.get("Type") == "DeclClause" and not _plain_flags(item)]
         self.volatile = {name for item in functions + flagged for name in _bound_names(item)}
-        self.opaque = not _OPAQUE.isdisjoint(_programs(functions))  # a call may change every variable
+        self.volatile |= _set_in_text(tree)
+        computed = [item for item in flagged if item["Variant"]["Value"] != "export" and _computed(item)]
+        # A call may change every variable, or an unknown variable has an unknown attribute.
+        self.opaque = bool(computed) or not _OPAQUE.isdisjoint(_programs(functions))
         self.call_moves = not _MOVERS.isdisjoint(_programs(functions))  # ... or the directory
 
     # -- values --------------------------------------------------------------
@@ -320,7 +362,9 @@ class _Walk:
             if to is None or (here is None and not to.startswith("/")) or words[-1].pattern:
                 self.env[_CWD] = HOLE
             else:
-                self.env[_CWD] = frozenset({(os.path.realpath(os.path.join(here or "/", to)),)})
+                there = os.path.realpath(os.path.join(here or "/", to))
+                # ``cd`` into a missing directory stays here; the command may also create it first.
+                self.env[_CWD] = frozenset({(there,)}) if os.path.isdir(there) else HOLE
         elif name in _OPAQUE or (_binds(texts) and None in texts):
             self._forget(self.env)
         elif name is None or _binds(texts):
@@ -387,7 +431,7 @@ class _Walk:
         elif kind == "DeclClause":
             for assign in node.get("Args") or []:
                 self._assign(assign)
-            if not _plain_flags(node) and node["Variant"]["Value"] != "export":
+            if _computed(node) or (not _plain_flags(node) and node["Variant"]["Value"] != "export"):
                 self._forget(set(self.env) - {_CWD})  # a nameref or computed operand may bind any name
         elif kind == "BinaryCmd" and node["Op"] in ("&&", "||"):
             self.statements([node["X"]])
