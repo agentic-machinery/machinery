@@ -1172,7 +1172,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     # resume, which reads the started task's record at once and would cancel a queued one as unproven).
     if (submission is not None and orchestrator is None and expected_head is None
             and not (args.dry_run or args.print_advisory_binding)):
-        submission.bind(args, agent, info["key"], task_id, brief.encode())
+        pin = account_choice["chosen"] if account_choice and account_choice["source"] == "explicit" else None
+        submission.bind(args, agent, info["key"], task_id, brief.encode(), pin)
     raw_owned_paths = list(args.owned_path or ())
     if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
         raise ValueError("external repository writes require --owned-path")
@@ -1890,7 +1891,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
         gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
-                else submission.publishing(str(gate_fields["server"])))
+                else submission.publishing(str(gate_fields["server"]),
+                                           None if decision is None or decision.meter is None else decision.meter.meter))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         launch_limits: dict = {}
         if submission is not None and submission.run_nonce is not None:
