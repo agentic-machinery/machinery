@@ -28,6 +28,7 @@ from typing import Any
 
 from lu_machinery.api import model_stats_rows
 from lu_machinery.common import json_depth
+from lu_machinery.common.task_store_paths import collector_task_batch, read_monitor_task
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.store import HANDOFF_RECEIPT_KEY, TERMINAL
@@ -528,7 +529,12 @@ def _merge_duplicate_records(existing: dict[str, Any], incoming: dict[str, Any])
 
 
 def _load_task_store(tasks_dir: Path) -> tuple[list[dict[str, Any]], int, str | None]:
-    """Read hot + archive task records without following symlinks on the root directory."""
+    """Read hot + archive task records without following symlinks on the root directory.
+
+    Inside a Monitor collector cycle the records come from its shared inventory, which has
+    already opened and parsed every file and keeps the fields this report reads. Opening them
+    here again cost the collector a second full parse and the whole store in memory.
+    """
     try:
         root_stat = os.lstat(tasks_dir)
     except FileNotFoundError:
@@ -557,10 +563,14 @@ def _load_task_store(tasks_dir: Path) -> tuple[list[dict[str, Any]], int, str | 
         if getattr(err, "errno", None) != errno.ENOENT:
             unreadable += 1
 
+    shared = collector_task_batch(tasks_dir) is not None
     for path in iter_task_records(tasks_dir, include_archive=True, on_error=on_error, report_non_regular=True):
         try:
-            resolved_path, raw = read_task_record_bytes(path, tasks_dir=tasks_dir)
-            parsed = parse_task_record(resolved_path, raw, display_unknown_schema=True)
+            if shared:
+                parsed = read_monitor_task(path, tasks_dir=tasks_dir, display_unknown_schema=True)
+            else:
+                resolved_path, raw = read_task_record_bytes(path, tasks_dir=tasks_dir)
+                parsed = parse_task_record(resolved_path, raw, display_unknown_schema=True)
         except FileNotFoundError:
             continue
         except (OSError, ValueError):

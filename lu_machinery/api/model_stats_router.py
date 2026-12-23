@@ -3370,7 +3370,9 @@ async def model_stats(
                     "samples is that reply text alone; tokens is the token-use summary alone"),
     ctx: MonitorContext = Depends(get_ctx),
 ) -> JSONResponse:
-    """Serve one window of the cached snapshot; a refresh runs off-loop with the shared single flight.
+    """Write and review outcomes per model, effort, role and task class over one window.
+
+    Serve one window of the cached snapshot; a refresh runs off-loop with the shared single flight.
 
     With no snapshot yet (a fresh Monitor), the request itself starts or joins that flight (and schedules no
     background refresh beside it), waits for it up to ``COLD_WAIT_SECONDS`` and is answered as soon as it finishes,
@@ -3457,7 +3459,9 @@ async def model_stats(
 
 @router.get("/planning")
 def model_planning(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) -> JSONResponse:
-    """Planning data is independent of the selected model-statistics window.
+    """Open-issue blocker ranking, ready cards with disjoint write paths and pool allowance at next reset.
+
+    Planning data is independent of the selected model-statistics window.
 
     Issue references are public only while GitHub confirms their exact repository public now.
     """

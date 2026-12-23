@@ -25,7 +25,10 @@ async def coordination_task(
     request: Request,
     ctx: MonitorContext = Depends(get_ctx),
 ):
-    """Ledger tasks have no visibility proof. Check the caller before looking up the task."""
+    """One coordination ledger task, for local callers only.
+
+    Ledger tasks have no visibility proof. Check the caller before looking up the task.
+    """
     if (refusal := local_body_read_refusal_response(request)) is not None:
         return refusal
 
