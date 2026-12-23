@@ -263,22 +263,17 @@ def _agy_seconds_left(mode: str) -> float | None:
     return AGY_PROVIDER_SECONDS[mode] - AGY_ANSWER_MARGIN - max(age, 0)
 
 
-def _alarm_by(ends: float) -> None:
-    """Let the alarm ring no later than the monotonic time ``ends``, and never move a running alarm later.
+def _set_alarm(ends: float) -> None:
+    """Let the alarm ring no later than the monotonic time ``ends``; when that has passed, it rings here.
 
-    A re-entry leaves its alarm running. The timer takes a duration, so a delay just before it is set
-    moves its end. It is therefore read back, between two readings of the clock: a delay between any
-    of them only makes the check stricter.
+    The timer takes a duration, so a delay just before it is set moves its end. It is therefore read back,
+    before the clock: a delay between the two only makes the check stricter.
     """
-    while True:
-        before, armed, now = time.monotonic(), signal.getitimer(signal.ITIMER_REAL)[0], time.monotonic()
-        if 0 < armed <= ends - now:
-            return
-        if armed:
-            ends = min(ends, before + armed)
-        if ends - now <= 0.01:
-            signal.raise_signal(signal.SIGALRM)  # Too late: the handler denies here and ends the process.
-        signal.setitimer(signal.ITIMER_REAL, ends - now - 0.01)
+    while not 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= ends - time.monotonic():
+        left = ends - time.monotonic() - 0.01
+        if left <= 0:
+            signal.raise_signal(signal.SIGALRM)
+        signal.setitimer(signal.ITIMER_REAL, left)
 
 
 def run_native_hook(mode: str) -> int:
@@ -290,10 +285,13 @@ def run_native_hook(mode: str) -> int:
     overdue = "HOOK-BOOTSTRAP-FAILED: [hook_timeout] installed guard exceeded its time limit"
     previous = signal.signal(signal.SIGALRM, lambda *_: end_agy_denied(overdue))
     try:
-        now, seconds = time.monotonic(), _agy_seconds_left(mode)
-        if seconds is None:
-            return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
-        _alarm_by(now + seconds)
+        # An alarm that runs already is the one of this hook run, kept through the exec of a re-entry: a new
+        # process starts without one. It stays as it is and only gets this handler.
+        if not signal.getitimer(signal.ITIMER_REAL)[0]:
+            now, seconds = time.monotonic(), _agy_seconds_left(mode)
+            if seconds is None:
+                return _refuse_hook(mode, "hook_start_unknown", "the start of this hook process could not be read")
+            _set_alarm(now + seconds)
         return _run_native_hook(mode)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)

@@ -366,10 +366,12 @@ class Clock:
     ITIMER_REAL, SIGALRM = signal.ITIMER_REAL, signal.SIGALRM
 
     def __init__(self, delays, end):
-        self.now, self.end, self.delays, self.step = 0.0, end, delays, 0
+        self.now, self.paused, self.end, self.delays, self.step = 0.0, 0.0, end, delays, 0
 
     def monotonic(self):
-        self.now += self.delays.get(self.step, 0)
+        if self.step in self.delays:
+            self.paused = self.now  # The process last ran at this time.
+            self.now += self.delays[self.step]
         self.step += 1
         if self.end is not None and self.now >= self.end:
             raise Denied
@@ -390,7 +392,7 @@ class Clock:
         raise Denied
 
 
-@pytest.mark.parametrize("inherited", [None, 5, 9])
+@pytest.mark.parametrize("inherited", [None, 5, 7.99])
 def test_no_delay_moves_the_agy_deadline(monkeypatch, inherited):
     """Defect class: a timer that is set or checked from an old reading, cleared or replaced, and ends after the deadline."""
     ends = []
@@ -400,7 +402,7 @@ def test_no_delay_moves_the_agy_deadline(monkeypatch, inherited):
 
     monkeypatch.setattr(config, "_run_native_hook", guards)
     monkeypatch.setattr(config, "_agy_seconds_left", lambda mode: 8 - clock.monotonic())
-    finished, limit = 0, min(8, inherited or 8)
+    finished, limit = 0, inherited or 8
     places = [delays for count in range(4) for delays in itertools.combinations(range(24), count)]
     for place in places:
         for delays in itertools.product((1.3, 3), repeat=len(place)):
@@ -412,6 +414,7 @@ def test_no_delay_moves_the_agy_deadline(monkeypatch, inherited):
                 config.run_native_hook(config.AGY_BASH_MODE)
                 finished += 1
             assert all(end is not None and end <= limit + 1e-6 for end in ends), (place, delays, ends)
+            assert clock.paused <= limit or ends, (place, delays)  # Denied as soon as it runs after the limit.
     assert finished > 100
 
 
