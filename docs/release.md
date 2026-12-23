@@ -1093,6 +1093,17 @@ and the dirt audit run as modules of the installed release through that
 command's bootstrap (`"$LEARN_UKRAINIAN_PYTHON" -I -m
 agents_extensions.shared.hooks.<hook>`).
 
+AGY works the same way: `lu-machinery-hook-v2 agy-bash-guards` on `run_command`
+runs the secret-print and the primary-write guard in one process, and
+`agy-primary-write` covers `write_file|edit_file`. The deploy writes this pair in
+place of the documented `agy-secret-print` and `agy-primary-write` entries. It
+leaves an edited pair as written.
+
+AGY's own outcome at its hook timeout is unknown, so each entry denies two seconds
+before the shortest timeout it may be registered with: 20 seconds for
+`agy-bash-guards`, 10 for the other two. The time counts from the start of the hook
+process and includes a worker's re-entry on its admitted release.
+
 The deploy copies no Python hook module into a consumer: a copy in the product
 tree could be imported in place of the pinned release. A consumer command that
 names `$CLAUDE_PROJECT_DIR/.claude/hooks/<hook>.py`, or the same path under

@@ -215,6 +215,8 @@ def test_matchers_cover_native_tool(tmp_path, matcher):
         ("disabled_group", "disabled"),
         ("non_string_matcher", "invalid_matcher"),
         ("empty_hooks", "invalid_command"),
+        ("list_command", "invalid_command"),
+        ("object_command", "invalid_command"),
     ],
 )
 def test_bad_registration_refuses(tmp_path, failure, reason):
@@ -249,6 +251,8 @@ def test_bad_registration_refuses(tmp_path, failure, reason):
             group["hooks"] = []
         elif failure == "shell_command":
             hook["command"] += " ; true"
+        elif failure in {"list_command", "object_command"}:
+            hook["command"] = [hook["command"]] if failure == "list_command" else {"command": hook["command"]}
         else:
             args = shlex.split(hook["command"])
             args[1 if failure == "script" else 0] = "../absent.py" if failure == "script" else "../.venv/bin/python"
@@ -400,11 +404,43 @@ def test_install_twice_byte_equal_preserves_user_and_driver_hooks(tmp_path):
     config.install_worktree_guard(cwd)
     assert path.read_bytes() == first
     result = json.loads(first)
-    assert {key: value for key, value in result.items() if key != config.GUARD_NAME} == original
+    assert result == original | config._agy_guard_pair(config.native_hook_command)
     assert list(result).count(config.GUARD_NAME) == 1
     assert path.stat().st_mode & 0o777 == 0o600
     assert config.check_hook_config((path,)).passed
     assert not (cwd / ".venv").exists()
+
+
+@pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize("written", ["installer", "primary first", "primary only", "deployer", "edited", "float", "duplicate"])
+def test_provision_replaces_only_the_generated_separate_pair(tmp_path, written):
+    """Defect class: a reused workspace that keeps two processes for each command, or loses an operator's edit."""
+    separate = {config.GUARD_NAME: config.guard_registration(),
+                config.PRIMARY_GUARD_NAME: config.primary_guard_registration()}
+    if written == "primary first":  # The installer added a missing guard after the existing members.
+        separate = dict(reversed(separate.items()))
+    if written == "primary only":
+        del separate[config.GUARD_NAME]
+    if written in {"edited", "float"}:
+        separate[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = 30 if written == "edited" else 10.0
+    path = tmp_path / ".agents/hooks.json"
+    path.parent.mkdir()
+    user = {"user-hook": {"Stop": [], "note": "\u0457\ud83d"}}
+    path.write_text(json.dumps(user | separate, sort_keys=written == "deployer", indent=2))
+    if written == "duplicate":  # A disabled entry that a reader keeping the last one would hide.
+        path.write_text(path.read_text().replace("{", f'{{"{config.GUARD_NAME}": {{"enabled": false}},', 1))
+    before = path.read_bytes()
+    if written == "duplicate":
+        with pytest.raises(config.AgyHookConfigError, match="invalid_json"):
+            config.provision_workspace_guard(tmp_path)
+    else:
+        config.provision_workspace_guard(tmp_path)
+    if written in {"edited", "float", "duplicate"}:
+        assert path.read_bytes() == before
+    else:
+        assert json.loads(path.read_bytes()) == user | config._agy_guard_pair(config.native_hook_command)
+    refused = {"float": "invalid_timeout", "duplicate": "invalid_json"}.get(written)
+    assert config.check_hook_config((path,)).reason == (refused or "guard_registered")
 
 
 @pytest.mark.usefixtures('configured_roots')
@@ -439,9 +475,37 @@ def test_empty_worktree_installs_bound_interpreter(tmp_path, host_layout):
     path = cwd / ".agents/hooks.json"
     command = json.loads(path.read_text())[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["command"]
     assert command.startswith(f"(exec {shlex.quote(str(host_layout.python))} -I -B -m "
-                              "lu_machinery.agent_runtime.agy_hook_config --run-hook agy-secret-print)")
+                              "lu_machinery.agent_runtime.agy_hook_config --run-hook agy-bash-guards)")
     assert "hook_exec_failed" in command
     assert config.check_hook_config((path,)).passed
+
+
+@pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize(("shell", "primary", "reason"), [
+    ("combined", "narrow", None),
+    ("separate", "wide", None),
+    ("combined", "wide", None),
+    ("separate", "narrow", "primary_guard_mismatch"),
+    ("combined", "absent", None),
+    ("short", "narrow", "invalid_timeout"),
+])
+def test_dispatch_requires_the_primary_guard_on_shell_commands(tmp_path, shell, primary, reason):
+    """Defect class: a worktree whose narrow primary entry stands beside a shell entry that skips that guard."""
+    cwd = dispatch_tree(tmp_path)
+    pair = config._agy_guard_pair(config.native_hook_command)
+    data = {config.GUARD_NAME: config.guard_registration() if shell == "separate" else pair[config.GUARD_NAME]}
+    if shell == "short":
+        data[config.GUARD_NAME]["PreToolUse"][0]["hooks"][0]["timeout"] = config.GUARD_TIMEOUT_FLOOR
+    if primary != "absent":  # A missing entry is provisioned with the wide matcher.
+        data[config.PRIMARY_GUARD_NAME] = (
+            pair[config.PRIMARY_GUARD_NAME] if primary == "narrow" else config.primary_guard_registration())
+    (cwd / ".agents").mkdir()
+    (cwd / ".agents/hooks.json").write_text(json.dumps(data))
+    if reason is None:
+        config.require_dispatch_guards(cwd, tmp_path / "home")
+    else:
+        with pytest.raises(config.AgyHookConfigError, match=reason):
+            config.require_dispatch_guards(cwd, tmp_path / "home")
 
 
 @pytest.mark.usefixtures('configured_roots')

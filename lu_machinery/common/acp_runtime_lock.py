@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Literal
 
 LOCK_REASON_PREFIX = "active ACP execution "
 
@@ -36,7 +37,7 @@ def holds_only_git_pointer(path: Path) -> bool:
         return False
 
 
-def process_start_time(pid: int) -> int | None:
+def process_start_time(pid: int | Literal["self"]) -> int | None:
     """Return the process start time (field 22 of ``/proc/<pid>/stat``).
 
     ``None`` whenever the start time cannot be determined — non-Linux hosts,
