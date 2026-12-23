@@ -436,7 +436,7 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
 
     Defect class (#3320): the caller gets the nonce only after the slow launch steps, or a caller that is gone by
     then stops the launch of the review whose record exists."""
-    from contextlib import nullcontext
+    from contextlib import contextmanager
 
     from lu_machinery.api import model_stats_rows
     from lu_machinery.dispatcher import admission, checks, headroom, host_admission, providers
@@ -513,7 +513,14 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
     monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
-    monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext({"run_nonce": CHILD_NONCE}))
+
+    @contextmanager
+    def reserve(*_args, on_published, **_kwargs):
+        hold = {"run_nonce": CHILD_NONCE}
+        on_published(hold)
+        yield hold
+
+    monkeypatch.setattr(host_admission, "reserve", reserve)
 
     started_cwds: list[Path] = []
 
@@ -534,8 +541,7 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
             context.setattr(sys, "stdout", os.fdopen(writer, "w"))
         code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Round 2 review brief."))
         if caller_gone:
-            with pytest.raises(BrokenPipeError):
-                sys.stdout.close()
+            sys.stdout.close()  # what the process does at its end: a second failure would replace its exit status
     assert code == 0
     assert before_launch == ["" if caller_gone else f"review-round-2\n{CHILD_NONCE}\n"]
     assert capsys.readouterr().out == ""
@@ -755,7 +761,7 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
         monkeypatch.setattr(git, "review_budget_lock", lambda *a, **k: nullcontext(None))
         monkeypatch.setattr(git, "registry_path", lambda *a, **k: None)
         monkeypatch.setattr(git, "create_worktree", lambda *a, **k: None)
-        monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext({"run_nonce": CHILD_NONCE}))
+        monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext(None))
         monkeypatch.setattr(
             worker, "start",
             lambda *a, **k: (_ for _ in ()).throw(
@@ -774,7 +780,7 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
     raw_out = capsys.readouterr().out
     assert code == 3
-    assert json.loads(raw_out.splitlines()[-1]) == expected
+    assert json.loads(raw_out) == expected
     for forbidden in ("codex:b", "/home/", ".secret"):
         assert forbidden not in raw_out
 

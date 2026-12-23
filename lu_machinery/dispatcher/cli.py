@@ -1864,13 +1864,13 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn, **queued,
                 placement_decision=placement_decision, peer_room=peer_room,
                 review=read_only_review, observation=observation,
+                # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
+                on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
             if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):
                 raise host_admission.Refused(f"❌ {late_pause}", 3, refusal_reason=RefusalReason.RELEASE_PAUSED)
-        # The hold is this run's task record. The slow steps follow, and the caller's shell may not outlast them.
-        _announce(task_id, hold["run_nonce"])
         with record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id, hold=hold):
             if binding:
                 store.check_review_attempt(binding)  # the supervisor claims it (review_attempt.run)

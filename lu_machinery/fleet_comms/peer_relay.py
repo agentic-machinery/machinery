@@ -1087,6 +1087,9 @@ class _Relayed(io.StringIO):
         self._caller.write(text)
         self._caller.flush()
 
+    def fileno(self) -> int:
+        return self._caller.fileno()  # what the announcement points at the null device when the caller is gone
+
 
 def _dispatch_review(
     request: Mapping[str, Any], record: Mapping[str, Any], body: str, repo: str, pr: int, head: str, branch: str,
