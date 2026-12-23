@@ -394,6 +394,34 @@ def build_parser() -> argparse.ArgumentParser:
     grant.add_argument("--reason", required=True, help="Nonempty reason for the approved scope addition")
     grant.add_argument("--approval-ref", required=True,
                        help="Fleet Comms message ID or comment URL; stored as given, never fetched")
+    request = subs.add_parser(
+        "request-paths", help="Get harmless extra owned paths for your own running task at once",
+        description="Ask the dispatcher for extra owned paths by the rule in config/path_grants.yaml.\n"
+        "For the running write task itself. A refused path needs the coordinator's grant-paths.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} request-paths \"$LEARN_UKRAINIAN_DISPATCH_TASK_ID\" "
+        "--run-nonce NONCE --owned-path tests/api/test_news_router.py --reason 'Pins the renamed field'\n"
+        "Outputs: JSON receipt with task, nonce, grant id, paths, rule per path and effective scope.\n"
+        "Side effects: appends an automatic grant to the task record; all paths are granted or none.\n"
+        "Exit codes: 0 durable grant or identical retry; 1 operational failure; 2 refused, with\n"
+        "  path_grant_needs_coordinator and the reason when the coordinator can still grant it.\n"
+        "Related: grant-paths; path-grants; lu_machinery/config/path_grants.yaml.",
+    )
+    request.add_argument("task_id", help="Your own dispatch task ID, e.g. worker-42")
+    request.add_argument("--run-nonce", required=True, help="Exact run nonce of this run")
+    request.add_argument("--owned-path", action="append", required=True,
+                         help="Literal file, e.g. tests/api/test_news_router.py (repeatable; no directories)")
+    request.add_argument("--reason", required=True, help="Why the task needs the path; the reviewer reads it")
+    audit = subs.add_parser(
+        "path-grants", help="Audit owned-path grants per day",
+        description="Count owned-path grants per day and list every path granted without the coordinator.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} path-grants --days 7\n"
+        "Outputs: JSON with grants_per_day (automatic, coordinator) and automatic_paths. No side effects.\n"
+        "Exit codes: 0 printed; 2 invalid request.\n"
+        "Related: request-paths; grant-paths; lu_machinery/config/path_grants.yaml.",
+    )
+    audit.add_argument("--days", type=int, default=1, help="UTC days to cover, today included (default: 1)")
     handoff = subs.add_parser(
         "handoff-receipt", help="Record a running orchestrator turn's one handoff receipt",
         description="Record the handoff receipt an orchestrator turn needs to settle done.\n"
@@ -1110,6 +1138,10 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if verified_task_inputs:
         manifest = task_inputs.format_prompt_manifest(task_id, verified_task_inputs)
         prompt_text = prompt_text.rstrip("\r\n") + "\n\n" + manifest
+    if args.mode == "read-only" and args.pr is not None and not args.review_attempt:
+        from lu_machinery.dispatcher import path_grants
+
+        prompt_text += path_grants.review_note(os.environ.get(ownership.TASK_ID_ENV), args.branch, args.repo)
     prompt = prompt_text.encode()
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
         account_choice = choose_account(args, agent, "orchestrator" if orchestrator_requested else None)
@@ -2260,6 +2292,7 @@ _SAFE_LOWER_CODE = re.compile(r"[a-z][a-z0-9_]{1,63}")
 _MODEL_PAUSE_CODES = frozenset({
     "MODEL_PAUSED",
     "MODEL_PAUSE_POLICY_UNREADABLE",
+    "MODEL_PAUSE_POLICY_INVALID",
     "MODEL_HEADROOM_MONITOR_UNAVAILABLE",
     "MODEL_HEADROOM_USAGE_UNKNOWN",
     "MODEL_HEADROOM",
@@ -2542,6 +2575,25 @@ def main(
                 print(f"dispatcher: grant failed ({type(exc).__name__})", file=sys.stderr)
                 return 1
             print(json.dumps(result, indent=2))
+            return 0
+        if args.command == "request-paths":
+            from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+
+            if placed or agy_broker:
+                raise ValueError("path_grant_needs_coordinator: this task cannot reach the task store yet")
+            if os.environ.get(TASK_ID_ENV) != args.task_id:
+                raise ValueError("request-paths serves only the running task itself; a coordinator uses grant-paths")
+            try:
+                result = store.auto_grant_paths(args.task_id, args.run_nonce, args.owned_path, args.reason)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"dispatcher: path request failed ({type(exc).__name__})", file=sys.stderr)
+                return 1
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == "path-grants":
+            from lu_machinery.dispatcher import path_grants
+
+            print(json.dumps(path_grants.report(args.days), indent=2))
             return 0
         if args.command == "handoff-receipt":
             receipt = store.record_handoff_receipt(
