@@ -1491,9 +1491,11 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
     (3, "CHANGES_REQUESTED", "reviewed", True, False),
     (2, "CHANGES_REQUESTED", "reviewed", False, False),
     (0, None, "pushed", False, False),
+    (3, "CHANGES_REQUESTED", "pruned", False, True),
+    (4, None, "merged", "merge", False),
 ], ids=["rejected-at-cap", "unreviewed-past-cap", "verdict-unpublished", "merge-rejected-at-cap", "merge-rejected-round-left",
         "approved-at-cap", "half-approved-pair-at-cap", "half-approved-pair-round-left", "cto-extension", "round-left",
-        "first-round"])
+        "first-round", "local-records-pruned", "unreviewed-clean-merge-at-cap"])
 def test_write_start_is_refused_only_when_its_push_could_get_no_review(
     monkeypatch, tmp_path, rounds, last, live, extended, refused,
 ):
@@ -1511,8 +1513,11 @@ def test_write_start_is_refused_only_when_its_push_could_get_no_review(
         (tasks / filename).unlink()
     for index in range(rounds):
         final = index == rounds - 1
-        head = SHA if final and live == "reviewed" else f"{index + 1:040x}"
-        write_task(tasks, task_id=f"round-{index}", pr=42, worktree_base_sha=head)
+        head = SHA if final and live != "pushed" else f"{index + 1:040x}"
+        if live == "merged" and final:  # nobody dispatched its free review yet
+            break
+        if live != "pruned":
+            write_task(tasks, task_id=f"round-{index}", pr=42, worktree_base_sha=head)
         verdict = last if final else "APPROVED" if extended == "merge" and index == rounds - 2 else "CHANGES_REQUESTED"
         if verdict == "SCOPED":  # one approval of a mixed-family pair: the head still waits for the other
             comments.append({**recorded_verdict(head, "APPROVED"), "body": recorder.build_comment(
@@ -1554,7 +1559,7 @@ def test_write_start_is_not_refused_when_the_budget_cannot_be_read(monkeypatch, 
     def unreadable(*_args, **_kwargs):
         raise recorder.RecordError("comments unavailable")
 
-    monkeypatch.setattr(recorder, "dispatch_budget_check", unreadable)
+    monkeypatch.setattr(recorder, "budget_check", unreadable)
     checks.check_write_review_budget(SimpleNamespace(pr=42, branch="topic"), {"github": "owner/repo"}, SHA)
     assert "review budget of the publish branch not checked (comments unavailable)" in capsys.readouterr().err
 

@@ -3711,7 +3711,7 @@ def budget_admission(
     It writes nothing; ``fetch=False`` also leaves the default-branch ref as it is.
     ``report_usage`` includes the count from the same ledger and effective cap as admission.
     ``recording_seat`` is the recorded reviewer's family and review profile, None at dispatch.
-    ``next_round`` also refuses when ``sha`` is charged, not approved, and a head pushed on it would find no round.
+    ``next_round`` also refuses when ``sha`` cannot land and a head pushed on it would find no round.
     """
     charging = partial(
         _charging,
@@ -3781,11 +3781,13 @@ def budget_admission(
             recording_run=recording_run,
         )
         if next_round:
-            verdicts = [marker["verdict"] for _, marker in _trusted_markers(comments, login) if marker["sha"] == sha]
             rounds = cache(partial(charging, sha=_NEXT_HEAD))
-            # A fully approved head may still land, take a clean base merge or use the repair round.
-            approved = "APPROVED" in verdicts and _fully_approved(comments, sha, login, **approval_context(sha))
-            if not approved and (verdicts or sha in rounds().rounds):
+            # A fully approved head may still land, take a clean base merge or use the repair round. So may a head whose
+            # own review is free (``receipt``): a clean base merge of an approved head, or its repair.
+            approved = any(marker["sha"] == sha and marker["verdict"] == "APPROVED"
+                           for _, marker in _trusted_markers(comments, login)
+                           ) and _fully_approved(comments, sha, login, **approval_context(sha))
+            if not approved and not receipt:
                 require_review_round_within_budget(
                     comments, _NEXT_HEAD, login, budget=budget, pr=number, approval_context=approval_context,
                     # The next head is unknown, so it proves no merge itself; an earlier clean merge keeps its exemption.
@@ -6005,7 +6007,7 @@ def _open_pr_number(repository: str, branch: str) -> int | None:
 
 def dispatch_budget_check(
     repository: str, *, number: int | None, branch: str | None, head: str, task_root: Path,
-    review_profile: str | None = None, review_mode: str | None = None, next_round: bool = False,
+    review_profile: str | None = None, review_mode: str | None = None,
 ) -> dict[str, Any] | None:
     """Refuse a review dispatch at ``head`` once its PR's charged or reserved heads reach the budget.
 
@@ -6016,7 +6018,6 @@ def dispatch_budget_check(
     Other repositories defer to it when a prior head has an outcome requirement or charged
     heads reach the default or repository cap.
     A branch with no open PR uses the repository's standard budget.
-    ``next_round`` asks for a write whose push needs a round after ``head``; its new PR would start with a full budget.
     """
     from lu_machinery.api import model_stats_rows
     from lu_machinery.review.review_lineage import (
@@ -6035,7 +6036,7 @@ def dispatch_budget_check(
             number = _open_pr_number(repository, branch)
         if number is not None:
             return budget_check(repository, number, task_root=task_root, head=head,
-                                review_profile=review_profile, review_mode=review_mode, next_round=next_round)
+                                review_profile=review_profile, review_mode=review_mode)
     with task_archive_lock(task_root):
         records = _budget_review_records(task_root, repository)
         pr_view = None
@@ -6054,13 +6055,13 @@ def dispatch_budget_check(
             raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
         if any(repo_id == repo and pr == number and reviewed != head
                for _, repo_id, pr, reviewed, _ in requirements):
-            return budget_check(repository, number, task_root=task_root, head=head, next_round=next_round)
+            return budget_check(repository, number, task_root=task_root, head=head)
     if not records:
         # With no recorded or reserved review rounds, the first round fits every declared budget.
         return None
     # The full check must see a recovery even when the head is unchanged or the normal budget has room.
     if number is not None and provider_crash_recovery(runs, (), "") is not None:
-        return budget_check(repository, number, task_root=task_root, head=head, next_round=next_round)
+        return budget_check(repository, number, task_root=task_root, head=head)
     budget = repository_review_rounds(repository)
     heads = dispatched_rounds(runs=runs, comments=(), login="")
     # Only the full check reads the CTO extension when the default or repository cap is reached.
@@ -6068,9 +6069,7 @@ def dispatch_budget_check(
         return None
     # A head already counted opens no round, unless only zero-finding BLOCKEDs count there: those may be
     # the lineage's uncharged capability failure, which only the PR's comments and rulings decide (#12717).
-    if head in heads and not next_round and (number is None or not capability_candidates_only(runs, head)):
-        return None
-    if next_round and number is None:
+    if head in heads and (number is None or not capability_candidates_only(runs, head)):
         return None
     if number is None:
         roles = _budget_roles(task_root, repository, number=None, branch=branch, charged=heads)
@@ -6078,7 +6077,7 @@ def dispatch_budget_check(
             f"REVIEW_BUDGET_EXHAUSTED: branch {branch} has {len(heads)} charged or reserved heads and no open PR; "
             f"its budget is {budget} rounds; {roles}; budget end is never approval, escalate instead"
         )
-    return budget_check(repository, number, task_root=task_root, head=head, next_round=next_round)
+    return budget_check(repository, number, task_root=task_root, head=head)
 
 
 RECORDER_COMMAND = '"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict'

@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery.config_layer import load_config_data
-from lu_machinery.dispatcher import brief_gate, checks, cli, git, store, worker
+from lu_machinery.dispatcher import brief_gate, checks, cli, git, queue, store, worker
+from lu_machinery.fleet import ignored_task_output
 from lu_machinery.review import record_cf_verdict as recorder
 from tests.dispatcher.conftest import run_git
 from tests.helpers import current_sol
@@ -611,6 +612,18 @@ def test_a_write_based_on_an_open_prs_head_needs_the_branch_it_publishes(admissi
     assert admission_dispatch.dispatch(*flags, "--base", "origin/merged", "--dry-run") == 0
     assert asked == ["topic"] * 4 + ["merged"]
 
+    # A borrowed tree brings its own branch, whatever its base says; its record names no publish branch either.
+    borrowed = repo / ".worktrees/dispatch/codex/borrowed"
+    run_git(repo, "worktree", "add", "-q", "-b", "topic", str(borrowed), head)
+    for base in ("origin/topic", "origin/main"):
+        for extra in (["--dry-run"], []):
+            assert admission_dispatch.dispatch(*flags, "--cwd", str(borrowed), "--base", base, *extra) == 2
+            error = capsys.readouterr().err
+            assert "publish_branch_required" in error and "--branch topic without --cwd" in error
+    run_git(borrowed, "switch", "-q", "-c", "free")
+    assert admission_dispatch.dispatch(*flags, "--cwd", str(borrowed), "--dry-run") == 0, capsys.readouterr().err
+    assert not admission_dispatch.spawned
+
     asked.clear()
     assert admission_dispatch.dispatch(*flags, "--base", "origin/main", "--dry-run") == 0
     monkeypatch.setattr(git, "publish_start", lambda *_: (head, "origin"))
@@ -625,6 +638,8 @@ def test_a_write_based_on_an_open_prs_head_needs_the_branch_it_publishes(admissi
     capsys.readouterr()
     assert admission_dispatch.dispatch(*flags, "--base", "origin/topic", "--dry-run") == 2
     assert "publish_branch_unverified" in capsys.readouterr().err
+    assert admission_dispatch.dispatch(*flags, "--cwd", str(borrowed), "--dry-run") == 0
+    assert "cannot read whether free heads an open PR (GitHub did not answer)" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("fixed_pool")
@@ -635,6 +650,7 @@ def test_a_write_based_on_an_open_prs_head_needs_the_branch_it_publishes(admissi
     ("budget", 2, "REVIEW_BUDGET_EXHAUSTED: fixture"),
     ("path", 2, "worktree path already exists"),
     ("branch", 2, "branch already exists: codex/adm-worker"),
+    ("queued", 2, "task id already queued for another job"),
 ])
 def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkeypatch, capsys, gate, status, message):
     """Defect class (#3171): a dry run prints a plan for a start that is then refused."""
@@ -653,18 +669,25 @@ def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkey
         borrowed = repo / ".worktrees/dispatch/codex/borrowed"
         run_git(repo, "worktree", "add", "-q", "-b", "borrowed", str(borrowed), head)
         monkeypatch.setattr(host_admission, "turn_tree_refusal", lambda _: message)
+        monkeypatch.setattr(recorder, "_open_pr_number", lambda *_: None)
         flags += ["--cwd", str(borrowed)]
     elif gate == "path":
         (repo / ".worktrees/dispatch/codex/adm-worker").mkdir(parents=True)
     elif gate == "branch":
         run_git(repo, "branch", "codex/adm-worker", head)
+    elif gate == "queued":
+        queue.directory().mkdir(parents=True)
+        waiting = {"task_id": "adm-worker", "run_nonce": "0" * 32, "file": "waiting.json"}
+        monkeypatch.setattr(queue, "tickets", lambda *_: [waiting])
+        monkeypatch.setattr(queue, "_alive", lambda _: True)
     else:
         def spent(*_args, **asked):
-            assert asked["next_round"] and asked["branch"] == "topic" and asked["head"] == head
+            assert asked["next_round"] and asked["head"] == head
             raise recorder.ReviewBudgetExhausted(message)
 
         monkeypatch.setattr(git, "publish_start", lambda *_: (head, "origin"))
-        monkeypatch.setattr(recorder, "dispatch_budget_check", spent)
+        monkeypatch.setattr(recorder, "_open_pr_number", lambda *_: 42)
+        monkeypatch.setattr(recorder, "budget_check", spent)
         flags += ["--branch", "topic"]
     assert admission_dispatch.dispatch(*flags, "--dry-run") == status
     planned = capsys.readouterr()
@@ -692,6 +715,9 @@ def test_dry_run_reads_branches_from_the_repository_the_start_uses(tree, tmp_pat
     ("nothing", None),
     ("locked", "reason='worktree_remove_failed'"),
     ("dirty", "reason='dirty'"),
+    ("output", None),
+    ("large-output", "reason='removal_refused'"),
+    ("archived", "task id already exists"),
     ("reservation", "reason='unknown'"),
     ("branch", "still exists and is not proven to be this run's"),
     ("unmerged", "still exists and is not proven to be this run's"),
@@ -722,11 +748,19 @@ def test_dry_run_of_a_relaunch_judges_what_the_earlier_run_left(admission_dispat
     store.replace(record)
     if left == "reservation":
         path.mkdir(parents=True)
+    elif left == "archived":
+        archive = admission_dispatch.tasks / "archive"
+        archive.mkdir(exist_ok=True)
+        store.record_path("adm-worker").rename(archive / "adm-worker.json")
     elif left == "branch":
         run_git(repo, "branch", branch, head)
     elif left != "nothing":
         run_git(repo, "worktree", "add", "-q", "-b", branch, str(path), head)
-        if left == "dirty":
+        if "output" in left:
+            (path / "notes.txt").write_text("untracked")
+            if left == "large-output":
+                monkeypatch.setattr(ignored_task_output, "MAX_PRESERVED_BYTES", 3)
+        elif left == "dirty":
             (path / "src/parser.py").write_text("edited")
         elif left == "locked":
             run_git(repo, "worktree", "lock", str(path))
@@ -744,6 +778,6 @@ def test_dry_run_of_a_relaunch_judges_what_the_earlier_run_left(admission_dispat
     for extra in (["--dry-run"], []):
         assert admission_dispatch.dispatch(*flags, *extra) == (0 if refusal is None else 2)
         error = capsys.readouterr().err
-        assert refusal is None or ("task_id_relaunch_refused" in error and refusal in error)
+        assert refusal is None or (refusal in error and (left == "archived" or "task_id_relaunch_refused" in error))
         assert not extra or state() == before
     assert len(admission_dispatch.spawned) == (refusal is None)

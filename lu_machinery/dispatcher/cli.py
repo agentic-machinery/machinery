@@ -863,21 +863,28 @@ def _write_plan(args, repo, info, agent, task_id):
             "workspace_write_base_equals_branch: --base names the same branch as --branch; "
             "use --base origin/main --branch <PR head branch>, with the PR's files as owned paths"
         )
-    base_branch = origin_base.removeprefix("origin/")
-    # An external repository names its own default branch, and its PR heads live in a fork.
-    if args.branch is None and not args.cwd and not info.get("external") and base_branch not in {"main", "HEAD"}:
+
+    def refuse_open_pr_head(source: str, name: str) -> None:
+        """The task could push that PR's head but never accept or settle it (pr_ownership: publish_branch_required)."""
+        # An external repository names its own default branch, and its PR heads live in a fork.
+        if args.branch is not None or info.get("external") or name in {"main", "HEAD"}:
+            return
         from lu_machinery.common.git_credentials import active_slug
         from lu_machinery.review.record_cf_verdict import RecordError, _open_pr_number
 
-        # The task could push that PR's head but never accept or settle it (pr_ownership: publish_branch_required).
         try:
-            number = _open_pr_number(active_slug(info)[0] if info.get("alternate_github") is not None else info["github"], base_branch)
+            number = _open_pr_number(active_slug(info)[0] if info.get("alternate_github") is not None else info["github"], name)
         except (RecordError, OSError, subprocess.SubprocessError) as exc:
-            raise ValueError(f"publish_branch_unverified: cannot read whether {base_branch} heads an open PR ({exc}); "
-                             "retry, or use --base origin/main") from None
+            unread = f"cannot read whether {name} heads an open PR ({str(exc)[:200]})"
+            if source == "--cwd":  # most borrowed trees head none: GitHub being away must not stop them all
+                print(f"dispatcher: {unread}; if it does, the task cannot accept that PR", file=sys.stderr)
+                return
+            raise ValueError(f"publish_branch_unverified: {unread}; retry, or use --base origin/main") from None
         if number is not None:
-            raise ValueError(f"publish_branch_required: --base names the head branch of open PR #{number}; "
-                             f"use --base origin/main --branch {base_branch}")
+            raise ValueError(f"publish_branch_required: {source} names the head branch of open PR #{number}; "
+                             f"use --base origin/main --branch {name}{' without --cwd' if args.cwd else ''}")
+
+    refuse_open_pr_head("--base", origin_base.removeprefix("origin/"))
     start = args.pinned_head or args.base
     remote = None
     if args.branch is not None:
@@ -886,7 +893,10 @@ def _write_plan(args, repo, info, agent, task_id):
             # Never resolve a potentially stale local branch, including in a dry run.
             start, remote = git.publish_start(repo, info, args.branch, task_id)
     exact = {"exact": True} if remote is not None else {}
-    return git.worktree_plan(repo, agent, task_id, start, args.cwd, args.worktree, **exact), remote
+    plan = git.worktree_plan(repo, agent, task_id, start, args.cwd, args.worktree, **exact)
+    if args.cwd:  # a borrowed tree brings its own branch
+        refuse_open_pr_head("--cwd", plan[1])
+    return plan, remote
 
 
 def _announce(task_id: str, run_nonce: str) -> None:
@@ -1847,6 +1857,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if args.dry_run:
         with record_refusal(args, agent, StartRefusal.SETUP):
             check_borrowed_tree()
+            if queue.taken(task_id):
+                raise ValueError(queue._ID_TAKEN)
             if previous is not None:
                 from lu_machinery.dispatcher import worker
 

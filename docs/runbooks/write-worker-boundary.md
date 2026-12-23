@@ -24,7 +24,8 @@ On success the plan shows the start commit, account choice and `brief_gate.appen
 Neither result starts a worker or creates a task, worktree or branch; the base may be fetched.
 Remove the flag to launch the same request.
 A dry run also runs the start checks: account and rate limits, the origin, a taken path or branch,
-a borrowed tree, the review budget and required checks, and the target server's models and accounts.
+a borrowed tree, a queued id, what an earlier never-started run of the id left (by the checks its removal
+runs), the review budget and required checks, and the target server's models and accounts.
 It holds no slot, so a server that fills up afterwards can still refuse the start.
 
 Use a separate line for each field. Keep instructions outside fenced examples and
@@ -50,7 +51,7 @@ Test path: tests/test_reader.py
   with brackets are literal. A declaration never grants ownership.
 * Use `Full-send`, `Full-stop`, a `Delivery` field or a publish branch. Continuing a PR
   requires its branch: `--base origin/main --branch <PR head branch>`. A `--base` that is an
-  open PR's head is refused with `publish_branch_required`. A write on a PR whose next head
+  open PR's head, or a `--cwd` tree on that branch, is refused with `publish_branch_required`. A write on a PR whose next head
   could get no review is refused with `REVIEW_BUDGET_EXHAUSTED`: continue in a fresh PR on
   the CTO's order, or ask the CTO for one more round. For read-only file requests specify inline delivery in the reply
   or a task artifact destination. Findings and file references can use the normal reply.

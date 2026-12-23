@@ -2573,6 +2573,8 @@ def retire_unspawned_run(observed: dict) -> None:
 
 def check_unspawned_run(observed: dict) -> None:
     """Refuse, writing nothing, a dry run whose start ``retire_unspawned_run`` would refuse."""
+    if not store.record_path(observed["task_id"]).exists():  # only the long-term archive holds it: that id stays spent
+        raise ValueError("task id already exists; choose a new task id")
     record = dict(observed)
     goes = {}
     if _tree_needs_retry(record):

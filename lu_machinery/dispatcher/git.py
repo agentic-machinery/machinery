@@ -2448,7 +2448,7 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
             repo, "rev-list", "-n1", *standing, head, "--not", f"--exclude=refs/heads/{branch}", "--all", isolate=True))
 
     salvaged = None
-    if changed or unpublished or preview:
+    if changed or unpublished:
         # Claims are checked before the salvage push, and again under the lock before removal.
         if borrowed():
             return disposition("retained", "borrowed_by_live_task")
@@ -2456,14 +2456,6 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
             tree, tasks_dir=tasks_dir(), repo_root=repo, owner_task_id=record["task_id"])
         if refusal is not None:
             return disposition("retained", "removal_refused", refusal)
-        if preview:
-            with suppress(OSError, subprocess.SubprocessError):
-                # Git removes no worktree that someone holds with ``git worktree lock``.
-                if (Path(_git(tree, "rev-parse", "--absolute-git-dir", isolate=True)) / "locked").exists():
-                    return disposition("error", "worktree_remove_failed", "locked with git worktree lock")
-                if not branch_stays():
-                    return disposition("removed", "clean")
-            return disposition("removed", "branch_kept_unmerged")
         try:
             salvaged = _salvage(record, tree, head, changed)
         except _Kept as kept:
@@ -2498,7 +2490,7 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
         tree, repo_root=repo, reason="dispatch settlement", owner_task_id=record["task_id"],
         releasable=_not_borrowed,
         force=bool(untracked or changed or salvage), dirty_probe=changed_since_inventory, tasks_dir=tasks_dir(),
-        task_record=record, preserve_files=untracked or None, after_removed=_on_removed,
+        task_record=record, preserve_files=untracked or None, after_removed=_on_removed, check_only=preview,
     )
     if removal.action == "skipped":
         if removal.reason == "borrowed_by_live_task":
@@ -2511,7 +2503,8 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
     try:
         if branch_stays():
             return disposition("removed", "branch_kept_unmerged")
-        _git(repo, "update-ref", "-d", f"refs/heads/{branch}", head, isolate=True)
+        if not preview:
+            _git(repo, "update-ref", "-d", f"refs/heads/{branch}", head, isolate=True)
     except (OSError, subprocess.SubprocessError):
         return disposition("removed", "branch_delete_failed", salvage_detail)
     return disposition("removed", "salvaged", salvage_detail) if salvaged else disposition("removed", "clean")
