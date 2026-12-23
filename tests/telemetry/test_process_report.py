@@ -10,7 +10,7 @@ import json
 import os
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1204,3 +1204,116 @@ def test_merge_queue_ejections_removed_with_reason_and_rework_gap_kept(batch_sta
     prom = process_report.render_prometheus(doc)
     assert 'metric="merge_queue_ejections"' not in prom
     assert 'lu_process_metric_value{metric="rework_after_merge"' not in prom
+
+
+def _counted(root: Path, at: datetime, **dropped: int) -> None:
+    """Each scope's loss counters as written at ``at``: when counting began, or the latest loss."""
+    for scope in emit_mod.SCOPES:
+        path = emit_mod.events_root(root) / scope / emit_mod.COUNTERS_FILE
+        emit_mod._ensure_dir(path.parent)
+        counters = emit_mod._zero_counters()
+        counters["dropped"].update(dropped)
+        emit_mod._write_counters(path, counters)
+        os.utime(path, (at.timestamp(), at.timestamp()))
+
+
+def test_daily_false_failures_and_refused_starts_are_counted_by_day(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: merged work recorded as failed goes unseen, or a failure whose work did not land counts as false;
+    a start submitted again and again counts as that many jobs."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    root = tmp_path / "batch_state"
+    root.mkdir()
+    events: list[tuple[datetime, dict[str, Any]]] = []
+    merged = THIS_WEEK + timedelta(hours=2)
+    for pr in (601, 602):
+        events.append((merged, emit_mod.pr_landed_event(
+            repo="pub", visibility="public", pr=pr, head_sha=f"{pr:040x}", merged_at=_gh(merged), timeline=None,
+            attempts=None, now=merged)))
+
+    def settle(task_id: str, status: str, at: datetime, *prs: int, **fields: Any) -> None:
+        record = {"task_id": task_id, "run_nonce": "n1", "status": status, "mode": "workspace-write", "repo": "pub",
+                  "opened_prs": [f"example-org/pub#{pr}" for pr in prs], **fields}
+        events.append((at, emit_mod.settlement_event(record, now=at, repos=REPOS)))
+
+    after, before = merged + timedelta(minutes=5), merged - timedelta(minutes=5)
+    settle("false-failure", "failed", after, 601)
+    settle("false-no-deliverable", "no_deliverable", after, 601, 602)
+    settle("part-merged", "failed", after, 601, 699)
+    settle("merged-by-a-successor", "timeout", before, 602)
+    settle("really-failed", "failed", after, 699)
+    settle("delivered", "done", after, 601)
+    settle("reader", "failed", after, mode="read-only")
+    for attempt in range(3):
+        settle(f"refused-{attempt}", "failed", after, requested_task_id="wants-a-slot",
+               never_started_reason="admission_capacity", refusal_reason="host_capacity")
+    settle("refused-setup", "failed", after, never_started_reason="setup_refusal")
+    settle("today", "failed", NOW, 601)
+    # It merged, but the closeout that records when has not run: that can also have been after the end.
+    settle("merge-time-unknown", "timeout", after, 603, delivery_prs=["example-org/pub#603"])
+    settle("finished-another-tasks-pr", "timeout", after, delivery_prs=["example-org/pub#601"])
+    settle("a-week-ago", "done", NOW - timedelta(days=7))
+    _write(root, events)
+    _counted(root, LAST_WEEK)
+
+    document = _report(root)
+    days = {row["day"]: row for row in document["result"]["daily_outcomes"]}
+    assert len(days) == 7 and max(days) == (NOW - timedelta(days=1)).date().isoformat()  # today is not over
+    assert days.pop((NOW - timedelta(days=7)).date().isoformat())["write_runs"] == 1
+    assert days.pop(merged.date().isoformat()) == {
+        "day": merged.date().isoformat(), "complete": True, "write_runs": 8, "not_done": 7, "false_failures": 2,
+        "merged_part_or_later": 3, "refused_starts": 4, "refused_jobs": 2, "refused_by_reason": {"host_capacity": 3, "setup_refusal": 1}}
+    assert not any(row["write_runs"] or row["refused_starts"] for row in days.values())
+    assert "2 false failures of 7 not done (8 write runs; 3 more merged in part or later); 4 refused starts of 2 jobs" in (
+        process_report.render_text(document))
+
+
+def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: missing telemetry read as a day with no false failure."""
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    document = _report(tmp_path / "batch_state")
+    assert document["result"]["daily_outcomes"] is None
+
+    assert "False failures and refused starts per UTC day: unknown" in process_report.render_text(document)
+
+    # The byte cap removes a scope's oldest segments, however young they are.
+    root = tmp_path / "evicted"
+    root.mkdir()
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    _write(root, [(at := NOW - timedelta(days=days), emit_mod.settlement_event(
+        {"task_id": f"{repo}-{days}", "run_nonce": "n1", "status": "failed", "mode": "workspace-write", "repo": repo},
+        now=at, repos=REPOS)) for repo in ("pub", "priv") for days in (1, 3, 5)])
+    _counted(root, LAST_WEEK)
+
+    def rows() -> dict[int, tuple[int, bool]]:
+        return {(NOW.date() - date.fromisoformat(row["day"])).days: (row["not_done"], row["complete"])
+                for row in _report(root)["result"]["daily_outcomes"]}
+
+    assert rows() == {5: (2, True), 4: (0, True), 3: (2, True), 2: (0, True), 1: (2, True)}
+    (emit_mod.events_root(root) / "private" / f"{NOW - timedelta(days=5):%Y-%m-%d}.jsonl").unlink()
+    assert rows() == {5: (1, False), 3: (2, True), 2: (0, True), 1: (2, True)}  # the other scope still has a run of day 5
+
+    # A full segment or disk loses events of a day that others remain of.
+    _counted(root, NOW - timedelta(days=2), segment_full=1)
+    assert rows() == {5: (1, False), 3: (2, False), 2: (0, False), 1: (2, True)}
+    assert "(at least: the log lost events)" in process_report.render_text(_report(root))
+    assert _report(root, query.PUBLIC_CALLER)["result"]["daily_outcomes"] is None  # its days would date private work
+
+
+@pytest.mark.parametrize("written_after_min", [(0, 5), (5,)], ids=["again", "first"])
+def test_a_settlement_written_after_midnight_keeps_its_day(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written_after_min: tuple[int, ...]) -> None:
+    """Defect class: a run's last event is written the day after its end, and the report drops the day of the end."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    end = NOW.replace(hour=23, minute=59) - timedelta(days=2)
+    record = {"task_id": "late", "run_nonce": "n1", "status": "failed", "mode": "workspace-write", "repo": "pub",
+              "finished_at": end.isoformat()}
+    _write(tmp_path, [(at, emit_mod.settlement_event(record, now=at, repos=REPOS))
+                      for at in (end + timedelta(minutes=late) for late in written_after_min)])
+    _counted(tmp_path, LAST_WEEK)
+    rows = _report(tmp_path)["result"]["daily_outcomes"]
+    # Without a segment of its own the log cannot tell whether other runs of that day are gone.
+    assert [(row["day"], row["not_done"], row["complete"]) for row in rows] == [
+        (end.date().isoformat(), 1, 0 in written_after_min), ((end + timedelta(days=1)).date().isoformat(), 0, True)]

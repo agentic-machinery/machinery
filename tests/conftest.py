@@ -1754,6 +1754,12 @@ def _hermetic_dispatch_admission_host(monkeypatch):
     # Never read a deployment env file from the machine running the tests.
     monkeypatch.setenv("DISPATCH_ADMISSION_ENV_FILE", "")
     monkeypatch.setenv("LU_TEST_DISPATCH_HEALTHY_HOST", "1")
+    yield
+    # An alert thread that outlives its test loses the test's patches and publishes for real,
+    # into the message store that later tests of this session share (#2798).
+    for thread in threading.enumerate():
+        if thread.name == "settings-alert":
+            thread.join(10)
 
 
 @pytest.fixture(autouse=True)

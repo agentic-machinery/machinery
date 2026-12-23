@@ -11,7 +11,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
@@ -1276,7 +1276,7 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
     snapshot = read(task_id, run_nonce)
     assert snapshot is not None  # read raises when the record is missing
     root, normalized = _grant_paths_validated(snapshot, paths)
-    with task_state_lock(path):
+    with task_state_lock(path), _path_grant_lock():
         record = read(task_id, run_nonce)
         if _grant_worktree(record) != root:
             raise ValueError("task worktree changed during grant validation")
@@ -1290,6 +1290,38 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
                          repository_id=record.get("repository_id"), granted_at=now(),
                          granted_by=caller or os.environ.get("SESSION_HANDOFF_AGENT") or "unknown-seat",
                          granted_by_authenticated=False)
+            _write(path, record, grant=grant)
+        return dict(task_id=task_id, run_nonce=run_nonce, grant_id=grant["grant_id"],
+                    owned_paths=normalized, effective_scope=ownership.effective_scope(record), grant=grant)
+
+
+def _path_grant_lock() -> AbstractContextManager[None]:
+    """Serialize path grants across tasks. Taken after the task's own lock; no task record has this name."""
+    return task_state_lock(tasks_dir() / ".path-grants")
+
+
+def auto_grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str) -> dict:
+    """Grant a task's own request when ``config/path_grants.yaml`` allows every path; else refuse all of it."""
+    from lu_machinery.dispatcher import ownership, path_grants
+
+    if not reason.strip() or len(reason) > 500 or not reason.isprintable() or not paths:
+        raise ValueError("paths and a one-line reason of at most 500 characters are required")
+    path = record_path(task_id)
+    read(task_id, run_nonce)  # an unknown task never creates a lock file
+    # One lock for all tasks: the ownership check and the grant are one step, so two tasks never get one path.
+    with task_state_lock(path), _path_grant_lock():
+        if (record := read(task_id, run_nonce)) is None:
+            raise ValueError("task record is missing")
+        root, normalized = _grant_paths_validated(record, paths)
+        if sorted(normalized) != sorted(set(paths)):
+            raise path_grants.Refused("not_a_literal_file")
+        grant = next((old for old in path_grants.automatic(record) if old["owned_paths"] == normalized), None)
+        if grant is None:
+            grant = dict(task_id=task_id, run_nonce=run_nonce, owned_paths=normalized, reason=reason,
+                         approval_ref=path_grants.RULE, rules=path_grants.check(record, root, normalized),
+                         automatic=True, schema_version=1, grant_id=uuid.uuid4().hex,
+                         repository_id=record.get("repository_id"), granted_at=now(),
+                         granted_by="dispatcher", granted_by_authenticated=False)
             _write(path, record, grant=grant)
         return dict(task_id=task_id, run_nonce=run_nonce, grant_id=grant["grant_id"],
                     owned_paths=normalized, effective_scope=ownership.effective_scope(record), grant=grant)

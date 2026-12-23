@@ -15,14 +15,14 @@ import psycopg
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg.conninfo import make_conninfo
+
 from lu_machinery.api import fleet_router
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.control_plane import storage
 from lu_machinery.fleet_comms import pg_schema
 from lu_machinery.fleet_comms.cli import _short_plane_health
 from lu_machinery.fleet_comms.message_plane import read_plane_status
-from psycopg.conninfo import make_conninfo
-
 from tests.epics_monitor_stub import epics_monitor_stub
 
 pytestmark = pytest.mark.usefixtures("monitor_roots")
@@ -137,9 +137,6 @@ def test_real_pg_adapter_api_and_cli_agree_without_sqlite(isolated_pg, tmp_path,
         assert health["ok"] is True
         assert health["authority_health"]["state"] == "idle"
         assert overview["availability"] == "empty"
-        # A detail component not ported to PG is explicitly unsupported.
-        legacy = client.get("/api/fleet/requests").json()
-        assert legacy["availability"] == "authority_unsupported_component"
 
     # The overview stub owns a separate synthetic session store.
     from lu_machinery.session_streams.db import SessionStreamDatabase

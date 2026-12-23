@@ -133,6 +133,24 @@ def test_review_metadata_loss_round_trip_enforces_risk_and_subjects(dispatch, mo
     assert facts.resolver_inputs.call_args.kwargs["risk"] == "high"
 
 
+def test_review_brief_names_the_authors_automatic_paths(dispatch, monkeypatch, tmp_path):
+    """Defect class: a scope the dispatcher widened by itself never reaches the independent reviewer (#3322)."""
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, {"key": "machinery", "github": "example/public"}))
+    monkeypatch.setattr(cf, "_pr", lambda *_: {"headRefName": "topic", "headRefOid": "a" * 40})
+    monkeypatch.setattr(cf, "_run_json", lambda *_: {"headRefOid": "a" * 40, "statusCheckRollup": []})
+    path = "tests/api/test_news.py"
+    (tmp_path / "tasks").mkdir(exist_ok=True)
+    store.replace({"task_id": "author", "run_nonce": "n", "status": "done", "repo": "machinery", "publish_branch": "topic",
+                   "owned_path_grants": [{"automatic": True, "owned_paths": [path], "rules": {path: "python-tests"},
+                                          "reason": "Pins the field"}]})
+    record = dispatch("--repo", "machinery", "--risk", "high", "--review-profile", "code", "--review-mode", "cross_family",
+                      "--review-author-model", "claude-opus-5-5", "--pr", "42", "--branch", "topic",
+                      "--require-review-verdict")
+    prompt = Path(record["prompt_file"]).read_text()
+    assert "Review this change" in prompt and "## Paths granted automatically" in prompt
+    assert f"- `{path}` (rule python-tests, task author): Pins the field" in prompt
+
+
 @pytest.mark.parametrize("agent,model,flag,value", [
     ("sol", CURRENT_SOL, "--subject-seat", "codex-desktop"),
     ("sol", CURRENT_SOL, "--subject-family", " OPENAI "),
