@@ -555,8 +555,10 @@ def persist_items(
     }
 
 
-def _default_cto_publisher(body: str, idempotency_key: str) -> dict[str, Any]:
-    """Publish one concise alert to claude-cto via Fleet Comms CLI."""
+def publish_fleet_message(
+    body: str, idempotency_key: str, *, recipient: str = DEFAULT_CTO_RECIPIENT,
+) -> dict[str, Any]:
+    """Publish one concise message via the Fleet Comms CLI. The same key and body are delivered once."""
     argv = [
         sys.executable,
         "-I",
@@ -571,7 +573,7 @@ def _default_cto_publisher(body: str, idempotency_key: str) -> dict[str, Any]:
         "--source",
         "intake",
         "--recipient",
-        DEFAULT_CTO_RECIPIENT,
+        recipient,
         "--idempotency-key",
         idempotency_key,
     ]
@@ -782,7 +784,7 @@ def alert_cto_if_high(
             },
         )
 
-    pub = publisher or _default_cto_publisher
+    pub = publisher or publish_fleet_message
     try:
         receipt = pub(body, idempotency_key)
     except Exception as exc:

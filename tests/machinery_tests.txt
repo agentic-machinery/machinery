@@ -50,9 +50,11 @@ tests/control_plane/test_news_store.py
 tests/intake/test_cli_kubedojo_drift.py
 tests/intake/test_http_safe.py
 tests/intake/test_secnews_and_advisories.py
+tests/intake/test_site_updates.py
 tests/intake/test_stack_coverage.py
 tests/intake/test_triage_and_alerts.py
 tests/security/test_advisory_match.py
+tests/security/test_advisory_watch.py
 tests/test_installed_shell_product_roots.py
 tests/repo_contracts/test_catalog_retirement_11327.py
 tests/repo_contracts/test_deploy_codex_home.py
