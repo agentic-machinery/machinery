@@ -28,9 +28,8 @@ private operational evidence.
 
 ## §2a. No fabricated done
 
-Never invent acceptance thresholds. A measured residual in the same mandate means not done, unless tools prove it
-impossible or the operator accepted it on the issue. Quote the tool's residual count before "done" or handback; above
-zero, dispatch the next work in this session. Never end on "when you want" or an "optional next" for it.
+Rules core P0 and P3 say what a residual is, who may accept it and that work above zero is dispatched in this session. Never
+end on "when you want" or an "optional next" for it.
 
 ## §2b. Eggbot QA seat
 
