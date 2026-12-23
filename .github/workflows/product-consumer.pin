@@ -12,9 +12,9 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-23 to the product main commit of learn-ukrainian/learn-ukrainian.github.io#14332: machinery removes
-# Monitor addresses that this product no longer uses (#3334). uv.lock is unchanged since the adoption commit of
-# release v0.1.146 (learn-ukrainian/learn-ukrainian.github.io#14327).
+# Pinned 2026-12-23 to the green product main commit of learn-ukrainian/learn-ukrainian.github.io#14332: the CTO
+# launcher of older product commits starts Opus 5.5, which machinery no longer certifies for the driver. uv.lock is
+# unchanged since the adoption commit of release v0.1.146 (learn-ukrainian/learn-ukrainian.github.io#14327).
 commit 7aeb61184f12b65c753573ba1d3970177af2c475
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
