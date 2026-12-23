@@ -1155,6 +1155,19 @@ def _hold(row: Mapping[str, Any]) -> bool | None:
     return bool(HOLD_TITLE.search(title) or any(item["name"].casefold() in HOLD_LABELS for item in labels))
 
 
+def _exit_unreported(previous: Mapping[str, Any], number: int, head: str) -> bool:
+    """Whether the keeper still owes PR ``number`` a queue-exit report or a removal comment."""
+    key = f"{number}:{head}"
+    return (
+        str(number) in previous["queued"]
+        or (
+            key not in previous.get("ejection_alerts", {})
+            and any(key in previous.get(name, {}) for name in ("ejections", "undiagnosed"))
+        )
+        or any(item.startswith(f"{number}:") for item in previous.get("pending_comments", {}))
+    )
+
+
 def _latest(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return max(rows, key=lambda item: item.get("started_at") or item.get("created_at") or "")
 
@@ -3331,6 +3344,22 @@ def run(
             queued_now.pop(key, None)
         queue_enabled = snap["queues"].get(base_name)
         direct_candidate = direct_config is not None and queue_enabled is False
+        blocked_as = "draft" if pr.get("isDraft") is True else "hold" if _hold(pr) is True else None
+        if (
+            blocked_as is not None
+            and queued is False
+            and not armed
+            and not detach_active  # custody and head-move alerts also cover drafts and held PRs
+            and not _exit_unreported(previous, number, head)
+        ):
+            # No evidence could let this PR in, so none is read (#3379). A recorded approval stays on
+            # record for the pass that reads the PR again.
+            if key in previous.get("approved", {}):
+                approved_now[key] = previous["approved"][key]
+            lines.append(
+                f"#{number} head={head[:12]} state=blocked {blocked_as} reason={blocked_as} queued=False armed=False"
+            )
+            continue
         comment_safe = True
         # Whether the PR changes learner content, which takes the Ukrainian seats; None when unread.
         learner_content: bool | None = None
@@ -4436,7 +4465,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nA draft or held PR that is not queued or armed is listed from the snapshot alone, without its reviews, checks or history.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head it reads (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")

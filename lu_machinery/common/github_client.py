@@ -5069,6 +5069,10 @@ def _rest_read(operation, repo, fields, *, runner=None, env=None, cwd=None, **kw
     return _result_process(["github", operation], result, {}, kwargs)
 
 
+# GitHub computes ``mergeStateStatus`` per pull request (about 0.1 s each) and ends a query after ten seconds.
+SNAPSHOT_BATCH = 25
+
+
 def queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
     """Queue-only GraphQL fields joined to ordinary conditional REST reads; a landing flow."""
     with _landing_operation("queue-read"):
@@ -5089,7 +5093,8 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
                 "--repo": [repo],
                 "--state": ["open"],
                 "--limit": ["1000"],
-                "--json": ["id,number,title,isDraft,headRefOid,baseRefName,mergeStateStatus,labels"],
+                # Without mergeStateStatus: with it, the list reads every pull request once more (#3379).
+                "--json": ["id,number,title,isDraft,headRefOid,baseRefName,labels"],
             },
             [],
             timeout=timeout,
@@ -5099,33 +5104,42 @@ def _queue_read(operation, repo, fields, *, env=None, cwd=None, **kwargs):
         if ordinary.error:
             return _result_process(["github", operation], ordinary, {}, kwargs)
         rows = ordinary.value
-        selections = "__typename " + " ".join(
-            f"p{r['number']}:pullRequest(number:{r['number']}){{isInMergeQueue autoMergeRequest{{enabledAt}}}}"
-            for r in rows
-        )
-        selections += " " + " ".join(
+        queues = " ".join(
             f"q{i}:mergeQueue(branch:{json.dumps(branch)}){{url}}"
             for i, branch in enumerate(sorted(fields["branches"]))
         )
-        query = (
-            "query($owner:String!,$name:String!){rateLimit{remaining cost resetAt} repository(owner:$owner,name:$name){"
-            + selections
-            + "}}"
-        )
-        response = client.request(
-            "POST", "graphql", payload={"query": query, "variables": {"owner": owner, "name": name}}, timeout=timeout
-        )
-        if response.error:
-            return _result_process(["github", operation], response, {}, kwargs)
-        observations.append(response)
-        data = response.value.get("data")
-        if not isinstance(data, dict) or not isinstance(data.get("repository"), dict):
-            return _result_process(["github", operation], Result(error="github_queue_unknown"), {}, kwargs)
-        repository = data["repository"]
+        repository = {}
+        for start in range(0, len(rows) or 1, SNAPSHOT_BATCH):
+            batch = rows[start : start + SNAPSHOT_BATCH]
+            selections = " ".join(
+                f"p{r['number']}:pullRequest(number:{r['number']})"
+                "{isInMergeQueue mergeStateStatus autoMergeRequest{enabledAt}}"
+                for r in batch
+            )
+            query = (
+                "query($owner:String!,$name:String!){rateLimit{remaining cost resetAt} "
+                "repository(owner:$owner,name:$name){__typename "
+                + (selections if start else f"{selections} {queues}")
+                + "}}"
+            )
+            response = client.request(
+                "POST",
+                "graphql",
+                payload={"query": query, "variables": {"owner": owner, "name": name}},
+                timeout=timeout,
+            )
+            if response.error:
+                return _result_process(["github", operation], response, {}, kwargs)
+            observations.append(response)
+            data = response.value.get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("repository"), dict):
+                return _result_process(["github", operation], Result(error="github_queue_unknown"), {}, kwargs)
+            repository.update(data["repository"])
+        data["repository"] = repository
         for row in rows:
             membership = repository.pop(f"p{row['number']}", None)
-            row["isInMergeQueue"] = membership.get("isInMergeQueue") if isinstance(membership, dict) else None
-            row["autoMergeRequest"] = membership.get("autoMergeRequest") if isinstance(membership, dict) else None
+            for field in ("isInMergeQueue", "mergeStateStatus", "autoMergeRequest"):
+                row[field] = membership.get(field) if isinstance(membership, dict) else None
         repository["pullRequests"] = {"totalCount": len(rows), "pageInfo": {"hasNextPage": False}, "nodes": rows}
         value = response.value
     elif operation == "queue-status":

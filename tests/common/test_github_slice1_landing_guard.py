@@ -13,6 +13,7 @@ import ast
 import email.utils
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -883,6 +884,43 @@ def test_landing_flow_adapters_admit_at_zero(tmp_path, monkeypatch):
         ("POST", "graphql"),
         ("GET", "repos/o/r/pulls/1"),
     ]
+
+
+def test_queue_snapshot_reads_no_pull_request_one_by_one(tmp_path, monkeypatch):
+    """Defect class: the snapshot's cost grows by one request per open pull request (#3379)."""
+    count = 2 * gh.SNAPSHOT_BATCH + 1
+
+    def reply(method, endpoint, body):
+        if endpoint != "graphql":
+            rows = [
+                {"number": n, "node_id": f"PR_{n}", "title": "t", "state": "open", "draft": False, "labels": [],
+                 "head": {"sha": HEAD}, "base": {"ref": "main"}}
+                for n in range(1, count + 1)
+            ]
+            return gh.Response(200, {}, json.dumps(rows).encode())
+        query = json.loads(body)["query"]
+        numbers = [int(n) for n in re.findall(r"pullRequest\(number:(\d+)\)", query)]
+        assert len(numbers) <= gh.SNAPSHOT_BATCH
+        repository = {
+            f"p{n}": {"isInMergeQueue": n == count, "mergeStateStatus": "CLEAN", "autoMergeRequest": None}
+            for n in numbers
+        }
+        if "mergeQueue(branch:" in query:
+            repository["q0"] = {"url": "u"}
+        data = {"rateLimit": {"remaining": 4000, "cost": 1, "resetAt": "t"}, "repository": repository}
+        return gh.Response(200, {}, json.dumps({"data": data}).encode())
+
+    wire = Wire(reply)
+    client = store(tmp_path, wire)
+    monkeypatch.setattr(gh, "GitHubClient", lambda **kwargs: client)
+    result = gh.queue_read("queue-snapshot", "o/r", {"branches": ["main"]}, capture_output=True, text=True)
+    assert result.returncode == 0
+    assert [call[1] for call in wire.sent] == ["GET", "POST", "POST", "POST"]
+    data = json.loads(result.stdout)["data"]
+    nodes = data["repository"]["pullRequests"]["nodes"]
+    assert data["repository"]["q0"] == {"url": "u"} and data["rateLimit"]["remaining"] == 4000
+    assert [node["number"] for node in nodes if node["isInMergeQueue"]] == [count]
+    assert {node["mergeStateStatus"] for node in nodes} == {"CLEAN"} and len(nodes) == count
 
 
 def test_every_refusal_reason_is_from_the_closed_set():
