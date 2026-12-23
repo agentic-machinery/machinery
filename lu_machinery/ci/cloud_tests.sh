@@ -76,7 +76,7 @@ run_container() {
   export LEARN_UKRAINIAN_CP_PG_DSN=postgresql://postgres:postgres@localhost:5432/lu
   mkdir -p "$RUNNER_TEMP"
   apt-get update -qq
-  apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file gh git jq libatomic1 lsof make \
+  apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file gh git git-lfs jq libatomic1 lsof make \
     openssh-client openssh-server postgresql procps python3 rsync shellcheck strace sudo tmux unzip xz-utils zip \
     libasound2t64 libatk-bridge2.0-0t64 libcairo2 libcups2t64 libgbm1 libnss3 libpango-1.0-0 libxcomposite1 \
     libxdamage1 libxfixes3 libxkbcommon0 libxrandr2 > /dev/null # the last two lines: Chromium's libraries
@@ -104,7 +104,8 @@ run_container() {
 
   useradd --create-home --uid 1001 --shell /bin/bash runner
   chown -R runner: "$state/repo" "$RUNNER_TEMP"
-  runuser --user runner -- env HOME="$(getent passwd runner | cut -d: -f6)" \
+  # Not runuser: PAM would copy the open-files limit of the session's first process.
+  setpriv --reuid=runner --regid=runner --init-groups env HOME="$(getent passwd runner | cut -d: -f6)" \
     PATH="$RUNNER_TEMP/node/bin:$local_bin:/usr/bin:/bin" bash /cloud_tests.sh as-runner "$@"
 }
 
