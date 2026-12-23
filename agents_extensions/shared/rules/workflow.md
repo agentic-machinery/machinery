@@ -546,17 +546,15 @@ the parameters and `/docs` is the interactive explorer. The primary routes:
 | Find a document, data store or research record | `GET /api/knowledge/find?q=<query>`, `GET /api/knowledge/manifest` |
 | Decisions waiting on the owner | `GET /api/state/owner-waits/v1` |
 
-The product adds curriculum routes, also listed by `GET /api` on a product Monitor:
+The product adds curriculum routes, also listed by `GET /api` on a product Monitor. What its
+Monitor does not hold comes from a command in the product checkout:
 
-| Question | Route |
+| Question | Source |
 | --- | --- |
-| What's module `{slug}` doing right now? | `GET /api/state/module/{track}/slug/{slug}` |
-| Give me the dashboard for modules N..M on {track} | `GET /api/state/range/{track}?start=N&end=M` |
-| Which files would `--force` delete for this module? | `GET /api/artifacts/{track}/{slug}/force-preview` |
-| Classify every file tied to this module (source/generated/published/stale) | `GET /api/artifacts/{track}/{slug}/files` |
-| Latest main + style reviews + "reviewer gaming" flag | `GET /api/artifacts/{track}/{slug}/review-snapshot` |
-| Does state.json agree with audit / reviews / published MDX? | `GET /api/artifacts/{track}/{slug}/drift` |
-| Recent GH Pages deployments | `GET /api/site/deployments` |
+| The modules of one track | `GET /api/dashboard/track/{track_id}` |
+| One module's plan, content and gates | `GET /api/dashboard/module/{track_id}/{slug}` |
+| Is a module ready to build? | `.venv/bin/python -m lu_machinery.orchestration.curriculum_readiness --track <track> --slug <slug>` |
+| Recent site deployments | `gh run list --workflow deploy-pages.yml --limit 5` |
 
 **Rule of thumb:** before you run `ls`, `cat`, `grep`, `find`, `gh` or a
 Python CLI for state the Monitor holds, look the question up here or in
