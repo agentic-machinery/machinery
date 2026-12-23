@@ -793,6 +793,61 @@ def _direct_cfg(**overrides: Any) -> keeper.DirectLandingConfig:
     return keeper.DirectLandingConfig(**defaults)
 
 
+@pytest.mark.parametrize("mode", [["--apply"], ["--report", "--direct-land-repo", PRIVATE_REPO, "--direct-land-base", "main"]])
+def test_three_failed_or_killed_runs_raise_one_alert_that_names_the_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: list[str]
+) -> None:
+    """Defect class: the keeper is killed on every run and nobody is told (#3379)."""
+    sent: list[dict[str, Any]] = []
+    inbox_down = False
+
+    class Inbox:
+        def __enter__(self) -> Inbox:
+            if inbox_down:
+                raise OSError("inbox down")
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def publish_message(self, **message: Any) -> None:
+            sent.append(message)
+
+    monkeypatch.setattr(keeper, "_alert_service", Inbox)
+    monkeypatch.setattr(keeper.pr_ownership, "keeper_tick", lambda: ([], False))
+
+    def scheduled_run(outcome: str) -> None:
+        def one_pass(*_args: Any, **_kwargs: Any) -> tuple[list[str], bool]:
+            if outcome == "killed":
+                raise SystemExit("killed")
+            return [], outcome == "failed"
+
+        monkeypatch.setattr(keeper, "run", one_pass)
+        argv = ["--repo", PRIVATE_REPO, "--repo-root", str(tmp_path), "--state-file", str(tmp_path / "state.json"),
+                "--lock-file", str(tmp_path / "lock"), *mode]
+        with contextlib.suppress(SystemExit):
+            keeper.main(argv)
+
+    for outcome in ("killed", "failed", "ok", "killed", "failed", "killed"):
+        scheduled_run(outcome)
+    assert sent == []  # the good run in between ended the first series
+    for _ in range(3):
+        scheduled_run("killed")
+    assert len(sent) == 1 and sent[0]["recipients"] == ("claude-cto",)
+    assert PRIVATE_REPO in sent[0]["body"] and "3 runs in a row failed or were killed" in sent[0]["body"]
+    scheduled_run("ok")
+    for _ in range(3):
+        scheduled_run("failed")
+    assert len(sent) == 1
+    inbox_down = True
+    scheduled_run("ok")  # the run after the third failure; its message outlives the good run
+    assert len(sent) == 1
+    inbox_down = False
+    scheduled_run("ok")
+    scheduled_run("ok")
+    assert len(sent) == 2
+
+
 def test_direct_landing_dormant_by_default_and_cli_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: direct landing activates without explicit configuration or accepts mismatched flags."""
     fake = DirectFakeGitHub([pr(number=42)])

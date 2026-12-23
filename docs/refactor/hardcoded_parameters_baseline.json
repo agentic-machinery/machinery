@@ -1944,10 +1944,6 @@
    "interval_timeout": 9,
    "limit": 5
   },
-  "lu_machinery/orchestration/session_markers.py": {
-   "interval_timeout": 1,
-   "limit": 2
-  },
   "lu_machinery/orchestration/sources_watchdog.py": {
    "host_port": 3,
    "interval_timeout": 11,
