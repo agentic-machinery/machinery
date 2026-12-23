@@ -581,7 +581,8 @@ signals:
       - {kind: ui_predicate, ref: "fleet.html:expireWorkerReadings"}
       - {kind: ui_predicate, ref: "fleet.html:renderSeats"}
       - {kind: ui_predicate, ref: "fleet.html:cloudResultCell"}
-      - {kind: ui_predicate, ref: "fleet.html:renderOutside"}
+      - {kind: ui_predicate, ref: "fleet.html:contactCells"}
+      - {kind: ui_predicate, ref: "fleet.html:renderCloudSessions"}
       - {kind: ui_predicate, ref: "index.html:renderBriefBlocked"}
       - {kind: ui_predicate, ref: "index.html:renderBriefDelivered"}
       - {kind: ui_predicate, ref: "index.html:renderRepoStatus"}
