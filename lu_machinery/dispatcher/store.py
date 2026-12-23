@@ -1266,10 +1266,11 @@ def _grant_worktree(record: dict) -> Path:
 
 
 def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, approval_ref: str,
-                pull_request: dict | None = None) -> dict:
+                pull_request: dict | None = None, *, dry_run: bool = False) -> dict:
     """Append attributable approval for an honest worker; caller identity is unauthenticated.
 
     ``pull_request`` (number, branch, head) is an open one the run gets with its files (``pr_ownership move``).
+    ``dry_run`` makes every check and writes nothing.
     """
     from lu_machinery.dispatcher import ownership
 
@@ -1304,7 +1305,8 @@ def grant_paths(task_id: str, run_nonce: str, paths: list[str], reason: str, app
                          repository_id=record.get("repository_id"), granted_at=now(),
                          granted_by=caller or os.environ.get("SESSION_HANDOFF_AGENT") or "unknown-seat",
                          granted_by_authenticated=False)
-            _write(path, record, grant=grant)
+            if not dry_run:
+                _write(path, record, grant=grant)
         return dict(task_id=task_id, run_nonce=run_nonce, grant_id=grant["grant_id"],
                     owned_paths=normalized, effective_scope=ownership.effective_scope(record), grant=grant)
 

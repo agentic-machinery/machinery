@@ -68,7 +68,8 @@ and the receipt says whether the head's rerun is spent.
 
 The coordinator can also give the PR of an ended task to your running task (`pr_ownership move`). You then own it
 with its branch, its reviews and its remaining rounds: check out its branch, push to it, and use the usual commands
-with its number. Its changed files join your owned paths; the commits you took over do not count as yours.
+with its number. Its changed files join your owned paths; the commits you took over do not count as yours. To bring
+such a PR up to date, merge the base into it instead of rebasing: a rebase makes those commits yours.
 
 ## The base moves
 

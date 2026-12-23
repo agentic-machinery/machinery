@@ -50,6 +50,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -1369,10 +1370,17 @@ def _rerun_allowance(repo: str, number: int, head: str) -> str:
     return recovery.spent_reason(first) if first else "unspent"
 
 
-def _past_holders(records: list[dict[str, Any]], previous: Mapping[str, Any] | None, repo: str,
+def _past_holders(data: Mapping[str, Any], records: list[dict[str, Any]], repo: str, number: int,
                   pr: Mapping[str, Any]) -> set[str]:
-    """Who held the PR before a move: the ledger's last owner and the writers dispatched on its branch."""
-    return {previous["successor"]} if previous else {
+    """The tasks that held the PR: those the ledger ever accepted for it and the writers dispatched on its branch.
+
+    A decision owner is a person or a seat, not a holder. A task that hands over to the keeper is one of these two.
+    """
+    key = pr_key(repo, number)
+    return {
+        entry["successor"] for entry in data["history"]
+        if entry["event"] == "accepted" and entry.get("pr") == key and not decision_custody(entry)
+    } | {
         record["task_id"] for record in records
         if record.get("mode") != "read-only" and same_repository(record.get("repository"), repo)
         and pr.get("headRefName") in (record.get("publish_branch"), record.get("worktree_branch"))
@@ -1463,7 +1471,7 @@ def accept(
         "head": pr["headRefOid"],
         "custody": list(CUSTODY_COVERS) if custody else [],
         "rerun_allowance": rerun,
-        **({"order": order, "moved_from": sorted(_past_holders(records, previous, repo, pr) - {successor})} if order else {}),
+        **({"order": order, "moved_from": sorted(_past_holders(data, records, repo, number, pr) - {successor})} if order else {}),
     }
     data["handoffs"][key] = handoff
     if releasing_repair and isinstance(previous, Mapping):
@@ -2382,7 +2390,7 @@ def accept_task_pr(
 
 def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
     """The coordinator's order: ``to`` gets the PR's files and becomes its one owner, once every other owner ended."""
-    from lu_machinery.dispatcher import store
+    from lu_machinery.dispatcher import store, worker
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
     from lu_machinery.orchestration.integration_sweep import GitHubAdapter
 
@@ -2390,7 +2398,9 @@ def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
         raise OwnershipError("a move needs a one-line --reason")
     if (caller := os.environ.get(TASK_ENV)) and "orchestrator" not in (store.read(caller) or {}):
         raise OwnershipError("a move is the coordinator's order; a dispatched worker cannot give it")
-    pr = _gh_pr(repo, number)
+    # The files are GitHub's comparison of these two commits, so both are read before and after it.
+    fields = "state,isDraft,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,commits"
+    pr = _gh_pr(repo, number, fields=fields)
     if pr.get("isCrossRepository") is not False:
         raise OwnershipError("a fork's PR cannot move")
     files = GitHubAdapter(Path.cwd()).pr_files(repo, number)
@@ -2402,25 +2412,28 @@ def move_pr(repo: str, number: int, to: str, reason: str) -> dict[str, Any]:
         target = next((record for record in records if record.get("task_id") == to), None)
         if target is None or not same_repository(target.get("repository"), repo):
             raise OwnershipError(f"{to} is not a task of {repo}")
-        again = _gh_pr(repo, number)
-        if any(again.get(name) != pr.get(name) for name in ("state", "headRefOid", "headRefName", "baseRefName")):
+        again = _gh_pr(repo, number, fields=fields)
+        if any(again.get(name) != pr.get(name) for name in ("state", "headRefOid", "headRefName", "baseRefName", "baseRefOid")):
             raise OwnershipError("the PR changed while it was read; run the move again")
-
-        def record(data: dict[str, Any]) -> dict[str, Any]:
-            return accept(data, repo=repo, number=number, pr=pr, successor=to, records=records, predecessor=None,
-                          custody=False, now=datetime.now(UTC), rerun=rerun, repos=repos, order=reason)
-
-        record(load(state_path()))  # a refused move grants nothing
-        grant = store.grant_paths(to, target["run_nonce"], files, reason, f"move of {pr_key(repo, number)}",
-                                  {"number": number, "branch": pr["headRefName"], "head": pr["headRefOid"]})
+        grant = partial(store.grant_paths, to, target["run_nonce"], files, reason, f"move of {pr_key(repo, number)}",
+                        {"number": number, "branch": pr["headRefName"], "head": pr["headRefOid"]})
+        grant(dry_run=True)  # a target that cannot take the files gets no PR
         with locked(state_path()) as data:
-            handoff = record(data)
+            holders = _past_holders(data, records, repo, number, pr) - {to}
+            handoff = accept(data, repo=repo, number=number, pr=pr, successor=to, records=records, predecessor=None,
+                             custody=False, now=datetime.now(UTC), rerun=rerun, repos=repos, order=reason)
+            for past in records:
+                # An ended record is no proof that a process or a peer stopped: a lost stop leaves both open.
+                if past.get("task_id") in holders and worker._terminal_child_unsettled_state(past) is not None:
+                    raise OwnershipError(f"{past['task_id']} has ended, but its processes are not proven stopped")
+        # The ledger decides first: a run stopped here owns the PR without its files, and the same move completes it.
+        grant_id = grant()["grant_id"]
     reviews = [
         {name: row.get(name) for name in ("task_id", "run_nonce", "status")} for row in records
         if row.get("pr") == number and row.get("pinned_head") == pr["headRefOid"]
         and same_repository(row.get("repository"), repo)
     ]
-    return {"moved": True, "pr": pr_key(repo, number), **handoff, "grant_id": grant["grant_id"], "reviews": reviews,
+    return {"moved": True, "pr": pr_key(repo, number), **handoff, "grant_id": grant_id, "reviews": reviews,
             "review_budget": "carried by the PR's review ledger; read it before acting"}
 
 

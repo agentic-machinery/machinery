@@ -1388,6 +1388,10 @@ def snapshot_delivery(spec: TaskSpec, record: dict) -> dict:
             if scoped:
                 ownership.verify_task_commits(partial(_verification_git, spec.worktree), base_sha, start_sha)
             raise
+        if inherited := ownership.inherited_heads(record):  # what an earlier holder committed is no delivery of this run
+            walked = local(["rev-list", f"{start_sha}..HEAD"]).stdout.split()
+            ahead = int(local(["rev-list", "--count", f"{start_sha}..HEAD", "--not",
+                               *(sha for sha in inherited if sha in walked)]).stdout)
         delivery.update(head_sha=head, commits_ahead=ahead)
         # --ignore-submodules=none overrides submodule.<name>.ignore and diff.ignoreSubmodules, so a submodule
         # edit or new submodule commit is reported whatever the tree configures. stat_integrity forces
@@ -2134,6 +2138,14 @@ def _published_pull_request(record: dict, branch: str, tip: str, default: str) -
     return exact[0]
 
 
+def _is_head_of(record: dict, given: dict, tip: str) -> bool:
+    """Whether ``tip`` is the last head of the pull request main gave the run."""
+    repo, _ = _repo_and_base(record)
+    return repo is not None and any(
+        pr.get("number") == given["number"] and _same_repo_pr(pr, repo) and pr["head"].get("sha") == tip
+        for pr in _branch_pulls(repo, given["branch"]))
+
+
 def _placed_upstream(record: dict, tree: Path, run: Callable[..., str], branch: str, tip: str,
                      held: str | None) -> tuple[str, bool]:
     """Bind the ownership walk to the advertised default, before this PR entered its history."""
@@ -2249,10 +2261,12 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         except subprocess.CalledProcessError:
             raise refuse("not_descendant") from None
         held = advertised()
-        # The worker may have pushed this tip to a pull request main gave it: that is the publication, not a second branch.
+        # The worker may have pushed this tip to a pull request main gave it: that is the publication, not a second
+        # branch. Once merged, its branch may be gone; ``_placed_upstream`` then checks the merged pull request.
         for given in ownership.given_prs(record) if held != tip else ():
-            if advertised(f"refs/heads/{given['branch']}") == tip:
-                branch, ref, held = given["branch"], f"refs/heads/{given['branch']}", tip
+            seen = advertised(f"refs/heads/{given['branch']}")
+            if seen == tip or _is_head_of(record, given, tip):
+                branch, ref, held = given["branch"], f"refs/heads/{given['branch']}", seen
                 break
         try:
             upstream, published = _placed_upstream(record, tree, run, branch, tip, held)
