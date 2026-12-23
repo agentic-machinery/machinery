@@ -400,17 +400,18 @@ def build_parser() -> argparse.ArgumentParser:
         "For the running write task itself. A refused path needs the coordinator's grant-paths.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} request-paths \"$LEARN_UKRAINIAN_DISPATCH_TASK_ID\" "
-        "--run-nonce NONCE --owned-path tests/api/test_news_router.py --reason 'Pins the renamed field'\n"
+        "--run-nonce NONCE --owned-path tests/api/test_ops_incidents_route.py --reason 'Pins the renamed field'\n"
         "Outputs: JSON receipt with task, nonce, grant id, paths, rule per path and effective scope.\n"
         "Side effects: appends an automatic grant to the task record; all paths are granted or none.\n"
         "Exit codes: 0 durable grant or identical retry; 1 operational failure; 2 refused, with\n"
-        "  path_grant_needs_coordinator and the reason when the coordinator can still grant it.\n"
+        "  path_grant_needs_coordinator and the reason when the coordinator can still grant it; 3 refused or\n"
+        "  unreachable for a task placed on a peer, with a JSON error on stdout.\n"
         "Related: grant-paths; path-grants; lu_machinery/config/path_grants.yaml.",
     )
     request.add_argument("task_id", help="Your own dispatch task ID, e.g. worker-42")
     request.add_argument("--run-nonce", required=True, help="Exact run nonce of this run")
     request.add_argument("--owned-path", action="append", required=True,
-                         help="Literal file, e.g. tests/api/test_news_router.py (repeatable; no directories)")
+                         help="Literal file, e.g. tests/api/test_ops_incidents_route.py (repeatable; no directories)")
     request.add_argument("--reason", required=True, help="Why the task needs the path; the reviewer reads it")
     audit = subs.add_parser(
         "path-grants", help="Audit owned-path grants per day",
@@ -2291,6 +2292,7 @@ _SAFE_LOWER_CODE = re.compile(r"[a-z][a-z0-9_]{1,63}")
 _MODEL_PAUSE_CODES = frozenset({
     "MODEL_PAUSED",
     "MODEL_PAUSE_POLICY_UNREADABLE",
+    "MODEL_PAUSE_POLICY_INVALID",
     "MODEL_HEADROOM_MONITOR_UNAVAILABLE",
     "MODEL_HEADROOM_USAGE_UNKNOWN",
     "MODEL_HEADROOM",
@@ -2577,10 +2579,15 @@ def main(
         if args.command == "request-paths":
             from lu_machinery.dispatcher.ownership import TASK_ID_ENV
 
-            if placed or agy_broker:
+            if agy_broker:
                 raise ValueError("path_grant_needs_coordinator: this task cannot reach the task store yet")
             if os.environ.get(TASK_ID_ENV) != args.task_id:
                 raise ValueError("request-paths serves only the running task itself; a coordinator uses grant-paths")
+            if placed:
+                return peer_relay.forward(os.environ.get(peer_relay.RELAY_ENV, ""), {
+                    "verb": "request-paths", "task": args.task_id, "nonce": args.run_nonce,
+                    "paths": args.owned_path, "reason": args.reason,
+                })
             try:
                 result = store.auto_grant_paths(args.task_id, args.run_nonce, args.owned_path, args.reason)
             except (OSError, subprocess.SubprocessError) as exc:
