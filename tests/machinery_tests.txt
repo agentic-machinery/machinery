@@ -469,6 +469,7 @@ tests/githooks/test_ownership_fail_closed.py
 tests/goal_driver/test_goal_driver_status_lines.py
 tests/goal_driver/test_goal_driver_stop_hook.py
 tests/guardrails/test_assert_primary_on_main.py
+tests/guardrails/test_bash_ast.py
 tests/guardrails/test_delegate_ownership_identity.py
 tests/guardrails/test_guardrails_timeouts.py
 tests/guardrails/test_worktree_containment_bare.py
