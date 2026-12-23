@@ -231,7 +231,8 @@ Do **not** write `laguna-s2`, `laguna.s2`, or `laguna.m1` as IDs — hyphens and
 
 Ordinary `ask-*` commands converge on `_cli._handle_acp_compat` and
 `_acp_compat.run_compat_ask`. Fleet Comms owns the durable request and result;
-ACP carries the conversation. Successful one-shot output is returned on stdout
+ACP carries the conversation. For `ask-codex` and `ask-agy` the dispatcher owns
+both, because those seats run as a read-only dispatch. Successful one-shot output is returned on stdout
 and, when requested, `--output-path`. A nonzero exit, empty stdout, or stderr
 that carries the canonical `ACP substitution:` seat-hop note is not a response
 from the requested model. Callers must not recover it from legacy `messages` rows.
