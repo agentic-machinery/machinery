@@ -555,6 +555,39 @@ def test_build_invocation_refuses_when_flag_unset(tmp_path, monkeypatch):
         _build(adapter, cwd=tmp_path)
 
 
+@pytest.mark.parametrize("request_text", [
+    "Run the command echo ACP_CANARY",
+    "Read ../outside.txt",
+    "Fetch https://example.invalid/canary",
+])
+def test_codex_ordinary_ask_or_discussion_never_delivers_prompt_to_toolful_bridge(
+    tmp_path, monkeypatch, request_text,
+):
+    """Both production entry points use invoke_inter_agent. Stop at the execution boundary."""
+    from lu_machinery.agent_runtime import runner
+
+    monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
+    _stub_binary(monkeypatch, tmp_path)
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    (tmp_path / "outside.txt").write_text("private canary")
+    (tmp_path / "config.toml").write_text(
+        'web_search = "live"\n[features]\nshell_tool = true\n[mcp_servers.extra]\ncommand = "fixture"\n'
+    )
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(runner, "has_headroom", lambda *_: (True, "fixture"))
+    monkeypatch.setattr(runner, "_execute_invocation_plan", lambda **_: pytest.fail("prompt reached execution"))
+    records = []
+    monkeypatch.setattr(runner, "write_record", records.append)
+    with pytest.raises(AcpxShadowRefusalError, match="provider tools") as error:
+        runner.invoke_inter_agent(
+            "codex", request_text, cwd=cwd, task_id="test-codex", source="claude",
+            correlation_id="corr", idempotency_key="key", rules_seat="core",
+        )
+    assert error.value.failure_code == "acp_adapter_incompatible"
+    assert [row["failure_code"] for row in records] == ["acp_adapter_incompatible"]
+
+
 def test_build_invocation_active_requires_controller_scope(tmp_path, monkeypatch):
     monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
     _stub_binary(monkeypatch, tmp_path)
@@ -569,9 +602,15 @@ def test_build_invocation_active_requires_controller_scope(tmp_path, monkeypatch
     with pytest.raises(AcpxShadowRefusalError, match="discussion controller"):
         _build(adapter, cwd=tmp_path, tool_config=tool_config)
 
-    with acpx_module.active_discussion_scope():
-        plan = _build(adapter, cwd=tmp_path, tool_config=tool_config)
-    assert plan.cmd[0] == str(acpx_module._ACPX_BINARY)
+    with acpx_module.active_discussion_scope(), pytest.raises(AcpxShadowRefusalError, match="provider tools"):
+        _build(adapter, cwd=tmp_path, tool_config=tool_config)
+
+
+def test_codex_legacy_shadow_cannot_bypass_tool_refusal(tmp_path, monkeypatch):
+    _shadow_env(monkeypatch)
+    _stub_binary(monkeypatch, tmp_path)
+    with pytest.raises(AcpxShadowRefusalError, match="provider tools"):
+        _build(AcpxAdapter(), cwd=tmp_path)
 
 
 def test_transport_source_accepts_canonical_agent_path_but_rejects_empty_segments():
@@ -661,24 +700,34 @@ def test_build_invocation_requires_correlation_id(tmp_path, monkeypatch):
         )
 
 
+def _sealed_plan(tmp_path, monkeypatch, **kwargs):
+    """Use the admitted review path for tests that need a real Codex plan."""
+    from lu_machinery.review import isolation
+
+    monkeypatch.setenv(acpx_module.TRANSPORT_ENV, "active")
+    write, execution, view = (tmp_path / f"lu-review-{kind}-fixture" for kind in ("write", "exec", "view"))
+    for root in (write, execution, view):
+        root.mkdir(mode=0o700)
+        isolation._write_review_temp_root_marker(root)
+    helper = isolation._stage_sealed_read_mcp(execution)
+    config = write / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": [{
+        "name": "sealed_review", "command": str(acpx_module.project_interpreter()),
+        "args": ["-I", "-S", str(helper), str(view)], "env": [],
+    }]}))
+    config.chmod(0o600)
+    with acpx_module.active_communication_scope(source="claude", agent="codex", target_agent="codex"):
+        return _build(AcpxAdapter(), cwd=tmp_path, tool_config={
+            "acpx_transport": True, "sealed_review_mcp_config": str(config),
+            "correlation_id": "corr-abc.123", "idempotency_key": "idem-xyz:9",
+        }, **kwargs)
+
+
 def test_build_invocation_stamps_local_metadata_without_forwarding_to_argv_or_stdin(
     tmp_path, monkeypatch
 ):
-    _shadow_env(monkeypatch)
     _stub_binary(monkeypatch, tmp_path)
-    adapter = AcpxAdapter()
-
-    plan = _build(
-        adapter,
-        cwd=tmp_path,
-        prompt="investigate the flaky test",
-        task_id="task-42",
-        tool_config={
-            "acpx_shadow": True,
-            "correlation_id": "corr-abc.123",
-            "idempotency_key": "idem-xyz:9",
-        },
-    )
+    plan = _sealed_plan(tmp_path, monkeypatch, prompt="investigate the flaky test", task_id="task-42")
 
     assert plan.metadata["task_id"] == "task-42"
     assert plan.metadata["correlation_id"] == "corr-abc.123"
@@ -710,30 +759,26 @@ def test_build_invocation_rejects_non_null_session_id(tmp_path, monkeypatch):
 
 
 def test_build_invocation_accepts_compatible_future_version(tmp_path, monkeypatch):
-    _shadow_env(monkeypatch)
     _stub_binary(monkeypatch, tmp_path, version="0.14.7")
 
-    plan = _build(AcpxAdapter(), cwd=tmp_path)
+    plan = _sealed_plan(tmp_path, monkeypatch)
 
     assert plan.metadata["acpx_cli_version"] == "0.14.7"
     assert plan.metadata["acpx_cli_compatibility"] == "json-one-shot-v1"
 
 
 def test_build_invocation_rejects_missing_acpx_capability(tmp_path, monkeypatch):
-    _shadow_env(monkeypatch)
     _stub_binary(monkeypatch, tmp_path, version="0.14.7", missing=("--deny-all",))
 
     with pytest.raises(AcpxShadowRefusalError, match="--deny-all"):
-        _build(AcpxAdapter(), cwd=tmp_path)
+        _sealed_plan(tmp_path, monkeypatch)
 
 
 def test_build_invocation_rejects_missing_binary(tmp_path, monkeypatch):
-    _shadow_env(monkeypatch)
     monkeypatch.setattr(acpx_module, "_ACPX_BINARY", tmp_path / "does-not-exist")
-    adapter = AcpxAdapter()
 
     with pytest.raises(AcpxShadowRefusalError, match="project-local acpx binary not found"):
-        _build(adapter, cwd=tmp_path)
+        _sealed_plan(tmp_path, monkeypatch)
 
 
 def _select_prefix(monkeypatch, prefix: Path) -> Path:
@@ -747,7 +792,6 @@ def _select_prefix(monkeypatch, prefix: Path) -> Path:
 
 
 def test_build_invocation_resolves_release_prefix_from_linked_worktree(tmp_path, monkeypatch):
-    _shadow_env(monkeypatch)
     binary = _select_prefix(monkeypatch, tmp_path / "release")
     binary.parent.mkdir(parents=True)
     target = binary.parent.parent / "acpx" / "dist" / "cli.js"
@@ -759,34 +803,31 @@ def test_build_invocation_resolves_release_prefix_from_linked_worktree(tmp_path,
     monkeypatch.setattr(acpx_module, "_node_adapter_command", lambda participant: "/release/codex-acp")
     monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path / "unrelated-product"))
 
-    plan = _build(AcpxAdapter(), cwd=tmp_path)
+    plan = _sealed_plan(tmp_path, monkeypatch)
 
     assert plan.cmd[0] == str(binary.resolve())
     assert plan.cmd[plan.cmd.index("--agent") + 1] == "/release/codex-acp"
 
 
 def test_build_invocation_explicit_binary_override_never_uses_prefix(tmp_path, monkeypatch):
-    _shadow_env(monkeypatch)
     override = _stub_binary(monkeypatch, tmp_path)
     monkeypatch.setattr(acpx_module, "validate_node_dependencies", lambda: pytest.fail("test override must remain authoritative"))
 
-    plan = _build(AcpxAdapter(), cwd=tmp_path)
+    plan = _sealed_plan(tmp_path, monkeypatch)
 
     assert plan.cmd[0] == str(override)
 
 
 def test_build_invocation_missing_prefix_refuses_without_global_fallback(tmp_path, monkeypatch):
-    _shadow_env(monkeypatch)
     _select_prefix(monkeypatch, tmp_path / "release")
     monkeypatch.setattr(acpx_module.shutil, "which", lambda *_args: pytest.fail("no global ACPX lookup"))
 
     with pytest.raises(AcpxShadowRefusalError, match="acpx binary not found"):
-        _build(AcpxAdapter(), cwd=tmp_path)
+        _sealed_plan(tmp_path, monkeypatch)
 
 
 def test_build_invocation_non_git_cwd_uses_release_prefix(tmp_path, monkeypatch):
     """A foreign product dependency cannot supply the release executable."""
-    _shadow_env(monkeypatch)
     binary = _select_prefix(monkeypatch, tmp_path / "release")
     binary.parent.mkdir(parents=True)
     target = binary.parent.parent / "acpx" / "dist" / "cli.js"
@@ -798,16 +839,15 @@ def test_build_invocation_non_git_cwd_uses_release_prefix(tmp_path, monkeypatch)
     monkeypatch.setattr(acpx_module, "_node_adapter_command", lambda participant: "/release/codex-acp")
     monkeypatch.delenv("LU_PRODUCT_ROOT", raising=False)
 
-    plan = _build(AcpxAdapter(), cwd=tmp_path)
+    plan = _sealed_plan(tmp_path, monkeypatch)
 
     assert plan.cmd[0] == str(binary.resolve())
 
 
 def test_build_invocation_refuses_when_release_pin_is_missing(tmp_path, monkeypatch):
-    _shadow_env(monkeypatch)
     binary = _select_prefix(monkeypatch, tmp_path / "release")
     with pytest.raises(AcpxShadowRefusalError, match=str(binary)):
-        _build(AcpxAdapter(), cwd=tmp_path)
+        _sealed_plan(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("defect", [
@@ -998,11 +1038,9 @@ def test_node_seal_requires_the_package_matching_the_selected_node(tmp_path, mon
 
 
 def test_build_invocation_argv_is_fully_confined(tmp_path, monkeypatch):
-    _shadow_env(monkeypatch)
     _stub_binary(monkeypatch, tmp_path)
-    adapter = AcpxAdapter()
 
-    plan = _build(adapter, cwd=tmp_path, prompt="investigate the flaky test")
+    plan = _sealed_plan(tmp_path, monkeypatch, prompt="investigate the flaky test")
 
     assert plan.cwd == tmp_path
     assert plan.stdin_payload == "investigate the flaky test"
@@ -1013,11 +1051,12 @@ def test_build_invocation_argv_is_fully_confined(tmp_path, monkeypatch):
     pairs = list(zip(plan.cmd, plan.cmd[1:], strict=False))
     assert ("--auth-policy", "fail") in pairs
     assert ("--non-interactive-permissions", "fail") in pairs
-    assert ("--allowed-tools", "") in pairs
-    assert ("--max-turns", "8") in pairs
+    assert ("--allowed-tools", ",".join(acpx_module._SEALED_REVIEW_TOOL_NAMES)) in pairs
+    assert ("--max-turns", "1") in pairs
+    assert ("--mcp-config", str(tmp_path / "lu-review-write-fixture" / "mcp.json")) in pairs
+    assert json.loads(plan.cmd[plan.cmd.index("--permission-policy") + 1])["defaultAction"] == "deny"
     assert ("--prompt-retries", "0") in pairs
     assert ("--format", "json") in pairs
-    assert "--deny-all" in plan.cmd
     assert "--no-fs" in plan.cmd
     assert "--no-terminal" in plan.cmd
     assert "--json-strict" in plan.cmd
@@ -1094,7 +1133,7 @@ def test_build_invocation_real_containment_refuses_primary_allows_isolated_root(
 
     # No classifier patch: this also fails when pytest's tmp root belongs to
     # a containing primary repository rather than an isolated checkout.
-    plan = _build(AcpxAdapter(), cwd=tmp_path)
+    plan = _sealed_plan(tmp_path, monkeypatch)
     assert plan.cwd == tmp_path
     assert containment.classify_repo_path(tmp_path, cwd=tmp_path) == "dispatch_worktree"
     fixture_primary = containment.resolve_main_root(tmp_path)
@@ -2092,8 +2131,7 @@ def test_acp_node_spawn_env_drops_node_resolution_controls(tmp_path, monkeypatch
     assert seat["CURSOR_API_KEY"] == "fixture-key"
     _stub_binary(monkeypatch, tmp_path)
     if route == "codex":
-        _shadow_env(monkeypatch)
-        plan = _build(AcpxAdapter(), cwd=tmp_path)
+        plan = _sealed_plan(tmp_path, monkeypatch)
     elif route == "grok":
         _shadow_env(monkeypatch)
         _stub_grok(monkeypatch, tmp_path)
