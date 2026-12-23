@@ -748,7 +748,7 @@ def test_issue_create_epic_admits_only_an_explicit_cto_root(monkeypatch, capsys)
 
     assert sent == []
     assert pub.main(args, runner=send) == 0
-    assert sent == [(["gh", "issue", "create", "--repo", "unit/public"], body, f"--title={title}")]
+    assert sent == [(["gh", "issue", "create", "--repo", "unit/public"], f"{body}\n\n## Dependencies\n\nNone.\n", f"--title={title}")]
 
 
 @pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
