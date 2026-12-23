@@ -23,16 +23,6 @@ class RepositoryAuthorityError(RuntimeError):
     """Raised when the API cannot establish its fixed repository identity."""
 
 
-def preparation_data_root(*, project_root: Path, live_repo_root: Path) -> Path:
-    """Return the checkout whose files back preparation responses.
-
-    Release snapshots link mutable data to the configured live checkout. A
-    development server reads directly from its code checkout, which may itself
-    be a dispatch worktree and must be reported as such.
-    """
-    return live_repo_root if is_release_root(project_root.resolve()) else project_root
-
-
 def _checkout_role(root: Path) -> str:
     """Return the stable public role for a real checkout's structural class."""
     path_class = classify_repo_path(root, cwd=root)
