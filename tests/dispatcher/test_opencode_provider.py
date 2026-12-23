@@ -60,7 +60,7 @@ def dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(git, "resolve_repo", lambda key: (
         (tmp_path, dict(key="public", github="example/public")) if key in (None, "public")
         else (tmp_path / "private" / key, dict(key=key, github=f"example/{key}"))))
-    monkeypatch.setattr(git, "worktree_plan", lambda *a: (tmp_path, "deepseek/oc", "a" * 40))
+    monkeypatch.setattr(git, "worktree_plan", lambda *a: (tmp_path / "planned", "deepseek/oc", "a" * 40))
     monkeypatch.setattr(git, "create_worktree", Mock())
     monkeypatch.setattr(checks, "check_resources", lambda _: None)
     start = Mock(side_effect=lambda spec, record, prompt, timeout: store.create(

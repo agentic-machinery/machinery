@@ -1355,7 +1355,7 @@ def test_index_lists_exactly_the_active_routes_the_app_serves(tmp_path: Path) ->
     assert index["schema_version"] == "api-index.v1"
     listed = _listed(index)
     assert listed == _active(client.get("/openapi.json").json())
-    assert len(listed) > 90
+    assert len(listed) > 50  # two empty lists would be equal too; removing an address is no fault
     assert ("GET", "/api/git/pull-requests") in listed
     assert not listed & RETIRED_STUBS
     assert all(route["summary"] for group in index["groups"] for route in group["routes"])

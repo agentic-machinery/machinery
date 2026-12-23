@@ -497,7 +497,7 @@ def test_the_placement_probe_never_waits_for_a_slow_environment(peer, monkeypatc
 
     monkeypatch.setattr(hs, "_fetch_commits", fetch)
     monkeypatch.setattr(worker.agy_sandbox, "provision_primary_venv", lambda primary, deadline: budgets.append(deadline))
-    monkeypatch.setattr(worker.agy_sandbox, "_review_venv", lambda *args: budgets.append(args[3]) or peer.primary)
+    monkeypatch.setattr(worker.agy_sandbox, "_review_venv", lambda *args, **_: budgets.append(args[3]) or peer.primary)
     monkeypatch.setattr(worker.agy_sandbox, "_review_reads", lambda venv: ())
     assert peer.host.check_can_run(ORIGIN, head, "workspace-write") is None and budgets == []
     started = now[0]

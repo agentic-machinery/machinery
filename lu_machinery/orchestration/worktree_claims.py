@@ -780,6 +780,7 @@ def git_worktree_remove(
     preservation_receipt: dict[str, Any] | None = None,
     stage_removal: RemovalStager | None = None,
     preserve_files: list[str] | None = None,
+    check_only: bool = False,
 ) -> str | None:
     """Run the repository's only raw ``git worktree remove``; return an error or ``None``.
 
@@ -810,6 +811,7 @@ def git_worktree_remove(
     ``preserve_files`` names untracked worktree files to copy, with the ignored
     output, into the task's verified archive under ``batch_state/preserved/``
     before a forced removal discards them.
+    ``check_only`` returns what these checks refuse, and writes and removes nothing.
     """
     target = worktree
     if force:
@@ -835,6 +837,7 @@ def git_worktree_remove(
             task_record=task_record,
             repo_root=repo_root,
             extra_files=preserve_files,
+            check_only=check_only,
         )
     except (ControlPlaneError, OSError, ValueError) as exc:
         return f"artifact preservation failed: {exc}; refusing worktree removal"
@@ -844,6 +847,11 @@ def git_worktree_remove(
         return refusal
     if force and metadata is not None and metadata.get("creator_id"):
         return "artifact preservation failed: helper worktree removal never forces; refusing worktree removal"
+    if check_only:
+        git_dir = _git_probe(["rev-parse", "--absolute-git-dir"], cwd=target)
+        if git_dir is None or git_dir.returncode != 0:
+            return "git directory of the worktree is unreadable"
+        return "locked with git worktree lock" if (Path(git_dir.stdout.strip()) / "locked").exists() else None
     bound = GIT_WORKTREE_REMOVE_TIMEOUT_S if timeout is None else timeout
     stager: RemovalStager = stage_removal if stage_removal is not None else contextlib.nullcontext
     try:
@@ -891,6 +899,7 @@ def remove_unclaimed_worktree(
     stage_removal: RemovalStager | None = None,
     preserve_files: list[str] | None = None,
     after_removed: Callable[[], None] | None = None,
+    check_only: bool = False,
 ) -> WorktreeRemoval:
     """Remove ``worktree`` unless a live task claims it. Every remover comes here (#8610).
 
@@ -924,6 +933,8 @@ def remove_unclaimed_worktree(
     caller's purpose, recorded on success. This never raises.
     ``git_runner`` may pin a fixed executable for closed maintenance callers;
     it cannot bypass execution controls, locks or the claim scan.
+    ``check_only`` (a dry run) takes no lock and stops before the first write: ``removed`` then means that no
+    check refuses the removal.
     """
     branch: str | None = None
     dirty: bool | None = None
@@ -965,7 +976,8 @@ def remove_unclaimed_worktree(
                 tasks_dir = state_paths.tasks_dir(control_root)
             if lock_dir is None:
                 lock_dir = repository_lock_dir(control_root)
-            locks.enter_context(worktree_lock(worktree, lock_dir=lock_dir, timeout_s=lock_timeout_s))
+            if not check_only:
+                locks.enter_context(worktree_lock(worktree, lock_dir=lock_dir, timeout_s=lock_timeout_s))
         except (ControlPlaneError, OSError, ValueError) as exc:
             return outcome("skipped", LOCK_UNAVAILABLE, error=str(exc))
         except WorktreeLockError as exc:
@@ -996,7 +1008,7 @@ def remove_unclaimed_worktree(
             )
             if claim_refusal is not None:
                 return outcome("skipped", claim_refusal)
-            if unlock:
+            if unlock and not check_only:
                 # Best effort: a checkout that stays locked fails the removal,
                 # which reports git's own error.
                 _git_probe(["worktree", "unlock", str(worktree)], cwd=repo_root)
@@ -1013,6 +1025,7 @@ def remove_unclaimed_worktree(
                 stage_removal=preserved_stage,
                 preserve_files=preserve_files,
                 **runner_options,
+                check_only=check_only,
             )
         except Exception as exc:
             return outcome("error", "worktree removal raised", error=f"{type(exc).__name__}: {exc}")
@@ -1020,7 +1033,7 @@ def remove_unclaimed_worktree(
             if error.startswith(("artifact preservation failed:", REMOVAL_STAGE_REFUSED)):
                 return outcome("skipped", error)
             return outcome("error", "worktree removal failed", error=error)
-        if after_removed is not None:
+        if after_removed is not None and not check_only:
             after_removed()
         return outcome("removed", f"{reason} ({detail})" if detail else reason)
 

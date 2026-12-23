@@ -797,7 +797,7 @@ class RefusalReason(StrEnum):
     REVIEW_CI_UNAVAILABLE = ("review_ci_unavailable", RefusalStage.REVIEW_CI, True, "Wait for required check data to become readable.")
     REVIEW_CI_UNVERIFIABLE = ("review_ci_unverifiable", RefusalStage.REVIEW_CI, False, "Verify the pull request head and the required check rollup.")
     REVIEW_CI_INCOHERENT = ("review_ci_incoherent", RefusalStage.REVIEW_CI, True, "Wait for pending required checks to settle and recheck the rollup.")
-    REVIEW_BUDGET_EXHAUSTED = ("review_budget_exhausted", RefusalStage.REVIEW_BUDGET, False, "Escalate the exhausted review round budget.")
+    REVIEW_BUDGET_EXHAUSTED = ("review_budget_exhausted", RefusalStage.REVIEW_BUDGET, False, "Continue in a fresh pull request on the CTO's order, or ask the CTO for one more round.")
     REVIEW_BUDGET_UNAVAILABLE = ("review_budget_unavailable", RefusalStage.REVIEW_BUDGET, False, "Restore the review budget's required evidence.")
     REVIEW_BUDGET_LOCK = ("review_budget_lock", RefusalStage.REVIEW_BUDGET, False, "Restore access to the review budget lock.")
 

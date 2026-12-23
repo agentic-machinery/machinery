@@ -22,13 +22,12 @@ from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import ProductContribution
 
 # A value that must never become a route label. It is a path parameter on
-# two mounts of ``/tasks/{task_id}`` and on two mounts of ``/{path:path}``.
+# ``/tasks/{task_id}`` and on two mounts of ``/{path:path}``.
 _LEAK = "route-label-leak-9f3c"
 
-# Five requests. Two pairs share a suffix; the fifth does not.
+# Four requests. Two of them share a suffix.
 _REQUESTS = (
     ("/api/delegate/tasks/" + _LEAK, "/api/delegate/tasks/{task_id}"),
-    ("/api/coordination/tasks/" + _LEAK, "/api/coordination/tasks/{task_id}"),
     ("/artifacts/" + _LEAK, "/artifacts/{path:path}"),
     ("/files/" + _LEAK, "/files/{path:path}"),
     ("/api/health", "/api/health"),

@@ -494,6 +494,7 @@ def test_automatic_dispatch_does_not_lose_host_override(world, monkeypatch, call
             monkeypatch.setattr(record_cf_verdict, "_pr_files_and_tier", lambda *_: ([], "high"))
             monkeypatch.setattr(git, "review_branch_start", lambda *_a, **_kw: head)
             monkeypatch.setattr(cli.checks, "check_branch_author_families", lambda *_: None)
+            monkeypatch.setattr(cli.checks, "check_review_required_checks", lambda *_: None)
             args.extend(["--pr", "42", "--branch", "topic", "--pinned-head", head])
         parent = TaskSpec("parent", "codex", MODEL, "high", "workspace-write", world.repo,
                           world.tasks / "parent.prompt", world.tasks / "parent.result", options=options)
@@ -532,6 +533,16 @@ def test_busy_main_cannot_veto_idle_peer_write(world, local_origin, monkeypatch,
     code, output = world.dispatch(*args, *target)
     assert code == 0, output.err
     assert store.read(TASK)["server"] == PEER and world.index.count(PEER) == 1
+
+
+def test_dry_run_on_a_peer_refuses_a_task_branch_the_start_refuses(world):
+    """Defect class (#3171): a dry run for a peer skips the local worktree that its start creates first."""
+    world.enable()
+    run_git(world.repo, "branch", f"codex/{TASK}")
+    for extra in (["--dry-run"], []):
+        code, output = world.dispatch("--server", PEER, *extra)
+        assert code == 2, output.err
+        assert not extra or (not output.out and f"branch already exists: codex/{TASK}" in output.err)
 
 
 @pytest.mark.parametrize(
@@ -2292,6 +2303,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         run_git(world.repo, *identity, "commit", "--allow-empty", "-qm", "Stack parent")
         run_git(remote, "fetch", "-q", str(world.repo), "HEAD:refs/heads/parent")
         run_git(world.repo, "fetch", "-q", "origin")
+        # The start asks GitHub whether the parent heads an open pull request, which needs --branch instead.
+        monkeypatch.setattr("lu_machinery.review.record_cf_verdict._open_pr_number", lambda *_: None)
     code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base",
                                   "origin/parent" if stacked else "origin/main",
                                   "--owned-path", owned, *(["--branch", "pr-head"] if takeover else []))

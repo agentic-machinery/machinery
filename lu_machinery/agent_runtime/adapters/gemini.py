@@ -1,8 +1,7 @@
 """Gemini seat helpers. The native ``gemini`` CLI argv is retired.
 
-``build_invocation`` refuses before any command is built. Auth helpers still
-serve the runtime auth snapshot, and ``parse_response`` still reads historical
-CLI transcripts. The runner loads this class when a caller names the
+``build_invocation`` refuses before any command is built. ``parse_response`` still
+reads historical CLI transcripts. The runner loads this class when a caller names the
 ``gemini`` seat; the certified model then runs through AGY.
 """
 
@@ -42,12 +41,6 @@ _SESSION_ID_RE = re.compile(
     rf"(?:session[_-]?id[:=]\s*|gemini\s+--resume\s+)({_UUID_PATTERN})",
     re.IGNORECASE,
 )
-
-
-def has_gemini_oauth_credentials(home: Path | None = None) -> bool:
-    """Return True when Gemini CLI OAuth credentials are present on disk."""
-    base = home if home is not None else Path.home()
-    return (base / ".gemini" / "oauth_creds.json").is_file()
 
 
 def _normalize_gemini_auth_mode(raw: str | None) -> str:
