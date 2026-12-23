@@ -33,7 +33,7 @@ CURRENT_SOL = current_sol()
 REPOSITORY = "learn-ukrainian/learn-ukrainian.github.io"
 CLAUDE_ADAPTER = "lu_machinery/agent_runtime/adapters/claude.py"
 SHARED_HOOK = "agents_extensions/shared/hooks/guard-reviewer-publish.py"
-OPUS = "claude/claude-opus-5-5"
+OPUS = "claude/claude-opus-5-6"
 SOL = f"codex/{CURRENT_SOL}"
 # Native and Cursor Grok review at every risk (#9769), so exhausting the reviewers takes an xAI author too.
 GROK = "grok/grok-4.7"
@@ -330,7 +330,7 @@ GROK_RECEIPT = {
 @pytest.mark.parametrize("trailer", ["cursor/feature", "cursor/auto", "cursor/unattested", "codex/unrecognized"])
 @pytest.mark.parametrize(
     "agent,model,review",
-    [("claude", "claude-opus-5-5", {}), ("codex", CURRENT_SOL, {}), ("grok", "grok-4.7", GROK_RECEIPT)],
+    [("claude", "claude-opus-5-6", {}), ("codex", CURRENT_SOL, {}), ("grok", "grok-4.7", GROK_RECEIPT)],
 )
 def test_auto_and_unknown_authors_preserve_review_independence(
     repo, tasks, monkeypatch, tmp_path, trailer, agent, model, review
@@ -366,8 +366,8 @@ def test_unknown_author_cannot_record_an_unknown_reviewer_verdict(repo, tasks, m
 
 def test_single_family_branch_agrees_across_selector_and_recorder(repo, tasks, monkeypatch, tmp_path, capsys):
     """Full history and provenance must survive selection of a different Git object store."""
-    task_record(tasks, "hot-task", agent="claude", model="claude-opus-5-5")
-    task_record(tasks, "old-task", archived=True, agent="claude", model="claude-opus-5-5")
+    task_record(tasks, "hot-task", agent="claude", model="claude-opus-5-6")
+    task_record(tasks, "old-task", archived=True, agent="claude", model="claude-opus-5-6")
     repo.commit(OPUS, message="one")
     repo.commit("claude/hot-task", message="two")
     repo.commit("claude/old-task\nX-Agent: claude/hot-task\nX-Agent: claude/old-task", message="three")
@@ -379,8 +379,8 @@ def test_single_family_branch_agrees_across_selector_and_recorder(repo, tasks, m
     assert len(fact.commits) == 5
     assert {commit.source for commit in fact.commits} == {"trailer-model", "task-record", "task-record-archived"}
     assert fact.author_task_ids == {"hot-task", "old-task"}
-    assert fact.author_models == ("claude-opus-5-5",) * 3
-    assert fact.author_task_models == ("claude-opus-5-5",)
+    assert fact.author_models == ("claude-opus-5-6",) * 3
+    assert fact.author_task_models == ("claude-opus-5-6",)
     assert selected(fact, "critical") == "openai_frontier"
     provenance = tmp_path / "public"
     provenance.mkdir()
@@ -429,7 +429,7 @@ def test_single_family_branch_agrees_across_selector_and_recorder(repo, tasks, m
     assert "docs/a.md" in posted[-1]["body"]
     # ... and refuses an author-family one.
     with pytest.raises(recorder.RecordError, match="equals an author family"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-opus-5-5")
+        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-opus-5-6")
 
 
 def test_unchanged_head_approval_stays_reusable_when_quota_changes(repo, tasks, monkeypatch, tmp_path):
@@ -445,7 +445,7 @@ def test_unchanged_head_approval_stays_reusable_when_quota_changes(repo, tasks, 
 def test_fresh_branch_with_one_family_has_a_reviewer(repo, tasks):
     fresh = facts(repo, tasks, writer=SOL, owned=(CLAUDE_ADAPTER.replace("claude", "codex"),))
     assert fresh.commits == () and fresh.author_families == {"openai"}
-    assert selected(fresh, "critical") == "claude-opus-5-5"
+    assert selected(fresh, "critical") == "claude-opus-5-6"
 
 
 # --- 2. mixed-family exhausted -------------------------------------------------------------------
@@ -475,7 +475,7 @@ def test_mixed_family_at_lower_risk_keeps_a_third_family(repo, tasks, monkeypatc
 
     assert fact.existing_families == {"anthropic", "openai"}
     assert fact.receipt()["commits"] == 2 and len(fact.commits) == 3
-    assert fact.author_models == (CURRENT_SOL, "claude-opus-5-5", CURRENT_SOL)
+    assert fact.author_models == (CURRENT_SOL, "claude-opus-5-6", CURRENT_SOL)
     resolution = recorder.structural_review_route(fact, risk="medium", claude_account=HOST_ACCOUNT)
     assert resolution.selected.family in {"google", "xai"} and not resolution.quorum
     posted = []
@@ -485,7 +485,7 @@ def test_mixed_family_at_lower_risk_keeps_a_third_family(repo, tasks, monkeypatc
     verdict = lookup_verdict(posted, fact.head_sha, "fleet", low_tier=False)
     assert (verdict.state, verdict.family) == ("APPROVED", "google")
     # Neither family can review the shared commit independently.
-    for agent, model in (("codex", CURRENT_SOL), ("claude", "claude-opus-5-5")):
+    for agent, model in (("codex", CURRENT_SOL), ("claude", "claude-opus-5-6")):
         with pytest.raises(recorder.RecordError, match="cannot partition a commit authored by both families"):
             record_verdict(monkeypatch, tmp_path, repo, agent=agent, model=model, review_risk="medium")
 
@@ -598,7 +598,7 @@ def test_cursor_auto_incoming_writer_adds_only_cursor_family(repo, tasks):
 @pytest.mark.parametrize(
     "record,attributed",
     [
-        ({"resolved_model_known": True, "resolved_model": "claude-opus-5-5-high"}, True),
+        ({"resolved_model_known": True, "resolved_model": "claude-opus-5-6-high"}, True),
         ({"resolved_model_known": False, "resolved_model": "unknown"}, False),
     ],
 )
@@ -624,7 +624,7 @@ def test_claude_adapter_raises_risk_and_excludes_every_claude_reviewer(repo, tas
     assert fact.subject_seats == {"claude"}
     assert resolution.resolved_risk == "critical" and resolution.selected.name == "gemini-4-neon-high"
     reasons = {entry.name: entry.reason for entry in resolution.trace}
-    assert "subject exclusion" in reasons["claude-opus-5-5"]
+    assert "subject exclusion" in reasons["claude-opus-5-6"]
     # D-129 (#10464): no Claude model reviews through Cursor, so no such trace row exists.
     assert not any(entry.family == "anthropic" and entry.transport == "cursor" for entry in resolution.trace)
 
@@ -667,7 +667,7 @@ def test_explicit_subjects_and_ambiguous_shared_hooks(repo, tasks, monkeypatch, 
     receipt = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, review_risk="critical")
     assert receipt["verdict"] == "APPROVED"
     with pytest.raises(recorder.RecordError, match="equals an author family"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-opus-5-5", review_risk="critical")
+        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-opus-5-6", review_risk="critical")
 
     muse = "lu_machinery/agent_runtime/adapters/muse.py"
     repo.commit(OPUS, path=muse)
@@ -806,7 +806,7 @@ def test_the_stale_custom_base_alone_would_have_been_feasible(repo, tasks):
         incoming_model=CURRENT_SOL,
         owned_paths=(CODEX_ADAPTER,),
     )
-    assert selected(stale, "critical") == "claude-opus-5-5"
+    assert selected(stale, "critical") == "claude-opus-5-6"
 
 
 # --- round 6: admission evaluates the commits a reused checkout actually ends up with ----------------
@@ -827,7 +827,7 @@ def test_stale_main_base_excludes_merged_main_authors_but_not_branch_authors(rep
         head_sha=repo.sha("HEAD"),
         task_root=tasks,
         incoming_agent="claude",
-        incoming_model="claude-opus-5-5",
+        incoming_model="claude-opus-5-6",
         owned_paths=("docs/a.md",),
         authorship_exclude_sha=main,
     )
@@ -898,13 +898,13 @@ def test_clean_base_merge_still_admits_the_incoming_writer(repo, tasks):
         "base_tip_sha": base,
         "task_root": tasks,
         "incoming_agent": "claude",
-        "incoming_model": "claude-opus-5-5",
+        "incoming_model": "claude-opus-5-6",
         "authorship_exclude_sha": squash,
     }
     admitted = recorder.collect_branch_review_facts(**common, head_sha=repo.sha("HEAD"))
     assert admitted.existing_families == set()
     assert admitted.incoming_family == "anthropic"
-    assert admitted.incoming_writer == "claude/claude-opus-5-5"
+    assert admitted.incoming_writer == "claude/claude-opus-5-6"
     assert admitted.commits
     assert all(commit.family is None for commit in admitted.commits)
     assert squash not in {commit.sha for commit in admitted.commits}
@@ -1051,7 +1051,7 @@ def test_closeout_unknown_history_preview_preserves_default_refusal(repo, tasks,
     )
     assert main([*args, "--review-mode", "red_team"]) == 0
     resolved = json.loads(state.read_text())["resolved_reviewer"]
-    assert resolved["selected"]["concrete_model"] == "claude-opus-5-5"
+    assert resolved["selected"]["concrete_model"] == "claude-opus-5-6"
     assert resolved["review_mode"] == "red_team" and resolved["limitation"]
     facts = resolved["branch_facts"]
     assert facts["unknown_history"] == [historical]
@@ -1204,12 +1204,12 @@ def test_verified_dependabot_branch_is_attributed_reviewed_and_recorded_without_
         entry.name: entry
         for entry in recorder.structural_review_route(fact, risk="critical", claude_account=HOST_ACCOUNT).trace
     }
-    assert {trace["claude-opus-5-5"].status, trace["openai_frontier"].status} <= {"selected", "eligible"}
+    assert {trace["claude-opus-5-6"].status, trace["openai_frontier"].status} <= {"selected", "eligible"}
     assert "same family" not in " ".join(str(entry.reason) for entry in trace.values())
     assert selected(fact, "critical") is not None
 
     listing = listing_with_authors(repo, {head: github_commit(head)})
-    for agent, model in (("codex", CURRENT_SOL), ("claude", "claude-opus-5-5")):
+    for agent, model in (("codex", CURRENT_SOL), ("claude", "claude-opus-5-6")):
         posted: list[dict] = []
         receipt = record_verdict(
             monkeypatch,
@@ -1339,6 +1339,6 @@ def test_bot_commit_then_agent_commit_keeps_the_agent_family(repo, tasks, monkey
     assert selected(fact, "critical") == "openai_frontier"
     listing = listing_with_authors(repo, {bot: github_commit(bot)})
     with pytest.raises(recorder.RecordError, match="equals an author family"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-opus-5-5", listing=listing)
+        record_verdict(monkeypatch, tmp_path, repo, agent="claude", model="claude-opus-5-6", listing=listing)
     receipt = record_verdict(monkeypatch, tmp_path, repo, agent="codex", model=CURRENT_SOL, listing=listing)
     assert receipt["verdict"] == "APPROVED" and receipt["app_bot_commits"] == [bot]

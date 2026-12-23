@@ -246,7 +246,7 @@ def test_detached_exact_head_review_launch_settle_and_publication_guards(monkeyp
             "--agent",
             "claude",
             "--model",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "--effort",
             "high",
             "--mode",
@@ -288,7 +288,7 @@ def test_detached_exact_head_review_launch_settle_and_publication_guards(monkeyp
         "run_nonce": NONCE,
         "status": "running",
         "agent": "claude",
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "worktree_branch": "codex/author",
         "worktree_base_sha": HEAD,
         "repository": "owner/repo",
@@ -332,7 +332,7 @@ def test_detached_exact_head_review_launch_settle_and_publication_guards(monkeyp
         current = json.loads(task_path.read_text(encoding="utf-8"))
         current["status"] = "done"
         current["result_file"] = str(task_root / "review-fixture.result")
-        current["resolved_model"] = "claude-opus-5-5"
+        current["resolved_model"] = "claude-opus-5-6"
         task_path.write_text(json.dumps(current), encoding="utf-8")
 
     monkeypatch.setattr(worker.time, "sleep", settle)
@@ -341,7 +341,7 @@ def test_detached_exact_head_review_launch_settle_and_publication_guards(monkeyp
 
     completed, reply = recorder._task(review_task, task_root)
     assert completed["run_nonce"] == review_nonce
-    assert completed["resolved_model"] == "claude-opus-5-5"
+    assert completed["resolved_model"] == "claude-opus-5-6"
     assert recorder.normalize_verdict(reply) == "APPROVED"
 
     # Publication is permitted only after the PR still names the reviewed
@@ -492,7 +492,7 @@ raise SystemExit(dispatch_cli.main(argv))
             "RECIPE_CALLS": str(call_file),
             "RECIPE_SCENARIO": scenario,
             "REVIEW_AGENT": "claude",
-            "REVIEW_MODEL": "claude-opus-5-5",
+            "REVIEW_MODEL": "claude-opus-5-6",
             "REVIEW_TASK": "review-fixture",
             "REVIEW_BRIEF": str(tmp_path / "brief.md"),
             "AUTHOR_BRANCH": "codex/author",

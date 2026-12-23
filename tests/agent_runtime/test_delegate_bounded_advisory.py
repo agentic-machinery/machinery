@@ -315,7 +315,7 @@ def test_reviewer_resolver_never_selects_haiku(profile, risk):
 @pytest.mark.parametrize("formal", [True, False])
 @pytest.mark.parametrize("risk", ["low", "medium", "high", "critical"])
 def test_custom_review_metadata_cannot_grant_haiku_authority(formal, risk):
-    candidate = replace(REVIEW_CANDIDATES["claude-opus-5-5"], concrete_model=HAIKU,
+    candidate = replace(REVIEW_CANDIDATES["claude-opus-5-6"], concrete_model=HAIKU,
                         invocation=f"dispatch --agent claude --model {HAIKU}",
                         model_roles=frozenset({"routine_review", "critical_review"}))
     result = resolve_reviewer(ResolverInputs(author_model="gpt-6.1-sol", risk=risk,

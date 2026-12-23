@@ -432,6 +432,8 @@ def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypa
     assert model_stats_rows._allowance({"allowance": {"pool": "agy_claude:b"}})["pool"] == "agy_claude:b"
     monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {
         "agy:gemini:b": {"conserve": False}, "agy:claude_gpt:b": {"conserve": True}}})
+    # Dispatch processes may still share an older answer that shows the pool open (#3334).
+    monkeypatch.setattr(pool_selector, "shared_budget", lambda: {"pools": {}})
     assert admission._agy_pool_held("b", claude) and not admission._agy_pool_held("b", GEMINI)
     monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {}})
     assert dispatch_admission._meter_record({"agent": "agy", "model": GEMINI, "agy_account": "b"}) == "agy:gemini:b"

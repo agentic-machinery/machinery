@@ -52,6 +52,7 @@ from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.dispatcher.agy_sandbox import REFUSED, Refused, _now, _remove, _write_private, _write_receipt
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task
+from lu_machinery.ops.page_browser import HostBrowser, PageBrowserError
 from lu_machinery.review.language_lane import is_ukrainian_review
 
 _PACKAGE = Path(__file__).absolute().parents[1].name
@@ -136,8 +137,9 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 
 # Native read-only workers use the host broker for named GitHub reads and their Fleet exchange.
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
-_BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify")
+_BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries", "test-slots-release-verify", "page-browser")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
+_AGY_PUBLISH_VERBS = ("fleet-publish", "page-browser")
 _AGY_TURN_VERBS = ("turn-dispatch", "turn-cancel", "test-slots-release-verify", "supervisor-liveness")
 _AGY_REVIEW_VERBS = ("review-dispatch", "review-wait", "test-slots-release-verify", "supervisor-liveness")
 _SLOTS_VERIFY_VERBS = ("test-slots-release-verify",)
@@ -169,6 +171,8 @@ _MAX_REQUEST = 1 << 20
 _INSIDE = "/run/lu-write-boundary"
 _BROKER_INSIDE = "/run/lu-write-boundary/broker.sock"
 _SOURCES_INSIDE = "/run/lu-write-boundary/sources.sock"
+# The one writable directory there: the sockets of the page-check browser the broker starts (``ops/page_browser``).
+PAGE_BROWSER_INSIDE = Path(_INSIDE, "page-browser")
 _SOURCES_STDIO_INSIDE = "/run/lu-write-boundary/sources-stdio.py"
 # The task-local CODEX_HOME the launcher projects into the run's private scratch, beside its TMPDIR.
 _CODEX_HOME = "codex-home"
@@ -239,6 +243,7 @@ _CURSOR_SOURCES_SERVER = "sources-relay"
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
 _BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "turn-dispatch": 300,
                     "turn-cancel": 30, "review-dispatch": 300, "review-wait": 120}
+_PAGE_BROWSER_START_S = 45  # not-a-parameter: bounds one browser start, below the client's own wait
 # Connections the broker serves at once; further requests wait in the listen backlog.
 _BROKER_CONNECTIONS = 8
 
@@ -1420,6 +1425,17 @@ def _final_delivery(record: dict, task_id: str, nonce: str) -> tuple[str, str] |
     return recipient, f"dispatch-final:{task_id}:{nonce}"
 
 
+def _hung_up(connection) -> bool:
+    """Whether the other end closed the connection. A caller that waits for its reply has only ended its request."""
+    import select
+
+    if connection is None:
+        return False
+    poll = select.poll()
+    poll.register(connection, 0)
+    return bool(poll.poll(0))
+
+
 class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
@@ -1427,6 +1443,9 @@ class _Broker:
     agy_publish: agy_sandbox._Boundary | None = None
     agy_turn: bool = False
     slots_verify_only: bool = False
+    page_browser: HostBrowser | None = None
+    page_exchange: Path | None = None  # set by a launcher that binds it at PAGE_BROWSER_INSIDE
+    caller: Any = None  # the connection of the request that runs now, one at a time
 
     def __init__(self, boundary: _Boundary | None, path: Path, *, final_delivery: tuple[str, str] | None = None,
                  deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None,
@@ -1553,7 +1572,7 @@ class _Broker:
                 raise _BrokerRefusal("the request is malformed")
             raw_verb, raw_request_id, payload = request["verb"], request["request_id"], request["payload"]
             verbs = (
-                ("fleet-publish",) if self.agy_publish is not None else
+                _AGY_PUBLISH_VERBS if self.agy_publish is not None else
                 _SLOTS_VERIFY_VERBS
                 if getattr(self, "slots_verify_only", False)
                 else _AGY_TURN_VERBS if self.agy_review and self.agy_turn
@@ -1581,6 +1600,7 @@ class _Broker:
                 with self.serial:
                     if self.closed:
                         raise _BrokerRefusal("the read-only boundary is closing")
+                    self.caller = connection
                     if self.agy_review:
                         reply = self._review(verb, payload)
                     else:
@@ -1607,6 +1627,47 @@ class _Broker:
             raise _BrokerRefusal("test-slots-release-verify takes an empty payload")
         state = test_slots.verified_release_state(os.environ)
         return {"returncode": 0, "stdout": json.dumps(state, sort_keys=True), "stderr": ""}
+
+    def _page_browser(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Start this run's page-check browser on the host side, or stop it (``ops/page_browser``, #3154).
+
+        The caller names only its request, the port of its own site and when to give up. The browser has its own
+        namespaces and an empty home: it reaches this run's exchange directory and the system files every review
+        sandbox shows. A request can wait here longer than its caller did, so a start that expired or whose caller is
+        gone touches nothing, and a stop ends only the browser it names.
+        """
+        name, port, deadline = payload.get("browser"), payload.get("port"), payload.get("deadline")
+        stop = payload == {"action": "stop", "browser": name}
+        start = (payload == {"action": "start", "browser": name, "port": port, "deadline": deadline}
+                 and type(deadline) is float and type(port) is int
+                 and 1024 <= port <= 65535)  # not-a-parameter: unprivileged ports
+        if not (isinstance(name, str) and _REQUEST_ID.fullmatch(name)) or not (start or stop):
+            raise _BrokerRefusal("page-browser takes start with a port from 1024 to 65535 and a deadline, or stop")
+        current = self.page_browser
+        if stop and (current is None or current.name != name):
+            return {"returncode": 0, "stdout": "{}", "stderr": ""}
+        if start and (time.monotonic() >= payload["deadline"] or _hung_up(self.caller)):
+            late = {"reason_code": "browser_startup_timeout", "detail": "the request waited longer than its caller"}
+            return {"returncode": 1, "stdout": json.dumps(late), "stderr": "browser_startup_timeout\n"}
+        if current is not None:
+            current.stop()
+            self.page_browser = None
+        if stop:
+            return {"returncode": 0, "stdout": "{}", "stderr": ""}
+        if self.page_exchange is None:
+            raise _BrokerRefusal("this run has no page browser")
+        browser = HostBrowser(self.page_exchange, payload["port"], name)
+        with self.state:  # known to cleanup before anything of it runs
+            if self.closed:
+                raise _BrokerRefusal("the read-only boundary is closing")
+            self.page_browser = browser
+        try:
+            devtools = browser.start(min(time.monotonic() + _PAGE_BROWSER_START_S, payload["deadline"]))
+        except PageBrowserError as exc:
+            self.page_browser = None
+            return {"returncode": 1, "stdout": json.dumps({"reason_code": exc.reason_code, "detail": exc.detail}),
+                    "stderr": f"{exc.reason_code}: {exc.detail}\n"}
+        return {"returncode": 0, "stdout": json.dumps({"devtools": devtools}), "stderr": ""}
 
     def _supervisor_liveness(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Whether one exact run's supervisor lives, read from the host's own record and /proc (``null``: unknown).
@@ -1939,6 +2000,10 @@ class _Broker:
             if child.poll() is None:
                 with contextlib.suppress(OSError):
                     child.kill()
+        with self.state:
+            browser, self.page_browser = self.page_browser, None
+        if browser is not None:
+            browser.stop()  # a start that still waits gives up first
         # Within one 5 s budget, so the receipt keeps the record of every request whose step was just killed.
         deadline = time.monotonic() + 5
         self.thread.join(timeout=5)
@@ -2479,6 +2544,10 @@ class _Boundary:
         elif slot_mounts:
             self.broker = _Broker(self, boundary / "broker.sock", slots_verify_only=True)
         argv += ["--ro-bind", str(boundary), _INSIDE]
+        if self.broker is not None and not self.broker.slots_verify_only:
+            self.broker.page_exchange = boundary / PAGE_BROWSER_INSIDE.name
+            self.broker.page_exchange.mkdir(mode=0o700)
+            argv += ["--bind", str(self.broker.page_exchange), str(PAGE_BROWSER_INSIDE)]
         if self.manifest is not None:
             # A write run edits its own copy of the view; only the draft taken after it exits leaves (``_draft``).
             argv += ["--bind", str(boundary / Path(SNAPSHOT_INSIDE).name), SNAPSHOT_INSIDE]

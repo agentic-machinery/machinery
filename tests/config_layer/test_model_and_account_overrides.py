@@ -8,8 +8,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
+import yaml
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime import (
@@ -25,7 +28,7 @@ from lu_machinery.agent_runtime.adapters.claude import ClaudeAdapter
 from lu_machinery.agent_runtime.adapters.deepseek import DeepSeekAdapter
 from lu_machinery.agent_runtime.adapters.grok_build import GrokBuildAdapter
 from lu_machinery.common.repo_root import machinery_path
-from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError
+from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError, load_config
 from lu_machinery.config_layer import cli as config_cli
 from lu_machinery.dispatcher import admission, checks
 from lu_machinery.dispatcher import cli as dispatch_cli
@@ -33,7 +36,9 @@ from lu_machinery.dispatcher.providers import agy as agy_provider
 from lu_machinery.dispatcher.providers import opencode as opencode_provider
 from lu_machinery.fleet import routing_policy
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount
+from lu_machinery.lint import lint_model_catalog
 from lu_machinery.review import reviewer_scheduler, ukrainian_seats
+from lu_machinery.review.model_catalog import load_model_catalog
 from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, resolve_reviewer
 
 
@@ -104,6 +109,70 @@ def test_model_catalog_override_updates_resolve_reviewer_and_restores_on_removal
     assert REVIEW_CANDIDATES["openai_frontier"].formal_review_eligible is True
     restored = resolve_reviewer(inputs, recent_review_counts={})
     assert restored.selected is not None and restored.selected.name == baseline.selected.name
+
+
+def test_catalog_override_with_the_roles_from_before_the_seat_move_keeps_dispatch_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Defect class: a host override written before Opus 5.6 took the Ukrainian seat stops every dispatch."""
+    override_dir = _make_override_dir(tmp_path)
+    _write_override(override_dir, "model_catalog.yaml", """
+models:
+  claude-opus-5-6:
+    roles: [orchestration, architecture, agentic_coding, standard_review, critical_review, security_review]
+""")
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    candidate = REVIEW_CANDIDATES["claude-opus-5-6"]
+    assert candidate.review_profiles == {"code", "infra"}
+    assert "Remove the models.claude-opus-5-6 block from the host override" in caplog.text
+    code = resolve_reviewer(ResolverInputs(author_model="gemini-4-neon-high", risk="critical", claude_account=ClaudeAccount("a", "builtin")))
+    assert "claude-opus-5-6" in {row.name for row in code.trace if row.status != "excluded"}
+
+
+def test_a_packaged_catalog_with_a_roleless_ukrainian_route_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Defect class: the exception for old host overrides also hides a mistake in the versioned catalog."""
+    catalog = yaml.safe_load(machinery_path("config/model_catalog.yaml").read_text(encoding="utf-8"))
+    catalog["models"]["claude-opus-5-6"]["roles"].remove("ukrainian_review")
+    path = tmp_path / "model_catalog.yaml"
+    path.write_text(yaml.safe_dump(catalog), encoding="utf-8")
+    overrides = _make_override_dir(tmp_path)
+    _write_override(overrides, "model_catalog.yaml", yaml.safe_dump({"models": {"claude-opus-5-6": {"roles": catalog["models"]["claude-opus-5-6"]["roles"]}}}))
+    with pytest.raises(ConfigOverrideError, match="not an eligible Ukrainian review route"):
+        load_config("model_catalog.yaml", base_path=path, override_dir=overrides)
+    with patch("sys.argv", ["lint_model_catalog", "--catalog", str(path), "--as-of", str(catalog["reviewed_on"])]):
+        assert lint_model_catalog.main() == 1
+    assert "not an eligible Ukrainian review route" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("fault", [
+    {"seats": {"anthropic_authority": {"routes": {"native": {"review_profiles": ["code", "infra", "ukrainian"]}}}}},
+    {"seats": {"anthropic_authority": {"routes": {"native": {"route": "codex"}}}}},
+    {"models": {"claude-opus-5-6": {"family": "openai"}}},
+], ids=["asks-for-the-route", "wrong-endpoint", "wrong-family"])
+def test_the_old_roles_exception_hides_no_other_fault_of_the_override(tmp_path: Path, fault: dict[str, Any]) -> None:
+    """Defect class: an override that lacks the role gets a second mistake accepted, because the check that finds it is gone."""
+    fault.setdefault("models", {}).setdefault("claude-opus-5-6", {})["roles"] = [
+        "orchestration", "architecture", "agentic_coding", "standard_review", "critical_review", "security_review",
+    ]
+    path = _write_override(_make_override_dir(tmp_path), "model_catalog.yaml", yaml.safe_dump(fault))
+    with pytest.raises(ConfigOverrideError, match="not an eligible Ukrainian review route"):
+        load_config("model_catalog.yaml", override_dir=path.parent)
+
+
+def test_a_bad_account_edit_beside_the_old_roles_keeps_the_last_valid_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the old-roles exception raises an untyped refusal, and a warm reader loses its valid catalog."""
+    override: dict[str, Any] = {"models": {"claude-opus-5-6": {"roles": [
+        "orchestration", "architecture", "agentic_coding", "standard_review", "critical_review", "security_review",
+    ]}}}
+    path = _write_override(_make_override_dir(tmp_path), "model_catalog.yaml", yaml.safe_dump(override))
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(path.parent))
+    warm = load_model_catalog()
+    invocation = "python -m lu_machinery.dispatch dispatch --agent agy --agy-account nobody --model {wire_id} --effort high"
+    override["seats"] = {"google_bounded": {"routes": {"native_b": {"invocation": invocation}}}}
+    path.write_text(yaml.safe_dump(override), encoding="utf-8")
+    with pytest.raises(ConfigOverrideError, match="agy_account_unknown"):
+        load_config("model_catalog.yaml")
+    assert load_model_catalog()["seats"] == warm["seats"]
 
 
 def test_model_catalog_override_updates_agy_wire_model_and_model_families(
@@ -309,7 +378,7 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
     assert GrokBuildAdapter.default_model == "grok-4.7"
     assert opencode_provider.endpoint(None) == "deepseek"
     assert dispatch_cli._agent_aliases()["sol"] == "codex"
-    assert ukrainian_seats.anthropic_ukrainian_model() == "claude-opus-5-5"
+    assert ukrainian_seats.anthropic_ukrainian_model() == "claude-opus-5-6"
 
     override_path = _write_override(
         override_dir,

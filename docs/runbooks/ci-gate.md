@@ -664,6 +664,8 @@ A failing test node (a JUnit failure or error) is fixed, or the test is deleted 
 reason in the commit and a note on its issue; it is never rerun or re-enqueued. The
 merge-queue keeper never re-enqueues an ejected head: it holds it, comments once and reports
 it to the CTO inbox, and the owner decides between a fix and the one evidenced re-enqueue.
+When it finds no failed merge-group run for the exit, it reports the cause as unknown, not as an
+ejection; the owner reads the PR's queue events and runs before enqueueing it again.
 CI recovery uses one durable Git-common-directory `ci-recovery.sqlite3` record per
 repository/PR/head on each host for both failed-job reruns and the owner's
 re-enqueue. Before recovery, post

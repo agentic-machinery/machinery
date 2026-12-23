@@ -1856,6 +1856,32 @@ def test_pr_that_left_the_queue_by_merging_is_not_reported(
     assert "#42 merged since the snapshot" in lines
 
 
+@pytest.mark.parametrize("run_found", [False, True])
+def test_queue_exit_without_a_failed_run_is_reported_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_found: bool
+) -> None:
+    """Defect class: an exit with no merge_group run found is announced as an ejection (#3149)."""
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"queued": {"42": HEAD_A}, "observed": "2026-09-23T00:00:00Z"}))
+    fake = FakeGitHub()
+    fake.events = [{"event": "removed_from_merge_queue", "created_at": "2026-09-23T00:00:01Z"}]
+    if run_found:
+        fake.run_rows = [{
+            "id": 321, "event": "merge_group", "status": "completed", "conclusion": "failure",
+            "created_at": "2026-09-23T00:00:02Z", "head_branch": "gh-readonly-queue/main/pr-42-deadbeef",
+        }]
+    for _ in range(2):  # The second pass repeats nothing.
+        _lines, failed = run(fake, path, monkeypatch)
+        assert not failed and "enqueue" not in mutations(fake)
+    comments = [body for kind, body in fake.actions if kind == "comment"]
+    [report] = json.loads(path.read_text())["cto_outbox"]
+    assert report["kind"] == ("queue-ejection" if run_found else "queue-exit-unknown")
+    assert ("321" in report["body"]) is run_found
+    assert ("cause unknown" in report["body"]) is not run_found
+    assert sum("because ejected" in body for body in comments) == run_found
+    assert sum("left the merge queue, cause unknown" in body for body in comments) == (not run_found)
+
+
 def test_ejected_repaired_head_reenqueues_once_only_with_repair_evidence(tmp_path: Path) -> None:
     """Defect class: ejected PR's approved repaired head re-enqueues without repair evidence, fails to re-enqueue with it, or re-enqueues twice."""
     from lu_machinery.review import repair_round

@@ -408,12 +408,12 @@ def test_quota_substitution_drops_explicit_model_and_effort_overrides(
     )
 
     result = _acp_compat._run_compat_ask_impl(
-        "claude", "question", task_id="quota-sub-overrides", model="claude-opus-5-5", effort="high"
+        "claude", "question", task_id="quota-sub-overrides", model="claude-opus-5-6", effort="high"
     )
 
     assert result.ok is True
     assert [call.args[0] for call in invoke.call_args_list] == ["claude", "codex"]
-    assert invoke.call_args_list[0].kwargs["model"] == "claude-opus-5-5"
+    assert invoke.call_args_list[0].kwargs["model"] == "claude-opus-5-6"
     assert invoke.call_args_list[0].kwargs["effort"] == "high"
     # Pins are per-seat: the substitute runs on its registered pin.
     assert invoke.call_args_list[1].kwargs["model"] is None

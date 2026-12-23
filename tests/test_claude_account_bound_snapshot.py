@@ -48,7 +48,7 @@ from tests.curriculum.test_claude_account_route_key import _agreement_snapshot, 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 B = account("b")
 A_REMAINING, B_REMAINING = 90.0, 0.5
-CLAUDE = REVIEW_CANDIDATES["claude-opus-5-5"]
+CLAUDE = REVIEW_CANDIDATES["claude-opus-5-6"]
 CODEX = next(candidate for candidate in REVIEW_CANDIDATES.values() if candidate.route == "codex")
 
 
@@ -340,7 +340,7 @@ def _held_by_target_admission(raw, monkeypatch, tmp_path, capsys):
     held = _capture_resolver(monkeypatch)
     target_admission._resolve_review_target(
         "claude",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         author_model="gpt-6.1-sol",
         risk="critical",
         profile="code",
@@ -413,7 +413,7 @@ def test_every_reproducer_reads_only_the_bound_accounts_meter(consumer, monkeypa
 def test_route_record_refuses_an_unbound_claude_read_and_absence_is_not_empty():
     raw = _reversed()
     for snapshot in (raw, {**raw, "agents": {"codex": raw["agents"]["codex"]}}, {"agents": {}}):
-        with pytest.raises(AccountRequired, match="reviewer candidate claude-opus-5-5"):
+        with pytest.raises(AccountRequired, match="reviewer candidate claude-opus-5-6"):
             reviewer_scheduler._route_record(CLAUDE, snapshot)
         with pytest.raises(AccountRequired):
             reviewer_scheduler.metrics_for(CLAUDE, snapshot)
@@ -500,9 +500,9 @@ def test_reviewer_inventory_binds_injected_and_produced_snapshots(monkeypatch, t
             _reversed(), data_egress_policy="local_interactive", review_profile="code", risk="medium"
         )
         # Account a has 90% left and keeps its claude seats; account b has 0.5% and loses them to its own meter.
-        assert ("claude-opus-5-5" in eligible["openai"]) is claude_eligible
+        assert ("claude-opus-5-6" in eligible["openai"]) is claude_eligible
         if not claude_eligible:
-            assert "near cap" in excluded["openai"]["claude-opus-5-5"]
+            assert "near cap" in excluded["openai"]["claude-opus-5-6"]
 
     def contract_failure(**_k):
         raise AccountRequired("unbound read")
@@ -567,7 +567,7 @@ def test_a_derived_view_cannot_carry_another_accounts_meter():
     assert not _claude_selected(b, B)  # b has 0.5% left: no claude reviewer
     derivations = {
         "agents": lambda: b.evolve(agents=raw["agents"]),
-        "alias_record": lambda: b.evolve(agents={**b["agents"], "claude-opus-5-5": raw["agents"]["claude"]}),
+        "alias_record": lambda: b.evolve(agents={**b["agents"], "claude-opus-5-6": raw["agents"]["claude"]}),
         "claude_accounts": lambda: b.evolve(claude_accounts=raw["claude_accounts"]),
         "ranked_by_headroom": lambda: b.evolve(ranked_by_headroom=raw["ranked_by_headroom"]),
         "preferred_claude_account": lambda: b.evolve(preferred_claude_account="a"),
@@ -609,7 +609,7 @@ def _merge_agents(view, raw):
 
 
 def _setdefault_alias(view, raw):
-    view["agents"].setdefault("claude-opus-5-5", raw["agents"]["claude"])
+    view["agents"].setdefault("claude-opus-5-6", raw["agents"]["claude"])
 
 
 def _pop_lane(view, raw):
@@ -937,10 +937,10 @@ def test_claude_alias_records_are_the_host_accounts_and_never_reach_another_acco
     """
     raw = _reversed()
     raw["claude_accounts"]["claude:b"] = _account_row(80.0)
-    aliases = ("claude-opus-5-5", "claude:a", "Claude", "anthropic")
+    aliases = ("claude-opus-5-6", "claude:a", "Claude", "anthropic")
     for alias in (*aliases, "claude:b"):
         raw["agents"][alias] = raw["agents"]["claude"]  # account a's 90%
-    raw["ranked_by_headroom"].append({**raw["ranked_by_headroom"][0], "lane": "claude-opus-5-5"})
+    raw["ranked_by_headroom"].append({**raw["ranked_by_headroom"][0], "lane": "claude-opus-5-6"})
     view = bind_snapshot(raw, account=account(label))
 
     expected = A_REMAINING if label == "a" else 80.0
@@ -948,19 +948,19 @@ def test_claude_alias_records_are_the_host_accounts_and_never_reach_another_acco
     assert reviewer_scheduler._route_record(CLAUDE, view, prefer_route=True)["remaining_pct"] == pytest.approx(expected)
     kept = set(aliases) if label == "a" else set()
     assert set(view["agents"]) == {"claude", "codex", "grok", "cursor"} | kept
-    ranked_aliases = [row["lane"] for row in view["ranked_by_headroom"]].count("claude-opus-5-5")
+    ranked_aliases = [row["lane"] for row in view["ranked_by_headroom"]].count("claude-opus-5-6")
     assert ranked_aliases == (1 if label == "a" else 0)
 
 
 def test_a_candidate_reaching_any_claude_record_reads_only_a_bound_snapshot():
     """A candidate whose keys name a claude alias, on any route, never reads an unbound payload's claude record."""
     raw = _reversed()
-    agents = {"claude-opus-5-5": raw["agents"]["claude"], "cursor": raw["agents"]["cursor"]}
+    agents = {"claude-opus-5-6": raw["agents"]["claude"], "cursor": raw["agents"]["cursor"]}
     hosted = SimpleNamespace(
-        name="claude-opus-5-5", route="cursor", concrete_model="claude-opus-5-5", family="", health_keys=()
+        name="claude-opus-5-6", route="cursor", concrete_model="claude-opus-5-6", family="", health_keys=()
     )
     for candidate in (hosted, CLAUDE):
-        with pytest.raises(AccountRequired, match="reviewer candidate claude-opus-5-5"):
+        with pytest.raises(AccountRequired, match="reviewer candidate claude-opus-5-6"):
             reviewer_scheduler._route_record(candidate, {"agents": agents})
     # Bound to b, the alias is gone: the hosted route reads its own lane.
     assert reviewer_scheduler._route_record(hosted, bind_snapshot({"agents": agents}, account=B)) == agents["cursor"]

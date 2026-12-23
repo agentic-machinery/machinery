@@ -718,7 +718,7 @@ _ZERO_CLAUDE_TOKENS = dict.fromkeys(
 
 def _settle_claude_review(tmp_path, ago, **overrides):
     task = {
-        "task_id": f"review-{ago}", "schema_version": 2, "agent": "claude", "model": "claude-opus-5-5",
+        "task_id": f"review-{ago}", "schema_version": 2, "agent": "claude", "model": "claude-opus-5-6",
         "started_at": (datetime.now(UTC) - timedelta(minutes=ago)).isoformat(),
         "status": "failed", "returncode": 1, "duration_s": 12,
         "require_review_verdict": True, "review_profile": "infra",
@@ -741,7 +741,7 @@ def _claude_budget(monkeypatch, tmp_path):
 
 def _claude_review_result(monkeypatch, tmp_path, account):
     return evaluate_candidate(
-        review_candidates()["claude-opus-5-5"],
+        review_candidates()["claude-opus-5-6"],
         ResolverInputs(
             author_model="gpt-6.2-sol", risk="critical", review_profile="infra",
             routing_snapshot=_claude_budget(monkeypatch, tmp_path),
@@ -836,11 +836,11 @@ def test_short_formal_review_failures_cannot_exclude_another_claude_account(monk
 
 @pytest.mark.parametrize("evidence", [
     {"usage": {**_ZERO_CLAUDE_TOKENS, "cache_read_input_tokens": 1}},
-    {"usage": {**_ZERO_CLAUDE_TOKENS, "modelUsage": {"claude-opus-5-5": {"inputTokens": 1}}}},
+    {"usage": {**_ZERO_CLAUDE_TOKENS, "modelUsage": {"claude-opus-5-6": {"inputTokens": 1}}}},
     {"usage": {**_ZERO_CLAUDE_TOKENS, "modelUsage": []}},
     {"usage": {**_ZERO_CLAUDE_TOKENS, "total_cost_usd": 0.001}},
     {"usage": {**_ZERO_CLAUDE_TOKENS, "total_cost_usd": False}},
-    {"resolved_model_known": True, "resolved_model": "claude-opus-5-5"},
+    {"resolved_model_known": True, "resolved_model": "claude-opus-5-6"},
     {"usage": {}},
     {"usage": {**_ZERO_CLAUDE_TOKENS, "output_tokens": False}},
 ])

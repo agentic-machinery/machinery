@@ -153,7 +153,7 @@ def test_review_brief_names_the_authors_automatic_paths(dispatch, monkeypatch, t
 @pytest.mark.parametrize("agent,model,flag,value", [
     ("sol", CURRENT_SOL, "--subject-seat", "codex-desktop"),
     ("sol", CURRENT_SOL, "--subject-family", " OPENAI "),
-    ("claude", "claude-opus-5-5", "--subject-seat", "claude-infra"),
+    ("claude", "claude-opus-5-6", "--subject-seat", "claude-infra"),
     ("cursor", "grok-4.7-high", "--subject-seat", "grok-build"),
     ("cursor", "grok-4.7-high", "--subject-seat", "cursor"),
     ("cursor", "grok-4.7-high", "--subject-family", "xai"),
@@ -280,7 +280,7 @@ SOL = ("sol", CURRENT_SOL)
     "trailers,flags,reviewer,refusal",
     [
         # Sol is outside the declared author's family but authored a commit on the branch. Medium risk: with
-        # Grok retired, no third family reviews high-risk work (only Opus 5.5 and Sol 6.1 are admitted there).
+        # Grok retired, no third family reviews high-risk work (only Opus 5.6 and Sol 6.1 are admitted there).
         (("claude/claude-opus-5-5", f"codex/{CURRENT_SOL}"), ("--review-author-model", "claude-opus-5-5", "--risk", "medium"),
          SOL, "['anthropic', 'openai']"),
         # Any review flag types a read-only review, dry runs included (F2).
@@ -293,8 +293,8 @@ SOL = ("sol", CURRENT_SOL)
         # A task id without a task record is unresolved on a single-family harness too (F5).
         (("kimi/cto-not-a-model",), ("--risk", "low"), SOL, "AUTHOR_UNRESOLVED"),
         # Authorship runs from the default branch: a --base cut after the Claude commit hides nothing (F6).
-        (("claude/claude-opus-5-5", f"codex/{CURRENT_SOL}"), ("--base", "@1", "--risk", "low"),
-         ("claude", "claude-opus-5-5"), "['anthropic', 'openai']"),
+        (("claude/claude-opus-5-6", f"codex/{CURRENT_SOL}"), ("--base", "@1", "--risk", "low"),
+         ("claude", "claude-opus-5-6"), "['anthropic', 'openai']"),
         # A red team keeps only its seat rule: unresolved authors and an empty range are refused (F9).
         (("claude/cto-not-a-model",), ("--review-mode", "red_team", "--review-author-model", "claude-opus-5-5"),
          SOL, "AUTHOR_UNRESOLVED"),
@@ -485,11 +485,11 @@ pytestmark = pytest.mark.usefixtures("configured_roots")
     ("claude", "claude-sonnet-5-5", ("--review-profile", "Code"), "is retired in the model catalog"),
     ("claude", "claude-sonnet-5-5", (), "is retired in the model catalog"),
     ("claude", "claude-sonnet-5-5", ("--review-mode", "red_team"), "is retired in the model catalog"),
-    ("claude", "claude-opus-5-5", ("--review-profile", "code"), None),
-    ("claude", "claude-opus-5-5", ("--pr", "42"), None),
-    ("claude", "claude-opus-5-5", ("--pr", "43"), "--branch does not match the PR head branch"),
-    ("claude", "claude-opus-5-5", ("--pr", "42", "--pinned-head", "b" * 40), "checkout does not match the PR head SHA"),
-    ("claude", "claude-opus-5-5", ("--pr", "42", "--cwd", "/unused"), "--pr cannot borrow an existing worktree"),
+    ("claude", "claude-opus-5-6", ("--review-profile", "code"), None),
+    ("claude", "claude-opus-5-6", ("--pr", "42"), None),
+    ("claude", "claude-opus-5-6", ("--pr", "43"), "--branch does not match the PR head branch"),
+    ("claude", "claude-opus-5-6", ("--pr", "42", "--pinned-head", "b" * 40), "checkout does not match the PR head SHA"),
+    ("claude", "claude-opus-5-6", ("--pr", "42", "--cwd", "/unused"), "--pr cannot borrow an existing worktree"),
     ("agy", "gemini-4-neon-high", ("--pr", "44"), None),
     ("codex", CURRENT_SOL, ("--pr", "44", "--review-author-model", CURRENT_SOL), None),
 ])
@@ -525,7 +525,7 @@ def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, m
     run("commit", "-q", "-m", "work\n\nX-Agent: codex/test-codex-author")
     if low:
         (task_root / "test-claude-author.json").write_text(json.dumps({
-            "repository": "example/public", "task_id": "test-claude-author", "agent": "claude", "model": "claude-opus-5-5",
+            "repository": "example/public", "task_id": "test-claude-author", "agent": "claude", "model": "claude-opus-5-6",
         }))
         run("commit", "-q", "--allow-empty", "-m", "work\n\nX-Agent: claude/test-claude-author")
     head = run("rev-parse", "HEAD")
@@ -568,7 +568,7 @@ def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypat
     run("commit", "-q", "--allow-empty", "-m", "base")
     run("clone", "-q", "--bare", str(repo), str(origin))
     run("remote", "add", "origin", str(origin))
-    for trailer in ("claude/claude-opus-5-5", f"codex/{CURRENT_SOL}"):
+    for trailer in ("claude/claude-opus-5-6", f"codex/{CURRENT_SOL}"):
         run("commit", "-q", "--allow-empty", "-m", f"work\n\nX-Agent: {trailer}")
     head = run("rev-parse", "HEAD")
     monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="public", github="example/public")))
@@ -583,7 +583,7 @@ def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypat
     assert "is retired in the model catalog" in capsys.readouterr().err
     run(
         "commit", "-q", "--allow-empty", "-m",
-        f"shared\n\nX-Agent: claude/claude-opus-5-5\nX-Agent: codex/{CURRENT_SOL}\nX-Agent: agy/gemini-4-neon-high",
+        f"shared\n\nX-Agent: claude/claude-opus-5-6\nX-Agent: codex/{CURRENT_SOL}\nX-Agent: agy/gemini-4-neon-high",
     )
     head = run("rev-parse", "HEAD")
     # Attribute an eligible fourth-family route so the mixed-commit decision is exercised.
@@ -655,7 +655,7 @@ def test_catalog_author_exclusion_binds_at_medium_tier_dispatch(dispatch, monkey
     dispatch(*review, expected=2, refusal="review_setup_refusal")
     assert "catalog excludes this seat from code review of google-authored work" in capsys.readouterr().err
     # The exclusion names Sol only: an Anthropic seat outside the author family is still admitted.
-    assert dispatch(*review, agent="claude", model="claude-opus-5-5")["pinned_head"] == head
+    assert dispatch(*review, agent="claude", model="claude-opus-5-6")["pinned_head"] == head
 
 
 
@@ -907,10 +907,10 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     )
     (state / "lesson-1.manifest.yaml").write_text(lesson_manifest(1), encoding="utf-8")
     run("add", "curriculum")
-    run("commit", "-q", "-m", "plan work\n\nX-Agent: claude/claude-opus-5-5")
+    run("commit", "-q", "-m", "plan work\n\nX-Agent: claude/claude-opus-5-6")
 
     (state / "lesson-2.writer.yaml").write_text(
-        "writer: claude\nmodel: claude-opus-5-5\ntask_id: write-a1-intro-2\n", encoding="utf-8",
+        "writer: claude\nmodel: claude-opus-5-6\ntask_id: write-a1-intro-2\n", encoding="utf-8",
     )
     (state / "lesson-2.manifest.yaml").write_text(lesson_manifest(2), encoding="utf-8")
     (state / "lesson-4.writer.yaml").write_text("writer: unknown\nmodel: unknown\n", encoding="utf-8")
@@ -960,7 +960,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     # AC-2: Sol-written lesson on a branch with anthropic/google commits can be reviewed by native Opus
     # (both dry-run and real dispatch), while Sol itself is still refused.
     assert cli.main([
-        "dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--task-id", "dry-opus",
+        "dispatch", "--agent", "claude", "--model", "claude-opus-5-6", "--task-id", "dry-opus",
         "--prompt", "Review", *bound(state / "lesson-1.manifest.yaml", "a1-dry", "--dry-run"),
     ]) == 0
     capsys.readouterr()
@@ -974,7 +974,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     # AC-2: Opus-written lesson still cannot be reviewed by Opus, even on a multi-family branch.
     dispatch(
         *bound(state / "lesson-2.manifest.yaml", "a2-opus"),
-        agent="claude", model="claude-opus-5-5", expected=2, refusal="review_setup_refusal",
+        agent="claude", model="claude-opus-5-6", expected=2, refusal="review_setup_refusal",
     )
     assert "lesson writer's family ['anthropic']" in capsys.readouterr().err
     assert cli.main([
@@ -986,7 +986,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     # F2: Writer-canary manifests keep branch-author checks (never read or fail on canonical writer records).
     dispatch(
         *bound(canary_l1, "c1-opus"),
-        agent="claude", model="claude-opus-5-5", expected=2, refusal="review_setup_refusal",
+        agent="claude", model="claude-opus-5-6", expected=2, refusal="review_setup_refusal",
     )
     assert "['anthropic', 'google']" in capsys.readouterr().err
     for canary_file, attempt_id in ((canary_l1, "c1-sol"), (canary_l3, "c3-sol")):
@@ -1007,7 +1007,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     monkeypatch.setattr(review_attempt, "admit", swap_during_admit)
     dispatch(
         *bound(mutable_manifest, "a2-swap"),
-        agent="claude", model="claude-opus-5-5", expected=2, refusal="review_setup_refusal",
+        agent="claude", model="claude-opus-5-6", expected=2, refusal="review_setup_refusal",
     )
     assert "lesson writer's family ['anthropic']" in capsys.readouterr().err
     monkeypatch.setattr(review_attempt, "admit", lambda *a: {})
@@ -1022,7 +1022,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
             SimpleNamespace(agent="claude", task_id="check-sha", review_attempt=str(state / "lesson-1.manifest.yaml"),
                             branch=None, pr=None, review_mode=None, review_profile="ukrainian", trial_role=None,
                             risk=None, review_author_model=None, language_lane=None, owned_path=[]),
-            repo, dict(key="public", github="example/public"), head, "claude-opus-5-5",
+            repo, dict(key="public", github="example/public"), head, "claude-opus-5-6",
             manifest_bytes=b"tampered", manifest_sha256="0" * 64,
         )
 
@@ -1037,18 +1037,18 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     ):
         dispatch(
             *bound(manifest, attempt_id),
-            agent="claude", model="claude-opus-5-5", expected=2, refusal="review_setup_refusal",
+            agent="claude", model="claude-opus-5-6", expected=2, refusal="review_setup_refusal",
         )
         assert expected_err in capsys.readouterr().err
 
     # AC-1: Code reviews on the exact same head keep today's branch-commit author exclusion.
     dispatch(
         "--mode", "read-only", "--branch", "review/target", "--review-profile", "code", "--risk", "medium",
-        agent="claude", model="claude-opus-5-5", expected=2, refusal="review_setup_refusal",
+        agent="claude", model="claude-opus-5-6", expected=2, refusal="review_setup_refusal",
     )
     assert "['anthropic', 'google']" in capsys.readouterr().err
 
     # Live (non-dry-run) bound lesson dispatch admits Opus on the Sol-written lesson.
-    record = dispatch(*bound(state / "lesson-1.manifest.yaml", "a1-live"), agent="claude", model="claude-opus-5-5")
-    assert record["model"] == "claude-opus-5-5" and record["worktree_base_sha"] == head
+    record = dispatch(*bound(state / "lesson-1.manifest.yaml", "a1-live"), agent="claude", model="claude-opus-5-6")
+    assert record["model"] == "claude-opus-5-6" and record["worktree_base_sha"] == head
     assert record["review_attempt"]["attempt_id"] == "a1-live"
