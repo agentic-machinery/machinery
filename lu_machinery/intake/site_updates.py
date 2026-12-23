@@ -5,8 +5,8 @@ issue body names the change (``Update key``) and each source item it covers. So 
 nothing, and a failed write is repaired by the next run while the item is still in the feed.
 
 Rules decide. An item from a watched curriculum source that they cannot decide is sent to the stream
-coordinator as a message and files nothing. Feed text is untrusted: it reaches an issue only inside a
-code span, where GitHub resolves no mention, reference or markup.
+coordinator as a message and files nothing. Feed text is untrusted: a title reaches an issue only inside
+a code span, and a link only inside an autolink that it cannot close.
 """
 
 from __future__ import annotations
@@ -56,7 +56,8 @@ _EXAM_CHANGE_RE = re.compile(
     r"transition\w*|replac\w*|requir\w*|mandatory|now available|moves?|v?1\.\d+)\b", re.I,
 )
 _K8S_MINOR_RE = re.compile(r"\bv?1\.(\d+)\b")
-_LU_EXAM_RE = re.compile(r"\b(?:НМТ|ЗНО|NMT|ZNO)\b")
+# Cyrillic only: in software news "NMT" is memory tracking or machine translation.
+_LU_EXAM_RE = re.compile(r"\b(?:НМТ|ЗНО)\b")
 
 
 @dataclass(frozen=True)
@@ -243,7 +244,8 @@ def _source_marker(item: IntakeItem) -> str:
 def _source_line(item: IntakeItem, seen: date) -> str:
     day = item.published_at.date() if item.published_at else seen
     title = item.title.replace("`", "'")
-    return f"- {day.isoformat()}: `{title}` <{item.link}> {_source_marker(item)}"
+    link = item.link.replace("<", "%3C").replace(">", "%3E")
+    return f"- {day.isoformat()}: `{title}` <{link}> {_source_marker(item)}"
 
 
 def _key_line(subject: Subject) -> str:

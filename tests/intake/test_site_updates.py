@@ -256,12 +256,14 @@ def test_undecided_item_reaches_the_coordinator_and_files_nothing(
     assert recipient == "claude-kube-dojo" and MERGE_COMMIT.event_key in key and MERGE_COMMIT.link in body
 
 
-def test_feed_text_cannot_mention_people_or_close_the_code_span(
-    github: FakeGitHub, checkouts: dict[str, Path],
-) -> None:
-    """Defect class: a feed title notifies a GitHub user or links another issue."""
-    _run([replace(RELEASE, title="1.38 `@octocat` fixes #1")], checkouts)
-    assert "`1.38 '@octocat' fixes #1`" in github.issues[0]["body"]
+def test_feed_text_cannot_leave_its_code_span_or_autolink(github: FakeGitHub, checkouts: dict[str, Path]) -> None:
+    """Defect class: a feed title notifies a GitHub user, or a feed link puts its own markup in a public issue."""
+    link = "https://kubernetes.io/x>![t](https://evil.example/p)<!--"
+    _run([replace(RELEASE, title="1.38 `@octocat` fixes #1", link=link)], checkouts)
+    assert (
+        "`1.38 '@octocat' fixes #1` <https://kubernetes.io/x%3E![t](https://evil.example/p)%3C!--> <!-- intake:"
+        in github.issues[0]["body"]
+    )
 
 
 def test_new_certification_that_no_page_names_starts_from_the_hub(
@@ -308,6 +310,7 @@ def test_learn_ukrainian_exam_news_goes_to_its_own_repository(
             _item("kubedojo:cncf-curriculum:commit-1", "x", summary="Update the CKA curriculum to v1.38"),
             "exam-cka",
         ),
+        (_item("usn:USN-1", "OpenJDK NMT memory tracking flaw", collector="secnews"), None),
         # The programme pages keep a notice after its date.
         (_item("kubedojo:kubestronaut:1", "Starting February 15, 2026, CKNE is required for Kubestronaut."), None),
     ],
