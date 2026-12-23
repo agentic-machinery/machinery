@@ -12,7 +12,6 @@ Read-only. No request waits on GitHub: both serve files that other processes wri
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -23,8 +22,6 @@ from lu_machinery.orchestration import issue_stream_audit as audit
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .runtime_router import local_body_read_refusal_response
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["issues"])
 

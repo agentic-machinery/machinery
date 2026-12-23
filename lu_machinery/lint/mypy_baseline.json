@@ -979,11 +979,6 @@
     },
     {
       "path": "lu_machinery/api/occupancy.py",
-      "code": "misc",
-      "message": "Set comprehension has incompatible type Set[tuple[str, None | str]]; expected Set[tuple[str, str]]"
-    },
-    {
-      "path": "lu_machinery/api/occupancy.py",
       "code": "union-attr",
       "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
     },

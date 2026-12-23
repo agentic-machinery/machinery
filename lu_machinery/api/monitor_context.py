@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from lu_machinery.session_streams.db import SessionStreamDatabase
     from lu_machinery.session_streams.store import SessionStreamStore
 
-    from .observer_presence import ObserverPresence
     from .project_state_store import StoredReport
 
 
@@ -96,7 +95,6 @@ class MonitorStores:
     built by ``scripts.project_api.context`` on the context runtime.
     """
 
-    presence_store: dict[tuple[str, str, str], ObserverPresence] | None = None
     report_store: dict[str, StoredReport] | None = None
     session_streams_database: SessionStreamDatabase | None = None
     session_streams_store: SessionStreamStore | None = None
@@ -317,25 +315,18 @@ def _stores(context: MonitorContext, *, fixture: bool) -> MonitorStores:
     session_database = context._open_db(roots.session_streams_db_path, session_streams=True)
 
     if fixture:
-        presence_store: dict[Any, Any] = {}
         report_store: dict[Any, Any] = {}
     else:
-        # Lazy imports avoid a cycle: monitor_context ↔ observer_presence /
-        # project_state_store (those modules Depends(get_ctx) on us).
-        from .observer_presence import (  # noqa: PLC0415  # lazy-ok: break monitor_context ↔ observer_presence cycle
-            _STORE as _PRESENCE_STORE,
-        )
+        # Lazy import avoids a cycle: monitor_context ↔ project_state_store (it Depends(get_ctx) on us).
         from .project_state_store import (  # noqa: PLC0415  # lazy-ok: break monitor_context ↔ project_state_store cycle
             _STORE as _REPORT_STORE,
         )
 
-        presence_store = _PRESENCE_STORE
         report_store = _REPORT_STORE
 
     session_store = SessionStreamStore(session_database)
 
     return MonitorStores(
-        presence_store=presence_store,
         report_store=report_store,
         session_streams_database=session_database,
         session_streams_store=session_store,

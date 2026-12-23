@@ -17,7 +17,6 @@ from lu_machinery.api import fleet_workers_collect as workers_collect
 from lu_machinery.api import fleet_workers_router
 from lu_machinery.api.fleet_workers_collect import UNATTRIBUTED_HOST_ID, workers_payload
 from lu_machinery.api.monitor_context import fixture_context
-from lu_machinery.api.observer_presence import PresenceRequest, upsert_presence
 from lu_machinery.api.occupancy_local import write_marker
 from lu_machinery.api.project_state_store import upsert_report
 from lu_machinery.dispatcher import placement
@@ -82,11 +81,6 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-a=host-teacher,fixture-b=host-worker")
     monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-worker")
     monkeypatch.setenv("MONITOR_OCCUPANCY_MARKERS", str(markers))
-    upsert_presence(PresenceRequest(agent="cursor", task_id="observe-1", status="working"), store=ctx.stores.presence_store)
-    upsert_presence(
-        PresenceRequest(agent="claude", task_id="review-1", status="working", host_id="host-teacher"),
-        store=ctx.stores.presence_store,
-    )
     upsert_report({
         "host_id": "host-teacher", "collected_at": started.replace("+00:00", "Z"),
         "workers": [{"kind": "job", "agent": "codex", "id": "remote-job", "state": "live", "age_s": 2}],
@@ -132,17 +126,13 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     assert UNATTRIBUTED_HOST_ID not in {host["host_id"] for host in combined["hosts"]}
     assert [row["task_id"] for row in combined["unmapped_workers"]] == ["task-other"]
     assert "unmapped-fixture" not in json.dumps(combined)
-    observer = _host_by_id(combined, "cloud-observer")
-    assert [row["task_id"] for row in observer["workers"]] == ["observe-1"]
     remote = _host_by_id(combined, "host-teacher")
     assert remote["freshness"] == "fresh"
-    assert {(row["kind"], row["task_id"]) for row in remote["workers"]} == {
-        ("observer", "review-1"), ("job", "remote-job"),
-    }
+    assert {(row["kind"], row["task_id"]) for row in remote["workers"]} == {("job", "remote-job")}
 
     print(
         "UNMOCKED_WORKERS_PROBE_OK",
-        json.dumps({"delegate_kinds": sorted(kinds), "observer_count": len(observer["workers"])}),
+        json.dumps({"delegate_kinds": sorted(kinds)}),
     )
 
 
@@ -158,8 +148,8 @@ def _placement_settings(path: Path, servers: tuple[str, ...]) -> None:
     path.chmod(0o600)
 
 
-def test_worker_freshness_explains_observer_only_and_missing_reports(tmp_path: Path, monkeypatch) -> None:
-    """Defect class: the same unknown freshness hides observer coverage and missing worker evidence."""
+def test_worker_freshness_explains_missing_reports(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: the same unknown freshness hides missing worker evidence."""
     ctx = fixture_context(tmp_path)
     (ctx.roots.batch_state_dir / "tasks").mkdir(parents=True)
     settings = tmp_path / "placement.json"
@@ -177,10 +167,6 @@ def test_worker_freshness_explains_observer_only_and_missing_reports(tmp_path: P
         missing_only = running.get("/api/fleet/workers/v1?host_id=host-missing")
     assert response.status_code == missing_only.status_code == 200
     payload = response.json()
-    observer = _host_by_id(payload, "cloud-observer")
-    assert (observer["worker_freshness"], observer["workers_status"], observer["reason"]) == (
-        "unknown", "reported", "observer_only",
-    )
     reporter = _host_by_id(payload, "host-reported")
     assert (reporter["worker_freshness"], reporter["workers_status"], reporter["reason"]) == ("fresh", "reported", None)
     missing = _host_by_id(payload, "host-missing")
@@ -188,7 +174,6 @@ def test_worker_freshness_explains_observer_only_and_missing_reports(tmp_path: P
         "unknown", "unreported", "worker_report_missing",
     )
     assert payload["counts"]["live"] == 1
-    assert "unreported:cloud-observer" not in payload["attention"]
     assert missing_only.json()["attention"] == ["unreported:host-missing"]
 
 
@@ -412,7 +397,7 @@ def test_workers_snapshot_never_collects_on_requests(tmp_path, monkeypatch):
             reads.setattr(fleet_workers_collect, "_build_workers_payload", forbidden)
             reads.setattr(fleet_workers_router, "get_cached_local_document", forbidden)
             reads.setattr(state_helpers, "_ttl_clock", lambda: 1e12)
-            for host_id in (None, "cloud-observer", "unattributed", "unknown-host"):
+            for host_id in (None, "host-teacher", "unattributed", "unknown-host"):
                 query = "" if host_id is None else f"?host_id={host_id}"
                 response = running.get("/api/fleet/workers/v1" + query)
                 assert response.status_code == 200

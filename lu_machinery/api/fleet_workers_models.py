@@ -7,10 +7,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-WORKER_KINDS = frozenset({"driver", "delegate", "observer", "job", "service"})
+WORKER_KINDS = frozenset({"driver", "delegate", "job", "service"})
 WORKER_STATES = frozenset({"live", "starting", "zombie", "needs_attention"})
 SEAT_MODELS = frozenset({"single", "multi"})
-WORKER_SOURCES = frozenset({"driver", "delegate", "observer", "job", "marker", "project_state"})
+WORKER_SOURCES = frozenset({"driver", "delegate", "job", "marker", "project_state"})
 MAX_WORKERS_PER_REPORT = 200
 
 _AGENT_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
@@ -18,7 +18,7 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{8}$")
 _EPIC_RE = re.compile(r"^epic:[1-9][0-9]{0,6}$")
 
-WorkerKind = Literal["driver", "delegate", "observer", "job", "service"]
+WorkerKind = Literal["driver", "delegate", "job", "service"]
 WorkerState = Literal["live", "starting", "zombie", "needs_attention"]
 SeatModel = Literal["single", "multi"]
 

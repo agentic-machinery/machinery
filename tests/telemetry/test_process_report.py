@@ -1262,11 +1262,72 @@ def test_daily_false_failures_and_refused_starts_are_counted_by_day(
     assert len(days) == 7 and max(days) == (NOW - timedelta(days=1)).date().isoformat()  # today is not over
     assert days.pop((NOW - timedelta(days=7)).date().isoformat())["write_runs"] == 1
     assert days.pop(merged.date().isoformat()) == {
-        "day": merged.date().isoformat(), "complete": True, "write_runs": 8, "not_done": 7, "false_failures": 2,
+        "day": merged.date().isoformat(), "complete": False, "write_runs": 8, "not_done": 7, "false_failures": 2,
         "merged_part_or_later": 3, "refused_starts": 4, "refused_jobs": 2, "refused_by_reason": {"host_capacity": 3, "setup_refusal": 1}}
     assert not any(row["write_runs"] or row["refused_starts"] for row in days.values())
     assert "2 false failures of 7 not done (8 write runs; 3 more merged in part or later); 4 refused starts of 2 jobs" in (
         process_report.render_text(document))
+
+
+@pytest.mark.parametrize("merge_offset_minutes", [-1, 0, 1])
+def test_verified_merge_time_counts_before_closeout(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, merge_offset_minutes: int) -> None:
+    """Defect class: a verified delivery loses its merge time while closeout is deferred."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    settled = THIS_WEEK
+    pr_ref = "example-org/pub#601"
+    record = {"task_id": "deferred", "run_nonce": "n1", "status": "timeout", "mode": "workspace-write", "repo": "pub",
+              "opened_prs": [pr_ref], "delivery_prs": [pr_ref],
+              "delivery_pr_merged_at": {pr_ref: _gh(settled + timedelta(minutes=merge_offset_minutes))}}
+    _write(tmp_path, [(settled, emit_mod.settlement_event(record, now=settled, repos=REPOS))])
+    _counted(tmp_path, LAST_WEEK)
+    row = next(row for row in _report(tmp_path)["result"]["daily_outcomes"] if row["day"] == settled.date().isoformat())
+    assert (row["complete"], row["false_failures"], row["merged_part_or_later"]) == (
+        True, int(merge_offset_minutes <= 0), int(merge_offset_minutes > 0))
+
+
+def test_settlement_merge_times_only_identify_verified_prs_in_its_repository() -> None:
+    """Defect class: a settlement attributes a foreign, unverified or malformed merge to its own repository."""
+    verified, missing, foreign = "Example-Org/pub#41", "Example-Org/pub#42", "Example-Org/priv#43"
+    merged = "2026-11-30T10:00:00.123456Z"
+    record = {"task_id": "deferred", "run_nonce": "n1", "status": "timeout", "repo": "pub",
+              "delivery_prs": [verified, missing], "delivery_pr_merged_at": {
+                  verified: merged, missing: "unknown", foreign: merged, "Example-Org/pub#44": merged}}
+    event = emit_mod.settlement_event(record, repos=REPOS)
+    assert event["delivery_merges"] == [{"pr": 41, "merged_at": "2026-11-30T10:00:00.123456+00:00"}]
+    assert emit_mod.validate_event(event) is None
+    assert emit_mod.validate_event({**event, "delivery_prs": [42]}) == "bad_delivery_merges"
+    assert "delivery_merges" not in emit_mod.settlement_event({**record, "delivery_prs": [verified, foreign]}, repos=REPOS)
+
+
+def test_evicted_landing_marks_retained_settlement_day_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: evicting a landing makes a legacy settlement's false-failure count look exact."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    merged, settled = THIS_WEEK - timedelta(days=1), THIS_WEEK
+    record = {"task_id": "legacy", "run_nonce": "n1", "status": "timeout", "mode": "workspace-write", "repo": "pub",
+              "opened_prs": ["example-org/pub#601"], "delivery_prs": ["example-org/pub#601"]}
+
+    def landing(pr: int, at: datetime) -> dict[str, Any]:
+        return emit_mod.pr_landed_event(repo="pub", visibility="public", pr=pr, head_sha=f"{pr:040x}",
+                                        merged_at=_gh(at), timeline=None, attempts=None, now=at)
+
+    _write(tmp_path, [(merged, landing(601, merged)), (settled, emit_mod.settlement_event(record, now=settled, repos=REPOS))])
+    _counted(tmp_path, LAST_WEEK)
+
+    def settlement_day() -> dict[str, Any]:
+        return next(row for row in _report(tmp_path)["result"]["daily_outcomes"] if row["day"] == settled.date().isoformat())
+
+    before = settlement_day()
+    assert (before["complete"], before["false_failures"]) == (True, 1)
+    public = emit_mod.events_root(tmp_path) / "public"
+    limits = emit_mod.EventLogLimits(scope_bytes=emit_mod.scope_bytes(public))
+    assert emit_mod.append_event(tmp_path, landing(602, settled), now=settled, limits=limits,
+                                 disk=fixtures._ample_disk) == "written"
+    assert not (public / f"{merged:%Y-%m-%d}.jsonl").exists()
+    after = settlement_day()
+    assert (after["not_done"], after["complete"], after["false_failures"], after["merged_part_or_later"]) == (1, False, 0, 1)
 
 
 def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1297,7 +1358,7 @@ def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkey
     # A full segment or disk loses events of a day that others remain of.
     _counted(root, NOW - timedelta(days=2), segment_full=1)
     assert rows() == {5: (1, False), 3: (2, False), 2: (0, False), 1: (2, True)}
-    assert "(at least: the log lost events)" in process_report.render_text(_report(root))
+    assert "(at least: incomplete event data)" in process_report.render_text(_report(root))
     assert _report(root, query.PUBLIC_CALLER)["result"]["daily_outcomes"] is None  # its days would date private work
 
 

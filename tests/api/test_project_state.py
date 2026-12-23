@@ -159,6 +159,22 @@ def test_post_report_loopback_and_expiry(monkeypatch: pytest.MonkeyPatch) -> Non
     assert expired["freshness"] == "unknown"
 
 
+def test_oversized_body_is_refused_before_a_route_without_its_own_bound_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a route that names no body limit parses a body of any size, declared or streamed."""
+    from lu_machinery.api import epics_router
+
+    reached: list[str] = []
+    monkeypatch.setattr(epics_router, "_check_mutation_peer", lambda _request: reached.append("route"))
+    url = "/api/epics/v1/epic:1/claim"
+    headers = {"Content-Type": "application/json"}
+    oversized = json.dumps({"note": "x" * (300 * 1024)}).encode()  # past the 256 KiB bound
+    declared = loop_client.post(url, content=oversized, headers=headers)
+    streamed = loop_client.post(url, content=iter([oversized[:4096], oversized[4096:]]), headers=headers)
+    assert (declared.status_code, streamed.status_code) == (413, 413)
+    assert declared.json()["detail"] == streamed.json()["detail"] == "request body too large"
+    assert reached == []
+
+
 def test_post_report_bounds_body_and_stored_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a report parsed before its peer and size are checked, or stored with unbounded or foreign members."""
     monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", _PLACEHOLDER_MAP)
