@@ -62,7 +62,8 @@ Contract captured empirically from the local ``acpx@0.13.0`` install
   selector produced a successful one-shot response, while the same runtime
   path with the selector stripped failed closed as ``AUTH_REQUIRED``.
 
-Confinement is structural, not probabilistic. Ordinary calls pass
+Ordinary Codex calls are refused before spawn. ACPX client controls alone
+cannot disable provider-side tools. Other ordinary calls pass
 ``--deny-all --no-fs --no-terminal --allowed-tools ""``. The one formal-review
 exception retains ``--no-fs`` and ``--no-terminal`` while admitting only five
 exact ``mcp__sealed_review__*`` tools from a parent-owned config and a
@@ -3299,15 +3300,7 @@ def _acp_chunk_message_id(update: dict[str, Any], params: dict[str, Any]) -> str
 
 
 class AcpxAdapter:
-    """Adapter for one read-only, stateless ``acpx codex exec`` request.
-
-    Normal communication reaches this seat only through the runner-owned ACP
-    boundary. It is not a general-purpose ACPX adapter: it only ever builds
-    one invocation shape (``codex exec``, one Codex ACP participant, no tools,
-    no arbitrary fs/terminal capability, no session, no queue). Every other ACPX
-    capability (persistent sessions, other agents, flows, compare) is out of
-    scope for this seat and structurally unreachable through this class.
-    """
+    """Codex ACP admits only a runner-owned, validated sealed review."""
 
     name: str = "acpx-codex-shadow"
     # Pin omitted requests too: the participant default is not routing policy.
@@ -3389,24 +3382,30 @@ class AcpxAdapter:
             )
 
         _require_non_primary_worktree(cwd, adapter_label="AcpxAdapter")
-        binary, acpx_version = _require_compatible_acpx_binary(
-            adapter_label="AcpxAdapter",
-            builtin_agent="codex",
-        )
-
-        max_turns = ACPX_DEFAULT_MAX_TURNS if sealed_review_mcp_config is not None else ACPX_ORDINARY_ASK_MAX_TURNS
-        cmd: list[str] = _confinement_prefix_argv(
-            binary,
-            cwd,
-            sealed_review_mcp_config=sealed_review_mcp_config,
-            max_turns=max_turns,
-        )
-        cmd.extend(["--model", model or self.default_model])
         if effort is not None:
             raise AcpxShadowRefusalError(
                 "AcpxAdapter: supported effort values: default (omit --effort); "
                 "the ACPX one-shot exec interface has no reasoning-effort flag"
             )
+        # codex-acp's newSession puts CODEX_CONFIG under thread/start.config.
+        # It cannot set the top-level isolatedDynamicTools field. Neither
+        # read-only mode nor denying ACP permission requests removes tools.
+        if sealed_review_mcp_config is None or tc.get("acpx_transport") is not True:
+            raise AcpxShadowRefusalError(
+                "AcpxAdapter: ordinary Codex ACP refused because the bridge cannot disable provider tools",
+                failure_code="acp_adapter_incompatible",
+            )
+        binary, acpx_version = _require_compatible_acpx_binary(
+            adapter_label="AcpxAdapter",
+            builtin_agent="codex",
+        )
+
+        cmd: list[str] = _confinement_prefix_argv(
+            binary,
+            cwd,
+            sealed_review_mcp_config=sealed_review_mcp_config,
+        )
+        cmd.extend(["--model", model or self.default_model])
         codex_binary, codex_version = _require_codex_cli()
         if _ACPX_BINARY is None:
             cmd.extend(["--agent", _node_adapter_command("codex"), "exec", "-f", "-"])
@@ -3414,7 +3413,9 @@ class AcpxAdapter:
             cmd.extend(["codex", "exec", "-f", "-"])
 
         metadata: dict[str, Any] = {
-            "acpx_shadow": tc.get("acpx_transport") is not True,
+            "acpx_shadow": False,
+            "acpx_transport": True,
+            **_communication_metadata(),
             "acpx_cli_version": acpx_version,
             "acpx_cli_compatibility": ACPX_CLI_COMPATIBILITY_CONTRACT,
             "codex_cli_version": codex_version,
@@ -3423,10 +3424,6 @@ class AcpxAdapter:
             "correlation_id": correlation_id,
             "idempotency_key": idempotency_key,
         }
-        if tc.get("acpx_transport") is True:
-            metadata["acpx_transport"] = True
-            metadata.update(_communication_metadata())
-
         return InvocationPlan(
             cmd=cmd,
             cwd=cwd,

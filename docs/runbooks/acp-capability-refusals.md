@@ -38,7 +38,21 @@ Each ACP snapshot probes again, so repaired dependencies can recover without
 waiting for historical failure records to expire. Verify recovery with a bounded
 ordinary ask and inspect its response before claiming the provider works.
 
-The Codex ACP adapter resolves the installed `codex` executable and passes it
+**Ordinary Codex ACP is unavailable.** Asks, discussion legs and legacy shadow
+calls are refused before launch. Even with passing CLI help checks, ACP routing
+reports `eligible=false` and `acp_adapter_incompatible`. Do not retry through
+another transport. Native Codex dispatch is unaffected.
+
+ACPX permission and client capability flags cannot remove Codex shell, file
+read or web tools, including tools from inherited configuration. The installed
+CLI's experimental `ThreadStartParams` schema defines `isolatedDynamicTools`
+at the top level. The pinned `codex-acp` bridge omits it in `newSession`.
+`CODEX_CONFIG` supplies nested configuration and cannot set this field.
+Keep ordinary calls closed until the bridge and CLI demonstrably enforce
+tool isolation before any prompt, including on helper threads.
+
+For a runner-authorized sealed review with a validated MCP configuration,
+the Codex ACP adapter resolves the installed `codex` executable and passes it
 to `codex-acp` through `CODEX_PATH`. Without that selector, `codex-acp` launches
 its bundled Codex, which can lag native dispatch's model support. Invocation
 metadata records the installed CLI version without pinning a release. For the
