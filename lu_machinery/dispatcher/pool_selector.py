@@ -17,11 +17,13 @@ readings and date-only expiries are display evidence, never selectable capacity.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
 import re
+import time
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
@@ -30,6 +32,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Literal, TypeGuard
 
+from lu_machinery import config
 from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.jsonl import jsonl_lines
 
@@ -239,13 +242,48 @@ def read_policy(path: Path | None = None) -> Policy:
     return Policy(version, tuple(pools), age, active)
 
 
-def read_budget() -> dict:
-    """Reuse Monitor's cache-only reading. No provider probe or refresh is started."""
-    base = os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765").rstrip("/")
-    with urllib.request.urlopen(base + "/api/state/routing-budget", timeout=2) as response:
-        data = json_depth.load(response, max_depth=512)
+def _shared_budget(base: str) -> Path | None:
+    """Where the dispatch processes of this server share the last answer of the Monitor at ``base``."""
+    from lu_machinery import state_paths
+    from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
+
+    try:
+        root = configured_state_root(os.environ)
+    except MachineryConfigError:  # no state directory: every process asks Monitor itself
+        return None
+    name = f"routing-budget-{hashlib.sha256(base.encode()).hexdigest()[:12]}.shared.json"
+    return root and state_paths.batch_state_path(name, root=root)
+
+
+def _budget(raw: bytes) -> dict:
+    data = json_depth.loads(raw, max_depth=512)
     if not isinstance(data, dict):
         raise ValueError("invalid budget snapshot")
+    return data
+
+
+def read_budget() -> dict:
+    """Reuse Monitor's cache-only reading. No provider probe or refresh is started.
+
+    A start that waits for capacity runs dispatch again after each launch interval and reads this every time, so the
+    processes of one server share one answer for that interval (#3334). An answer is dated by its file; one
+    that is older, from the future or unreadable is asked for again. The account choice and the AGY account hold
+    use this. The usage caps (``model_pause``, ``credit_lane``) ask Monitor themselves.
+    """
+    base = os.environ.get("DELEGATE_MONITOR_API", "http://127.0.0.1:8765").rstrip("/")
+    shared = _shared_budget(base)
+    if shared is not None:
+        with contextlib.suppress(OSError, ValueError):
+            if 0 <= time.time() - shared.stat().st_mtime < config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S:
+                return _budget(shared.read_bytes())
+    with urllib.request.urlopen(base + "/api/state/routing-budget", timeout=2) as response:
+        raw = response.read()
+    data = _budget(raw)
+    if shared is not None:
+        with contextlib.suppress(OSError):  # best effort: a sandboxed reader cannot write it
+            staged = shared.with_name(f".{shared.name}.{os.getpid()}")
+            staged.write_bytes(raw)
+            staged.replace(shared)
     return data
 
 

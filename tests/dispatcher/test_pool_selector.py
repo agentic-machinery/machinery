@@ -2,7 +2,10 @@
 
 import contextlib
 import copy
+import io
 import json
+import os
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -245,3 +248,26 @@ def test_shadow_decision_uses_filtered_failure_scan_not_full_task_parse(monkeypa
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
+
+
+def test_dispatch_processes_share_one_budget_answer_for_a_short_time(monkeypatch, tmp_path):
+    """Defect class (#3334): each waiting start asks Monitor on every retry, or a shared answer outlives its time."""
+    state = tmp_path / "state"
+    (state / "batch_state").mkdir(parents=True)
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
+    asked = []
+
+    def answer(url, timeout):
+        asked.append(url)
+        return io.BytesIO(json.dumps({"answer": len(asked)}).encode())
+
+    monkeypatch.setattr(s.urllib.request, "urlopen", answer)
+    assert [s.read_budget()["answer"] for _ in range(3)] == [1, 1, 1]
+    [shared] = (state / "batch_state").iterdir()
+    for number, offset in ((2, -s.config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S - 1), (3, 60)):  # too old, then dated in the future
+        os.utime(shared, (time.time() + offset,) * 2)
+        assert s.read_budget() == {"answer": number}
+    shared.write_text("{")  # not readable: ask again, never fail
+    assert s.read_budget() == {"answer": 4}
+    monkeypatch.setenv("DELEGATE_MONITOR_API", "http://127.0.0.1:1")
+    assert s.read_budget() == {"answer": 5}  # another Monitor has its own answer
