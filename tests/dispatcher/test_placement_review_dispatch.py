@@ -15,6 +15,7 @@ from lu_machinery.dispatcher import cli, git, ownership, worker
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
 from lu_machinery.review import closeout_cli, record_cf_verdict
+from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runtime_roots
 from tests.helpers.product_tree import configured_roots as configured_roots
 
 TASK = "placed-writer"
@@ -252,13 +253,32 @@ def test_a_recorded_branch_needs_the_ledgers_ownership_for_anothers_review(
     assert bool(coordinator_review.calls) is (error is None)
 
 
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_the_owner_records_an_item_judgment_review_another_session_ordered(coordinator_review, tmp_path, capsys):
+    """Defect class: a Ukrainian reply that holds only its item judgments is refused as unreadable."""
+    from tests.dispatcher.test_codex_read_only_scratch import _item_review_record
+
+    reply = (
+        "```ukrainian-item-judgments\n"
+        '{"schema": "ukrainian-item-judgments.v1", "items": [{"id": "item-1", "verdict": "REQUEST_CHANGES", '
+        '"finding": "Неточна форма.", "sources": "VESUM", "quote": "слово"}]}\n'
+        "```\n"
+    )
+    coordinator_review.pr.update(number=17, headRefName=BRANCH)
+    coordinator_review.write(reply.encode(), **_item_review_record(tmp_path))
+    child = json.loads((tmp_path / "ordered-review.json").read_text())
+    assert record_cf_verdict._item_judgments_or_review_verdict(child, reply) == ("CHANGES_REQUESTED", "unknown")
+    assert _serve(capsys, "review-record", **ORDERED) == (0, None)
+    assert len(coordinator_review.calls) == 1
+
+
 def test_a_blocked_reply_without_findings_waits_for_the_cto(coordinator_review, capsys):
     """Defect class: the owner publishes a capability failure as a verdict before the CTO can classify it."""
     coordinator_review.pr.update(number=17, headRefName=BRANCH)
     coordinator_review.write(json.dumps({
         "schema_version": "code-review-findings.v1", "findings": [], "missing_capabilities": ["test-execution"],
         "overall": {"correctness": "uncertain", "explanation": "Tests could not run.", "confidence": 0.9,
-                    "review_complete": False},
+                    "review_complete": True},
     }).encode())
     assert _serve(capsys, "review-record", **ORDERED)[1]["error"] == "relay_review_blocked_without_findings"
     assert not coordinator_review.calls

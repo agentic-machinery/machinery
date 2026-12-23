@@ -56,7 +56,7 @@ import sys
 import time
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO
 
@@ -920,10 +920,9 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         if child.get("status") != "done" or not _has_sealed_digest(child):
             raise Refused("relay_review_reply_unsealed")
         if not own:
-            try:
-                verdict = recorder._review_verdict_and_count(recorder._task(child["task_id"], store.tasks_dir())[1])
-            except recorder.RecordError:
-                raise Refused("relay_review_reply_unavailable") from None
+            verdict = None
+            with suppress(recorder.RecordError):  # the recorder below refuses such a reply with its own reason
+                verdict = recorder._item_judgments_or_review_verdict(*recorder._task(child["task_id"], store.tasks_dir()))
             # It may be a capability failure, which the CTO can classify only while the reply is unpublished.
             if verdict == ("BLOCKED", 0):
                 raise Refused("relay_review_blocked_without_findings")
