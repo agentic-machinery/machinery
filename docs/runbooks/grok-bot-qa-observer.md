@@ -27,10 +27,7 @@ It is not a second Grok orchestrator and not a substitute for cross-family PR re
 
 ## Grok dispatch and Eggbot
 
-Grok 4.7 coding uses xAI's Grok CLI. Run `dispatch --agent grok --model grok-4.7 --effort high`.
-Formal Grok review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false.
-See [Grok review routing](grok-formal-cf-isolation.md) for eligibility and attestation.
-Grok 4.6 and 4.5 are retired.
+Grok is closed for the fleet: never dispatch it, in any role.
 
 Eggbot uses the tasked observer workflow below.
 

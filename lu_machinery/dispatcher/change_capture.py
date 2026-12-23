@@ -96,8 +96,6 @@ def fingerprint(key: str, root: Path, deadline: float) -> str:
         return _stat(root)
     if key.startswith("checkout.") and not root.exists():
         return "absent"
-    if key.startswith("checkout."):
-        return digest([_git(root, deadline, "rev-parse", "HEAD").hex(), _dirty(root, deadline, primary=True)])
     if not root.is_dir() or root.is_symlink():
         return _stat(root)
     rows: dict[str, tuple[int, ...]] = {}
@@ -115,6 +113,18 @@ def _raise(error: OSError) -> None:
     raise error
 
 
+def _fast_forwarded(root: Path, old: list[str], new: list[str], deadline: float) -> bool:
+    """A clean checkout only caught up with origin/main: still on main, descendant commit, already on origin/main."""
+    if not old[1:] == new[1:] == ["refs/heads/main"]:
+        return False
+    try:
+        for older, newer in ((old[0], new[0]), (new[0], "refs/remotes/origin/main")):
+            _git(root, deadline, "merge-base", "--is-ancestor", older, newer)
+    except _ERRORS:
+        return False
+    return True
+
+
 def protected_paths() -> dict[str, Path]:
     try:
         return resources()
@@ -125,7 +135,7 @@ def protected_paths() -> dict[str, Path]:
 def snapshot(tree: Path, paths: dict[str, Path] | None = None) -> dict:
     deadline = time.monotonic() + 5
     gaps: list[str] = []
-    state: dict = {"protected": {}, "dirty": {}, "gaps": gaps}
+    state: dict = {"protected": {}, "clean_checkouts": {}, "dirty": {}, "gaps": gaps}
     try:
         state["head"] = _git(tree, deadline, "rev-parse", "HEAD").decode().strip()
         state["dirty"] = _dirty(tree, deadline, gaps=gaps)
@@ -139,14 +149,23 @@ def snapshot(tree: Path, paths: dict[str, Path] | None = None) -> dict:
         gaps.append("product_unavailable")
     for key, path in paths.items():
         try:
-            state["protected"][key] = fingerprint(key, path, deadline)
+            if key.startswith("checkout.") and path.exists():
+                # Commit, then branch ("HEAD" when detached).
+                position = _git(path, deadline, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").decode().split()
+                dirty = _dirty(path, deadline, primary=True)
+                state["protected"][key] = digest([position, dirty])
+                if not dirty:
+                    state["clean_checkouts"][key] = position
+            else:
+                state["protected"][key] = fingerprint(key, path, deadline)
         except _ERRORS:
             gaps.append(key.replace(".", "_"))
     return state
 
 
 def observe(tree: Path, before: dict, start: str | None = None, *, committed: list[str] | None = None) -> dict:
-    after = snapshot(tree)
+    paths = protected_paths()
+    after = snapshot(tree, paths)
     gaps = set(before.get("gaps", [])) | set(after["gaps"])
     files = {path for path, value in after["dirty"].items() if before.get("dirty", {}).get(path) != value}
     if "checkout_status" not in after["gaps"]:
@@ -167,8 +186,12 @@ def observe(tree: Path, before: dict, start: str | None = None, *, committed: li
         except _ERRORS:
             gaps.add("checkout_diff")
     old, new = before.get("protected", {}), after["protected"]
+    deadline = time.monotonic() + 5
+    clean = before.get("clean_checkouts", {})
+    forwarded = sorted(key for key, position in after["clean_checkouts"].items()
+                       if clean.get(key, position) != position and _fast_forwarded(paths[key], clean[key], position, deadline))
     return {"head": head, "files": sorted(files), "dirty": dirty, "fingerprints": {k: [old.get(k), new.get(k)] for k in old.keys() | new.keys()},
-            "gaps": sorted(gaps)}
+            "fast_forwarded": forwarded, "gaps": sorted(gaps)}
 
 
 def bound_peer(capture: dict, limit: int) -> None:

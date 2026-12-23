@@ -39,6 +39,8 @@ MODEL = CURRENT_SOL
 REPO = "sample-org/public-repo"
 ORIGIN = f"git@github.com:{REPO}.git"
 WHEEL = "a" * 64
+# Paths granted while a placed run works. Main's worktree of the task leaves the second one out; the peer's does not.
+GRANTED = ("granted.txt", "data/lexicon/granted.json")
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
 
@@ -1813,8 +1815,10 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             if case == "fast_forward_outside":  # Neither the last commit nor the final tree shows it.
                 run_git(cwd, *identity, "commit", "-qm", "Revert outside edit")
         if case == "granted_during_run":  # committed now; the coordinator grants its path while the run works
-            (cwd / "granted.txt").write_text("granted while the run worked\n")
-            run_git(cwd, "add", "granted.txt")
+            for name in GRANTED:
+                (cwd / name).parent.mkdir(parents=True, exist_ok=True)
+                (cwd / name).write_text("granted while the run worked\n")
+            run_git(cwd, "add", *GRANTED)
         (cwd / "placed.txt").write_text("written on the peer\n")
         run_git(cwd, "add", "placed.txt")
         run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
@@ -1874,7 +1878,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         if case == "granted_during_run" and not store.read(TASK).get("owned_path_grants"):
             with pytest.MonkeyPatch.context() as coordinator:
                 coordinator.delenv(worker.ownership.TASK_ID_ENV, raising=False)
-                store.grant_paths(TASK, store.read(TASK)["run_nonce"], ["granted.txt"], "test grant", "test-ref")
+                store.grant_paths(TASK, store.read(TASK)["run_nonce"], list(GRANTED), "test grant", "test-ref")
         return real_communicate(*args, **kwargs)
 
     monkeypatch.setattr(worker, "communicate", running)
@@ -2002,7 +2006,9 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     assert record["push_state"] == "pushed" and record["commits_ahead"] == (2 if case == "advanced_unpublished" else 1)
     assert too_late == (["cancel_too_late"] if case == "cancel_during_landing" else [])
     if case == "granted_during_run":
-        assert [grant["owned_paths"] for grant in record["owned_path_grants"]] == [["granted.txt"]]
+        assert [grant["owned_paths"] for grant in record["owned_path_grants"]] == [sorted(GRANTED)]
+        assert run_git(remote, "diff", "--name-only", start, tip).split() == sorted([*GRANTED, "placed.txt"])
+        assert not run_git(Path(record["worktree_path"]), "status", "--porcelain")
     assert Path(record["result_file"]).read_text() == "Placed write complete."
     assert record.get("changes_report_warning") == ("changes_report_missing_or_invalid" if case == "report_missing" else None)
     assert world.hands.provider_execs == 1 and world.index.count(PEER) == 0

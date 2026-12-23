@@ -176,7 +176,7 @@ closed when the configuration loads, before a target is modified:
 ```json
 {
   "enabled": true,
-  "x_agent": "claude/claude-opus-5-5",
+  "x_agent": "claude/claude-opus-5-6",
   "scheduled_cut": true,
   "windows_utc": ["04:00", "17:00"],
   "window_grace_minutes": 30,
@@ -214,7 +214,7 @@ keep working unchanged.
 ## Manual commands
 
 ```bash
-.venv/bin/python -I -m lu_machinery.release_cut cut --scheduled --x-agent claude/claude-opus-5-5
+.venv/bin/python -I -m lu_machinery.release_cut cut --scheduled --x-agent claude/claude-opus-5-6
 .venv/bin/python -I -m lu_machinery.release_cut advance --json
 .venv/bin/python -I -m lu_machinery.release_cut advance --scheduled-cut --json
 .venv/bin/python -I -m lu_machinery.release_cut advance --resume --json

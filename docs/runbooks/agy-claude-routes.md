@@ -1,6 +1,7 @@
 # Claude through the AGY worker route
 
-The adapter accepts `claude-opus-5-5-high` for
+AGY offers no Opus 5.6 (`agy models`, 2026-12-22), so Claude work and review run on the native Claude CLI and
+AGY holds no Claude review route. For an explicit pin, the adapter still accepts `claude-opus-5-5-high` for
 normal implementation dispatches in verified dispatch worktrees. The display
 string `Claude Opus 5.5 (High)` resolves to that same slug. Sonnet 5.5 is retired:
 its slug and label are refused, and recorded runs keep their identity (#2643). Bare, low, medium and unknown Claude names are refused

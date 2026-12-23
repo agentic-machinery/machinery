@@ -5,8 +5,7 @@ Parent epic: [#6952](https://github.com/learn-ukrainian/learn-ukrainian.github.i
 ## Current routing
 
 Use `cursor-agent` only on the designated primary host. Cursor pins no
-formal reviewer. For Grok 4.7 coding, run `dispatch --agent grok --model grok-4.7 --effort high`
-through xAI's Grok CLI. See [Grok review routing](grok-formal-cf-isolation.md) for formal review eligibility.
+formal reviewer. Grok is closed for the fleet, through Cursor too.
 
 Cursor Auto applies only to well-defined write implementation dispatches with
 `--research-role implementation`, `--owned-path` and a PASS DoR issue card.
