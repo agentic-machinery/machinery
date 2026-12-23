@@ -38,7 +38,8 @@ using the same gate as `release_cut cut --scheduled`:
 window `advance` already approved. If the cut's own preflight still skips (for example, `main` was
 already released), the slot is recorded as `cut_skipped`, not as a started cut, and nothing is
 sent. A cut that fails, or is stopped at its one-hour limit, halts the window and alerts
-`claude-cto` once (`step: scheduled_cut_start`). An alert that could not be published is resent
+`claude-cto` once (`step: scheduled_cut_start`); the state and the alert keep the cut's exit code
+and the end of its output, which names the failed step and tests. An unpublished alert is resent
 on a later tick, even after its window has closed.
 
 **Manual blocker cuts:** for genuine blockers that cannot wait for 04:00 or 17:00 UTC, `claude-cto`

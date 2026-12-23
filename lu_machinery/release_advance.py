@@ -320,6 +320,17 @@ def _single_line(text: str, limit: int = 300) -> str:
     return cleaned[:limit] if len(cleaned) > limit else cleaned
 
 
+# A failed cut's last lines name its step and every failed test; a stop reason holds them whole.
+_FAILURE_OUTPUT_CHARS = 4000  # not-a-parameter: display bound of one failure message
+_STOP_REASON_CHARS = _FAILURE_OUTPUT_CHARS + 300  # not-a-parameter: the output plus the text around it
+
+
+def _output_end(proc: subprocess.CompletedProcess[str]) -> str:
+    """The end of a failed command's output on one line: a command names what stopped it last."""
+    cleaned = " ".join(f"{proc.stdout or ''}\n{proc.stderr or ''}".split())
+    return cleaned if len(cleaned) <= _FAILURE_OUTPUT_CHARS else "..." + cleaned[-_FAILURE_OUTPUT_CHARS:]
+
+
 def default_state_dir(environ: Mapping[str, str] | None = None) -> Path:
     env = os.environ if environ is None else environ
     if override := env.get(STATE_DIR_ENV):
@@ -915,7 +926,7 @@ def _stopped_message(
     lines = [
         f"release-advance: stopped on lu-machinery {version}",
         f"step: {step}",
-        f"reason: {_single_line(reason)}",
+        f"reason: {_single_line(reason, _STOP_REASON_CHARS)}",
     ]
     if rollback_status is not None:
         lines.append(f"rollback: {_single_line(rollback_status)}")
@@ -1363,7 +1374,7 @@ def _halt_window_and_notify(
         "status": "stopped",
         "version": version,
         "step": step,
-        "reason": _single_line(reason),
+        "reason": _single_line(reason, _STOP_REASON_CHARS),
         "body": body,
         "key": key,
         "notified": False,
@@ -1380,7 +1391,7 @@ def _halt_window_and_notify(
     return AdvanceReport(
         status="stopped",
         step=step,
-        detail=_single_line(reason),
+        detail=_single_line(reason, _STOP_REASON_CHARS),
         version=version or None,
         notified=notified,
     )
@@ -2809,8 +2820,7 @@ class LiveAdvancePorts:
         if proc.returncode != 0:
             raise AdvanceStopError(
                 "scheduled_cut_start",
-                f"release_cut cut --scheduled failed in window {window_slot}: "
-                f"{_single_line(proc.stderr or proc.stdout)}",
+                f"release_cut cut --scheduled exited {proc.returncode} in window {window_slot}: {_output_end(proc)}",
             )
         skipped = _CUT_SKIP_LINE_RE.search(proc.stdout or "")
         return skipped.group(1) if skipped else None

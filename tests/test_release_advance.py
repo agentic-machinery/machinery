@@ -2462,6 +2462,55 @@ def test_rollout_stopped_after_main_install_is_settled_before_already_installed_
     assert len(unsent.messages) == 1 and "rollout complete for lu-machinery 0.1.134 (from 0.1.133)" in unsent.messages[0][1]
 
 
+def test_failed_scheduled_cut_reports_the_end_of_its_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3170): the state, alert or report of a failed cut keeping its first lines, not the failed tests and exit code."""
+    import datetime as dt
+
+    nodes = [f"tests/test_ignored_task_output.py::test_10303_abandon_rechecks_after_copy[case_{n:02d}]" for n in range(14)]
+    failure = f"FAILED at product tests the release changes: 14 product test node(s) failed: {', '.join(nodes)}"
+    live = release_advance.LiveAdvancePorts(
+        machinery_repo=MACHINERY_REPO, product_repo=PRODUCT_REPO,
+        machinery_checkout=tmp_path, primary=tmp_path,
+        runtime_python=tmp_path / "venv/bin/python", task_root=tmp_path / "tasks", alert=False,
+    )
+    output = "[00:00] work directory /w\n" + "[00:41] an early step passed\n" * 400 + f"[41:07] {failure}\n"
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 1, output, "early warning\n"),
+    )
+    with pytest.raises(release_advance.AdvanceStopError) as stop:
+        live.start_scheduled_cut("claude/claude-opus-5-5", window_slot="2026-12-19T05:00Z")
+
+    cfg = tmp_path / "release_advance.json"
+    cfg.write_text(
+        json.dumps({
+            "scheduled_cut": True, "x_agent": "claude/claude-opus-5-5",
+            "windows_utc": ["05:00"], "window_grace_minutes": 60,
+        }),
+        encoding="utf-8",
+    )
+    ports = RolloutReplayPorts(
+        task_root=tmp_path / "t",
+        release=_make_release(
+            "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+        ),
+        installed="0.1.134",
+    )
+    ports.candidate = _sample_candidate(
+        changed_paths=("lu_machinery/release_advance.py",),
+        runs=({"headSha": "e" * 40, "event": "push", "status": "completed", "conclusion": "success", "databaseId": 50},),
+    )
+    ports.fail_scheduled_cut = stop.value.reason
+    report = release_advance.advance_release(
+        ports, state_dir=tmp_path / "s", environ={release_advance.CONFIG_ENV: str(cfg)},
+        now=dt.datetime(2026, 12, 19, 5, 10, tzinfo=dt.UTC),
+    )
+    record = json.loads((tmp_path / "s/state.json").read_text(encoding="utf-8"))["windows"]["2026-12-19T05:00Z"]
+    for text in (record["reason"], ports.messages[0][1], report.detail):
+        assert "exited 1 in window 2026-12-19T05:00Z" in text
+        assert failure in text
+        assert "work directory /w" not in text
+
+
 def test_scheduled_cut_uses_the_admitted_window_and_records_skips_and_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
