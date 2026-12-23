@@ -401,7 +401,7 @@ def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tm
     ("**No dependencies.** Build on merged #12.", [], "merged #12.\n\n"),
     ("It has no dependencies\n\n#12 is background.", [], "background.\n\n"),
     ("Dependencies are pinned in the lock file. See #12 for background.", [], "See #12 for background.\n\n"),
-    ("Body\n\n<!--\n## Notes\nDepends on #12\n-->", [], "Depends on #12\n-->\n\n"),
+    ("Body\n\n<!--\nDepends on #12\n-->\n\n## Dependencies\nNone. An example only.\n", [], "Depends on #12\n-->"),
     ("Fix #12: the page lists its dependencies twice.", [], "twice.\n\n"),
     ("Depends on #12\n\n## Dependencies\nNone. It can start now.\n", [], "Depends on #12\n\n"),
     ("## Dependencies\n- #12\n---\n```sh\n# note\n```\n## Notes", ["#12", "---", "sh", "# note"], "## Notes"),
@@ -441,6 +441,7 @@ def test_issue_create_does_not_take_an_example_heading_for_the_section(example):
                                   "Dependencies are #12 and #13", "Dependencies include #12.",
                                   "Its dependencies, e.g. #12, come first.", "Dependencies include the parser and\n#12.",
                                   "It depends on the parser work\r\nfrom #12.", "Depends on the parser. Tracked in #12.",
+                                  "Between `<!--` it depends on #12 and `-->` the text shows.", "<!--\nDepends on #12\n-->",
                                   "```text\nleft open"])
 @pytest.mark.parametrize("section", ["", "\n## Dependencies\n\n## Notes\n"], ids=["no-section", "empty-section"])
 def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, section, tmp_path):
