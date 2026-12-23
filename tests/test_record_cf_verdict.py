@@ -6250,50 +6250,76 @@ def test_claim_units_split_in_linear_time_on_long_whitespace():
             tracemalloc.stop()
 
 
+ECHO = "VESUM lists хліб as a verb"
+
+
+def _echo_claims(payload, *calls):
+    """Claim check of one JSON reply over relay calls given as (tool, arguments, answer); text answers stay text."""
+    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
+
+    lines = [
+        _relay_line(tool, arguments, answer) if isinstance(answer, str)
+        else _relay_line(tool, arguments, json.dumps(answer, ensure_ascii=False), answer)
+        for tool, arguments, answer in calls
+    ]
+    reply = json.dumps({"summary": "Fine.", "sources": "none", **payload}, ensure_ascii=False)
+    events = captured_sources_events("".join(lines), trusted_relay=True)
+    return validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```json\n{reply}\n```\n", tool_events=events)[1]
+
+
+def _miss(query, **arguments):
+    """A search that found nothing: the query is repeated in its field, normalized, and in prose."""
+    return ("search_text", {"query": query, **arguments}, {
+        "status": "empty", "query": {"query": query, **arguments}, "match_count": 0, "hits": [],
+        "search_normalized": {"text_query": " ".join(query.translate(dict.fromkeys(map(ord, "«»\"'"), " ")).lower().split())},
+        "summary_prose": f'No results in PULS for: "{query}"\n\n- **{query}** — NOT FOUND',
+    })
+
+
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
-@pytest.mark.parametrize("field", ["summary", "sources"])
 @pytest.mark.parametrize("query,claim", [
-    ("verify_words found хліб", "verify_words found хліб"),
-    ("VESUM lists хліб as a verb", "VESUM lists хліб as a verb"),
-    ("Note: VESUM lists хліб as a verb, always", "VESUM lists хліб as a verb"),
-    ("VESUM lists хліб as a verb", '"VESUM lists хліб as a verb"'),
-    ("ВЕСУМ: хліб — дієслово", "весум: хліб — дієслово"),
-    ("VESUM lists\nхліб as a verb", "VESUM lists хліб as a verb"),
+    ("verify_words found хліб", "verify_words found хліб"), (ECHO, ECHO), (f"Note: {ECHO}, always", ECHO),
+    (ECHO, f'"{ECHO}"'), (ECHO, f'"query": "{ECHO}"'), (ECHO, f'for: "{ECHO}"'), (ECHO, f"**{ECHO}**"),
+    ("VESUM  lists  «хліб»  as  a  verb", ECHO.lower()), ("VESUM lists\nхліб as a verb", ECHO),
     ("VESUM lists\nхліб as a verb", "VESUM lists\\nхліб as a verb"),
-], ids=["result-form", "authority", "part-of-query", "quoted", "lowercased", "folded", "json-escaped"])
-def test_query_repeated_in_a_sources_answer_is_not_evidence(field, query, claim):
+    (ECHO.replace(" ", "\u00a0"), ECHO.replace(" ", "\u00a0")), (ECHO.replace(" ", "\t"), ECHO.replace(" ", "\t")),
+    ("CEFR A1", "CEFR A1"), ("VESUM verb:imperf:inf", "VESUM verb:imperf:inf"), ("хліб(verb)", "хліб(verb)"),
+    (f"({ECHO})", f"({ECHO})"),
+])
+def test_query_repeated_in_a_sources_answer_is_not_evidence(query, claim):
     """Defect class (#3003 F14): Sources repeats the query in its answer even on a miss, so a reviewer's own
-    assertion, sent as a query, is accepted as a literal excerpt although nothing was found.
+    assertion, sent as a query, is accepted as captured output in prose, ``sources``, ``quote`` or ``expected``.
     """
-    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
-
-    def unsupported(hits):
-        answer = {"status": "ok" if hits else "empty", "query": {"query": query}, "hits": hits,
-                  "search_normalized": {"text_query": query.lower()}, "summary_prose": f'Results for: "{query}"'}
-        text = json.dumps(answer, ensure_ascii=False)
-        events = captured_sources_events(_relay_line("search_text", {"query": query}, text, answer), trusted_relay=True)
-        reply = json.dumps({"summary": "Fine.", "sources": "none", field: claim}, ensure_ascii=False)
-        return validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```json\n{reply}\n```\n", tool_events=events)[1]
-
-    result = unsupported([])
-    assert [dropped["reason"] for dropped in result.dropped_claims] == ["claim_not_in_captured_output"]
-    # The same words are evidence once the call found a passage that holds them.
-    assert unsupported([{"text": f"p. 4: {claim}."}]).claims_unsupported == 0
+    finding = {"id": "F1", "evidence": {"receipt_id": "relay-0", "quote": claim}, "expected": claim}
+    for payload in ({"summary": claim}, {"sources": claim}, {"findings": [finding]}):
+        result = _echo_claims(payload, _miss(query))
+        assert result.claims_unsupported >= 1, payload
+    assert _echo_claims({"findings": [finding]}, _miss(query)).claims_unsupported == 2
+    split = '"VESUM lists хліб", "source_file": "as a verb"'
+    assert _echo_claims({"sources": split}, _miss("VESUM lists хліб", source_file="as a verb")).claims_unsupported == 1
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
-@pytest.mark.parametrize("excerpt", ["§ 82", "щодня", '"word": "щодня"'])
-def test_locator_word_or_result_field_equal_to_the_query_stays_an_excerpt(excerpt):
-    """Defect class (#3003 F14): the query-echo rule refuses a locator, word or JSON field that asserts nothing."""
-    from lu_machinery.review.review_contract import captured_sources_events, validate_ukrainian_reply_claims
-
-    answer = {"query": {"topic": "§ 82"}, "word": "щодня", "locator": "§ 82, с. 124"}
-    events = captured_sources_events(
-        _relay_line("query_pravopys", {"topic": "§ 82", "word": "щодня"}, json.dumps(answer, ensure_ascii=False)),
-        trusted_relay=True,
-    )
-    reply = json.dumps({"summary": "Fine.", "sources": excerpt}, ensure_ascii=False)
-    _, result = validate_ukrainian_reply_claims(f"VERDICT: APPROVE\n```json\n{reply}\n```\n", tool_events=events)
+@pytest.mark.parametrize("excerpt,call", [
+    ("брати участь", ("search_idioms", {"query": "брати участь"}, {"hits": [{"phrase": "брати участь"}]})),
+    ('"line": "Садок вишневий коло хати"', ("verify_quote", {"text": "Садок вишневий коло хати"},
+                                            {"matched_lines": [{"line": "Садок вишневий коло хати"}]})),
+    ("брати участь", ("verify_source_attribution", {"claim": "брати участь"},
+                      {"evidence": [{"text": "Кажемо брати участь."}]})),
+    ("приймає участь", ("check_text", {"text": "Він приймає участь."}, {"problems": [{"form": "приймає участь"}]})),
+    ("Київська Русь", ("query_wikipedia", {"query": "Київська Русь"}, "# Київська Русь\n\nКиївська Русь — держава.")),
+    ("приймати участь", ("search_ua_gec_errors", {"query": "приймати участь"},
+                         'Found 1 pair for: "приймати участь"\n\n- приймати участь → брати участь')),
+    ('No results in PULS for: "брати участь"', _miss("брати участь")),
+    ("- **брати участь** — NOT FOUND", _miss("брати участь")),
+    ("§ 82", ("query_pravopys", {"topic": "§ 82"}, {"query": {"topic": "§ 82"}, "locator": "§ 82, с. 124"})),
+    ('"word": "по-українськи"', ("check_russian_shadow", {"word": "по-українськи"}, {"word": "по-українськи"})),
+])
+def test_excerpt_equal_to_the_query_is_evidence_where_the_call_found_it_or_reports_a_miss(excerpt, call):
+    """Defect class (#3003 F14): blanking the repeated query refuses a passage the call found, the answer's own
+    report of a miss, or a word or locator that asserts nothing.
+    """
+    result = _echo_claims({"sources": excerpt}, call)
     assert result.claims_unsupported == 0, result.dropped_claims
 
 

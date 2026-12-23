@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -18,6 +19,7 @@ from functools import lru_cache
 from importlib.resources import (  # nosemgrep: python.lang.compatibility.python37-compatibility-importlib2
     files as _package_files,
 )
+from itertools import accumulate
 from pathlib import Path
 from typing import Any
 
@@ -1870,30 +1872,79 @@ def _structured_source_texts(value: Any) -> Iterator[str]:
             yield from _structured_source_texts(child)
 
 
-def _echo_key(text: str) -> str:
-    """One spelling for comparing a claim with a query: Sources may change its case, stress marks or line breaks."""
-    return _LINE_BREAK.sub(" ", _result_word_key(text)).strip()
+# Result lists that hold only what a call found. A miss leaves them empty.
+_FOUND_KEYS = ("hits", "matched_lines", "evidence", "records", "problems", "suspicions")
+_ECHO_WORD = re.compile(r"[^\W_]+")
+_ECHO_ESCAPE = re.compile(r'\\([nrtbf"\\/])')
+_ECHO_MISS = re.compile(r"\b(?:no|not|empty|false|unavailable)\b|NOT[ _]FOUND", re.IGNORECASE)
 
 
-def _only_repeats_query(claim: str, event: Mapping[str, Any], matches: _ClaimMatcher) -> bool:
-    """Whether ``claim`` is the reviewer's own query text and not something the call found (#3003 review F14).
+def _blank_queries(text: str, queries: Sequence[tuple[int, str]]) -> str:
+    """``text`` with each repeated query replaced by a mark, compared word by word in linear time.
 
-    Sources repeats the query in its answer even on a miss. A claim that occurs in the call's arguments is
-    therefore supported only by a passage the call found. A bare citation or single word asserts nothing.
+    A repeat is the whole query as a quoted string or a whole text, or in bold on a NOT FOUND line. Sources may
+    change its case, spacing or quotes. A query of one word, or a locator, asserts nothing and stays.
     """
-    claim = re.sub(r"\A\W+|\W+\Z", "", claim)
-    if " " not in _cited_fact().sub("", _echo_key(claim)).strip():
+    plain = _ECHO_ESCAPE.sub(lambda escape: ' "' if escape[1] == '"' else "  ", text)
+    spans = [word.span() for word in _ECHO_WORD.finditer(plain)]
+    words = [plain[start:end].casefold() for start, end in spans]
+    joined = "\n" + "\n".join(words) + "\n"
+    offsets = list(accumulate((len(word) + 1 for word in words), initial=0))
+    repeats = []
+    for mark, query in queries:
+        asked = [word.casefold() for word in _ECHO_WORD.findall(_ECHO_ESCAPE.sub("  ", query))]
+        if len(asked) < 2 or re.fullmatch(_RESULT_WORD, query.strip()):
+            continue
+        needle = "\n" + "\n".join(asked) + "\n"
+        at = joined.find(needle)
+        while at >= 0:
+            first = bisect_left(offsets, at)
+            last = first + len(asked) - 1
+            start, end = spans[first][0], spans[last][1]
+            before = plain[spans[first - 1][1] if first else 0:start]
+            after = plain[end:spans[last + 1][0] if last + 1 < len(spans) else len(plain)]
+            if ((not first or re.search("[\"'«“„]", before)) and (last + 1 == len(spans) or re.search("[\"'»”]", after))) or (
+                "**" in before and "**" in after and re.search("NOT[ _]FOUND", plain[end:end + 40])
+            ):
+                repeats.append((start, end, mark))
+            at = joined.find(needle, at + len(needle) - 1)
+    parts, done = [], 0
+    for start, end, mark in sorted(repeats):
+        if start >= done:
+            parts.append(f"{text[done:start]}\0{mark}\0")
+            done = end
+    return "".join(parts) + text[done:]
+
+
+def _shown_by_call(
+    claim: str, event: Mapping[str, Any], outputs: Sequence[str], matches: _ClaimMatcher, *, always_bounded: bool = True,
+) -> bool:
+    """Whether a call's output holds ``claim`` other than by repeating the reviewer's query (#3003 review F14).
+
+    Sources repeats the query in its answer even on a miss. A repeated query supports a claim only with the
+    answer's own words for a miss, or in a passage the call found.
+    """
+    def held(excerpt: str, texts: Sequence[str]) -> bool:
+        return any(matches(excerpt, text, always_bounded=always_bounded) for text in texts)
+
+    outputs = [text for text in outputs if held(claim, (text,))]
+    if not outputs:
         return False
-    asked = [
-        spelling for text in _structured_source_texts(_result_arguments(event.get("arguments")))
-        for spelling in (text, json.dumps(text, ensure_ascii=False), json.dumps(text))
+    queries = [
+        (index, spelling)
+        for index, query in enumerate(_structured_source_texts(_result_arguments(event.get("arguments"))))
+        for spelling in dict.fromkeys((query, _result_word_key(query), json.dumps(query)[1:-1]))
     ]
-    if not any(_echo_key(claim) in _echo_key(text) for text in asked):
-        return False
-    return not any(
-        matches(claim, passage)
-        for key in ("hits", "matched_lines") for view in _result_views(event, key)
-        for passage in _structured_source_texts(view[key])
+    blanked = [_blank_queries(text, queries) for text in outputs]
+    if held(claim, blanked):
+        return True
+    reported = _blank_queries(claim, queries)
+    if _ECHO_MISS.search(reported) and held(reported, blanked):
+        return True
+    return any(
+        held(claim, (*_structured_source_texts(view[key]), json.dumps(view[key], ensure_ascii=False),
+                     json.dumps(view[key], ensure_ascii=False, separators=(",", ":"))))
+        for key in _FOUND_KEYS for view in _result_views(event, key)
     )
 
 
@@ -2299,8 +2350,7 @@ def validate_item_claims(
                     isinstance(event.get("tool"), str)
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"
-                    and any(claim_matches(clause, text) for text in result_texts(event))
-                    and not _only_repeats_query(clause, event, claim_matches)
+                    and _shown_by_call(clause, event, result_texts(event), claim_matches)
                     for event in candidates
                 ):
                     continue
@@ -2356,7 +2406,7 @@ def validate_item_claims(
         if not outputs:
             return False, "uncaptured_output"
         if has_quote and not (
-            isinstance(quote, str) and any(claim_matches(quote, output, always_bounded=False) for output in outputs)
+            isinstance(quote, str) and _shown_by_call(quote, rec, outputs, claim_matches, always_bounded=False)
         ):
             return False, "quote_not_in_result"
         return True, None
@@ -2493,8 +2543,9 @@ def validate_item_claims(
                         reason = "empty_quote"
                     else:
                         if not any(
-                            claim_matches(expected, output, always_bounded=False)
-                            for rid in valid_receipt_ids for output in result_texts(indexed[rid])
+                            _shown_by_call(expected, indexed[rid], result_texts(indexed[rid]), claim_matches,
+                                           always_bounded=False)
+                            for rid in valid_receipt_ids
                         ):
                             reason = "quote_not_in_result"
                         else:
