@@ -1292,23 +1292,28 @@ def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkey
 
     assert rows() == {5: (2, True), 4: (0, True), 3: (2, True), 2: (0, True), 1: (2, True)}
     (emit_mod.events_root(root) / "private" / f"{NOW - timedelta(days=5):%Y-%m-%d}.jsonl").unlink()
-    assert rows() == {3: (2, True), 2: (0, True), 1: (2, True)}
+    assert rows() == {5: (1, False), 3: (2, True), 2: (0, True), 1: (2, True)}  # the other scope still has a run of day 5
 
     # A full segment or disk loses events of a day that others remain of.
     _counted(root, NOW - timedelta(days=2), segment_full=1)
-    assert rows() == {3: (2, False), 2: (0, False), 1: (2, True)}
+    assert rows() == {5: (1, False), 3: (2, False), 2: (0, False), 1: (2, True)}
     assert "(at least: the log lost events)" in process_report.render_text(_report(root))
     assert _report(root, query.PUBLIC_CALLER)["result"]["daily_outcomes"] is None  # its days would date private work
 
 
-def test_a_settlement_written_again_after_midnight_keeps_its_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: the log keeps a run's last event only, written the day after its end, and the report drops the day."""
+@pytest.mark.parametrize("written_after_min", [(0, 5), (5,)], ids=["again", "first"])
+def test_a_settlement_written_after_midnight_keeps_its_day(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written_after_min: tuple[int, ...]) -> None:
+    """Defect class: a run's last event is written the day after its end, and the report drops the day of the end."""
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     end = NOW.replace(hour=23, minute=59) - timedelta(days=2)
     record = {"task_id": "late", "run_nonce": "n1", "status": "failed", "mode": "workspace-write", "repo": "pub",
               "finished_at": end.isoformat()}
-    _write(tmp_path, [(at, emit_mod.settlement_event(record, now=at, repos=REPOS)) for at in (end, end + timedelta(minutes=5))])
+    _write(tmp_path, [(at, emit_mod.settlement_event(record, now=at, repos=REPOS))
+                      for at in (end + timedelta(minutes=late) for late in written_after_min)])
+    _counted(tmp_path, LAST_WEEK)
     rows = _report(tmp_path)["result"]["daily_outcomes"]
-    assert [(row["day"], row["not_done"]) for row in rows] == [
-        (end.date().isoformat(), 1), ((end + timedelta(days=1)).date().isoformat(), 0)]
+    # Without a segment of its own the log cannot tell whether other runs of that day are gone.
+    assert [(row["day"], row["not_done"], row["complete"]) for row in rows] == [
+        (end.date().isoformat(), 1, 0 in written_after_min), ((end + timedelta(days=1)).date().isoformat(), 0, True)]

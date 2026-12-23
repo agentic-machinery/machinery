@@ -327,7 +327,9 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
     finished the work: counted apart in ``merged_part_or_later``. A refused start never ran; ``refused_jobs`` counts
     the task ids its callers asked for, so the difference is repeated submissions.
 
-    The log drops a scope's oldest days first, by age or size: ``reader.complete_from``. ``complete`` is false for a day since which the log lost events: its counts are minimums.
+    The log drops a scope's oldest days first, by age or size: ``reader.complete_from``. An earlier day is shown only
+    if a run of it is still there, because its last event was written on a later day. ``complete`` is false for such a
+    day and for one since which the log lost events: the counts are minimums.
     """
     merged = {(event["repo"], event["pr"]): query._parse_ts(event["merged_at"])
               for event in read.all_events if event["event_type"] == emit.LANDING_EVENT}
@@ -337,11 +339,11 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
     days: dict[date, dict[str, Any]] = {}
     for back in range(WEEK.days, 0, -1):
         start = midnight - timedelta(days=back)
-        if whole_from is not None and start.date().isoformat() >= whole_from:
-            days[start.date()] = {
-                "day": start.date().isoformat(), "complete": read.nothing_lost_since(start), "write_runs": 0,
-                "not_done": 0, "false_failures": 0, "merged_part_or_later": 0, "refused_starts": 0,
-                "refused_jobs": set(), "refused_by_reason": Counter()}
+        days[start.date()] = {
+            "day": (day := start.date().isoformat()),
+            "complete": whole_from is not None and day >= whole_from and read.nothing_lost_since(start),
+            "write_runs": 0, "not_done": 0, "false_failures": 0, "merged_part_or_later": 0, "refused_starts": 0,
+            "refused_jobs": set(), "refused_by_reason": Counter()}
     for event in read.events:
         if event["event_type"] != emit.SETTLEMENT_EVENT:
             continue
@@ -364,7 +366,8 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
             elif landed or opened.intersection(event.get("delivery_prs") or ()):  # the closeout records the time later
                 row["merged_part_or_later"] += 1
     return [{**row, "refused_jobs": len(row["refused_jobs"]),
-             "refused_by_reason": dict(sorted(row["refused_by_reason"].items()))} for row in days.values()]
+             "refused_by_reason": dict(sorted(row["refused_by_reason"].items()))} for row in days.values()
+            if (whole_from is not None and row["day"] >= whole_from) or row["write_runs"] or row["refused_starts"]]
 
 
 # --- model-stats metrics -------------------------------------------------------------------------------------------
