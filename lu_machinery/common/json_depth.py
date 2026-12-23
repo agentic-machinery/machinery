@@ -29,7 +29,7 @@ import re
 from itertools import accumulate
 from typing import IO, Any
 
-__all__ = ["MAX_DEPTH_CEILING", "check_depth", "load", "loads", "raw_decode"]
+__all__ = ["MAX_DEPTH_CEILING", "load", "loads", "raw_decode"]
 
 # Below 3.12's decoder limit (about 9,998 levels at top level) with headroom for the
 # caller's own stack, and below the default Python recursion limit (1,000), so code that
@@ -171,25 +171,3 @@ def raw_decode(
 ) -> tuple[Any, int]:
     """``decoder.raw_decode(text, idx)`` that raises :class:`RecursionError` past ``max_depth`` levels."""
     return _decode(text, idx, _limit(max_depth), decoder if decoder is not None else json.JSONDecoder())
-
-
-def check_depth(value: Any, *, max_depth: int) -> None:
-    """Raise :class:`RecursionError` when ``value``'s dicts, lists and tuples nest past ``max_depth``.
-
-    For values about to be serialized. It walks without recursion, so a cyclic value is
-    refused at the limit as well.
-    """
-    limit = _limit(max_depth)
-    pending: list[tuple[Any, int]] = [(value, 0)]
-    while pending:
-        item, depth = pending.pop()
-        if isinstance(item, dict):
-            children: Any = item.values()
-        elif isinstance(item, (list, tuple)):
-            children = item
-        else:
-            continue
-        depth += 1
-        if depth > limit:
-            raise _too_deep(limit)
-        pending.extend((child, depth) for child in children)

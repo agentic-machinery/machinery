@@ -184,7 +184,7 @@ def test_issue_create_full_parent_rolls_over_to_newest_open_overflow_epic_and_fa
     registry = tmp_path / "issue_streams.yaml"
     registry.write_text(
         "streams:\n  epics: {epics: [99]}\n"
-        "repos:\n  tracker:\n    streams:\n      epics: {epics: [1532, 2631, 2862, 2870, 2900]}\n",
+        "repos:\n  tracker:\n    streams:\n      epics: {epics: [1532, 2631, 2862, 2870, 2900, 2950]}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(issue_stream_audit, "REGISTRY_PATH", registry)
@@ -207,6 +207,7 @@ def test_issue_create_full_parent_rolls_over_to_newest_open_overflow_epic_and_fa
             (2862, "open", 42, "[EPIC][epics] Stabilize first: machinery side (overflow 6)"),
             (2870, "open", 100, "[EPIC][epics] Stabilize first: machinery side (overflow 7)"),
             (2900, "closed", 5, "[EPIC][epics] Stabilize first: machinery side (overflow 8)"),
+            (2950, "open", 0, "[EPIC][epics] A separate program of the same stream"),
             (2981, "open", 0, "New child task"),
         ]
     }
@@ -242,7 +243,18 @@ def test_issue_create_full_parent_rolls_over_to_newest_open_overflow_epic_and_fa
     assert "PARENT_OVERFLOW" in live.err and "unit/tracker#2862" in live.err
     assert links == [{"p": "NODE_2862", "c": "NODE_2981"}]
 
-    # Fail closed when no open overflow epic in the same stream has capacity.
+    # A parent without a readable count could be full, so nothing is created under it (review of #3281).
+    summary = issues[("unit/tracker", 2631)].pop("sub_issues_summary")
+    sent.clear()
+    links.clear()
+    for unreadable in ({}, {"sub_issues_summary": None}, {"sub_issues_summary": {}}):
+        issues[("unit/tracker", 2631)].update(unreadable)
+        assert pub.main(base_args, runner=runner) == 2
+        assert "PARENT_UNVERIFIABLE" in capsys.readouterr().err
+    assert not any(argv[:3] == ["gh", "issue", "create"] for argv in sent) and links == []
+    issues[("unit/tracker", 2631)]["sub_issues_summary"] = summary
+
+    # Fail closed when no open overflow epic in the same stream has capacity: #2950 has space but is no overflow epic.
     issues[("unit/tracker", 2862)]["sub_issues_summary"]["total"] = 100
     sent.clear()
     links.clear()
@@ -262,7 +274,7 @@ def test_issue_create_full_parent_rolls_over_with_stream_alias_tag_and_rejects_f
         "streams:\n"
         "  atlas-practice: {epics: [4387, 12166, 12999]}\n"
         "  devops: {epics: [5703]}\n"
-        "  custom-stream: {epics: [100, 200]}\n",
+        "  custom-stream: {epics: [100, 200, 300]}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(issue_stream_audit, "REGISTRY_PATH", registry)
@@ -278,9 +290,10 @@ def test_issue_create_full_parent_rolls_over_with_stream_alias_tag_and_rejects_f
         for number, total, title in [
             (4387, 100, "[EPIC][atlas] Word Atlas + Practice Hub — umbrella drive board"),
             (12166, 12, "[EPIC][atlas] Atlas program 2: nested epic for the atlas-practice stream (#4387 is at the 100 sub-issue limit)"),
-            (12999, 3, "[EPIC][other-stream] Misregistered foreign stream epic"),
+            (12999, 3, "[EPIC][other-stream] Misregistered foreign stream epic (overflow 2)"),
             (100, 100, "[EPIC][custom] Custom work"),
             (200, 5, "[EPIC][custom] Custom work (overflow 2)"),
+            (300, 5, "[EPIC][custom] Custom program (overflow 3)"),
         ]
     }
     reads, sent = _make_runner(issues=issues)
@@ -303,11 +316,16 @@ def test_issue_create_full_parent_rolls_over_with_stream_alias_tag_and_rejects_f
     assert pub.main(base_args, runner=reads) == 2
     assert "PARENT_UNAVAILABLE" in capsys.readouterr().err
 
-    issues[("unit/public", 12999)]["title"] = "[EPIC][devops] DevOps epic accidentally listed under atlas-practice"
-    assert pub.main(base_args, runner=reads) == 2
-    assert "PARENT_UNAVAILABLE" in capsys.readouterr().err
+    for foreign in (
+        "[EPIC][devops] DevOps epic accidentally listed under atlas-practice (overflow 2)",
+        "[EPIC][atlas] Program 3: nested epic for the devops stream (#5703 is at the 100 sub-issue limit)",
+        None,
+    ):
+        issues[("unit/public", 12999)]["title"] = foreign
+        assert pub.main(base_args, runner=reads) == 2
+        assert "PARENT_UNAVAILABLE" in capsys.readouterr().err
 
-    # A non-foreign tag carried by the full parent itself also rolls over within that stream.
+    # A non-foreign tag carried by the full parent itself also rolls over within that stream, to the newest overflow epic.
     custom_args = [
         "issue-create", "--repo", "unit/public", "--parent", "100", "--milestone", "Stabilize",
         "--title", "Track custom work", "--body", "## Outcome\n\n- [ ] **AC-01** — Verify it.", "--dry-run",
@@ -316,7 +334,7 @@ def test_issue_create_full_parent_rolls_over_with_stream_alias_tag_and_rejects_f
     custom_dry = capsys.readouterr()
     assert json.loads(custom_dry.out) == {
         "repository": "unit/public",
-        "parent": "unit/public#200",
+        "parent": "unit/public#300",
         "rolled_over_from": "unit/public#100",
     }
     assert not any(argv[:3] == ["gh", "issue", "create"] for argv in sent)

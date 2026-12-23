@@ -207,7 +207,10 @@ SCHEMAS = {
 # name is a PATTERNS key (coverage-ref's sha, deploy-pages' run_id and run_attempt). Any other declared input makes
 # that workflow refuse every dispatch.
 _WORKSPACE_SMOKE = "personal-workspace-smoke.yml"
+# Builds a downloadable preview and never deploys. Its file is only trusted on that repository's main.
+_DESIGN_PREVIEW = "design-preview-artifact.yml"
 _NO_INPUT_WORKFLOWS = frozenset({
+    _DESIGN_PREVIEW,
     "publish-machinery-shfmt.yml",
     "rebind-smoke-report.yml",
     "security.yml",
@@ -1443,11 +1446,16 @@ def _require_checked_issue(read_runner, dest, number, cwd, environment, *, injec
 
 
 _EPIC_TITLE_STREAM_RE = re.compile(r"^\[EPIC\]\[([a-z0-9]+(?:[.-][a-z0-9]+)*)\] ")
-_OVERFLOW_SUFFIX_RE = re.compile(r"\s*\(overflow(?:\s+\d+)?\)\s*$", re.I)
+# The two ways an epic title says that it takes the overflow of a full one.
+_OVERFLOW_TITLE_RE = re.compile(r"\(overflow(?: \d+)?\)\s*$|: nested epic for the (\S+) stream\b", re.I)
 
 
-def _overflow_base_title(title: str) -> str:
-    return _OVERFLOW_SUFFIX_RE.sub("", title.strip()).casefold()
+def _is_overflow_epic(title: object, allowed_tags: frozenset[str]) -> bool:
+    """Whether *title* marks an overflow epic and names no stream outside *allowed_tags*."""
+    if not isinstance(title, str) or (marker := _OVERFLOW_TITLE_RE.search(title)) is None:
+        return False
+    tag = _EPIC_TITLE_STREAM_RE.match(title)
+    return {name for name in (marker.group(1), tag and tag.group(1)) if name} <= allowed_tags
 
 
 def _allowed_stream_title_tags(
@@ -1725,14 +1733,15 @@ def _select_parent_with_capacity(
     full_parent: int | None = None,
     known_streams: frozenset[str] = frozenset(),
 ):
-    """Pick the newest open registered root with sub-issue capacity in *target*, failing closed when none exists."""
-    parent_base = _overflow_base_title(parent_title) if isinstance(parent_title, str) and parent_title.strip() else None
+    """Pick the newest open registered root with sub-issue capacity in *target*, failing closed when none exists.
+
+    With *stream_key*, only an epic whose title marks it as an overflow epic of that stream qualifies.
+    """
     allowed_tags = (
         _allowed_stream_title_tags(stream_key, parent_title, known_streams=known_streams)
         if stream_key is not None
         else frozenset()
     )
-    fallback = None
     for number in sorted(candidates, reverse=True):
         issue, _ = _fetch_issue_document(
             read_runner, "github.com", target.active_github, number, cwd, environment, injected=injected,
@@ -1751,20 +1760,9 @@ def _select_parent_with_capacity(
             raise gate.PublishBlocked(f"PARENT_UNVERIFIABLE: {label} has an unreadable sub-issue count. Nothing was created.")
         if count >= _GITHUB_SUB_ISSUE_LIMIT:
             continue
-        if stream_key is not None:
-            title = issue.get("title")
-            if isinstance(title, str) and title.strip():
-                title_match = _EPIC_TITLE_STREAM_RE.match(title)
-                if title_match is not None and title_match.group(1) not in allowed_tags:
-                    continue
-                if parent_base is None or _overflow_base_title(title) == parent_base:
-                    return target.active_github, number, node
-                if fallback is None:
-                    fallback = (target.active_github, number, node)
-                continue
+        if stream_key is not None and not _is_overflow_epic(issue.get("title"), allowed_tags):
+            continue
         return target.active_github, number, node
-    if fallback is not None:
-        return fallback
     if full_parent is not None:
         raise gate.PublishBlocked(
             f"PARENT_UNAVAILABLE: {target.active_github}#{full_parent} is at the {_GITHUB_SUB_ISSUE_LIMIT} "
@@ -1820,8 +1818,6 @@ def _parent_epic_node(read_runner, active, repos, parent, cwd, environment, *, i
         if document is None or node is None:
             raise gate.PublishBlocked(f"PARENT_REFUSED: use {requirement}. Nothing was created.")
         summary = document.get("sub_issues_summary")
-        if summary is None:
-            return target.active_github, parent, node
         count = summary.get("total") if isinstance(summary, dict) else None
         if type(count) is not int or count < 0:
             raise gate.PublishBlocked(
@@ -7111,6 +7107,11 @@ def publish(
                 _require_workspace_head(
                     dest, fields["ref"], fields["inputs"]["expected_head"], readiness_runner, cwd, environment,
                 )
+            if fields["workflow"] == _DESIGN_PREVIEW:
+                # The packaged registry: a profile cannot relabel another repository as KubeDojo.
+                row = _fleet_catalog_row(dest, env=environment, repos=_catalog_fleet_repos(gate._packaged_catalog()))
+                if row is None or row.repo.key != "kube-dojo" or fields["ref"] != "main":
+                    raise gate.PublishBlocked("OPSEC: the design preview runs only on main of the KubeDojo repository.")
             argv.insert(3, fields["workflow"])
             option("ref")
             for name, value in fields.get("inputs", {}).items():
@@ -7575,7 +7576,8 @@ def _parse_args(argv):
                 "Start one allowlisted workflow on an explicit ref.\n"
                 "Inputs are that workflow file's workflow_dispatch inputs, passed as one JSON object.\n"
                 "personal-workspace-smoke.yml uses the registered private target's protected default branch.\n"
-                "Its sole input, expected_head, must be the full 40-hex head SHA of an open PR from that repository."
+                "Its sole input, expected_head, must be the full 40-hex head SHA of an open PR from that repository.\n"
+                "design-preview-artifact.yml runs only on main of the KubeDojo repository and takes no inputs."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
             sub.epilog = (

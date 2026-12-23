@@ -785,6 +785,7 @@ def test_issue_create_links_sibling_to_default_registry_epic(tmp_path, monkeypat
                 "state": "open",
                 "node_id": f"NODE_{issue_repo.replace('/', '_')}",
                 "html_url": f"https://github.com/{issue_repo}/issues/42",
+                "sub_issues_summary": {"total": 0},
             }
             return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
         if argv[1:3] == ["issue", "create"]:
@@ -998,6 +999,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                                 "number": 10,
                                 "state": "open",
                                 "node_id": "M_ROOT_10",
+                                "sub_issues_summary": {"total": 0},
                                 "repository_url": f"https://api.github.com/repos/{active_slug}",
                             }
                         ),
@@ -1026,6 +1028,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                                 "number": 10,
                                 "state": "open",
                                 "node_id": "P_ROOT_10",
+                                "sub_issues_summary": {"total": 0},
                                 "repository_url": f"https://api.github.com/repos/{public_slug}",
                             }
                         ),
@@ -1062,6 +1065,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                         "number": 10,
                         "state": "open",
                         "node_id": "M_ROOT_10_ALT",
+                        "sub_issues_summary": {"total": 0},
                         "repository_url": f"https://api.github.com/repos/{inactive_slug}",
                         "html_url": f"https://github.com/{inactive_slug}/issues/10",
                     }
@@ -1084,6 +1088,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                         "number": 10,
                         "state": "open",
                         "node_id": "P_ROOT_10",
+                        "sub_issues_summary": {"total": 0},
                         "repository_url": f"https://api.github.com/repos/{public_slug}",
                         "html_url": f"https://github.com/{public_slug}/issues/10",
                     }

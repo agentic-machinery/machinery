@@ -173,3 +173,28 @@ def test_an_overdue_guard_refuses_even_when_it_catches_everything(tmp_path):
     done = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True,
                           check=False, timeout=30, cwd=Path(guard_runner.__file__).parents[2])
     assert (done.returncode, done.stderr) == (2, "BLOCKED: guard hang exceeded 0.2s; refusing the call.\n")
+
+
+@pytest.mark.parametrize(("arguments", "command", "expected"), [
+    (["worker"], "git push", None),
+    (["reviewer"], "git push", "BLOCKED"),
+    (["worker"], "printenv", "BLOCKED by guard-secret-print"),
+    (["other"], "true", "unknown guard set"),
+    ([], "true", "unknown guard set"),
+])
+def test_worker_entry_runs_its_named_set(host_layout, tmp_path, arguments, command, expected):
+    """Defect class: a worker entry that skips its guards, or exits 1, which the provider lets through."""
+    repos = host_layout.data["repos"]
+    env = {**host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "LU_PRODUCT_ROOT": repos["public"],
+           "LU_PRIMARY_REPO_ROOT": repos["machinery"], "LU_PYTHON": str(host_layout.python)}
+    done = subprocess.run([host_layout.python, "-I", guard_runner.__file__, *arguments], input=payload(command),
+                          capture_output=True, check=False, cwd=tmp_path, env=env, timeout=120)
+    assert done.returncode == (2 if expected else 0), done.stderr
+    assert (expected or "") in done.stderr.decode()
+
+
+def test_an_error_outside_the_guards_still_refuses(tmp_path):
+    """Defect class: an uncaught error ending the worker entry with exit 1, a non-blocking status."""
+    done = subprocess.run([sys.executable, "-I", guard_runner.__file__, "worker"], stdin=None, capture_output=True,
+                          check=False, cwd=tmp_path, env={}, timeout=60, preexec_fn=lambda: os.close(0))
+    assert done.returncode == 2

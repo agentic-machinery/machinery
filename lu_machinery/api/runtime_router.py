@@ -79,8 +79,6 @@ from .state_helpers import cache_get_stored, cache_read_swr, ctx_cache_scope, sw
 router = APIRouter(tags=["runtime"])
 
 
-
-
 _KNOWN_OUTCOMES = ("ok", "error", "timeout", "rate_limited")
 _RUNTIME_ATTRIBUTION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}$")
 _RUNTIME_ATTRIBUTION_SOURCES = frozenset({"explicit", "session_env", "unknown"})
@@ -1286,11 +1284,6 @@ def _number(value: Any) -> int | float | None:
     if isinstance(value, (int, float)):
         return value
     return None
-
-
-def _rounded(value: Any, digits: int = 2) -> float | None:
-    number = _number(value)
-    return round(float(number), digits) if number is not None else None
 
 
 # ---------------------------------------------------------------------
@@ -2907,7 +2900,6 @@ async def runtime_agents(ctx: MonitorContext = Depends(get_ctx)):
     return {"agents": agents, "unreadable": _unreadable_summary(unreadable)}
 
 
-
 @router.get("/acp/conversations")
 @swr_route("runtime-acp-conversations", ACP_CONVERSATIONS_TTL_S, vary=("limit",))
 def runtime_acp_conversations(
@@ -2957,8 +2949,6 @@ async def runtime_acp_conversation_transcript(
     finally:
         _release_acp_transcript_slot()
     return JSONResponse(status_code=status_code, content=payload, headers=no_store)
-
-
 
 
 @router.get("/routing")
@@ -3131,7 +3121,6 @@ def runtime_auth():
         "codex": codex,
         "checked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }
-
 
 
 # These HTTP views deliberately do not publish provider-authored prose. The

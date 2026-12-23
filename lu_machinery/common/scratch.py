@@ -131,11 +131,6 @@ def ensure_scratch_root() -> Path:
     return root
 
 
-def make_scratch_dir(prefix: str) -> Path:
-    """Create one private scratch directory under the fleet scratch root."""
-    return Path(tempfile.mkdtemp(prefix=prefix, dir=ensure_scratch_root()))
-
-
 def _existing_scan_dir(path: Path) -> Path | None:
     """Return ``path`` resolved when it is an existing directory."""
     try:

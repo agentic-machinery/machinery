@@ -78,6 +78,31 @@ def test_missing_shfmt_registration_wrong_repo_or_unexpected_inputs(dispatch_cal
     assert calls == []
 
 
+def test_design_preview_starts_only_on_kubedojo_main_without_inputs(dispatch_calls, capsys):
+    """A preview start must not run another repository's or an unreviewed branch's file, nor carry inputs."""
+    calls, sender = dispatch_calls
+
+    def start(repo, ref, *extra):
+        return pub.main([
+            "workflow-run", "--repo", repo, "--workflow", "design-preview-artifact.yml", "--ref", ref, *extra,
+        ], runner=sender)
+
+    site = "kube-dojo/kube-dojo.github.io"
+    assert start(site, "main") == 0
+    assert calls == [[
+        "gh", "workflow", "run", "design-preview-artifact.yml", "--repo", site, "--ref=main",
+    ]]
+
+    calls.clear()
+    capsys.readouterr()
+    for repo, ref in ((site, "feature/deploys"), ("unit/public", "main")):
+        assert start(repo, ref) == 2
+        assert "runs only on main of the KubeDojo repository" in capsys.readouterr().err
+    assert start(site, "main", "--inputs", '{"force": true}') == 2
+    assert capsys.readouterr().err == "OPSEC: invalid publisher field inputs.\n"
+    assert calls == []
+
+
 def test_repo_fork_scans_source_and_sends_only_the_authenticated_user_request(
     monkeypatch, synthetic_opsec, tmp_path, capsys,
 ):
@@ -108,6 +133,7 @@ def test_repo_fork_scans_source_and_sends_only_the_authenticated_user_request(
     ("unit/public", "security.yaml"),
     ("agentic-machinery/machinery", "publish-machinery-shfmt.yaml"),
     ("agentic-machinery/machinery", "ci-gate.yml"),
+    ("kube-dojo/kube-dojo.github.io", "deploy.yml"),
 ])
 def test_unknown_workflow_cannot_reach_dispatch(dispatch_calls, capsys, repo, workflow):
     """Neither a near match nor an existing unlisted workflow may reach the transport."""
