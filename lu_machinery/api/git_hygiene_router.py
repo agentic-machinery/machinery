@@ -1386,6 +1386,8 @@ def _merge_states(project_root: Path, repositories: list[tuple[str, str, str] | 
     GitHub computes this field for each PR, and a fleet's worth exceeds its limit for one query. It is
     read apart, so that the limit costs merge states and never the public-visibility reading.
     """
+    if timeout <= 0:  # the first read used the time; the client would take 0 as its own default of 30 s
+        return {}
     query = "query { " + " ".join(
         f'r{index}: repository(owner: "{entry[1]}", name: "{entry[2]}") {{ {_OPEN_PULLS} {{ nodes {{ number mergeStateStatus }} }} }}'
         for index, entry in enumerate(repositories) if entry is not None

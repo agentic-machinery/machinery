@@ -1094,6 +1094,15 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
         assert git_hygiene_router.compute_pull_requests(tmp_path)["status"] == "unknown", stray
 
 
+def test_merge_states_are_not_read_after_the_shared_deadline(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: a slow first read gives the second a fresh 30 s, past the collector's bound for both."""
+    calls: list[object] = []
+    monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_a, **kwargs: calls.append(kwargs["timeout"]))
+    for left in (0.0, -0.5):
+        assert git_hygiene_router._merge_states(tmp_path, [("machinery", "new-owner", "machinery")], timeout=left) == {}
+    assert calls == []
+
+
 # Untrusted identifier text. These strings are filename-safe under the old check.
 _DOTTED = "host.fixture.invalid"
 _ADDRESS = "192.0.2.17"
