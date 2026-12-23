@@ -442,7 +442,7 @@ def test_issue_create_does_not_take_an_example_heading_for_the_section(example):
                                   "Its dependencies, e.g. #12, come first.", "Dependencies include the parser and\n#12.",
                                   "It depends on the parser work\r\nfrom #12.", "Depends on the parser. Tracked in #12.",
                                   "Between `<!--` it depends on #12 and `-->` the text shows.", "<!--\nDepends on #12\n-->",
-                                  "```text\nleft open"])
+                                  "Dependencies <!-- keep current -->:\n- #12", "```text\nleft open"])
 @pytest.mark.parametrize("section", ["", "\n## Dependencies\n\n## Notes\n"], ids=["no-section", "empty-section"])
 def test_issue_create_never_writes_none_over_a_dependency_stated_elsewhere(line, section, tmp_path):
     """Defect: the added section says None while the body names an open dependency, and dispatch starts the work early."""

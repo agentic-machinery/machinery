@@ -1529,8 +1529,9 @@ def _with_dependencies(body):
     # ``None.`` is about to be written: the empty section's own heading is the one label that states nothing.
     section = checks._dependencies_section(body)
     outside = body if section is None else body[:section[0]].rstrip().rpartition("\n")[0] + "\n\n" + body[section[1]:]
-    # An HTML comment is searched too: a false alarm is answered with ``None.``, a missed dependency is not seen.
-    if loose := _LOOSE_DEPENDENCY.search(_without_code_fences(outside, keep_unclosed=False)):
+    # Searched with its HTML comments and without them: a false alarm is answered with ``None.``, a miss is not seen.
+    text = _without_code_fences(outside, keep_unclosed=False)
+    if loose := _LOOSE_DEPENDENCY.search(text) or _LOOSE_DEPENDENCY.search(_HTML_COMMENT_RE.sub(" ", text)):
         raise gate.PublishBlocked(
             f"DEPENDENCIES_REFUSED: move {loose[0].strip()[:80]!r} into a `## Dependencies` section, one `#N` or "
             "`owner/repo#N` per line, or write `None.` there if the work can start now. Nothing was created."
