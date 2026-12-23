@@ -59,8 +59,23 @@ When a `finding_class` reaches **`>= 2` distinct PRs**, the CTO does one of:
 | `blocking-async-io` | Blocking I/O or sleep-poll loop inside `async def` (Ruff `ASYNC`) | Wave 1 (`ruff_ratchet.py`) |
 | `test-date-bomb` | Hardcoded absolute ISO/calendar date in sliding-window test params (`#3134`) | Wave 1 (`lint_test_dates.py`) |
 | `broad-pytest-raises` | Bare `pytest.raises(...)` without `match=` or multi-statement block (`PT011`/`PT012`) | Wave 1 (`ruff_ratchet.py`) |
+| `unhashable-membership` | `data.get("k")` tested against a set or dict before its type is checked; a JSON list raises `TypeError` (10 findings in 30 days) | `LU001` (`local_rules.py`, run by `ruff_ratchet.py`) |
 | `bool-is-int-isinstance` | `isinstance(x, int)` without excluding `bool` (8 findings / 7 PRs in 30d audit) | Wave 2 candidate |
 | `env-leak-in-test` | Transitive `os.environ` mutation leaking across tests (11 PRs + `#3134`) | Wave 2 candidate (runtime pytest autouse guard, not AST) |
+
+### Choosing the next rule
+
+Before building a rule, run it on the file versions the reviewers read and count the hits on the lines they named. Compare that with the hits expected by chance, and with the sites that the last 30 days of new code would have added. Results of 2026-12-23, over 1,334 findings:
+
+| Candidate | Real findings it catches | New sites in 30 days | Decision |
+| --- | ---: | ---: | --- |
+| `LU001`, `.get("k")` in a set or dict | 7 | 132 | built |
+| the same for `data["k"]` | 3 | about 110 more | not built: too many reports per finding |
+| JSON depth error (`RecursionError`) not handled beside `ValueError` | 3 | 58 | not built: some callers let it pass on purpose |
+| undecodable text not handled beside `OSError` | 1 | 11 | not built: too rare |
+| `astimezone` overflow not handled beside `ValueError` | 0 of 4 | 9 | not built: in the real cases the conversion was after the `try` or in a helper function |
+
+A rule that Ruff lacks goes into `lu_machinery/lint/local_rules.py`. It then shares the Ruff ratchet's baseline, CI step and commit hook.
 
 ## Non-lintable dispositions
 

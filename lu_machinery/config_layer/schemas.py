@@ -167,6 +167,25 @@ def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
         _require_int(row.get("silence_minutes", 60), file_path, f"{path}.silence_minutes", min_val=1, max_val=1440)
 
 
+def _validate_advisory_watch(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    limits = ("task_hard_timeout_s", "task_ended_after_hours", "command_timeout_s", "github_timeout_s")
+    keys = frozenset({"owner", "scan_every_minutes", "stale_after_minutes", "repos", *limits})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    _require_str(root["owner"], file_path, "owner")
+    for key in limits:
+        _require_int(root[key], file_path, key, min_val=1)
+    every = root["scan_every_minutes"]
+    interval = _require_int(every, file_path, "scan_every_minutes", min_val=1, max_val=60)  # not-a-parameter: #3321 requires an hourly scan
+    _require_int(root["stale_after_minutes"], file_path, "stale_after_minutes", min_val=interval)
+    for name, value in _require_dict(root["repos"], file_path, "repos").items():
+        row = _require_dict(value, file_path, f"repos.{name}")
+        _check_keys(row, file_path, f"repos.{name}", required=frozenset({"milestone"}), allowed=frozenset({"milestone", "parent"}))
+        _require_str(row["milestone"], file_path, f"repos.{name}.milestone")
+        if "parent" in row:
+            _require_int(row["parent"], file_path, f"repos.{name}.parent", min_val=1)
+
+
 def _validate_pool_pace(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
@@ -1817,6 +1836,7 @@ def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
 
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
+    "advisory_watch.yaml": _validate_advisory_watch,
     "agent_budgets.yaml": _validate_agent_budgets,
     "agent_defaults.yaml": _validate_agent_defaults,
     "agent_fallback_substitutions.yaml": _validate_agent_fallback_substitutions,
