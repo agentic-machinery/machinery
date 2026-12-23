@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 from dataclasses import replace
@@ -1578,6 +1579,12 @@ def test_every_failed_check_is_named_in_one_refusal_line(tmp_path, probe):
         assert name in line
 
 
+def finish_settings_alerts() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "settings-alert":
+            thread.join(10)
+
+
 @pytest.mark.parametrize("broken", ["{", '{"admission": {"max_load_per_cpu": "high"}}', '{"admission": {"max_lod": 1}}'])
 def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monkeypatch, broken):
     """Defect class: a typo in the limits file stops every dispatch, or quietly restores the packaged limits."""
@@ -1605,6 +1612,7 @@ def test_malformed_limits_keep_the_last_good_ones_and_alert_once(tmp_path, monke
     config_layer.loader.clear_runtime_cache("admission_limits.json")  # the next decision is another process
     for _ in range(2):
         assert in_force() == (0.5, True, 3.0)
+        finish_settings_alerts()
     assert len(alerts) == 1 and str(tmp_path) not in alerts[0]
 
     path.write_text('{"admission": {"max_load_per_cpu": 0.75}}', encoding="utf-8")
@@ -1625,8 +1633,8 @@ def test_a_rejected_settings_alert_survives_a_kill_a_failure_and_a_race(tmp_path
     """Defect class: an interrupted post silences the alert for good, or a failing one delays every admission."""
     marker, posts, errors = tmp_path / "limits.rejected", [], [KeyboardInterrupt(), RuntimeError("down")]
 
-    def post(body: str, _key: str) -> None:
-        posts.append(body)
+    def post(_body: str, key: str) -> None:
+        posts.append(key)
         if errors:
             raise errors.pop(0)
 
@@ -1643,9 +1651,45 @@ def test_a_rejected_settings_alert_survives_a_kill_a_failure_and_a_race(tmp_path
     monkeypatch.setattr(adm, "DISK_ALERT_RETRY_S", 0.0)
     for _ in range(2):
         adm.alert_rejected_settings(marker, b"bad", "one")
-    assert len(posts) == 3
+    assert len(posts) == 3 and len(set(posts)) == 1  # Fleet Comms drops a repeat of a post that did arrive
     adm.alert_rejected_settings(marker, b"worse", "two")  # another rejected version
-    assert len(posts) == 4
+    assert len(set(posts)) == 2
+
+
+def test_a_settings_alert_never_delays_the_decision(tmp_path, monkeypatch):
+    """Defect class: admission waits for a slow Fleet Comms before it uses the last good settings."""
+    release, done = threading.Event(), threading.Event()
+    monkeypatch.setattr(adm, "post_disk_alert", lambda _body, _key: (release.wait(10), done.set()))
+    adm.report_rejected_settings(tmp_path / "x.last-good.json", b"bad", "one")
+    assert not done.is_set()  # the caller went on while the post was still running
+    release.set()
+    assert done.wait(10)
+
+
+def test_a_slow_reader_does_not_restore_older_limits(tmp_path, monkeypatch):
+    """Defect class: a dispatch that read the limits before an edit stores them over the newer ones."""
+    path = tmp_path / "admission_limits.json"
+    env = {"LU_CONFIG_DIR": str(tmp_path), "LU_STATE_ROOT": os.environ["LU_STATE_ROOT"]}
+    tmp_path.chmod(0o755)
+
+    def write(text: str) -> None:
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o644)
+        config_layer.loader.clear_runtime_cache("admission_limits.json")
+
+    keep = adm.keep_last_good
+
+    def edited_meanwhile(*args) -> None:
+        monkeypatch.setattr(adm, "keep_last_good", keep)
+        write('{"admission": {"max_load_per_cpu": 0.25}}')
+        assert adm.config_defaults(env).max_load_per_cpu == 0.25
+        keep(*args)
+
+    monkeypatch.setattr(adm, "keep_last_good", edited_meanwhile)
+    write('{"admission": {"max_load_per_cpu": 0.75}}')
+    assert adm.config_defaults(env).max_load_per_cpu == 0.75
+    write("{")
+    assert adm.config_defaults(env).max_load_per_cpu == 0.25
 
 
 @pytest.mark.parametrize("mode", ["read-only", "research"])

@@ -41,7 +41,6 @@ Fleet Comms alert per rejected version; with no last good policy it refuses.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import fnmatch
 import functools
 import http.client
@@ -293,27 +292,26 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
         if not user_config.absent(target):
             raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None
         if last_good is not None:  # the operator removed the policy: an older one must not come back
-            with contextlib.suppress(OSError):
-                last_good.unlink(missing_ok=True)
+            settings.keep_last_good(last_good, None, lambda: user_config.absent(target))
         return {}
     except OSError:
         raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None
     try:
         policy = _validate_policy(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         invalid = ModelPausedRefused(f"MODEL_PAUSE_POLICY_INVALID: {_policy_fault(exc)}")
         if last_good is None:
             raise invalid from None
-        settings.alert_rejected_settings(
-            last_good.with_suffix(".rejected"), raw,
+        settings.report_rejected_settings(
+            last_good, raw,
             f"{POLICY_FILE_NAME} was rejected: {_policy_fault(exc)}. The last good policy stays in force; "
             "without one every dispatch refuses. Fix the file.")
         try:
             return _validate_policy(last_good.read_bytes())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             raise invalid from None
     if last_good is not None:
-        settings.keep_last_good(last_good, last_good.with_suffix(".rejected"), raw)
+        settings.keep_last_good(last_good, raw, lambda: target.read_bytes() == raw)
     return policy
 
 
@@ -321,8 +319,8 @@ class _PolicyFault(ValueError):
     """The field that makes the pause policy malformed, without its value."""
 
 
-def _policy_fault(exc: ValueError) -> str:
-    return str(exc) if isinstance(exc, _PolicyFault) else "it is not a JSON document"
+def _policy_fault(exc: Exception) -> str:
+    return str(exc) if isinstance(exc, _PolicyFault) else "it is not a readable JSON document"
 
 
 def _validate_policy(raw: bytes) -> dict[str, Any]:

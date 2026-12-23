@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -133,6 +135,12 @@ def test_reviewer_resolver_excludes_a_paused_candidate(tmp_path, monkeypatch) ->
     assert reason and "MODEL_PAUSED" in reason
 
 
+def finish_settings_alerts() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "settings-alert":
+            thread.join(10)
+
+
 def _entry(pattern: str, **delta: int) -> dict[str, str]:
     return {"pattern": pattern, "until": (datetime.now(UTC) + timedelta(**(delta or {"days": 1}))).isoformat()}
 
@@ -140,7 +148,7 @@ def _entry(pattern: str, **delta: int) -> dict[str, str]:
 @pytest.mark.parametrize("broken", [
     b"{", b"\xff", b"[]", b'{"pause": []}', b'{"pauses": {}}', b'{"pauses": [{"pattern": "claude-*"}]}',
     b'{"prefers": [{"pattern": "claude-*", "until": "2026-10-12"}]}', b'{"pauses": [{"until": "2026-10-12T07:00:00Z"}]}',
-    b'{"headroom": [{"lane": "claude", "pattern": "claude-*"}]}',
+    b'{"headroom": [{"lane": "claude", "pattern": "claude-*"}]}', pytest.param(b"[" * 600 + b"]" * 600, id="too-deep"),
 ])
 def test_malformed_policy_keeps_the_last_good_one_and_alerts_once(tmp_path, monkeypatch, capsys, broken) -> None:
     """Defect class: a typo in the pause file lifts every pause, or an entry without an expiry is silently skipped."""
@@ -154,6 +162,7 @@ def test_malformed_policy_keeps_the_last_good_one_and_alerts_once(tmp_path, monk
     with pytest.raises(mp.ModelPausedRefused, match="MODEL_PAUSE_POLICY_INVALID"):  # nothing good to fall back on
         mp.load_policy()
     assert mp.main([]) == 2
+    finish_settings_alerts()
 
     good = {"pauses": [_entry("claude-opus-*"), _entry("gpt-*", days=-1)]}
     path.write_text(json.dumps(good))
@@ -163,6 +172,7 @@ def test_malformed_policy_keeps_the_last_good_one_and_alerts_once(tmp_path, monk
     for _ in range(2):
         with pytest.raises(mp.ModelPausedRefused, match="MODEL_PAUSED"):
             mp.refuse_paused_models(["claude-opus-5-5"], used_pct=lambda _lane: 0.0)
+        finish_settings_alerts()
     assert len(alerts) == 1 and str(tmp_path) not in alerts[0] and "claude" not in alerts[0]
     capsys.readouterr()
     assert mp.main([]) == 0
@@ -173,6 +183,26 @@ def test_malformed_policy_keeps_the_last_good_one_and_alerts_once(tmp_path, monk
     path.write_bytes(broken)
     with pytest.raises(mp.ModelPausedRefused, match="MODEL_PAUSE_POLICY_INVALID"):
         mp.load_policy()
+
+
+def test_a_slow_reader_does_not_restore_an_older_policy(tmp_path, monkeypatch) -> None:
+    """Defect class: a dispatch that read the policy before a pause was added stores it over the newer one."""
+    path = tmp_path / "pause.json"
+    monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(path))
+    validate, paused = mp._validate_policy, {"pauses": [_entry("claude-opus-*")]}
+
+    def edited_meanwhile(raw: bytes) -> dict:
+        monkeypatch.setattr(mp, "_validate_policy", validate)
+        path.write_text(json.dumps(paused))
+        assert mp.load_policy() == paused
+        return validate(raw)
+
+    path.write_text('{"pauses": []}')
+    monkeypatch.setattr(mp, "_validate_policy", edited_meanwhile)
+    assert mp.load_policy() == {"pauses": []}
+    path.write_text("{")
+    assert mp.load_policy() == paused
+    finish_settings_alerts()
 
 
 def test_a_preference_reorders_equal_candidates_and_admits_none(tmp_path, monkeypatch) -> None:
@@ -196,6 +226,25 @@ def test_a_preference_reorders_equal_candidates_and_admits_none(tmp_path, monkey
     assert resolve(_entry("gemini-4-neon*")) == ("gemini-4-neon-high", True, admitted)
     assert resolve(_entry("gemini-4-neon*", days=-1)) == (usual, False, admitted)
     assert resolve(_entry("claude-*")) == (usual, False, admitted)  # the author's own family stays excluded
+
+    evaluate = rr._evaluate_candidate
+
+    def expires_meanwhile(*args, **kwargs):
+        path.write_text(json.dumps({"prefers": [_entry("gemini-4-neon*", days=-1)]}))
+        return evaluate(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rr, "_evaluate_candidate", expires_meanwhile)
+        assert resolve(_entry("gemini-4-neon*")) == (usual, False, admitted)
+
+    path.write_text(json.dumps({"prefers": [_entry("gemini-4-neon*")]}))  # a plan of two reviewers names it too
+    families = ("anthropic", "openai", "google")
+    pair = rr.resolve_reviewer(
+        replace(inputs, author_families=frozenset(families), review_profile="infra",
+                author_commits=tuple((str(index) * 40, family) for index, family in enumerate(families, 1))),
+        recent_review_counts={"gemini-4-neon": 5})
+    assert "gemini-4-neon-high" in {seat.name for seat in pair.quorum}
+    assert "MODEL_PREFERRED: gemini-4-neon-high" in (pair.substitution_note or "")
 
 
 def test_invalid_policy_shapes_are_inert() -> None:
