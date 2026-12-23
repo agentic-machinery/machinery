@@ -1436,6 +1436,8 @@ def test_read_only_question_spends_final_or_receives_another_tasks_reply(broker,
     assert main(final) == 0 and main(final) == 3
     assert [step[-1] for step in broker.steps] == [
         "dispatch-question:wb-test:run", "--worker-id=wb-test", "--fence-token=7", "dispatch-final:wb-test:run"]
+    # Defect class: a blocked worker's question waits behind reports, or its final result jumps the order.
+    assert ["question" in step for step in broker.steps] == [True, False, False, False]
 
 
 def _refused(call) -> str:

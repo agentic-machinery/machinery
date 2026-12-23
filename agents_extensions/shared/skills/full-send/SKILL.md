@@ -133,12 +133,13 @@ If it refuses, send the exact paths, task ID, run nonce, reason and approval ref
 ```bash
 printf '%s\n' "question: <one decision, the options, your recommendation>; reply to: $LEARN_UKRAINIAN_DISPATCH_TASK_ID" |
   "$PY" -I -m lu_machinery.fleet_comms channel publish cto - \
-    --sender "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --source cto --recipient claude-cto \
+    --sender "$LEARN_UKRAINIAN_DISPATCH_TASK_ID" --source cto --recipient claude-cto --kind question \
     --idempotency-key "ask-$LEARN_UKRAINIAN_DISPATCH_TASK_ID-<n>"
 ```
 
-Go on with independent work, then wait up to 30 minutes, one call a minute (`sleep 60`, then receive). The
-recipient is your bare task ID:
+`--kind question` puts it before all other mail of the CTO; never set it on a report. Go on with independent
+work, then wait up to 30 minutes, one call a minute (`sleep 60`, then receive). The recipient is your bare
+task ID:
 
 ```bash
 "$PY" -I -m lu_machinery.fleet_comms deliveries receive \

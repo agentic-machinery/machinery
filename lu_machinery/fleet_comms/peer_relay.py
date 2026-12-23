@@ -9,8 +9,8 @@ client's text in ``SSH_ORIGINAL_COMMAND`` (sshd(8), "AUTHORIZED_KEYS FILE FORMAT
 That text is one bounded JSON request with a ``verb`` and a ``task``:
 
 - ``publish``: ``channel``, ``recipients``, ``idempotency_key``, and optionally ``source``, ``kind``
-  (``message`` only), ``conversation_id``, ``in_reply_to``, ``correlation_id``; the body comes on stdin. Each
-  recipient is ``claude-cto`` or the task's own dispatcher;
+  (``message`` or ``question``; ``status`` from a coordinator turn), ``conversation_id``, ``in_reply_to``,
+  ``correlation_id``; the body comes on stdin. Each recipient is ``claude-cto`` or the task's own dispatcher;
 - ``receive``: nothing more;
 - ``ack``: ``delivery_id`` and ``fence_token``, for a delivery addressed to the task;
 - ``scope``: nothing more; the reply is the task's owned paths, grants, pinned worktree commits and its own
@@ -213,7 +213,7 @@ def parse_request(raw: str | None) -> dict[str, Any]:
             _token(value)
         # Supervisory kinds stay with supervisors; status requires the coordinator's run nonce.
         kind = request.get("kind", "message")
-        if kind not in ("message", "status"):
+        if kind not in ("message", "question", "status"):
             raise Refused("relay_request_invalid")
         if kind == "status":
             _token(request.get("nonce"), _NONCE)
