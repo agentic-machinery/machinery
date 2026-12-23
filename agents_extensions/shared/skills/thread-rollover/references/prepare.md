@@ -2,10 +2,7 @@
 
 The CTO uses the [service handoff procedure](../../cto/references/handoff.md) instead.
 
-Prepare only from the active task; this reserves every packet path and keeps
-cleanup false. New callers supply the one stream epic, scoped issue when
-applicable, semantic title, family, role, terminal goal, and actual harness.
-Legacy epic/goal/phase flags remain migration inputs, not the canonical title.
+Prepare only from the active task. This reserves every packet path and keeps cleanup false. Legacy epic, goal and phase flags are migration inputs only.
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.thread_handoff prepare \
@@ -19,81 +16,48 @@ Legacy epic/goal/phase flags remain migration inputs, not the canonical title.
   --terminal-goal <merge|deploy|certify>
 ```
 
-`prepare` returns the complete identity envelope, title transition, identity
-receipt path, and the next exact adapter action. Issue-backed visible titles are
-`#<issue> — <semantic title>`; otherwise they are
-`<task family> — <semantic title>`. UUIDs, lineage, rollover, and generation
-remain metadata. Blank, generic, or identifier-only titles fail before prepare.
-Legacy packets without identity receive a deterministic semantic fallback with
-migration provenance and `terminal_goal: unknown`; explicit callers cannot use
-that legacy-only value. The visible title never exposes raw runtime IDs.
+It returns the identity envelope, the title transition, the receipt path and the next adapter action. The visible title is `#<issue> — <semantic title>`, or
+`<task family> — <semantic title>` without an issue, and never shows runtime IDs. A blank, generic or identifier-only title fails. Only a legacy packet without
+identity gets the fallback title and `terminal_goal: unknown`; you cannot pass that value.
 
-In an app-capable task:
+In an app-capable task, set `ROLLOVER=(--agent codex --lineage-id <lineage-id> --rollover-id <rollover-id>)` and go in order:
 
-1. Ask the receipt whether native creation is authorized:
+1. Ask whether native creation is authorized:
 
    ```bash
-   .venv/bin/python -m lu_machinery.orchestration.thread_handoff native-action \
-     --agent codex --lineage-id <lineage-id> --rollover-id <rollover-id> \
-     --action create
+   .venv/bin/python -m lu_machinery.orchestration.thread_handoff native-action "${ROLLOVER[@]}" --action create
    ```
 
-2. Only when it returns `needs_native_action: true`, call native
-   `create_thread` once with the returned bootstrap prompt and the local project
-   environment. A queued `clientThreadId` is not an exact task identity; wait
-   for a real `threadId` or record a failure and stop. Immediately persist the
-   successful result before binding, so a crash cannot authorize a duplicate:
+2. Only on `needs_native_action: true`, call native `create_thread` once with the returned bootstrap prompt and the local project environment. A queued
+   `clientThreadId` is not a task identity: wait for a real `threadId`, or record a failure and stop. Record the success before you bind, so a crash cannot
+   authorize a duplicate:
 
    ```bash
-   .venv/bin/python -m lu_machinery.orchestration.thread_handoff record-native-result \
-     --agent codex --lineage-id <lineage-id> --rollover-id <rollover-id> \
-     --action create --succeeded \
-     --evidence "create_thread returned threadId <exact-thread-id>"
+   .venv/bin/python -m lu_machinery.orchestration.thread_handoff record-native-result "${ROLLOVER[@]}" \
+     --action create --succeeded --evidence "create_thread returned threadId <exact-thread-id>"
    ```
 
-3. Bind that exact replacement to the exact predecessor and persist both typed
-   relations:
+3. Bind the replacement to the predecessor:
 
    ```bash
-   .venv/bin/python -m lu_machinery.orchestration.thread_handoff register-created \
-     --agent codex --lineage-id <lineage-id> --rollover-id <rollover-id> \
-     --replacement-thread-id <exact-thread-id> \
-     --evidence "native create_thread result <exact-thread-id>"
+   .venv/bin/python -m lu_machinery.orchestration.thread_handoff register-created "${ROLLOVER[@]}" \
+     --replacement-thread-id <exact-thread-id> --evidence "native create_thread result <exact-thread-id>"
    ```
 
-4. Ask the receipt for the exact title mutation:
+4. Ask for the title change with `native-action "${ROLLOVER[@]}" --action title`. Only on `needs_native_action: true`, call native `set_thread_title` with its
+   exact `arguments`, record the result, then read it back:
 
    ```bash
-   .venv/bin/python -m lu_machinery.orchestration.thread_handoff native-action \
-     --agent codex --lineage-id <lineage-id> --rollover-id <rollover-id> \
-     --action title
-   ```
-
-   Only when it returns `needs_native_action: true`, call native
-   `set_thread_title` with its exact `arguments`. Persist the native result
-   before read-back, then reconcile it:
-
-   ```bash
-   .venv/bin/python -m lu_machinery.orchestration.thread_handoff record-native-result \
-     --agent codex --lineage-id <lineage-id> --rollover-id <rollover-id> \
+   .venv/bin/python -m lu_machinery.orchestration.thread_handoff record-native-result "${ROLLOVER[@]}" \
      --action title --succeeded --evidence "set_thread_title acknowledged"
-   .venv/bin/python -m lu_machinery.orchestration.thread_handoff reconcile-native \
-     --agent codex --lineage-id <lineage-id> --rollover-id <rollover-id> \
-     --action title
+   .venv/bin/python -m lu_machinery.orchestration.thread_handoff reconcile-native "${ROLLOVER[@]}" --action title
    ```
 
-If a supported native adapter is absent or fails, use
-`record-native-result --failed --error "..."` for the attempted action and
-stop. On retry, run
-`native-action` first. It reconciles exact native state before authorizing a
-mutation and will not repeat an acknowledged action while read-back is pending.
-Readback compares raw strings without whitespace normalization. An
-acknowledgement without exact task-ID and title readback never unlocks resume or
-confirmation, and a late failed retry cannot regress a durable success.
+If a supported adapter is absent or fails, run `record-native-result --failed --error "..."` for that action and stop. On retry, run `native-action` first: it
+reconciles the native state and never repeats an acknowledged action whose readback is pending. Readback compares raw strings. An acknowledgement without exact
+task-ID and title readback never unlocks resume or confirmation, and a late failed retry cannot undo a recorded success.
 
-For a harness that declares no native title mutation/readback support, create
-or bind its exact replacement through that harness, then record the honest
-fallback before resume:
+**A harness without native title support** creates or binds its exact replacement itself, then records the fallback before resume:
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.thread_handoff bind-replacement \
@@ -102,24 +66,15 @@ fallback before resume:
   --evidence "<exact dispatch/harness binding receipt>"
 ```
 
-The receipt must say mutation support is false and `attempted: false`. Carry
-the exact visible title in the dispatch record, brief, ledger, inbox, monitor
-API, and final receipt. Do not call `register-created`, `native-action --action
-title`, or `reconcile-native`, and do not fabricate success for a missing
-adapter.
+The receipt must say that mutation support is false and `attempted: false`. Carry the visible title in the dispatch record, brief, ledger, inbox, Monitor API and
+final receipt. Do not call `register-created`, `native-action --action title` or `reconcile-native`, and never record a success for a missing adapter.
 
-Each prepared packet has its own deterministic native operation ID, even when
-an explicit `prepare --force-new-replacement` stays in the same generation.
-Forced preparation may supersede only an untouched predecessor intent: no
-binding, create authorization, acknowledgement, actual action, or failure may
-exist. The old immutable plan remains in place; an exact supersession document,
-blocked receipt, and successor reference make retries fail closed. Never edit,
-delete, or reuse an immutable receipt to resolve a collision.
+**Forced preparation** (`prepare --force-new-replacement`) may supersede only an untouched intent: no binding, create
+authorization, acknowledgement, action or failure. Never edit, delete or reuse an immutable receipt
+to resolve a collision.
 
-For a legacy lease whose current packet references a pristine immutable plan
-for a different rollover ID, do not create or fork a task. Repair the exact
-receipt collision with app/operator evidence that `create_thread` was never
-called:
+**A legacy lease whose packet references a pristine plan for another rollover ID** needs a repair, not a new or forked task. With app or operator evidence that
+`create_thread` was never called:
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.thread_handoff repair-native-intent \
@@ -127,8 +82,4 @@ called:
   --evidence "App stopped before create_thread; exact receipt and binding are pristine."
 ```
 
-The command persists the packet-specific transition first, marks only the exact
-legacy intent `superseded_before_native_create`, and updates the lease last. It
-is idempotent for the same exact successor and refuses ambiguous, partial, or
-already-authorized native state. After success, begin again at `native-action
---action create`; the repair command itself performs no native mutation.
+It is idempotent for the same successor, refuses ambiguous, partial or already authorized state, and changes nothing natively. After success, start again at step 1.

@@ -27,6 +27,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -68,8 +69,6 @@ def default_config_path(*, env: Mapping[str, str] | None = None) -> Path:
 
 
 _VALID_VISIBILITIES = frozenset({"public", "private"})
-# A row carrying the Learn Ukrainian slug must declare both product files: it never gets consumer defaults.
-_LEARN_UKRAINIAN_SLUG = "learn-ukrainian/learn-ukrainian.github.io"
 _PRODUCT_FILE_CANONICAL: dict[str, str] = {
     "sources_server": SERVER_RELATIVE_PATH.as_posix(),
     "admission_policy": POLICY_REL,
@@ -98,6 +97,7 @@ class FleetRepo:
     external: bool = False
     review_risk: str | None = None
     verdict_recorder: bool = False
+    trackers: Mapping[str, int] = dataclass_field(default_factory=dict, hash=False)
 
     @property
     def owner(self) -> str:
@@ -121,6 +121,12 @@ class FleetRepo:
     def transfer_slugs(self) -> tuple[str, ...]:
         """Slugs in chronological order, with the original spelling first."""
         return self.slugs[::-1] if self.transfer_complete else self.slugs
+
+    def tracker(self, name: str) -> int:
+        """The issue number of the tracker *name*; a row that does not declare it is an error."""
+        if name not in self.trackers:
+            raise FleetRepoError(f"fleet_repos.yaml: repos.{self.key}.trackers.{name} is missing")
+        return self.trackers[name]
 
     @property
     def authorized_visibility(self) -> str | None:
@@ -231,6 +237,16 @@ def _valid_repo_relative_path(value: object) -> bool:
     return all(part not in {"", ".", ".."} for part in parts)
 
 
+def validated_trackers(key: object, value: object) -> dict[str, int]:
+    """The row's ``trackers``: a mapping of a non-empty name to a positive issue number."""
+    if not isinstance(value, dict) or any(
+        not isinstance(name, str) or not name.strip() or type(number) is not int or number <= 0
+        for name, number in value.items()
+    ):
+        raise FleetRepoError(f"fleet_repos[{key!r}].trackers must map names to positive issue numbers")
+    return dict(value)
+
+
 def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
     cfg_path = _resolved_registry_path(path)
     try:
@@ -280,7 +296,8 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
                 )
         if type(transfer_complete) is not bool or (transfer_complete and alternate_github is None):
             raise FleetRepoError(f"fleet_repos[{key!r}].transfer_complete must be a boolean and requires an alternate slug when true")
-        if _LEARN_UKRAINIAN_SLUG in {github.lower(), str(alternate_github).lower()}:
+        # A row carrying the Learn Ukrainian slug declares both product files: it never gets consumer defaults.
+        if learn_ukrainian_slug().lower() in {github.lower(), str(alternate_github).lower()}:
             for field in _PRODUCT_FILE_CANONICAL:
                 if field not in product_files:
                     raise FleetRepoError(f"fleet_repos[{key!r}].{field} is required for Learn Ukrainian")
@@ -301,6 +318,7 @@ def load_fleet_repos(path: Path | None = None) -> dict[str, FleetRepo]:
             alternate_github=alternate_github,
             credits_map=credits_map,
             transfer_complete=transfer_complete,
+            trackers=validated_trackers(key, body.get("trackers", {})),
             **product_files,
         )
     if defaults != 1:
@@ -716,6 +734,29 @@ def _bundled_catalog() -> dict[str, FleetRepo]:
     return _repository_catalog(_resolved_registry_path(None))
 
 
+def registered_repo(key: str | None = None, *, repos: Mapping[str, FleetRepo] | None = None) -> FleetRepo:
+    """Row *key* of the active registry, or its default row. A missing row is an error, never a built-in slug."""
+    catalog = repos if repos is not None else _bundled_catalog()
+    if key is None:
+        key = default_repo_key(catalog)
+    if key not in catalog:
+        raise FleetRepoError(f"fleet_repos.yaml: repos.{key} is missing")
+    return catalog[key]
+
+
+def learn_ukrainian_slug() -> str:
+    """The Learn Ukrainian slug, from the installed registry only.
+
+    Privacy, deletion and review rules recognise the product by it, so neither a consumer profile nor the
+    environment may repoint it. Code that just needs the plane's own repository uses :func:`registered_repo`.
+    """
+    try:
+        slug = repository_registry(_PACKAGED_CONFIG_PATH)["public"]["github"]
+    except (KeyError, ValueError, OSError) as exc:
+        raise FleetRepoError(f"{_PACKAGED_CONFIG_PATH}: repos.public.github is unavailable ({type(exc).__name__})") from exc
+    return str(slug)
+
+
 def clear_repository_cache() -> None:
     """Reload registry edits on the next canonical repository lookup."""
     repository_registry.cache_clear()
@@ -1093,7 +1134,7 @@ def fleet_repo_for_checkout(root: Path, *, repos: Mapping[str, FleetRepo] | None
             for suffix in ("", ".git")
         )
     ]
-    if len(matches) != 1 or _LEARN_UKRAINIAN_SLUG in {slug.lower() for slug in matches[0].slugs}:
+    if len(matches) != 1 or learn_ukrainian_slug().lower() in {slug.lower() for slug in matches[0].slugs}:
         return None
     return matches[0]
 
@@ -1145,10 +1186,12 @@ __all__ = [
     "default_config_path",
     "default_repo_key",
     "fleet_repo_for_checkout",
+    "learn_ukrainian_slug",
     "load_fleet_repo_selector",
     "load_fleet_repos",
     "main",
     "pull_request_repository",
+    "registered_repo",
     "repository_identity",
     "repository_slugs",
     "require_active_slug",
@@ -1158,5 +1201,6 @@ __all__ = [
     "resolve_payload_fleet_repo",
     "same_repository",
     "selector_receipt",
+    "validated_trackers",
     "verify_repository_identity",
 ]

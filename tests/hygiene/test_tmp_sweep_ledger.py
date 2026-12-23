@@ -394,6 +394,42 @@ def test_purge_keeps_a_thinned_entry_that_was_also_written(box, change):
     assert held.location.is_dir()
 
 
+@pytest.mark.parametrize("change", ["linked", "unlinked", "chmod", "xattr", "unhashed", "rewritten"])
+def test_purge_ignores_link_counts_but_no_other_file_change(box, change):
+    """Defect class (#3169): uv linking a cached file elsewhere read as a write, so the scratch stayed forever."""
+    entry = box.tree("task-linked")
+    info = entry.lstat()
+    (box.tasks / "task-linked.json").write_text(json.dumps({
+        "task_id": "task-linked", "status": "done", "finished_at": "2020-01-01T00:00:00Z",
+        "task_scratch": {"path": str(entry), "dev": info.st_dev, "ino": info.st_ino},
+    }))
+    cached = box.tmp / "cached"
+    os.link(entry / "deep" / "payload", cached)
+    content = cached.read_bytes()
+    box.run(apply=True, digest_limit=4096 if change == "unhashed" else ledger_mod.DEFAULT_DIGEST_LIMIT)
+    _confirm_now(box)
+    held = only(box.entries())
+    payload = held.location / "deep" / "payload"
+    if change == "unlinked":
+        cached.unlink()
+    elif change == "chmod":
+        payload.chmod(0o711)
+    elif change == "xattr":
+        os.setxattr(payload, "user.note", b"mine")  # no manifest records it
+    elif change == "rewritten":
+        payload.write_bytes(content[::-1])
+        os.utime(payload, (OLD, OLD))
+    else:
+        os.link(cached, box.tmp / "another-environment")
+    assert payload.stat().st_ctime > held.confirmed_at
+    box.at(8)
+    purged = change in {"linked", "unlinked"}
+    assert box.run(apply=True)["purged_entries"] == int(purged)
+    assert held.location.exists() is not purged
+    if change == "linked":
+        assert cached.read_bytes() == content
+
+
 def test_purge_keeps_an_entry_held_again(box, monkeypatch, tmp_path):
     box.tree()
     box.run(apply=True)

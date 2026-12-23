@@ -263,7 +263,8 @@ Check public text for private details first.
 
 ```bash
 /absolute/bound/python -m lu_machinery.publish issue-create --repo '<owner/repo>' \
-  --parent '<epic-number>' --title '<public title>' --body-file '<absolute private scratch path>/issue.md'
+  --parent '<epic-number>' --milestone '<milestone>' --title '<public title>' \
+  --body-file '<absolute private scratch path>/issue.md'
 ```
 
 `$LU_INBOX_WORKER` is the sender, never a recipient. Address a registered slot or a live worker's bare task ID. For

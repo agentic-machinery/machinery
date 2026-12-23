@@ -78,6 +78,7 @@ from lu_machinery.orchestration import integration_sweep
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepo,
     FleetRepoError,
+    learn_ukrainian_slug,
     load_fleet_repos,
     repository_identity,
     repository_review_risk,
@@ -216,7 +217,6 @@ DEFAULT_REVIEW_ROUNDS = 3
 MAX_DECLARED_REVIEW_ROUNDS = 5
 # Version 1 readers reject new YAML keys and scalar caps above five. Keep this
 # profile override separate from the repository-wide settings they consume.
-LEARN_UKRAINIAN = "learn-ukrainian/learn-ukrainian.github.io"
 CONTENT_REVIEW_ROUNDS = 6
 # A target repository whose own review policy sets another automatic budget declares it here (#12584).
 REVIEW_BUDGET_POLICY = machinery_path("config/review_budget_policy.yaml")
@@ -3059,7 +3059,7 @@ def repository_review_rounds(repository: str, policy: Path | None = None) -> int
 def _pr_review_rounds(repository: str, sha: str, facts: BranchReviewFacts, profile: object) -> int:
     """Only an explicit Ukrainian review of proven product content gets the higher cap."""
     standard = repository_review_rounds(repository)
-    if (repository != LEARN_UKRAINIAN or not isinstance(profile, str) or profile.strip().casefold() != "ukrainian"
+    if (repository != learn_ukrainian_slug() or not isinstance(profile, str) or profile.strip().casefold() != "ukrainian"
             or facts.repository != repository or facts.head_sha != sha or not facts.changed_paths
             or _requires_code_profile(facts)
             or integration_sweep._repository_ukrainian_quorum_applies(repository) is not True):
@@ -5577,7 +5577,7 @@ def record(
             task_root=task_root,
             review_root=review_root,
             pr_view=pr,
-            report_usage=repository == LEARN_UKRAINIAN,
+            report_usage=repository == learn_ukrainian_slug(),
             recording_run=(task_id, task["run_nonce"]) if isinstance(task.get("run_nonce"), str) else None,
             recording_seat=(family, "ukrainian" if ukrainian else "code"),
         )
@@ -5953,7 +5953,7 @@ def dispatch_budget_check(
     # Product reviews share a single PR ledger across profiles. Published
     # verdicts can outlive local dispatch records, so consult both even on
     # the first local dispatch and on an already reserved head.
-    product = repository.lower() == LEARN_UKRAINIAN
+    product = repository.lower() == learn_ukrainian_slug().lower()
     if product:
         if number is None and branch is not None:
             number = _open_pr_number(repository, branch)
@@ -6018,7 +6018,7 @@ def budget_check_main(argv: list[str], *, head: str | None = None) -> int:
         "Run it before dispatching a reviewer; it reads only and writes no receipt.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"{RECORDER_EXAMPLES}  {RECORDER_COMMAND} budget-check "
-        "--repository learn-ukrainian/learn-ukrainian.github.io --pr 42\n"
+        "--repository owner/name --pr 42\n"
         "Outputs: JSON on stdout: admitted, the budget, unrecorded_rounds (counted heads without a published verdict)\n"
         "  and any review extension, exemption, or repair-round receipt.\n"
         "Exit codes: 0: admitted; 1: refused (the reason names what to escalate); 2: primary bootstrap refused.\n"

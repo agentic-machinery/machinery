@@ -36,11 +36,10 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery.ci._location import module_name
 from lu_machinery.common import github_client, json_depth
-from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
+from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int, registered_repo
 
 DEFAULT_WORKFLOW = "CI"
 DEFAULT_WORKFLOW_FILE = "ci.yml"
-DEFAULT_REPO = "learn-ukrainian/learn-ukrainian.github.io"
 DEFAULT_SUBPROCESS_TIMEOUT = 60
 DEFAULT_MAX_WORKERS = 8
 MAX_PAGINATION_PAGES = 10
@@ -356,7 +355,7 @@ def resolve_repository(repo_arg: str | None = None) -> str:
     except Exception:
         pass
 
-    return DEFAULT_REPO
+    return registered_repo().github
 
 
 def load_runs_and_jobs_from_fixture(
@@ -527,7 +526,7 @@ def analyze_timings(
     jobs_fetcher: Any,
     *,
     workflow_name: str = DEFAULT_WORKFLOW,
-    repo_name: str = DEFAULT_REPO,
+    repo_name: str,
     since_str: str = "",
     event_filter: str = "all",
     branch_filter: str | None = None,

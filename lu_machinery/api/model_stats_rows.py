@@ -3399,9 +3399,9 @@ def _parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  .venv/bin/python -m lu_machinery.api.model_stats_rows import-ruff-attempts \\\n"
-            "      --repository agentic-machinery/machinery --pilot-window-start 2026-11-29T00:00:00Z\n"
+            "      --repository owner/name --pilot-window-start 2026-11-29T00:00:00Z\n"
             "  .venv/bin/python -m lu_machinery.api.model_stats_rows import-ruff-attempts \\\n"
-            "      --repository agentic-machinery/machinery\n\n"
+            "      --repository owner/name\n\n"
             "Outputs: appends new receipt lines to <batch-state-dir>/model-stats/ruff-attempts.jsonl, rewrites\n"
             "<batch-state-dir>/model-stats/ruff-collector.json (frozen pilot_window_start, watermark, runs being\n"
             "revisited, incomplete intervals), both under rows.lock, and prints one JSON object of counts.\n\n"
@@ -3416,7 +3416,7 @@ def _parser() -> argparse.ArgumentParser:
                            "parent). Example: --batch-state-dir batch_state")
     ruff.add_argument("--repository", required=True,
                       help="The GitHub owner/name whose pull requests are measured. "
-                           "Example: --repository agentic-machinery/machinery")
+                           "Example: --repository owner/name")
     ruff.add_argument("--pilot-window-start", type=_aware_time, default=None,
                       help="ISO 8601 start of the pilot window; required on the first collection, frozen after it "
                            "(default: the stored value). Example: --pilot-window-start 2026-11-29T00:00:00Z")

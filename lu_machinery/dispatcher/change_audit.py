@@ -157,7 +157,9 @@ def settle(record: dict, tree: Path, *, placed: bool, drafts: list[str] | None =
                 gaps.add("invalid_fingerprint")
         audit["fingerprints"] = fingerprints
         audit["actual"]["outside"] = sorted(outside)
-        audit["actual"]["protected"] = sorted(k for k, (a, b) in fingerprints.items() if a and b and a != b)
+        forwarded = _paths(observed, "fast_forwarded", gaps, outside=True)
+        audit["actual"]["protected"] = sorted(k for k, (a, b) in fingerprints.items()
+                                              if a and b and a != b and k not in forwarded)
         audit["gaps"] = sorted(gaps)
         _compare(record, audit, files)
     except Exception:

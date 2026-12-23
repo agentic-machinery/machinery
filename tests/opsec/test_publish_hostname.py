@@ -736,11 +736,11 @@ def test_issue_create_epic_admits_only_an_explicit_cto_root(monkeypatch, capsys)
         ("other.example/unit/private", title, [], "REPO_REFUSED"),
         ("outside/unknown", title, ["--epic"], "REPO_REFUSED"),
     ):
-        args = ["issue-create", "--repo", repo, "--title", issue_title, "--body", body, *flags]
+        args = ["issue-create", "--repo", repo, "--milestone", "v1", "--title", issue_title, "--body", body, *flags]
         assert pub.main(args, runner=send) == 2
         assert diagnostic in capsys.readouterr().err
 
-    args = ["issue-create", "--repo", "unit/public", "--title", title, "--body", body, "--epic"]
+    args = ["issue-create", "--repo", "unit/public", "--milestone", "v1", "--title", title, "--body", body, "--epic"]
     with monkeypatch.context() as worker:
         worker.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "test-worker")
         assert pub.main(args, runner=send) == 2
@@ -785,6 +785,7 @@ def test_issue_create_links_sibling_to_default_registry_epic(tmp_path, monkeypat
                 "state": "open",
                 "node_id": f"NODE_{issue_repo.replace('/', '_')}",
                 "html_url": f"https://github.com/{issue_repo}/issues/42",
+                "sub_issues_summary": {"total": 0},
             }
             return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
         if argv[1:3] == ["issue", "create"]:
@@ -799,7 +800,7 @@ def test_issue_create_links_sibling_to_default_registry_epic(tmp_path, monkeypat
 
     for repo in ("unit/sibling", "unit/bootstrap"):
         calls.clear()
-        args = ["issue-create", "--repo", repo, "--title", "Task", "--body", "Body"]
+        args = ["issue-create", "--repo", repo, "--milestone", "v1", "--title", "Task", "--body", "Body"]
         for refused in ("43", "99"):
             assert pub.main([*args, "--parent", refused], runner=send) == 2
             assert "PARENT_REFUSED" in (diagnostic := capsys.readouterr().err)
@@ -818,7 +819,7 @@ def test_issue_create_links_sibling_to_default_registry_epic(tmp_path, monkeypat
     for ineligible in ("other/sibling", "unit/private"):
         calls.clear()
         assert pub.main(
-            ["issue-create", "--repo", ineligible, "--title", "Task", "--body", "Body", "--parent", "42"],
+            ["issue-create", "--repo", ineligible, "--milestone", "v1", "--title", "Task", "--body", "Body", "--parent", "42"],
             runner=send,
         ) == 2
         assert "PARENT_REFUSED" in capsys.readouterr().err
@@ -899,7 +900,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
             return subprocess.CompletedProcess(argv, 0, f"https://github.com/{active_slug}/issues/1216\n", "")
 
         assert pub.main(
-            ["issue-create", "--repo", active_slug, "--title", "Task", "--body", "Body"],
+            ["issue-create", "--repo", active_slug, "--milestone", "v1", "--title", "Task", "--body", "Body"],
             runner=send_bootstrap,
         ) == 0
         assert capsys.readouterr().err.splitlines() == [
@@ -914,6 +915,8 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                     "issue-create",
                     "--repo",
                     active_slug,
+                    "--milestone",
+                    "v1",
                     "--title",
                     "[EPIC][epics] Machinery root",
                     "--body",
@@ -934,6 +937,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                 "--title=[EPIC][epics] Machinery root",
                 "--body-file",
                 writes[0][writes[0].index("--body-file") + 1],
+                "--milestone=v1",
             ]
         ]
 
@@ -945,6 +949,8 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                     "issue-create",
                     "--repo",
                     inactive_slug,
+                    "--milestone",
+                    "v1",
                     "--title",
                     "[EPIC][epics] Machinery root",
                     "--body",
@@ -993,6 +999,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                                 "number": 10,
                                 "state": "open",
                                 "node_id": "M_ROOT_10",
+                                "sub_issues_summary": {"total": 0},
                                 "repository_url": f"https://api.github.com/repos/{active_slug}",
                             }
                         ),
@@ -1021,6 +1028,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                                 "number": 10,
                                 "state": "open",
                                 "node_id": "P_ROOT_10",
+                                "sub_issues_summary": {"total": 0},
                                 "repository_url": f"https://api.github.com/repos/{public_slug}",
                             }
                         ),
@@ -1039,7 +1047,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
         # Public-only root #99 is refused in machinery; machinery-only root #20 is refused in public.
         assert (
             pub.main(
-                ["issue-create", "--repo", active_slug, "--parent", "99", "--title", "Task", "--body", "Body"],
+                ["issue-create", "--repo", active_slug, "--milestone", "v1", "--parent", "99", "--title", "Task", "--body", "Body"],
                 runner=transport,
             )
             == 2
@@ -1057,6 +1065,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                         "number": 10,
                         "state": "open",
                         "node_id": "M_ROOT_10_ALT",
+                        "sub_issues_summary": {"total": 0},
                         "repository_url": f"https://api.github.com/repos/{inactive_slug}",
                         "html_url": f"https://github.com/{inactive_slug}/issues/10",
                     }
@@ -1079,6 +1088,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                         "number": 10,
                         "state": "open",
                         "node_id": "P_ROOT_10",
+                        "sub_issues_summary": {"total": 0},
                         "repository_url": f"https://api.github.com/repos/{public_slug}",
                         "html_url": f"https://github.com/{public_slug}/issues/10",
                     }
@@ -1090,7 +1100,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
             pub._parent_epic_node(foreign_repo_read, active, repos, 10, tmp_path, None, injected=True)
         assert (
             pub.main(
-                ["issue-create", "--repo", public_slug, "--parent", "20", "--title", "Task", "--body", "Body"],
+                ["issue-create", "--repo", public_slug, "--milestone", "v1", "--parent", "20", "--title", "Task", "--body", "Body"],
                 runner=transport,
             )
             == 2
@@ -1101,7 +1111,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
         # Same root number #10 in machinery resolves machinery's own node ID (M_ROOT_10), never public's.
         assert (
             pub.main(
-                ["issue-create", "--repo", active_slug, "--parent", "10", "--title", "Task", "--body", "Body"],
+                ["issue-create", "--repo", active_slug, "--milestone", "v1", "--parent", "10", "--title", "Task", "--body", "Body"],
                 runner=transport,
             )
             == 0
@@ -1115,7 +1125,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
         monkeypatch.delenv(fleet_repos.SELECTOR_ENV, raising=False)
         assert (
             pub.main(
-                ["issue-create", "--repo", active_slug, "--parent", "10", "--title", "Task", "--body", "Body"],
+                ["issue-create", "--repo", active_slug, "--milestone", "v1", "--parent", "10", "--title", "Task", "--body", "Body"],
                 runner=transport,
             )
             == 2
@@ -1222,7 +1232,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
                 ctx.setenv(fleet_repos.SELECTOR_ENV, str(sel_file))
                 assert (
                     pub.main(
-                        ["issue-create", "--repo", active_slug, "--parent", "10", "--title", "Task", "--body", "Body"],
+                        ["issue-create", "--repo", active_slug, "--milestone", "v1", "--parent", "10", "--title", "Task", "--body", "Body"],
                         runner=_bad_parent_runner,
                     )
                     == 2

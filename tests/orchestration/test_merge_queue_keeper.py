@@ -1839,6 +1839,23 @@ def test_pr_ci_infra_failure_alerts_without_rerun(tmp_path: Path) -> None:
     assert json.loads(dormant_state.read_text()).get("cto_outbox", []) == []
 
 
+@pytest.mark.parametrize("first_read", ["merged", "unread"])
+def test_pr_that_left_the_queue_by_merging_is_not_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_read: str
+) -> None:
+    """Defect class: a PR that merges after the snapshot, or whose state is unread, is reported as ejected (#3149)."""
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"queued": {"42": HEAD_A}, "observed": "2026-09-23T00:00:00Z"}))
+    fake = FakeGitHub()
+    fake.events = [{"event": "removed_from_merge_queue", "created_at": "2026-09-23T00:00:01Z"}]
+    merged = {**fake.fresh, "state": "MERGED"}
+    for fake.fresh in ([{}, merged] if first_read == "unread" else [merged]):
+        lines, failed = run(fake, path, monkeypatch)
+        assert not failed and mutations(fake) == []
+        assert "cto_outbox" not in json.loads(path.read_text())
+    assert "#42 merged since the snapshot" in lines
+
+
 def test_ejected_repaired_head_reenqueues_once_only_with_repair_evidence(tmp_path: Path) -> None:
     """Defect class: ejected PR's approved repaired head re-enqueues without repair evidence, fails to re-enqueue with it, or re-enqueues twice."""
     from lu_machinery.review import repair_round

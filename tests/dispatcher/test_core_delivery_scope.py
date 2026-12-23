@@ -324,10 +324,38 @@ def test_bad_change_report_never_fails_a_verified_deliverable(sandbox, model, mo
 
 
 BAD_REPORTS = [
-    "none", '"none"\nmore', '{"files":[]}', '{"files":[],"outside":[]}', '{"files":["../x"],"outside":[]}',
-    '{"files":["a"],"outside":["/private"]}', '{"files":["a"],"outside":[],"outside":[]}',
+    "none", '"none"\nmore', '{"files":[]}', '{"files":["../x"],"outside":[]}',
+    '{"files":["a"],"outside":[""]}', '{"files":["a"],"outside":[],"outside":[]}',
     '"none"\nchanges: "none"',
 ]
+
+
+@pytest.mark.parametrize("line,report", [
+    ('{"files":[],"outside":[]}', {"files": [], "outside": []}),
+    ('{"files":["a"],"outside":["pr:12","github:owner/repo#12"]}',
+     {"files": ["a"], "outside": [change_capture.outside_id("github:owner/repo#12"), "pr:12"]}),
+])
+def test_report_in_the_form_the_instruction_allows_is_accepted(line, report):
+    """Defect class: the parser refused two empty arrays and IDs whose characters the instruction never limited."""
+    row = {"status": "done"}
+    assert change_report.extract(row, "result\nchanges: " + line) == "result"
+    assert row["changes_report"] == report
+    assert "letters, digits and _ . : - only" in change_report.TEXT
+
+
+def test_outside_path_in_a_report_is_opaque_and_never_hides_an_undeclared_change(checkout):
+    """Defect class: accepting a loose outside name leaks a host path or silences what the task left out."""
+    root, host_file, alerts = checkout
+    row = task(root, {"files": ["new"], "outside": [str(host_file)]})
+    (root / "new").write_text("declared")
+    (root / "folder").mkdir()
+    (root / "folder" / "a").write_text("undeclared")
+    change_audit.settle(row, root, placed=False)
+    audit = row["change_audit"]
+    assert audit["reported"]["outside"] == audit["out_of_scope"] == [change_capture.outside_id(str(host_file))]
+    assert audit["unreported"] == ["folder/a"]
+    assert len(alerts) == 1
+    assert str(host_file) not in json.dumps([alerts, row])
 
 
 @pytest.mark.parametrize("line", BAD_REPORTS)
@@ -614,6 +642,81 @@ def test_failed_checkout_probe_leaves_a_trace_safe_gap(checkout, monkeypatch):
     monkeypatch.setattr(change_capture, "resources", lambda: {"checkout.primary": root.parent})
     change_audit.settle(record, root, placed=False)
     assert "checkout_primary" in record["change_audit"]["gaps"]
+
+
+# The history is start < mid < tip with origin/main at tip. A move starts on a clean main at mid unless named here.
+CHECKOUT_STARTS = {
+    "fast_forward_short_of_origin_tip": "reset --hard start",
+    "detached_checkout_moves_forward": "switch --detach mid",
+    "other_branch_moves_forward": "switch -c other mid",
+}
+CHECKOUT_MOVES = {
+    "fast_forward": (["merge --ff-only tip"], False),
+    "fast_forward_short_of_origin_tip": (["merge --ff-only mid"], False),
+    "rewound": (["reset --hard start"], True),
+    "amended": (["commit --amend -m rewritten"], True),
+    "local_commit": (["commit --allow-empty -m local"], True),
+    "local_commit_after_fast_forward": (["merge --ff-only tip", "commit --allow-empty -m local"], True),
+    "branch_switch_same_commit": (["switch -c other"], True),
+    "branch_switch_to_origin_tip": (["switch -c other tip"], True),
+    "detached_at_origin_tip": (["switch --detach tip"], True),
+    "detached_checkout_moves_forward": (["switch --detach tip"], True),
+    "other_branch_moves_forward": (["merge --ff-only tip"], True),
+    "modified_file": (["edit"], True),
+    "modified_file_after_fast_forward": (["merge --ff-only tip", "edit"], True),
+}
+
+
+@pytest.mark.parametrize("placed", [False, True])
+@pytest.mark.parametrize("name", CHECKOUT_MOVES)
+def test_only_a_clean_fast_forward_to_origin_main_is_silent(checkout, monkeypatch, name, placed):
+    """Defect class: a scheduled fast-forward alarms as an unknown writer, or another checkout move stays silent."""
+    root, _, alerts = checkout
+    primary = root.parent / "primary"
+    run_git(root, "clone", ".", str(primary))
+    run_git(primary, "config", "user.email", "test@example.invalid")
+    run_git(primary, "config", "user.name", "Fixture")
+    for tag in ("start", "mid", "tip"):
+        (primary / "old").write_text(tag)
+        run_git(primary, "commit", "-am", tag)
+        run_git(primary, "tag", tag)
+    run_git(primary, "update-ref", "refs/remotes/origin/main", "tip")
+    moves, alarm = CHECKOUT_MOVES[name]
+    run_git(primary, *CHECKOUT_STARTS.get(name, "reset --hard mid").split())
+    monkeypatch.setattr(change_capture, "resources", lambda: {"checkout.primary": primary})
+    row = task(root)
+    for move in moves:
+        if move == "edit":
+            (primary / "old").write_text("edited")
+        else:
+            run_git(primary, *move.split())
+    if placed:  # The peer stores the baseline and returns the observation as JSON.
+        row["audit_peer"] = json.loads(json.dumps(change_capture.observe(root, json.loads(json.dumps(row["audit_before"])))))
+    change_audit.settle(row, root, placed=placed)
+    audit = row["change_audit"]
+    before, after = audit["fingerprints"]["checkout.primary"]
+    assert before != after  # The record keeps the move even when nobody is woken for it.
+    assert audit["actual"]["protected"] == (["checkout.primary"] if alarm else [])
+    assert row["change_audit_alert"] is alarm
+    assert len(alerts) == int(alarm)
+
+
+def test_fast_forward_over_an_edit_made_before_the_run_still_alerts(checkout, monkeypatch):
+    """Defect class: an edit already in the checkout disappears under a fast-forward without an alert."""
+    root, _, alerts = checkout
+    primary = root.parent / "primary"
+    run_git(root, "clone", ".", str(primary))
+    (primary / "old").write_text("edited")
+    (root / "new").write_text("new")
+    run_git(root, "add", "new")
+    run_git(root, "commit", "-m", "next")
+    monkeypatch.setattr(change_capture, "resources", lambda: {"checkout.primary": primary})
+    row = task(root)
+    run_git(primary, "restore", "old")
+    run_git(primary, "pull", "--ff-only", "origin", "main")
+    change_audit.settle(row, root, placed=False)
+    assert row["change_audit"]["actual"]["protected"] == ["checkout.primary"]
+    assert len(alerts) == 1
 
 
 def test_deep_tool_events_do_not_hide_a_later_completed_edit(tmp_path):

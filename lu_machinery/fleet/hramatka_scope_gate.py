@@ -20,13 +20,10 @@ from enum import StrEnum
 from lu_machinery.common import json_depth, profile
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import issue_stream_audit
-from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos, resolve_active_fleet_repo
+from lu_machinery.orchestration.fleet_repos import load_fleet_repos, registered_repo, resolve_active_fleet_repo
 from lu_machinery.publish.github import read
 
-PUBLIC_REPOSITORY = "learn-ukrainian/learn-ukrainian.github.io"
 HRAMATKA_STREAM = "hramatka"
-HRAMATKA_EPIC = 4542
-HRAMATKA_PRIVATE_BOARD = 349
 GH_TIMEOUT_SECONDS = 15.0
 
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -77,16 +74,16 @@ class ScopeGateConfig:
 
 def _default_scope_gate() -> ScopeGateConfig:
     repos = load_fleet_repos()
-    if "infra-private" not in repos:
-        raise FleetRepoError("fleet registry is missing the infra-private repository")
+    public = registered_repo("public", repos=repos)
+    private = registered_repo("infra-private", repos=repos)
     # The board lives at the row's active slug; a transferred row without a trusted selector fails closed.
-    private_repository = resolve_active_fleet_repo("infra-private", repos=repos).active_github
+    private_repository = resolve_active_fleet_repo(private.key, repos=repos).active_github
     return ScopeGateConfig(
         stream_name=HRAMATKA_STREAM,
-        public_repository=PUBLIC_REPOSITORY,
-        public_epic=HRAMATKA_EPIC,
+        public_repository=public.github,
+        public_epic=public.tracker("hramatka_epic"),
         private_repository=private_repository,
-        private_board=IssueRef(private_repository, HRAMATKA_PRIVATE_BOARD),
+        private_board=IssueRef(private_repository, private.tracker("hramatka_board")),
         operator_only_issues=frozenset({IssueRef(private_repository, 360), IssueRef(private_repository, 212)}),
     )
 
@@ -339,6 +336,9 @@ def evaluate_scope(
             outcome=Outcome.ESCALATE,
             reason=f"{issue.display()} is operator-only host mutation work and needs verified operator GO",
         )
+    destinations = _stream_destinations(stream_registry)
+    if config.stream_name not in destinations or config.public_epic not in stream_registry[config.stream_name]:
+        raise ValueError("stream registry does not match the configured Hramatka epic")
     if issue.repository == config.public_repository and issue.number == config.public_epic:
         return GateDecision(
             outcome=Outcome.ALLOW,
@@ -351,9 +351,6 @@ def evaluate_scope(
             reason=f"{repository_kind} issue authority is UNKNOWN; new Hramatka work is fail-closed",
         )
 
-    destinations = _stream_destinations(stream_registry)
-    if config.stream_name not in destinations or config.public_epic not in stream_registry[config.stream_name]:
-        raise ValueError("stream registry does not match the configured Hramatka epic")
     if issue.repository == config.public_repository:
         return _gate_public_issue(
             issue,
