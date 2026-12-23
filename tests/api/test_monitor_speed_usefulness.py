@@ -365,7 +365,9 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert subs_page.count('aria-live="polite"') == 1
     assert "Which allowance or credit runs out first, what will be left unspent, and whether work can still be sent there now." in subs_page
-    assert (dashboards / "fleet.html").read_text().count('aria-live="polite"') == 6
+    fleet_page = (dashboards / "fleet.html").read_text()
+    for panel in ("workers", "recent", "outside", "decisions", "comms", "seats"):
+        assert re.search(rf'<p id="{panel}-status"[^>]* aria-live="polite"', fleet_page), panel
     assert (dashboards / "comms.html").read_text().count('aria-live="polite"') == 5
     assert (dashboards / "pull-requests.html").read_text().count('aria-live="polite"') == 1
     assert (dashboards / "journal.html").read_text().count('aria-live="polite"') == 1

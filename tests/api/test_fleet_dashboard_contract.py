@@ -66,15 +66,16 @@ def test_cloud_sessions_show_state_and_result_and_name_what_is_not_covered() -> 
     """Defect class: a missing session list reads as no sessions, or a run without a result reads as passed."""
     row = {"repository": "owner/repo", "commit": "a" * 9, "shard": 1, "shards": 8, "started_at": "2026-12-23T10:00:00Z",
            "state": "finished", "result": "failed", "counts": {"passed": 5, "failed": 1}}
-    lost, running = {**row, "result": "no result", "counts": {}}, {**row, "state": "running", "result": None, "counts": {}}
+    lost, running = {**row, "state": "unknown", "result": "no result", "counts": {}}, {**row, "state": "running", "result": None, "counts": {}}
     html = _render_outside({"cloud_sessions": {"availability": "available", "sessions": [row, lost, running], "unreadable": 1}})
     assert "owner/repo · aaaaaaaaa · part 1/8" in html and "failed · 5 passed, 1 failed" in html
     assert '<td data-label="Result" class="warn">no result</td>' in html and "cannot be read: 1." in html
-    assert '<td data-label="State" class="ok">running</td>' in html
+    assert '<td data-label="State" class="ok">running</td>' in html and 'class="warn">unknown</td>' in html
     assert "unavailable" in _render_outside({"cloud_sessions": {"availability": "unavailable", "sessions": []}})
     assert "unavailable" in _render_outside({})
     page = machinery_path("api/dashboards/fleet.html").read_text(encoding="utf-8")
-    assert "Not covered: sessions that a person starts by hand, in the cloud or on a notebook." in page
+    notice = page.split('id="outside-not-covered">')[1].split("</p>")[0]
+    assert "cloud" in notice and "notebook" in notice
 
 
 def test_live_worker_shown_without_its_server() -> None:

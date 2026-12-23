@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -280,39 +281,60 @@ def test_shards_that_started_are_reported_when_another_did_not(
 
 
 def test_fleet_page_record_follows_each_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Defect class: the fleet page shows a finished session as running, a lost one as passed, or none at all."""
+    """Defect class: the fleet page loses a session that may still run, or shows one as finished or passed that was not seen so."""
     def start(prompt: str, name: str, cwd: Path) -> str:
-        if name.endswith(" 3/3"):
+        if name.endswith(" 4/4"):
             raise run.CloudRunError("refused")
-        return f"session_{name[-3]}"
+        started.append(f"session_{len(started) + 1}")
+        return started[-1]
 
-    def states(after: timedelta = timedelta()) -> dict[object, tuple[object, object]]:
+    def states(after: timedelta = timedelta()) -> list[tuple[object, object]]:
         rows, unreadable = run.recorded_sessions(datetime.now(UTC) + after)
-        assert unreadable == 0 and {(row["repository"], row["commit"]) for row in rows} <= {("owner/repo", COMMIT[:9])}
-        return {row["shard"]: (row["state"], row["result"]) for row in rows}
+        assert unreadable == 0 and all((row["repository"], row["commit"]) == ("owner/repo", COMMIT[:9]) for row in rows)
+        return sorted((row["state"], row["result"] or "") for row in rows)
+
+    def interrupted(sessions: list[str]) -> dict[str, str]:
+        raise KeyboardInterrupt
 
     def read(sessions: list[str]) -> dict[str, str]:
-        seen.append((states(), states(timedelta(minutes=61))))
-        return {f"session_{len(seen)}": _log({**RESULT, "paths": [], "shards": 3, "shard": 1, "exit": 0})}
+        during.append(states())
+        whole = {**RESULT, "paths": [], "shards": 4, "exit": 0}
+        return {session: _log({**whole, "shard": number, "stopped": number != 2})
+                for number, session in enumerate(started[3:], 1) if number < 3}
 
-    seen: list[tuple[dict, dict]] = []
-    monkeypatch.setattr(run, "FULL_SUITE_SHARDS", 3)
+    started: list[str] = []
+    during: list[list[tuple[object, object]]] = []
+    monkeypatch.setattr(run, "FULL_SUITE_SHARDS", 4)
+    monkeypatch.setattr(run, "ThreadPoolExecutor", lambda shards: ThreadPoolExecutor(1))  # sessions start in order
     monkeypatch.setattr(run, "public_head", lambda remote, branch: ("owner/repo", COMMIT))
     monkeypatch.setattr(run, "managed_policy", lambda env: None)
     monkeypatch.setattr(run, "start_session", start)
-    monkeypatch.setattr(run, "read_logs", read)
     monkeypatch.setattr(run, "POLL_S", 0)
-    assert states() == {}
-    assert run.main(["--branch", "topic", "--out", str(tmp_path / "result.json")]) == 3
-    running, lost, refused = ("running", None), ("finished", "no result"), ("finished", "not started")
-    assert seen == [
-        ({1: running, 2: running, 3: refused}, {1: lost, 2: lost, 3: refused}),
-        ({1: ("finished", "passed"), 2: running, 3: refused}, {1: ("finished", "passed"), 2: lost, 3: refused}),
-    ]
-    assert states() == {1: ("finished", "passed"), 2: lost, 3: refused}  # the second ran the tests of the first
-    [record] = (tmp_path / "scratch" / "cloud-test-sessions").rglob("1.json")
-    record.write_text("{")
-    assert [len(run.recorded_sessions(datetime.now(UTC))[0]), run.recorded_sessions(datetime.now(UTC))[1]] == [2, 1]
+    command = ["--branch", "topic", "--out", str(tmp_path / "result.json"), "--timeout-minutes"]
+    running, lost = ("running", ""), ("unknown", "no result")
+    assert states() == []
+    monkeypatch.setattr(run, "read_logs", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run.main([*command, "60"])
+    assert states() == [running] * 3 and states(timedelta(minutes=61)) == [lost] * 3
+    monkeypatch.setattr(run, "read_logs", read)
+    assert run.main([*command, "0"]) == 3  # one read: a pass, a pass whose tests may still run, and no answer
+    assert during == [[running] * 3 + [lost] * 3]
+    assert states() == [("finished", "passed"), *[running] * 3, ("unknown", "no result"), ("unknown", "passed")]
+
+
+def test_failed_record_for_the_fleet_page_never_stops_a_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a full disk under the page's record and the log costs the run its result file."""
+    class Full:
+        def write(self, text: str) -> None:
+            raise OSError(28, "No space left on device")
+
+    [slot] = run.take_slots("owner/repo", 1)
+    Path(slot.name).with_name("session_1.new").mkdir()
+    monkeypatch.setattr(sys, "stderr", Full())
+    run.note(slot, "session_1", {})
+    slot.close()
+    assert run.recorded_sessions(datetime.now(UTC)) == ([], 0)
 
 
 def test_only_lines_of_this_run_count(monkeypatch: pytest.MonkeyPatch) -> None:

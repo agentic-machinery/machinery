@@ -46,7 +46,8 @@
     <h2>Outside our servers <span class="age" id="outside-age">Loading…</span></h2>
     <p id="outside-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="outside-content">Loading…</div>
-    <p class="muted">Not covered: sessions that a person starts by hand, in the cloud or on a notebook. They do not report here. Cloud test sessions are listed only when they were started on the Monitor's server.</p>
+    <p class="muted" id="outside-not-covered">Not covered: sessions that a person starts by hand, in the cloud or on a notebook. They do not report here.</p>
+    <p class="muted">Cloud test sessions are listed only when they were started on the Monitor's server.</p>
   </section>
   <section class="wide stacked" id="decisions">
     <h2>Needs a keep/close decision <span class="age" id="decisions-age">Loading…</span></h2>
@@ -510,7 +511,7 @@ function renderSeats(payload) {
   return quiet ? collapsed("seats", `No seats have queued mail (${payload.seats.length} listed).`, full) : full;
 }
 
-const CLOUD_RESULT_TONE = {passed: "ok", failed: "bad", "no result": "warn", "not started": "warn"};
+const CLOUD_RESULT_TONE = {passed: "ok", failed: "bad", "no result": "warn"};
 const CLOUD_ROWS = 8; // one full test run
 
 function cloudResultCell(row) {
@@ -527,7 +528,7 @@ function renderOutside(payload) {
   recoverNotice("outside", "Outside our servers");
   const rows = cloud.sessions.map(row => [
     text(`${row.repository} · ${row.commit} · part ${row.shard}/${row.shards}`),
-    text(row.state, row.state === "running" ? "ok" : ""),
+    text(row.state, {running: "ok", unknown: "warn"}[row.state]),
     text(relative(row.started_at)),
     cloudResultCell(row),
   ]);

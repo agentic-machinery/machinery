@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import fcntl
 import hashlib
 import itertools
@@ -204,34 +205,43 @@ def remember(slot: IO[str], session: str) -> None:
     slot.flush()
 
 
-def note(slot: IO[str], record: Mapping[str, object]) -> None:
-    """Keep the slot's newest run for the fleet page, in a file beside the slot. A failure here never stops a run."""
-    target = Path(f"{slot.name}.json")
+def note(slot: IO[str], session: str, record: Mapping[str, object]) -> None:
+    """Keep the session's newest run for the fleet page, in a file beside the slots. A failure here never stops a run.
+
+    The file is named after the session, not the slot: a slot can get a new session while its old one still works."""
+    target = Path(slot.name).with_name(f"{session}.json")
     try:
         new = target.with_suffix(".new")
         new.write_text(json.dumps(record), encoding="utf-8")
         new.replace(target)
     except OSError as exc:
-        print(f"the fleet page will not show this session ({type(exc).__name__})", file=sys.stderr)
+        with contextlib.suppress(OSError):  # the log can be on the same full disk
+            print(f"the fleet page will not show this session ({type(exc).__name__})", file=sys.stderr)
 
 
 def recorded_sessions(now: datetime) -> tuple[list[dict[str, object]], int]:
     """The newest run of each session started on this server, newest first, and how many records cannot be read.
 
-    A run without a result is running until its command would have read the logs for the last time."""
+    Finished means that the tests were seen to have stopped. A run without a result is running until its command
+    would have read the logs for the last time; after that nobody knows. Raises OSError when a folder cannot be read."""
     rows: list[dict[str, object]] = []
     unreadable = 0
-    for path in (resolve_scratch_root() / SESSION_FOLDER).glob("*/*.json"):
+    try:
+        folders = list((resolve_scratch_root() / SESSION_FOLDER).iterdir())
+    except FileNotFoundError:
+        return rows, unreadable
+    for path in (path for folder in folders for path in folder.iterdir() if path.suffix == ".json"):
         try:
             record = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=JSON_DEPTH)
             started, until = (datetime.fromisoformat(record[key]).astimezone(UTC) for key in ("started_at", "read_until"))
-            result = record.get("result") or (None if now <= until else "no result")
+            running = "result" not in record and now <= until
             counts = record.get("counts", {})
             rows.append({
                 "repository": str(record["repository"]), "commit": str(record["commit"])[:9],
                 "shard": int(record["shard"]), "shards": int(record["shards"]),
                 "started_at": started.isoformat().replace("+00:00", "Z"),
-                "state": "finished" if result else "running", "result": result and str(result),
+                "state": "running" if running else "finished" if record.get("stopped") is True else "unknown",
+                "result": None if running else str(record.get("result", "no result")),
                 "counts": {outcome: int(counts[outcome]) for outcome in OUTCOMES if outcome in counts},
             })
         except FileNotFoundError:  # the scratch cleanup was faster
@@ -342,12 +352,11 @@ def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read, quie
                 if result and result.get("stopped") is True:
                     free.add(session)
                 results[session] = result or {"error": "the session ended without a complete result"}
+                on_result(session, results[session])
                 if not quiet:
                     print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
             elif last:
                 results[session] = {"error": "no result before the time limit"}
-            if session in results:
-                on_result(session, results[session])
     return results, free
 
 
@@ -386,17 +395,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_id = f"run-{uuid4().hex[:12]}"
         slots = take_slots(repository, shards)
         now = datetime.now(UTC).replace(microsecond=0)
-        records = [{"repository": repository, "commit": commit, "shard": shard, "shards": shards, "started_at": now.isoformat(),
-                    "read_until": (now + timedelta(minutes=args.timeout_minutes)).isoformat()} for shard in range(1, shards + 1)]
+        record = {"repository": repository, "commit": commit, "shards": shards, "started_at": now.isoformat(),
+                  "read_until": (now + timedelta(minutes=args.timeout_minutes)).isoformat()}
 
         def start(shard: int) -> dict:
-            note(slots[shard - 1], records[shard - 1])
             try:
                 prompt = session_prompt(run_id, runner, commit, shard, shards, paths)
                 session = session_for(slots[shard - 1], run_id, prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
             except (CloudRunError, OSError, ValueError, subprocess.SubprocessError) as exc:
-                note(slots[shard - 1], records[shard - 1] | {"result": "not started"})
                 return {"shard": shard, "error": f"not started: {exc}"}
+            note(slots[shard - 1], session, record | {"shard": shard})
             return {"shard": shard, "session": session}
 
         with ThreadPoolExecutor(shards) as pool:
@@ -415,9 +423,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     def finished(session: str, result: dict) -> None:
         shard = shard_of[session]
+        stopped = result.get("stopped") is True
         result = checked(result, {**asked, "shard": shard})
         outcome = "no result" if "error" in result else "failed" if result["exit"] else "passed"
-        note(slots[shard - 1], records[shard - 1] | {"result": outcome, "counts": result.get("counts", {})})
+        note(slots[shard - 1], session,
+             record | {"shard": shard, "stopped": stopped, "result": outcome, "counts": result.get("counts", {})})
 
     results, free = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs, on_result=finished)
     runs = [shard | checked(results[shard["session"]], {**asked, "shard": shard["shard"]}) if "session" in shard else shard

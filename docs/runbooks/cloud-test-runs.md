@@ -64,9 +64,10 @@ the scratch cleanup removed. Archive those by hand at claude.ai/code (their name
 ## On the fleet page
 
 The Monitor's Fleet page lists the newest run of each session under "Outside our servers": what it
-tested, running or finished, when it started and the result. The command writes this beside the
-session's file, and the page only reads it; it asks no cloud session. A run whose command was stopped
-shows as running until its time limit and then as `no result`. The page shows only sessions started on
+tested, its state, when it started and the result. The command writes this in one more small file per
+session, and the page only reads it; it asks no cloud session. `finished` means that the tests were seen
+to have stopped. A run whose command was stopped, or that gave no result in time, shows as running until
+its time limit and then as `unknown`: its tests may still run. The page shows only sessions started on
 the Monitor's own server, and never one that a person started by hand.
 
 ## When it does not start
