@@ -211,6 +211,10 @@ _NEWEST_OPUS = "claude-opus-5-6"  # what the bare alias runs
         pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_NEWEST_OPUS, _HAIKU), _NEWEST_OPUS, "done", id="subagent-attested"),
         pytest.param("opus", (_NEWEST_OPUS, "claude-opus-5"), (), (_NEWEST_OPUS, "claude-opus-5"), None, "failed",
                      id="mid-run-refusal-fallback-accepted"),
+        pytest.param("opus", (_NEWEST_OPUS, "claude-opus-4-8"), (_HAIKU,), (_NEWEST_OPUS, "claude-opus-4-8", _HAIKU),
+                     None, "failed", id="answering-model-lost-after-cybersecurity-fallback"),
+        pytest.param("opus", (_NEWEST_OPUS, "claude-opus-4-8"), (), (_NEWEST_OPUS, "claude-opus-4-8"), None,
+                     "rate_limited", id="answering-model-lost-on-overload-after-fallback"),
         pytest.param("opus", (_NEWEST_OPUS,), (_HAIKU,), (_HAIKU,), None, "failed", id="subagent-usage-disagreement"),
         pytest.param("opus", (_NEWEST_OPUS,), (), (_NEWEST_OPUS,), _NEWEST_OPUS, "done", id="request-echo-instead-of-plain-executor"),
     ],
@@ -231,6 +235,8 @@ def test_claude_worker_settles_from_executed_model(
                   for model in auxiliary)
     events.append({"type": "result", "subtype": "success", "is_error": False, "result": 'done\nchanges: "none"',
                    "modelUsage": {model: {"canonicalModel": model} for model in usage}})
+    if expected_status == "rate_limited":
+        events[-1] |= {"is_error": True, "api_error_status": 529, "result": "API Error: 529 Overloaded."}
     stream = "\n".join(map(json.dumps, events))
     code = f"import sys\nsys.stdin.read()\nprint({stream!r})\n"
     tasks = tmp_path / "tasks"
@@ -262,11 +268,15 @@ def test_claude_worker_settles_from_executed_model(
         assert settled["error"] == (
             f"claude_model_identity_unverified: expected {claude.model_id(requested)}, attested {attested or 'none'}"
         )
+    elif expected_status == "rate_limited":
+        assert settled["error"] == "claude: API Error: 529 Overloaded."
     else:
         assert settled["error"] is None
     assert (settled["resolved_model"], settled["resolved_model_known"], settled["resolved_model_source"]) == (
         (attested, True, "claude-stream-json") if attested else ("unknown", False, "pending")
     )
+    # Defect: a safeguard switch left no trace of the model that answered (#3160).
+    assert settled.get("switched_models") == (list(main_thread) if len(main_thread) > 1 else None)
 
 
 def _spawn_refused_record(tmp_path, monkeypatch, task_id):
