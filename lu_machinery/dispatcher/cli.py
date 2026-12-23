@@ -1846,8 +1846,12 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     if args.dry_run:
         with record_refusal(args, agent, StartRefusal.SETUP):
             check_borrowed_tree()
-            # A relaunch settles its earlier run first, so what that run left is not judged here.
-            if not args.cwd and not placed and (previous is None or previous.get("worktree_path") != str(worktree)):
+            if previous is not None:
+                from lu_machinery.dispatcher import worker
+
+                worker.check_unspawned_run(previous)
+            # A relaunch settles its earlier run first: past the check above, that run's own tree and branch are gone.
+            if not args.cwd and (previous is None or previous.get("worktree_path") != str(worktree)):
                 git.create_worktree(repo, worktree, branch, sha, preview=True)
         if charges_round:
             if args.pr is not None:

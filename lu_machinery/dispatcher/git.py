@@ -625,7 +625,8 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
         if os.path.lexists(path):
             raise ValueError(f"worktree path already exists: {path}")
         with suppress(subprocess.SubprocessError):  # a repository that cannot be listed fails on its own in the start
-            if f"refs/heads/{branch}" in _git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").splitlines():
+            if f"refs/heads/{branch}" in _git(
+                    repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}", isolate=True).splitlines():
                 raise ValueError(f"branch already exists: {branch}")
         return
     excluded = sparse_excludes(sparse_include)
@@ -2345,7 +2346,7 @@ def _code_load_failure(error: str | None) -> bool:
 
 
 def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False, *,
-                    verified_merged_head: str | None = None) -> dict:
+                    verified_merged_head: str | None = None, preview: bool = False) -> dict:
     """Remove the task's own worktree when nothing in it can be lost; otherwise record why it stays.
 
     Runs from outside the worktree after the provider has exited. Uncommitted tracked changes keep the
@@ -2362,12 +2363,14 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
     a new salvage/<task-id> branch on that remote instead (_salvage), after borrowed() and the worktree
     claims admit it, and is removed only while its HEAD and content still equal what that branch holds;
     a failed or unproven salvage keeps it, and so does every hold _salvage_hold finds.
+
+    With preview (a dry run) it only returns what it would decide, without salvage: nothing is written or removed.
     """
     registry_note: list[str] = []  # what archiving the repository's registry entry did, once the tree is removed
     seen_head: list[str] = []  # the tree's HEAD once read: a retained tree's entry then records it (_refresh_at_settlement)
 
     def disposition(state: str, reason: str, detail: str | None = None) -> dict[str, str]:
-        if (state == "retained" and seen_head and reason != "borrowed_worktree" and not registry_note
+        if (state == "retained" and not preview and seen_head and reason != "borrowed_worktree" and not registry_note
                 and (note := _refresh_at_settlement(record, Path(record["worktree_path"]), seen_head[0])) is not None):
             registry_note.append(note)
         outcome: dict[str, str] = {
@@ -2421,8 +2424,17 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
 
     from lu_machinery.orchestration import worktree_claims
 
+    def branch_stays() -> bool:
+        """The task branch goes when its tip is published, reachable from another ref, or a read-only task's
+        own unchanged start (the task authored no commits of its own)."""
+        unchanged_read_only = record["mode"] == "read-only" and not committed
+        # ``--all`` counts every worktree's HEAD, and in a preview this tree still stands.
+        standing = ("--single-worktree",) if preview else ()
+        return bool(not published and not unchanged_read_only and _git(
+            repo, "rev-list", "-n1", *standing, head, "--not", f"--exclude=refs/heads/{branch}", "--all", isolate=True))
+
     salvaged = None
-    if changed or unpublished:
+    if changed or unpublished or preview:
         # Claims are checked before the salvage push, and again under the lock before removal.
         if borrowed():
             return disposition("retained", "borrowed_by_live_task")
@@ -2430,6 +2442,11 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
             tree, tasks_dir=tasks_dir(), repo_root=repo, owner_task_id=record["task_id"])
         if refusal is not None:
             return disposition("retained", "removal_refused", refusal)
+        if preview:
+            with suppress(OSError, subprocess.SubprocessError):
+                if not branch_stays():
+                    return disposition("removed", "clean")
+            return disposition("removed", "branch_kept_unmerged")
         try:
             salvaged = _salvage(record, tree, head, changed)
         except _Kept as kept:
@@ -2475,13 +2492,7 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
             return disposition("retained", CODE_UNAVAILABLE, removal.error)
         return disposition("error", "worktree_remove_failed", removal.error or removal.reason)
     try:
-        # The task branch goes when its tip is published, reachable from another ref, or a
-        # read-only task's own unchanged start (the task authored no commits of its own).
-        unchanged_read_only = record["mode"] == "read-only" and not committed
-        if not published and not unchanged_read_only and _git(
-            repo, "rev-list", "-n1", head, "--not", f"--exclude=refs/heads/{branch}", "--all",
-            isolate=True,
-        ):
+        if branch_stays():
             return disposition("removed", "branch_kept_unmerged")
         _git(repo, "update-ref", "-d", f"refs/heads/{branch}", head, isolate=True)
     except (OSError, subprocess.SubprocessError):

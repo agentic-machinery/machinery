@@ -673,3 +673,69 @@ def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkey
     assert admission_dispatch.dispatch(*flags) == status and not admission_dispatch.spawned
     # Git itself refuses a taken path or branch in the start, in its own words.
     assert gate in ("path", "branch") or message in capsys.readouterr().err
+
+
+def test_dry_run_reads_branches_from_the_repository_the_start_uses(tree, tmp_path, monkeypatch):
+    """Defect class: under an inherited GIT_DIR a dry run looks for the task branch in another checkout."""
+    other = tmp_path / "other"
+    run_git(tmp_path, "clone", "-q", str(tree[0]), str(other))
+    run_git(other, "branch", "codex/adm-worker")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    assert "refs/heads/codex/adm-worker" in git._git(tree[0], "for-each-ref", "--format=%(refname)")
+    git.create_worktree(tree[0], tmp_path / "new", "codex/adm-worker", tree[1], preview=True)
+
+
+@pytest.mark.usefixtures("fixed_pool")
+@pytest.mark.parametrize(("left", "refusal"), [
+    ("clean", None),
+    ("nothing", None),
+    ("dirty", "reason='dirty'"),
+    ("reservation", "reason='unknown'"),
+    ("branch", "still exists and is not proven to be this run's"),
+    ("unmerged", "still exists and is not proven to be this run's"),
+])
+def test_dry_run_of_a_relaunch_judges_what_the_earlier_run_left(admission_dispatch, tree, monkeypatch, capsys, left, refusal):
+    """Defect class (#3171): a dry run plans over a tree or branch of a never-started run that the start keeps."""
+    repo, head = tree
+    path, branch = repo / ".worktrees/dispatch/codex/adm-worker", "codex/adm-worker"
+    flags = ["--prompt", BRIEF, "--owned-path", SOURCE]
+
+    def fails(*_args, **_kwargs):
+        raise ValueError("injected setup fault")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "new_record", fails)
+        assert admission_dispatch.dispatch(*flags) == 2
+    record = store.read("adm-worker")
+    assert record["worktree_path"] == str(path) and record["worktree_branch"] == branch
+    # Replace what that run left by the state under test.
+    run_git(repo, "worktree", "remove", "--force", str(path))
+    run_git(repo, "branch", "-D", branch)
+    for key in [key for key in record if key.startswith("worktree_disposition")]:
+        del record[key]
+    if left == "unmerged":
+        head = run_git(repo, "-c", "user.name=F", "-c", "user.email=f@example.invalid",
+                       "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "only on the task branch")
+        record.update(worktree_base_sha=head, worktree_start_sha=head)
+    store.replace(record)
+    if left == "reservation":
+        path.mkdir(parents=True)
+    elif left == "branch":
+        run_git(repo, "branch", branch, head)
+    elif left != "nothing":
+        run_git(repo, "worktree", "add", "-q", "-b", branch, str(path), head)
+        if left == "dirty":
+            (path / "src/parser.py").write_text("edited")
+    capsys.readouterr()
+
+    def state():
+        return (store.read("adm-worker"), sorted(admission_dispatch.tasks.glob("adm-worker*")), path.exists(),
+                run_git(repo, "for-each-ref"))
+
+    before = state()
+    for extra in (["--dry-run"], []):
+        assert admission_dispatch.dispatch(*flags, *extra) == (0 if refusal is None else 2)
+        error = capsys.readouterr().err
+        assert refusal is None or ("task_id_relaunch_refused" in error and refusal in error)
+        assert not extra or state() == before
+    assert len(admission_dispatch.spawned) == (refusal is None)

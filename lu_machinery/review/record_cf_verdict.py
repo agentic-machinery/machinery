@@ -3743,8 +3743,9 @@ def budget_admission(
         if next_round:
             verdicts = [marker["verdict"] for _, marker in _trusted_markers(comments, login) if marker["sha"] == sha]
             rounds = cache(partial(charging, sha=_NEXT_HEAD))
-            # An approved head may still land, take a clean base merge or use the repair round.
-            if verdicts[-1:] != ["APPROVED"] and (verdicts or sha in rounds().rounds):
+            # A fully approved head may still land, take a clean base merge or use the repair round.
+            approved = "APPROVED" in verdicts and _fully_approved(comments, sha, login, **approval_context(sha))
+            if not approved and (verdicts or sha in rounds().rounds):
                 require_review_round_within_budget(
                     comments, _NEXT_HEAD, login, budget=budget, pr=number, approval_context=approval_context,
                     # The next head is unknown, so it proves no merge itself; an earlier clean merge keeps its exemption.
