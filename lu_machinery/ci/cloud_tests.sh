@@ -26,6 +26,9 @@ esac
 readonly ca_bundle=/etc/ssl/certs/ca-certificates.crt # not-a-parameter: Ubuntu's own path
 readonly local_bin=/usr/local/bin                     # not-a-parameter: setup_bubblewrap.sh installs there
 readonly image=ubuntu:26.04
+readonly browsers=/opt/pw-browsers        # not-a-parameter: the session image's Chromium
+# uv's own mirror is not reachable from a session.
+readonly python_url=https://github.com/astral-sh/python-build-standalone/releases/download
 readonly node_url=https://nodejs.org/dist # not-a-parameter: the publisher of the pinned archive
 readonly call_seconds=540 # not-a-parameter: a session stops a command after ten minutes
 readonly run_seconds=3300 # not-a-parameter: ends before the caller's hour does
@@ -57,7 +60,11 @@ run_host() {
   for variable in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
     [ -z "${!variable:-}" ] || passed+=(--env "$variable")
   done
-  docker run --rm --init --privileged --network host "${passed[@]}" \
+  # As on a runner: the first PID namespace (process liveness is proven only there), temporary
+  # folders on a disk that can hold an overlay mount, and room for open files.
+  mkdir -m 1777 "$state/tmp" "$state/var-tmp"
+  docker run --rm --privileged --network host --pid host --ulimit nofile=65536 "${passed[@]}" \
+    --volume "$state/tmp:/tmp" --volume "$state/var-tmp:/var/tmp" --volume "$browsers:$browsers:ro" \
     --volume "$state:/work" --volume "$self:/cloud_tests.sh:ro" --volume "$ca:/session-ca.crt:ro" \
     "$image" bash /cloud_tests.sh in-container "$@"
 }
@@ -68,9 +75,13 @@ run_container() {
   export LEARN_UKRAINIAN_CP_PG_DSN=postgresql://postgres:postgres@localhost:5432/lu
   mkdir -p "$RUNNER_TEMP"
   apt-get update -qq
-  apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file git jq libatomic1 lsof make \
-    openssh-client postgresql procps python3 rsync shellcheck strace sudo unzip xz-utils zip > /dev/null
+  apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file gh git jq libatomic1 lsof make \
+    openssh-client postgresql procps python3 rsync shellcheck strace sudo tmux unzip xz-utils zip \
+    libasound2t64 libatk-bridge2.0-0t64 libcairo2 libcups2t64 libgbm1 libnss3 libpango-1.0-0 libxcomposite1 \
+    libxdamage1 libxfixes3 libxkbcommon0 libxrandr2 > /dev/null # the last two lines: Chromium's libraries
+  ln -s "$browsers/chromium" /usr/bin/chromium
   cat /session-ca.crt >> "$ca_bundle"
+  printf '[global]\ncert = %s\n' "$ca_bundle" > /etc/pip.conf # not-a-parameter: pip's own path
   export SSL_CERT_FILE="$ca_bundle" NODE_EXTRA_CA_CERTS=/session-ca.crt
 
   # start_postgres.sh starts the cluster through systemd, which a container does not have.
@@ -102,7 +113,7 @@ run_tests() {
   local dist="$RUNNER_TEMP/dist" prefix path started code=0
   shift 3
   cd "$state/repo"
-  export UV_PYTHON_PREFERENCE=only-managed
+  export UV_PYTHON_PREFERENCE=only-managed UV_PYTHON_INSTALL_MIRROR="$python_url"
   UV_PROJECT_ENVIRONMENT="$venv" uv sync --quiet --locked --no-build --no-install-project --all-extras \
     --group test --group typecheck
   UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/build-venv" uv sync --quiet --locked --no-build --only-group build
@@ -175,7 +186,7 @@ tools = [["git", "--version"], [bwrap, "--version"], ["psql", "--version"], [sys
 print(json.dumps({
     "commit": commit, "shard": int(shard), "shards": int(shards), "exit": int(code), "test_seconds": int(seconds),
     "files": int(files), "counts": collections.Counter(r.outcome for r in results),
-    "failures": [{"test": r.node_id, "outcome": r.outcome, "reason": " ".join(r.message.split())[:240]} for r in bad[:150]],
+    "failures": [{"test": r.node_id, "outcome": r.outcome, "reason": " ".join(r.message.split())[:240 if len(bad) > 20 else 1200]} for r in bad[:150]],
     "failures_omitted": max(0, len(bad) - 150),
     "tools": [subprocess.run(t, capture_output=True, text=True, check=True).stdout.strip() for t in tools],
 }))
