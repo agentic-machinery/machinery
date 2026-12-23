@@ -4,7 +4,8 @@
     python -m lu_machinery.ci.cloud_test_run --out result.json tests/ci tests/review   # one session
 
 It tests the pushed head of ``--branch`` (default: the current branch). Each session clones the
-public repository from GitHub and runs ``cloud_tests.sh``; nothing on this machine is uploaded,
+public repository from GitHub and runs ``cloud_tests.sh``. A finished session is used again by the
+next run, so sessions do not pile up on claude.ai. Nothing on this machine is uploaded,
 and a session gets no address or credential of ours. A repository that cannot be read without
 credentials is refused. See docs/runbooks/cloud-test-runs.md.
 
@@ -15,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
+import itertools
 import json
 import os
 import pty
@@ -31,8 +34,11 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import IO
+from uuid import uuid4
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.dispatcher.providers.claude import managed_policy
 
 MODEL = "haiku"  # the CLI's name for its smallest model, which only repeats one command
@@ -88,13 +94,13 @@ def manifest_paths(paths: Sequence[str], *, root: Path) -> list[str]:
     return names
 
 
-def session_prompt(commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
+def session_prompt(run_id: str, commit: str, shard: int, shards: int, paths: Sequence[str]) -> str:
     script = "../cloud_tests.sh"  # not-a-parameter: beside the session's own checkout
     run = shlex.join(["bash", script, commit, str(shard), str(shards), *paths])
     return (
-        "Run a test suite with one shell command, repeated. Change no files, install nothing, push nothing and do not "
+        f"{run_id}: run a test suite with one shell command, repeated. Change no files, install nothing, push nothing and do not "
         "investigate failures.\n"
-        f"1. Run: git fetch -q origin {commit} && git show {commit}:lu_machinery/ci/cloud_tests.sh > {script}\n"
+        f"1. Run: rm -rf /tmp/cloud-tests && git fetch -q origin {commit} && git show {commit}:lu_machinery/ci/cloud_tests.sh > {script}\n"
         f"2. Run in the foreground with a timeout of 600000 ms: {run}\n"
         "3. The command prints one line. If it says running, or part I/N with I smaller than N, run the command of step 2 "
         "again, unchanged. Stop when it prints part N/N. Reply only: done"
@@ -147,6 +153,52 @@ def start_session(prompt: str, name: str, *, cwd: Path) -> str:
         os.close(controller)
 
 
+def continue_session(prompt: str, session: str) -> bool:
+    """Send the prompt to a session of an earlier run; False when it is gone or archived."""
+    done = subprocess.run(
+        ["claude", "-p", "--cloud", session, "--output-format", "json"],
+        input=prompt, env=cli_environment(os.environ) | NO_UPLOAD, capture_output=True, text=True, timeout=START_TIMEOUT_S, check=False,
+    )
+    return done.returncode == 0 and json_depth.loads(done.stdout, max_depth=JSON_DEPTH).get("ok") is True
+
+
+def take_slots(repository: str, count: int) -> list[IO[str]]:
+    """Lock ``count`` slots. A slot is a file that names one session of ours which finished its last run. Parallel
+    runs take different slots, and another login has its own. The locks end with this process."""
+    login = Path(os.environ.get("CLAUDE_CONFIG_DIR") or ".claude").name
+    folder = ensure_scratch_root() / "cloud-test-sessions" / f"{repository.replace('/', '--')}{login}"
+    folder.mkdir(parents=True, exist_ok=True)
+    slots: list[IO[str]] = []
+    for number in itertools.count(1):
+        if len(slots) == count:
+            break
+        slot = (folder / str(number)).open("a+", encoding="ascii")
+        try:
+            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            slot.close()
+        else:
+            slots.append(slot)
+    return slots
+
+
+def remember(slot: IO[str], session: str) -> None:
+    slot.truncate(0)
+    slot.write(session)
+    slot.flush()
+
+
+def session_for(slot: IO[str], prompt: str, name: str, *, cwd: Path) -> str:
+    """The slot's session, or a new one. The slot stays empty until the run has its result: a session that failed or
+    may still be busy is never used again."""
+    slot.seek(0)
+    session = slot.read()
+    remember(slot, "")
+    if session and continue_session(prompt, session):
+        return session
+    return start_session(prompt, name, cwd=cwd)
+
+
 def read_logs(sessions: Sequence[str]) -> dict[str, str]:
     """The newest log page of each session. The CLI's RemoteTrigger tool holds the login; its raw results are used,
     not the model's words.
@@ -195,7 +247,7 @@ def checked(result: dict, asked: Mapping[str, object]) -> dict:
     return {"error": "the session ran other tests than it was asked to"}
 
 
-def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict]:
+def collect(sessions: Sequence[str], run_id: str, *, deadline: float, read) -> dict[str, dict]:
     """Wait for every session's result; one that stopped early, or has none at the last read, gets an error. The last
     read starts at the deadline."""
     parts: dict[str, dict[int, str]] = {session: {} for session in sessions}
@@ -210,15 +262,14 @@ def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict
             print(f"reading the logs failed ({type(exc).__name__}))", file=sys.stderr)
             logs = {}
         for session in waiting:
-            log = logs.get(session, "")
+            log = logs.get(session, "").rpartition(run_id)[2] if run_id in logs.get(session, "") else ""  # not an earlier run
             for number, total, text in PART.findall(log):
                 parts[session][int(number)] = text
                 totals[session] = int(total)
-            if result := join_parts(parts[session], totals[session]):
-                results[session] = result
-                print(f"{len(results)}/{len(sessions)} done: {summary(result)}", flush=True)
-            elif ENDED.search(log):
-                results[session] = {"error": "the session ended without a complete result"}
+            if ENDED.search(log):  # only then can the next run use the session
+                result = join_parts(parts[session], totals[session])
+                results[session] = result or {"error": "the session ended without a complete result"}
+                print(f"{len(results)}/{len(sessions)} done: {summary(results[session])}", flush=True)
             elif last:
                 results[session] = {"error": "no result before the time limit"}
     return results
@@ -253,11 +304,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if policy := managed_policy(cli_environment(os.environ)):
             raise CloudRunError(f"cannot rule out an upload of local files: {policy}")
         shards = 1 if paths else FULL_SUITE_SHARDS
+        run_id = f"run-{uuid4().hex[:12]}"
+        slots = take_slots(repository, shards)
 
         def start(shard: int) -> dict:
             try:
-                prompt = session_prompt(commit, shard, shards, paths)
-                session = start_session(prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
+                prompt = session_prompt(run_id, commit, shard, shards, paths)
+                session = session_for(slots[shard - 1], prompt, f"tests {commit[:9]} {shard}/{shards}", cwd=root)
             except (CloudRunError, OSError, subprocess.SubprocessError) as exc:
                 return {"shard": shard, "error": f"not started: {exc}"}
             return {"shard": shard, "session": session}
@@ -273,11 +326,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"cloud_test_run: {exc}", file=sys.stderr)
         return 2
     sessions = [shard["session"] for shard in runs if "session" in shard]
-    results = collect(sessions, deadline=started + args.timeout_minutes * 60, read=read_logs)
+    results = collect(sessions, run_id, deadline=started + args.timeout_minutes * 60, read=read_logs)
     asked = {"commit": commit, "shards": shards, "paths": paths}
     runs = [shard | checked(results[shard["session"]], {**asked, "shard": shard["shard"]}) if "session" in shard else shard
             for shard in runs]
     counts: Counter[str] = Counter()
+    for slot, shard in zip(slots, runs, strict=True):
+        if "error" not in shard:
+            remember(slot, shard["session"])
     for shard in runs:
         counts.update(shard.get("counts", {}))
     report = {
