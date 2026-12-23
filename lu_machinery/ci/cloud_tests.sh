@@ -164,14 +164,14 @@ run_tests() {
   ln -s "$RUNNER_TEMP/node/bin/node" "$RUNNER_TEMP/node/bin/npm" "$local_bin/bwrap" "$work/toolchain/"
   rm -rf lu_machinery "$RUNNER_TEMP/src"
   started=$SECONDS
-  local -a limits=(-o timeout=120 -o timeout_method=thread) # not-a-parameter: the values of tests.yml
+  local -a limits=(-o timeout=120 -o timeout_method=thread -o xfail_strict=true) # not-a-parameter: the values of tests.yml
   env -i PATH="$work/toolchain:/usr/bin:/bin:$RUNNER_TEMP/trufflehog" HOME="$work/home" TMPDIR="$work/tmp" \
     LU_TEST_WHEEL="$(echo "$dist"/*.whl)" LEARN_UKRAINIAN_CP_PG_DSN="$LEARN_UKRAINIAN_CP_PG_DSN" \
     LEARN_UKRAINIAN_PYTHON="$venv/bin/python" "${scanners[@]}" \
     "$venv/bin/python" -I -B -m pytest -n logical --dist=worksteal --max-worker-restart=0 -p no:cacheprovider \
     --rootdir="$PWD" -o addopts= "${limits[@]}" -o faulthandler_timeout=0 \
     -W ignore::DeprecationWarning -q --tb=short --junitxml="$work/pytest.xml" "${files[@]}" || code=$?
-  "$venv/bin/python" -I - "$commit" "$shard" "$shards" "$code" "$((SECONDS - started))" "${#files[@]}" \
+  "$venv/bin/python" -I - "$commit" "$shard" "$shards" "$code" "$((SECONDS - started))" "$work/files" \
     "$work/pytest.xml" "$local_bin/bwrap" > "$RUNNER_TEMP/result.json" <<'PY'
 import collections
 import json
@@ -179,16 +179,24 @@ import pathlib
 import subprocess
 import sys
 
+from lu_machinery.ci import pg_skip_guard
 from lu_machinery.ci.junit_results import parse_junit
 
 commit, shard, shards, code, seconds, files, junit, bwrap = sys.argv[1:]
 results = parse_junit([pathlib.Path(junit)])
-bad = [r for r in results if r.outcome in ("failed", "error")]
+files = pathlib.Path(files).read_text().splitlines()
+bad = [(r.node_id, r.outcome, r.message) for r in results if r.outcome in ("failed", "error")]
+# As tests.yml: a file without a passing test, or a skipped Postgres test, fails the run.
+passed = {r.node_id.split("::")[0] for r in results if r.outcome == "passed"}
+silent = [(path, "error", "no test of this file passed") for path in files if path not in passed]
+skips = pg_skip_guard.check(results, pg_skip_guard.postgres_test_files(pathlib.Path.cwd()))[0]
+bad = [*silent, *(("Postgres tests", "error", problem) for problem in skips), *bad]
 tools = [["git", "--version"], [bwrap, "--version"], ["psql", "--version"], [sys.executable, "--version"]]
 print(json.dumps({
-    "commit": commit, "shard": int(shard), "shards": int(shards), "exit": int(code), "test_seconds": int(seconds),
-    "files": int(files), "counts": collections.Counter(r.outcome for r in results),
-    "failures": [{"test": r.node_id, "outcome": r.outcome, "reason": " ".join(r.message.split())[:240 if len(bad) > 20 else 1200]} for r in bad[:150]],
+    "commit": commit, "shard": int(shard), "shards": int(shards), "exit": int(code) or int(bool(bad)), "test_seconds": int(seconds),
+    "files": len(files), "counts": collections.Counter(r.outcome for r in results),
+    "failures": [{"test": test, "outcome": outcome, "reason": " ".join(reason.split())[:240 if len(bad) > 20 else 1200]}
+                 for test, outcome, reason in bad[:150]],
     "failures_omitted": max(0, len(bad) - 150),
     "tools": [subprocess.run(t, capture_output=True, text=True, check=True).stdout.strip() for t in tools],
 }))
@@ -231,17 +239,18 @@ case "${1:-}" in
       echo "cloud_tests.sh runs only in a Claude cloud session" >&2
       exit 2
     fi
-    if ! [[ "$#" -ge 3 && "$1" =~ ^[0-9a-f]{40}$ && "$2" =~ ^[0-9]+$ && "$3" =~ ^[0-9]+$ ]]; then
+    if ! [[ "$#" -ge 3 && "$1" =~ ^[0-9a-f]{40}$ && "$2" =~ ^[1-9][0-9]?$ && "$3" =~ ^[1-9][0-9]?$ && "$2" -le "$3" ]]; then
       echo "usage: cloud_tests.sh COMMIT SHARD SHARDS [TEST_PATH...]" >&2
       exit 2
     fi
     if mkdir "$state" 2> /dev/null; then
+      date +%s > "$state/started"
       setsid nohup bash "$self" detached "$@" > /dev/null 2>&1 < /dev/null &
     fi
     deadline=$((SECONDS + call_seconds))
     until [ -f "$state/parts" ] || [ "$SECONDS" -ge "$deadline" ]; do sleep 1; done
     if [ ! -f "$state/parts" ]; then
-      echo "CLOUD-TESTS running $(($(date +%s) - $(stat -c %Y "$self")))s"
+      echo "CLOUD-TESTS running $(($(date +%s) - $(cat "$state/started")))s"
       exit 0
     fi
     # Hand out the next part, and the last one again on any further call.
