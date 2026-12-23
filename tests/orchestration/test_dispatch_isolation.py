@@ -1777,6 +1777,47 @@ def test_scope_argv_and_spawn_emit_per_worker_memory_cap_properties(tmp_path: Pa
     assert "--property=OOMPolicy=continue" in logged
 
 
+def test_a_worker_at_its_task_limit_gets_an_error_and_goes_on(tmp_path: Path) -> None:
+    """Defect class: a worker's own test starts processes without end, or its limit is not what the scope gets or is
+    not seen afterwards (#2798)."""
+    limits = iso.ScopeMemoryLimits(memory_max_bytes=1024**3, tasks_max=40)
+    assert "--property=TasksMax=40" in limits.systemd_properties()
+    assert not [item for item in iso.ScopeMemoryLimits(memory_max_bytes=1).systemd_properties() if "Tasks" in item]
+    (tmp_path / "pids.max").write_text("40\n", encoding="ascii")
+    (tmp_path / "pids.peak").write_text("40\n", encoding="ascii")
+    (tmp_path / "pids.events").write_text("max 7\n", encoding="ascii")
+    assert iso.read_cgroup_task_stats(tmp_path) == {"limit": 40, "peak": 40, "refused": 7}
+    (tmp_path / "pids.max").write_text("max\n", encoding="ascii")
+    assert iso.read_cgroup_task_stats(tmp_path)["limit"] is None
+    assert iso.read_cgroup_task_stats(tmp_path / "gone") == {"limit": None, "peak": None, "refused": None}
+
+
+def test_real_scope_refuses_a_task_over_the_limit_and_keeps_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: at the task limit the whole worker ends, or the refusal is not counted (#2798). Needs a user manager."""
+    _require_user_manager(monkeypatch)
+    nonce = uuid.uuid4().hex[:12]
+    code = (
+        "import json, subprocess\n"
+        "from lu_machinery.orchestration import dispatch_isolation as iso\n"
+        "held, error = [], None\n"
+        "try:\n"
+        "    for _ in range(60): held.append(subprocess.Popen(['sleep', '30']))\n"
+        "except OSError as exc: error = type(exc).__name__\n"
+        "for child in held: child.kill(); child.wait()\n"
+        "again = subprocess.run(['true']).returncode\n"
+        "print(json.dumps([len(held), error, again, iso.read_cgroup_task_stats(iso.own_cgroup_path())]))\n"
+    )
+    proc, launch = iso.spawn_detached_worker(
+        [_PY, "-c", code], task_id=f"probe2798{nonce}", run_nonce=nonce, env=os.environ.copy(), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, slice_unit=f"probe2798{nonce}.slice", check_probe=False,
+        allow_fallback=False, memory_limits=iso.ScopeMemoryLimits(memory_max_bytes=1024**3, tasks_max=40))
+    out, err = proc.communicate(timeout=60)
+    assert launch.mode == iso.LAUNCH_SCOPE and proc.returncode == 0, err
+    started, error, again, stats = json.loads(out)
+    assert started < 40 and error == "BlockingIOError" and again == 0
+    assert stats["limit"] == stats["peak"] == 40 and stats["refused"] >= 1
+
+
 def test_verify_cgroup_memory_cap_and_read_stats(tmp_path: Path) -> None:
     """Defect class: supervisor cgroup readback accepts mismatched/unlimited caps or fails to parse OOM/peak stats."""
     cap = 10 * 1024**3

@@ -91,6 +91,13 @@ nothing, because agent workers mostly wait on model APIs. The peer still reports
 `available_cpu` for information. In `placement.json`, `worker_limit` and a class's
 `cpu` are accepted keys with no effect. Each worker keeps its own memory cap.
 
+**Task limit.** Each worker, on main or on a peer, may hold at most `admission.worker_tasks_max`
+processes and threads together (`admission_limits.json`, packaged value 4096; systemd
+`TasksMax`). At the limit the kernel refuses the new one to the command that asked for it
+(`Resource temporarily unavailable`). Nothing is killed and the worker goes on. The task record
+holds `worker_tasks` (`limit`, `peak`, `refused`), and `worker_tasks_warning` names the limit when
+it was reached. A new value applies from the next start; each server reads its own file.
+
 Dispatches that plan on the same memory reading share its room. When the slot is reserved
 under the admission lock, workers admitted since that reading count against it, and a
 dispatch that no longer fits is refused with `does_not_fit`.

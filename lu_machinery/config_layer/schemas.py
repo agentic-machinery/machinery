@@ -1221,6 +1221,7 @@ _ADMISSION_KEYS = frozenset({
     "worker_mem_reserve_gib",
     "worker_mem_reserve_matrix_gib",
     "worker_mem_cap_gib",
+    "worker_tasks_max",
     "class_peaks",
     "memory_psi",
     "decay",
@@ -1304,6 +1305,8 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
                 f"key {key!r} must match '<provider>:<mode>'",
             )
         _require_number(val, file_path, f"admission.worker_mem_reserve_matrix_gib.{key}", min_val=0.0)
+    # Below this a harness cannot start: a provider and its supervisor alone hold up to about 100 tasks.
+    _require_int(adm["worker_tasks_max"], file_path, "admission.worker_tasks_max", min_val=256)  # not-a-parameter: validation floor
     worker_caps = _require_dict(adm["worker_mem_cap_gib"], file_path, "admission.worker_mem_cap_gib")
     _check_keys(
         worker_caps,

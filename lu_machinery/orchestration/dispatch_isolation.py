@@ -140,8 +140,13 @@ class ScopeMemoryLimits:
     memory_high_bytes: int | None = None
     memory_swap_max_bytes: int = 0
     oom_policy: str = "continue"
+    # Processes and threads together (``pids.max``). At the limit the kernel refuses a new one to the command that asks;
+    # nothing is killed. ``None`` keeps the user manager's default.
+    tasks_max: int | None = None
 
     def __post_init__(self) -> None:
+        if self.tasks_max is not None and (type(self.tasks_max) is not int or self.tasks_max <= 0):
+            raise ValueError("tasks_max must be a positive integer")
         if type(self.memory_max_bytes) is not int or self.memory_max_bytes <= 0:
             raise ValueError("memory_max_bytes must be a positive integer")
         high = self.memory_max_bytes if self.memory_high_bytes is None else self.memory_high_bytes
@@ -159,6 +164,7 @@ class ScopeMemoryLimits:
             f"--property=MemoryMax={self.memory_max_bytes}",
             f"--property=MemorySwapMax={self.memory_swap_max_bytes}",
             f"--property=OOMPolicy={self.oom_policy}",
+            *(() if self.tasks_max is None else (f"--property=TasksMax={self.tasks_max}",)),
         )
 
 
@@ -352,6 +358,16 @@ def read_cgroup_memory_stats(cgroup_dir: Path) -> dict[str, int | None]:
         if len(parts) == 2 and parts[0] == "oom_kill" and parts[1].isdigit():
             stats["oom_kill"] = int(parts[1])
             break
+    return stats
+
+
+def read_cgroup_task_stats(cgroup_dir: Path) -> dict[str, int | None]:
+    """A cgroup's task limit, its peak, and how often the kernel refused a new task there; ``None`` where unreadable."""
+    stats: dict[str, int | None] = {"limit": None, "peak": None, "refused": None}
+    for key, filename in (("limit", "pids.max"), ("peak", "pids.peak"), ("refused", "pids.events")):
+        with contextlib.suppress(OSError, UnicodeError):
+            raw = (cgroup_dir / filename).read_text(encoding="ascii").removeprefix("max ").strip()
+            stats[key] = int(raw) if raw.isdigit() else None
     return stats
 
 

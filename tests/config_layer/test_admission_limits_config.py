@@ -326,6 +326,7 @@ def test_decision_consumers_use_decision_thresholds_without_rereading_env(
     [
         ({"admission": {"max_load_per_cpu": 10**400}}, "admission.max_load_per_cpu"),  # overflows a float
         ({"admission": {"unknown_limit": 1}}, "admission.unknown_limit"),
+        ({"admission": {"worker_tasks_max": 100}}, "admission.worker_tasks_max"),  # no provider could start
         ({"admission": {"max_live_write_workers": True}}, "admission.max_live_write_workers"),
         ({"admission": {"write_scaler": {"floor": 5, "ceiling": 2, "cadence_s": 60}}}, "admission.write_scaler.floor"),
         ({"admission": {"write_scaler": {"floor": 1, "ceiling": 2, "cadence_s": 7200}}}, "admission.write_scaler.cadence_s"),

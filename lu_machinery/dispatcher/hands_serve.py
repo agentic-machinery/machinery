@@ -1143,6 +1143,7 @@ class Host:
             finally:
                 os.close(fd)
         cgroup_path = gate.get("cgroup")
+        tasks: dict[str, int | None] | None = None
         mem_stats: dict[str, int | None] = {
             "oom_kill": None,
             "memory_peak_bytes": None,
@@ -1157,10 +1158,11 @@ class Host:
             mem_stats["memory_peak_bytes"] = live_stats["memory_peak_bytes"]
             if live_stats["memory_max_bytes"] is not None:
                 mem_stats["memory_max_bytes"] = live_stats["memory_max_bytes"]
+            tasks = dispatch_isolation.read_cgroup_task_stats(cg_dir)
         placement_base._write_json(launch / "seal", {
             "launch_digest": recorded.get("launch_digest"), "invocation_id": invocation,
             "service_result": os.environ.get("SERVICE_RESULT"), "exit_code": os.environ.get("EXIT_CODE"),
-            "exit_status": exit_status, "files": files, "memory": mem_stats,
+            "exit_status": exit_status, "files": files, "memory": mem_stats, "tasks": tasks,
         }, root=self.root, exclusive=True)
         return 0
 
