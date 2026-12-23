@@ -3272,6 +3272,14 @@ def _require_clean_update(repo_root: Path, *, reviewed: str, base: object, head:
         raise RecordError(f"{HEAD_MOVED}: {exc}") from exc
 
 
+def review_comments(comments: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The comments without carried approvals: a PR's lineage holds only what reviewers read."""
+    return [
+        item for item in comments
+        if not (isinstance(body := item.get("body"), str) and (parse_marker(body) or {}).get("carried_from"))
+    ]
+
+
 def _require_approval_to_carry(
     comments: Sequence[Mapping[str, Any]], login: str, runs: Sequence[ReviewRun], *,
     task_id: str, started: str, reviewed: str, repository: str, low_tier: bool,
@@ -3279,11 +3287,7 @@ def _require_approval_to_carry(
     """This review's own approval stands at ``reviewed``, and the PR's whole review lineage is settled there."""
     from lu_machinery.review.review_lineage import LineageRefused, check_lineage
 
-    # Only what reviewers read counts; a carried approval on record is this command's own earlier result.
-    reviews = [
-        item for item in comments
-        if not (isinstance(body := item.get("body"), str) and (parse_marker(body) or {}).get("carried_from"))
-    ]
+    reviews = review_comments(comments)
     if not any(
         (marker["task"], marker["started"], marker["sha"], marker["verdict"]) == (task_id, started, reviewed, "APPROVED")
         for _, marker in _trusted_markers(reviews, login)

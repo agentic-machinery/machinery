@@ -10,6 +10,7 @@ import pytest
 from lu_machinery.dispatcher.git import review_budget_lock
 from lu_machinery.orchestration.integration_sweep import lookup_verdict, parse_marker
 from lu_machinery.review import record_cf_verdict as recorder
+from lu_machinery.review import repair_round
 from lu_machinery.review.review_lineage import check_lineage, dispatched_rounds, lineage_runs
 from tests.review.record_support import (
     BRANCH,
@@ -102,6 +103,46 @@ def test_a_carried_approval_is_the_base_of_no_other_one(carry):
     # The same newer main merged onto the reviewed head itself is one clean update again.
     carry.heads.append(carry.commit(carry.files(1, 0, "later update\n"), carry.approved, newer))
     assert carry.record()["carried_from"] == carry.approved
+
+
+@pytest.mark.parametrize("onto", ["approved", "candidate"])
+@pytest.mark.parametrize("change", ["conflict", "ci fix", "ci fix of the carried head"])
+def test_a_repair_round_after_a_carried_approval_starts_from_the_reviewed_head(carry, monkeypatch, tmp_path, onto, change):
+    """Defect class: the carried approval counts as its seat's latest review, so no repair round is ever admitted."""
+    carry.record()
+    carry.heads.append(carry.candidate)
+    carry.record()
+    parent = getattr(carry, onto)
+    if change == "conflict":
+        newer = carry.commit(carry.files(3, 0, "base update\n"), carry.base)
+        carry.git("update-ref", "refs/heads/main", newer)
+        head = carry.commit(carry.files(4, 0, "base update\n"), parent, newer)
+    else:
+        head = carry.commit(carry.files(2, 0, "base update\n" if onto == "candidate" else "original\n"), parent)
+    failed = carry.candidate if change == "ci fix of the carried head" else carry.approved
+    monkeypatch.setattr(repair_round, "required_workflows", lambda _repository: [".github/workflows/ci-gate.yml"])
+    github = repair_round.GitHubReads(
+        failed_runs=lambda sha: [{
+            "id": 1, "head_sha": failed, "event": "pull_request", "conclusion": "failure",
+            "path": ".github/workflows/ci-gate.yml",
+        }] if sha == failed else [],
+        queue_runs=list, commit_tree=lambda _: None, closing_issues=list,
+    )
+
+    def admit():
+        return repair_round.admit_repair_round(
+            repository=REPOSITORY, number=42, branch=BRANCH, head=head, comments=carry.comments, login="fleet",
+            task_root=carry.tasks, repo_root=recorder._review_repository_root(), receipt_root=tmp_path / "receipts",
+            github=github,
+        )
+
+    if change == "ci fix of the carried head":
+        with pytest.raises(repair_round.RepairRefused, match="no failed CI run is tied to the approved head"):
+            admit()
+        return
+    receipt = admit()
+    assert (receipt["approved_head"], receipt["approved_seats"]) == (carry.approved, ["openai"])
+    assert receipt["class"] == (repair_round.CONFLICT_RESOLUTION if change == "conflict" else repair_round.CI_FIX)
 
 
 def _moved_head(carry, change):

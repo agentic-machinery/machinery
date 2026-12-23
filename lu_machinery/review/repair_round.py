@@ -403,8 +403,8 @@ def admit_repair_round(
         # Lineage keys and receipts keep the stored spelling; GitHub is read at the row's active slug.
         entry = _registry_entry(repository)
         github = github_reads(entry[0].active_github if entry else repository, number)
-    markers = recorder._trusted_markers(comments, login)
-    others = [marker for _, marker in markers if marker["sha"] != head and not marker.get("carried_from")]
+    comments = recorder.review_comments(comments)
+    others = [marker for _, marker in recorder._trusted_markers(comments, login) if marker["sha"] != head]
     if not others:
         raise RepairRefused(LINEAGE, f"PR #{number} has no reviewed head before {head}")
     approved = others[-1]["sha"]
