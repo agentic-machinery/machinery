@@ -1962,6 +1962,13 @@ def test_grok_parse_response_cancel_crash_malformed_replay_fail_closed():
         assert needle.lower() in (result.stderr_excerpt or "").lower()
 
 
+@pytest.fixture
+def seats_open_over_acp(monkeypatch):
+    """Cursor and Pool without their refusal, for the tests of the launch that it keeps shut (#3410)."""
+    for seat in ("cursor", "pool"):
+        monkeypatch.delitem(acpx_module.ACPX_TEXT_ONLY_REFUSALS, seat)
+
+
 # Mechanism tests that need a pin other than the live wire pin install this stand-in.
 CURSOR_STAND_IN_PIN = "stand-in-cursor-pin-high"
 
@@ -1981,6 +1988,7 @@ def _install_cursor_stand_in_pin(monkeypatch):
         (AcpxPoolShadowAdapter, "pool", "pool", None, None),
     ],
 )
+@pytest.mark.usefixtures("seats_open_over_acp")
 def test_builtin_discussion_seats_are_fixed_active_only_and_confined(
     tmp_path, monkeypatch, adapter_class, participant, acpx_agent, fixed_model, auth_env
 ):
@@ -2054,6 +2062,7 @@ def test_builtin_discussion_seats_are_fixed_active_only_and_confined(
         assert "CLAUDE_CODE_EXECUTABLE" not in plan.env_overrides
 
 
+@pytest.mark.usefixtures("seats_open_over_acp")
 def test_cursor_acp_uses_existing_key_without_interactive_auth(tmp_path, monkeypatch):
     _stub_binary(monkeypatch, tmp_path)
     _install_cursor_stand_in_pin(monkeypatch)
@@ -2081,6 +2090,7 @@ def test_cursor_acp_uses_existing_key_without_interactive_auth(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("route", ["codex", "grok", "cursor"])
+@pytest.mark.usefixtures("seats_open_over_acp")
 def test_acp_node_spawn_env_drops_node_resolution_controls(tmp_path, monkeypatch, route):
     """R95 (C-4952): NODE_OPTIONS/NODE_PATH leaking into ACP Node processes would load unauthenticated modules."""
     hostile = {"NODE_OPTIONS": "--conditions=react-native", "NODE_PATH": str(tmp_path / "planted")}
@@ -2176,6 +2186,7 @@ def _cursor_acp_plan(tmp_path, monkeypatch, model):
         (CURSOR_STAND_IN_PIN, CURSOR_STAND_IN_PIN, True),
     ],
 )
+@pytest.mark.usefixtures("seats_open_over_acp")
 def test_cursor_acp_invocation_carries_a_concrete_pin(tmp_path, monkeypatch, model, sent, stand_in):
     """Operator decision 2026-09-30 (#9274): a Cursor consult or discussion never runs Auto."""
     if stand_in:
@@ -2195,6 +2206,7 @@ def test_cursor_acp_invocation_carries_a_concrete_pin(tmp_path, monkeypatch, mod
         assert "fast" not in plan.metadata
 
 
+@pytest.mark.usefixtures("seats_open_over_acp")
 def test_cursor_acp_omitted_model_uses_allowlisted_wire_pin(tmp_path, monkeypatch):
     """Defect: a Cursor ACP default outside the allowlist refuses before spawn, and the CLI slug is not an ACP model id."""
     assert acpx_module.CURSOR_ACP_MODEL == "grok-4.7-high"
@@ -2207,6 +2219,7 @@ def test_cursor_acp_omitted_model_uses_allowlisted_wire_pin(tmp_path, monkeypatc
     assert plan.metadata["fast"] is True
 
 
+@pytest.mark.usefixtures("seats_open_over_acp")
 def test_cursor_acp_records_executed_grok_id_and_fast_flag(tmp_path, monkeypatch):
     """Provenance defect: an omitted-model Cursor ACP ask records grok-4.7-high while argv runs grok-4.7."""
     from unittest.mock import patch
@@ -2237,6 +2250,7 @@ def test_cursor_acp_records_executed_grok_id_and_fast_flag(tmp_path, monkeypatch
         ("grok-4.7-fast", "CURSOR_MODEL_NOT_APPROVED"),
     ],
 )
+@pytest.mark.usefixtures("seats_open_over_acp")
 def test_cursor_acp_refuses_auto_and_unpinned_models(tmp_path, monkeypatch, model, code):
     message = "allowed pins" if code == "adapter_refused" else code
     with pytest.raises(AcpxShadowRefusalError, match=message) as raised:
@@ -2244,6 +2258,7 @@ def test_cursor_acp_refuses_auto_and_unpinned_models(tmp_path, monkeypatch, mode
     assert raised.value.failure_code == "adapter_refused"
 
 
+@pytest.mark.usefixtures("seats_open_over_acp")
 def test_cursor_acp_variant_refusal_writes_typed_usage_record(tmp_path, monkeypatch):
     from lu_machinery.agent_runtime import runner
 

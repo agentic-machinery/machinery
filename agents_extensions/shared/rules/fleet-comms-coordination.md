@@ -240,6 +240,8 @@ Any other participant count is rejected before a conversation begins. Operators
 can inspect the direct command with
 `.venv/bin/python -I -m lu_machinery.fleet_comms acp-discuss --help`.
 Selection starts no process at cold start and does not change `dispatch.py`.
+Cursor and Pool are refused over ACP: those seats cannot be started without tools
+([seat table](../../../docs/runbooks/acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat)).
 The default is two rounds and the hard maximum is three.
 
 **ACP is intercommunication only — never review** (operator 2026-08-23,

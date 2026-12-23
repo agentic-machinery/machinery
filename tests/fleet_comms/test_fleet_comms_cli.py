@@ -334,19 +334,19 @@ def test_supported_bridge_command_defaults_to_durable_acp(
     args = SimpleNamespace(
         channel="architecture",
         body="Compare the bounded options.",
-        with_agents="cursor,pool",
+        with_agents="claude,deepseek",
         max_rounds=2,
         review=False,
         models=None,
     )
 
     assert _discuss.handle_discuss(args) == 0
-    assert observed["participants"] == ("cursor", "pool")
+    assert observed["participants"] == ("claude", "deepseek")
     assert observed["initiator"] == "codex"
     assert "Compare the bounded options." in str(observed["prompt"])
     assert "--- monitor: project state" not in str(observed["prompt"])
     output = capsys.readouterr().out
-    assert "transport: ACP (cursor, pool)" in output
+    assert "transport: ACP (claude, deepseek)" in output
     assert "conversation: conversation_" in output
     from lu_machinery.fleet_comms.authority import AuthorityService
 

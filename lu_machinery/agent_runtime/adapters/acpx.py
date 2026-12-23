@@ -680,6 +680,8 @@ ACPX_PARTICIPANT_CATALOG_TRANSPORTS: dict[str, str] = {
 # with them is refused before the prompt is sent, and health never offers them (#3410).
 ACPX_TEXT_ONLY_REFUSALS: dict[str, str] = {
     "agy": "the AGY CLI runs its web search even when its settings deny every tool",
+    "cursor": "no way to start the Cursor CLI without its tools is proven",
+    "pool": "no way to start the Pool CLI without its tools is proven",
 }
 ACPX_PARTICIPANT_EFFORTS: dict[str, str] = {
     "claude": "high",
