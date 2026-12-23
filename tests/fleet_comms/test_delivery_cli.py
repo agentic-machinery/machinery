@@ -834,6 +834,24 @@ def test_batch_problem_with_one_message_neither_hides_nor_settles_another(plane,
     assert invoke(capsys, "status", bad)["state"] == "running"
 
 
+def test_batch_limit_is_not_used_up_by_unreadable_or_newly_returned_mail(plane, capsys):
+    """Defect class: a small batch never gets past an unreadable message, or drops the reader's own lease."""
+    bad, returned, held = fill(plane, ("unreadable", "question"), ("returned", "message"), ("held", "message"))
+    with AuthorityService(root=plane) as service:
+        message = service.get_message(service.get_delivery(bad).message_id)
+        service.store.get(message.body_artifact_id).blob_path.unlink()
+        service.store.connection.execute(
+            "UPDATE authority_deliveries SET attempt_count = 1, fence_token = 1 WHERE delivery_id = ?", (returned,))
+        service.store.connection.execute(
+            "UPDATE authority_deliveries SET state = 'running', lease_owner = 'seat-1', fence_token = 1,"
+            " lease_expires_at = '2099-01-01T00:00:00Z' WHERE delivery_id = ?", (held,))
+        service.store.connection.commit()
+    for limit, readable in (("1", ["held"]), ("1", ["held"]), ("2", ["held", "returned"])):
+        rows = batch(capsys, *ALL, "--limit", limit, expected=EXIT_ERROR)["deliveries"]
+        assert [row["body"] for row in rows if "body" in row] == readable
+        assert [row["delivery_id"] for row in rows if "error" in row] == [bad]
+
+
 def test_batch_settle_keeps_an_outcome_recorded_by_an_earlier_session(plane, capsys):
     """Defect class: settling replaces the outcome a predecessor recorded, so its proof is lost."""
     (delivery_id,) = fill(plane, ("order", "message"))

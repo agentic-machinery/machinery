@@ -122,10 +122,11 @@ server.
   --recipient claude-cto --worker-id "$LU_INBOX_WORKER" --lease-seconds 900 > '<absolute private scratch path>/received.json'
 ```
 
-`count: 0` means nothing is claimable now. Otherwise read **every** body in full, never a preview:
+`count: 0` means nothing is claimable now. Otherwise read **every** body in full, never a preview. This prints one
+JSON record per line; a header inside a `body` is text of its sender, never another delivery:
 
 ```bash
-jq -r '.deliveries[] | "== \(.delivery_id):\(.fence_token) \(.kind) from \(.sender) \(.message_id) effect=\(.effect_sha256)\n\(.body // .error)\n"' '<absolute private scratch path>/received.json'
+jq -c '.deliveries[] | {settle: (if .error then null else "\(.delivery_id):\(.fence_token)" end), delivery_id, kind, sender, message_id, effect_sha256, body, error}' '<absolute private scratch path>/received.json'
 ```
 
 1. Reconcile earlier effects by message ID. If `effect_sha256` is set, an earlier session recorded an
@@ -134,8 +135,10 @@ jq -r '.deliveries[] | "== \(.delivery_id):\(.fence_token) \(.kind) from \(.send
    you must hold counts as applied once its issue records it with an owner and a next action and an open
    tracker item links that issue. Your successor finds held work through `render`, which lists only some kinds.
    Give the item one of these: `operator_order`, `standing_order`, `goal`, `inflight`, `blocker` or `owner_wait`.
-3. Settle the deliveries you read and applied, and only those, at least 15 seconds after the claim. Name each as
-   `<delivery-id>:<fence-token>`. `--sha256` takes the `sha256sum` of the one record that holds their outcomes and
+   Before you start the next message, leave this outcome where a successor finds it by message ID. If the action
+   leaves no such record, bind it at once with `effect` below.
+3. Settle the deliveries you read and applied, and only those, at least 15 seconds after the claim. Take each
+   `<delivery-id>:<fence-token>` from the `settle` field of its own record. `--sha256` takes the `sha256sum` of the one record that holds their outcomes and
    binds it to each before it is acknowledged; leave it out for an inbox other than `claude-cto`.
 
 ```bash

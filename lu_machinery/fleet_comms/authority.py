@@ -1692,8 +1692,8 @@ class AuthorityService:
         """Claim all waiting deliveries, or the first ``limit``, in one transaction, as ``claim_next_delivery`` does.
 
         Each delivery gets its own lease, fence token and attempt row. The worker's current
-        leases are returned too, with their fence and expiry unchanged. A question comes
-        first: its sender gave it that kind, and no body is inspected.
+        leases are returned too, before new mail, with their fence and expiry unchanged. A
+        question comes first: its sender gave it that kind, and no body is inspected.
         """
         (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE, claiming=True)
         recipient_name = _nonempty(target.recipient, field="recipient")
@@ -1713,7 +1713,7 @@ class AuthorityService:
                      AND ((d.state = 'running' AND d.lease_owner = ?)
                           OR (d.state = 'queued' AND d.attempt_count < ?
                               AND (d.deadline_at IS NULL OR d.deadline_at > ?)))
-                   ORDER BY m.kind <> 'question', d.created_at ASC, d.delivery_id ASC""",
+                   ORDER BY m.kind <> 'question', d.state <> 'running', d.created_at ASC, d.delivery_id ASC""",
                 (recipient_name, bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient_name)), _SUPERVISORY_REQUEST_KIND,
                  worker, max_attempts, now_value),
             ).fetchall()

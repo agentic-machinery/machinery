@@ -1029,25 +1029,32 @@ def _received_delivery(service: Any, lease: Any, worker_id: str, *, body: bool) 
 
 
 def _receive_all(service: Any, args: argparse.Namespace) -> int:
-    """Claim and print every waiting delivery; an unreadable one is named and hides no other."""
+    """Claim and print the waiting deliveries; an unreadable one is named and takes no other's place."""
     from lu_machinery.fleet_comms.artifacts import ArtifactStoreError
     from lu_machinery.fleet_comms.authority import AuthorityServiceError
 
-    rows: list[dict[str, Any]] = []
-    errors = 0
-    for lease in service.claim_deliveries(
-        args.recipient, args.worker_id, limit=args.limit,
-        lease_seconds=args.lease_seconds, max_attempts=args.max_attempts,
-    ):
-        try:
-            rows.append(_received_delivery(service, lease, args.worker_id, body=True))
-        except (AuthorityServiceError, ArtifactStoreError, OSError) as exc:
-            # No fence token: a message nobody could read must not reach a settle list.
-            errors += 1
-            reason = str(exc) if isinstance(exc, AuthorityServiceError) else "delivery_body_unavailable"
-            rows.append({"delivery_id": lease.delivery.delivery_id, "error": reason})
+    rows: dict[str, dict[str, Any]] = {}
+    errors, limit = 0, args.limit
+    while True:
+        for lease in service.claim_deliveries(
+            args.recipient, args.worker_id, limit=limit,
+            lease_seconds=args.lease_seconds, max_attempts=args.max_attempts,
+        ):
+            delivery_id = lease.delivery.delivery_id
+            if delivery_id in rows:
+                continue
+            try:
+                rows[delivery_id] = _received_delivery(service, lease, args.worker_id, body=True)
+            except (AuthorityServiceError, ArtifactStoreError, OSError) as exc:
+                # No fence token: a message nobody could read must not reach a settle list.
+                errors += 1
+                reason = str(exc) if isinstance(exc, AuthorityServiceError) else "delivery_body_unavailable"
+                rows[delivery_id] = {"delivery_id": delivery_id, "error": reason}
+        if limit is None or limit == args.limit + errors:
+            break
+        limit = args.limit + errors
     sys.stdout.write(_json_dump({
-        "deliveries": rows, "count": len(rows), "errors": errors, "content_included": bool(rows),
+        "deliveries": list(rows.values()), "count": len(rows), "errors": errors, "content_included": bool(rows),
     }))
     return EXIT_ERROR if errors else EXIT_OK
 
@@ -1346,7 +1353,7 @@ def _add_deliveries_parser(sub: Any) -> None:
             operation.add_argument("--lease-seconds", type=int, default=300, help="Positive lease duration in seconds (default: 300)")
             operation.add_argument("--max-attempts", type=int, default=3, help="Positive delivery attempt limit (default: 3)")
             if name == "receive-all":
-                operation.add_argument("--limit", type=int, default=None, help="Most deliveries to return (default: all)")
+                operation.add_argument("--limit", type=int, default=None, help="Most readable deliveries to return (default: all)")
         elif name == "settle":
             operation.add_argument("items", nargs="+", type=_settle_item, metavar="DELIVERY:FENCE",
                                    help="delivery_id and fence_token of one received delivery, joined by a colon")
