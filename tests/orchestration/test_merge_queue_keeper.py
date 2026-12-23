@@ -259,6 +259,35 @@ def test_queued_with_cf_at_head_is_kept(tmp_path: Path) -> None:
     assert json.loads(path.read_text())["queued"]["42"] == HEAD_A
 
 
+def test_drafts_and_held_prs_cost_no_read_beyond_the_snapshot(tmp_path: Path) -> None:
+    """Defect class: a run's length grows with open PRs that cannot enter the queue (#3379)."""
+    held = {"totalCount": 1, "pageInfo": {"hasNextPage": False}, "nodes": [{"name": "hold"}]}
+    fake = FakeGitHub()
+    rows = [pr(number=n, id=f"PR_{n}", **({"isDraft": True} if n % 2 else {"labels": held})) for n in range(100, 200)]
+    fake.snapshot = lambda branches: {  # type: ignore[method-assign]
+        "prs": [*rows, fake.row], "queues": {"main": True}, "remaining": 3000, "cost": 10,
+    }
+    read: list[int] = []
+
+    def counted(original: Any) -> Any:
+        return lambda number: (read.append(number), original(number))[1]
+
+    for name in ("comments", "pr_file_rows", "current", "timeline"):
+        setattr(fake, name, counted(getattr(fake, name)))
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"queued": {}, "approved": {"100": HEAD_A}, "ejections": {f"101:{HEAD_A}": [7]}}))
+
+    lines, failed = keeper.run(fake, path, apply=True)
+
+    assert not failed and ("enqueue", (42, HEAD_A)) in fake.actions
+    assert set(read) == {42, 101}  # 101 still owes the report of its queue exit
+    assert sum("reason=hold" in line for line in lines) == 50 and sum("reason=draft" in line for line in lines) == 50
+    assert json.loads(path.read_text())["approved"]["100"] == HEAD_A
+    read.clear()
+    keeper.run(fake, path, apply=True)
+    assert set(read) == {42}  # reported once, then as cheap as the others
+
+
 def test_queued_without_cf_at_head_is_revoked(tmp_path: Path) -> None:
     fake = FakeGitHub(pr(isInMergeQueue=True))
     fake.comments_rows = []

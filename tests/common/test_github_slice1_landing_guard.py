@@ -885,6 +885,34 @@ def test_landing_flow_adapters_admit_at_zero(tmp_path, monkeypatch):
     ]
 
 
+def test_queue_snapshot_reads_the_detail_of_mergeable_candidates_only(tmp_path, monkeypatch):
+    """Defect class: the snapshot costs one more request for every draft and held pull request (#3379)."""
+    states = {1: {"draft": True}, 2: {"labels": [{"name": "hold"}]}, 3: {"title": "[hold] later"}, 4: {}}
+    rows = [
+        {"number": n, "node_id": f"PR_{n}", "title": "t", "state": "open", "draft": False, "labels": [],
+         "head": {"sha": HEAD}, "base": {"ref": "main"}, **state}
+        for n, state in states.items()
+    ]
+
+    def reply(method, endpoint, body):
+        if endpoint == "graphql":
+            members = {f"p{n}": {"isInMergeQueue": n == 2, "autoMergeRequest": None} for n in states}
+            data = {"rateLimit": {"remaining": 4000, "cost": 1}, "repository": {**members, "q0": {"url": "u"}}}
+            return gh.Response(200, {}, json.dumps({"data": data}).encode())
+        value = {**rows[3], "mergeable_state": "clean"} if endpoint.endswith("/pulls/4") else rows
+        return gh.Response(200, {}, json.dumps(value).encode())
+
+    wire = Wire(reply)
+    client = store(tmp_path, wire)
+    monkeypatch.setattr(gh, "GitHubClient", lambda **kwargs: client)
+    result = gh.queue_read("queue-snapshot", "o/r", {"branches": ["main"]}, capture_output=True, text=True)
+    assert result.returncode == 0
+    assert [call[2].split("?")[0] for call in wire.sent] == ["repos/o/r/pulls", "repos/o/r/pulls/4", "graphql"]
+    nodes = json.loads(result.stdout)["data"]["repository"]["pullRequests"]["nodes"]
+    assert [(node["number"], node["isInMergeQueue"]) for node in nodes] == [(1, False), (2, True), (3, False), (4, False)]
+    assert nodes[3]["mergeStateStatus"] == "CLEAN" and nodes[3]["headRefOid"] == HEAD
+
+
 def test_every_refusal_reason_is_from_the_closed_set():
     assert gh.REFUSAL_REASONS == REASONS
     assert gh.LANDING_RESERVE == 500 and gh.RESERVE == 10
