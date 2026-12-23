@@ -29,10 +29,12 @@ from lu_machinery.intake.persist import (
     persist_items,
 )
 from lu_machinery.intake.secnews import collect_secnews
+from lu_machinery.intake.site_updates import file_site_updates
 from lu_machinery.intake.stack_inventory import _default_repo_root, build_coverage_report
 from lu_machinery.intake.triage import LlmRunner, triage_items
 
 CollectorFn = Callable[[], CollectorResult]
+SiteUpdatesFn = Callable[..., dict[str, Any]]
 
 
 def _resolve_optional_repos(
@@ -131,9 +133,13 @@ def run_intake(
     news_api_url: str | None = None,
     direct_add_fn: DirectAddFn | None = None,
     cto_publisher: CtoPublisher | None = None,
+    site_updates_fn: SiteUpdatesFn | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Run selected collectors, triage only unseen items, persist idempotently, and alert CTO on HIGH."""
+    """Run selected collectors, triage only unseen items, persist idempotently, and alert CTO on HIGH.
+
+    ``site_updates_fn`` files site update issues for all collected items. Without it nothing is filed.
+    """
     current_now = (now or datetime.now(UTC)).astimezone(UTC)
     overrides = collector_overrides or {}
 
@@ -258,6 +264,15 @@ def run_intake(
         runtime_errors.append(f"alert_state:{exc.reason}")
         alert = {"sent": False, "reason": f"alert_state_failed:{exc.reason}", "high_count": 0}
 
+    site_updates = (
+        site_updates_fn(
+            all_items, checkouts=advisories_repo_dirs or {}, dry_run=dry_run, now=current_now, state_dir=state_dir,
+        )
+        if site_updates_fn is not None
+        else {"issues": [], "undecided": [], "errors": []}
+    )
+    runtime_errors.extend(site_updates["errors"])
+
     has_error = (
         any(r.status == "error" for r in collector_results)
         or bool(persistence.get("errors"))
@@ -281,6 +296,7 @@ def run_intake(
         "verdicts": {k: v.to_dict() for k, v in verdicts.items()},
         "persistence": persistence,
         "cto_alert": alert,
+        "site_updates": site_updates,
         "errors": collector_errors + list(persistence.get("errors") or ()) + runtime_errors,
     }
 
@@ -397,6 +413,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         infra_repo=args.infra_repo,
         product_repo=args.product_repo,
         state_dir=args.state_dir if args.state_dir is not None else default_state_dir(),
+        site_updates_fn=file_site_updates,
     )
     if args.json:
         print(json.dumps(report, sort_keys=True))

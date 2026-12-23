@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -1793,3 +1794,23 @@ def test_turn_cannot_obtain_writer_scope_or_expose_its_nonce(tasks, ssh, monkeyp
     monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, "/peer/checkout")
     with pytest.raises(ValueError, match="relay_scope_refused"):
         ownership._load_record(COORD_TASK)
+
+
+def test_a_started_reviews_nonce_reaches_the_worker_before_ssh_ends(tmp_path):
+    """Defect class (#3320): the peer holds back what main already sent until ssh exits, so a worker whose shell ends
+    during the launch never sees its review's nonce."""
+    fake = tmp_path / "ssh"
+    fake.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf 'review-child\\n{'e' * 32}\\n'\nexec sleep 60\n")
+    fake.chmod(0o700)
+    request = {"verb": "review-dispatch", "task": TASK}
+    shell = subprocess.Popen(
+        [sys.executable, "-c", f"from lu_machinery.fleet_comms import peer_relay; peer_relay._ssh('main', {request!r}, 'brief')"],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}, stdout=subprocess.PIPE, text=True,
+        start_new_session=True)
+    try:
+        assert shell.stdout is not None
+        assert [shell.stdout.readline().strip() for _ in range(2)] == ["review-child", "e" * 32]
+        assert shell.poll() is None  # the launch is still going on
+    finally:
+        os.killpg(shell.pid, signal.SIGKILL)
+        shell.communicate(timeout=30)

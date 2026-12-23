@@ -21,14 +21,9 @@ import math
 import os
 import re
 import selectors
-import shutil
-import signal
 import socket
 import string
 import struct
-import subprocess
-import tempfile
-import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -39,6 +34,7 @@ from urllib.parse import urlsplit
 
 from lu_machinery.api.route_contracts import _visible_text
 from lu_machinery.common import json_depth
+from lu_machinery.ops.page_browser import PageBrowser, PageBrowserError
 
 MANIFEST_SCHEMA_VERSION = "verify-pages-manifest.v1"
 DEFAULT_PAGES_TOTAL_BUDGET_S = 60.0
@@ -48,7 +44,6 @@ MAX_BUDGET_S = 3600.0
 DEFAULT_MAX_REDIRECTS = 5
 DEFAULT_MAX_RESPONSE_BYTES = 2_000_000
 DEFAULT_MAX_WS_MESSAGE_BYTES = 8_000_000
-BROWSER_BIN_ENV = "LU_VERIFY_BROWSER_BIN"
 PROBE_HEADERS = MappingProxyType({"X-LU-Probe": "verify"})
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -86,6 +81,7 @@ REASON_CODES = frozenset(
         "non_loopback_redirect",
         "redirect_limit_exceeded",
         "browser_unavailable",
+        "browser_sandbox_unavailable",
         "browser_error",
         "browser_startup_timeout",
         "budget_exceeded",
@@ -820,19 +816,6 @@ def resolve_pointer(document: Any, pointer: str) -> tuple[bool, Any]:
     return True, current
 
 
-def _find_browser_binary() -> str | None:
-    configured = os.environ.get(BROWSER_BIN_ENV, "").strip()
-    if configured:
-        path = Path(configured)
-        return str(path) if path.is_file() and os.access(path, os.X_OK) else None
-    for name in ("google-chrome", "chromium", "chromium-browser"):
-        found = shutil.which(name)
-        if found:
-            return found
-    fallback = Path("/opt/google/chrome/chrome")
-    return str(fallback) if fallback.is_file() and os.access(fallback, os.X_OK) else None
-
-
 class _LoopbackWebSocket:
     """Minimal RFC 6455 client restricted to loopback DevTools endpoints."""
 
@@ -1117,93 +1100,34 @@ _DOM_MEASURE_JS = """(facts) => {
 }"""
 
 
-def _drain_stream(stream: Any) -> None:
-    try:
-        while stream.read(4096):
-            pass
-    except OSError:
-        pass
-
-
-_PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 _TEARDOWN_GRACE_S = 0.5
 
 
 class ChromeCdpAdapter:
-    """Real sandboxed headless Chrome CDP driver with process-wide loopback egress restriction.
+    """Headless Chrome CDP driver on :mod:`lu_machinery.ops.page_browser`.
 
-    Enforces loopback-only traffic across all targets/workers via Chrome's
-    host-resolver rules, blackhole proxy for non-loopback destinations, scrubbed
-    proxy environment, and CDP ``Fetch.enable`` + ``Target.setAutoAttach``.
-    Startup (launch, DevTools announcement, WebSocket handshake) is bounded only
-    by the run's total ``deadline``, the one declared limit for the whole run;
-    expiry there is ``browser_startup_timeout``. Process teardown uses a bounded
-    ``_TEARDOWN_GRACE_S`` SIGTERM/SIGKILL grace window.
+    The operating system keeps the browser on the port of ``base_url``; CDP ``Fetch.enable`` and
+    ``Target.setAutoAttach`` name each request that tried to leave. Startup (namespaces, launch, DevTools
+    announcement, WebSocket handshake) is bounded only by the run's total ``deadline``, the one declared limit
+    for the whole run; expiry there is ``browser_startup_timeout``.
     """
 
-    def __init__(self, *, deadline: float, browser_bin: str | None = None) -> None:
-        self._browser_bin = browser_bin or _find_browser_binary()
+    def __init__(self, *, deadline: float, base_url: str) -> None:
+        host, port, _path = require_loopback_http(base_url)
+        self._browser = PageBrowser(host, port)
         self._deadline = deadline
-        self._tmp: tempfile.TemporaryDirectory[str] | None = None
-        self._proc: subprocess.Popen[bytes] | None = None
         self._ws: _LoopbackWebSocket | None = None
         self._next_id = 0
         self._pending_events: list[dict[str, Any]] = []
 
     def __enter__(self) -> ChromeCdpAdapter:
-        if not self._browser_bin:
-            raise PageVerifyError("browser_unavailable", "headless browser binary not found")
         deadline = self._deadline
         if deadline <= time.monotonic():
             raise PageVerifyError("budget_exceeded", "total budget exhausted before browser startup")
-        tmp_base = "/tmp" if Path("/tmp").is_dir() and len(tempfile.gettempdir()) > 40 else None
-        self._tmp = tempfile.TemporaryDirectory(dir=tmp_base, prefix="lu_vp_")
-        udir = Path(self._tmp.name) / "u"
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in _PROXY_ENV_KEYS
-        }
-        env.update(
-            {
-                "TMPDIR": self._tmp.name,
-                "XDG_CONFIG_HOME": self._tmp.name,
-                "XDG_CACHE_HOME": self._tmp.name,
-            }
-        )
         try:
-            self._proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-                [
-                    self._browser_bin,
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--disable-background-networking",
-                    "--disable-component-update",
-                    "--disable-sync",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1",
-                    "--proxy-server=http://127.0.0.1:0",
-                    "--proxy-bypass-list=127.0.0.1;localhost;[::1]",
-                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                    "--disable-quic",
-                    f"--user-data-dir={udir}",
-                    "--remote-debugging-port=0",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            self.__exit__(None, None, None)
-            raise PageVerifyError("browser_unavailable", "failed to launch sandboxed headless browser") from exc
-
-        ws_url = self._read_devtools_url(deadline)
-        if self._proc.stderr is not None:
-            threading.Thread(target=_drain_stream, args=(self._proc.stderr,), daemon=True).start()
-        try:
-            self._ws = _LoopbackWebSocket(ws_url, deadline=deadline)
+            self._ws = _LoopbackWebSocket(self._browser.start(deadline), deadline=deadline)
+        except PageBrowserError as exc:
+            raise PageVerifyError(exc.reason_code, exc.detail) from exc
         except TimeoutError as exc:
             self.__exit__(None, None, None)
             raise PageVerifyError(
@@ -1217,54 +1141,11 @@ class ChromeCdpAdapter:
             raise
         return self
 
-    def _read_devtools_url(self, deadline: float) -> str:
-        assert self._proc is not None and self._proc.stderr is not None
-        fd = self._proc.stderr.fileno()
-        buf = b""
-        pattern = re.compile(rb"DevTools listening on (ws://127\.0\.0\.1:\d+/devtools/browser/\S+)")
-        timed_out = False
-        while True:
-            remaining = min(deadline - time.monotonic(), MAX_BUDGET_S)
-            if remaining <= 0:
-                timed_out = True
-                break
-            with selectors.DefaultSelector() as selector:
-                selector.register(fd, selectors.EVENT_READ)
-                if not selector.select(remaining):
-                    timed_out = True
-                    break
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            buf += chunk
-            match = pattern.search(buf)
-            if match:
-                return match.group(1).decode("ascii")
-        self.__exit__(None, None, None)
-        if timed_out:
-            raise PageVerifyError(
-                "browser_startup_timeout", "total budget expired waiting for the browser DevTools announcement"
-            )
-        raise PageVerifyError("browser_unavailable", "sandboxed headless browser exited before exposing DevTools")
-
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._ws is not None:
             self._ws.close()
             self._ws = None
-        if self._proc is not None:
-            try:
-                os.killpg(self._proc.pid, signal.SIGTERM)
-                self._proc.wait(timeout=_TEARDOWN_GRACE_S)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(self._proc.pid, signal.SIGKILL)
-                    self._proc.wait(timeout=_TEARDOWN_GRACE_S)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            self._proc = None
-        if self._tmp is not None:
-            self._tmp.cleanup()
-            self._tmp = None
+        self._browser.stop()
 
     def _send(
         self,
@@ -2563,7 +2444,7 @@ def run_pages(
         factory: Callable[[], BrowserAdapter] = (
             adapter_factory
             if adapter_factory is not None
-            else (lambda: ChromeCdpAdapter(deadline=total_deadline))
+            else (lambda: ChromeCdpAdapter(deadline=total_deadline, base_url=base_url))
         )
         try:
             with factory() as browser:

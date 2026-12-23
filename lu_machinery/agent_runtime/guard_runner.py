@@ -65,7 +65,7 @@ def _refuse(name: str, problem: str) -> str:
     return f"BLOCKED: guard {name} {problem}; refusing the call.\n"
 
 
-def _venv_guard(raw: bytes, seconds: float) -> tuple[int, str, str]:
+def _venv_guard(raw: bytes, seconds: float | None) -> tuple[int, str, str]:
     """Run the shell guard unless its own first test provably passes the command."""
     from lu_machinery.common import json_depth
     from lu_machinery.common.repo_root import machinery_path
@@ -91,8 +91,11 @@ def _venv_guard(raw: bytes, seconds: float) -> tuple[int, str, str]:
 
 
 @contextmanager
-def _isolated(name: str, raw: bytes, seconds: float, overdue_status: int) -> Iterator[None]:
-    """Give one guard its own stdin and deadline, and undo its process-wide changes."""
+def _isolated(name: str, raw: bytes, seconds: float | None, overdue_status: int) -> Iterator[None]:
+    """Give one guard its own stdin and deadline, and undo its process-wide changes.
+
+    Without ``seconds`` the caller's own alarm stays as it is.
+    """
     env, path, argv, cwd, stdin = dict(os.environ), sys.path[:], sys.argv[:], os.getcwd(), sys.stdin
 
     def overdue(_signum: int, _frame: object) -> NoReturn:
@@ -100,14 +103,16 @@ def _isolated(name: str, raw: bytes, seconds: float, overdue_status: int) -> Ite
             os.write(2, _refuse(name, f"exceeded {seconds:g}s").encode())
         os._exit(overdue_status)
 
-    previous = signal.signal(signal.SIGALRM, overdue)
+    previous = signal.signal(signal.SIGALRM, overdue) if seconds else None
     sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding=stdin.encoding, errors=stdin.errors)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
+    if seconds:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        if seconds:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
         sys.stdin, sys.path[:], sys.argv[:] = stdin, path, argv
         if dict(os.environ) != env:
             os.environ.clear()
@@ -115,7 +120,7 @@ def _isolated(name: str, raw: bytes, seconds: float, overdue_status: int) -> Ite
         os.chdir(cwd)
 
 
-def run_guard(name: str, raw: bytes, seconds: float, *, overdue_status: int = 2) -> tuple[int, str, str]:
+def run_guard(name: str, raw: bytes, seconds: float | None, *, overdue_status: int = 2) -> tuple[int, str, str]:
     """Return one guard's exit status, stdout and stderr; raise ``GuardFailure`` when it crashes.
 
     ``overdue_status`` 0 is only for a last step that decides nothing: it lets the call through.

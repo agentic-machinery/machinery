@@ -56,9 +56,9 @@ import sys
 import time
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path, PureWindowsPath
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TextIO
 
 from lu_machinery.common import json_depth
 
@@ -519,8 +519,8 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
                 raise Refused("relay_request_invalid")
     if verb in {"review-wait", "review-record", "review-finding"}:
         _token(request.get("review_task"), _TASK)
-    if verb == "review-wait":
-        _token(request.get("review_nonce"), _NONCE)
+    if "review_nonce" in request:  # without one, a wait answers for the task ID's current run (#3320)
+        _token(request["review_nonce"], _NONCE)
     if verb == "review-finding":
         _token(request.get("label"))
     for key in ("agent", "model", "effort", "job_kind", "review_task", "finding", "label", "author_model",
@@ -664,6 +664,17 @@ def _refusal(code: str, **details: Any) -> int:
     return EXIT_REFUSED
 
 
+def _ledger_owner(repository: str, number: int) -> str | None:
+    """The task main's ownership ledger names for the PR; empty for a record without one, None without a record."""
+    from lu_machinery.orchestration import pr_ownership
+
+    try:
+        handoff = pr_ownership.load(pr_ownership.state_path())["handoffs"].get(pr_ownership.pr_key(repository, number))
+        return (handoff.get("successor") or "") if handoff else None
+    except (OSError, ValueError, KeyError, TypeError, pr_ownership.OwnershipError):
+        raise Refused("relay_review_pr_unavailable") from None
+
+
 def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: str, branch: str) -> bool:
     """Whether a PR outside the writer's recorded branch is its own: ``<agent>/<task ID>`` plus any suffix.
 
@@ -673,7 +684,6 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
     another author's commits out of this writer's review.
     """
     from lu_machinery.dispatcher import store
-    from lu_machinery.orchestration import pr_ownership
     from lu_machinery.orchestration.fleet_repos import same_repository
     from lu_machinery.review import record_cf_verdict as recorder
 
@@ -689,8 +699,7 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
                 and (other.get("repository") is None or same_repository(other["repository"], repository)))
 
     try:
-        handoff = pr_ownership.load(pr_ownership.state_path())["handoffs"].get(pr_ownership.pr_key(repository, number))
-        if ((handoff and handoff.get("successor") != task)
+        if (_ledger_owner(repository, number) not in (None, task)
                 or store.list_tasks(include_archive=True, strict=True, match_record=rival)):
             return False
         listing: Any = recorder.Request("read-commits", repo=repository, number=number)
@@ -701,12 +710,16 @@ def _owns_branch(record: Mapping[str, Any], repository: str, number: int, head: 
             else len(commit["parents"]) > 1
             for commit in commits
         )
-    except (OSError, ValueError, KeyError, TypeError, pr_ownership.OwnershipError, recorder.RecordError):
+    except (OSError, ValueError, KeyError, TypeError, recorder.RecordError):
         raise Refused("relay_review_pr_unavailable") from None
 
 
-def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any]:
-    """This run's own review: ``review-dispatch`` checked the branch before naming this parent and run nonce."""
+def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """A review in the parent's repository, and whether this run dispatched it.
+
+    ``review-dispatch`` checked the branch before naming this parent and run nonce. The caller must check who owns
+    the PR of a review that another session dispatched, and only its finished verdict and labels are open to it.
+    """
     from lu_machinery.dispatcher import store
     from lu_machinery.orchestration.fleet_repos import same_repository
 
@@ -714,16 +727,17 @@ def _review_child(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict
         child = store.read(request["review_task"], request.get("review_nonce"))
     except (OSError, ValueError):
         child = None
-    if (child is None or child.get("schema_version") != 2 or child.get("mode") != "read-only"
+    own = (child is not None and child.get("parent_task_id") == parent["task_id"]
+           and child.get("parent_run_nonce") == parent["run_nonce"])
+    if (child is None or (request["verb"] == "review-wait" and not own)
+            or child.get("schema_version") != 2 or child.get("mode") != "read-only"
             or child.get("require_review_verdict") is not True
             or child.get("review_mode", "cross_family") != "cross_family"
             or child.get("task_id") != request["review_task"]
-            or child.get("parent_task_id") != parent["task_id"]
-            or child.get("parent_run_nonce") != parent["run_nonce"]
             or not same_repository(child.get("repository"), parent.get("repository"))
             or not child.get("review_branch")):
         raise Refused("relay_review_child_not_owned")
-    return child
+    return child, own
 
 
 def _queued_review(request: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -802,7 +816,7 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_parent_mismatch")
     if not repository or not isinstance(repo, str) or not repo or not isinstance(recorded, str) or not recorded:
         raise Refused("relay_review_parent_unbound")
-    child = None
+    child, own = None, False
     if verb == "review-wait" and (queued := _queued_review(request, record)) is not None:
         if queued["status"] == "queued" and request.get("timeout"):
             worker.wait(queued["task_id"], queued["run_nonce"], min(request["timeout"], TURN_WAIT_MAX_TIMEOUT_S))
@@ -812,7 +826,7 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
                 "task_id", "run_nonce", "status", "agent", "model", "limits", "position", "refusal_reason")}))
             return 124 if queued["status"] == "queued" else 1
     if verb in {"review-wait", "review-record", "review-finding"}:
-        child = _review_child(request, record)
+        child, own = _review_child(request, record)
     number, head = (child.get("pr"), child.get("pinned_head")) if child else (request.get("pr"), request["head"])
     if number is None and child is None and verb == "review-resolve":
         try:
@@ -859,8 +873,16 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if branch == recorded:
         if record.get("pr") is not None and record["pr"] != number:
             raise Refused("relay_review_pr_mismatch")
-    elif child is None and (verb == "pr-accept" or not _owns_branch(record, repository, number, head, branch)):
+        # Dispatch records a takeover's publish branch before the task accepts the PR, so only its own worktree
+        # branch or the ledger lets it act on a review that another session ordered.
+        if (child is not None and not own and (owner := _ledger_owner(repository, number)) != record["task_id"]
+                and (owner is not None or branch != record.get("worktree_branch"))):
+            raise Refused("relay_review_branch_mismatch")
+    elif not own and (verb == "pr-accept" or not _owns_branch(record, repository, number, pr["headRefOid"], branch)):
         raise Refused("relay_review_branch_mismatch")
+    # The other labels dispute the reviewer's finding: they stay with the session that ordered the review.
+    if verb == "review-finding" and not own and request["label"] != "fixed":
+        raise Refused("relay_review_label_not_owned")
 
     if local_brief is None and verb != "review-wait":
         # SSH can read task state without a shell's product and sibling checkout settings.
@@ -924,6 +946,13 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
             return int(recorder.main(args))
         if child.get("status") != "done" or not _has_sealed_digest(child):
             raise Refused("relay_review_reply_unsealed")
+        if not own:
+            verdict = None
+            with suppress(recorder.RecordError):  # the recorder below refuses such a reply with its own reason
+                verdict = recorder._item_judgments_or_review_verdict(*recorder._task(child["task_id"], store.tasks_dir()))
+            # It may be a capability failure, which the CTO can classify only while the reply is unpublished.
+            if verdict == ("BLOCKED", 0):
+                raise Refused("relay_review_blocked_without_findings")
         return int(recorder.main([*args, "--review-mode=cross_family"]))
 
 
@@ -1097,6 +1126,27 @@ def local_review_main(argv: Sequence[str]) -> int:
         return _refusal("relay_review_operation_unavailable")
 
 
+class _Relayed(io.StringIO):
+    """Collected output, except that a flush sends what is there to the caller at once.
+
+    Only the dispatcher's announcement flushes, so a peer has its review's nonce before the slow launch steps (#3320).
+    """
+
+    def __init__(self, caller: TextIO) -> None:
+        super().__init__()
+        self._caller = caller
+
+    def flush(self) -> None:
+        text = self.getvalue()
+        self.seek(0)
+        self.truncate()
+        self._caller.write(text)
+        self._caller.flush()
+
+    def fileno(self) -> int:
+        return self._caller.fileno()  # what the announcement points at the null device when the caller is gone
+
+
 def _dispatch_review(
     request: Mapping[str, Any], record: Mapping[str, Any], body: str, repo: str, pr: int, head: str, branch: str,
 ) -> int:
@@ -1117,7 +1167,7 @@ def _dispatch_review(
         argv.append(f"--task-id={request['review_task']}")
     if request.get("dry_run"):
         argv.append("--dry-run")
-    out, err = io.StringIO(), io.StringIO()
+    out, err = _Relayed(sys.stdout), io.StringIO()
     refusals: list[cli.DispatchRefusal] = []
     with redirect_stdout(out), redirect_stderr(err):
         code = cli.main(argv, initialize_process=True, refusal_out=refusals, may_wait=True)
@@ -1986,8 +2036,9 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
         sys.stderr.write(err.getvalue())
         return code
     # The reply is collected under the lock and sent after it is released: a peer that stops reading must not
-    # hold the lock settlement waits on.
-    out, err = io.StringIO(), io.StringIO()
+    # hold the lock settlement waits on. A review's two announcement lines go out before that: they fit any pipe.
+    out = _Relayed(sys.stdout) if request["verb"] == "review-dispatch" else io.StringIO()
+    err = io.StringIO()
     with store.task_state_lock(store.record_path(request["task"])), redirect_stdout(out), redirect_stderr(err):
         try:
             if request["verb"] == "publish" and request.get("kind") == "status":
@@ -2093,7 +2144,9 @@ def _ssh(alias: str, request: Mapping[str, Any], body: str | None) -> subprocess
         *(() if body is not None else ("-n",)), "--", alias, text,
     ]
     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        argv, input=body.encode("utf-8") if body is not None else None, capture_output=True,
+        argv, input=body.encode("utf-8") if body is not None else None,
+        # A started review's ID and nonce reach the caller as main sends them, not when ssh ends (#3320).
+        stdout=None if request["verb"] == "review-dispatch" else subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=SSH_TIMEOUT_S, check=False)
 
 
@@ -2214,7 +2267,7 @@ def review_call(verb: str, fields: Mapping[str, Any], body: str | None = None, *
                 response = _ssh(alias, request, body)
             except (OSError, subprocess.TimeoutExpired):
                 raise ValueError("relay_review_unreachable") from None
-            code, output = response.returncode, response.stdout
+            code, output = response.returncode, response.stdout or b""
             if code == 255:
                 detail = _ssh_stderr_summary(response.stderr)
                 raise ValueError(f"relay_review_unreachable: {detail}" if detail else "relay_review_unreachable")

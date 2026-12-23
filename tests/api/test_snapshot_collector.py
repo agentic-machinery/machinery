@@ -2318,6 +2318,35 @@ def test_public_wave_classifies_once_including_tasks_report_and_failures_and_rej
     assert opened[query.PUBLIC_CALLER.name] == 2
 
 
+def test_landed_sizes_reach_the_next_child_of_the_same_scope_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch each child measuring every merged commit again, or a public child receiving private commits."""
+    from contextlib import asynccontextmanager
+
+    ctx = fixture_context(tmp_path)
+    _reading(ctx, monkeypatch)
+    specs = {scope: SNAPSHOT_SPECS_BY_KEY[key] for scope, key in (
+        ("trusted", "model-stats:7d:page"), ("public", "model-stats:7d:page:public"))}
+    collector = SnapshotCollector(ctx, specs=list(specs.values()), include_metrics=False)
+    given: list[dict[str, str]] = []
+
+    @asynccontextmanager
+    async def pipe(batch: Any) -> Any:
+        given.append(batch.landed_sizes)
+        messages = iter([("landed-sizes", 0.0, {f"commit-{len(given)}": "small"}), ("finished", 0, (0.0, 0))])
+        yield SimpleNamespace(recv=lambda: next(messages))
+
+    monkeypatch.setattr(snapshot_collector, "_analytics_pipe", pipe)
+    collector.writer.open()
+    try:
+        for scope in ("trusted", "public", "trusted", "public"):
+            asyncio.run(collector._run_analytics([specs[scope]]))
+    finally:
+        collector.close()
+    assert given == [{}, {}, {"commit-1": "small"}, {"commit-2": "small"}]
+
+
 def _blocked_child(pipe: Any) -> None:
     with pipe:
         pipe.recv()
