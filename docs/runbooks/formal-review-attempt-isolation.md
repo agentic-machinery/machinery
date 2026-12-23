@@ -561,5 +561,5 @@ the task's private stdout log, as evidence of its repository and Git context rea
 Record the raw saved result; the recorder binds it to the done task, its ids, manifest
 hash, result hash and the fresh render. `plan-promote` then refuses a plan review whose
 projection, dispatch record, saved result, saved return or Sources ledger does not bind
-(`review_unbound`). A dry run validates the binding only; it starts no seat and is no
-execution proof.
+(`review_unbound`). A dry run validates the binding, the rendered prompt and the pinned
+inputs as the start does; it starts no seat, spends no attempt id and is no execution proof.

@@ -138,7 +138,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--refuse-on-overlap --dry-run\n"
         "Outputs: task ID and nonce; task JSON, prompt, result, logs and dispatch worktree.\n"
         "  Muse supports read-only work only; other modes are refused with muse_worker_mode_refused.\n"
-        "  Muse task JSON records the effective contributor_mode. --dry-run prints a plan and creates nothing.\n"
+        "  Muse task JSON records the effective contributor_mode. --dry-run runs every start check, the target\n"
+        "  server's included, then prints the plan. It creates nothing and holds no slot, so a later start can still be refused.\n"
         "Exit codes: 0 task started or plan printed, 1 hold publication failed, 2 invalid/refused request,\n"
         "  3 host admission refused (retryable), 4 worktree disk full.\n"
         "Write briefs: use Card: and name Delivery: PR, Full-send, Full-stop or --branch.\n"
@@ -812,6 +813,8 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
 
 def _write_plan(args, repo, info, agent, task_id):
     """Plan a write once, whether its brief needs to inspect the tree early or not."""
+    import subprocess
+
     from lu_machinery.common.git_context import validate_plain_branch_name
     from lu_machinery.dispatcher import git
 
@@ -830,6 +833,21 @@ def _write_plan(args, repo, info, agent, task_id):
             "workspace_write_base_equals_branch: --base names the same branch as --branch; "
             "use --base origin/main --branch <PR head branch>, with the PR's files as owned paths"
         )
+    base_branch = origin_base.removeprefix("origin/")
+    # An external repository names its own default branch, and its PR heads live in a fork.
+    if args.branch is None and not args.cwd and not info.get("external") and base_branch not in {"main", "HEAD"}:
+        from lu_machinery.common.git_credentials import active_slug
+        from lu_machinery.review.record_cf_verdict import RecordError, _open_pr_number
+
+        # The task could push that PR's head but never accept or settle it (pr_ownership: publish_branch_required).
+        try:
+            number = _open_pr_number(active_slug(info)[0] if info.get("alternate_github") is not None else info["github"], base_branch)
+        except (RecordError, OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"publish_branch_unverified: cannot read whether {base_branch} heads an open PR ({exc}); "
+                             "retry, or use --base origin/main") from None
+        if number is not None:
+            raise ValueError(f"publish_branch_required: --base names the head branch of open PR #{number}; "
+                             f"use --base origin/main --branch {base_branch}")
     start = args.pinned_head or args.base
     remote = None
     if args.branch is not None:
@@ -1561,6 +1579,9 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 *((worktree, push_gate) if args.cwd else (repo, push_gate, sha)))
             if gate_refusal:
                 raise RefusalError(RefusalReason.PUSH_GATE, gate_refusal)
+    if args.mode == "workspace-write" and orchestrator is None and (args.branch or args.pr is not None):
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
+            checks.check_write_review_budget(args, info, sha)
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
     options = {key: str(value) for key, value in vars(args).items()
@@ -1646,7 +1667,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 raise RefusalError(RefusalReason.NATIVE_BOUNDARY, f"read_only_unenforceable: {refusal}")
     # A bound attempt is admitted before anything exists: its prompt is the exact render of its manifest
     # with these ids, its tools are granted and its pins are the commit's bytes (#12114).
-    if binding and not args.dry_run:
+    if binding:
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_MANIFEST):
             from lu_machinery.dispatcher import review_attempt
 
@@ -1742,7 +1763,47 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                                              "a turn runs only in its own bounded scope", 3)
             if args.dry_run and (busy := host_admission.turn_lease_probe(orchestrator["stream"])):
                 raise host_admission.Refused(f"❌ {busy}", 3)
+    with record_refusal(args, agent, StartRefusal.HEADROOM):
+        try:
+            headroom.check_runtime(agent, args.model, codex_account=args.codex_account, agy_account=args.agy_account)
+        except headroom.RateLimitedError as exc:
+            raise _typed_host_refused_cls()(str(exc), 3, dispatch_refusal=_classify_rate_limited(exc)) from None
+    # A new tree inherits the repository's origin. Refuse known trust failures before creating
+    # a hold, directory or branch; new_record still verifies the actual worktree after creation.
+    if args.mode == "workspace-write" and args.owned_path:
+        try:
+            trusted_origin = git.verification_origin(worktree if args.cwd else repo) in git.canonical_origins(info)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            trusted_origin = False
+        if not trusted_origin:
+            raise ValueError("write task with owned paths refused: origin must match the registered canonical repository URL")
+
+    def check_borrowed_tree() -> None:
+        """A real start runs this under the tree's lock, a dry run as a plain read."""
+        if args.cwd and not worktree.is_dir():
+            raise ValueError("cwd worktree was removed before the task started")
+        # An orchestrator turn's tree is judged unchanged at its settlement: no other task may write it.
+        if args.cwd and (refusal := host_admission.turn_tree_refusal(worktree)):
+            raise ValueError(refusal)
+        if args.cwd and args.mode == "workspace-write" and git.agent_deploy_enrolled(worktree, sha):
+            # Another task in a borrowed tree could commit, enroll or redeploy at any moment, so only a
+            # tree this dispatch creates gets, and keeps, the deployment its start commit composes.
+            raise ValueError("agent_deploy_attach_refused: a write task cannot borrow (--cwd) a tree "
+                             "enrolled in the agent deployment; dispatch it without --cwd")
+
+    charges_round = args.mode == "read-only" and (args.pr or args.branch) and not args.advisory_role and (
+        admission.review_typed(vars(args)) or args.risk or args.review_mode
+    ) and not _seat_only_review(args)
+    if charges_round and args.pr is not None:
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_CI_UNVERIFIABLE):
+            checks.check_review_required_checks(github, args.pr, sha)
     if args.dry_run:
+        with record_refusal(args, agent, StartRefusal.SETUP):
+            check_borrowed_tree()
+        if charges_round:
+            with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
+                                refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
+                checks.check_review_budget(args, info, sha)
         # The real run re-checks child_env after worktree creation in worker.py.
         if placed:
             argv = None
@@ -1805,20 +1866,6 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 worktree_path=previous.get("worktree_path"), worktree_disposition=previous.get("worktree_disposition"))
         print(json.dumps(plan, indent=2))
         return 0
-    with record_refusal(args, agent, StartRefusal.HEADROOM):
-        try:
-            headroom.check_runtime(agent, args.model, codex_account=args.codex_account, agy_account=args.agy_account)
-        except headroom.RateLimitedError as exc:
-            raise _typed_host_refused_cls()(str(exc), 3, dispatch_refusal=_classify_rate_limited(exc)) from None
-    # A new tree inherits the repository's origin. Refuse known trust failures before creating
-    # a hold, directory or branch; new_record still verifies the actual worktree after creation.
-    if args.mode == "workspace-write" and args.owned_path:
-        try:
-            trusted_origin = git.verification_origin(worktree if args.cwd else repo) in git.canonical_origins(info)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            trusted_origin = False
-        if not trusted_origin:
-            raise ValueError("write task with owned paths refused: origin must match the registered canonical repository URL")
     from lu_machinery.dispatcher import pool_selector, worker
 
     if previous is not None:
@@ -1827,14 +1874,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
     with contextlib.ExitStack() as stack:
         if takeover_grant is not None:
             stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))
-        if args.mode == "read-only" and (args.pr or args.branch) and not args.advisory_role and (
-            admission.review_typed(vars(args)) or args.risk or args.review_mode
-        ) and not _seat_only_review(args):
+        if charges_round:
             # Keep the budget read and worker.start's attempt publication together across concurrent reviews.
-            if args.pr is not None:
-                with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
-                                    refusal_reason=RefusalReason.REVIEW_CI_UNVERIFIABLE):
-                    checks.check_review_required_checks(github, args.pr, sha)
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_BUDGET_LOCK):
                 stack.enter_context(git.review_budget_lock(info["github"], tasks_root=store.tasks_dir()))
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
@@ -1979,16 +2020,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                             attach_lock.enter_context(git.worktree_path_lock(repo, worktree))
                         except WorktreeLockError as exc:
                             raise ValueError(str(exc)) from exc
-                    if args.cwd and not worktree.is_dir():
-                        raise ValueError("cwd worktree was removed before the task started")
-                    # An orchestrator turn's tree is judged unchanged at its settlement: no other task may write it.
-                    if args.cwd and (refusal := host_admission.turn_tree_refusal(worktree)):
-                        raise ValueError(refusal)
-                    if args.cwd and args.mode == "workspace-write" and git.agent_deploy_enrolled(worktree, sha):
-                        # Another task in a borrowed tree could commit, enroll or redeploy at any moment, so only a
-                        # tree this dispatch creates gets, and keeps, the deployment its start commit composes.
-                        raise ValueError("agent_deploy_attach_refused: a write task cannot borrow (--cwd) a tree "
-                                         "enrolled in the agent deployment; dispatch it without --cwd")
+                    check_borrowed_tree()
                     # Last before the scope starts: the turn's lease must outlast its run and the scope's stop.
                     if orchestrator is not None and (refusal := host_admission.turn_launch_refusal(
                             record[host_admission.TURN_LEASE_KEY], turn_runtime_s)):

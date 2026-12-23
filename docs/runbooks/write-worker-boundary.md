@@ -22,6 +22,9 @@ project environment.
 Run the intended `dispatch` command with `--dry-run`. Exit 2 lists the brief defects together.
 On success the plan shows the start commit, account choice and `brief_gate.appended_clauses`.
 Neither result starts a worker or creates a task. Remove the flag to launch the same request.
+A dry run also runs the start checks: account and rate limits, the origin, a borrowed tree, the
+review budget and required checks, and the target server's models and accounts. It holds no
+slot, so a server that fills up afterwards can still refuse the start.
 
 Use a separate line for each field. Keep instructions outside fenced examples and
 leave a blank line after a blockquote so Markdown ends the quote before the next field.
@@ -45,7 +48,10 @@ Test path: tests/test_reader.py
   and the packaging and release registries for shared resources. Tracked route names
   with brackets are literal. A declaration never grants ownership.
 * Use `Full-send`, `Full-stop`, a `Delivery` field or a publish branch. Continuing a PR
-  requires its branch. For read-only file requests specify inline delivery in the reply
+  requires its branch: `--base origin/main --branch <PR head branch>`. A `--base` that is an
+  open PR's head is refused with `publish_branch_required`. A write on a PR whose next head
+  could get no review is refused with `REVIEW_BUDGET_EXHAUSTED`: continue in a fresh PR on
+  the CTO's order, or ask the CTO for one more round. For read-only file requests specify inline delivery in the reply
   or a task artifact destination. Findings and file references can use the normal reply.
   Stage inputs in the receiving task's `.inputs` directory on the main server. To hand a finished
   task's sealed result by name instead of copying files by hand, pass

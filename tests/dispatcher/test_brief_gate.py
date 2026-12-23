@@ -584,3 +584,85 @@ def test_an_unknown_repository_is_refused_with_the_names_that_work(monkeypatch):
     """Defect: the refusal does not say which repository names dispatch accepts."""
     with pytest.raises(ValueError, match=r"unknown repository key: use .*machinery.* or a registered GitHub owner/name"):
         git.resolve_repo("example/unknown")
+
+
+@pytest.mark.usefixtures("fixed_pool")
+def test_a_write_based_on_an_open_prs_head_needs_the_branch_it_publishes(admission_dispatch, tree, monkeypatch, capsys):
+    """Defect class (#3171): a takeover without --branch runs, pushes the PR's head and then settles
+    publish_branch_required; or an ordinary start pays for, or is refused by, a lookup it does not need."""
+    repo, head = tree
+    for branch in ("topic", "merged"):
+        run_git(repo, "update-ref", f"refs/remotes/origin/{branch}", head)
+    asked = []
+
+    def open_pr(_repository, branch):
+        asked.append(branch)
+        return {"topic": 42}.get(branch)
+
+    monkeypatch.setattr(recorder, "_open_pr_number", open_pr)
+    flags = ("--prompt", BRIEF, "--owned-path", SOURCE)
+    for extra in (["--dry-run"], []):
+        for base in ("origin/topic", "refs/remotes/origin/topic"):
+            assert admission_dispatch.dispatch(*flags, "--base", base, *extra) == 2
+            error = capsys.readouterr().err
+            assert "publish_branch_required" in error and "open PR #42" in error
+            assert "use --base origin/main --branch topic" in error
+    assert not admission_dispatch.spawned
+    assert admission_dispatch.dispatch(*flags, "--base", "origin/merged", "--dry-run") == 0
+    assert asked == ["topic"] * 4 + ["merged"]
+
+    asked.clear()
+    assert admission_dispatch.dispatch(*flags, "--base", "origin/main", "--dry-run") == 0
+    monkeypatch.setattr(git, "publish_start", lambda *_: (head, "origin"))
+    monkeypatch.setattr(checks, "check_write_review_budget", lambda *_: None)
+    assert admission_dispatch.dispatch(*flags, "--branch", "topic", "--dry-run") == 0, capsys.readouterr().err
+    assert asked == []
+
+    def unreadable(*_):
+        raise recorder.RecordError("GitHub did not answer")
+
+    monkeypatch.setattr(recorder, "_open_pr_number", unreadable)
+    capsys.readouterr()
+    assert admission_dispatch.dispatch(*flags, "--base", "origin/topic", "--dry-run") == 2
+    assert "publish_branch_unverified" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("fixed_pool")
+@pytest.mark.parametrize(("gate", "status", "message"), [
+    ("headroom", 3, "fixture headroom exhausted"),
+    ("origin", 2, "origin must match the registered canonical repository URL"),
+    ("turn_tree", 2, "orchestrator_turn_writer_refused"),
+    ("budget", 2, "REVIEW_BUDGET_EXHAUSTED: fixture"),
+])
+def test_dry_run_refuses_what_the_start_refuses(admission_dispatch, tree, monkeypatch, capsys, gate, status, message):
+    """Defect class (#3171): a dry run prints a plan for a start that is then refused."""
+    from lu_machinery.dispatcher import headroom, host_admission
+
+    repo, head = tree
+    flags = ["--prompt", BRIEF, "--owned-path", SOURCE]
+    if gate == "headroom":
+        def limited(agent, model, **_):
+            raise headroom.RateLimitedError(agent, model, message)
+
+        monkeypatch.setattr(headroom, "check_runtime", limited)
+    elif gate == "origin":
+        monkeypatch.setattr(git, "canonical_origins", lambda _: set())
+    elif gate == "turn_tree":
+        borrowed = repo / ".worktrees/dispatch/codex/borrowed"
+        run_git(repo, "worktree", "add", "-q", "-b", "borrowed", str(borrowed), head)
+        monkeypatch.setattr(host_admission, "turn_tree_refusal", lambda _: message)
+        flags += ["--cwd", str(borrowed)]
+    else:
+        def spent(*_args, **asked):
+            assert asked["next_round"] and asked["branch"] == "topic" and asked["head"] == head
+            raise recorder.ReviewBudgetExhausted(message)
+
+        monkeypatch.setattr(git, "publish_start", lambda *_: (head, "origin"))
+        monkeypatch.setattr(recorder, "dispatch_budget_check", spent)
+        flags += ["--branch", "topic"]
+    assert admission_dispatch.dispatch(*flags, "--dry-run") == status
+    planned = capsys.readouterr()
+    assert message in planned.err and not planned.out
+    assert not list(admission_dispatch.tasks.glob("*.json"))
+    assert admission_dispatch.dispatch(*flags) == status
+    assert message in capsys.readouterr().err and not admission_dispatch.spawned

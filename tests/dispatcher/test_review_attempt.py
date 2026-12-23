@@ -20,7 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from lu_machinery.dispatcher import checks, cli, git, store, worker
+from lu_machinery.dispatcher import checks, cli, git, review_attempt, store, worker
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.review.render_contract import rules_core_context
 from tests.helpers import current_sol
@@ -91,6 +91,10 @@ def test_dry_run_reports_binding_without_spending_attempt(attempt, tmp_path, mon
     monkeypatch.setattr(checks, "check_resources", lambda _: None)
     # The synthetic head has no Git history to read branch authorship from.
     monkeypatch.setattr(checks, "check_branch_author_families", lambda *a: None)
+    # A dry run admits the attempt as the start does: this one has no rendered prompt file.
+    assert invoke(attempt, "--dry-run") == 2
+    assert "review_attempt_prompt_file_required" in capsys.readouterr().err
+    monkeypatch.setattr(review_attempt, "admit", lambda *a: {})
     for _ in range(2):
         assert invoke(attempt, "--dry-run") == 0
         plan = json.loads(capsys.readouterr().out)
@@ -103,7 +107,6 @@ def test_dry_run_reports_binding_without_spending_attempt(attempt, tmp_path, mon
 
 def test_bound_attempt_cannot_spend_an_exhausted_branch_pr_budget(attempt, tmp_path, monkeypatch, capsys):
     """Defect class: a bound attempt is charged to a branch's ordinary PR review budget (#12216)."""
-    from lu_machinery.dispatcher import review_attempt
     from lu_machinery.review import record_cf_verdict as recorder
 
     tasks = tmp_path / "tasks"
@@ -171,7 +174,6 @@ AUTHOR_MODEL = ("--review-author-model", "claude-opus-5-5")
 @pytest.fixture
 def exhausted_branch(tmp_path, monkeypatch):
     """A branch whose three charged review rounds used its budget; returns the budget gate and launch mocks."""
-    from lu_machinery.dispatcher import review_attempt
     from lu_machinery.review import record_cf_verdict as recorder
 
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
@@ -222,6 +224,29 @@ def test_review_of_record_with_author_model_still_meets_the_budget_gate(exhauste
     assert "REVIEW_BUDGET_EXHAUSTED" in capsys.readouterr().err
     exhausted_branch.budget.assert_called_once()
     exhausted_branch.launch.assert_not_called()
+
+
+def test_dry_run_refuses_a_review_the_start_would_refuse(exhausted_branch, tmp_path, monkeypatch, capsys):
+    """Defect class (#3171): a dry run plans a review whose start is refused for its spent budget or its red CI."""
+    before = sorted((tmp_path / "tasks").iterdir())
+    review = ("--branch", "review/target", "--review-profile", "infra", *AUTHOR_MODEL, "--dry-run")
+    assert invoke([], *review) == 2
+    error = capsys.readouterr().err
+    assert "REVIEW_BUDGET_EXHAUSTED" in error and "continue the work in a fresh PR" in error
+    exhausted_branch.budget.assert_called_once()
+
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    pr = {"number": 42, "headRefName": "review/target", "headRefOid": "a" * 40, "state": "OPEN"}
+    monkeypatch.setattr(recorder, "_pr", lambda *_: dict(pr))
+    monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows", lambda *_: [])
+    red = Mock(side_effect=ValueError("REVIEW_CHECKS_FAILED"))
+    monkeypatch.setattr(checks, "check_review_required_checks", red)
+    assert invoke([], "--repo", "public", "--pr", "42", *review) == 2
+    assert "REVIEW_CHECKS_FAILED" in capsys.readouterr().err
+    red.assert_called_once()
+    exhausted_branch.launch.assert_not_called()
+    assert sorted((tmp_path / "tasks").iterdir()) == before
 
 
 @pytest.mark.parametrize(("flags", "seat_only"), [

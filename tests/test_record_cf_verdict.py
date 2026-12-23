@@ -1121,7 +1121,7 @@ def test_budget_check_agrees_with_dispatcher_admission_for_each_attempt_state(
     assert exit_code == (0 if admitted else 1)
     if not admitted:
         assert result["refusal"].startswith("REVIEW_BUDGET_EXHAUSTED:")
-        assert dispatch_refusal == f"review dispatch refused: {result['refusal']}"
+        assert dispatch_refusal.startswith(f"review dispatch refused: {result['refusal']}; continue the work in a fresh PR")
 
 
 EXTENSION_REASON = "Verify the fix for F2"
@@ -1476,6 +1476,68 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
         published = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
         assert published["verdict"] == "APPROVED"
         assert calls == {"posts": 1, "statuses": 1}
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize(("rounds", "last", "live", "extended", "refused"), [
+    (3, "CHANGES_REQUESTED", "reviewed", False, True),
+    (3, "CHANGES_REQUESTED", "pushed", False, True),
+    (3, "APPROVED", "reviewed", False, False),
+    (3, "CHANGES_REQUESTED", "reviewed", True, False),
+    (2, "CHANGES_REQUESTED", "reviewed", False, False),
+    (0, None, "pushed", False, False),
+], ids=["rejected-at-cap", "unreviewed-past-cap", "approved-at-cap", "cto-extension", "round-left", "first-round"])
+def test_write_start_is_refused_only_when_its_push_could_get_no_review(
+    monkeypatch, tmp_path, rounds, last, live, extended, refused,
+):
+    """Defect class (#3171): a worker is started to fix a PR whose spent budget leaves the fix without a review;
+    or a PR that can still land, or still has a round, is refused."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.review import round_extension
+    from tests.review.record_support import BRANCH, REPOSITORY, recorded_verdict
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    for filename in ("review-one.json", "review-one.result"):
+        (tasks / filename).unlink()
+    for index in range(rounds):
+        final = index == rounds - 1
+        head = SHA if final and live == "reviewed" else f"{index + 1:040x}"
+        write_task(tasks, task_id=f"round-{index}", pr=42, worktree_base_sha=head)
+        comments.append(recorded_verdict(head, last if final else "CHANGES_REQUESTED", task_id=f"round-{index}"))
+    if extended:
+        comments.append({**comments[-1], "id": 123, "body": round_extension._body(REPOSITORY, 42, EXTENSION_REASON)})
+
+    for number, branch in ((42, BRANCH), (None, BRANCH)):
+        args = SimpleNamespace(pr=number, branch=branch)
+        if refused:
+            with pytest.raises(checks.RefusalError, match=r"REVIEW_BUDGET_EXHAUSTED.*fresh PR") as refusal:
+                checks.check_write_review_budget(args, {"github": REPOSITORY}, SHA)
+            assert refusal.value.refusal_reason == checks.RefusalReason.REVIEW_BUDGET_EXHAUSTED
+        else:
+            checks.check_write_review_budget(args, {"github": REPOSITORY}, SHA)
+    # A review of the reviewed head itself stays a free retry.
+    if live == "reviewed":
+        checks.check_review_budget(SimpleNamespace(pr=42, branch=BRANCH), {"github": REPOSITORY}, SHA)
+    assert calls == {"posts": 0, "statuses": 0}
+
+
+def test_write_start_is_not_refused_when_the_budget_cannot_be_read(monkeypatch, tmp_path, capsys):
+    """Defect class: an unreadable verdict history stops every write to that PR, though its review still checks it."""
+    from types import SimpleNamespace
+
+    from lu_machinery.dispatcher import checks
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+
+    def unreadable(*_args, **_kwargs):
+        raise recorder.RecordError("comments unavailable")
+
+    monkeypatch.setattr(recorder, "dispatch_budget_check", unreadable)
+    checks.check_write_review_budget(SimpleNamespace(pr=42, branch="topic"), {"github": "owner/repo"}, SHA)
+    assert "review budget of the publish branch not checked (comments unavailable)" in capsys.readouterr().err
 
 
 PRODUCT = "learn-ukrainian/learn-ukrainian.github.io"
