@@ -29,7 +29,7 @@ Operational configuration shipped in `lu_machinery/config/` can be adjusted at r
 
 ## What changes on the next decision
 
-The operating reader checks trust again on every load. It keeps the last validated document in memory for the same package and override directory. A malformed edit logs the file and field and leaves that document in use. Removing the override restores the package. A cold reader with no valid snapshot reports the error. A trust failure always blocks reuse. Review tiers, review budgets and review parameters retain their stricter refusal rules below.
+The operating reader checks trust again on every load. It keeps the last validated document in memory for the same package and override directory. A malformed edit logs the file and field and leaves that document in use. Removing the override restores the package. A cold reader with no valid snapshot reports the error. `admission_limits.json` also keeps its last good limits in batch state, because a dispatcher lives for one decision: a malformed edit leaves them in force for every start and sends one Fleet Comms alert per rejected version. A trust failure always blocks reuse. Review tiers, review budgets and review parameters retain their stricter refusal rules below.
 
 The launcher alias table replaces the whole TSV. Supply three tab-separated values per row (selector, stream key and lane). Selectors must be unique. External registries supplied explicitly keep their own validation and do not inherit package overrides.
 
