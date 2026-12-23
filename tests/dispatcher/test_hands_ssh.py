@@ -1473,6 +1473,24 @@ def test_ssh_hello_accepts_only_a_list_of_names_for_what_a_peer_can_run(monkeypa
             hands.hello()
 
 
+@pytest.mark.parametrize("value", [0, 1.5, None, -0.1, float("nan"), float("inf"), "1", True])
+def test_ssh_hello_accepts_only_a_usable_load(monkeypatch, value):
+    """Defect class (#2798): a malformed load passes the comparison with the aim, so a busy peer looks idle."""
+    hands = SshHands.__new__(SshHands)
+    hands.server = SERVER
+    reply = dict(ok=True, server=SERVER, protocol_version=1, wheel_sha256=WHEEL, available_cpu=2,
+                 boot_id="12345678-1234-1234-1234-123456789abc", available_memory_bytes=128,
+                 ops_slice_memory_bytes=0, runner_slice_memory_bytes=0)
+    monkeypatch.setattr(hands, "_call", lambda verb: (reply, b""))
+    assert hands.hello()["load_per_cpu"] is None
+    reply["load_per_cpu"] = value
+    if value in (0, 1.5, None) and value is not True:
+        assert hands.hello()["load_per_cpu"] == value
+    else:
+        with pytest.raises(pl.PlacementError, match="placement_hello_invalid"):
+            hands.hello()
+
+
 def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class (#2313): a dashed slice name is read as one flat cgroup directory. systemd nests
     ``actions-runners.slice`` under ``actions.slice``, so the flat read finds nothing, ``hello`` reports 0 bytes of
@@ -1864,7 +1882,10 @@ def test_hello_emits_memory_psi_and_ssh_defaults_omitted_fields_or_rejects_malfo
     monkeypatch.setattr(peer.host, "_memory_current", lambda _: 0)
     monkeypatch.setattr(hs, "sources_available", lambda: False)
     monkeypatch.setattr(hs, "memory_pressure", lambda: real_memory_pressure(proc_root))
+    monkeypatch.setattr(hs.os, "getloadavg", lambda: (24.0, 1.0, 1.0))
+    monkeypatch.setattr(hs.os, "cpu_count", lambda: 16)
     peer_hello = peer.host.hello()
+    assert peer_hello["load_per_cpu"] == 1.5
     assert peer_hello["memory_psi_some_avg10"] == 4.25
     assert peer_hello["memory_psi_some_avg60"] == 2.5
     assert peer_hello["memory_psi_some_avg300"] == 1.0

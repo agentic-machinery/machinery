@@ -346,12 +346,13 @@ def plan_placement(
     server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
     record_path: Path, takeover: bool, check_upload: Callable[[dict[str, bytes]], None],
     requires_sources: bool = False, origin: Callable[[], str] | None = None, model: str | None = None,
-    account: str | None = None, awaited: frozenset[str] = frozenset(),
+    account: str | None = None, awaited: frozenset[str] = frozenset(), forced: bool = False,
 ) -> tuple[placement.Decision | None, tuple[int, frozenset[str]]]:
     """Resolve placement before admission. An explicit peer request cannot become a main run.
 
     The second value is for ``placement.reserve_slot``: how many workers of this class the chosen peer's memory
-    reading has room for, and the charges that were open before that reading.
+    reading has room for, and the charges that were open before that reading. ``forced`` (``--force-admission``)
+    passes a peer's load aim, as it passes main's.
     """
     no_room: tuple[int, frozenset[str]] = (0, frozenset())
     if config.missing_default is not None and server not in (None, placement.MAIN):
@@ -424,7 +425,7 @@ def plan_placement(
         memory_psi_max_avg10=limits.memory_psi_max_avg10,
         memory_psi_max_avg60=limits.memory_psi_max_avg60,
         memory_psi_max_age_s=limits.memory_psi_max_age_s,
-        min_mem_available_bytes=floor_bytes,
+        min_mem_available_bytes=floor_bytes, max_load_per_cpu=None if forced else limits.max_load_per_cpu,
     )
     chosen = snapshots.get(decision.server)
     if chosen is None:

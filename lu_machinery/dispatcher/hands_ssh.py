@@ -67,10 +67,11 @@ _PRESSURE_HELLO_FIELDS = (
 )
 # What the peer can run (#3162): model IDs, account labels and the origins it has a checkout of. None: it did not say.
 _CAPABILITY_HELLO_FIELDS = ("models", "accounts", "repositories")
+_LOAD_HELLO_FIELD = "load_per_cpu"  # the one-minute load average per processor (#2798). None: it did not say.
 HELLO_FIELDS = (
     "protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
     "ops_slice_memory_bytes", "runner_slice_memory_bytes", "sources_available",
-    *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS,
+    *_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS, _LOAD_HELLO_FIELD,
 )
 
 
@@ -206,9 +207,10 @@ class SshHands:
         reply, _ = self._call("hello")
         if reply.get("server") != self.server:
             raise PlacementError("placement_hello_mismatch", "server")
-        # Older peers omit sources_available, memory PSI pressure and capability fields.
-        # An explicit null for sources_available is malformed; a null pressure or capability field means unknown.
-        reply = {"sources_available": False, **dict.fromkeys(_PRESSURE_HELLO_FIELDS + _CAPABILITY_HELLO_FIELDS), **reply}
+        # Older peers omit sources_available, memory PSI pressure, capability and load fields.
+        # An explicit null for sources_available is malformed; a null in one of the others means unknown.
+        optional = (*_PRESSURE_HELLO_FIELDS, *_CAPABILITY_HELLO_FIELDS, _LOAD_HELLO_FIELD)
+        reply = {"sources_available": False, **dict.fromkeys(optional), **reply}
         hello: dict[str, Any] = {name: reply.get(name) for name in HELLO_FIELDS}
         counts = [hello[name] for name in ("protocol_version", "available_memory_bytes", "ops_slice_memory_bytes",
                                            "runner_slice_memory_bytes")]
@@ -226,6 +228,9 @@ class SshHands:
                 if type(val) not in (int, float) or not math.isfinite(val) or not 0.0 <= val <= 100.0:
                     raise PlacementError("placement_hello_invalid")
                 hello[avg_field] = float(val)
+        load = hello[_LOAD_HELLO_FIELD]
+        if load is not None and (type(load) not in (int, float) or not 0 <= load < float("inf")):
+            raise PlacementError("placement_hello_invalid")
         total_val = hello["memory_psi_some_total"]
         if total_val is not None and (type(total_val) is not int or total_val < 0):
             raise PlacementError("placement_hello_invalid")

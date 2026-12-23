@@ -86,14 +86,25 @@ checks each file's size and digest before exposing read-only copies.
 The peer reports its available memory and memory pressure (PSI). Placement subtracts the
 unused runner memory reserve and the memory floor (`admission.min_mem_available_gib`), and
 the rest must hold the class's `memory_bytes`. The refusals are `below_memory_floor`,
-`does_not_fit`, `memory_pressure_high` and `pressure_unknown`. Load average and the number
-of workers refuse nothing, because agent workers mostly wait on model APIs. The peer still
-reports `available_cpu` for information. In `placement.json`, `worker_limit` and a class's
+`does_not_fit`, `memory_pressure_high` and `pressure_unknown`. The number of workers refuses
+nothing, because agent workers mostly wait on model APIs. The peer still reports
+`available_cpu` for information. In `placement.json`, `worker_limit` and a class's
 `cpu` are accepted keys with no effect. Each worker keeps its own memory cap.
 
 Dispatches that plan on the same memory reading share its room. When the slot is reserved
 under the admission lock, workers admitted since that reading count against it, and a
 dispatch that no longer fits is refused with `does_not_fit`.
+
+**Load aim.** `admission.max_load_per_cpu` in `admission_limits.json` is the aim for every
+server: the one-minute load average per processor (packaged value `1.0`, one per processor
+thread). Main reads it for itself and for each peer, so set it on main only. A peer above it
+gets no new start (`load_above_aim`), and neither does one that does not report its load
+(`load_unknown`). Automatic work then goes to main when main is below the aim, and otherwise
+[waits](#starts-that-wait-for-capacity) for whichever server falls below it first. Running work
+is never stopped. `--force-admission "<reason>"` lets one start pass the aim on either server;
+the reason is in the task record under `admission.force_reason`. The load counts everything on
+the server, CI jobs included. It follows a start with a delay, so several starts within a minute
+can still lift it above the aim.
 
 The peer also reports the model IDs in its own model catalog, runtime overlay included and
 retired models left out, and the account labels bound to a directory it has. It sends labels only, never a
@@ -294,10 +305,10 @@ usual two lines (task id and run nonce) on stdout and its place on stderr:
 dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself when capacity frees; `dispatch cancel <task-id>` drops it
 ```
 
-- **What waits:** a refusal for load, host memory, memory pressure, the worker memory pool, the write-worker cap or
-  test slots, also when a subscription limit is hit at the same time, and a pinned peer without room. Also a start that
-  only waits for its turn on a subscription (`limit hit: subscription_pace`): the launch interval, or the cap on that
-  subscription's live writers.
+- **What waits:** a refusal for load (a peer's: `load_above_aim`), host memory, memory pressure, the worker memory pool,
+  the write-worker cap or test slots, also when a subscription limit is hit at the same time, and a pinned peer without
+  room. Also a start that only waits for its turn on a subscription (`limit hit: subscription_pace`): the launch
+  interval, or the cap on that subscription's live writers.
 - **What does not:** a full disk, a release pause, host state that cannot be read (`host_reading`), any other
   subscription limit or a release hold alone, and a writer cap of zero. If the subscription closes or is used up while a
   start waits only for its turn, that start ends as refused. Dry runs, orchestrator turns and their relayed dispatches,
