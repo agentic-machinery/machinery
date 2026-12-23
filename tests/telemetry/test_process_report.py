@@ -1239,16 +1239,20 @@ def test_daily_false_failures_and_refused_starts_are_counted_by_day(
                never_started_reason="admission_capacity", refusal_reason="host_capacity")
     settle("refused-setup", "failed", after, never_started_reason="setup_refusal")
     settle("today", "failed", NOW, 601)
+    # It landed another task's PR, and its closeout, which records the landing, still waits.
+    settle("took-over", "timeout", after, delivery_prs=["example-org/pub#603"])
+    settle("a-week-ago", "done", NOW - timedelta(days=7))
     _write(root, events)
 
     document = _report(root)
     days = {row["day"]: row for row in document["result"]["daily_outcomes"]}
     assert len(days) == 7 and max(days) == (NOW - timedelta(days=1)).date().isoformat()  # today is not over
+    assert days.pop((NOW - timedelta(days=7)).date().isoformat())["write_runs"] == 1
     assert days.pop(merged.date().isoformat()) == {
-        "day": merged.date().isoformat(), "write_runs": 6, "not_done": 5, "false_failures": 2, "merged_part_or_later": 2,
+        "day": merged.date().isoformat(), "write_runs": 7, "not_done": 6, "false_failures": 3, "merged_part_or_later": 2,
         "refused_starts": 4, "refused_jobs": 2, "refused_by_reason": {"host_capacity": 3, "setup_refusal": 1}}
     assert not any(row["write_runs"] or row["refused_starts"] for row in days.values())
-    assert "2 false failures of 5 not done (6 write runs; 2 more merged in part or later); 4 refused starts of 2 jobs" in (
+    assert "3 false failures of 6 not done (7 write runs; 2 more merged in part or later); 4 refused starts of 2 jobs" in (
         process_report.render_text(document))
 
 
@@ -1257,4 +1261,21 @@ def test_a_day_the_log_lost_is_not_a_day_without_failures(tmp_path: Path, monkey
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     document = _report(tmp_path / "batch_state")
     assert document["result"]["daily_outcomes"] is None
+
+    # The byte cap removes a scope's oldest segments, however young they are.
+    root = tmp_path / "evicted"
+    root.mkdir()
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    _write(root, [(at := NOW - timedelta(days=days), emit_mod.settlement_event(
+        {"task_id": f"{repo}-{days}", "run_nonce": "n1", "status": "failed", "mode": "workspace-write", "repo": repo},
+        now=at, repos=REPOS)) for repo in ("pub", "priv") for days in (1, 3, 5)])
+
+    def days(caller: query.Caller = query.TRUSTED_CALLER) -> dict[str, int]:
+        return {row["day"][-2:]: row["not_done"] for row in _report(root, caller)["result"]["daily_outcomes"]}
+
+    oldest, quiet, newest = (f"{NOW - timedelta(days=back):%d}" for back in (5, 4, 1))
+    assert (days()[oldest], days()[quiet], days()[newest]) == (2, 0, 2)
+    (emit_mod.events_root(root) / "private" / f"{NOW - timedelta(days=5):%Y-%m-%d}.jsonl").unlink()
+    assert oldest not in days() and quiet not in days() and days()[newest] == 2
+    assert days(query.PUBLIC_CALLER)[oldest] == 1  # its own scope is whole
     assert "False failures and refused starts per UTC day: unknown" in process_report.render_text(document)

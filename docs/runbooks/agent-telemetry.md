@@ -234,10 +234,11 @@ The daily improvement loop's data pack (#1880, #1938):
   with a recorded reason under `removed_metrics` because `merge_queue_reentry_rate` covers merge-queue stability
   with a complete `pr.landed` queue-timeline denominator and includes `failed_merge_group_attempts` in its
   detail. A missing ledger or event log is a withheld metric with a reason, never an empty week.
-- **Daily counts (#3325).** For each of the last 7 completed UTC days the log still holds, `daily_outcomes` has the
-  false failures and the refused starts. A false failure is a write run that settled other than `done` or `cancelled`
-  although every pull request it opened had merged by then. `merged_part_or_later` counts the runs of which only some
-  had merged, or merged after the end. `refused_starts` over `refused_jobs` shows how often callers submitted the same
+- **Daily counts (#3325).** For each of the last 7 completed UTC days the log still holds whole, `daily_outcomes` has
+  the false failures and the refused starts. A day before the oldest segment of a scope the caller reads is left out:
+  the log may have dropped it. A false failure is a write run that settled other than `done` or `cancelled` although
+  every pull request it opened, or took over and delivered, had merged by then. `merged_part_or_later` counts the runs
+  of which only some had merged, or merged after the end. `refused_starts` over `refused_jobs` shows how often callers submitted the same
   task again. A task that delivers only a reply opens no pull request and is not covered.
 - **Sources.** Telemetry metrics read the event log. First-pass approval and worker outcomes read the durable
   model-stats ledgers, which mix private repositories, so only the trusted caller (`--scope all` or the local
