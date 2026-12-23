@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+from lu_machinery.agent_runtime.guard_runner import CLAUDE_BASH_GUARDS, run_guards
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import (
     configured_interpreter,
@@ -75,20 +76,10 @@ CLAUDE_GUARD_MODES = (
     "claude-guard-primary-checkout-write",
     "claude-guard-public-github-text",
 )
-# Every guard for one Claude Bash PreToolUse event, in order, with its deadline in seconds.
-# One process runs them all (guard_runner), so the hook's timeout must cover their sum.
+# One process runs every guard for one Claude Bash PreToolUse event (guard_runner).
 CLAUDE_BASH_MODE = "claude-bash-guards"
-CLAUDE_BASH_GUARDS: tuple[tuple[str, int], ...] = (
-    ("enforce-venv.sh", 10),
-    ("heal-core-bare", 10),
-    ("guard-branch-switch-in-main", 10),
-    ("guard-admin-merge", 30),
-    ("guard-pr-merge", 30),
-    ("guard-secret-print", 10),
-    ("guard-primary-checkout-write", 10),
-    ("guard-public-github-text", 10),
-    ("audit-primary-checkout-dirt", 10),
-)
+# The sum of the deadlines plus the start of the process, so a guard's own deadline is always first.
+CLAUDE_BASH_TIMEOUT = sum(seconds for _, seconds in CLAUDE_BASH_GUARDS) + 10
 _CODEX_SHELL_HOOKS = {
     "codex-session-setup": "session-setup.sh",
     "codex-post-compact": "post-compact.sh",
@@ -226,11 +217,9 @@ def run_native_hook(mode: str) -> int:
     python = os.fspath(context.runtime.python)
     if mode == CLAUDE_BASH_MODE:
         try:
-            from lu_machinery.agent_runtime.guard_runner import run_guards
-
             os.environ.update(hook_environment(context))
             return run_guards(CLAUDE_BASH_GUARDS, sys.stdin.buffer.read())
-        except (ImportError, OSError):
+        except OSError:
             return _refuse_hook(mode, "hook_exec_failed", "installed guards could not be started")
     if mode in CLAUDE_GUARD_MODES:
         argv = [python, "-I", "-m", f"agents_extensions.shared.hooks.{mode.removeprefix('claude-')}"]
@@ -319,6 +308,43 @@ def hook_mode_for_source(command: str) -> str | None:
     if "lu-machinery-hook-v1" in command:
         raise AgyHookConfigError("invalid_legacy_hook_command")
     return None
+
+
+def claude_bash_hook() -> dict[str, object]:
+    """The one PreToolUse entry that runs every Claude Bash guard."""
+    return {"type": "command", "command": f"{NATIVE_HOOK_DECLARATION} {CLAUDE_BASH_MODE}",
+            "timeout": CLAUDE_BASH_TIMEOUT, "onFailure": "block"}
+
+
+def _separate_claude_bash_hooks() -> list[dict[str, object]]:
+    """The entries that releases before the combined process required, one for each guard."""
+    hooks: list[dict[str, object]] = []
+    for name, seconds in CLAUDE_BASH_GUARDS:
+        command = f"{NATIVE_HOOK_DECLARATION} claude-{name}"
+        if name == "enforce-venv.sh":
+            command = f'"$CLAUDE_PROJECT_DIR"/.claude/hooks/{name}'
+        elif name == "audit-primary-checkout-dirt":
+            command = f"{NATIVE_HOOK_DECLARATION} claude-audit-hook"
+        blocking = {"onFailure": "block"} if name.startswith(("enforce-", "guard-")) else {}
+        hooks.append({"type": "command", "command": command, "timeout": seconds, **blocking})
+    return hooks
+
+
+def fold_claude_bash_hooks(hooks: list) -> list:
+    """Replace the complete set of separate guard entries with the combined one, in place of the first.
+
+    Product settings written for an earlier release keep working. Other hooks keep their order. An
+    incomplete or edited set is returned unchanged, so the caller's mandatory-hook check refuses it.
+    """
+    combined, separate = claude_bash_hook(), _separate_claude_bash_hooks()
+    bare = [{key: value for key, value in hook.items() if key != "statusMessage" or not isinstance(value, str)}
+            if isinstance(hook, dict) else hook for hook in hooks]
+    if combined not in bare and not all(hook in bare for hook in separate):
+        return hooks
+    replaced = [hook == combined or hook in separate for hook in bare]
+    first = replaced.index(True)
+    entry = hooks[bare.index(combined)] if combined in bare else combined
+    return [entry if index == first else hook for index, hook in enumerate(hooks) if index == first or not replaced[index]]
 
 
 @dataclass(frozen=True)

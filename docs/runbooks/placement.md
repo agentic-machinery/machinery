@@ -32,6 +32,21 @@ A worker on a bound AGY account needs more: no part of the `LU_PLACEMENT_SETTING
 parent directories included, may be a symbolic link. Otherwise its launch fails with
 `placement_settings_invalid`. Set the variable to the resolved path.
 
+Main checks each running placed worker again and again, and each check is a new Python process
+on the peer. The peer's Python therefore needs compiled bytecode for its standard library: an
+installation without it, in a directory the worker's user cannot write, compiles the same
+modules again in every check, which costs several times the check itself. Count what is compiled
+with the release's Python; the first number must not be near zero:
+
+```bash
+"$PY" -I -c 'import importlib.util as u, os, sysconfig; d = sysconfig.get_path("stdlib")
+n = [f for f in os.listdir(d) if f.endswith(".py")]
+print(sum(os.path.exists(u.cache_from_source(os.path.join(d, f))) for f in n), "of", len(n))'
+```
+
+The owner of that Python installation compiles it once after each install or upgrade, with
+`"$PY" -I -m compileall -q "$("$PY" -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"`.
+
 With `settings.enabled` set to `true`, add `--server <peer> --dry-run` to a dispatch command
 to verify that the peer is eligible.
 A successful plan shows the peer in `placement.server`. The dry run creates no task or

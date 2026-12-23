@@ -1081,8 +1081,14 @@ refuse the entire deploy before any output is written.
 The mandatory delegators are the exact commands under `required_hooks` in the
 release inventory, `lu_machinery/agent_deploy/release.v1.json`. Copy them
 unchanged into the product source `agents_extensions/shared/settings.json` (the
-dirt audit goes in each of `hooks.PreToolUse`, `hooks.PostToolUse` and
-`hooks.PostToolUseFailure`), retaining all existing groups. The Python guards
+dirt audit goes in `hooks.PostToolUse` and `hooks.PostToolUseFailure`), retaining all existing groups.
+
+One `PreToolUse` Bash entry, `lu-machinery-hook-v2 claude-bash-guards`, runs
+`enforce-venv.sh`, every Python guard and the audit's pre-call snapshot in one
+process (`lu_machinery/agent_runtime/guard_runner.py`). Its timeout covers the sum
+of the guards' own deadlines. Settings that still hold the complete set of separate
+entries from an earlier release need no edit: the deploy writes the one entry in
+their place. It refuses an incomplete or edited set. The Python guards
 and the dirt audit run as modules of the installed release through that
 command's bootstrap (`"$LEARN_UKRAINIAN_PYTHON" -I -m
 agents_extensions.shared.hooks.<hook>`).

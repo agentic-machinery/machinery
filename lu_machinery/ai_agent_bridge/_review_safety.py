@@ -18,19 +18,13 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 from lu_machinery.review.verdict_parser import ACCEPTED_VERDICT_TOKENS
 
 # Soft orchestrator/consult caps (Sol fleet-comms advisory).
-MAX_ASK_CONTENT_BYTES = 12 * 1024
 MAX_ASK_ATTACHMENT_BYTES = 64 * 1024
 MAX_REVIEW_REQUEST_BYTES = 4 * 1024
-# Orchestrator-facing VERDICT summary budget (post-validation).
-MAX_VERDICT_SUMMARY_BYTES = 2 * 1024
 
 _REVIEW_TYPE_RE = re.compile(r"^(review|code.review|pr.review)$", re.IGNORECASE)
 _REVIEW_TASK_RE = re.compile(r"(^|[-_/])review($|[-_/])", re.IGNORECASE)
@@ -143,95 +137,12 @@ def primary_checkout_root(
     return root
 
 
-def list_repo_worktree_paths(
-    repo_root: Path,
-    *,
-    timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
-) -> frozenset[Path]:
-    """All worktree paths registered for this repository (including primary)."""
-    root = _resolve(repo_root)
-    try:
-        out = subprocess.run(
-            ["git", "-C", str(root), "worktree", "list", "--porcelain"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return frozenset({root})
-    if out.returncode != 0:
-        return frozenset({root})
-    paths: set[Path] = set()
-    for line in out.stdout.splitlines():
-        if line.startswith("worktree "):
-            paths.add(Path(line.split(" ", 1)[1]).resolve())
-    if not paths:
-        paths.add(root)
-    return frozenset(paths)
-
-
-def assert_review_cwd_safe(cwd: Path, *, repo_root: Path) -> Path:
-    """Refuse reviewer cwd that is the primary checkout or any live worktree of it.
-
-    Returns the resolved safe cwd.
-    """
-    resolved = _resolve(cwd)
-    if not resolved.exists():
-        raise ReviewSafetyError(f"review cwd does not exist: {resolved}")
-    if not resolved.is_dir():
-        raise ReviewSafetyError(f"review cwd is not a directory: {resolved}")
-
-    forbidden = list_repo_worktree_paths(repo_root)
-    primary = primary_checkout_root(repo_root)
-    forbidden = frozenset({*forbidden, primary, _resolve(repo_root)})
-
-    # Exact match or nested under a live worktree (e.g. repo/subdir).
-    for bad in forbidden:
-        try:
-            resolved.relative_to(bad)
-        except ValueError:
-            continue
-        raise ReviewSafetyError(
-            "review_cwd_is_protected_checkout: "
-            f"cwd={resolved} is inside live worktree {bad}. "
-            "Reviewers must run in a neutral scratch or sealed snapshot outside "
-            "the operator primary/dispatch worktrees (Sol #213 / #5285 class)."
-        )
-    return resolved
-
-
-@contextmanager
-def neutral_review_scratch(*, prefix: str = "lu-review-scratch-") -> Iterator[Path]:
-    """Yield a temporary directory outside any project worktree."""
-    # Prefer system temp — never create under the repo.
-    with tempfile.TemporaryDirectory(prefix=prefix) as raw:
-        path = Path(raw).resolve()
-        # Leave a marker so red-team tests can prove the cwd.
-        (path / ".lu-review-scratch").write_text(
-            "neutral review scratch — not a git worktree\n",
-            encoding="utf-8",
-        )
-        yield path
-
-
 def assert_content_size(content: str, *, limit: int, label: str) -> None:
     raw = content.encode("utf-8")
     if len(raw) > limit:
         raise ReviewSafetyError(
             f"{label}_exceeds_cap: bytes={len(raw)} limit={limit}. "
             "Pass a pointer (PR URL / path / issue ref); workers pull evidence."
-        )
-
-
-def assert_attachment_size(path: Path) -> None:
-    if not path.exists():
-        raise ReviewSafetyError(f"attachment_missing: {path}")
-    size = path.stat().st_size
-    if size > MAX_ASK_ATTACHMENT_BYTES:
-        raise ReviewSafetyError(
-            f"attachment_exceeds_cap: path={path} bytes={size} "
-            f"limit={MAX_ASK_ATTACHMENT_BYTES}. Do not attach multi-MB inventory/YAML."
         )
 
 
@@ -353,7 +264,3 @@ def warn_pr_cf_review_prefer_review_pr(
             "Silence with BRIDGE_ALLOW_LEGACY_REVIEW_ASK=1.",
             file=sys.stderr,
         )
-
-
-# Back-compat alias used by older call sites / tests.
-assert_pr_cf_review_uses_review_pr = warn_pr_cf_review_prefer_review_pr

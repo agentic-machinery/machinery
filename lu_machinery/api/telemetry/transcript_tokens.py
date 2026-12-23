@@ -444,13 +444,6 @@ def _claude_projects_dir() -> Path:
     return Path(config) / "projects"
 
 
-def _newest_jsonl(paths: list[Path]) -> Path | None:
-    candidates = [p for p in paths if p.is_file()]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda p: (p.stat().st_mtime, str(p)))
-
-
 def read_session_record(project_root: Path, session: str) -> dict[str, Any] | None:
     """Read one session from the primary checkout shared by linked worktrees."""
     return read_record(session, state_root=canonical_state_root(project_root))
@@ -495,15 +488,6 @@ def resolve_transcript_paths(project_root: Path, *, session: str | None = None) 
         key=lambda p: (p.stat().st_mtime, str(p)),
         reverse=True,
     )
-
-
-def resolve_transcript_path(
-    project_root: Path,
-    *,
-    session: str | None = None,
-) -> Path | None:
-    """Resolve the newest Claude transcript path for this checkout."""
-    return _newest_jsonl(resolve_transcript_paths(project_root, session=session))
 
 
 def session_context_telemetry(

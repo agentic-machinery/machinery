@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import hashlib
 import ipaddress
 import json
 import math
@@ -48,15 +47,31 @@ from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.dispatcher import agy_sandbox, pool_selector, providers, write_boundary
+from lu_machinery.dispatcher.placement_base import (
+    _BLOB,
+    _ID,
+    _JSON_MAX_DEPTH,
+    _NONCE,
+    _SHA256,
+    MAIN,
+    PLACED_MODES,
+    PlacementError,
+    _check_within,
+    _fsync_dir,
+    _mkdir_durable,
+    _read_json,
+    _sha256,
+    _unlink_durable,
+    _write_json,
+    inputs_digest,
+    launch_digest,
+    run_hash,
+    unit_name,
+)
 from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
-MAIN = "main"
 WEIGHTS = {"prefer": 1.5, "normal": 1.0, "less_often": 0.5, "manual_only": 0.0}
-_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-_NONCE = re.compile(r"[a-f0-9]{8,64}")
-_BLOB = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_SHA256 = re.compile(r"[a-f0-9]{64}")
 # Files a seal may list besides declared result files; the parser reads the first three in full.
 PARSER_INPUTS = ("stdout", "stderr", "final")
 RECEIPT_BLOB = "receipt"
@@ -66,7 +81,6 @@ DELIVERY_BLOB = "final-delivery"
 ARTIFACT_MANIFEST = "artifact-manifest"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
-_JSON_MAX_DEPTH = 64
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
@@ -76,7 +90,6 @@ PLACED_AGENTS = frozenset({"agy", "claude", "codex", "cursor", "grok", "opencode
 # Agents whose workspace-write run may be placed: the peer runs them as main runs a write worker, in a checkout of
 # the start head, and main lands their commits (``worker._land_placed_commits``).
 PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
-PLACED_MODES = ("read-only", "workspace-write")
 _SOURCES_OPTIONS = frozenset({"language_lane", "research_task_family", "research_track"})
 _SHORT_OPTIONS = frozenset({"rules", "rules_sha256", "research_role"})
 PLACED_OPTIONS = _SOURCES_OPTIONS | _SHORT_OPTIONS | frozenset({
@@ -88,14 +101,6 @@ _ABANDONED = {"cancelled": "cancelled", "timeout": "expired", "crashed": "crashe
               "rate_limited": "rate_limited", "no_deliverable": "no_deliverable"}
 # Launch states main has proven quiet: fenced and checked, or collected and imported.
 _QUIET_LAUNCH = frozenset({"stopped", "imported"})
-
-
-class PlacementError(ValueError):
-    """A typed placement refusal or failure; ``code`` is the record's error text."""
-
-    def __init__(self, code: str, detail: str = "") -> None:
-        super().__init__(f"{code}: {detail}" if detail else code)
-        self.code = code
 
 
 class PlacementImportRefused(PlacementError):
@@ -181,78 +186,6 @@ class PlacementSettings:
                 raise PlacementError("placement_settings_invalid", f"{name} must be an integer")
             values[name] = value
         return cls(**values)
-
-
-# ------------------------------------------------------------------------------------------- durable files
-
-
-def _fsync_dir(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _mkdir_durable(directory: Path, root: Path) -> None:
-    """Make every level of ``directory`` below the durable ``root`` exist and survive a crash.
-
-    Each level's parent is synced whether this call created it or found it: another writer may have created a
-    shared directory and not yet synced its parent, and its name alone proves nothing after a power loss.
-    """
-    _check_within(directory, root)
-    cursor = root
-    levels = directory.relative_to(root).parts
-    for part in levels:
-        cursor = cursor / part
-        try:
-            cursor.mkdir(mode=0o700)
-        except FileExistsError:
-            if not cursor.is_dir():
-                raise
-        _fsync_dir(cursor.parent)
-
-
-def _write_json(path: Path, doc: Mapping[str, object], *, root: Path, exclusive: bool = False) -> None:
-    """Write beside the target, fsync the file, rename (or link when exclusive), then fsync the directory."""
-    _mkdir_durable(path.parent, root)
-    staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with open(staged, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
-            stream.write(json.dumps(doc, sort_keys=True, allow_nan=False))
-            stream.flush()
-            os.fsync(stream.fileno())
-        if exclusive:
-            os.link(staged, path)
-        else:
-            os.replace(staged, path)
-    finally:
-        staged.unlink(missing_ok=True)
-    _fsync_dir(path.parent)
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    doc = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
-    if not isinstance(doc, dict):
-        raise PlacementError("placement_record_invalid", str(path))
-    return doc
-
-
-def _unlink_durable(path: Path) -> None:
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return
-    _fsync_dir(path.parent)
-
-
-def run_hash(task_id: str, nonce: str) -> str:
-    """``<h>``: names every remote object of one run (units, run dir, fence)."""
-    return hashlib.sha256(task_id.encode() + b"\x00" + nonce.encode()).hexdigest()[:24]
-
-
-def unit_name(h: str, n: int) -> str:
-    return f"lu-hand-r{h}-{n}"
 
 
 def _check_identity(task_id: str, nonce: str) -> None:
@@ -1080,19 +1013,6 @@ def quarantine(tasks: Path, server: str) -> None:
 # ------------------------------------------------------------------------------------------- run record
 
 
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def inputs_digest(blobs: Mapping[str, bytes]) -> str:
-    return input_manifest_digest({name: _sha256(data) for name, data in blobs.items()})
-
-
-def input_manifest_digest(hashes: Mapping[str, str]) -> str:
-    """The launch identity's canonical digest over blob names and SHA-256 values."""
-    return _sha256(json.dumps(dict(hashes), sort_keys=True, separators=(",", ":")).encode())
-
-
 def launch_blobs(spec, record: Mapping[str, Any], *,
                  budget: int = PlacementSettings.upload_budget_bytes) -> dict[str, bytes]:
     staged = _staged_files(spec.prompt_file.with_name(f"{spec.task_id}.inputs"), budget)
@@ -1275,13 +1195,6 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str, *,
 def state_directory(tasks: Path) -> Path:
     # Keep sidecars out of the flat active task inventory.
     return tasks / "placement"
-
-
-def launch_digest(task_id: str, nonce: str, server: str, n: int, inputs_sha256: str) -> str:
-    """Binds one launch to its run, server, number and inputs; the gate and the seal must repeat it."""
-    text = json.dumps({"task_id": task_id, "nonce": nonce, "server": server, "n": n, "inputs": inputs_sha256},
-                      sort_keys=True)
-    return _sha256(text.encode())
 
 
 def check_prepare(report: object, expected: Mapping[str, str]) -> None:
@@ -2200,12 +2113,6 @@ def _verify_file(path: Path, entry: Mapping[str, Any]) -> bytes:
     if len(data) != entry["size"] or _sha256(data) != entry["sha256"]:
         raise PlacementError("placement_import_changed", path.name)
     return data
-
-
-def _check_within(directory: Path, root: Path) -> None:
-    """Main writes only below a root whose durability it owns; the test is lexical, so ``..`` is refused."""
-    if not directory.is_relative_to(root) or ".." in directory.relative_to(root).parts:
-        raise PlacementError("placement_path_invalid", f"{directory} is outside {root}")
 
 
 def _install(source: Path, dest: Path, root: Path) -> None:
