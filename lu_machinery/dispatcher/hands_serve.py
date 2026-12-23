@@ -960,7 +960,8 @@ class Host:
                 self._site_dependencies(site_deps.check_placed, primary, origin_url, checkout, deadline)
                 if mode == "read-only":  # a write run gets its environment in ``exec``, which has the time for it
                     self._repository_environment(primary, origin_url, checkout, deadline)
-                    agy_sandbox._review_reads(agy_sandbox._review_venv(primary, checkout, scratch, deadline))
+                    agy_sandbox._review_reads(
+                        agy_sandbox._review_venv(primary, checkout, scratch, deadline, reviewer_told=True))
             except Refusal as exc:
                 return exc.code
             except agy_sandbox.Refused as exc:

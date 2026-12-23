@@ -521,6 +521,10 @@ def build(
             + b"\n\n"
             + body
         )
+    if spec.mode == "read-only":
+        from lu_machinery.dispatcher.agy_sandbox import review_lock_notice
+
+        body = review_lock_notice(spec.worktree).encode() + body
     if "start_page" in spec.options:
         tasks = placed_tasks or _task_view()
         hint = f"Find {spec.task_id}.inputs/ under {tasks} on this worker.\n" if placed_tasks else ""

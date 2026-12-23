@@ -2228,7 +2228,7 @@ class _Boundary:
         if link_interpreter:
             try:
                 if self.args.mode == "read-only":
-                    review_venv = agy_sandbox._review_venv(repository, self.worktree, boundary)
+                    review_venv = agy_sandbox._review_venv(repository, self.worktree, boundary, reviewer_told=True)
                 self.created_interpreter = agy_sandbox._link_interpreter(self.worktree, review_venv)
             except Refused:
                 raise

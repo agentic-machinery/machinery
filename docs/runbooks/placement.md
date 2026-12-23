@@ -113,6 +113,9 @@ environment a worker gets, and it runs the code that prepares a placed run:
 - For a read-only run, the repository's test environment must be available
   (`review_test_environment_unavailable: <cause>` or `review_test_environment_stale: <cause>`).
   For machinery, this installs the locked test packages into a directory that is then removed.
+  They always come from main's `uv.lock`. When the reviewed lock differs, the reviewer's prompt names
+  the packages that differ, and nothing from the change is installed. A bound attempt sends an exact
+  prompt that cannot hold this notice, so it is still refused as `review_test_environment_stale`.
 - The commit must be present or fetchable (`commit_missing`, `commit_fetch_failed`).
 
 When the peer refuses, automatic work runs on main if main has room. The task record shows

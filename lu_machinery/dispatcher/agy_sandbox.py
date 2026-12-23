@@ -2206,22 +2206,83 @@ def _uv_time_left(deadline: float | None) -> float:
     return _UV_SYNC_TIMEOUT if deadline is None else max(0, deadline - time.monotonic())
 
 
-def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path, deadline: float | None = None) -> Path:
+def _lock_difference(worktree: Path, lock: bytes) -> str:
+    """The packages whose entry in the reviewed uv.lock is not main's, as text for the reviewer; empty when none.
+
+    The project's own version may differ: the project is never installed for a review (#3170). The reviewed file
+    is untrusted: only plain names and versions from it reach the text.
+    """
+    import tomllib
+
+    candidate = worktree / "uv.lock"
+    if candidate.is_symlink() or not candidate.is_file():
+        raise Refused("review_test_environment_stale: uv.lock is not a regular file")
+    if candidate.stat().st_size > 4 * len(lock) + 4096:
+        return "unknown, because the reviewed uv.lock is too large"
+    reviewed, trusted = (_LOCK_OWN_VERSION.sub(rb"\1\2", data) for data in (candidate.read_bytes(), lock))
+    if reviewed == trusted:
+        return ""
+    entries = []
+    try:
+        for data in (reviewed, trusted):
+            found: dict[str, list[dict]] = {}
+            for entry in tomllib.loads(data.decode())["package"]:
+                found.setdefault(str(entry["name"]), []).append(entry)
+            entries.append(found)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return "unknown, because the reviewed uv.lock cannot be read"
+
+    def versions(found: list[dict]) -> str:
+        texts = [str(entry.get("version", "unversioned")) for entry in found]
+        return " and ".join(text if re.fullmatch(r"[\w.+!-]{1,40}", text, re.ASCII) else "?" for text in texts) or "none"
+
+    new, old = entries
+    names = [name for name in sorted((new.keys() | old.keys()) - {"lu-machinery"}) if new.get(name) != old.get(name)]
+    shown = [f"{name if re.fullmatch(r'[A-Za-z0-9._-]{1,80}', name) else '?'} (reviewed: {versions(new.get(name, []))}; "
+             f"installed: {versions(old.get(name, []))})" for name in names[:20]]
+    more = [f"and {len(names) - 20} more"] if len(names) > 20 else []
+    return ", ".join(shown + more) or "none, but other settings of the lock differ"
+
+
+def _main_lock(repository: Path) -> tuple[str, bytes]:
+    """The fetched main commit and its uv.lock."""
+    from lu_machinery.dispatcher.git import _verification_git
+
+    head = _verification_git(repository, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+    return head, _verification_git(repository, "cat-file", "blob", f"{head}:uv.lock", strip=False).encode()
+
+
+def review_lock_notice(worktree: Path) -> str:
+    """What a reviewer must know when its test environment lacks packages of the reviewed uv.lock (#2506)."""
+    if not (worktree / "uv.lock").is_file():
+        return ""
+    try:
+        repository = main_checkout_root(worktree)
+        if _review_binding(repository)[1] != "machinery":
+            return ""
+        difference = _lock_difference(worktree, _main_lock(repository)[1])
+    except (Refused, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        difference = "unknown, because the comparison with main failed"
+    return difference and (
+        "The test environment (.venv) holds only the packages that main's uv.lock pins. Nothing from the reviewed "
+        f"change is installed. Packages that differ: {difference}. A test that needs one of them can fail or be "
+        "skipped here for that reason alone: say so in your reply, and use the CI result for it.\n\n"
+    )
+
+
+def _machinery_test_venv(repository: Path, worktree: Path, scratch: Path, deadline: float | None = None,
+                         *, reviewer_told: bool = False) -> Path:
     """Stage CI's wheel-only test closure in private scratch, never installing from a PR.
 
-    Only the fetched main commit supplies uv inputs. Compare the reviewed lock first:
-    a changed lock needs a new trusted baseline, never a silently stale environment.
-    Only the project's own version may differ: the project is never installed here (#3170).
+    Only the fetched main commit supplies uv inputs. A reviewed lock that differs is refused, never a
+    silently stale environment, unless the prompt holds ``review_lock_notice`` (``reviewer_told``).
     """
     import sysconfig
 
     from lu_machinery.dispatcher.git import _verification_git
 
-    head = _verification_git(repository, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
-    lock = _verification_git(repository, "cat-file", "blob", f"{head}:uv.lock", strip=False).encode()
-    candidate = worktree / "uv.lock"
-    if (candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size > len(lock) + 32
-            or _LOCK_OWN_VERSION.sub(rb"\1\2", candidate.read_bytes()) != _LOCK_OWN_VERSION.sub(rb"\1\2", lock)):
+    head, lock = _main_lock(repository)
+    if _lock_difference(worktree, lock) and not reviewer_told:
         raise Refused("review_test_environment_stale: uv.lock differs from origin/main")
     project = scratch.resolve(strict=True) / "review-test-project"
     project.mkdir(mode=0o700)
@@ -2301,8 +2362,8 @@ def provision_primary_venv(repository: Path, deadline: float | None = None) -> N
     raise Refused("review_test_environment_unavailable: locked uv sync failed")
 
 
-def _review_venv(repository: Path, worktree: Path, scratch: Path, deadline: float | None = None) -> Path:
-    """Select a trusted test runner independently of the launcher and its hooks."""
+def _review_binding(repository: Path) -> tuple[host_context.HostContext | host_context.SandboxStateContext | None, str | None]:
+    """The host binding and the registered key of the checkout under review."""
     from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV
     from lu_machinery.orchestration.fleet_repos import fleet_repo_for_checkout
 
@@ -2332,9 +2393,16 @@ def _review_venv(repository: Path, worktree: Path, scratch: Path, deadline: floa
         # A placed worker receives a state-only projection. Identify its registered primary by Git.
         row = fleet_repo_for_checkout(repository)
         key = row.key if row is not None else None
+    return binding, key
+
+
+def _review_venv(repository: Path, worktree: Path, scratch: Path, deadline: float | None = None,
+                 *, reviewer_told: bool = False) -> Path:
+    """Select a trusted test runner independently of the launcher and its hooks."""
+    binding, key = _review_binding(repository)
     if key == "machinery":
         try:
-            return _machinery_test_venv(repository, worktree, scratch, deadline)
+            return _machinery_test_venv(repository, worktree, scratch, deadline, reviewer_told=reviewer_told)
         except subprocess.SubprocessError:
             raise Refused("review_test_environment_unavailable: locked environment setup failed") from None
 
@@ -3106,7 +3174,7 @@ class _Boundary:
         self.base.mkdir(mode=0o700)  # exclusive: an existing scratch is never reused or removed
         self.created = True
         try:
-            review_venv = _review_venv(repository, self.worktree, self.base)
+            review_venv = _review_venv(repository, self.worktree, self.base, reviewer_told=True)
             created = _link_interpreter(self.worktree, review_venv)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise Refused("the project interpreter cannot be exposed in the worktree") from exc
