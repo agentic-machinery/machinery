@@ -760,6 +760,7 @@ def place(
     memory_psi_max_avg60: float | None = None,
     memory_psi_max_age_s: float | None = None,
     min_mem_available_bytes: int = 0,
+    awaited: frozenset[str] = frozenset(),
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
@@ -771,7 +772,7 @@ def place(
     (``<agent>:<label>``) is refused with what is missing. An explicit ``server`` (main included) is honoured or
     refused, never replaced. When no explicit ``server`` is requested, eligible peers with admission headroom
     are preferred over main (fill-peer-first), reserving main for main-only work or fallback when every peer
-    is full, ineligible, or unreachable.
+    is full, ineligible, unreachable, or in ``awaited`` (an earlier queued start waits for it).
     """
     if not settings.enabled:
         if canary or server not in (None, MAIN):
@@ -828,6 +829,8 @@ def place(
             refused[name] = "sources_unavailable"
         elif (missing := _missing_capability(snap, origin, model, account)) is not None:
             refused[name] = missing
+        elif name in awaited:
+            refused[name] = "queue_order"
         elif (
             pressure_refusal := _snapshot_pressure_refusal(
                 snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,
