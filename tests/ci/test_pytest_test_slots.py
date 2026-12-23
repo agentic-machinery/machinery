@@ -344,12 +344,15 @@ def test_an_in_process_nested_session_restores_the_auto_worker_count(
         assert test_slots.inherited_hold() == 2
 
 
+# Ignore SIGINT: execnet interrupts a worker 5 s after its controller dies, which on a slow runner cut the test short.
 _LONG_TESTS = """\
 import os
+import signal
 import time
 
 
 def _run():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     out = os.environ["SLOT_PROBE_OUT"] + "." + os.environ["PYTEST_XDIST_WORKER"]
     start = time.monotonic()
     with open(out + ".start", "w", encoding="utf-8") as stream:
