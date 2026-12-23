@@ -171,8 +171,9 @@ _MOVE_READERS = {
                       lambda: needles.load_needles().run_users == ("builder",)),
     "cto-safe-mode": ("home", "cto-seat/safe-mode.json", _SAFE_MODE,
                       lambda: (cto_safe_mode.read_state() or {}).get("outage_id") == "o-1"),
-    "model-pause": ("home", model_pause.POLICY_FILE_NAME, '{"pauses": [{"pattern": "claude-*"}]}',
-                    lambda: model_pause.load_policy() == {"pauses": [{"pattern": "claude-*"}]}),
+    "model-pause": ("home", model_pause.POLICY_FILE_NAME,
+                    '{"pauses": [{"pattern": "claude-*", "until": "2026-12-24T00:00:00Z"}]}',
+                    lambda: [entry["pattern"] for entry in model_pause.load_policy()["pauses"]] == ["claude-*"]),
 }
 
 
