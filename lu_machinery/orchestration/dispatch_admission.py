@@ -1193,24 +1193,24 @@ def keep_last_good(last_good: Path, marker: Path, raw: bytes) -> None:
         marker.unlink(missing_ok=True)
 
 
-def _last_good_limits_path(environ: Mapping[str, str] | None) -> Path | None:
+def last_good_path(name: str, source: Path | None, environ: Mapping[str, str] | None) -> Path | None:
+    """Where the last good version of the settings read from ``source`` is kept, or None without a state root."""
     from lu_machinery import state_paths
     from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 
-    directory, _ = config_layer.resolve_override_dir(env=environ)
-    binding = hashlib.sha256(str(directory).encode()).hexdigest()[:12]  # another directory has its own last good
+    binding = hashlib.sha256(str(source).encode()).hexdigest()[:12]  # another source has its own last good
     try:
         root = configured_state_root(environ)
-    except MachineryConfigError:  # valid limits need no state directory
+    except MachineryConfigError:  # valid settings need no state directory
         return None
-    return root and state_paths.batch_state_path(f"admission-limits-{binding}.last-good.json", root=root)
+    return root and state_paths.batch_state_path(f"{name}-{binding}.last-good.json", root=root)
 
 
 def limits_section(environ: Mapping[str, str] | None) -> Mapping[str, Any]:
     """The limits in force. They are kept on disk after each good read: a dispatcher lives for one decision."""
     from lu_machinery.config_layer.schemas import validate_config
 
-    last_good = _last_good_limits_path(environ)
+    last_good = last_good_path("admission-limits", config_layer.resolve_override_dir(env=environ)[0], environ)
     try:
         data = config_layer.load_config("admission_limits.json", env=environ).data
     except config_layer.ConfigOverrideError as exc:

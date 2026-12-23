@@ -133,6 +133,71 @@ def test_reviewer_resolver_excludes_a_paused_candidate(tmp_path, monkeypatch) ->
     assert reason and "MODEL_PAUSED" in reason
 
 
+def _entry(pattern: str, **delta: int) -> dict[str, str]:
+    return {"pattern": pattern, "until": (datetime.now(UTC) + timedelta(**(delta or {"days": 1}))).isoformat()}
+
+
+@pytest.mark.parametrize("broken", [
+    b"{", b"\xff", b"[]", b'{"pause": []}', b'{"pauses": {}}', b'{"pauses": [{"pattern": "claude-*"}]}',
+    b'{"prefers": [{"pattern": "claude-*", "until": "2026-10-12"}]}', b'{"pauses": [{"until": "2026-10-12T07:00:00Z"}]}',
+    b'{"headroom": [{"lane": "claude", "pattern": "claude-*"}]}',
+])
+def test_malformed_policy_keeps_the_last_good_one_and_alerts_once(tmp_path, monkeypatch, capsys, broken) -> None:
+    """Defect class: a typo in the pause file lifts every pause, or an entry without an expiry is silently skipped."""
+    from lu_machinery.orchestration import dispatch_admission as settings
+
+    alerts: list[str] = []
+    monkeypatch.setattr(settings, "post_disk_alert", lambda body, _key: alerts.append(body))
+    path = tmp_path / "pause.json"
+    monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(path))
+    path.write_bytes(broken)
+    with pytest.raises(mp.ModelPausedRefused, match="MODEL_PAUSE_POLICY_INVALID"):  # nothing good to fall back on
+        mp.load_policy()
+    assert mp.main([]) == 2
+
+    good = {"pauses": [_entry("claude-opus-*"), _entry("gpt-*", days=-1)]}
+    path.write_text(json.dumps(good))
+    assert mp.load_policy() == good
+    alerts.clear()
+    path.write_bytes(broken)
+    for _ in range(2):
+        with pytest.raises(mp.ModelPausedRefused, match="MODEL_PAUSED"):
+            mp.refuse_paused_models(["claude-opus-5-5"], used_pct=lambda _lane: 0.0)
+    assert len(alerts) == 1 and str(tmp_path) not in alerts[0] and "claude" not in alerts[0]
+    capsys.readouterr()
+    assert mp.main([]) == 0
+    assert [entry["active"] for entry in json.loads(capsys.readouterr().out)["pauses"]] == [True, False]
+
+    path.unlink()  # the operator lifts every pause: the kept policy must not come back
+    assert mp.load_policy() == {}
+    path.write_bytes(broken)
+    with pytest.raises(mp.ModelPausedRefused, match="MODEL_PAUSE_POLICY_INVALID"):
+        mp.load_policy()
+
+
+def test_a_preference_reorders_equal_candidates_and_admits_none(tmp_path, monkeypatch) -> None:
+    """Defect class: an operator preference makes an excluded reviewer eligible, or outlives its expiry."""
+    from lu_machinery.review import reviewer_resolver as rr
+
+    path = tmp_path / "pause.json"
+    monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(path))
+    inputs = rr.ResolverInputs(
+        author_model="claude-opus-5-5", risk="high", claude_account=HOST_ACCOUNT, routing_snapshot={"agents": {}})
+
+    def resolve(*prefers: dict[str, str]) -> tuple[str, bool, set[str]]:
+        path.write_text(json.dumps({"prefers": list(prefers)}))
+        result = rr.resolve_reviewer(inputs, recent_review_counts={"gemini-4-neon": 5})
+        assert result.selected is not None
+        admitted = {row.name for row in result.trace if row.status in {"eligible", "selected"}}
+        return result.selected.name, "MODEL_PREFERRED" in (result.substitution_note or ""), admitted
+
+    usual, noted, admitted = resolve()
+    assert (usual, noted) == ("openai_frontier", False)
+    assert resolve(_entry("gemini-4-neon*")) == ("gemini-4-neon-high", True, admitted)
+    assert resolve(_entry("gemini-4-neon*", days=-1)) == (usual, False, admitted)
+    assert resolve(_entry("claude-*")) == (usual, False, admitted)  # the author's own family stays excluded
+
+
 def test_invalid_policy_shapes_are_inert() -> None:
     for policy in ({"pauses": 1}, {"headroom": 1}, {"pauses": [1, "x"]}, {"headroom": [None]}):
         mp.refuse_paused_models(["claude-opus-5-5"], policy=policy, now=NOW, used_pct=lambda _l: 99.0)

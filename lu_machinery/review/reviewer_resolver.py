@@ -2144,6 +2144,21 @@ def _has_observed_allowance(capacity: ReviewCapacity | None) -> bool:
     )
 
 
+def _preferred_candidates(ladder: Iterable[Iterable[ReviewerCandidate]]) -> frozenset[str]:
+    """Candidates an unexpired operator preference names (``model_pause``). It orders, it never admits."""
+    from lu_machinery.agent_runtime.model_pause import ModelPausedRefused, active_pause, load_policy
+
+    try:
+        policy = load_policy()
+    except ModelPausedRefused:  # every candidate is refused for the same reason
+        return frozenset()
+    now = datetime.now(UTC)
+    return frozenset(
+        candidate.name for rung in ladder for candidate in rung
+        if active_pause(candidate_dispatch_model(candidate), policy, now, kind="prefers")
+    )
+
+
 def _best_eligible(
     eligible_by_fit_and_tier: dict[
         tuple[bool, int, int, int, bool], list[tuple[ReviewerCandidate, CandidateResult, int]]
@@ -2495,6 +2510,7 @@ def resolve_reviewer(
         name: quality_tiers[candidate.quality_tier] for name, candidate in REVIEW_CANDIDATES.items()
     }
 
+    preferred = _preferred_candidates(active_ladder)
     for rung_index, rung in enumerate(active_ladder):
         for candidate_index, candidate in enumerate(rung):
             result = _evaluate_candidate(candidate, inputs, author_family=author_family, review_mode=review_mode)
@@ -2531,6 +2547,8 @@ def resolve_reviewer(
                 result = replace(
                     result,
                     selection_score=(
+                        # Equal fit and tier only: the score never crosses a fit_key.
+                        *((candidate.name not in preferred,) if preferred else ()),
                         review_counts.get(candidate.concrete_model, 0),
                         rung_index,
                         candidate_index,
@@ -2698,6 +2716,8 @@ def resolve_reviewer(
         selected = promoted
 
     substitution_notes: list[str] = []
+    if selected is not None and selected.name in preferred and not inputs.pinned_candidate:
+        substitution_notes.append(f"MODEL_PREFERRED: {selected.name} is preferred by operator policy")
     if selected is not None and candidate.last_resort:
         substitution_notes.append(
             f"last resort selected {selected.name}: no eligible primary remained or an explicit pin was requested"

@@ -11,6 +11,9 @@ review selections only; running work is never touched.
       ],
       "headroom": [
         {"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 87}
+      ],
+      "prefers": [
+        {"pattern": "gpt-6.2-sol", "until": "2026-10-12T07:00:00Z", "reason": "spend this pool first"}
       ]
     }
 
@@ -24,15 +27,25 @@ plan usage (routing-budget) is at or above ``max_weekly_used_pct``. The
 which every reader names (``account_used_pct``, #10619, #10630). An AGY seat
 also stops ``claude-*`` models on ``agents.gemini.claude_gpt_windows`` (the
 five-hour window and the weekly window). Unknown or stale usage refuses
-models matching a headroom entry; a missing or invalid policy file means no
-pauses.
+models matching a headroom entry.
+
+``prefers``: until ``until``, the reviewer resolver takes a matching candidate
+first among candidates of equal fit and quality tier. It never admits one.
+
+A missing file means no pauses. A malformed one (every pause and preference
+needs a ``pattern`` and an ``until``) keeps the last good policy and sends one
+Fleet Comms alert per rejected version; with no last good policy it refuses.
+``python -m lu_machinery.agent_runtime.model_pause`` prints the policy in force.
 """
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import fnmatch
 import functools
 import http.client
+import json
 import math
 import os
 import re
@@ -264,11 +277,14 @@ def policy_path() -> Path:
 def load_policy(path: Path | None = None) -> dict[str, Any]:
     """Missing means no pauses; a present file that cannot be read (a dangling link too) refuses.
 
-    A file that reads but does not parse still yields no pauses, as before.
+    A malformed file keeps the last good policy and alerts; without one it refuses.
     """
+    from lu_machinery.orchestration import dispatch_admission as settings
+
     target = path or policy_path()
+    last_good = settings.last_good_path("model-pause", target, None)
     try:
-        raw = target.read_text(encoding="utf-8")
+        raw = target.read_bytes()
     except FileNotFoundError:
         if path is None and not _overridden("LU_MODEL_PAUSE_FILE") and (
             moved := _moved_home_entry(target, POLICY_FILE_NAME)
@@ -276,16 +292,59 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
             return load_policy(moved)
         if not user_config.absent(target):
             raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None
+        if last_good is not None:  # the operator removed the policy: an older one must not come back
+            with contextlib.suppress(OSError):
+                last_good.unlink(missing_ok=True)
         return {}
     except OSError:
         raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None
-    except ValueError:  # not UTF-8: malformed, no pauses, as before
-        return {}
     try:
-        data = json_depth.loads(raw, max_depth=512)
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        policy = _validate_policy(raw)
+    except ValueError as exc:
+        invalid = ModelPausedRefused(f"MODEL_PAUSE_POLICY_INVALID: {_policy_fault(exc)}")
+        if last_good is None:
+            raise invalid from None
+        settings.alert_rejected_settings(
+            last_good.with_suffix(".rejected"), raw,
+            f"{POLICY_FILE_NAME} was rejected: {_policy_fault(exc)}. The last good policy stays in force; "
+            "without one every dispatch refuses. Fix the file.")
+        try:
+            return _validate_policy(last_good.read_bytes())
+        except (OSError, ValueError):
+            raise invalid from None
+    if last_good is not None:
+        settings.keep_last_good(last_good, last_good.with_suffix(".rejected"), raw)
+    return policy
+
+
+class _PolicyFault(ValueError):
+    """The field that makes the pause policy malformed, without its value."""
+
+
+def _policy_fault(exc: ValueError) -> str:
+    return str(exc) if isinstance(exc, _PolicyFault) else "it is not a JSON document"
+
+
+def _validate_policy(raw: bytes) -> dict[str, Any]:
+    """The policy in ``raw``. An entry may carry more fields than the ones read here."""
+    data = json_depth.loads(raw.decode("utf-8"), max_depth=512)
+    if not isinstance(data, dict) or not set(data) <= {"pauses", "headroom", "prefers"}:
+        raise _PolicyFault("only the lists pauses, headroom and prefers are allowed")
+    for kind, entries in data.items():
+        if not isinstance(entries, list):
+            raise _PolicyFault(f"{kind} is not a list")
+        for index, entry in enumerate(entries):
+            where = f"{kind}[{index}]"
+            if not isinstance(entry, dict) or not isinstance(entry.get("pattern"), str) or not entry["pattern"]:
+                raise _PolicyFault(f"{where} needs a pattern")
+            if kind != "headroom":
+                if _utc(entry.get("until")) is None:
+                    raise _PolicyFault(f"{where} needs until, a UTC time")
+                continue
+            cap = _finite_pct(entry.get("max_weekly_used_pct"))
+            if not isinstance(entry.get("lane"), str) or cap is None or not 0 <= cap <= 100:  # not-a-parameter: percent
+                raise _PolicyFault(f"{where} needs a lane and max_weekly_used_pct from 0 to 100")
+    return data
 
 
 def _utc(value: Any) -> datetime | None:
@@ -360,10 +419,13 @@ def _entries(policy: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
     return [entry for entry in value if isinstance(entry, Mapping)]
 
 
-def active_pause(model: str | None, policy: Mapping[str, Any], now: datetime) -> dict[str, Any] | None:
+def active_pause(
+    model: str | None, policy: Mapping[str, Any], now: datetime, *, kind: str = "pauses",
+) -> dict[str, Any] | None:
+    """The unexpired pause (or, with ``kind="prefers"``, preference) that names ``model``."""
     if not model:
         return None
-    for entry in _entries(policy, "pauses"):
+    for entry in _entries(policy, kind):
         if not isinstance(entry.get("pattern"), str):
             continue
         until = _utc(entry.get("until"))
@@ -961,3 +1023,31 @@ def refuse_paused_models(
         reason = refusal_reason(model, policy=policy, now=now, used_pct=used_pct)
         if reason:
             raise ModelPausedRefused(reason)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the pause policy in force, with the entries that apply now."""
+    argparse.ArgumentParser(
+        prog="python -m lu_machinery.agent_runtime.model_pause",
+        description="Print the model pauses, headroom stops and preferences in force, as JSON.",
+        epilog=f"Reads {POLICY_FILE_NAME}. Exit codes: 0 printed, 2 no usable policy. Related: #2798.",
+    ).parse_args(argv)
+    try:
+        policy = load_policy()
+    except ModelPausedRefused as exc:
+        print(exc)
+        return 2
+    now = datetime.now(UTC)
+    shown = {
+        kind: [
+            {**entry, "active": kind == "headroom" or now < (_utc(entry["until"]) or now)}
+            for entry in _entries(policy, kind)
+        ]
+        for kind in ("pauses", "headroom", "prefers")
+    }
+    print(json.dumps(shown, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
