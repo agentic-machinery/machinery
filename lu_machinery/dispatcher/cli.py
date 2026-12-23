@@ -841,6 +841,15 @@ def _write_plan(args, repo, info, agent, task_id):
     return git.worktree_plan(repo, agent, task_id, start, args.cwd, args.worktree, **exact), remote
 
 
+def _announce(task_id: str, run_nonce: str) -> None:
+    """Print the started run's task ID and nonce at once. A caller that is gone does not stop its launch (#3320)."""
+    try:
+        print(task_id, run_nonce, sep="\n", flush=True)
+    except OSError:
+        with contextlib.suppress(OSError):  # the unsent lines must not fail this process's exit either
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 def _dispatch(args, submission: Submission | None = None) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
@@ -1860,6 +1869,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                             refusal_reason=RefusalReason.RELEASE_PAUSED):
             if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):
                 raise host_admission.Refused(f"❌ {late_pause}", 3, refusal_reason=RefusalReason.RELEASE_PAUSED)
+        # The hold is this run's task record. The slow steps follow, and the caller's shell may not outlast them.
+        _announce(task_id, hold["run_nonce"])
         with record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id, hold=hold):
             if binding:
                 store.check_review_attempt(binding)  # the supervisor claims it (review_attempt.run)
@@ -2019,7 +2030,6 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             raise _LaunchRefusalExit(exc) from None
     if account_choice is not None and account_choice["source"] == "explicit":
         print(f"dispatcher: --{agent}-account honoured ({account_choice['chosen']})", file=sys.stderr)
-    print(task_id, record["run_nonce"], sep="\n")
     return 0
 
 
@@ -2539,8 +2549,6 @@ def main(
                 return peer_relay.turn_wait(args)
             if (placed or (agy_broker and args.reply)) and not turn_nonce and not (
                     placed and _dispatched_here(args.task_id, args.run_nonce, task)):
-                if not args.run_nonce:
-                    raise ValueError("relay_review_run_nonce_required")
                 return peer_relay.print_review_call(
                     "review-wait", {"review_task": args.task_id, "review_nonce": args.run_nonce,
                                     **({} if args.reply else {"reply": False})},

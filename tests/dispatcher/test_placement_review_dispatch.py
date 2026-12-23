@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ from tests.helpers.product_tree import configured_roots as configured_roots
 
 TASK = "placed-writer"
 NONCE = "a" * 32
+CHILD_NONCE = "e" * 32
 HEAD = "b" * 40
 BRANCH = "codex/placed-writer"
 REPO = "example/machinery"
@@ -272,9 +274,12 @@ def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authori
     }
 
 
+@pytest.mark.parametrize("knows_nonce", [True, False])
 @pytest.mark.parametrize("defect", [None, "other_parent", "other_nonce", "unsealed", "changed_reply"])
-def test_peer_wait_returns_only_its_exact_childs_sealed_reply(authority, tmp_path, defect, capsys):
-    """Defect class: the relay exposes another writer's reply or returns unsealed result bytes."""
+def test_peer_wait_returns_only_its_exact_childs_sealed_reply(authority, tmp_path, defect, knows_nonce, capsys):
+    """Defect class: the relay exposes another writer's reply or returns unsealed result bytes.
+
+    Defect class (#3320): a worker that lost its review's nonce cannot reach that review."""
     task = "review-child"
     nonce = "e" * 32
     reply = b"VERDICT: APPROVE\n"
@@ -293,7 +298,8 @@ def test_peer_wait_returns_only_its_exact_childs_sealed_reply(authority, tmp_pat
         del child["result_sha256"]
     (tmp_path / f"{task}.json").write_text(json.dumps(child), encoding="utf-8")
     (tmp_path / f"{task}.result").write_bytes(reply if defect != "changed_reply" else b"altered")
-    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": task, "review_nonce": nonce}
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": task,
+               **({"review_nonce": nonce} if knows_nonce else {})}
     code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO())
     result = json.loads(capsys.readouterr().out)
     if defect:
@@ -305,7 +311,7 @@ def test_peer_wait_returns_only_its_exact_childs_sealed_reply(authority, tmp_pat
             "changed_reply": "relay_review_reply_unavailable",
         }[defect]
     else:
-        assert code == 0 and result["result"] == reply.decode()
+        assert code == 0 and result["result"] == reply.decode() and result["run_nonce"] == nonce
         assert result["result_sha256"] == sealed and "unrelated_state" not in result
 
 
@@ -423,9 +429,13 @@ def test_finding_outcome_binds_the_placed_author_and_prior_review(authority, tmp
     assert os.environ.get(ownership.TASK_ID_ENV) == "authority-caller"
 
 
-def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("caller_gone", [False, True])
+def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path, monkeypatch, capsys, caller_gone):
     """Defect class: relayed review-dispatch runs outside any Git repository (as sshd does), so round 2
-    with a round-1 verdict on record fails with review_budget_unavailable in budget_check -> _repo_root()."""
+    with a round-1 verdict on record fails with review_budget_unavailable in budget_check -> _repo_root().
+
+    Defect class (#3320): the caller gets the nonce only after the slow launch steps, or a caller that is gone by
+    then stops the launch of the review whose record exists."""
     from contextlib import nullcontext
 
     from lu_machinery.api import model_stats_rows
@@ -486,7 +496,8 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
     monkeypatch.setattr(git, "resolve_repo", lambda _: (repo_root, {"key": "machinery", "github": repository}))
     monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: HEAD)
     monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "wt", "claude/review-r2", HEAD))
-    monkeypatch.setattr(git, "create_worktree", lambda *a, **k: None)
+    before_launch: list[str] = []
+    monkeypatch.setattr(git, "create_worktree", lambda *a, **k: before_launch.append(capsys.readouterr().out))
     monkeypatch.setattr(git, "registry_path", lambda *a, **k: None)
     monkeypatch.setattr(record_cf_verdict, "_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(record_cf_verdict, "_run_json", lambda *a, **k: dict(pr))
@@ -502,7 +513,7 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
     monkeypatch.setattr(host_admission, "precheck", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "check_credit", lambda *a, **k: None)
     monkeypatch.setattr(host_admission, "check", lambda *a, **k: SimpleNamespace(admitted=True))
-    monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext(None))
+    monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext({"run_nonce": CHILD_NONCE}))
 
     started_cwds: list[Path] = []
 
@@ -516,11 +527,18 @@ def test_review_dispatch_round_two_from_non_repo_cwd_runs_in_repository(tmp_path
         "repo": "machinery", "branch": BRANCH, "agent": "claude", "model": "claude-opus-5-5",
         "effort": "high", "profile": "infra", "risk": "medium", "review_task": "review-round-2",
     }
-    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Round 2 review brief."))
-    output = capsys.readouterr().out
-    assert code == 0, output
-    lines = output.splitlines()
-    assert len(lines) == 2 and lines[0] == "review-round-2" and peer_relay._NONCE.fullmatch(lines[1])
+    with monkeypatch.context() as context:
+        if caller_gone:
+            reader, writer = os.pipe()
+            os.close(reader)
+            context.setattr(sys, "stdout", os.fdopen(writer, "w"))
+        code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Round 2 review brief."))
+        if caller_gone:
+            with pytest.raises(BrokenPipeError):
+                sys.stdout.close()
+    assert code == 0
+    assert before_launch == ["" if caller_gone else f"review-round-2\n{CHILD_NONCE}\n"]
+    assert capsys.readouterr().out == ""
     assert started_cwds == [repo_root]
     assert Path.cwd() == outside
 
@@ -737,7 +755,7 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
         monkeypatch.setattr(git, "review_budget_lock", lambda *a, **k: nullcontext(None))
         monkeypatch.setattr(git, "registry_path", lambda *a, **k: None)
         monkeypatch.setattr(git, "create_worktree", lambda *a, **k: None)
-        monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext(None))
+        monkeypatch.setattr(host_admission, "reserve", lambda *a, **k: nullcontext({"run_nonce": CHILD_NONCE}))
         monkeypatch.setattr(
             worker, "start",
             lambda *a, **k: (_ for _ in ()).throw(
@@ -756,13 +774,14 @@ def test_review_dispatch_preserves_typed_refusal_through_cli_dispatch_wrappers(
     code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief."))
     raw_out = capsys.readouterr().out
     assert code == 3
-    assert json.loads(raw_out) == expected
+    assert json.loads(raw_out.splitlines()[-1]) == expected
     for forbidden in ("codex:b", "/home/", ".secret"):
         assert forbidden not in raw_out
 
 
 @pytest.mark.parametrize("parent, run, answered_by", [
     (TASK, "e" * 32, "here"), (TASK, "f" * 32, "main"), ("unrelated-writer", "e" * 32, "main"), (None, "e" * 32, "main"),
+    (None, None, "main"),
 ])
 def test_a_placed_worker_waits_for_its_own_child_where_the_child_runs(
     tmp_path, monkeypatch, capsys, parent, run, answered_by,
@@ -791,7 +810,7 @@ def test_a_placed_worker_waits_for_its_own_child_where_the_child_runs(
     relayed = []
     monkeypatch.setattr(peer_relay, "print_review_call", lambda verb, request, **kw: relayed.append(
         (request["review_task"], request["review_nonce"])) or 0)
-    assert cli.main(["wait", "child", "--run-nonce", run, "--reply"]) == 0
+    assert cli.main(["wait", "child", *(["--run-nonce", run] if run else []), "--reply"]) == 0
     if answered_by == "main":
         assert relayed == [("child", run)]
         return
