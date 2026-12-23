@@ -390,7 +390,7 @@ def test_shell_hook_refuses_location_derived_project(release, product, tmp_path,
     result = subprocess.run(
         ["bash", "-x", str(hooks / name)],
         check=False, input=json.dumps({"session_id": "release-root", "hook_event_name": "Stop",
-                          "transcript_path": str(transcript)}),
+                          "tool_input": {"command": "pytest"}, "transcript_path": str(transcript)}),
         text=True, capture_output=True, cwd=cwd, env=env, timeout=30,
     )
     assert not marker.exists(), result.stderr
@@ -403,14 +403,14 @@ def test_shell_hook_refuses_location_derived_project(release, product, tmp_path,
 
 
 def test_shell_hook_runs_the_configured_product(release, product, binding):
-    """Location-derived project root: the configured product's helper must be the one run."""
+    """Defect class: another checkout's helper being run, or the configured one losing its payload."""
     primary = Path(binding.data["repos"]["machinery"])
     marker = product / "stamped"
     (primary / ".githooks").mkdir()
-    (primary / ".githooks/pytest_stamp.py").write_text(f"open({str(marker)!r}, 'w').write('ok')\n")
-    result = run_shell(release / HOOKS / "stamp-pytest.sh", env=binding.env, cwd=product.parent)
+    (primary / ".githooks/pytest_stamp.py").write_text(f"import sys\nopen({str(marker)!r}, 'w').write(sys.stdin.read())\n")
+    result = run_shell(release / HOOKS / "stamp-pytest.sh", env=binding.env, cwd=product.parent, command="pytest '%s\\n'")
     assert result.returncode == 0, result.stderr
-    assert marker.read_text() == "ok"
+    assert json.loads(marker.read_text())["tool_input"] == {"command": "pytest '%s\\n'"}
 
 
 def test_stamp_hook_starts_no_interpreter_for_other_commands(release, product):
