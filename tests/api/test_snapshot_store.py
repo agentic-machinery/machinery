@@ -198,23 +198,27 @@ def test_stale_and_unavailable_never_shown_as_fresh(tmp_path: Path) -> None:
         assert unavail_resp.headers["X-Snapshot-Age-S"] == "unknown"
 
 
-def test_schema_version_mismatch_treated_as_miss(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("key", "path", "written"), [
+    ("worktrees", "/api/worktrees", SNAPSHOT_SCHEMA_VERSION + 99),
+    ("fleet:workers", "/api/fleet/workers/v1", 3),  # the last version whose workers listed observers
+])
+def test_schema_version_mismatch_treated_as_miss(tmp_path: Path, key: str, path: str, written: int) -> None:
     """Defect class: serving an incompatible snapshot schema after a release upgrade."""
     ctx = fixture_context(tmp_path)
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
     writer.write_snapshot(
-        key="worktrees",
+        key=key,
         status_code=200,
         content_type="application/json",
         body=b'{"legacy":true}',
         collected_at=time.time(),
         stale_after_s=120.0,
-        schema_version=SNAPSHOT_SCHEMA_VERSION + 99,
+        schema_version=written,
     )
     writer.close()
 
     with _snapshot_client(ctx) as client:
-        resp = client.get("/api/worktrees")
+        resp = client.get(path)
         assert resp.status_code == 503
         assert resp.headers["X-Snapshot-State"] == "unavailable"
 

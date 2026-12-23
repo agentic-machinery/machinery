@@ -85,7 +85,8 @@ STORE_DB_NAME = "snapshots.sqlite3"
 PUSHED_REPORTS_FILE = "pushed-reports.json"
 
 # v3 invalidates pre-upgrade snapshots written before the two-field public coordinator roster and detail snapshot.
-SNAPSHOT_SCHEMA_VERSION = 3
+# v4 invalidates worker and occupancy snapshots that still list observers.
+SNAPSHOT_SCHEMA_VERSION = 4
 _READ_BUSY_TIMEOUT_MS = _SCHEDULE["store"]["read_busy_timeout_ms"]
 _WRITE_BUSY_TIMEOUT_MS = _SCHEDULE["store"]["write_busy_timeout_ms"]
 _EMPTY_RETRY_AFTER_S = _SCHEDULE["store"]["empty_retry_after_s"]
