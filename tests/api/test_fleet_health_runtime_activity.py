@@ -486,10 +486,42 @@ def test_fleet_seats_uses_exact_mail_and_live_stream_activity(fleet_panels):
     assert seats["eggbot"] == {
         "seat": "eggbot", "kind": "external", "epic": None, "queued": 1,
         "oldest_queued_at": earlier, "last_activity_at": ack, "last_activity_source": "ack",
-        "lease_state": "unknown", "lease_reason": None,
+        "lease_state": "unknown", "lease_reason": None, "silent": False,
     }
     assert seats["unresolved"]["lease_reason"] == "stream_unresolved"
     assert seats["unresolved"]["lease_state"] == "unknown"
+
+
+def test_external_coordinator_silence_uses_the_newest_contact(fleet_panels):
+    """Defect class: a coordinator that polls an empty inbox is marked silent, or one that stopped is not."""
+    client, _ctx, _roster, db = fleet_panels
+    now = datetime.now(UTC).replace(microsecond=0)
+    recent, old, older = (isoformat_z(now - timedelta(hours=hours)) for hours in (1, 25, 50))
+    contacts = db.parent / "external-contacts.json"
+
+    def read():
+        payload = client.get("/api/fleet/seats").json()
+        rows = {row["seat"]: row for row in payload["seats"]}
+        assert "silent" not in rows["driver"] and rows["driver"]["last_activity_source"] is None
+        return tuple(
+            (rows[name]["last_activity_at"], rows[name]["last_activity_source"], rows[name]["silent"]) for name in ("eggbot", "mac-agent"))
+
+    _add_delivery(db, 1, "eggbot", older, state="acknowledged", completed=old)
+    unknown = (old, "ack", None), (None, None, None)
+    assert read() == unknown
+    contacts.write_text(json.dumps({"schema": "external-contacts.v1", "contacts": {"eggbot": recent, "mac-agent": old, "driver": recent}}))
+    assert read() == ((recent, "contact", False), (old, "contact", True))
+    contacts.write_text(json.dumps({"schema": "external-contacts.v1", "contacts": {"eggbot": older}}))
+    assert read() == ((old, "ack", True), (None, None, True))
+    for broken in ("{", "[]", '{"schema": "other", "contacts": {}}', '{"schema": "external-contacts.v1", "contacts": []}',
+                   '{"schema": "external-contacts.v1", "contacts": {"eggbot": "yesterday"}}'):
+        contacts.write_text(broken)
+        assert read() == unknown
+    _add_delivery(db, 2, "eggbot", recent, state="acknowledged", completed=recent)
+    assert read() == ((recent, "ack", False), (None, None, None))
+    contacts.write_text(json.dumps({"schema": "external-contacts.v1", "contacts": {"eggbot": recent}}))
+    db.unlink()
+    assert read() == ((recent, "contact", False), (None, None, None))
 
 
 def test_fleet_seats_carries_cloud_sessions_also_without_the_plane(fleet_panels, tmp_path, monkeypatch):
