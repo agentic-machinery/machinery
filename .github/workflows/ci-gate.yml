@@ -1459,7 +1459,9 @@ jobs:
           work="$RUNNER_TEMP/installed-wheel"
           product="$GITHUB_WORKSPACE/product"
           # As in the release cut, the project interpreter is the checkout's .venv and no interpreter variable is set.
-          ln -s "$work/product-consumer/.venv" "$product/.venv"
+          # Move it: tests compare resolved package paths. Console scripts still name the old place.
+          mv "$work/product-consumer/.venv" "$product/.venv"
+          ln -s "$product/.venv" "$work/product-consumer/.venv"
           candidate="$product/.venv/bin/python"
           plan="$work/affected-product.json"
           jq -j '.tests[] + "\u0000"' "$plan" > "$work/affected-tests"

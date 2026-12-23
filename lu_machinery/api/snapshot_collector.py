@@ -202,11 +202,7 @@ _NESTED_FIELDS = {
     "dor_preflight": ("issues", "issue_repositories"),
     "account_choice": ("source", "default_source"),
     "admission": (
-        "admitted", "forced", "meter", "meter_defer", "live_write_workers", "max_live_write_workers",
-        "orchestrator_cap_refused", "min_mem_available_gib", "mem_available_gib", "load_per_cpu",
-        "max_load_per_cpu", "pool_check_skipped", "pool_committed_gib", "pool_nonreclaimable_gib",
-        "worker_mem_reserve_gib", "pool_limit_gib", "test_slot_queue_depth", "max_test_slot_queue",
-        "test_slot_queue_skipped", "disk_refused", "disk_check_skipped", "disk_used_percent",
+        "admitted", "forced", "meter", "meter_defer", "limits_hit", "load_defer", "load_per_cpu", "proc_available",
     ),
     HANDOFF_RECEIPT_KEY: ("outcome",),
 }

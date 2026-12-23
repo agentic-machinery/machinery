@@ -81,6 +81,7 @@ DELIVERY_BLOB = "final-delivery"
 ARTIFACT_MANIFEST = "artifact-manifest"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
+_HOOK = re.compile(r"[a-z][a-z-]{0,31}")
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
@@ -415,6 +416,9 @@ class PlacementConfiguration:
     classes: Mapping[str, ClassReserve] = field(default_factory=dict)
     settings_file: str | None = None
     missing_default: str | None = None
+    # Per fleet repository key, the Git hooks a push there must run: hook name -> SHA-256 of its file. Without the
+    # setting (``None``) no write task is checked; with it, a repository that has no entry is refused (#2883).
+    push_gates: Mapping[str, Mapping[str, str]] | None = None
 
     @classmethod
     def load(cls, location: str | None = None) -> PlacementConfiguration:
@@ -460,6 +464,16 @@ class PlacementConfiguration:
 
     @classmethod
     def parse(cls, raw: object) -> PlacementConfiguration:
+        push_gates = None
+        if isinstance(raw, dict) and "push_gates" in raw:
+            raw = dict(raw)
+            push_gates = raw.pop("push_gates")
+            if not isinstance(push_gates, dict) or not all(
+                    isinstance(gate, dict) and all(
+                        _HOOK.fullmatch(hook) and isinstance(digest, str) and _SHA256.fullmatch(digest)
+                        for hook, digest in gate.items())
+                    for gate in push_gates.values()):
+                raise PlacementError("placement_settings_invalid", "push_gates maps a repository to hook digests")
         row = _fields(raw, "settings protocol_version wheel_sha256 bind_address private_network_subnet_cidr servers classes")
         settings = PlacementSettings.from_mapping(row["settings"])
         if (not _number(row["protocol_version"], minimum=1, integer=True)
@@ -492,7 +506,7 @@ class PlacementConfiguration:
             if name == MAIN or not _ID.fullmatch(name):
                 raise PlacementError("placement_settings_invalid", "invalid peer server name")
             servers[name] = ServerEntry.parse(entry, classes, network)
-        return cls(**{**row, "settings": settings, "servers": servers, "classes": classes})
+        return cls(**{**row, "settings": settings, "servers": servers, "classes": classes, "push_gates": push_gates})
 
     def hands(self, server: str) -> HelloHands:
         from lu_machinery.dispatcher.hands_ssh import SshHands
@@ -746,6 +760,7 @@ def place(
     memory_psi_max_avg60: float | None = None,
     memory_psi_max_age_s: float | None = None,
     min_mem_available_bytes: int = 0,
+    awaited: frozenset[str] = frozenset(),
 ) -> Decision:
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
@@ -757,7 +772,7 @@ def place(
     (``<agent>:<label>``) is refused with what is missing. An explicit ``server`` (main included) is honoured or
     refused, never replaced. When no explicit ``server`` is requested, eligible peers with admission headroom
     are preferred over main (fill-peer-first), reserving main for main-only work or fallback when every peer
-    is full, ineligible, or unreachable.
+    is full, ineligible, unreachable, or in ``awaited`` (an earlier queued start waits for it).
     """
     if not settings.enabled:
         if canary or server not in (None, MAIN):
@@ -814,6 +829,8 @@ def place(
             refused[name] = "sources_unavailable"
         elif (missing := _missing_capability(snap, origin, model, account)) is not None:
             refused[name] = missing
+        elif name in awaited:
+            refused[name] = "queue_order"
         elif (
             pressure_refusal := _snapshot_pressure_refusal(
                 snap, max_avg10=psi_max_avg10, max_avg60=psi_max_avg60, max_age_s=psi_max_age_s,

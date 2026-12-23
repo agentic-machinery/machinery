@@ -39,10 +39,10 @@ def _submit(host, *flags):
 def test_a_start_refused_at_the_write_limit_starts_by_itself_when_a_slot_frees(host):
     """Defect class: a start refused for host capacity is dropped, and nobody learns which limit it hit."""
     first = _submit(host)
-    assert "queued (limit hit: write_workers)" in first.stderr
+    assert "queued at position 1 (limit hit: write_workers)" in first.stderr
     task_id, nonce = first.stdout.split()
     again = _submit(host)
-    assert again.stdout == first.stdout and "already queued (limit hit: write_workers)" in again.stderr
+    assert again.stdout == first.stdout and "already queued at position 1 (limit hit: write_workers)" in again.stderr
     waiting = json.loads(host.cli("status", task_id).stdout)
     assert (waiting["status"], waiting["run_nonce"], waiting["limits"]) == ("queued", nonce, ["write_workers"])
     assert not (host.tasks / f"{task_id}.json").exists()

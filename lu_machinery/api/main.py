@@ -814,8 +814,8 @@ def _collect_idle_prs_orient_data(ctx: MonitorContext | None = None) -> dict[str
 
     This function is only called by the detached refresh worker. The endpoint
     itself uses ``_cached_idle_pr_section`` and never waits for GitHub.
-    Check runs, reviews, and issue comments are conditional REST reads bounded
-    by the open PR count. A timeout raises ``subprocess.TimeoutExpired`` so the
+    Issue comments are one conditional REST read per open PR; only a PR whose
+    comments clear the review gate gets the five detail reads. A timeout raises ``subprocess.TimeoutExpired`` so the
     worker reports ``gh_timeout``. Other failures raise ``RuntimeError`` and
     are not cached.
     """
@@ -825,6 +825,7 @@ def _collect_idle_prs_orient_data(ctx: MonitorContext | None = None) -> dict[str
             limit=1000,
             timeout=IDLE_PR_FETCH_TIMEOUT_S,
             include_comments=True,
+            detail_if=_idle_pr_has_review_gate,  # REST never reports APPROVED, so the comments alone decide this gate
         )
     except github_rest.GitHubRestTimeout as exc:
         raise subprocess.TimeoutExpired(cmd=["gh", "api"], timeout=exc.timeout) from exc

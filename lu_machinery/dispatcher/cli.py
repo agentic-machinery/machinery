@@ -1329,6 +1329,7 @@ def _dispatch(args, submission: Submission | None = None) -> int:
             takeover=takeover and not peer_takeover,
             origin=lambda: git.verification_origin(repo), model=args.model,
             account=getattr(args, f"{agent}_account", None),
+            awaited=frozenset() if submission is None or server is not None else submission.awaited(),
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
@@ -1382,9 +1383,12 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 raise ValueError(f"owned_path_overlap_refused: owned paths overlap live write tasks {', '.join(overlap)}")
         gate_fields.update(owned_path_overlap=overlap, owned_path_overlap_not_checked=not_checked)
     with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
-        host_admission.precheck(
-            args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
-        )
+        if submission is not None:
+            submission.arrive(args, agent, placement_decision)
+        if submission is None or not submission.skips_early_checks:
+            host_admission.precheck(
+                args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
+            )
     role_record = {**vars(args), **account_fields, "prompt_sha256": store.digest(prompt),
                    "repository_id": info.get("github")}
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
@@ -1547,6 +1551,13 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                 placement_decision, config=placement_config, server=server, origin=origin, head=sha, mode=args.mode)
         placed = placement_decision.server != placement.MAIN  # main's own capacity is then checked below
         gate_fields.update(server=placement_decision.server, placement=placement_decision.to_record())
+    if args.mode == "workspace-write" and not placed and placement_config.push_gates is not None:
+        with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.PUSH_GATE):
+            push_gate = placement_config.push_gates.get(info["key"])
+            gate_refusal = "push_gate_undeclared" if push_gate is None else git.push_gate_refusal(
+                *((worktree, push_gate) if args.cwd else (repo, push_gate, sha)))
+            if gate_refusal:
+                raise RefusalError(RefusalReason.PUSH_GATE, gate_refusal)
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
     options = {key: str(value) for key, value in vars(args).items()
@@ -1707,6 +1718,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
         if takeover_grant is not None
         else contextlib.nullcontext()
     )
+    if submission is not None:
+        submission.confirmed(placement_decision, sha)
     with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
         decision = host_admission.check(
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
@@ -1825,7 +1838,8 @@ def _dispatch(args, submission: Submission | None = None) -> int:
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        gate = (queue.unclaimed(task_id) if submission is None or submission.request is None else submission.publishing())
+        gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
+                else submission.publishing(str(gate_fields["server"])))
         queued: dict[str, object] = {} if gate is None else {"gate": gate}
         if submission is not None and submission.run_nonce is not None:
             queued["run_nonce"] = submission.run_nonce
