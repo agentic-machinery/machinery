@@ -63,8 +63,9 @@ run_host() {
   # As on a runner: the first PID namespace (process liveness is proven only there), temporary
   # folders on a disk that can hold an overlay mount, and as many open files as the session allows.
   mkdir -m 1777 "$state/tmp" "$state/var-tmp"
+  local -a temporary=(--volume "$state/tmp:/tmp" --volume "$state/var-tmp:/var/tmp") # not-a-parameter: Linux's own paths
   docker run --rm --privileged --network host --pid host --ulimit "nofile=$(ulimit -Hn)" "${passed[@]}" \
-    --volume "$state/tmp:/tmp" --volume "$state/var-tmp:/var/tmp" --volume "$browsers:$browsers:ro" \
+    "${temporary[@]}" --volume "$browsers:$browsers:ro" \
     --volume "$state:/work" --volume "$self:/cloud_tests.sh:ro" --volume "$ca:/session-ca.crt:ro" \
     "$image" bash /cloud_tests.sh in-container "$@"
 }
@@ -76,7 +77,7 @@ run_container() {
   mkdir -p "$RUNNER_TEMP"
   apt-get update -qq
   apt-get install -qq -y --no-install-recommends bubblewrap ca-certificates curl file gh git jq libatomic1 lsof make \
-    openssh-client postgresql procps python3 rsync shellcheck strace sudo tmux unzip xz-utils zip \
+    openssh-client openssh-server postgresql procps python3 rsync shellcheck strace sudo tmux unzip xz-utils zip \
     libasound2t64 libatk-bridge2.0-0t64 libcairo2 libcups2t64 libgbm1 libnss3 libpango-1.0-0 libxcomposite1 \
     libxdamage1 libxfixes3 libxkbcommon0 libxrandr2 > /dev/null # the last two lines: Chromium's libraries
   ln -s "$browsers/chromium" /usr/bin/chromium
