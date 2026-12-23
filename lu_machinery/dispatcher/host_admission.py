@@ -310,7 +310,7 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
         report(decision)
 
 
-def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False):
+def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False, intake=False):
     """The first check. ``reserve`` decides an admitted start again, on Monitor's own answer.
 
     Nothing checks a refusal or a dry run again, so neither rests on the answer dispatch processes share.
@@ -339,6 +339,13 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
         diagnostic = exc.refusal_reason if isinstance(exc, Refused) else None
         raise Refused(f"❌ {failure} ({clause})", 2, admission_record=record,
                       refusal_reason=diagnostic or RefusalReason.ADMISSION_CONFIG) from exc
+    if intake and dry_run and not decision.admitted:
+        from lu_machinery.dispatcher import queue
+
+        # A future job needs no slot now. Keep the refusal intact and tolerate
+        # only known transient host limits, never a mixed or untyped failure.
+        if decision.limits_hit and queue._HOST_LIMITS.issuperset(decision.limits_hit):
+            return decision
     report(decision, force_reason=force_reason)
     return decision
 

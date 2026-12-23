@@ -27,6 +27,38 @@ def _brief(tmp_path: Path, name: str = "audit.md", body: str = "Run read-only au
     return path, aw.sha256_file(path)
 
 
+@pytest.fixture(autouse=True)
+def intake_commands(monkeypatch):
+    """Keep the timer fixtures offline. Dispatcher admission is covered in test_dispatch_card_gate."""
+    from lu_machinery.dispatcher.cli import build_parser
+
+    commands = []
+
+    def preview(cmd):
+        args = build_parser().parse_args(cmd[4:])
+        assert args.dry_run and args.worklist_intake and args.no_queue
+        assert not (args.codex_account or args.agy_account or args.claude_account)
+        commands.append(args)
+        return 0, json.dumps({"worklist_brief_sha256": args.brief_sha256})
+
+    monkeypatch.setattr(aw, "_default_dispatch", preview)
+    return commands
+
+
+def _capture_dispatch(calls, outcome=(0, "ok")):
+    def dispatch(cmd):
+        calls.append(cmd)
+        return outcome
+    return dispatch
+
+
+def _capture_notice(notices, *, with_key=False):
+    def notify(recipient, body, key):
+        notices.append((recipient, body, key) if with_key else (recipient, body))
+        return True
+    return notify
+
+
 def _enqueue(
     state_dir: Path,
     brief_path: Path,
@@ -46,6 +78,7 @@ def _enqueue(
         {
             "item_id": item_id,
             "repo": "machinery",
+            "mode": "read-only", "owned_paths": [], "track": "machinery", "job_kind": "fact_gathering",
             "agent": agent,
             "model": model,
             "brief_path": str(brief_path),
@@ -130,8 +163,8 @@ def test_account_watch_respects_owner_reserve_cto_reserve_conserve_and_stale(tmp
             history_path=tmp_path / "missing.jsonl",
             state_dir=state_dir,
             now=now,
-            dispatch_fn=lambda cmd, out=dispatched: (out.append(cmd) or (0, "ok")),
-            notify_fn=lambda rcpt, body, _k, out=notices: (out.append((rcpt, body)) or True),
+            dispatch_fn=_capture_dispatch(dispatched),
+            notify_fn=_capture_notice(notices),
         )
         assert dispatched == [], name
         assert report["pools"]["agy:gemini:b"]["reason"] == expected_reason, (name, report["pools"]["agy:gemini:b"])
@@ -148,8 +181,8 @@ def test_account_watch_respects_owner_reserve_cto_reserve_conserve_and_stale(tmp
             history_path=tmp_path / "missing.jsonl",
             state_dir=stale_dir,
             now=now,
-            dispatch_fn=lambda cmd: (dispatched_stale.append(cmd) or (0, "ok")),
-            notify_fn=lambda rcpt, body, _k: (stale_notices.append((rcpt, body)) or True),
+            dispatch_fn=_capture_dispatch(dispatched_stale),
+            notify_fn=_capture_notice(stale_notices),
         )
         assert rep["snapshot_error"] == "diagnostics_stale"
     assert dispatched_stale == []
@@ -166,7 +199,7 @@ def test_account_watch_respects_owner_reserve_cto_reserve_conserve_and_stale(tmp
         history_path=tmp_path / "missing.jsonl",
         state_dir=corrupt_dir,
         now=now,
-        dispatch_fn=lambda cmd: (corrupt_dispatched.append(cmd) or (0, "ok")),
+        dispatch_fn=_capture_dispatch(corrupt_dispatched),
         notify_fn=lambda _r, _b, _k: True,
     )
     assert rep_corrupt["snapshot_error"] == "state_corrupt" and corrupt_dispatched == []
@@ -221,8 +254,8 @@ def test_account_watch_dispatches_nothing_and_alerts_when_queue_empty(tmp_path: 
             state_dir=state_dir,
             now=tick_time,
             coordinators=["claude-infra"],
-            dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-            notify_fn=lambda rcpt, body, key: (notices.append((rcpt, body, key)) or True),
+            dispatch_fn=_capture_dispatch(dispatched),
+            notify_fn=_capture_notice(notices, with_key=True),
         )
         assert report["pools"]["agy:gemini:b"]["action"] == "queue_empty"
     assert dispatched == []
@@ -257,8 +290,8 @@ def test_account_watch_enforces_read_only_and_window_idempotency(tmp_path: Path)
         history_path=tmp_path / "missing.jsonl",
         state_dir=state_dir,
         now=now,
-        dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(dispatched),
+        notify_fn=_capture_notice(notices),
     )
     assert len(dispatched) == 1
     cmd = dispatched[0]
@@ -276,8 +309,8 @@ def test_account_watch_enforces_read_only_and_window_idempotency(tmp_path: Path)
         history_path=tmp_path / "missing.jsonl",
         state_dir=state_dir,
         now=later,
-        dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(dispatched),
+        notify_fn=_capture_notice(notices),
     )
     assert len(dispatched) == 1
     assert second_report["pools"]["agy:gemini:b"]["action"] == "already_dispatched"
@@ -303,8 +336,8 @@ def test_account_watch_kill_switch_stops_automatic_starts_next_tick(tmp_path: Pa
         history_path=tmp_path / "missing.jsonl",
         state_dir=state_dir,
         now=now,
-        dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(dispatched),
+        notify_fn=_capture_notice(notices),
     )
     assert report["enabled"] is False
     assert dispatched == []
@@ -379,7 +412,7 @@ def test_account_watch_replay_december_16_to_17_agy_gemini_b(tmp_path: Path) -> 
         history_path=history,
         state_dir=state_dir,
         now=replay_now,
-        dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
+        dispatch_fn=_capture_dispatch(dispatched),
         notify_fn=lambda _r, _b, _k: True,
     )
     assert len(dispatched) == 1
@@ -392,7 +425,7 @@ def test_account_watch_replay_december_16_to_17_agy_gemini_b(tmp_path: Path) -> 
 def _tick(tmp_path: Path, pools: dict[str, dict[str, Any]], now: dt.datetime, dispatched: list[list[str]]) -> dict[str, Any]:
     return aw.tick(
         budget=_budget(now, pools), config=subscriptions.read_pace_config(), history_path=tmp_path / "missing.jsonl",
-        state_dir=tmp_path / "state", now=now, dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
+        state_dir=tmp_path / "state", now=now, dispatch_fn=_capture_dispatch(dispatched),
         notify_fn=lambda _r, _b, _k: True,
     )
 
@@ -428,7 +461,7 @@ def test_account_watch_ignores_an_early_target_outside_the_last_day(tmp_path: Pa
     """Defect class (#2906): a pace target days before the reset counts as the reset, though nothing expires there."""
     now = dt.datetime(2026, 12, 20, 10, 0, tzinfo=dt.UTC)
     brief, digest = _brief(tmp_path)
-    _enqueue(tmp_path / "state", brief, digest, agent="claude", model="claude-sonnet-5-5",
+    _enqueue(tmp_path / "state", brief, digest, agent="claude", model="claude-sonnet-5-6",
              expires_at=now + dt.timedelta(days=5), now=now)
     row = _pool_row(now, used_pct=50.0, hours_left=90.0)
     row["target_at"] = (now + dt.timedelta(hours=6)).isoformat()
@@ -667,6 +700,7 @@ def test_account_watch_prometheus_gauges_cli_and_systemd_units(tmp_path: Path, m
         "--item-id", "cli-job-1", "--repo", "machinery", "--agent", "agy", "--model", "gemini-4-neon-high",
         "--brief-path", str(brief), "--owner-coordinator", "claude-cto",
         "--issue-ref", "#2906", "--max-duration-s", "900",
+        "--mode", "read-only", "--track", "machinery", "--job-kind", "advice",
         "--expires-at", (now + dt.timedelta(days=1)).isoformat(),
     ]) == 0
     capsys.readouterr()
@@ -710,7 +744,6 @@ def test_build_dispatch_command_parses_with_real_dispatcher_cli_for_every_pool(t
         "claude:b": ("claude", "claude-sonnet-5-5"),
         "codex:a": ("codex", "gpt-6.2-sol"),
         "codex:b": ("codex", "gpt-6.2-sol"),
-        "grok": ("grok", "grok-4.7"),
     }
     assert set(pool_models) == set(aw.POOL_ACCOUNT_FLAGS)
     for pool, (agent, model) in pool_models.items():
@@ -738,7 +771,7 @@ def test_account_watch_tolerates_reset_jitter_for_idempotency_and_notices(tmp_pa
     for idx in range(3):
         brief, digest = _brief(tmp_path, f"claude-{idx}.md", f"Audit {idx}.\n")
         _enqueue(
-            state_dir, brief, digest, item_id=f"job-{idx}", agent="claude", model="claude-sonnet-5-5",
+            state_dir, brief, digest, item_id=f"job-{idx}", agent="claude", model="claude-sonnet-5-6",
             expires_at=t0 + dt.timedelta(days=1), now=t0,
         )
     dispatched: list[list[str]] = []
@@ -753,8 +786,8 @@ def test_account_watch_tolerates_reset_jitter_for_idempotency_and_notices(tmp_pa
             history_path=tmp_path / "missing.jsonl",
             state_dir=state_dir,
             now=tick_now,
-            dispatch_fn=lambda cmd: (dispatched.append(cmd) or (0, "ok")),
-            notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+            dispatch_fn=_capture_dispatch(dispatched),
+            notify_fn=_capture_notice(notices),
         )
     assert len(dispatched) == 1
     assert sum(1 for _, body in notices if "projected to leave" in body) == 1
@@ -773,7 +806,7 @@ def test_account_watch_tolerates_reset_jitter_for_idempotency_and_notices(tmp_pa
             state_dir=empty_dir,
             now=tick_now,
             dispatch_fn=lambda _cmd: (0, "ok"),
-            notify_fn=lambda rcpt, body, _k: (empty_notices.append((rcpt, body)) or True),
+            notify_fn=_capture_notice(empty_notices),
         )
     assert sum(1 for _, body in empty_notices if "no eligible read-only job" in body) == 1
 
@@ -831,16 +864,16 @@ def test_account_watch_keeps_reservation_on_dispatch_timeout_and_alerts_on_failu
     budget = _budget(now, {"agy:gemini:b": _pool_row(now, used_pct=92.0, hours_left=4.0)})
     r1 = aw.tick(
         budget=budget, config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=to_dir, now=now,
-        dispatch_fn=lambda cmd: (calls.append(cmd) or (124, "dispatch_timeout")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(calls, (124, "dispatch_timeout")),
+        notify_fn=_capture_notice(notices),
     )
     assert r1["pools"]["agy:gemini:b"]["action"] == "dispatch_timeout"
     assert any("timed out" in body for _, body in notices)
     r2 = aw.tick(
         budget=_budget(now + dt.timedelta(minutes=10), {"agy:gemini:b": _pool_row(now, used_pct=92.0, hours_left=4.0)}),
         config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=to_dir, now=now + dt.timedelta(minutes=10),
-        dispatch_fn=lambda cmd: (calls.append(cmd) or (0, "ok")),
-        notify_fn=lambda rcpt, body, _k: (notices.append((rcpt, body)) or True),
+        dispatch_fn=_capture_dispatch(calls),
+        notify_fn=_capture_notice(notices),
     )
     assert len(calls) == 1 and r2["pools"]["agy:gemini:b"]["action"] == "already_dispatched"
 
@@ -851,7 +884,7 @@ def test_account_watch_keeps_reservation_on_dispatch_timeout_and_alerts_on_failu
     r_fail = aw.tick(
         budget=budget, config=cfg, history_path=tmp_path / "missing.jsonl", state_dir=fail_dir, now=now,
         dispatch_fn=lambda _cmd: (2, "refused"),
-        notify_fn=lambda rcpt, body, _k: (fail_notices.append((rcpt, body)) or True),
+        notify_fn=_capture_notice(fail_notices),
     )
     assert r_fail["pools"]["agy:gemini:b"]["action"] == "dispatch_failed"
     assert any("failed (exit 2)" in body for _, body in fail_notices)
@@ -939,3 +972,109 @@ def test_burn_alert_stays_silent_without_evidence(row: dict[str, Any], fc: dict[
     now = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.UTC)
     forecast = {"guard_reason": None, "in_flight": 0, "spendable_pct": 89.0, **fc}
     assert aw.burn_alert(_burn_row(now, **row), forecast, now=now) is None
+
+
+def _writer(tmp_path):
+    brief, digest = _brief(tmp_path, "write.md", "Delivery: full-send\nUpdate the guide.\n")
+    return dict(item_id="write-1", repo="machinery", agent="codex", model="gpt-6.3-astra",
+                brief_path=str(brief), brief_sha256=digest, mode="workspace-write", job_kind="hard_code",
+                track="machinery", owned_paths=["docs/guide.md", "docs/index.md"], issue_ref="#3408",
+                owner_coordinator="claude-cto", max_duration_s=1800, expires_at="2099-01-01T00:00:00Z")
+
+
+def test_writer_scope_is_preserved_in_order_and_timer_only_starts_legacy_reader(tmp_path, intake_commands):
+    """A writer or a partial row must never be downgraded by the read-only timer."""
+    state = tmp_path / "state"
+    now = dt.datetime.now(dt.UTC)
+    writer = _writer(tmp_path)
+    assert aw.main(["--state-dir", str(state), "enqueue",
+                    *(arg for key, value in writer.items() if key != "owned_paths"
+                      for arg in ("--" + key.replace("_", "-"), str(value))),
+                    "--owned-path", "docs/guide.md", "--owned-path", "docs/index.md"]) == 0
+    [preview] = intake_commands
+    assert (preview.mode, preview.job_kind, preview.task_card, preview.owned_path) == (
+        "workspace-write", "hard_code", "#3408", writer["owned_paths"])
+    assert (preview.agent, preview.model, preview.brief_sha256) == ("codex", writer["model"], writer["brief_sha256"])
+    [stored] = aw.load_queue(state)
+    assert stored == {**writer, "created_at": stored["created_at"]}
+
+    legacy_brief, digest = _brief(tmp_path)
+    legacy = {key: value for key, value in stored.items() if key not in {"mode", "job_kind", "track", "owned_paths"}}
+    legacy.update(item_id="old", brief_path=str(legacy_brief), brief_sha256=digest)
+    partial = {**stored, "item_id": "partial"}
+    del partial["mode"]
+    aw._write_json(state, "account_watch_queue.json", {"schema_version": aw.QUEUE_SCHEMA, "items": [stored, partial, legacy]})
+    last = aw.enqueue_item(state, {**writer, "item_id": "last", "track": "history"})
+    assert aw.load_queue(state) == [stored, partial, legacy, last]
+    launched = []
+    _tick(tmp_path, {"codex:b": _pool_row(now, used_pct=80, hours_left=6)}, now, launched)
+    [cmd] = launched
+    assert cmd[cmd.index("--mode") + 1] == "read-only" and str(legacy_brief) in cmd
+    assert cmd[cmd.index("--brief-sha256") + 1] == digest and "--worklist-intake" not in cmd
+    assert "--task-card" not in cmd and aw.load_queue(state) == [stored, partial, last]
+
+
+@pytest.mark.parametrize("change", [
+    {"mode": "write"}, {"track": "a1"}, {"agent": "grok"}, {"codex_account": "b-sub"}, {"provider": "api"},
+    {"agent": "claude"}, {"model": "bad-model"}, {"issue_ref": "card.md"}, {"job_kind": "unknown"},
+    {"job_kind": "fact_gathering"}, {"job_kind": []}, {"brief_sha256": "0" * 64},
+    *({"owned_paths": paths} for paths in ([], "a", [None], [""], ["a", "a"], ["/root"], ["../x"], ["a/../b"],
+                                          ["C:/x"], ["a\\b"], ["a//b"], ["."], [".git/config"], ["a\u202eb"],
+                                          ["a\nb"], ["*.py"], ["a?"], ["[ab]"])),
+])
+def test_bad_worklist_inputs_never_reach_dispatch_or_storage(tmp_path, intake_commands, change):
+    state = tmp_path / "state"
+    with pytest.raises(aw.AccountWatchError):
+        aw.enqueue_item(state, {**_writer(tmp_path), **change})
+    assert not intake_commands and not aw.load_queue(state)
+
+
+@pytest.mark.parametrize("result", [(3, "busy"), (124, ""), (0, "not a plan"), (0, "{}"), (0, '{"worklist_brief_sha256":"wrong"}')])
+def test_dry_run_failure_or_missing_proof_preserves_queue(tmp_path, monkeypatch, result):
+    state = tmp_path / "state"
+    writer = _writer(tmp_path)
+    stored = aw.enqueue_item(state, writer)
+    monkeypatch.setattr(aw, "_default_dispatch", lambda _: result)
+    with pytest.raises(aw.AccountWatchError, match="intake_"):
+        aw.enqueue_item(state, {**writer, "item_id": "next"})
+    assert aw.load_queue(state) == [stored]
+
+
+def test_changed_brief_after_dry_run_is_not_appended(tmp_path, monkeypatch):
+    writer = _writer(tmp_path)
+
+    def replace_brief(cmd):
+        Path(writer["brief_path"]).write_bytes(b"other job")
+        return 0, json.dumps({"worklist_brief_sha256": writer["brief_sha256"]})
+
+    monkeypatch.setattr(aw, "_default_dispatch", replace_brief)
+    with pytest.raises(aw.AccountWatchError, match="brief_sha256_mismatch"):
+        aw.enqueue_item(tmp_path / "state", writer)
+    assert not aw.load_queue(tmp_path / "state")
+
+
+def test_new_entries_cannot_use_legacy_shape_or_overwrite_a_damaged_list(tmp_path, intake_commands):
+    state = tmp_path / "state"
+    job = _writer(tmp_path)
+    old = {k: v for k, v in job.items() if k not in {"mode", "job_kind", "track", "owned_paths"}}
+    with pytest.raises(aw.AccountWatchError):
+        aw.enqueue_item(state, old)
+    assert not intake_commands
+    stored = aw.enqueue_item(state, job)
+    with pytest.raises(aw.AccountWatchError, match="duplicate_item_id"):
+        aw.enqueue_item(state, job)
+    assert aw.load_queue(state) == [stored]
+    queue = state / "account_watch_queue.json"
+    queue.write_text('{"items": [', encoding="utf-8")
+    with pytest.raises(aw.AccountWatchError, match="corrupt"):
+        aw.enqueue_item(state, {**job, "item_id": "next"})
+    assert queue.read_text(encoding="utf-8") == '{"items": ['
+
+
+def test_directory_and_symlink_are_not_brief_files(tmp_path):
+    brief, _ = _brief(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(brief)
+    for path in (tmp_path, link):
+        with pytest.raises(aw.AccountWatchError):
+            aw.sha256_file(path)
