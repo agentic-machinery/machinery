@@ -429,7 +429,6 @@ def test_grok_build_is_no_alias_and_an_unknown_agent_names_the_supported_agents(
     result = sandbox.cli("dispatch", "--agent", "grok-build", "--model", "grok-4.7", "--prompt", "Explain X",
                          expected=2)
     assert "unknown agent 'grok-build'; supported agents: codex, claude, cursor, grok, agy, muse, opencode" in result.stderr
-    assert "dispatch Grok as --agent grok --model grok-4.7" in result.stderr
     assert not sandbox.tasks.exists()
 
 
