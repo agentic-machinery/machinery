@@ -6943,13 +6943,6 @@
       "occurrence": 0
     },
     {
-      "path": "lu_machinery/orchestration/install_mac_observer_launchd.py",
-      "code": "BLE001",
-      "scope": "status",
-      "line_fingerprint": "762a0332b304f1ddf9510a2119e517540c1766f56a63c16a2f1df3615b5bf5a4",
-      "occurrence": 0
-    },
-    {
       "path": "lu_machinery/orchestration/install_worktree_cleanup_launchd.py",
       "code": "BLE001",
       "scope": "status",
@@ -7234,76 +7227,6 @@
       "code": "S101",
       "scope": "run.observe_head_move",
       "line_fingerprint": "0c5b0d48e30fdd25a5224cf79eeaac3d9398b7c673feaf4b3eeb1e5ceff47763",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "BLE001",
-      "scope": "_default_reporter_host_id",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "BLE001",
-      "scope": "_list_running_processes",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "BLE001",
-      "scope": "_marker_telemetry",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "BLE001",
-      "scope": "_marker_telemetry",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 1
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "BLE001",
-      "scope": "main",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "BLE001",
-      "scope": "main",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 1
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "BLE001",
-      "scope": "sweep_session_markers",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "S110",
-      "scope": "_marker_telemetry",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "S112",
-      "scope": "sweep_session_markers",
-      "line_fingerprint": "e9dc52bf3963abece45b9567d74508b27fc0844ba1a939f0900885876f6115bf",
-      "occurrence": 0
-    },
-    {
-      "path": "lu_machinery/orchestration/observer_heartbeat.py",
-      "code": "S310",
-      "scope": "post_observer_presence",
-      "line_fingerprint": "8fc39ec0ea6eb0372eea50774d9fb362398b0b4dcdd8ac3989a392ddaec13cbb",
       "occurrence": 0
     },
     {
@@ -14156,27 +14079,6 @@
       "path": "tests/orchestration/test_install_archived_thread_cleanup_launchd.py",
       "code": "PLW0108",
       "scope": "test_uninstall_preserves_cleanup_receipts",
-      "line_fingerprint": "76da6aa339f2ea84340e72e393c27a6825f9e7fed97bee9bb5b3d26b88366c4f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_install_mac_observer_launchd.py",
-      "code": "PLW0108",
-      "scope": "test_status_rejects_modified_program_arguments",
-      "line_fingerprint": "76da6aa339f2ea84340e72e393c27a6825f9e7fed97bee9bb5b3d26b88366c4f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_install_mac_observer_launchd.py",
-      "code": "PLW0108",
-      "scope": "test_status_rejects_venv_python_as_program",
-      "line_fingerprint": "76da6aa339f2ea84340e72e393c27a6825f9e7fed97bee9bb5b3d26b88366c4f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/orchestration/test_install_mac_observer_launchd.py",
-      "code": "PLW0108",
-      "scope": "test_uninstall_removes_plist",
       "line_fingerprint": "76da6aa339f2ea84340e72e393c27a6825f9e7fed97bee9bb5b3d26b88366c4f",
       "occurrence": 0
     },

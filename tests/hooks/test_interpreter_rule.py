@@ -446,7 +446,6 @@ ROUTED = (
     "lu_machinery/deploy_prompts.sh",
     "lu_machinery/guardrails/primary_post_checkout_heal.sh",
     "lu_machinery/ops/smoketest_bridge_stdout_only.sh",
-    "lu_machinery/orchestration/run_mac_observer_heartbeat.sh",
     "lu_machinery/orchestration/run_project_state_reporter.sh",
     "lu_machinery/orchestration/run_scheduled_worktree_cleanup.sh",
     "lu_machinery/session_start.sh",
@@ -662,7 +661,6 @@ def test_repo_root_launchers_follow_the_rule(tmp_path: Path, host_layout) -> Non
     plain.write_text("", encoding="utf-8")
     cases = (
         (SOURCE / "lu_machinery/api/run_monitor_api_supervisor.sh", ["--repo-root", str(worktree)]),
-        (SOURCE / "lu_machinery/orchestration/run_mac_observer_heartbeat.sh", ["--repo-root", str(worktree)]),
         (SOURCE / "lu_machinery/orchestration/run_scheduled_worktree_cleanup.sh", ["--repo-root", str(worktree)]),
     )
     for script, argv in cases:

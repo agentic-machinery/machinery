@@ -25,7 +25,6 @@ from lu_machinery.orchestration import (
     install_archived_thread_cleanup_launchd,
     install_backup_timer,
     install_data_tier_timer,
-    install_mac_observer_launchd,
     install_mac_project_state_launchd,
     install_tmp_sweep_timer,
     install_worktree_cleanup_launchd,
@@ -129,22 +128,6 @@ def _archived(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> In
     )
 
 
-def _observer(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> Installer:
-    module = install_mac_observer_launchd
-    repo = _primary(tmp_path)
-    _executable(repo / ".venv" / "bin" / "python")
-    loaded = iter([SimpleNamespace(returncode=1, stdout="", stderr="not loaded")])
-    monkeypatch.setattr(module, "_loaded_readback", lambda: next(loaded, _launchctl_ok()))
-    monkeypatch.setattr(module, "_launchctl", _launchctl_ok)
-    flags = ["--repo-root", str(repo), "--home", str(home)]
-    return Installer(
-        module,
-        module.plist_path(home),
-        home / "Library",
-        lambda mode: module.main([*flags, {"apply": "install", "check": "status"}.get(mode, mode)]),
-    )
-
-
 def _project_state(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> Installer:
     module = install_mac_project_state_launchd
     monkeypatch.setattr(module, "_launchctl", _launchctl_ok)
@@ -181,7 +164,6 @@ INSTALLERS = {
     "data_tier": _data_tier,
     "backup": _backup,
     "archived_thread_cleanup": _archived,
-    "mac_observer": _observer,
     "mac_project_state": _project_state,
     "worktree_cleanup": _worktree,
 }
@@ -303,7 +285,7 @@ def test_link_raced_in_before_rename_is_replaced(
     assert not [path.name for path in installer.unit.parent.iterdir() if path.name.endswith(".tmp")]
 
 
-LAUNCHD_CLIS = ("archived_thread_cleanup", "mac_observer", "worktree_cleanup")
+LAUNCHD_CLIS = ("archived_thread_cleanup", "worktree_cleanup")
 
 
 @pytest.mark.parametrize("operation", ("apply", "check", "uninstall"))
@@ -354,7 +336,6 @@ def test_launchd_cli_refuses_a_symlinked_home_or_ancestor(
 
 STATE_DIRECTORIES = {
     "archived_thread_cleanup": (".codex", ".codex/thread-cleanup", ".codex/thread-cleanup/logs"),
-    "mac_observer": (".codex", ".codex/mac-observer", ".codex/mac-observer/logs"),
     "mac_project_state": (".codex", ".codex/project-state-reporter", ".codex/project-state-reporter/logs"),
     "worktree_cleanup": (
         ".codex",

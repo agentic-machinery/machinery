@@ -36,8 +36,30 @@ and reports its binding error.
 A reader whose missing file means "off" (scanner needles, the CTO safe mode, model pauses and role
 bans) that finds the old entry gone between finding and reading it reads the `machinery/` entry
 instead, so a host move cannot switch it off. A pause or role policy entry that is present but cannot
-be read (a broken link too) refuses dispatch; a pause file that reads but is not valid JSON still
-means no pauses, as before this change.
+be read (a broken link too) refuses dispatch.
+
+## Model pauses and preferences
+
+`model-pause.json` is the one source of model pauses, headroom stops and reviewer preferences:
+
+```json
+{
+  "pauses": [{"pattern": "claude-opus-*", "until": "2026-10-12T07:00:00Z", "reason": "weekly reset"}],
+  "headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 87}],
+  "prefers": [{"pattern": "gpt-6.2-sol", "until": "2026-10-12T07:00:00Z", "reason": "spend this pool first"}]
+}
+```
+
+- Every pause and preference needs an `until` in UTC and stops applying at that time.
+- A preference puts a matching reviewer first among eligible candidates of equal fit and quality tier. It
+  never makes a candidate eligible. The resolver names an applied one with `MODEL_PREFERRED`, and an applied
+  pause with `MODEL_PAUSED`.
+- A malformed file keeps the last good policy in force and sends one Fleet Comms alert per rejected version.
+  With no last good policy, dispatch and review selection refuse with `MODEL_PAUSE_POLICY_INVALID`. Removing the
+  file lifts every entry.
+
+`python -m lu_machinery.agent_runtime.model_pause` prints the policy in force and marks the entries that apply
+now. Run it after each edit.
 
 Three files always use `$HOME/.config`, never `$XDG_CONFIG_HOME`, as they did before the rename:
 `model-pause.json`, `model-roles.json`, and `cto-seat/safe-mode.json`. A process that runs with
