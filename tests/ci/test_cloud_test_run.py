@@ -100,6 +100,14 @@ def test_session_that_stops_early_is_not_a_pass(log: str, monkeypatch: pytest.Mo
     assert "without a complete result" in results["s"]["error"]
 
 
+def test_damaged_result_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: one unreadable shard ends the command and loses the results of the others."""
+    monkeypatch.setattr(run, "POLL_S", 0)
+    logs = {"good": _log(RESULT), "bad": "[2026-01-01T00:00:00Z] tool_result: CLOUD-TESTS part 1/1 AAAA"}
+    results = run.collect(["good", "bad"], deadline=time.monotonic() + 60, read=lambda sessions: logs)
+    assert results["good"] == RESULT and "cannot be read" in results["bad"]["error"]
+
+
 def test_time_limit_is_not_a_pass() -> None:
     assert "time limit" in run.collect(["s"], deadline=0, read=lambda sessions: {})["s"]["error"]
 

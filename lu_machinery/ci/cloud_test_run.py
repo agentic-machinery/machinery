@@ -32,6 +32,8 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from lu_machinery.common import json_depth
+
 MODEL = "haiku"  # the CLI's name for its smallest model, which only repeats one command
 FULL_SUITE_SHARDS = 8  # each then ends within one nine-minute call of cloud_tests.sh
 START_TIMEOUT_S = 90  # not-a-parameter: a session starts in about four seconds
@@ -39,6 +41,7 @@ READ_TIMEOUT_S = 120  # not-a-parameter: a log is read in about three seconds
 POLL_S = 60  # not-a-parameter: small against a run of ten minutes
 REMOTE = re.compile(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?\Z")
 COMMAND_TIMEOUT_S = 60  # not-a-parameter: one Git command, or the CLI's exit
+JSON_DEPTH = 100  # not-a-parameter: far above what the CLI and cloud_tests.sh write
 SESSION = re.compile(rb"claude\.ai/code/(session_\w+)")
 PART = re.compile(r"tool_result: CLOUD-TESTS part (\d+)/(\d+) ([A-Za-z0-9+/=]+)")
 ENDED = re.compile(r"^\[[^\]]+\] result: ", re.MULTILINE)
@@ -139,7 +142,7 @@ def read_logs(sessions: Sequence[str]) -> dict[str, str]:
         )
     logs = {}
     for line in done.stdout.splitlines():
-        event = json.loads(line)
+        event = json_depth.loads(line, max_depth=JSON_DEPTH)
         if event.get("type") != "user":
             continue
         for block in event["message"]["content"]:
@@ -154,7 +157,11 @@ def join_parts(parts: Mapping[int, str], total: int) -> dict | None:
     """The shard's result once every part is there."""
     if not total or set(parts) != set(range(1, total + 1)):
         return None
-    result: dict = json.loads(zlib.decompress(base64.b64decode("".join(parts[n] for n in range(1, total + 1)))))
+    text = "".join(parts[n] for n in range(1, total + 1))
+    try:
+        result: dict = json_depth.loads(zlib.decompress(base64.b64decode(text)), max_depth=JSON_DEPTH)
+    except (ValueError, RecursionError, zlib.error) as exc:
+        return {"error": f"the result cannot be read ({type(exc).__name__})"}
     return result
 
 
@@ -170,7 +177,7 @@ def collect(sessions: Sequence[str], *, deadline: float, read) -> dict[str, dict
         time.sleep(POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         try:
             logs = read(waiting)
-        except (subprocess.TimeoutExpired, ValueError) as exc:
+        except (subprocess.TimeoutExpired, ValueError, RecursionError) as exc:
             print(f"reading the logs failed ({type(exc).__name__}); trying again", file=sys.stderr)
             continue
         for session in waiting:
