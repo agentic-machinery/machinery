@@ -811,6 +811,7 @@ def test_review_dispatch_codex_b_sub_under_ssh_short_path_and_typed_refusals(tmp
     monkeypatch.setattr(record_cf_verdict, "_pr", lambda *a, **k: dict(pr))
     monkeypatch.setattr(record_cf_verdict.GitHubAdapter, "pr_file_rows", lambda *a, **k: [])
     monkeypatch.setattr(checks, "check_branch_author_families", lambda *a, **k: None)
+    monkeypatch.setattr(checks, "check_review_required_checks", lambda *a, **k: None)
     monkeypatch.setattr(providers, "read_only_refusal", lambda *a, **k: None)
     monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: None)
     monkeypatch.setattr(headroom, "check_plan", lambda *a, **k: None)
