@@ -444,6 +444,29 @@ def test_shard_killed_at_its_time_limit_names_the_test_it_was_running(tmp_path: 
     assert not summary.exists()
 
 
+def test_long_neighbouring_tests_start_first_on_different_workers(tmp_path: Path) -> None:
+    """Defect class: long tests that sit together run one after another on one worker while the others stand idle."""
+    steps = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["pytest"]["steps"]
+    run = next(step["run"] for step in steps if step.get("name") == "pytest")
+    recorder = run.split("machinery_ci_recorder.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    (tmp_path / "machinery_ci_recorder.py").write_text(recorder, encoding="utf-8")
+    (tmp_path / "test_order.py").write_text(
+        "import os\nfrom pathlib import Path\n\nimport pytest\n\n\ndef note(name):\n"
+        "    with Path(os.environ['PYTEST_XDIST_WORKER']).open('a') as log:\n        log.write(name + '\\n')\n\n\n"
+        "@pytest.mark.parametrize('n', range(9))\ndef test_quick(n):\n    note('quick')\n\n\n"
+        "@pytest.mark.timeout(300)\n@pytest.mark.parametrize('n', range(2))\ndef test_long(n):\n    note(f'long-{n}')\n",
+        encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "machinery_ci_recorder", "-p", "no:cacheprovider", "-q",
+         "-n", "2", "--dist=worksteal", "-o", "timeout=120", f"--rootdir={tmp_path}", "test_order.py"],
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path)}, capture_output=True, text=True, timeout=90,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    logs = {worker: (tmp_path / worker).read_text(encoding="utf-8").split() for worker in ("gw0", "gw1")}
+    assert (logs["gw0"][0], logs["gw1"][0]) == ("long-0", "long-1")
+    assert sorted(logs["gw0"] + logs["gw1"]) == ["long-0", "long-1"] + ["quick"] * 9
+
+
 def test_progress_recording_io_error_does_not_fail_pytest_outcomes(tmp_path: Path) -> None:
     """Defect class: an OSError opening or flushing progress.jsonl aborts pytest outcome hooks."""
     import errno
