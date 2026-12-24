@@ -512,8 +512,8 @@ or count as a formal review.
   Gemini 3.1 Pro and Qwen (Gemma is live for hramatka through OpenCode,
   operator 2026-11-07, REMOVE-UNNEEDED-1107). No executable routing, reviewer
   ladder or substitution may select the retired ones. GLM is neither local nor free.
-* **Current subscriptions:** Codex Sol 6.2 and Luna,
-  AGY Gemini 4 Hydrogen, 3.8 Flash High, 4 Neon and 4 Argon, OpenCode DeepSeek V4.1 Flash on OpenCode credit,
+* **Current subscriptions:** Codex Astra 6.3, Sol 6.2, Terra 6.1 and Luna,
+  AGY Gemini 4 Neon, 4 Hydrogen and Helium (trial), OpenCode DeepSeek V4.1 Flash on OpenCode credit,
   native Claude Opus 5.6, Sonnet 5.6 and Haiku 5.5, and Cursor.
   Muse Wonder Full is retired (MUSE-RETIRE-1112, 2026-11-12) and is not a current subscription.
 * **OpenRouter:** no general fleet routing. Existing DeepSeek compatibility

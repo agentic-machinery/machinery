@@ -1074,7 +1074,7 @@ def test_packaged_opus_5_6_admits_working_roles_and_native_efforts(monkeypatch, 
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "4c877d9576576500dff5be415ed540e19745c2fd1fb4f6413498aa58d23eeb50",
+    "v2-baseline.json.gz": "608f63dc1e6dc4be18a40c69248cf0a40497374011229d1b34c81229cb907cc4",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
@@ -1132,7 +1132,7 @@ _V2_BASELINE = json.loads(gzip.decompress(_V2_BASELINE_PATH.read_bytes()))
 # ``refresh_current_baseline`` recaptures it; the pinned digest below then needs the printed value.
 CURRENT_BASELINE = _V2_BASELINE["baseline"]
 CURRENT_INPUTS = _V2_BASELINE["inputs"]
-CURRENT_CATALOG_REVIEW_DATE = "2026-11-23"
+CURRENT_CATALOG_REVIEW_DATE = "2026-12-24"
 
 MUSE_REVIEW_CANDIDATE = {
     "model_id": "muse-wonder-full-1.0", "route": "muse", "transport": "native_muse",
