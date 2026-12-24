@@ -83,28 +83,34 @@ def _prometheus(query: str) -> list[dict[str, Any]]:
 
 
 def worse(
-    settings: Mapping[str, Any], decided: Mapping[str, tuple[str, date]], query: Callable[[str], list[dict[str, Any]]]
-) -> list[str]:
-    """One line per watched reading that is clearly above the week or the 30 days before, or that has no value."""
-    lines = []
+    settings: Mapping[str, Any],
+    decided: Mapping[str, tuple[str, date]] | None,
+    query: Callable[[str], list[dict[str, Any]]],
+) -> tuple[list[str], list[str]]:
+    """A line per watched reading that is clearly above the week or the 30 days before, and one per other reading
+    with an average that is UNKNOWN: not readable, or with too few hourly samples to stand for its days."""
+    day, before = settings["min_hours_last_day"], settings["min_hours_before"]
+    risen, unknown = [], []
     for name, reading in settings["readings"].items():
-        values = []
-        for window in ("[1d:1h]", "[7d:1h] offset 1d", "[30d:1h] offset 1d"):
-            found = query(f"avg_over_time(({reading['query']}){window})")
-            values += [float(found[0]["value"][1])] if len(found) == 1 else []
-        if len(values) != 3 or not all(map(math.isfinite, values)):
-            lines.append(f"- reading:{name}, {reading['title']}: UNKNOWN, no value.")
-            continue
+        values: list[float | None] = []
+        for window, hours in (("[1d:1h]", day), ("[7d:1h] offset 1d", before), ("[30d:1h] offset 1d", before)):
+            span = f"_over_time(({reading['query']}){window})"
+            try:
+                found = query(f"avg{span} and count{span} >= {hours}")
+                value = float(found[0]["value"][1]) if len(found) == 1 else math.nan
+            except _READ_ERRORS:
+                value = math.nan
+            values.append(value if math.isfinite(value) else None)
         last, week, month = values
-        if last > reading["limit"] * min(week, month):
-            owner, by = decided.get(f"reading:{name}", (settings["default_owner"], None))
-            until = f"by {by}" if by else "no decision yet"
-            last_text, week_text, month_text = (f"{value:,.0f}" if value >= 100 else f"{value:.3g}" for value in values)
-            lines.append(
-                f"- reading:{name}, {reading['title']}: {last_text}. The 7 days before {week_text}, "
-                f"the 30 days before {month_text}. Owner {owner}, {until}."
-            )
-    return lines
+        shown = ["UNKNOWN" if v is None else f"{v:,.0f}" if v >= 100 else f"{v:.3g}" for v in values]
+        line = f"- reading:{name}, {reading['title']}: {shown[0]}. The 7 days before {shown[1]}, the 30 days before {shown[2]}."
+        if last is not None and any(base is not None and last > reading["limit"] * base for base in (week, month)):
+            owner, by = (decided or {}).get(f"reading:{name}", (settings["default_owner"], None))
+            until = f"by {by}" if by else "the card could not be read" if decided is None else "no decision yet"
+            risen.append(f"{line} Owner {owner}, {until}.")
+        elif None in values:
+            unknown.append(line)
+    return risen, unknown
 
 
 def section(
@@ -121,18 +127,17 @@ def section(
     except _READ_ERRORS as exc:
         return f"Decisions due: UNKNOWN, the settings could not be read ({type(exc).__name__})."
     card, timeout_s, max_lines = settings["card"], settings["timeout_s"], settings["max_lines"]
-    decided: dict[str, tuple[str, date]] = {}
-    source = "the warnings"
+    decided: dict[str, tuple[str, date]] | None = None
+    source = "the decisions on the card"
     try:
+        decided = decisions(card_body(card, timeout_s))
+        source = "the warnings"
         answer = fetch(f"{DEFAULT_MONITOR_BASE_URL}/api/ops/v1/alerts", timeout_s)
         if answer.get("status") != "ok":
             raise ValueError("alerts not ok")
         source = "the failed runs"
         errors = fetch(f"{DEFAULT_MONITOR_BASE_URL}/api/telemetry/v1/errors?hours=24", timeout_s)["result"]
-        failures = errors["failures_by_code"]
-        source = "the decisions on the card"
-        decided = decisions(card_body(card, timeout_s))
-        lines = due(answer["alerts"], failures, decided, now)
+        lines = due(answer["alerts"], errors["failures_by_code"], decided, now)
         text = [f"Decisions due: {len(lines)}. Write each into the table of {card}.", *lines[:max_lines]]
         if not lines:
             text = [f"Decisions due: none. Every warning and failure group has a decision in {card}."]
@@ -140,9 +145,8 @@ def section(
             text.append(f"- and {len(lines) - max_lines} more")
     except _READ_ERRORS as exc:
         text = [f"Decisions due: UNKNOWN, {source} could not be read ({type(exc).__name__})."]
-    try:
-        readings = worse(settings, decided, query)
-        text += [f"Readings that got clearly worse: {len(readings) or 'none'}.", *readings]
-    except _READ_ERRORS as exc:
-        text.append(f"Readings that got clearly worse: UNKNOWN, they could not be read ({type(exc).__name__}).")
+    risen, unknown = worse(settings, decided, query)
+    text += [f"Readings that got clearly worse: {len(risen) or 'none'}.", *risen]
+    if unknown:
+        text += [f"Readings that could not be judged fully: {len(unknown)}.", *unknown]
     return "\n".join(text)

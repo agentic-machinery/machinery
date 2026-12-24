@@ -1846,7 +1846,8 @@ def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
 
 def _validate_health_round(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    keys = frozenset({"schema_version", "card", "timeout_s", "max_lines", "default_owner", "readings"})
+    hours = ("min_hours_last_day", "min_hours_before")
+    keys = frozenset({"schema_version", "card", "timeout_s", "max_lines", "default_owner", "readings", *hours})
     _check_keys(root, file_path, "", required=keys, allowed=keys)
     if root["schema_version"] != "health-round.v1":
         _fail(file_path, "schema_version", "expected health-round.v1")
@@ -1855,7 +1856,11 @@ def _validate_health_round(data: Any, file_path: Path) -> None:
     _require_number(root["timeout_s"], file_path, "timeout_s", exclusive_min=0)
     _require_int(root["max_lines"], file_path, "max_lines", min_val=1)
     _require_str(root["default_owner"], file_path, "default_owner")
-    for name, value in _require_dict(root["readings"], file_path, "readings").items():
+    for hour_key in hours:
+        _require_int(root[hour_key], file_path, hour_key, min_val=1)
+    if not _require_dict(root["readings"], file_path, "readings"):
+        _fail(file_path, "readings", "expected at least one reading")
+    for name, value in root["readings"].items():
         key = f"readings.{name}"
         fields = frozenset({"title", "query", "limit"})
         _check_keys(_require_dict(value, file_path, key), file_path, key, required=fields, allowed=fields)

@@ -10,10 +10,13 @@ import http.client
 import sqlite3
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from lu_machinery.config_layer import ConfigOverrideError, load_config
+from lu_machinery.config_layer.schemas import _validate_health_round
 from lu_machinery.ops import health_round
 
 NOW = datetime(2026, 11, 29, 6, 0, tzinfo=UTC)
@@ -36,12 +39,16 @@ def _fetch(alerts: list[dict[str, str]], failures: dict[str, int]) -> Any:
     return fetch
 
 
-def _values(*values: float) -> Any:
-    """A Prometheus stand-in: every reading's last day, week before and month before."""
-    windows = dict(zip(("[1d:1h]", "[7d:1h] offset 1d", "[30d:1h] offset 1d"), values, strict=False))
+WINDOWS = ("[1d:1h]", "[7d:1h] offset 1d", "[30d:1h] offset 1d")
+
+
+def _values(*values: float | None, hours: int = 700) -> Any:
+    """A Prometheus stand-in: every reading's last day, week before and month before, each with ``hours`` samples."""
 
     def query(text: str) -> list[dict[str, Any]]:
-        return [{"value": [0, str(value)]} for window, value in windows.items() if text.endswith(f"){window})")]
+        average, wanted = text.split(" and count")
+        value = values[next(i for i, window in enumerate(WINDOWS) if average.endswith(f"){window})"))]
+        return [] if value is None or hours < int(wanted.rpartition(">= ")[2]) else [{"value": [0, str(value)]}]
 
     return query
 
@@ -143,17 +150,59 @@ def test_a_usual_change_is_not_named() -> None:
     assert _readings(_values(1.1, 1.0, 1.0)) == ["Readings that got clearly worse: none."]
 
 
-@pytest.mark.parametrize("query", [_values(), _values(1.0, 1.0), _values(float("nan"), 1.0, 1.0)])
-def test_a_reading_without_a_value_is_unknown(query: Any) -> None:
-    """Defect class: a reading that is gone looks healthy."""
+@pytest.mark.parametrize(
+    ("query", "shown"),
+    [
+        (_values(None, 1.0, 1.0), "UNKNOWN. The 7 days before 1, the 30 days before 1."),
+        (_values(1.0, None, 1.0), "1. The 7 days before UNKNOWN, the 30 days before 1."),
+        (_values(float("nan"), 1.0, 1.0), "UNKNOWN. The 7 days before 1, the 30 days before 1."),
+        (_values(9.0, 1.0, 1.0, hours=50), "9. The 7 days before UNKNOWN, the 30 days before UNKNOWN."),
+    ],
+)
+def test_a_reading_that_cannot_be_judged_is_unknown(query: Any, shown: str) -> None:
+    """Defect class: a missing average looks healthy, or a few samples pass as a whole week and name a false rise."""
     lines = _readings(query)
-    assert len(lines) == 6 and all(line.endswith("UNKNOWN, no value.") for line in lines[1:])
+    assert lines[:2] == ["Readings that got clearly worse: none.", "Readings that could not be judged fully: 5."]
+    assert len(lines) == 7 and all(line.endswith(shown) for line in lines[2:])
 
 
-def test_an_unreachable_store_leaves_the_decisions_in_the_report() -> None:
-    """Defect class: a stopped metrics store removes the decisions from the report too."""
+def test_a_rise_is_named_although_one_average_is_missing() -> None:
+    """Defect class: a gap in one average hides a rise that the other one proves."""
+    lines = _readings(_values(5.0, None, 1.0))
+    assert lines[0] == "Readings that got clearly worse: 5." and "The 7 days before UNKNOWN" in lines[1]
+
+
+def test_one_failed_query_leaves_the_other_readings() -> None:
+    """Defect class: one timeout removes every reading, and the decisions too."""
+
+    def query(text: str) -> list[dict[str, Any]]:
+        if "lu:token_waste_share" in text:
+            raise TimeoutError("private")
+        return _values(5.0, 1.0, 1.0)(text)
+
+    text = health_round.section(now=NOW, fetch=_fetch([], {}), card_body=lambda *_: CARD, query=query)
+    assert text.startswith("Decisions due: none.") and "private" not in text
+    assert "Readings that got clearly worse: 4." in text and "Readings that could not be judged fully: 1." in text
+
+
+@pytest.mark.parametrize(
+    ("card", "owner"),
+    [
+        (lambda *_: "| `reading:waste_share` | repair | driver-a | 2026-12-01 |", "driver-a, by 2026-12-01."),
+        (_raising(OSError("private")), "claude-cto, the card could not be read."),
+    ],
+)
+def test_the_owner_of_a_reading_does_not_depend_on_the_warnings(card: Any, owner: str) -> None:
+    """Defect class: a Monitor that is down turns a decided reading into an undecided one."""
     text = health_round.section(
-        now=NOW, fetch=_fetch([], {}), card_body=lambda *_: CARD, query=_raising(ConnectionRefusedError("private"))
+        now=NOW, fetch=_raising(TimeoutError("private")), card_body=card, query=_values(5.0, 1.0, 1.0)
     )
-    assert text.startswith("Decisions due: none.")
-    assert text.endswith("Readings that got clearly worse: UNKNOWN, they could not be read (ConnectionRefusedError).")
+    waste = next(line for line in text.splitlines() if "reading:waste_share" in line)
+    assert text.startswith("Decisions due: UNKNOWN") and waste.endswith(f"Owner {owner}")
+
+
+def test_settings_without_a_reading_are_refused() -> None:
+    """Defect class: an empty watch list reports that nothing got worse."""
+    settings = {**load_config("health_round.yaml").data, "readings": {}}
+    with pytest.raises(ConfigOverrideError, match="at least one reading"):
+        _validate_health_round(settings, Path("health_round.yaml"))

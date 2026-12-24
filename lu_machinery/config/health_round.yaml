@@ -12,6 +12,9 @@ max_lines: 20
 # more than `limit` times its average of the 7 days, or of the 30 days, before. The limits lie above everything seen in
 # the quiet days 9 to 14 December 2026. A card row that starts with `reading:<key>` names the owner, else default_owner.
 default_owner: claude-cto
+# An average counts only with this many hourly samples: half of the last day, and half a week for the time before.
+min_hours_last_day: 12
+min_hours_before: 84
 readings:
   waste_share:
     title: token waste share (7 days)
