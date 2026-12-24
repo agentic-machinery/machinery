@@ -26,7 +26,7 @@ is empty, the hourly cleanup sends the line again.
 | `recorded` | The verdict is on the pull request. `text` is the recorder's receipt. | After a rejection, label its findings (below). |
 | `refused` | The recorder refused. `text` holds its own words. Nothing was changed, unless `text` is a receipt whose `status` failed: then the verdict is on the pull request without its commit status. | Remove the cause, then record by hand. |
 | `left_to_author` | The reply is `BLOCKED` without a counted finding. The cause may be pending CI or a missing capability, which is no verdict. | Follow the review policy, "Recording the verdict". |
-| `pending` | GitHub's limit stopped the recorder, or the supervisor ended first. | Nothing: the hourly cleanup tries again. |
+| `pending` | GitHub's limit stopped the recorder, or the supervisor ended first. | Nothing: the hourly cleanup tries again. After a dead supervisor, `dispatch wait` on the review already does. |
 
 Recording by hand stays safe at any time. The recorder finds the verdict that is already there and answers
 `"comment": "existing"`. It is still needed to carry an approval to a new head.

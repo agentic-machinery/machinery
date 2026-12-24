@@ -384,7 +384,10 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         item_owner.hand_over([record])
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
-        if placement_reconcile:  # else reconcile_placement records it once it is through
+    if placement_reconcile and verdict_record.unfinished(record):
+        from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+        if worker_liveness(record) is False:  # a living supervisor records it itself
             verdict_record.settle(record)
     return record
 
@@ -3516,8 +3519,6 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
                         settled_run: tuple[str, str] | None = None) -> None:
     from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
-    recovered: list[dict] = []
-
     def owner_alive(record: Mapping) -> bool:
         return bool(record.get("pid")) and worker_liveness(dict(record)) is not False
 
@@ -3527,8 +3528,7 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             return None
         if record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
             # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
-            recovered.append(_observe(record, placement_reconcile=False))
-            return recovered[-1]
+            return _observe(record, placement_reconcile=False)
         return record
 
     def creator_alive(charge: placement.Charge) -> bool:
@@ -3548,13 +3548,9 @@ def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement
             logging.getLogger(__name__).warning("placed artifacts of %s: %s", charge.task_id, type(exc).__name__)
             raise placement.HandsReplyLost("collect") from exc
 
-    try:
-        placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
-                            read_record=current, creator_alive=creator_alive, supervisor_alive=owner_alive,
-                            collect=collect)
-    finally:
-        for record in recovered:
-            verdict_record.settle(record)
+    placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
+                        read_record=current, creator_alive=creator_alive, supervisor_alive=owner_alive,
+                        collect=collect)
 
 
 def _collect_placed_artifacts(run: placement.PlacementRun) -> bool:

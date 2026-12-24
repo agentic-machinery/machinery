@@ -3,10 +3,10 @@
 Settlement runs the author's own command, ``record_cf_verdict``, so every check and refusal is the recorder's.
 The task record keeps the outcome under ``verdict_record`` and the author gets one line through Fleet Comms.
 
-``pending`` is written with the terminal record, before the attempt. It stays when GitHub's limit stopped the
-recorder or the supervisor died first. The hourly cleanup (``worker.settle_left_worktrees``) tries again, and it
-sends a line that Fleet Comms did not take. Recording by hand at any time is safe: the recorder finds the verdict
-that is already there.
+``pending`` is written with the terminal record, before the attempt. If the supervisor dies before the end, the next
+look at the task (``worker._observe``, so also its author's ``dispatch wait``) finishes the work. The hourly cleanup
+(``worker.settle_left_worktrees``) does the same, tries again after GitHub's limit, and sends a line that Fleet Comms
+did not take. Recording by hand at any time is safe: the recorder finds the verdict that is already there.
 """
 
 from __future__ import annotations
@@ -47,6 +47,11 @@ def due(record: dict[str, Any]) -> bool:
     """Whether the verdict is still to be recorded, or its author still to be told."""
     noted = record.get(KEY)
     return isinstance(noted, dict) and (noted.get("state") == PENDING or noted.get("told") is None)
+
+
+def unfinished(record: dict[str, Any]) -> bool:
+    """Whether settlement stopped halfway. What GitHub's limit stopped waits for the hourly cleanup instead."""
+    return due(record) and not (record[KEY]["state"] == PENDING and "text" in record[KEY])
 
 
 def settle(record: dict[str, Any]) -> None:
@@ -113,16 +118,29 @@ def _save(record: dict[str, Any], outcome: dict[str, Any]) -> None:
     record[KEY] = outcome
 
 
+def _receipt(record: dict[str, Any]) -> dict[str, Any] | None:
+    """What the recorder published, also when only the commit status failed; None after a refusal."""
+    with contextlib.suppress(ValueError, LookupError, RecursionError):
+        last = json_depth.loads(record[KEY]["text"].splitlines()[-1], max_depth=8)  # not-a-parameter: our own receipt
+        if isinstance(last, dict) and last.get("task") == record["task_id"]:
+            return last
+    return None
+
+
 def _tell(record: dict[str, Any]) -> str:
     """Send one line to the pull request's owner of today, else to whoever ordered the review; its message id."""
     from lu_machinery.fleet_comms import peer_relay
     from lu_machinery.fleet_comms.authority import open_authority_service
 
     state, text, number, owner = record[KEY]["state"], record[KEY]["text"], record.get("pr"), None
-    if state == RECORDED:
-        receipt = json_depth.loads(text.splitlines()[-1], max_depth=8)  # not-a-parameter: our own recorder's receipt
+    receipt = _receipt(record)
+    if receipt is not None:
         number = receipt["pr"]  # a review ordered for a branch names no pull request itself
+    if state == RECORDED:
         said = f"{receipt['verdict']} is recorded at {receipt['head']}."
+    elif receipt is not None:
+        said = (f"{receipt['verdict']} is on the pull request at {receipt['head']}, but its commit status "
+                f"{receipt['status']}" + (" The hourly cleanup tries again." if state == PENDING else ""))
     elif state == PENDING:
         said = f"the verdict is not recorded yet, the hourly cleanup tries again: {text}"
     else:

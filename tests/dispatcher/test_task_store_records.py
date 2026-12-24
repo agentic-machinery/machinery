@@ -230,7 +230,8 @@ def test_a_line_fleet_comms_did_not_take_is_sent_by_the_hourly_cleanup(finished_
 
 @pytest.mark.parametrize("found_by", ["its waiting author", "the placement of another task"])
 def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(finished_review, monkeypatch, found_by):
-    """Defect class: a recovered placed review is handed to its author as done, its verdict an hour later."""
+    """Defect class: a recovered placed review is handed to its author as done, its verdict an hour later, or another
+    turn's settlement waits for GitHub because it found that review."""
     from lu_machinery.orchestration import dead_worker_state
 
     released = []
@@ -250,12 +251,29 @@ def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(
     monkeypatch.setattr(worker.git, "snapshot_delivery", lambda *_a: {})
     monkeypatch.setattr(worker.change_audit, "settle", lambda *_a, **_k: None)
     finished_review.finish(status="running", pid=2**30, process_start="gone", placement={"server": "peer"})
-    if found_by == "its waiting author":
-        worker._observe(store.read("review-one"))
-    else:
+    if found_by == "the placement of another task":
         worker.reconcile_placement(store.tasks_dir(), SimpleNamespace(server="peer"), None)
+        assert finished_review.comments == []
+    worker._observe(store.read("review-one"))
     assert store.read("review-one")["verdict_record"]["state"] == "recorded"
     assert released == [0] and len(finished_review.comments) == len(finished_review.mail) == 1  # the place went first
+
+
+@pytest.mark.parametrize("supervisor_lives", [False, True])
+def test_a_verdict_left_by_a_supervisor_that_died_after_its_result_is_recorded_at_the_next_look(
+        finished_review, monkeypatch, supervisor_lives):
+    """Defect class: a supervisor dies between its terminal record and the recorder, and the author who waits sees
+    "done" an hour before the verdict; or the author's look repeats the work of a living supervisor."""
+    from lu_machinery.orchestration import dead_worker_state
+
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: supervisor_lives)
+    with monkeypatch.context() as died:
+        died.setattr(verdict_record, "settle", lambda _record: None)
+        finished_review.finish()
+    record, code = worker.wait("review-one", "run-1", timeout=5)
+    assert (record["status"], code) == ("done", 0)
+    assert record["verdict_record"]["state"] == ("pending" if supervisor_lives else "recorded")
+    assert len(finished_review.comments) == len(finished_review.mail) == (not supervisor_lives)
 
 
 def test_two_attempts_at_once_give_one_verdict_and_one_message(finished_review, monkeypatch):
@@ -298,6 +316,21 @@ def test_the_present_owner_of_the_pull_request_is_told(finished_review, monkeypa
     finished_review.finish(**ordered_for)
     [(seats, body, _)] = finished_review.mail
     assert seats == ["successor"] and body.startswith("Review review-one, PR #1: APPROVED")
+
+
+def test_the_present_owner_is_told_when_only_the_commit_status_fails(finished_review, monkeypatch):
+    """Defect class: the verdict is on the pull request without its status, and the former owner alone hears that it is
+    not recorded."""
+    def refuse(**_status):
+        raise RuntimeError("HTTP 502")
+
+    finished_review.seats.write("successor", "running")
+    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda _repository, number: {1: "successor"}.get(number))
+    monkeypatch.setattr(recorder, "post_commit_status", refuse)
+    assert finished_review.finish(pr=None)["state"] == "refused" and len(finished_review.comments) == 1
+    assert [(seats, body) for seats, body, _ in finished_review.mail] == [
+        (["successor"], f"Review review-one, PR #1: APPROVED is on the pull request at {finished_review.head}, but its "
+                        "commit status failed: HTTP 502")]
 
 
 def test_the_supervisor_records_the_verdict_after_its_result_is_published(sandbox):
