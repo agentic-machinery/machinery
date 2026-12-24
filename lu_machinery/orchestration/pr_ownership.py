@@ -2393,9 +2393,10 @@ def accept_task_pr(
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
     task = store.read(successor, missing_ok=True)
-    # What the task was given already, or publishes on its own branch, is not taken over from anyone.
+    held = load(state_path())["handoffs"].get(pr_key(repo, number), {}).get("successor") == successor
+    # What the task was given and still holds, or publishes on its own branch, is not taken over from anyone.
     if (task is not None and not custody and not predecessor and _in_scope(task, repo, number)
-            and number not in [given["number"] for given in ownership.given_prs(task)]
+            and not (held and number in [given["number"] for given in ownership.given_prs(task)])
             and pr["headRefName"] not in (task.get("publish_branch"), task.get("worktree_branch"))):
         try:
             receipt, _ = _give_pr(repo, number, successor, head=pr["headRefOid"])
@@ -2421,7 +2422,7 @@ def _give_pr(
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
     from lu_machinery.orchestration.integration_sweep import GitHubAdapter
 
-    # The files are GitHub's comparison of these two commits, so both are read before and after it.
+    # The files are GitHub's comparison of these two commits, so both are read before it and once more below.
     fields = "state,isDraft,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,commits"
     pr = _gh_pr(repo, number, fields=fields)
     if pr.get("isCrossRepository") is not False:
@@ -2429,39 +2430,42 @@ def _give_pr(
     if head is not None and pr["headRefOid"] != head:
         raise OwnershipError("the PR changed while it was read; run the command again")
     files = GitHubAdapter(Path.cwd()).pr_files(repo, number)
-    rerun, repos = _rerun_allowance(repo, number, pr["headRefOid"]), load_fleet_repos()
+    repos = load_fleet_repos()
     store.read(to)  # an unknown task never creates a lock file
     # The task's lock keeps it out of settlement until it owns the PR. The relay takes the two locks in this order too.
-    with store.task_state_lock(store.record_path(to)):
+    with store.task_state_lock(store.record_path(to)), locked(state_path()) as data:
+        records = store.list_tasks(strict=True)  # under the lock, so whoever the ledger names is among them
+        target = next((record for record in records if record.get("task_id") == to), None)
+        if target is None or not same_repository(target.get("repository"), repo):
+            raise OwnershipError(f"{to} is not a task of {repo}")
+        moved, now = copy.deepcopy(data), datetime.now(UTC)
+        handoff = accept(moved, repo=repo, number=number, pr=pr, successor=to, records=records, predecessor=None,
+                         custody=False, now=now, rerun="unknown", repos=repos, order=order)
+        holders = _past_holders(data, records, repo, number, pr) - {to}
+        for past in records:
+            # An ended record is no proof that a process or a peer stopped: a lost stop leaves both open.
+            if past.get("task_id") in holders and worker._terminal_child_unsettled_state(past) is not None:
+                raise OwnershipError(f"{past['task_id']} worked on this PR and is not proven stopped")
+        # Only now can no earlier holder push or rerun CI any more, so what the task gets is read again here.
         again = _gh_pr(repo, number, fields=fields)
         if any(again.get(name) != pr.get(name) for name in ("state", "headRefOid", "headRefName", "baseRefName", "baseRefOid")):
             raise OwnershipError("the PR changed while it was read; run the command again")
-        with locked(state_path()) as data:
-            records = store.list_tasks(strict=True)  # under the lock, so whoever the ledger names is among them
-            target = next((record for record in records if record.get("task_id") == to), None)
-            if target is None or not same_repository(target.get("repository"), repo):
-                raise OwnershipError(f"{to} is not a task of {repo}")
-            moved, now = copy.deepcopy(data), datetime.now(UTC)
-            handoff = accept(moved, repo=repo, number=number, pr=pr, successor=to, records=records, predecessor=None,
-                             custody=False, now=now, rerun=rerun, repos=repos, order=order)
-            holders = _past_holders(data, records, repo, number, pr) - {to}
-            for past in records:
-                # An ended record is no proof that a process or a peer stopped: a lost stop leaves both open.
-                if past.get("task_id") in holders and worker._terminal_child_unsettled_state(past) is not None:
-                    raise OwnershipError(f"{past['task_id']} worked on this PR and is not proven stopped")
-            grant = partial(store.grant_paths, to, target["run_nonce"], files,
-                            order or "accepted from the dispatched PR scope", f"{'move of' if order else 'pr-scope'} {pr_key(repo, number)}",
-                            {"number": number, "branch": pr["headRefName"], "head": pr["headRefOid"]})
-            grant(dry_run=True)  # a target that cannot take the files gets no PR
-            # No task owns the PR until the grant is durable: a move cut off here leaves it with the coordinator, or in
-            # the keeper's repair custody, and the same command completes it.
-            if not keeper_custody(data["handoffs"].get(pr_key(repo, number))):
-                _put_decision_custody(data, repo=repo, number=number, head=pr["headRefOid"],
-                                      reason=f"unfinished move to {to}", decision_owner=CTO_INBOX, now=now, rerun=rerun)
-                _save(state_path(), data)
-            grant_id = grant()["grant_id"]
-            data.clear()
-            data.update(moved)
+        rerun = _rerun_allowance(repo, number, pr["headRefOid"])
+        for entry in (handoff, moved["history"][-1]):
+            entry["rerun_allowance"] = rerun
+        grant = partial(store.grant_paths, to, target["run_nonce"], files,
+                        order or "accepted from the dispatched PR scope", f"{'move of' if order else 'pr-scope'} {pr_key(repo, number)}",
+                        {"number": number, "branch": pr["headRefName"], "head": pr["headRefOid"]})
+        grant(dry_run=True)  # a target that cannot take the files gets no PR
+        # No task owns the PR until the grant is durable: a move cut off here leaves it with the coordinator, or in
+        # the keeper's repair custody, and the same command completes it.
+        if not keeper_custody(data["handoffs"].get(pr_key(repo, number))):
+            _put_decision_custody(data, repo=repo, number=number, head=pr["headRefOid"],
+                                  reason=f"unfinished move to {to}", decision_owner=CTO_INBOX, now=now, rerun=rerun)
+            _save(state_path(), data)
+        grant_id = grant()["grant_id"]
+        data.clear()
+        data.update(moved)
     return {"pr": pr_key(repo, number), **handoff, "grant_id": grant_id,
             "review_budget": "carried by the PR's review ledger; read it before acting"}, records
 

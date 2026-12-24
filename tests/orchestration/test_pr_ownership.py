@@ -987,7 +987,7 @@ def test_one_move_gives_an_ended_holders_pr_to_a_running_task(move_world, monkey
 @pytest.mark.parametrize(("defect", "reason"), [
     ("holder", "waiter may still own this PR"), ("caller", "coordinator's order"), ("dead", "not live"),
     ("other-repo", "not a task of"), ("fork", "fork"), ("merged", "not open"), ("pushed", "changed while"),
-    ("rebased", "changed while"), ("stop-unproven", "waiter worked on this PR and is not proven stopped"),
+    ("rebased", "changed while"), ("last-push", "changed while"), ("stop-unproven", "waiter worked on this PR and is not proven stopped"),
     ("earlier-stop-unproven", "earlier worked on this PR and is not proven stopped"),
     ("accepted-meanwhile", "one owner at a time: late may still own this PR"),
     ("trailer-stop-unproven", "split worked on this PR and is not proven stopped"),
@@ -1019,20 +1019,20 @@ def test_a_refused_move_leaves_the_owner_in_place(move_world, monkeypatch, capsy
         monkeypatch.setattr(GitHubAdapter, "pr_files", lambda *_: move_world.pr.update(headRefOid="b" * 40) or ["old.py"])
     elif defect == "rebased":
         monkeypatch.setattr(GitHubAdapter, "pr_files", lambda *_: move_world.pr.update(baseRefOid="b" * 40) or ["old.py"])
+    elif defect == "last-push":  # the holder's final push lands just before its stop is proven
+        monkeypatch.setattr(worker, "_placement_released", lambda _: move_world.pr.update(headRefOid="b" * 40) or True)
     elif defect == "stop-unproven":  # a cancel whose stop was never acknowledged keeps the peer's charge
         monkeypatch.setattr(worker, "_placement_released", lambda record: record["task_id"] != "waiter")
     elif defect == "accepted-meanwhile":  # a worker dispatched on the branch accepts while the move reads the PR
-        def second_read(*_args, **_kwargs):
-            move_world.reads.append(1)
-            if len(move_world.reads) == 2:
-                late = {**holder, "task_id": "late", "status": "running"}
-                move_world.records.append(late)
-                with own.locked(move_world.path) as data:
-                    own.accept(data, repo=REPO, number=42, pr=move_world.pr, successor="late", records=[late], now=T0,
-                               predecessor=None, custody=False, rerun="unspent", repos=fleet_repos.load_fleet_repos())
-                before.update(own.load(move_world.path)["handoffs"])
-            return dict(move_world.pr)
-        monkeypatch.setattr(own, "_gh_pr", second_read)
+        def files(*_):
+            late = {**holder, "task_id": "late", "status": "running"}
+            move_world.records.append(late)
+            with own.locked(move_world.path) as data:
+                own.accept(data, repo=REPO, number=42, pr=move_world.pr, successor="late", records=[late], now=T0,
+                           predecessor=None, custody=False, rerun="unspent", repos=fleet_repos.load_fleet_repos())
+            before.update(own.load(move_world.path)["handoffs"])
+            return ["old.py"]
+        monkeypatch.setattr(GitHubAdapter, "pr_files", files)
     elif defect == "trailer-stop-unproven":  # it wrote for the PR from another branch than its own
         move_world.records.append({**holder, "task_id": "split", "publish_branch": "claude/split"})
         move_world.pr["commits"] = [{"oid": "1" * 40, "messageHeadline": "Fix", "messageBody": "X-Agent: claude/split"},
@@ -1113,6 +1113,36 @@ def test_a_scoped_pr_is_taken_with_its_files_or_not_at_all(move_world, monkeypat
     assert own.main(accept) == 0
     [(granted, _nonce, paths, *_)] = move_world.grants
     assert (granted, paths) == ("taker", ["old.py", "new.py"])
+
+
+def test_a_scoped_pr_comes_back_with_the_files_its_custodian_added(move_world, monkeypatch):
+    """Defect class: a task that was given the PR once gets it back from a custodian without the files added since."""
+    custodian, taker, _ = move_world.records
+    taker.update(pr_scope=["42"], owned_path_grants=[{"owned_paths": ["old.py"], "pull_request": {
+        "number": 42, "branch": "codex/x", "head": "b" * 40}}])
+    move_world.save()
+    monkeypatch.setenv(own.TASK_ENV, "taker")
+    with own.locked(move_world.path) as data:
+        data["handoffs"][KEY] = accepted_entry = {"successor": "waiter", "accepted_at": T0.isoformat(), "head": HEAD,
+                                                  "custody": [], "rerun_allowance": "unspent"}
+        data["history"].append({"event": "accepted", "at": T0.isoformat(), "pr": KEY, **accepted_entry})
+    assert own.main(["accept", "--pr", "42", "--repo", REPO]) == 0 and custodian["status"] == "done"
+    assert [paths for _task, _nonce, paths, *_ in move_world.grants] == [["old.py", "new.py"]]
+    # Now the task holds it: accepting once more grants nothing.
+    assert own.main(["accept", "--pr", "42", "--repo", REPO]) == 0 and len(move_world.grants) == 1
+
+
+def test_a_move_records_a_rerun_that_the_holder_spent_at_its_end(move_world, monkeypatch, capsys):
+    """Defect class: the CI rerun allowance is read before the holder stopped, so the receipt offers a spent rerun."""
+    from lu_machinery.dispatcher import worker
+
+    spent = []
+    monkeypatch.setattr(own, "_rerun_allowance", lambda *_: "spent" if spent else "unspent")
+    monkeypatch.setattr(worker, "_placement_released", lambda _: spent.append(1) or True)
+    assert own.main(MOVE) == 0
+    state = own.load(move_world.path)
+    assert {json.loads(capsys.readouterr().out)["rerun_allowance"], state["handoffs"][KEY]["rerun_allowance"],
+            state["history"][-1]["rerun_allowance"]} == {"spent"}
 
 
 def test_a_move_names_the_worker_behind_a_decision_owner(move_world, capsys):
