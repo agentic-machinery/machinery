@@ -21,8 +21,8 @@ from pathlib import Path
 
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher.agy_sandbox import MonitorReadEgress, _HeaderReplay
+from lu_machinery.dispatcher.providers.opencode import GEMINI_MODEL_ID as MODEL_ID
 
-MODEL_ID = "gemini-4-neon"
 UPSTREAM_HOST = "generativelanguage.googleapis.com"
 RELAY_HOST = "gemini-api.invalid"  # RFC 6761: never resolves, so a request that misses the relay goes nowhere
 BASE_URL = f"http://{RELAY_HOST}/v1beta"
@@ -32,12 +32,13 @@ _REQUEST_LINE = f"POST http://{RELAY_HOST}{_TARGET} HTTP/1.1"
 # Google names the model itself or its numbered stable revision ("gemini-2.5-flash-002").
 _SERVED_MODEL = re.compile(rf"{re.escape(MODEL_ID)}(?:-[0-9]{{3}})?")
 _VERSION_TEXT = re.compile(r"[A-Za-z0-9._-]{1,80}")
-_MAX_REQUEST_BYTES = 32 * 1024 * 1024
-_MAX_EVENT_BYTES = 32 * 1024 * 1024
-_MAX_ERROR_BYTES = 64 * 1024
-_MAX_VERSIONS = 8
-_KEEPALIVE_SECONDS = 20.0  # the in-namespace forwarder drops a connection silent for 60 seconds
-_UPSTREAM_SILENCE_SECONDS = 600.0
+_MAX_REQUEST_BYTES = 32 * 1024 * 1024  # not-a-parameter: a memory bound far above a full model context
+_MAX_EVENT_BYTES = 32 * 1024 * 1024  # not-a-parameter: a memory bound far above one answer event
+_MAX_ERROR_BYTES = 64 * 1024  # not-a-parameter: a memory bound far above an API error
+_MAX_VERSIONS = 8  # not-a-parameter: a receipt bound; a second version already fails the run
+# The in-namespace forwarder drops a connection that is silent for 60 seconds.
+_KEEPALIVE_SECONDS = 20.0  # not-a-parameter: a third of the forwarder's own limit
+_UPSTREAM_SILENCE_SECONDS = 600.0  # not-a-parameter: ends a dead connection, far above a model's think
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
 
 
@@ -63,9 +64,9 @@ def _content_length(header: bytes) -> int:
 async def _body(reader: asyncio.StreamReader, headers: http.client.HTTPMessage) -> AsyncIterator[bytes]:
     """The decoded body of an HTTP/1.1 answer; a truncated one raises ``IncompleteReadError``."""
     if (headers.get("Transfer-Encoding") or "").strip().lower() == "chunked":
-        while size := int((await reader.readuntil(b"\r\n")).split(b";")[0].strip(), 16):
+        while size := int((await reader.readuntil(b"\r\n")).split(b";")[0].strip(), 16):  # not-a-parameter: chunk sizes are hexadecimal
             while size:
-                data = await reader.read(min(size, 65536))
+                data = await reader.read(min(size, 65536))  # not-a-parameter: one read's buffer
                 if not data:
                     raise asyncio.IncompleteReadError(b"", size)
                 size -= len(data)
@@ -231,7 +232,7 @@ class GeminiApiEgress(MonitorReadEgress):
         """Whether one event holds model output and whether it names the served model, which is recorded."""
         data = b"\n".join(line[5:].strip() for line in event.splitlines() if line.startswith(b"data:"))
         try:
-            answer = json_depth.loads(data, max_depth=512) if data else None
+            answer = json_depth.loads(data, max_depth=512) if data else None  # not-a-parameter: every guard's JSON bound
         except (ValueError, RecursionError):
             return True, False  # unreadable output is output whose model is unknown
         if not isinstance(answer, dict):

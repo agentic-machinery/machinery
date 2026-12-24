@@ -100,7 +100,7 @@ GEMINI_ENDPOINTS = {"gemini-a": "a", "gemini-b": "b"}
 GEMINI_MODEL_ID = "gemini-4-neon"
 _GEMINI_MODEL = {
     "id": GEMINI_MODEL_ID, "name": "Gemini 4 Neon", "reasoning": True, "tool_call": True,
-    "limit": {"context": 1_048_576, "output": 65_536},
+    "limit": {"context": 1_048_576, "output": 65_536},  # not-a-parameter: Google's published size of this model
 }
 _GEMINI_PROVIDER = "google"
 _GEMINI_VARIANTS = ("low", "medium", "high")
