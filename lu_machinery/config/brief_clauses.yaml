@@ -7,7 +7,8 @@ clauses:
   LOCAL-TESTS: Run affected tests one suite at a time with the normal test slots. Leave the full suite to CI. Report unavailable evidence.
   NEW-FILE-REGISTRIES: Check packaging, deployment registries and affected tests when adding, moving or removing files.
   SECRET-SCAN: Keep the repository push checks enabled. Use its CI security scan as the scan of record.
-  CLASS-FIRST: Before each push, enumerate the affected input or state family, cover its members and record their dispositions and evidence in the PR.
+  CLASS-FIRST: Before each push, list in the PR every other reader, copy, entry point and older stored version of what you changed, and what each read does when its source is missing, unreadable or stale. Cover each one or say why it needs nothing.
+  TEST-PROOF: For each new or changed test, break the code it guards once, see the test fail, restore the code, and name that fault in the test. Assert behavior, not wording, markup or constants that no code reads, and wait for events, not for the clock.
   REVIEW-PARALLEL: Independent review and CI may run together on the pushed head. Require both gates on that head before enqueueing.
   CLEAN-EXIT: Leave the worktree clean. Keep disposable output in task scratch and retain only required handoff artifacts.
   QUIET-MESSAGES: Contact the coordinator for required decisions, unrouteable blockers and a single final report.
