@@ -39,7 +39,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from subprocess import TimeoutExpired
-from typing import Any, Protocol, TypeGuard, cast
+from typing import Any, Literal, Protocol, TypeGuard, cast
 
 from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth
@@ -567,6 +567,9 @@ class PlacementConfiguration:
 
 class HelloHands(Hands, Protocol):
     def hello(self) -> Mapping[str, object]: ...
+
+    def stage(self, h: str, source_task_id: str, source_nonce: str, sha256: str,
+              data: bytes) -> Literal["staged", "unchanged"]: ...
 
     def test_slots(self, *, timeout: float) -> Mapping[str, int]: ...
 

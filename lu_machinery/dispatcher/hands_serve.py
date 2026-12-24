@@ -6,8 +6,8 @@ this module with its settings file. sshd then runs that command whatever the cli
 client's text in ``SSH_ORIGINAL_COMMAND`` (sshd(8), "AUTHORIZED_KEYS FILE FORMAT").
 
 That text is one bounded JSON request checked against a strict per-verb schema. Data travels on stdin (``put``'s
-chunk) and stdout (one JSON header line, then ``get``'s bytes). No shell runs and nothing calls ``sudo``: every
-child is an argv list (``systemd-run --user``, ``systemctl --user``, ``git``).
+chunk, ``stage``'s file) and stdout (one JSON header line, then ``get``'s bytes). No shell runs and nothing calls
+``sudo``: every child is an argv list (``systemd-run --user``, ``systemctl --user``, ``git``).
 
 Each launch is the transient user unit ``placement.unit_name(h, n)``, started with ``systemd-run --user --collect``.
 Its ``ExecStartPre`` is the gate: no fence, and the launch digest recomputed from the run's identity, this server's
@@ -330,6 +330,7 @@ _FIELD: dict[str, Callable[[object], bool]] = {
     "launch_digest": _matches(placement_base._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
     "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
     "origin_url": _matches(_URL), "head": _matches(_COMMIT),
+    "source_task_id": _matches(placement_base._ID), "source_nonce": _matches(placement_base._NONCE),
     "mode": _is_mode, "push_gate": _is_push_gate, "branch": _is_optional_branch,
 }
 SCHEMA: dict[str, frozenset[str]] = {
@@ -338,6 +339,7 @@ SCHEMA: dict[str, frozenset[str]] = {
     "can_run": frozenset({"origin_url", "head", "mode", "push_gate", "branch"}),
     "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
     "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
+    "stage": frozenset({"h", "source_task_id", "source_nonce", "sha256", "length"}),
     "start": frozenset({"h", "n", "launch_digest"}),
     "check": frozenset({"h"}),
     "stop": frozenset({"h", "linger"}),
@@ -390,8 +392,8 @@ def _refusing_function(exc: BaseException) -> str:
 
 class Host:
     """The peer server's state: ``<state_root>/runs/<h>/`` per run, ``tombstones/<h>`` per released run, and one
-    lock that makes prepare, put, start, check, stop, get, release and list one step each. A run directory enters
-    ``runs/`` from ``staging/`` and leaves it for ``trash/``, each by one rename.
+    lock that makes prepare, put, stage, start, check, stop, get, release and list one step each. A run directory
+    enters ``runs/`` from ``staging/`` and leaves it for ``trash/``, each by one rename.
 
     A verb answers only for state that is on disk. What an interrupted call may have left unsynced (a renamed run, a
     published blob, an input record, a partial file, a moved run, any name a verb reports or refuses on) is synced
@@ -482,6 +484,10 @@ class Host:
         An inactive or failed unit has run its ``ExecStopPost`` and has no main process; ``--collect`` removes it
         soon after. A stop answered before that removal therefore reads quiet once its cgroup is gone too.
         """
+        return self._unit_state(unit) not in _ACTIVE_STATES_QUIET
+
+    def _unit_state(self, unit: str) -> str:
+        """The unit's ``ActiveState``; ``inactive`` for a unit that systemd no longer holds."""
         done = self._systemd("systemctl", "show", "--property=LoadState,ActiveState", unit)
         if done.returncode != 0:
             # The user manager can be briefly out of reach (a restart, or a peer still booting): that passes, so
@@ -494,7 +500,7 @@ class Host:
                 props[name] = value
         if set(props) != {"LoadState", "ActiveState"}:
             raise Refusal("systemd_unavailable")
-        return props["LoadState"] != "not-found" and props["ActiveState"] not in _ACTIVE_STATES_QUIET
+        return "inactive" if props["LoadState"] == "not-found" else props["ActiveState"]
 
     def cgroup_present(self, h: str, n: int) -> bool:
         """The cgroup the gate recorded from inside the unit still exists; no record means the gate never ran."""
@@ -689,6 +695,51 @@ class Host:
                 os.replace(part, final)
                 placement_base._fsync_dir(final.parent)
             return {"committed": committed}
+
+    def stage(self, h: str, source_task_id: str, source_nonce: str, sha256: str, data: bytes) -> dict[str, Any]:
+        """Put a finished task's result, read-only, into the ``.inputs`` folder of run ``h`` while its worker runs.
+
+        ``h`` names one task and nonce, so a finished or replaced run never receives it. The inputs the launch digest
+        covers stay as they are: this file goes only where the worker reads its staged inputs."""
+        from lu_machinery.dispatcher import task_inputs
+
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise Refusal("digest")
+        with self.locked():
+            run = self._open_run(h)
+            launches = self.launches(h)
+            if not launches:
+                raise Refusal("target_task_not_running")
+            tasks = self.launch_dir(h, launches[-1]) / "out" / ".task"
+            record = self._live_worker(h, launches[-1])
+            identity = _read_doc(run / "run.json") or {}
+            if (record.get("task_id"), record.get("run_nonce")) != (identity.get("task_id"), identity.get("nonce")):
+                raise Refusal("identity_mismatch")
+            item = task_inputs.VerifiedTaskResult(source_task_id, source_nonce, sha256, data, {})
+            try:
+                rows, created = task_inputs.stage_into_inputs(
+                    record["task_id"], [item], tasks_root=tasks, create_dir=record.get("mode") != "read-only",
+                    extra_existing=task_inputs._bound_input_count(record))
+            except ValueError as exc:
+                raise Refusal(task_inputs.refusal_code(exc)) from None
+            try:
+                self._live_worker(h, launches[-1])
+            except Refusal:  # it ended during the write: take back what this call wrote
+                task_inputs.rollback_staged(record["task_id"], rows, created_dir=created, tasks_root=tasks)
+                raise Refusal("target_task_not_running") from None
+            return {"status": rows[0][2]}
+
+    def _live_worker(self, h: str, n: int) -> dict[str, Any]:
+        """The task record of launch ``n`` while its provider runs. As on main, ``settling_at`` ends that time."""
+        # ``deactivating``: the worker has exited and the unit only runs its ``ExecStopPost``.
+        if self._unit_state(placement_base.unit_name(h, n)) not in ("activating", "active"):
+            raise Refusal("target_task_not_running")
+        record = _read_doc(self.launch_dir(h, n) / "out" / ".task" / "task.json")
+        if record is None:
+            raise Refusal("target_task_not_started")  # the checkout is still being set up
+        if record.get("settling_at"):
+            raise Refusal("target_task_not_running")
+        return record
 
     def _drop_input(self, meta_path: Path, part: Path) -> None:
         placement_base._unlink_durable(part)
@@ -1649,14 +1700,23 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
                                   request["branch"])
         elif verb == "prepare":
             header = host.prepare(request["h"], request["task_id"], request["nonce"], request["spec"])
-        elif verb == "put":
-            if request["length"] > host.settings.chunk_bytes:
+        elif verb in ("put", "stage"):
+            limit = host.settings.chunk_bytes
+            if verb == "stage":  # one whole file, so main's limit for an input applies, not the size of a chunk
+                from lu_machinery.dispatcher import agy_sandbox
+
+                limit = agy_sandbox.MAX_INPUT_BYTES
+            if request["length"] > limit:
                 raise Refusal("chunk_too_large")
             chunk = stdin.read(request["length"] + 1)  # one byte more proves nothing follows the chunk
             if len(chunk) != request["length"]:
                 raise Refusal("request_invalid")
-            header = host.put(request["h"], request["name"], request["sha256"], request["total"], request["offset"],
-                              chunk)
+            if verb == "stage":
+                header = host.stage(request["h"], request["source_task_id"], request["source_nonce"],
+                                    request["sha256"], chunk)
+            else:
+                header = host.put(request["h"], request["name"], request["sha256"], request["total"],
+                                  request["offset"], chunk)
         elif verb == "start":
             header = host.start(request["h"], request["n"], request["launch_digest"])
         elif verb == "check":

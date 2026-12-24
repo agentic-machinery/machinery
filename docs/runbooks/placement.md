@@ -204,6 +204,25 @@ A peer that does not answer keeps the run and its charge, and the next dispatch 
 settlement that reaches the peer copies the files. The task record was then written before the
 copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run nonce>/`.
 
+## A finished result for a running placed task
+
+`dispatch stage-result <task-id> --run-nonce <nonce> --to <live-task-id>` works the same for a task on a peer. Main
+checks the source and sends its bytes over the SSH connection that also fetches artifact files. The peer checks the
+SHA-256 again and writes the file, read-only, only into the running worker of that exact task and run nonce. The worker
+reads it at `$LU_TASKS_DIR/<task-id>.inputs/<source>.<nonce>.result`, the `path` in the receipt. A coordinator turn on
+a peer gets a receipt without `path`: its `relative_path` is the file name in that folder.
+
+Refusals (`task_input_refused: <code>`) that only a placed target gives:
+
+| Code | Meaning |
+| --- | --- |
+| `target_task_not_started` | The peer still sets up the checkout. Repeat the call once the worker runs. |
+| `target_server_unreachable`, `target_server_no_answer` | Main got no answer. Repeat the call: a file that is already there stays unchanged. |
+| `target_server_release_too_old` | The peer's release does not know the request. Install the release of main there. |
+| `private_source_unsupported` | A private result never goes to a peer. |
+
+A target that finished, was cancelled or was replaced is refused with `target_task_not_running`, as on main.
+
 ## Fleet Comms from a peer
 
 The Fleet Comms authority store and the task store live on main. A write worker placed on a

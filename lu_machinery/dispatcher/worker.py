@@ -3236,6 +3236,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 if lingered:
                     _end_lingering(child, spec)
                 assert child.returncode is not None  # communicate or _end_lingering collected the exit status
+                _mark_provider_ended(record, path)
                 status = 0 if lingered else child.returncode
                 if start is None and status == 0:
                     placement.export_artifacts(state_dir / f"{task_id}.artifacts", run_dir)
@@ -3247,6 +3248,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 if child.returncode is None:
                     _end_lingering(child, spec)
     finally:
+        _mark_provider_ended(record, path)
         retain_sources = spec.mode == "read-only" and providers.is_ukrainian_content_task(spec.options)
         if retain_sources and spec.agent == "agy":
             # Retain matching Sources bodies in the provider stream before the peer seals it.
@@ -3264,6 +3266,17 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             _discard_read_only_scratch(record)
         if start is not None:
             _finish_placed_write(record, worktree, start, run_dir)
+
+
+def _mark_provider_ended(record: dict, path: Path) -> None:
+    """Mark the peer's own record as settling: as on main, no input reaches a run whose provider has ended."""
+    if "settling_at" not in record:
+        record["settling_at"] = store.now()
+        try:
+            store.replace(record, path, require_existing=True)
+        except (OSError, ValueError):  # the old record still says running: without one, no input is accepted either
+            with contextlib.suppress(OSError):
+                path.unlink()
 
 
 def _require_placed_sources(spec: TaskSpec) -> None:

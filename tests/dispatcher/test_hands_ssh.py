@@ -34,12 +34,23 @@ from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
 from lu_machinery.common import git_credentials, test_slots
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
-from lu_machinery.dispatcher import environment, hands_ssh, ownership, site_deps, worker, write_boundary
+from lu_machinery.dispatcher import (
+    cli,
+    environment,
+    hands_ssh,
+    ownership,
+    site_deps,
+    store,
+    task_inputs,
+    worker,
+    write_boundary,
+)
 from lu_machinery.dispatcher import hands_serve as hs
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
 from lu_machinery.dispatcher.providers import codex
 from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.review import model_catalog
 from tests.agent_runtime.attempt_boundary_support import BOUND_ACCOUNT_UUID, _mock_selected_account_runtime
 from tests.agent_runtime.test_claude_account_worker import _calls
@@ -47,6 +58,7 @@ from tests.agent_runtime.test_claude_account_worker import accounts as accounts
 from tests.conftest import HOST_BINDING_ENV_VARS
 from tests.dispatcher.conftest import CURRENT_SOL
 from tests.dispatcher.test_placement_faults import World, finish, outputs
+from tests.dispatcher.test_task_inputs import _clean_caller_env, _write_task
 from tests.host_context.conftest import build_host_layout, installed_hook_env
 from tests.wait_helpers import wait_until
 
@@ -2079,3 +2091,174 @@ def test_hello_reports_this_servers_own_models_and_account_labels(
 
     monkeypatch.setattr(model_catalog, "load_model_catalog", unreadable)
     assert peer.host.hello()["models"] is None
+
+
+@pytest.fixture
+def staged_peer(peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Main with a finished task and a running one on ``peer``. ssh itself is the only stand-in: main's client writes
+    the request and reads the reply, and the peer's ``serve`` answers it."""
+    tasks = tmp_path / "tasks"
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    _clean_caller_env(monkeypatch, SESSION_SEAT="cto")
+    _write_task(tasks, "src", run_nonce="a" * 32, result_bytes=b"finished result\n")
+    _write_task(tasks, TASK, run_nonce=NONCE, status="running", mode="workspace-write", result_bytes=None,
+                extra={"server": SERVER, "placement": {"server": SERVER}})
+    hands = SshHands(SERVER, address=LOOPBACK, host_key_alias="peer-alias", identity_file="/k", known_hosts_file="/h",
+                     bind_address=LOOPBACK, private_network_subnet_cidr="127.0.0.0/8")
+    monkeypatch.setattr(pl.PlacementConfiguration, "load", lambda *_: SimpleNamespace(hands=lambda _server: hands))
+
+    def ssh(argv: list[str], stdin: bytes, _timeout: float, _limit: int) -> tuple[int, bytes, bool]:
+        # The network call must not hold the target's lock: settlement waits for it.
+        with store.task_state_lock(tasks / f"{TASK}.json"):
+            out = io.BytesIO()
+        return hs.serve(peer.host, argv[-1], io.BytesIO(stdin), out), out.getvalue(), True
+
+    monkeypatch.setattr(hands_ssh, "_run", ssh)
+
+    def worker_started(mode: str = "workspace-write", **fields: object) -> Path:
+        state = peer.host.launch_dir(H, 1) / "out" / ".task"
+        state.mkdir(mode=0o700)
+        (state / "task.json").write_text(json.dumps({"task_id": TASK, "run_nonce": NONCE, "mode": mode, **fields}))
+        return state / f"{TASK}.inputs"
+
+    return SimpleNamespace(tasks=tasks, worker_started=worker_started,
+                           stage=lambda: cli.main(["stage-result", "src", "--run-nonce", "a" * 32, "--to", TASK]))
+
+
+def test_a_finished_result_reaches_a_worker_on_the_peer(peer, staged_peer, capsys):
+    """Defect class (#3162): a result cannot be handed to a worker on the second server, or its file, digest or the
+    target's record differ from a hand-over on main, or it changes the inputs the launch digest covers, or a small
+    upload chunk limits its size."""
+    assert peer.launch(1, inputs={"spec": b"{}"})["ok"]
+    peer.host.settings = dataclasses.replace(peer.host.settings, chunk_bytes=1)
+    assert staged_peer.stage() == 2  # the peer still sets up the checkout
+    assert "task_input_refused: target_task_not_started" in capsys.readouterr().err
+    inputs = staged_peer.worker_started()
+
+    assert staged_peer.stage() == 0
+    receipt = json.loads(capsys.readouterr().out)
+    name = f"src.{'a' * 32}.result"
+    digest = hashlib.sha256(b"finished result\n").hexdigest()
+    assert (receipt["status"], receipt["sha256"], receipt["target_run_nonce"]) == ("staged", digest, NONCE)
+    assert receipt["path"] == f"$LU_TASKS_DIR/{TASK}.inputs/{name}"
+    assert (inputs / name).read_bytes() == b"finished result\n"
+    assert stat.S_IMODE((inputs / name).stat().st_mode) == 0o400
+    assert staged_peer.stage() == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "unchanged"
+    [row] = json.loads((staged_peer.tasks / f"{TASK}.json").read_text())["task_inputs"]
+    assert (row["relative_path"], row["sha256"]) == (name, digest)
+    assert set(peer.host._input_metas(H)) == {"spec"}
+
+
+def test_a_repeat_completes_an_interrupted_hand_over_and_keeps_other_links(peer, staged_peer, monkeypatch, capsys):
+    """Defect class (#3472 F2): the peer's writer stops between link and unlink, and every repeat then refuses the
+    file, or a repeat removes a second name that the writer did not create."""
+    assert peer.launch(1, inputs={})["ok"]
+    inputs = staged_peer.worker_started()
+    ssh, unlink = hands_ssh._run, os.unlink
+
+    class Stopped(BaseException):
+        pass
+
+    def stop_at_unlink(path: Any, **kwargs: Any) -> None:
+        if str(path).startswith(".stage."):
+            raise Stopped
+        unlink(path, **kwargs)
+
+    def stopped(*args: Any) -> tuple[None, bytes, bool]:
+        with monkeypatch.context() as peer_process:
+            peer_process.setattr(os, "unlink", stop_at_unlink)
+            with pytest.raises(Stopped):
+                ssh(*args)
+        return None, b"", True
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(hands_ssh, "_run", stopped)
+        assert staged_peer.stage() == 2
+    assert "task_input_refused: target_server_no_answer" in capsys.readouterr().err
+    [staged] = inputs.glob("*.result")
+    assert staged.stat().st_nlink == 2
+    assert staged_peer.stage() == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "unchanged"
+    assert list(inputs.iterdir()) == [staged]
+
+    other = inputs / ".stage.mine.tmp"
+    other.hardlink_to(staged)
+    assert staged_peer.stage() == 2
+    assert "task_input_refused: destination_conflict" in capsys.readouterr().err
+    assert other.exists()
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("finished", "target_task_not_running"), ("exiting", "target_task_not_running"),
+    ("provider_ended", "target_task_not_running"), ("exits_meanwhile", "target_task_not_running"),
+    ("end_mark_fails_meanwhile", "target_task_not_running"),
+    ("fenced", "target_task_not_running"),
+    ("replaced", "target_task_not_running"), ("settled_meanwhile", "target_task_not_running"),
+    ("unmounted", "target_inputs_not_mounted"), ("full", "more_than_8_inputs"),
+    ("tampered", "digest"), ("private", "private_source_unsupported"),
+    ("old_release", "target_server_release_too_old"), ("unreachable", "target_server_unreachable"),
+    ("no_answer", "target_server_no_answer"),
+])
+def test_a_result_the_peer_may_not_take_is_refused(peer, staged_peer, monkeypatch, capsys, case, code):
+    """Defect class (#3162): a finished, exiting or replaced run on the peer, changed bytes, a private source or a peer
+    without the request is accepted, or main records an input that the worker never got, or main waits for a silent peer
+    as long as the relay waits for main, so that a coordinator never reads the refusal."""
+    assert peer.launch(1, inputs={})["ok"]
+    bound = json.dumps([{"mount": f"/in/{index}"} for index in range(8)])
+    inputs = staged_peer.worker_started(**{"unmounted": {"mode": "read-only"},
+                                           "provider_ended": {"settling_at": "2026-12-24T00:00:00Z"},
+                                           "full": {"options": {"inputs": bound}}}.get(case, {}))
+    record = staged_peer.tasks / f"{TASK}.json"
+    ssh = hands_ssh._run
+
+    def exiting() -> None:  # systemd's state while ExecStopPost writes the seal
+        unit = peer.systemd / "units" / f"{pl.unit_name(H, 1)}.json"
+        unit.write_text(json.dumps({**json.loads(unit.read_text()), "active": "deactivating"}))
+
+    def end_mark_fails() -> None:  # the provider has ended, the unit still saves its outputs
+        path = peer.host.launch_dir(H, 1) / "out" / ".task" / "task.json"
+        with monkeypatch.context() as disk:
+            disk.setattr(os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError(errno.EIO, "injected fsync failure")))
+            worker._mark_provider_ended(json.loads(path.read_text()), path)
+
+    if case == "finished":
+        peer.main_exits(1, 0)
+    elif case == "exiting":
+        exiting()
+    elif case.endswith("_meanwhile") and case != "settled_meanwhile":
+        write = task_inputs.stage_into_inputs
+
+        def write_then_exit(*args: Any, **kwargs: Any) -> Any:
+            result = write(*args, **kwargs)
+            (exiting if case == "exits_meanwhile" else end_mark_fails)()
+            return result
+        monkeypatch.setattr(task_inputs, "stage_into_inputs", write_then_exit)
+    elif case == "fenced":
+        pl._write_json(peer.host.run_dir(H) / "fence", {"fenced": True}, root=peer.host.root)
+    elif case == "replaced":  # main's record names a later run, which this server does not have
+        record.write_text(json.dumps({**json.loads(record.read_text()), "run_nonce": "f" * 32}))
+    elif case == "settled_meanwhile":
+        def settle(*args: Any) -> Any:
+            reply = ssh(*args)
+            record.write_text(json.dumps({**json.loads(record.read_text()), "status": "done"}))
+            return reply
+        monkeypatch.setattr(hands_ssh, "_run", settle)
+    elif case == "tampered":
+        monkeypatch.setattr(hands_ssh, "_run", lambda argv, data, *rest: ssh(argv, b"F" + data[1:], *rest))
+    elif case == "private":
+        source = staged_peer.tasks / "src.json"
+        source.write_text(json.dumps({**json.loads(source.read_text()), "data_class": "private-docs"}))
+    elif case == "old_release":
+        monkeypatch.delitem(hs.SCHEMA, "stage")
+    elif case == "unreachable":
+        monkeypatch.setattr(hands_ssh, "_run", lambda *_: (255, b"", False))
+    elif case == "no_answer":
+        def silent(_argv: list[str], _stdin: bytes, seconds: float, _limit: int) -> tuple[None, bytes, bool]:
+            assert seconds < peer_relay.SSH_TIMEOUT_S
+            return None, b"", True
+        monkeypatch.setattr(hands_ssh, "_run", silent)
+    assert staged_peer.stage() == 2
+    assert f"task_input_refused: {code}" in capsys.readouterr().err
+    assert "task_inputs" not in json.loads(record.read_text())
+    assert case == "settled_meanwhile" or not inputs.exists() or not list(inputs.iterdir())

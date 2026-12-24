@@ -2,7 +2,8 @@
 
 Every provider the dispatcher starts already reads its staged inputs from ``<tasks_dir>/<task-id>.inputs/``
 (bind-mounted read-only in read-only sandboxes, packed for placed peers, and read directly by host write
-workers and orchestrator turns). This module reuses that single mechanism and enforces fail-closed checks
+workers and orchestrator turns). A running task on another server gets the file through that server's ``stage``
+request (``hands_serve``), which writes it with this module's own code. This module reuses that single mechanism and enforces fail-closed checks
 for:
 
 * source integrity (AC-01): exact v2 record, exact ``run_nonce``, terminal ``done`` with a valid finish
@@ -51,6 +52,7 @@ PRIVATE_INPUT_FORBIDDEN_AGENTS = frozenset({"muse", "opencode"})
 # Bound run nonces to safe single-component ASCII tokens so staged filenames stay deterministic and portable.
 _RUN_NONCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_STAGE_TEMP_RE = re.compile(r"\.stage\.[0-9a-f]{32}\.tmp")  # uuid4().hex, see _write_staged_file
 
 # Any presence of these variables (even empty) marks a dispatched worker, never the CTO seat.
 _WORKER_MARKERS = (*cto_safe_mode._WORKER_MARKERS, "LU_PLACED_LAUNCH", "LU_AGY_REVIEW_BROKER")
@@ -121,6 +123,12 @@ def _refuse(code: str, detail: str | None = None) -> ValueError:
     if detail:
         return ValueError(f"{REFUSAL_PREFIX}: {code}: {detail}")
     return ValueError(f"{REFUSAL_PREFIX}: {code}")
+
+
+def refusal_code(exc: ValueError) -> str:
+    """The refusal's code as one lowercase word, for a reply that carries no free text."""
+    text = str(exc).removeprefix(f"{REFUSAL_PREFIX}: ").partition(":")[0]
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:64]
 
 
 def validate_task_id(task_id: str, *, label: str = "task") -> str:
@@ -478,6 +486,15 @@ def verify_sources(
     ]
 
 
+def _drop_interrupted_link(inputs_fd: int, published: os.stat_result) -> None:
+    """Remove the temporary name that ``_write_staged_file``, stopped between link and unlink, left on its file."""
+    with os.scandir(inputs_fd) as entries:
+        names = [entry.name for entry in entries if _STAGE_TEMP_RE.fullmatch(entry.name)]
+    for name in names:
+        if os.path.samestat(os.stat(name, dir_fd=inputs_fd, follow_symlinks=False), published):
+            os.unlink(name, dir_fd=inputs_fd)
+
+
 def _check_existing_staged(inputs_fd: int, filename: str, expected_data: bytes) -> bool:
     """Return True if ``filename`` already holds ``expected_data`` safely; False if absent; raise on conflict."""
     try:
@@ -492,7 +509,7 @@ def _check_existing_staged(inputs_fd: int, filename: str, expected_data: bytes) 
         info = os.fstat(fd)
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
+            or info.st_nlink not in (1, 2)
             or info.st_uid != os.geteuid()
             or (info.st_mode & 0o777) != 0o400
             or info.st_size != len(expected_data)
@@ -507,7 +524,11 @@ def _check_existing_staged(inputs_fd: int, filename: str, expected_data: bytes) 
             chunks.append(chunk)
             remaining -= len(chunk)
         existing = b"".join(chunks)
-        if os.fstat(fd).st_nlink != 1 or existing != expected_data:
+        if existing != expected_data:
+            raise _refuse("destination_conflict")
+        if info.st_nlink == 2:
+            _drop_interrupted_link(inputs_fd, info)
+        if os.fstat(fd).st_nlink != 1:
             raise _refuse("destination_conflict")
         return True
     finally:
@@ -619,8 +640,7 @@ def stage_into_inputs(
                     else:
                         status = _write_staged_file(inputs_fd, item.filename, item.data)
                     staged_rows.append((item, inputs_dir_path / item.filename, status))
-                if any(status == "staged" for _, _, status in staged_rows):
-                    os.fsync(inputs_fd)
+                os.fsync(inputs_fd)  # also for an unchanged file: the call that wrote it may have stopped before this
             except BaseException:
                 for item, _path, status in staged_rows:
                     if status == "staged":
@@ -668,6 +688,82 @@ def rollback_staged(
             os.close(root_fd)
 
 
+def _live_target(root: Path, target_task_id: str) -> tuple[dict[str, Any], str]:
+    """The running target's record and run nonce; the caller holds the target's ``task_state_lock``."""
+    try:
+        record = store.read(target_task_id, tasks_root=root)
+    except ValueError as exc:
+        if str(exc) == "task not found":
+            raise _refuse("target_task_not_found") from exc
+        raise _refuse("target_record_unreadable") from exc
+    except OSError as exc:
+        raise _refuse("target_record_unreadable") from exc
+    if (
+        not isinstance(record, dict)
+        or record.get("schema_version") != 2
+        or record.get("task_id") != target_task_id
+    ):
+        raise _refuse("target_record_invalid")
+    run_nonce = record.get("run_nonce")
+    if (
+        record.get("status") != "running"
+        or record.get("settling_at")
+        or not isinstance(run_nonce, str)
+        or not run_nonce
+    ):
+        raise _refuse("target_task_not_running")
+    return record, run_nonce
+
+
+def _record_provenance(
+    record: dict[str, Any], path: Path, verified: VerifiedTaskResult, *, tasks_root: Path | None
+) -> None:
+    """Name the staged source in the target's record; the caller holds the target's ``task_state_lock``."""
+    changed = False
+    if source_is_private(verified.record) and record.get("data_class") is None:
+        record["data_class"] = PRIVATE_INPUT_DATA_CLASS
+        changed = True
+    existing_rows = record.get("task_inputs")
+    rows: list[dict[str, Any]] = list(existing_rows) if isinstance(existing_rows, list) else []
+    if not any(
+        isinstance(row, Mapping)
+        and row.get("source_task_id") == verified.source_task_id
+        and row.get("source_run_nonce") == verified.source_run_nonce
+        for row in rows
+    ):
+        rows.append(verified.metadata(record["task_id"], tasks_root=tasks_root))
+        record["task_inputs"] = rows
+        changed = True
+    if changed:
+        store.replace(record, path=path, require_existing=True)
+
+
+def _stage_on_peer(
+    record: Mapping[str, Any], run_nonce: str, verified: VerifiedTaskResult
+) -> Literal["staged", "unchanged"]:
+    """Send the verified bytes to the server that runs the target. That server checks the run and the digest again."""
+    decision = record.get("placement")
+    server = decision.get("server") if isinstance(decision, Mapping) else None
+    if not isinstance(server, str) or server == placement.MAIN or record.get("server") != server:
+        raise _refuse("target_record_invalid")
+    if source_is_private(verified.record):
+        raise _refuse("private_source_unsupported", "a task on another server cannot receive private task results")
+    hands = placement.PlacementConfiguration.load(record.get("placement_settings_file")).hands(server)
+    try:
+        return hands.stage(placement.run_hash(record["task_id"], run_nonce), verified.source_task_id,
+                           verified.source_run_nonce, verified.sha256, verified.data)
+    except placement.HandsRefused as exc:
+        code = {
+            "released": "target_task_not_running", "fenced": "target_task_not_running",
+            "verb_unknown": "target_server_release_too_old",
+        }.get(exc.code, exc.code)
+        raise _refuse(code) from None
+    except placement.HandsUnreachable:
+        raise _refuse("target_server_unreachable", "repeat the call") from None
+    except placement.HandsReplyLost:
+        raise _refuse("target_server_no_answer", "the file may be there; repeat the call") from None
+
+
 def stage_result(
     source_task_id: str,
     source_run_nonce: str,
@@ -677,7 +773,7 @@ def stage_result(
     initiator: str | None = None,
     tasks_root: Path | None = None,
 ) -> StageReceipt:
-    """Stage one finished task's sealed result into a running local task's ``.inputs`` folder."""
+    """Stage one finished task's sealed result into a running task's ``.inputs`` folder, on the server that runs it."""
     validate_task_id(source_task_id, label="source")
     validate_run_nonce(source_run_nonce, label="source")
     validate_task_id(target_task_id, label="target")
@@ -695,7 +791,7 @@ def stage_result(
         tasks_root=root,
     )
 
-    # Step 2 (under target task_state_lock only): verify live local target and stage atomically.
+    # Step 2 (under target task_state_lock only): verify the live target and, when it runs here, stage atomically.
     try:
         if store._locate_record(root, target_task_id) is None:
             raise _refuse("target_task_not_found")
@@ -707,30 +803,7 @@ def stage_result(
         raise _refuse("target_record_unreadable") from exc
     target_path = root / f"{target_task_id}.json"
     with store.task_state_lock(target_path):
-        try:
-            target_record = store.read(target_task_id, tasks_root=root)
-        except ValueError as exc:
-            if str(exc) == "task not found":
-                raise _refuse("target_task_not_found") from exc
-            raise _refuse("target_record_unreadable") from exc
-        except OSError as exc:
-            raise _refuse("target_record_unreadable") from exc
-        if (
-            not isinstance(target_record, dict)
-            or target_record.get("schema_version") != 2
-            or target_record.get("task_id") != target_task_id
-        ):
-            raise _refuse("target_record_invalid")
-        target_nonce = target_record.get("run_nonce")
-        if (
-            target_record.get("status") != "running"
-            or target_record.get("settling_at")
-            or not isinstance(target_nonce, str)
-            or not target_nonce
-        ):
-            raise _refuse("target_task_not_running")
-        if not placement.is_local_task(target_record):
-            raise _refuse("target_task_placed_remote")
+        target_record, target_nonce = _live_target(root, target_task_id)
         check_target_provider_eligible(
             agent=target_record.get("agent"),
             provider=target_record.get("provider"),
@@ -738,42 +811,30 @@ def stage_result(
         )
         check_target_authorization(caller, target_task_id, target_record)
         check_target_visibility(target_record.get("agent"), (verified,))
+        local = placement.is_local_task(target_record)
+        if local:
+            staged_rows, _ = stage_into_inputs(
+                target_task_id,
+                [verified],
+                tasks_root=root,
+                create_dir=target_record.get("mode") != "read-only",
+                repo_root=_resolve_repo_root(target_record) or _resolve_repo_root(verified.record),
+                extra_existing=_bound_input_count(target_record),
+                before_write=lambda: _record_provenance(target_record, target_path, verified, tasks_root=root),
+            )
+            _, path, status = staged_rows[0]
+            staged_path = str(path)
 
-        extra_existing = _bound_input_count(target_record)
-        is_private = source_is_private(verified.record)
-
-        def _persist_target_provenance() -> None:
-            changed = False
-            if is_private and target_record.get("data_class") is None:
-                target_record["data_class"] = PRIVATE_INPUT_DATA_CLASS
-                changed = True
-            existing_rows = target_record.get("task_inputs")
-            rows: list[dict[str, Any]] = list(existing_rows) if isinstance(existing_rows, list) else []
-            meta = verified.metadata(target_task_id, tasks_root=root)
-            if not any(
-                isinstance(row, Mapping)
-                and row.get("source_task_id") == verified.source_task_id
-                and row.get("source_run_nonce") == verified.source_run_nonce
-                for row in rows
-            ):
-                rows.append(meta)
-                target_record["task_inputs"] = rows
-                changed = True
-            if changed:
-                store.replace(target_record, path=target_path, require_existing=True)
-
-        repo_root = _resolve_repo_root(target_record) or _resolve_repo_root(verified.record)
-        create_dir = target_record.get("mode") != "read-only"
-        staged_rows, _ = stage_into_inputs(
-            target_task_id,
-            [verified],
-            tasks_root=root,
-            create_dir=create_dir,
-            repo_root=repo_root,
-            extra_existing=extra_existing,
-            before_write=_persist_target_provenance,
-        )
-        _, staged_path, status = staged_rows[0]
+    # Step 3, for a target on another server: no lock is held during the network call, so the run is checked again
+    # before its record names the input. The file is addressed by run nonce and never reaches a later run.
+    if not local:
+        status = _stage_on_peer(target_record, target_nonce, verified)
+        with store.task_state_lock(target_path):
+            current, current_nonce = _live_target(root, target_task_id)
+            if current_nonce != target_nonce:
+                raise _refuse("target_task_not_running")
+            _record_provenance(current, target_path, verified, tasks_root=None)
+        staged_path = f"$LU_TASKS_DIR/{target_task_id}.inputs/{verified.filename}"  # as the worker there resolves it
 
     return StageReceipt(
         schema=SCHEMA,
@@ -783,7 +844,7 @@ def stage_result(
         target_task_id=target_task_id,
         target_run_nonce=target_nonce,
         relative_path=verified.filename,
-        path=str(staged_path),
+        path=staged_path,
         bytes=len(verified.data),
         sha256=verified.sha256,
     )

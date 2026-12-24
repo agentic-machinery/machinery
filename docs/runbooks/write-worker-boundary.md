@@ -62,7 +62,8 @@ Test path: tests/test_reader.py
   Both verify `done` status, exact run nonce, `result_sha256`, caller authority (CTO seat or the
   source task's running starter) and the input size, link and credential-path limits, then stage
   a read-only (`0400`) copy at `<target>.inputs/<source>.<nonce>.result`. Repeating the same call
-  leaves the file unchanged and succeeds.
+  leaves the file unchanged and succeeds. A running task on a second server gets the file the same way
+  ([refusals](placement.md#a-finished-result-for-a-running-placed-task)).
   In an Inputs section, prefix API paths with the uppercase HTTP method, such as
   `GET /api/orient`, to distinguish them from host files. Isolated attempts use their
   own input contract.
