@@ -220,6 +220,11 @@ The daily improvement loop's data pack (#1880, #1938):
 `--prom-out <file>` for Prometheus gauges, `--until <ISO time>` within the last 7 days). The Monitor route is
 `GET /api/telemetry/v1/process-report`.
 
+- **Decisions due** (text output with `--scope all` for all servers) comes first. It lists each active warning and each
+  failure group of the last 24 hours that has no row in the table of card #2897, or whose date has passed. A row
+  starts with the key in backticks (`` `AlertName` `` or `` `run:cause` ``) and ends with the owner and an ISO date.
+  Decide each line the same day: repair it, change a wrong limit, or name why it stays. `UNKNOWN` names a source
+  that could not be read. The daily timer sends this report to `claude-cto`.
 - **Weeks.** This week is the 7 days ending at `until` (default now); last week is the 7 days before. Each metric
   shows both weeks, the change, and per week its `denominator`, `known` items and `unknown_share`. `null` is
   unknown, never zero, and an unknown item never counts as a success.

@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from lu_machinery.ops import health_round
 from lu_machinery.telemetry import emit as emit_mod
 from lu_machinery.telemetry import process_report, query
 from tests.telemetry import heldout_fixtures as fixtures
@@ -269,8 +270,10 @@ def test_prometheus_output_omits_unknown_values_and_the_cli_answers(
     monkeypatch.setattr(process_report, "_first_pass", lambda _root, _inputs, until: _stable_first_pass(until))
     monkeypatch.setattr(query, "open_read", lambda root, caller, **kwargs: query._Read(
         root, caller, repos=REPOS, limits=None, today=NOW, **kwargs))
+    monkeypatch.setattr(health_round, "section", lambda: "Decisions due: 1.")
     assert process_report.main(["--scope", "all", "--batch-state", str(batch_state), "--prom-out", str(out)]) == 0
-    assert "Top bottleneck: Lead time" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert printed.startswith("Decisions due: 1.\n\n") and "Top bottleneck: Lead time" in printed
     assert out.read_text(encoding="utf-8").startswith("# HELP lu_process_metric_value")
     assert process_report.main(["--scope", "all", "--batch-state", str(batch_state), "--host-id", "unknown", "--json"]) == 0
     filtered = json.loads(capsys.readouterr().out)
