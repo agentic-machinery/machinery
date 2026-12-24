@@ -174,8 +174,10 @@ CTO in the Sunday round: measure, take away the largest wait, measure again.
 .venv/bin/python -m lu_machinery.telemetry.landing_time --repo learn-ukrainian/learn-ukrainian.github.io
 ```
 
-Each command reads the last 200 merged changes in under a minute and counts every minute once, for the first wait that
-fits: merge queue, repair, review, tests, waiting for someone to act. Look at the column `middle 40%` for the typical
+Each command reads the last 200 merged changes in one to two minutes and counts every minute once, for the first wait
+that fits: merge queue, repair, review, tests, waiting for someone to act. Run them one after the other, never at the
+same time: one run costs about 275 of the 5,000 GraphQL points an hour that the whole fleet shares, and parallel runs
+reach GitHub's short-term limit, which then also holds the start of reviews. Look at the column `middle 40%` for the typical
 change; a few changes that lay for days dominate the column `all`. The command stops with an error when GitHub does not
 return every change.
 

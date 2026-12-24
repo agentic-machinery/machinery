@@ -12,9 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from itertools import pairwise
 from statistics import median
@@ -22,20 +20,19 @@ from typing import Any
 
 from lu_machinery.api.model_stats_rows import REPOSITORY_SLUG
 from lu_machinery.common.github_client import GitHubClient
+from lu_machinery.review.record_cf_verdict import publication_of
 
 WAITS = ("queue", "review", "tests", "repair", "waiting")
 DEFAULT_COUNT = 200
-_BATCH = 4  # not-a-parameter: pull requests per detail query; GitHub times out on larger ones
-_THREADS = 4
-_REVIEW_CONTEXT = "fleet/cross-family-review"
-_VERDICT = re.compile(r"\A### Cross-family review\b.*?\bhead:\s*([0-9a-f]{40}).*?\bVERDICT:\s*(\w+)", re.DOTALL)
+_BATCH = 10  # not-a-parameter: pull requests per detail query; GitHub times out on larger ones
+_COMMITS, _MANY_COMMITS = 8, 25  # not-a-parameter: one change in ten has more than eight; each one read costs
 _LIST = """{search(query:%s,type:ISSUE,first:100,after:%s){pageInfo{endCursor hasNextPage}
 nodes{...on PullRequest{number mergedAt}}}}"""
 _DETAIL = """number createdAt mergedAt
 timelineItems(first:100,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename
 ...on AddedToMergeQueueEvent{createdAt} ...on RemovedFromMergeQueueEvent{createdAt reason}}}
-comments(first:100){nodes{createdAt body}}
-commits(last:25){nodes{commit{oid status{contexts{context state createdAt}} checkSuites(first:12){nodes{createdAt
+comments(first:100){nodes{created_at:createdAt body}}
+commits(last:COMMITS){totalCount nodes{commit{oid checkSuites(first:12){nodes{createdAt
 workflowRun{event} checkRuns(first:1,filterBy:{checkName:"CI Gate"}){nodes{conclusion completedAt}}}}}}}"""
 
 
@@ -47,12 +44,13 @@ def _time(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
-def _heads(row: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _heads(repo: str, row: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Each pushed head GitHub checked, oldest first: push, end and result of ``CI Gate``, verdicts in order."""
     said: dict[str, list[tuple[datetime, bool]]] = {}
     for comment in row["comments"]["nodes"]:
-        if found := _VERDICT.search(comment["body"]):
-            said.setdefault(found[1], []).append((_time(comment["createdAt"]), found[2].upper().startswith("APPROV")))
+        entry, _ = publication_of(repo, row["number"], comment)
+        if entry is not None:
+            said.setdefault(entry["head"], []).append((_time(comment["created_at"]), entry["verdict"] == "APPROVED"))
     heads = []
     for node in row["commits"]["nodes"]:
         commit = node["commit"]
@@ -61,22 +59,19 @@ def _heads(row: Mapping[str, Any]) -> list[dict[str, Any]]:
         if not suites:
             continue
         gate = suites[-1]["checkRuns"]["nodes"][0]
-        recorded = [(_time(item["createdAt"]), item["state"] == "SUCCESS")
-                    for item in (commit["status"] or {"contexts": []})["contexts"]
-                    if item["context"] == _REVIEW_CONTEXT and item["state"] != "PENDING"]
         heads.append({
             "push": min(_time(suite["createdAt"]) for suite in suites),
             "tested": _time(gate["completedAt"]) if gate["completedAt"] else None,
             "green": gate["conclusion"] == "SUCCESS",
-            "verdicts": sorted(said.get(commit["oid"]) or recorded),
+            "verdicts": sorted(said.get(commit["oid"], [])),
         })
     return sorted(heads, key=lambda head: head["push"])
 
 
-def split(row: Mapping[str, Any]) -> dict[str, float]:
+def split(repo: str, row: Mapping[str, Any]) -> dict[str, float]:
     """Minutes per wait for one merged pull request; they add up to opened to merged."""
     opened, merged = _time(row["createdAt"]), _time(row["mergedAt"])
-    heads = _heads(row)
+    heads = _heads(repo, row)
     queued: list[tuple[datetime, datetime]] = []
     ejected: list[datetime] = []
     entered = None
@@ -122,9 +117,9 @@ def _p90(values: Sequence[float]) -> float:
     return sorted(values)[math.ceil(0.9 * len(values)) - 1]
 
 
-def report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def report(repo: str, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Median and p90, and per wait its share of all minutes and of the middle 40% of changes, with its median."""
-    waits = sorted((split(row) for row in rows), key=lambda minutes: sum(minutes.values()))
+    waits = sorted((split(repo, row) for row in rows), key=lambda minutes: sum(minutes.values()))
     totals = [sum(minutes.values()) for minutes in waits]
     middle = waits[len(waits) * 3 // 10: len(waits) * 7 // 10] or waits
 
@@ -144,6 +139,8 @@ def report(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 def _query(text: str) -> Mapping[str, Any] | None:
     result = GitHubClient().request("POST", "graphql", payload={"query": text, "variables": {}}, fresh=True)
+    if result.error == "github_rate_limited":
+        raise ReadFailed("GitHub's limit is reached; run it again later")
     if result.error or result.stale or not isinstance(result.value, dict) or result.value.get("errors"):
         return None
     data: Mapping[str, Any] | None = result.value.get("data")
@@ -166,8 +163,9 @@ def read(repo: str, count: int) -> list[Mapping[str, Any]]:
     numbers = sorted(listed, key=lambda number: (listed[number], number), reverse=True)[:count]
     owner, name = repo.split("/")
 
-    def details(part: Sequence[int]) -> list[Mapping[str, Any]]:
-        fields = " ".join(f"p{number}:pullRequest(number:{number}){{{_DETAIL}}}" for number in part)
+    def details(part: Sequence[int], commits: int = _COMMITS) -> list[Mapping[str, Any]]:
+        wanted = _DETAIL.replace("COMMITS", str(commits))
+        fields = " ".join(f"p{number}:pullRequest(number:{number}){{{wanted}}}" for number in part)
         data = _query(f'{{repository(owner:"{owner}",name:"{name}"){{{fields}}}}}')
         if data is not None:
             return [data["repository"][f"p{number}"] for number in part]
@@ -175,9 +173,12 @@ def read(repo: str, count: int) -> list[Mapping[str, Any]]:
             raise ReadFailed(f"pull request {part[0]} could not be read")
         return [row for number in part for row in details([number])]
 
-    with ThreadPoolExecutor(_THREADS) as pool:
-        parts = pool.map(details, [numbers[at: at + _BATCH] for at in range(0, len(numbers), _BATCH)])
-        return [row for part in parts for row in part]
+    # One query at a time: parallel ones reach GitHub's short-term limit, which then holds every caller of this host.
+    rows = [row for at in range(0, len(numbers), _BATCH) for row in details(numbers[at: at + _BATCH])]
+    rows = [row if row["commits"]["totalCount"] <= _COMMITS else details([row["number"]], _MANY_COMMITS)[0] for row in rows]
+    if not any(_heads(repo, row) for row in rows):
+        raise ReadFailed("no pull request with a CI Gate run found")
+    return rows
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -196,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(1, f"landing_time: {exc}\n")
     if not rows:
         parser.exit(1, "landing_time: no merged pull request found\n")
-    result = report(rows)
+    result = report(args.repo, rows)
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
