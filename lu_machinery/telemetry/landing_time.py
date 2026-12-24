@@ -25,15 +25,18 @@ from lu_machinery.review.record_cf_verdict import publication_of
 WAITS = ("queue", "review", "tests", "repair", "waiting")
 DEFAULT_COUNT = 200
 _BATCH = 10  # not-a-parameter: pull requests per detail query; GitHub times out on larger ones
-_COMMITS, _MANY_COMMITS = 8, 25  # not-a-parameter: one change in ten has more than eight; each one read costs
-_LIST = """{search(query:%s,type:ISSUE,first:100,after:%s){pageInfo{endCursor hasNextPage}
-nodes{...on PullRequest{number mergedAt}}}}"""
+_PAGES = 10  # not-a-parameter: GitHub returns at most 1,000 search results, 100 a page
+_LIST = """{search(query:%s,type:ISSUE,first:100,after:%s){issueCount pageInfo{endCursor hasNextPage}
+nodes{...on PullRequest{number mergedAt updatedAt}}}}"""
+# One change in ten has more than eight commits, and every commit read costs: older ones are read only where they exist.
+_COMMITS = """{pageInfo{hasPreviousPage startCursor} nodes{commit{oid checkSuites(first:20){pageInfo{hasNextPage}
+nodes{createdAt workflowRun{event} checkRuns(first:1,filterBy:{checkName:"CI Gate"}){nodes{conclusion completedAt}}}}}}}"""
 _DETAIL = """number createdAt mergedAt
-timelineItems(first:100,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename
+timelineItems(first:100,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){pageInfo{hasNextPage}
+nodes{__typename
 ...on AddedToMergeQueueEvent{createdAt} ...on RemovedFromMergeQueueEvent{createdAt reason}}}
-comments(first:100){nodes{created_at:createdAt body}}
-commits(last:COMMITS){totalCount nodes{commit{oid checkSuites(first:12){nodes{createdAt
-workflowRun{event} checkRuns(first:1,filterBy:{checkName:"CI Gate"}){nodes{conclusion completedAt}}}}}}}"""
+comments(first:100){pageInfo{hasNextPage} nodes{created_at:createdAt body}}
+commits(last:8)""" + _COMMITS
 
 
 class ReadFailed(RuntimeError):
@@ -57,6 +60,8 @@ def _heads(repo: str, row: Mapping[str, Any]) -> list[dict[str, Any]]:
         suites = [suite for suite in commit["checkSuites"]["nodes"]
                   if (suite["workflowRun"] or {}).get("event") == "pull_request" and suite["checkRuns"]["nodes"]]
         if not suites:
+            if commit["checkSuites"]["pageInfo"]["hasNextPage"]:
+                raise ReadFailed(f"the checks of pull request {row['number']} do not fit in one answer")
             continue
         gate = suites[-1]["checkRuns"]["nodes"][0]
         heads.append({
@@ -99,7 +104,8 @@ def split(repo: str, row: Mapping[str, Any]) -> dict[str, float]:
         if head is None:
             return "waiting"
         said = [approved for at, approved in head["verdicts"] if at <= start]
-        if any(head["push"] <= at <= start for at in ejected) or (said and not said[-1]):
+        red = not head["green"] and head["tested"] and head["tested"] <= start
+        if any(head["push"] <= at <= start for at in ejected) or (said and not said[-1]) or red:
             return "repair"
         if head["verdicts"] and not said:
             return "review"
@@ -147,35 +153,60 @@ def _query(text: str) -> Mapping[str, Any] | None:
     return data
 
 
-def read(repo: str, count: int) -> list[Mapping[str, Any]]:
-    """The last *count* merged pull requests of *repo*, newest merge first."""
+def _newest(repo: str, count: int) -> list[int]:
+    """The numbers of the last *count* merged pull requests, newest merge first."""
     listed: dict[int, str] = {}
     after = "null"
-    # A merge updates its pull request, so anything not yet listed was merged before the oldest listed update.
-    for _ in range(math.ceil(count / 100) + 2):
+    for _ in range(_PAGES):
         data = _query(_LIST % (json.dumps(f"repo:{repo} is:pr is:merged sort:updated-desc"), after))
         if data is None:
             raise ReadFailed("the list of merged pull requests could not be read")
-        listed |= {node["number"]: node["mergedAt"] for node in data["search"]["nodes"]}
-        if not data["search"]["pageInfo"]["hasNextPage"]:
+        found = data["search"]
+        listed |= {node["number"]: node["mergedAt"] for node in found["nodes"]}
+        newest = sorted(listed, key=lambda number: (listed[number], number), reverse=True)[:count]
+        # A merge updates its pull request, so whatever is not listed yet merged before the oldest update listed.
+        if len(listed) >= found["issueCount"] or (
+            len(newest) == count and found["nodes"] and found["nodes"][-1]["updatedAt"] < listed[newest[-1]]
+        ):
+            return newest
+        if not found["pageInfo"]["hasNextPage"]:
             break
-        after = json.dumps(data["search"]["pageInfo"]["endCursor"])
-    numbers = sorted(listed, key=lambda number: (listed[number], number), reverse=True)[:count]
+        after = json.dumps(found["pageInfo"]["endCursor"])
+    raise ReadFailed(f"GitHub's list does not prove which {count} changes merged last; try a smaller --count")
+
+
+def read(repo: str, count: int) -> list[Mapping[str, Any]]:
+    """The last *count* merged pull requests of *repo* with their whole history, newest merge first."""
     owner, name = repo.split("/")
 
-    def details(part: Sequence[int], commits: int = _COMMITS) -> list[Mapping[str, Any]]:
-        wanted = _DETAIL.replace("COMMITS", str(commits))
-        fields = " ".join(f"p{number}:pullRequest(number:{number}){{{wanted}}}" for number in part)
+    def ask(fields: str) -> Mapping[str, Any] | None:
         data = _query(f'{{repository(owner:"{owner}",name:"{name}"){{{fields}}}}}')
-        if data is not None:
-            return [data["repository"][f"p{number}"] for number in part]
+        return data and data["repository"]
+
+    def details(part: Sequence[int]) -> list[Mapping[str, Any]]:
+        found = ask(" ".join(f"p{number}:pullRequest(number:{number}){{{_DETAIL}}}" for number in part))
+        if found is not None:
+            return [found[f"p{number}"] for number in part]
         if len(part) == 1:
             raise ReadFailed(f"pull request {part[0]} could not be read")
         return [row for number in part for row in details([number])]
 
+    def whole(row: Mapping[str, Any]) -> Mapping[str, Any]:
+        number, commits = row["number"], row["commits"]
+        if row["comments"]["pageInfo"]["hasNextPage"] or row["timelineItems"]["pageInfo"]["hasNextPage"]:
+            raise ReadFailed(f"the history of pull request {number} does not fit in one answer")
+        nodes, page = commits["nodes"], commits["pageInfo"]
+        while page["hasPreviousPage"]:
+            before = json.dumps(page["startCursor"])
+            found = ask(f"p:pullRequest(number:{number}){{commits(last:20,before:{before}){_COMMITS}}}")
+            if found is None:
+                raise ReadFailed(f"the commits of pull request {number} could not be read")
+            nodes, page = found["p"]["commits"]["nodes"] + nodes, found["p"]["commits"]["pageInfo"]
+        return {**row, "commits": {"nodes": nodes}}
+
     # One query at a time: parallel ones reach GitHub's short-term limit, which then holds every caller of this host.
-    rows = [row for at in range(0, len(numbers), _BATCH) for row in details(numbers[at: at + _BATCH])]
-    rows = [row if row["commits"]["totalCount"] <= _COMMITS else details([row["number"]], _MANY_COMMITS)[0] for row in rows]
+    numbers = _newest(repo, count)
+    rows = [whole(row) for at in range(0, len(numbers), _BATCH) for row in details(numbers[at: at + _BATCH])]
     if not any(_heads(repo, row) for row in rows):
         raise ReadFailed("no pull request with a CI Gate run found")
     return rows
@@ -192,12 +223,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.count < 1:
         parser.error("--count must be at least 1")
     try:
-        rows = read(args.repo, args.count)
+        result = report(args.repo, read(args.repo, args.count))
     except ReadFailed as exc:
         parser.exit(1, f"landing_time: {exc}\n")
-    if not rows:
-        parser.exit(1, "landing_time: no merged pull request found\n")
-    result = report(args.repo, rows)
     if args.json:
         print(json.dumps(result, indent=2))
         return 0

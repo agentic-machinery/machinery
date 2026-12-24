@@ -24,7 +24,7 @@ def commit(oid: str, pushed: int, tested: int, *, green: bool = True) -> dict[st
             {"createdAt": at(pushed), "workflowRun": {"event": "pull_request"}, "checkRuns": {"nodes": [
                 {"conclusion": "SUCCESS" if green else "FAILURE", "completedAt": at(tested)}]}},
             {"createdAt": at(pushed), "workflowRun": None, "checkRuns": {"nodes": []}},
-        ]},
+        ], "pageInfo": {"hasNextPage": False}},
     }}
 
 
@@ -38,8 +38,9 @@ def merged(minute: int, commits: list[dict[str, Any]], comments: list[dict[str, 
     events = [{"__typename": "AddedToMergeQueueEvent", "createdAt": at(when)} if reason is None
               else {"__typename": "RemovedFromMergeQueueEvent", "createdAt": at(when), "reason": reason}
               for when, reason in queue]
-    return {"number": 1, "createdAt": at(0), "mergedAt": at(minute), "commits": {"totalCount": len(commits), "nodes": commits},
-            "comments": {"nodes": comments}, "timelineItems": {"nodes": events}}
+    return {"number": 1, "createdAt": at(0), "mergedAt": at(minute), "commits": {"nodes": commits, "pageInfo": {"hasPreviousPage": False, "startCursor": None}},
+            "comments": {"nodes": comments, "pageInfo": {"hasNextPage": False}},
+            "timelineItems": {"nodes": events, "pageInfo": {"hasNextPage": False}}}
 
 
 def test_every_minute_goes_to_exactly_one_wait() -> None:
@@ -60,6 +61,13 @@ def test_red_checks_without_a_verdict_are_repair() -> None:
     assert landing_time.split(REPO, row) == {"queue": 10.0, "review": 5.0, "tests": 10.0, "repair": 15.0, "waiting": 0.0}
 
 
+def test_red_checks_are_repair_even_while_a_review_is_still_running() -> None:
+    """Defect class: minutes after a failed CI Gate count as review because its verdict comes later."""
+    row = merged(60, [commit(A, 0, 10, green=False), commit(B, 40, 45)],
+                 [verdict(30, A, "CHANGES_REQUESTED"), verdict(50, B, "APPROVED")], [(50, None), (60, "merged")])
+    assert landing_time.split(REPO, row) == {"queue": 10.0, "review": 20.0, "tests": 0.0, "repair": 30.0, "waiting": 0.0}
+
+
 def test_report_gives_the_median_and_the_shares_of_typical_changes() -> None:
     """Defect class: one very slow change decides which wait looks largest for the typical change."""
     quick = [merged(20, [commit(A, 0, 5)], [verdict(10, A, "APPROVED")], [(10, None), (20, "merged")]) for _ in range(9)]
@@ -70,28 +78,45 @@ def test_report_gives_the_median_and_the_shares_of_typical_changes() -> None:
     assert result["waits"]["queue"]["middle_share_percent"] == 50.0
 
 
-def github(monkeypatch: pytest.MonkeyPatch, rows: dict[int, dict[str, Any] | None]) -> list[str]:
-    """Answer the command's queries from *rows*, where ``None`` is a change GitHub cannot return; the queries asked."""
+def github(
+    monkeypatch: pytest.MonkeyPatch, rows: dict[int, dict[str, Any] | None], *, updated: dict[int, int] | None = None,
+    size: int = 100, total: int | None = None, earlier: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Answer the command's queries as GitHub does and return them; a ``None`` row is a change it cannot return.
+
+    *updated* moves a change in the update order, *size* is the page size, *total* the reported number of merges and
+    *earlier* the older commits of change 1, which only a second query returns.
+    """
     asked: list[str] = []
+    moved = {number: at((updated or {}).get(number, number)) for number in rows}
+    order = sorted(rows, key=lambda number: moved[number], reverse=True)
 
     def answer(text: str) -> dict[str, Any] | None:
         asked.append(text)
         if text.startswith("{search"):
-            return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None},
-                               "nodes": [{"number": number, "mergedAt": at(number)} for number in rows]}}
-        found = {f"p{number}": row for number, row in rows.items() if f"p{number}:" in text}
+            start = 0 if "after:null" in text else int(text.split('after:"')[1].split('"')[0])
+            page = order[start: start + size]
+            return {"search": {"issueCount": total or len(rows), "pageInfo": {
+                "hasNextPage": start + size < len(order), "endCursor": str(start + size)},
+                "nodes": [{"number": n, "mergedAt": at(n), "updatedAt": moved[n]} for n in page]}}
+        if "before:" in text:
+            return {"repository": {"p": {"commits": {
+                "nodes": earlier, "pageInfo": {"hasPreviousPage": False, "startCursor": None}}}}}
+        found = {f"p{number}": row and row | {"number": number} for number, row in rows.items() if f"p{number}:" in text}
         return None if None in found.values() else {"repository": found}
 
     monkeypatch.setattr(landing_time, "_query", answer)
     return asked
 
 
+CHECKED = merged(20, [commit(A, 0, 5)], [], [])
+
+
 def test_an_unreadable_pull_request_fails_instead_of_shrinking_the_sample(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Defect class: GitHub refuses one change and the median silently covers fewer."""
-    checked = merged(20, [commit(A, 0, 5)], [], [])
-    github(monkeypatch, {1: checked | {"number": 1}, 2: None, 3: checked | {"number": 3}})
+    github(monkeypatch, {1: CHECKED, 2: None, 3: CHECKED})
     with pytest.raises(SystemExit) as stopped:
         landing_time.main(["--repo", REPO])
     assert stopped.value.code == 1
@@ -106,22 +131,42 @@ def test_a_sample_without_any_ci_run_is_an_error(monkeypatch: pytest.MonkeyPatch
         landing_time.read(REPO, 1)
 
 
-def test_a_change_with_many_commits_is_read_again_with_more(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_older_changes_with_new_comments_do_not_push_out_the_latest_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the list is sorted by update, so old changes updated today fill the first pages."""
+    github(monkeypatch, dict.fromkeys(range(1, 9), CHECKED), updated=dict.fromkeys(range(1, 7), 50), size=2)
+    assert [row["number"] for row in landing_time.read(REPO, 2)] == [8, 7]
+
+
+def test_a_list_that_ends_before_the_proof_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: GitHub ends a search at 1,000 results and the command takes them for all."""
+    github(monkeypatch, dict.fromkeys(range(1, 5), CHECKED), total=2000)
+    with pytest.raises(landing_time.ReadFailed, match="does not prove"):
+        landing_time.read(REPO, 5)
+
+
+def test_commits_beyond_the_first_answer_are_read_too(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: the first pushes of a long change are cut off and their minutes counted as waiting."""
-    long = merged(20, [commit(A, 0, 5)], [], [])
-    long["commits"]["totalCount"] = 9
-    asked = github(monkeypatch, {1: long})
-    landing_time.read(REPO, 1)
-    assert ["commits(last:8)" in text for text in asked[1:]] == [True, False]
-    assert "commits(last:25)" in asked[2]
+    cut = merged(20, [commit(B, 10, 12)], [], [(15, None)])
+    cut["commits"]["pageInfo"] = {"hasPreviousPage": True, "startCursor": "old"}
+    github(monkeypatch, {1: cut}, earlier=[commit(A, 0, 5, green=False)])
+    assert landing_time.split(REPO, landing_time.read(REPO, 1)[0]) == {
+        "queue": 5.0, "review": 0.0, "tests": 7.0, "repair": 5.0, "waiting": 3.0}
+
+
+@pytest.mark.parametrize("part", ["comments", "timelineItems"])
+def test_a_history_that_does_not_fit_is_an_error(monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    """Defect class: a cut-off list of verdicts or queue events gives a wrong split without a word."""
+    github(monkeypatch, {1: CHECKED | {part: {"nodes": [], "pageInfo": {"hasNextPage": True}}}})
+    with pytest.raises(landing_time.ReadFailed, match="does not fit"):
+        landing_time.read(REPO, 1)
 
 
 def test_a_github_limit_stops_the_run_at_the_first_refusal(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Defect class: a limited run asks again for each change and holds GitHub for every other caller of the host."""
-    listing = {"data": {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None},
-                                   "nodes": [{"number": n, "mergedAt": at(n)} for n in range(1, 9)]}}}
+    listing = {"data": {"search": {"issueCount": 8, "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+        {"number": n, "mergedAt": at(n), "updatedAt": at(n)} for n in range(1, 9)]}}}
     answers = [Result(value=listing)]
     asked: list[str] = []
 

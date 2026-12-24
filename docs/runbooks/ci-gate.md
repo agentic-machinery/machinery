@@ -186,8 +186,9 @@ return every change.
 | 2026-12-24 08:30 | machinery | 81 min | 247 min | merge queue, 53% |
 | 2026-12-24 08:30 | learn-ukrainian | 84 min | 310 min | merge queue, 42% |
 
-A pass through the queue is the wait for a free place plus one test run. The queue tests two changes at a time, so every
-minute of a run also delays the changes behind it. Shorten the longest job first: `gh run view <run id>` of a
+Queue time runs from entering the queue to leaving it: the wait for a free place and every test run in between, because
+GitHub tests a change again when one ahead of it drops out. The queue tests two changes at a time, so every minute of a
+run also delays the changes behind it. Shorten the longest job first: `gh run view <run id>` of a
 `merge_group` run shows it.
 
 ## Pull request size
