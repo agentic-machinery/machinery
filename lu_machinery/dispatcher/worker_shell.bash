@@ -2,8 +2,9 @@
 # At the worker's memory limit the kernel then stops the command, not the worker, and every later command starts
 # with a note that names the limit. The note comes before a command because nothing may stay around it: a trap or
 # a waiting shell changes how the command ends, is cancelled or starts.
-# Only the shell that the provider starts does this; the shells below it pass the next line.
-[[ -z ${LU_COMMAND_SHELL-} ]] || return 0
+# Only a `bash -c` that the provider starts does this, not the shells below it. A script file may be the provider's
+# own starter (cursor-agent is one), which must neither get a command's score nor count as the command's shell.
+[[ -z ${LU_COMMAND_SHELL-} && -n ${BASH_EXECUTION_STRING+set} ]] || return 0
 export LU_COMMAND_SHELL=1
 
 _lu_worker_memory() {
@@ -11,8 +12,6 @@ _lu_worker_memory() {
   # Above the provider's score (worker._raise_child_oom_score_adj), so the kernel picks a command first.
   { read -r score </proc/self/oom_score_adj &&
     echo $((score > 700 ? 1000 : score + 300)) >/proc/self/oom_score_adj; } 2>/dev/null
-  # A script file, such as a hook of the provider, has no command string. Its output is not the worker's to read.
-  [[ -n ${BASH_EXECUTION_STRING+set} ]] || return 0
   { read -r group </proc/self/cgroup; } 2>/dev/null || return 0
   group=/sys/fs/cgroup${group#0::}
   while read -r name value; do

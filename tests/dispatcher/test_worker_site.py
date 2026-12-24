@@ -320,14 +320,22 @@ def test_a_signal_to_the_shell_still_ends_its_command(command) -> None:
 
 
 def test_only_the_outermost_shell_raises_the_score(tmp_path) -> None:
-    """Defect class: each nested script raises the score again, or a script file started directly gets no raise."""
+    """Defect class: each nested script raises the score again."""
     raised = str(min(1000, int(Path("/proc/self/oom_score_adj").read_text()) + 300))
     script = tmp_path / "script.sh"
     script.write_text("cat /proc/self/oom_score_adj\n")
     assert _bash(f"cat /proc/self/oom_score_adj; bash {script}").stdout.split() == [raised, raised]
-    alone = subprocess.run(["bash", script], capture_output=True, text=True, timeout=30, check=False,
-                           env={"PATH": os.environ["PATH"], "BASH_ENV": str(WORKER_SHELL)})
-    assert alone.stdout.strip() == raised
+
+
+def test_a_provider_that_a_script_starts_stays_below_its_commands(tmp_path) -> None:
+    """Defect class: the script takes the raise and the marker, so provider and commands have one score and no note."""
+    own = int(Path("/proc/self/oom_score_adj").read_text())
+    provider = tmp_path / "cursor-agent"
+    provider.write_text("cat /proc/self/oom_score_adj; exec env bash -c 'cat /proc/self/oom_score_adj'\n")
+    result = subprocess.run(["bash", provider], capture_output=True, text=True, timeout=30, check=False,
+                            env={"PATH": os.environ["PATH"], "BASH_ENV": str(_hook(tmp_path / "tree", kills=1))})
+    assert result.stdout.split() == [str(own), str(min(1000, own + 300))]
+    assert result.stderr.count("MEMORY LIMIT") == 1
 
 
 def test_only_a_write_worker_reads_the_shell_file(tmp_path, sources_product_root, monkeypatch) -> None:

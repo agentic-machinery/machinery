@@ -469,7 +469,8 @@ Both messages name the limit and say to run one test process at a time, by name.
   kernel takes a command first even when the provider is the largest process. The message comes with the next
   command, not with the stopped one: a trap or a waiting shell around a command changed how it started, ended or
   was cancelled. Shells below the outermost one are unchanged. A command under `sh`, or a script file started
-  without `bash -c`, gets the limit but no message.
+  without `bash -c`, gets the limit but neither message nor higher score: such a script can be what starts the
+  provider, as `cursor-agent` is.
 - Coordinator turns run in write mode and get the same limits and messages. Read-only workers have the 8 GiB
   cap alone; their task record names it at settlement.
 - A pytest started with `-I` or its own `PYTHONPATH` has only the worker's cap.
