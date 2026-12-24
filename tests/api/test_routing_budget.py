@@ -747,6 +747,83 @@ def _deficit_row(now: datetime, used: float, *, reset_hours: float = 72.0) -> di
     }
 
 
+def _claude_a(now: datetime, used: float, anchor: datetime, plan: dict[str, object], readings) -> dict[str, object]:
+    """Monitor's verdict on Claude account a, whose weekly anchor stays put, under one drain plan entry."""
+    row = {"account": "Claude a", **_deficit_row(now, used, reset_hours=(anchor - now).total_seconds() / 3600)}
+    row["pace"] = {**row["pace"], "expected_used_pct": 50.0}  # a real meter never expects less than nothing used
+    entry = subscriptions._parse_drain_plan({"window_resets_at": anchor.isoformat(), **plan}, "claude:a")
+    assert entry is not None
+    return subscriptions.pool_statuses(
+        {"providers": [{"accounts": [row]}]}, plans={"claude:a": entry}, now=now,
+        config=subscriptions.read_pace_config(), readings=readings)["claude:a"]
+
+
+def test_an_early_reset_ends_the_drain_deadline() -> None:
+    """Defect class: a deadline set to spend the old allowance also paces the allowance an early reset gave.
+
+    Nine hours before the deadline the account is reset by hand. The full allowance until that deadline
+    would be 10.8 points an hour; its own target, 84 hours after the reset, allows 1.2.
+    """
+    start = datetime(2026, 12, 24, 8, 0, tzinfo=UTC)
+    anchor, deadline = start + timedelta(hours=100), start + timedelta(hours=9.25)
+    plan = {"deadline": deadline.isoformat()}
+    readings = subscriptions.PaceReadings()
+    before = _claude_a(start - timedelta(minutes=10), 92.0, anchor, plan, readings)
+    assert (before["target_reason"], before["target_source"]) == ("plan", "plan")
+
+    after = _claude_a(start, 0.0, anchor, plan, readings)
+    assert (after["target_reason"], after["target_source"], after["spend_allowed"]) == ("reset", "model", True)
+    assert after["required_burn_pct_per_hour"] == pytest.approx(100 / 84)
+    # It stays ended while the new allowance is used, and past the old deadline.
+    for hours, used in ((2, 12.0), (12, 20.0)):
+        later = _claude_a(start + timedelta(hours=hours), used, anchor, plan, readings)
+        assert (later["target_reason"], later["spend_allowed"]) == ("reset", True)
+        assert later["required_burn_pct_per_hour"] == pytest.approx((100 - used) / (84 - hours))
+
+    # A deadline set for the new allowance says so with ``after``; one that began before the reset does not.
+    now, new = start + timedelta(hours=2), {"deadline": (start + timedelta(hours=40)).isoformat()}
+    fresh = _claude_a(now, 12.0, anchor, {**new, "after": start.isoformat()}, readings)
+    assert (fresh["target_source"], fresh["required_burn_pct_per_hour"]) == ("plan", pytest.approx(88 / 38))
+    old = _claude_a(now, 12.0, anchor, {**new, "after": (start - timedelta(hours=1)).isoformat()}, readings)
+    assert old["target_source"] == "model"
+    # The reset ends the deadline only: a closed pool stays closed and the CTO's share stays kept.
+    closed = _claude_a(now, 12.0, anchor, {**plan, "conserve": True}, readings)
+    assert (closed["status"], closed["pace_reason"]) == ("near_cap", "conserve")
+    reserved = _claude_a(now, 90.0, anchor, {**plan, "cto_reserve_pct": 15}, readings)
+    assert (reserved["status"], reserved["pace_reason"]) == ("near_cap", "cto_reserve")
+
+
+def test_an_early_reset_before_a_monitor_restart_still_ends_the_drain_deadline(monkeypatch, tmp_path) -> None:
+    """Defect class: a restarted Monitor forgets the early reset and paces by the old deadline again."""
+    from lu_machinery.fleet import quota_history
+
+    start = datetime(2026, 12, 24, 8, 0, tzinfo=UTC)
+    anchor, now = start + timedelta(hours=100), start + timedelta(hours=2)
+    plan = {"deadline": (start + timedelta(hours=9.25)).isoformat()}
+    path = tmp_path / "history" / "samples.jsonl"
+    monkeypatch.setenv(quota_history.FILE_ENV, str(path))
+
+    def restarted() -> dict[str, object]:
+        return _claude_a(now, 12.0, anchor, plan, subscriptions.PaceReadings(subscriptions._quota_history))
+
+    def sample(slot: str, minutes: int, used: float) -> dict[str, object]:
+        at = (start + timedelta(minutes=minutes)).isoformat()
+        return {"provider": "claude", "slot": slot, "window": "weekly", "observed_at": at,
+                **quota_history._fields("known", None, at, used, anchor.isoformat())}
+
+    assert restarted()["target_source"] == "plan"  # no history: nothing says that the account was reset
+    quota_history.append(path, [sample("claude:b", -10, 92.0), sample("claude:b", 0, 0.0),
+                                sample("claude:a", -10, 5.0), sample("claude:a", 60, 9.0)])
+    assert restarted()["target_source"] == "plan"  # the other account's reset is not this one's
+    with path.open("ab") as handle:
+        handle.write(b'{"slot": "claude:a", damaged\n')
+    quota_history.append(path, [sample("claude:a", 70, 92.0), sample("claude:a", 80, 0.0)])
+    verdict = restarted()
+    assert (verdict["target_source"], verdict["window_start_source"]) == ("model", "early_reset")
+    assert verdict["window_started_at"] == "2026-12-24T09:20:00Z"
+    assert subscriptions.READINGS._history is subscriptions._quota_history
+
+
 def test_hot_pool_with_headroom_is_never_refused_spend(monkeypatch, tmp_path) -> None:
     """Defect class: a hot pool with headroom is refused spend.
 

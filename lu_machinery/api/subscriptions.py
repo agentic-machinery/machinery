@@ -49,7 +49,7 @@ import re
 import stat
 import sys
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypedDict
@@ -823,11 +823,15 @@ def _pool_target(
     plans: Mapping[str, DrainPlan | None],
     now: datetime,
     model_target: datetime | None = None,
+    early_reset: datetime | None = None,
 ) -> tuple[datetime | None, str, bool, float | None]:
     """The effective target, its reason, the conserve flag and the CTO reserve of a bound plan.
 
     Only a bound plan's deadline replaces the pool's own target: its reset model's target
-    (``model_target``) when the pace file models the pool, else the meter reset.
+    (``model_target``) when the pace file models the pool, else the meter reset. An early reset
+    under the plan's own window (``early_reset``) ends the deadline: it was set to spend an
+    allowance that is gone. Only a plan whose ``after`` is not before that reset was set for the
+    new allowance and keeps it. The plan's closure and reserve do not depend on the deadline.
     """
     base = model_target or reset
     if pool is None or pool not in plans:
@@ -846,10 +850,14 @@ def _pool_target(
     plan_reset = _moment(plan["window_resets_at"])
     if reset is None or plan_reset is None or abs((plan_reset - reset).total_seconds()) > tolerance_s:
         return base, "plan_stale", False, reserve
-    target = _moment(plan["deadline"]) or base
+    deadline, after = _moment(plan["deadline"]), _moment(plan["after"])
+    if deadline is not None and early_reset is not None and (after is None or after < early_reset):
+        if not plan["conserve"] and reserve is None:
+            return base, "reset", False, None
+        deadline = None
+    target = deadline or base
     if target is None or target <= now:
         return base, "plan_invalid", False, reserve
-    after = _moment(plan["after"])
     if after is not None and now < after:
         return base, "reset", False, reserve
     return target, "plan", plan["conserve"], reserve
@@ -1016,14 +1024,16 @@ _MAX_WINDOW_HOURS = 24 * 31
 _RESET_JITTER_S = 300.0
 # A fresh used percent this far below the last fresh reading of the same window is an early reset.
 _EARLY_RESET_DROP_PCT = 5.0
+# Twelve series of about 250 bytes every ten minutes: over a week of quota-history samples.
+_QUOTA_HISTORY_TAIL_BYTES = 4 * 1024 * 1024
 # A measured credit burn needs a baseline reading at least this old.
 _MIN_CREDIT_BURN_S = 3600.0
 # A window first read this soon after its start was watched from the start: no early reset was missed.
 _WATCHED_FROM_START_S = 3600.0
 # Where a pool's window start comes from (``window_start_source``): the meter's reset (a rolling
 # window, or a fixed anchor watched since its start), an early reset seen on the meter, or the
-# anchor alone because this Monitor process started watching mid-window (after a restart an early
-# reset before then is not known).
+# anchor alone because neither this Monitor process nor the quota history watched the window from
+# its start (an early reset before the first reading is not known).
 WINDOW_START_SOURCES = ("meter", "early_reset", "anchor_fallback")
 # What set a pool's target (``target_source``): a bound drain plan's deadline, the reset model, or
 # the meter reset.
@@ -1275,10 +1285,13 @@ class PaceReadings:
 
     They detect what one reading cannot say: an early reset under an unmoved anchor (the used
     percent drops) and burn for credit pools without a stored spend history. A restart forgets
-    these observations. Claude credit burn uses settled dispatch records independently of them.
+    these observations; ``history(pool)`` (:func:`_quota_history`) then gives the stored readings a
+    pool's first reading is compared with, so an early reset before the restart is still known.
+    Claude credit burn uses settled dispatch records independently of them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, history: Callable[[str], Iterable[tuple[float, datetime, datetime]]] | None = None) -> None:
+        self._history = history
         self._lock = threading.Lock()
         # pool -> (used percent, reset, read time, early reset (its read time and used percent) or None,
         #          first read of this window)
@@ -1298,18 +1311,29 @@ class PaceReadings:
         """
         derived = reset - window
         with self._lock:
-            last = self._windows.get(pool)
-            started, first_seen = None, read_at
-            if last is not None and abs((reset - last[1]).total_seconds()) <= _RESET_JITTER_S:
-                started, first_seen = last[3], min(last[4], read_at)
-                if read_at > last[2] and used <= last[0] - _EARLY_RESET_DROP_PCT:
-                    started = (read_at, used)
-            if last is None or read_at >= last[2]:
-                self._windows[pool] = (used, reset, read_at, started, first_seen)
+            if pool not in self._windows and self._history is not None:
+                for old_used, old_reset, old_read_at in self._history(pool):
+                    if old_read_at < read_at:
+                        self._observe(pool, old_used, old_reset, old_read_at)
+            started, first_seen = self._observe(pool, used, reset, read_at)
         if started is not None and derived < started[0] < reset:
             return started[0], "early_reset", started[1]
         watched = (first_seen - derived).total_seconds() <= _WATCHED_FROM_START_S
         return derived, "meter" if watched else "anchor_fallback", None
+
+    def _observe(
+        self, pool: str, used: float, reset: datetime, read_at: datetime,
+    ) -> tuple[tuple[datetime, float] | None, datetime]:
+        """Take one reading of the pool's window: its early reset, if one was seen, and its first read."""
+        last = self._windows.get(pool)
+        started, first_seen = None, read_at
+        if last is not None and abs((reset - last[1]).total_seconds()) <= _RESET_JITTER_S:
+            started, first_seen = last[3], min(last[4], read_at)
+            if read_at > last[2] and used <= last[0] - _EARLY_RESET_DROP_PCT:
+                started = (read_at, used)
+        if last is None or read_at >= last[2]:
+            self._windows[pool] = (used, reset, read_at, started, first_seen)
+        return started, first_seen
 
     def credit_burn(self, pool: str, balance: float, read_at: datetime, cycle: datetime | None = None) -> float | None:
         """Units per hour spent since the baseline; ``None`` until the baseline is old enough.
@@ -1330,8 +1354,40 @@ class PaceReadings:
         return None if elapsed < _MIN_CREDIT_BURN_S else (base[0] - balance) * 3600.0 / elapsed
 
 
+def _quota_history(pool: str) -> list[tuple[float, datetime, datetime]]:
+    """The pool's stored weekly readings, oldest first: used percent, reset, read time.
+
+    The ten-minute samples of ``fleet/quota_history.py``, whose slots carry the pool ids. Only the
+    newest ones are read, over a week of them. A missing or unreadable file gives none, as before a
+    restart was covered: the window then keeps its anchor's start.
+    """
+    from lu_machinery.fleet import quota_history  # noqa: PLC0415  # lazy-ok: only a process's first reading needs it
+
+    try:
+        with quota_history.default_path().open("rb") as handle:
+            handle.seek(max(0, handle.seek(0, os.SEEK_END) - _QUOTA_HISTORY_TAIL_BYTES))
+            lines = handle.read().split(b"\n")
+    except OSError:
+        return []
+    marker = json.dumps(pool).encode()
+    points = []
+    for line in lines:
+        if marker not in line:
+            continue
+        try:
+            sample = quota_history._validate(json_depth.loads(line, max_depth=2))
+        except (TypeError, ValueError, RecursionError):  # a damaged line, or the cut first one
+            continue
+        if sample is None or (sample["slot"], sample["window"], sample["status"]) != (pool, "weekly", "known"):
+            continue
+        reset, read_at = _moment(sample["resets_at"]), _moment(sample["source_observed_at"])
+        if reset is not None and read_at is not None:
+            points.append((float(sample["used_percent"]), reset, read_at))
+    return sorted(points, key=lambda point: point[2])
+
+
 # The Monitor process's readings: routing-budget and the Prometheus collector share them.
-READINGS = PaceReadings()
+READINGS = PaceReadings(_quota_history)
 
 
 def _model_target(model: Mapping[str, Any], reset: datetime, window_start: datetime, now: datetime) -> datetime:
@@ -1585,8 +1641,9 @@ def pool_status(
 
     ``model`` is the pool's reset model from the pace file (:func:`read_pace_config`). With it
     the target is the model's (``target_model``, ``window_started_at`` and its
-    ``window_start_source``); a bound drain plan's deadline still replaces it (``target_source``). ``readings`` (the Monitor process's :data:`READINGS`) detects an
-    early reset under an unmoved anchor. ``pace_deficit_pct_per_hour`` is the required burn minus
+    ``window_start_source``); a bound drain plan's deadline still replaces it (``target_source``)
+    until an early reset ends that deadline. ``readings`` (the Monitor process's :data:`READINGS`)
+    detects an early reset under an unmoved anchor. ``pace_deficit_pct_per_hour`` is the required burn minus
     the current burn: positive means the pool is behind its target.
 
     Only three things withhold worker spend from a pool: the window is used up
@@ -1612,7 +1669,8 @@ def pool_status(
                 and used is not None and read_at is not None and reading.get("status") == "fresh"):
             window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
         model_target = _model_target(model, reset, window_start, now)
-    target, target_reason, conserve, reserve = _pool_target(pool, reset, plans or {}, now, model_target)
+    target, target_reason, conserve, reserve = _pool_target(
+        pool, reset, plans or {}, now, model_target, window_start if start_source == "early_reset" else None)
     spend_down = bool(model.get("spend_down")) if model is not None else False
     if spend_down:
         conserve = False
