@@ -483,7 +483,7 @@ models:
       Context window 1,050,000 tokens, max input 922,000, max output 128,000;
       knowledge cutoff 2026-05-18. Standard price $8 input / $0.40 cached input /
       $40 output per million tokens; prompts over 272K input tokens bill 2x input
-      and 1.5x output.
+      and cache and 1.5x output.
     sources:
       - https://developers.openai.com/api/docs/models/gpt-6.2-astra
       - https://developers.openai.com/api/docs/pricing
@@ -974,8 +974,8 @@ models:
       synchronous output by default); thinking levels low, medium, high and xhigh
       (default high); standard paid tier USD 3.00 input and 15.00 output (thinking
       included) per 1M tokens. Google's announcement gives an Artificial Analysis
-      Intelligence Index score of 61 at xhigh, and a 32% lower cost per task than
-      Carbon at high. These are vendor claims.
+      Intelligence Index score of 61 at xhigh and, for Neon at its default high, a 32%
+      lower cost per task than Carbon. These are vendor claims.
     sources:
       - https://aistudio.google.com/docs/models/gemini-4-neon
       - https://aistudio.google.com/docs/pricing
