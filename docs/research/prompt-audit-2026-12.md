@@ -2,7 +2,7 @@
 
 Date: 2026-12-24 (UTC), measured at `bedc829ee`. For `claude-cto`, for [#3173](https://github.com/agentic-machinery/machinery/issues/3173). This is a list: no rule, skill, clause or setting changes here.
 
-**Result:** leave the rules core alone, except for one table. The easy savings are elsewhere: about 9,200 of the 49,000 tokens that a Claude worker holds before its first action (19%) are lists and tools that nobody used, or that arrive twice. Removing them changes no rule. Start with three settings in one function (6,100 tokens).
+**Result:** leave the rules core alone, except for one table. The easy savings are elsewhere: about 9,200 of the 49,000 tokens that a Claude worker holds before its first action (19%) are lists and tools that nobody used, or that arrive twice. Removing them changes no rule. Start with three settings in one file (6,100 tokens).
 
 ## What an agent holds before its first action
 
@@ -37,7 +37,7 @@ Reasons: **twice** = it arrives two times; **unused** = no session needed it.
 | 5 | In this repository, where the list of row 2 must stay: the full folder path in each of its 21 entries. Name it once | Twice: 3,233 of 8,308 characters | 1,200 |
 | 6 | Clauses: SIMPLEST-FIRST (core `r2-simple`), BOUNDARY-FACTS (the commit and push hooks check it; `full-send` § Ask the CTO), and the last two sentences of LOCAL-TESTS (`workflow.md` § Mandatory task workflow; core `p0-honest`) | Twice | 100 |
 
-Rows 1, 3 and 4 fit in one function, `_headless_worker_settings` in `lu_machinery/agent_runtime/adapters/claude.py`. It already denies four tools by name, and those four were absent from the start of all 28 sessions. I did not try rows 1 and 4, and skills that were already copied may stay listed. The first request of one test worker shows whether it works.
+Rows 1, 3 and 4 fit in one file, [`dispatcher/providers/claude.py`](../../lu_machinery/dispatcher/providers/claude.py), which builds the start command: a setting in `--settings` (row 1), a name in `_BACKGROUND_DENIES` (row 3) and the variable `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` (row 4). That list already denies four tools by name, and those four were absent from the start of all 28 sessions. I did not try rows 1 and 4, and skills that were already copied may stay listed. The first request of one test worker shows whether it works.
 
 ## The rules core: leave it
 
@@ -92,7 +92,7 @@ The hooks do carry real weight. The four workers elsewhere had the Python rule i
 
 ## The first three pull requests, and how we would see harm
 
-1. **Worker start** (rows 1, 3 and 4): three entries in one function. About 6,100 tokens per Claude worker.
+1. **Worker start** (rows 1, 3 and 4): three settings in one file. About 6,100 tokens per Claude worker that writes; read-only runs already start with a short, fixed list of tools.
 2. **Dispatcher's skill list** (rows 2 and 5): 3,100 tokens elsewhere, 1,200 here.
 3. **Model pages:** the table in core P2 becomes a pointer, and `model-assignment.md` loses its repeats and most of its history (row 7). This one changes rule text and needs the usual designated approval.
 
@@ -111,7 +111,7 @@ Forty pull requests show only a large change: a fall from 47% to 40% could be ch
 
 - Words: `wc -w`, all Markdown files under `agents_extensions/shared`. Repeats: runs of 12 or more equal words outside the core, then both places read.
 - Sessions: names, sizes and counts from the session logs, never their text. Tokens per part use 2.7 characters per token, the ratio of each whole request. "Opened" means that a tool call named the page.
-- The setting in row 1: Claude Code's documentation on [skills](https://code.claude.com/docs/en/skills).
+- The setting in row 1: Claude Code's documentation on [skills](https://code.claude.com/docs/en/skills); in row 4, on [memory](https://code.claude.com/docs/en/memory).
 - Hook claims: I fed sample commands to the hooks and ran the dispatcher with `--dry-run`.
 - First reviews: the verdict comments on pull requests from #3380 to #3451.
 - Not read in full: the second half of `model-assignment.md`, the new skills and the CTO reference pages.
