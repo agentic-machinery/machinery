@@ -8,10 +8,25 @@ It is an entry point, not ``PYTEST_PLUGINS``: pytest aborts when a named plugin 
 every nested run with its own ``PYTHONPATH`` (#8795). A run that does not see this directory sees no entry point
 either and starts normally. The entry point carries the plugin's module name, so pytest
 loads the plugin once where ``addopts`` name it too.
+
+It also gives each pytest process a memory limit (#3162): a test that grows without end then fails by itself with a
+``MemoryError``, and the other tests go on. All else a worker starts has only the worker's own limit, because the
+kernel counts reserved memory here and Node and the provider CLIs reserve far more than they use.
 """
 
+import resource
 import sys
+import traceback
+from collections.abc import Generator
 from types import ModuleType
+from typing import Any
+
+# The largest test process measured over seven days used 3.28 GiB (docs/runbooks/driver-memory-scope.md).
+MEMORY_LIMIT_MIB = 4096
+MEMORY_MESSAGE = (
+    f"This test process reached its memory limit of {MEMORY_LIMIT_MIB} MiB. Do not raise the limit: find what grows in "
+    "this test. Run one test process at a time and name this test."
+)
 
 
 def __getattr__(name: str) -> ModuleType:
@@ -21,6 +36,8 @@ def __getattr__(name: str) -> ModuleType:
     import pytest
 
     pytest.hookimpl(trylast=True)(pytest_load_initial_conftests)  # after pytest itself has loaded the conftests
+    pytest.hookimpl(wrapper=True)(free_what_grew)
+    pytest.hookimpl(wrapper=True)(pytest_runtest_makereport)
     return sys.modules[__name__]
 
 
@@ -30,6 +47,7 @@ def pytest_load_initial_conftests(early_config, parser, args) -> None:
     Pytest loads entry points first. Importing ``lu_machinery`` there would bind the installed copy, and a worker
     on a machinery checkout would then test that copy instead of its own edits.
     """
+    limit_memory()
     if "lu_machinery" not in sys.modules and (early_config.rootpath / "lu_machinery").is_dir():
         sys.path.insert(0, str(early_config.rootpath))  # a run without conftest files
     try:
@@ -40,6 +58,34 @@ def pytest_load_initial_conftests(early_config, parser, args) -> None:
         return  # pytest_cmdline_main says so: pytest captures output here
     early_config.pluginmanager.register(pytest_dispatch_cap, "lu_worker_test_slots")
     pytest_dispatch_cap.pytest_load_initial_conftests(early_config, parser, args)
+
+
+def limit_memory() -> None:
+    """Refuse this process, and each one it starts, more than :data:`MEMORY_LIMIT_MIB` of its own memory."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    limit = MEMORY_LIMIT_MIB * 1024**2
+    if soft == resource.RLIM_INFINITY or soft > limit:
+        resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
+
+
+def free_what_grew() -> Generator[None, Any, Any]:
+    """Drop what a test or fixture held when it hit the limit. Otherwise nothing is left to report it with."""
+    try:
+        return (yield)
+    except MemoryError as error:
+        traceback.clear_frames(error.__traceback__)
+        raise
+
+
+pytest_pyfunc_call = pytest_fixture_setup = free_what_grew
+
+
+def pytest_runtest_makereport(call: Any) -> Generator[None, Any, Any]:
+    """Name the limit in the report of a test that ran into it."""
+    report = yield
+    if call.excinfo is not None and call.excinfo.errisinstance(MemoryError):
+        report.sections.append(("memory limit", MEMORY_MESSAGE))
+    return report
 
 
 def pytest_cmdline_main() -> None:

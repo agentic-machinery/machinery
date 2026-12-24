@@ -524,15 +524,15 @@ def test_worker_memory_caps_defaults_overrides_and_refusals(tmp_path: Path) -> N
     env = {CONFIG_DIR_ENV: str(cfg_dir)}
     expected_defaults = {
         "read-only": 8.0,
-        "workspace-write": 10.0,
-        "danger": 10.0,
+        "workspace-write": 8.0,
+        "danger": 8.0,
         "orchestrator": 8.0,
     }
     assert expected_defaults == config.DISPATCH_WORKER_MEM_CAP_GIB
     assert admission.load_worker_memory_caps_gib(env) == expected_defaults
     assert admission.worker_memory_cap_bytes("read-only", env) == 8 * 1024**3
-    assert admission.worker_memory_cap_bytes("workspace-write", env) == 10 * 1024**3
-    assert admission.worker_memory_cap_bytes("danger", env) == 10 * 1024**3
+    assert admission.worker_memory_cap_bytes("workspace-write", env) == 8 * 1024**3
+    assert admission.worker_memory_cap_bytes("danger", env) == 8 * 1024**3
     assert admission.worker_memory_cap_bytes("orchestrator", env) == 8 * 1024**3
 
     # Runtime override deep-merges a targeted mode while keeping sibling modes intact.
@@ -548,7 +548,7 @@ def test_worker_memory_caps_defaults_overrides_and_refusals(tmp_path: Path) -> N
     assert admission.load_worker_memory_caps_gib(with_env) == {
         "read-only": 6.0,
         "workspace-write": 12.0,
-        "danger": 10.0,
+        "danger": 8.0,
         "orchestrator": 7.5,
     }
 

@@ -44,6 +44,24 @@ def test_starts_pytest(tmp_path):
     assert inner.returncode == 0, inner.stdout + inner.stderr
 """
 
+READS_ITS_LIMIT = """
+import resource, subprocess, sys
+SHOW = "import resource; print(resource.getrlimit(resource.RLIMIT_DATA)[0])"
+def test_limit():
+    assert resource.getrlimit(resource.RLIMIT_DATA)[0] == 4096 * 1024**2
+    assert int(subprocess.check_output([sys.executable, "-c", SHOW])) == 4096 * 1024**2
+"""
+
+GROWS = """
+def test_before(): pass
+def test_grows():
+    held = []
+    while True:
+        held.append({step})
+def test_after():
+    assert len(bytearray(200 * 1024**2))  # what the failed test held is free again
+"""
+
 
 @pytest.fixture
 def worker_env(tmp_path: Path, sources_product_root) -> dict[str, str]:
@@ -116,6 +134,25 @@ def test_a_worker_without_a_product_root_can_run_one_file(tmp_path, worker_env) 
     """Defect class: the full-suite check refuses every targeted run where no product checkout is configured."""
     env = {name: value for name, value in worker_env.items() if name not in ("LU_PRODUCT_ROOT", "LU_HOST_CONTEXT")}
     _finish(_start(tmp_path / "suite", HOLDS_A_SLOT, env))
+
+
+def test_a_worker_s_test_process_has_a_memory_limit(tmp_path, worker_env) -> None:
+    """Defect class: one pytest process of a worker takes the memory of the whole server (#3162)."""
+    _finish(_start(tmp_path / "suite", READS_ITS_LIMIT, worker_env))
+
+
+@pytest.mark.parametrize(("step", "workers"), [
+    ("bytearray(1024**2)", ()), ("str(len(held))", ()), ("bytearray(1024**2)", ("-n", "1")),
+], ids=["large_steps", "small_steps", "xdist"])
+def test_a_growing_test_fails_alone_and_names_the_limit(tmp_path, worker_env, step, workers) -> None:
+    """Defect class: a test at the limit takes the whole run with it, or fails without saying what to do."""
+    lower = ("import resource, sys; resource.setrlimit(resource.RLIMIT_DATA, (400 * 1024**2, resource.RLIM_INFINITY)); "
+             "import pytest; sys.exit(pytest.main(['-q', *sys.argv[1:]]))")  # a lower limit is kept, and is quick
+    run = _start(tmp_path / "suite", GROWS.format(step=step), worker_env, "-c", lower, *workers)
+    output, _ = run.communicate(timeout=120)
+    assert run.returncode == 1, output
+    assert "1 failed, 2 passed" in output
+    assert "memory limit of 4096 MiB" in output and "Run one test process at a time" in output
 
 
 def test_only_a_write_worker_gets_the_plugin_path(tmp_path, sources_product_root, monkeypatch) -> None:

@@ -414,7 +414,7 @@ in `lu_machinery/config.py` and resolved in `lu_machinery/dispatcher/admission.p
 | Dispatch mode | Default `MemoryHigh` / `MemoryMax` | `MemorySwapMax` | `OOMPolicy` |
 | --- | --- | --- | --- |
 | `read-only` | 8 GiB / 8 GiB | 0 | `continue` |
-| `workspace-write`, `danger` | 10 GiB / 10 GiB | 0 | `continue` |
+| `workspace-write`, `danger` | 8 GiB / 8 GiB | 0 | `continue` |
 | `orchestrator` | 8 GiB / 8 GiB | 0 | `continue` |
 
 - `MemoryHigh` is set equal to `MemoryMax` on purpose so a runaway worker or
@@ -436,7 +436,8 @@ in `lu_machinery/config.py` and resolved in `lu_machinery/dispatcher/admission.p
 - Immediately after spawning the provider child, the supervisor raises the
   child's `oom_score_adj` (+300, clamped to 1000, best-effort non-fatal) so
   the kernel selects the provider or runaway test child rather than the
-  supervisor when the worker cap is hit.
+  supervisor when the worker cap is hit. A supervisor that a worker's command
+  dispatched first drops the higher score it inherited from that command.
 - At settlement, the supervisor (and peer `ExecStopPost` seal) reads cgroup
   `memory.events` (`oom_kill`) and `memory.peak`:
   - If `oom_kill` increased and the provider failed (`failed`, `crashed`, or
@@ -449,6 +450,45 @@ in `lu_machinery/config.py` and resolved in `lu_machinery/dispatcher/admission.p
   - Peer settlement seals carry `"memory": {"oom_kill", "memory_peak_bytes",
     "memory_max_bytes"}`; older peer seals without `"memory"` remain backward
     compatible and import with `"unknown"` memory evidence.
+
+### One growing process of a write worker (#3162)
+
+On 2026-12-24 one pytest process of one worker held 5.5 GB and a later one 8.1 GB. Both fitted under the
+worker's cap of then 10 GiB, and the server swapped. Two limits now apply, on both servers, because both are
+part of the release:
+
+| What grows | Limit | What the worker sees |
+| --- | --- | --- |
+| A pytest process, or a process it starts | 4 GiB of its own memory each (`RLIMIT_DATA`, set by `dispatcher/worker_site`) | That test fails with `MemoryError` and a `memory limit` section. The other tests go on. |
+| Anything else: a script, a build, many processes together | the worker's cap of 8 GiB | The kernel stops the largest command. The command's output ends with `MEMORY LIMIT: ...`. |
+
+Both messages name the limit and say to run one test process at a time, by name.
+
+- `dispatcher/worker_shell.bash` prints the second message. Bash reads it before each command of a write
+  worker (`BASH_ENV`). It also raises the command's `oom_score_adj` by 300 above the provider's, so the
+  kernel takes a command first even when the provider is the largest process. It changes only the outermost
+  shell, not the scripts below it. A command that sets its own `EXIT` trap loses the message, not the limit.
+- Read-only workers and coordinator turns that are not write workers keep the 8 GiB cap alone. Their task
+  record names it at settlement.
+- A pytest started with `-I` or its own `PYTHONPATH` has only the worker's cap.
+
+The numbers come from measurements, without file cache:
+
+| Measured | Largest | Hit by the new limit |
+| --- | --- | --- |
+| Test slots, main server, 7 days, 73 runs | 3.28 GiB | none at 4 GiB |
+| Write workers, main server, 7 days, 718 runs | 9.60 GiB, then 8.88 and 7.17 | 2 at 8 GiB; whether they were honest is not recorded |
+| kube-dojo site build (2302 pages), second server | 7.34 GiB: node 3.9 and pagefind 3.5 | none: it finished in 7.4 GiB |
+| Learner site unit tests with Chrome, second server, stopped after 100 s | 1.35 GiB with file cache | none |
+| Sources server | 0.12 GiB | none |
+
+Two tighter choices failed. In 6 GiB the kernel stopped the honest kube-dojo build. A limit of 5 GiB per process
+on every command stopped the same build while it used 2.5 GiB, because `RLIMIT_DATA` counts reserved memory and
+Node reserves far more than it uses. Python does not, so only pytest has it.
+
+A script can therefore still take 8 GiB, more than the 6 GiB that admission keeps free. Repeat the
+kernel proof with `LU_RUN_WORKER_MEMORY_PROOF=1 .venv/bin/python -m pytest -q tests/dispatcher/test_worker_shell.py`;
+it needs a systemd user manager and uses scopes of 320 MiB.
 
 Plain dispatch fallback inside a driver or interactive scope is refused with
 `fallback-refused: inside-driver-scope`. No harness has a validated bounded
