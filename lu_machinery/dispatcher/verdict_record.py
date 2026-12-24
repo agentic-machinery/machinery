@@ -136,11 +136,10 @@ def _tell(record: dict[str, Any]) -> str:
     receipt = _receipt(record)
     if receipt is not None:
         number = receipt["pr"]  # a review ordered for a branch names no pull request itself
-    if state == RECORDED:
         said = f"{receipt['verdict']} is recorded at {receipt['head']}."
-    elif receipt is not None:
-        said = (f"{receipt['verdict']} is on the pull request at {receipt['head']}, but its commit status "
-                f"{receipt['status']}" + (" The hourly cleanup tries again." if state == PENDING else ""))
+        if state != RECORDED:
+            said = (f"{receipt['verdict']} is on the pull request at {receipt['head']}, but its commit status "
+                    f"{receipt['status']}" + (" The hourly cleanup tries again." if state == PENDING else ""))
     elif state == PENDING:
         said = f"the verdict is not recorded yet, the hourly cleanup tries again: {text}"
     else:
