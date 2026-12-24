@@ -122,6 +122,11 @@ Report `BLOCKED <reason>` to the CTO when:
 - ownership or stream membership is lost, or another PR makes this one obsolete;
 - the next step is outside your brief or authority. Decisions under rules core P6 also go to the advisors.
 
+**Push before you end blocked.** Commit and push your branch, a fix without a review included: a push charges no
+review round. Work left only in the worktree settles as `work_not_pushed_or_unknown`, and the next task starts
+without it. Never move an approved or queued head for this, and never push a fix that grew the change: the
+[review policy](../review-loop/references/policy.md#4-convergence) holds that one back until the CTO answers.
+
 Only the operator-only list and a review dispute still open after two replies go to the operator.
 
 ## Ask the CTO and wait for the answer
