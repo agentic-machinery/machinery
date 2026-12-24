@@ -2161,7 +2161,8 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "merged_then_new_main", "unmerged_on_new_main", "merged_then_start",
                                   "advanced_scratch_lost", "moved_pr", "moved_pr_outside", "moved_pr_merged",
                                   "moved_pr_unchanged", "moved_pr_differs", "moved_pr_updated",
-                                  "own_work_after_given_pr", "moved_pr_old_base", "moved_pr_old_base_open"])
+                                  "own_work_after_given_pr", "moved_pr_old_base", "moved_pr_old_base_open",
+                                  "moved_pr_old_base_ahead", "moved_pr_stacked"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
@@ -2181,7 +2182,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                       "advanced_stale_pr", "advanced_wrong_merge", "advanced_live_merge",
                       "stacked_retargeted", "fast_forward_outside", "merged_then_new_main", "unmerged_on_new_main",
                       "merged_then_start", "moved_pr_merged", "moved_pr_updated",
-                      "moved_pr_old_base"}
+                      "moved_pr_old_base", "moved_pr_old_base_ahead"}
     identity = ("-c", "user.name=Other", "-c", "user.email=other@example.invalid")
     # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
     # this test reads no host binding and restores whatever the process had.
@@ -2275,6 +2276,10 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         if case.startswith("moved_pr") or case == "own_work_after_given_pr":  # the ended holder's head: an edit outside our paths, reverted, so no PR file
             if "old_base" in case:  # it was opened before main reached the commit this task starts from
                 run_git(cwd, "checkout", "-q", "--detach", start + "^")
+            if case == "moved_pr_stacked":  # the PR is built on earlier work of this run
+                (cwd / "own.txt").write_text("ours, outside our paths\n")
+                run_git(cwd, "add", "own.txt")
+                run_git(cwd, *identity, "commit", "-qm", f"Own parent\n\nX-Agent: codex/{TASK}")
             (cwd / "unowned.txt").write_text("the holder's\n")
             run_git(cwd, "add", "unowned.txt")
             run_git(cwd, *identity, "commit", "-qm", "Holder edit")
@@ -2305,7 +2310,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
             run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
                     f"Placed change\n\nX-Agent: codex/{TASK}")
         if merged or case in {"worker_pushed", "takeover_pushed", "advanced_live", "stacked_live", "moved_pr",
-                              "moved_pr_outside", "moved_pr_unchanged", "moved_pr_old_base_open"}:
+                              "moved_pr_outside", "moved_pr_unchanged", "moved_pr_old_base_open",
+                              "moved_pr_stacked"}:
             branch = "pr-head" if case == "takeover_pushed" else "moved" if case.startswith("moved_pr") else store.read(TASK)["worktree_branch"]
             real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch}")
             published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
@@ -2313,14 +2319,16 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                 tip = published[0][1]
                 if case == "moved_pr_updated":  # GitHub updates the branch after the push; that head merges
                     tip = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", tip, "-m", "Update branch")
-                parents = [] if case in {"moved_pr_updated", "moved_pr_old_base", "worker_merged", "advanced_squash", "stacked_retargeted", "merged_then_new_main",
+                if case == "moved_pr_old_base_ahead":  # it merged before the run pushed more to its branch
+                    tip = given[0]["head"]
+                parents = [] if case in {"moved_pr_updated", "moved_pr_old_base", "moved_pr_old_base_ahead", "worker_merged", "advanced_squash", "stacked_retargeted", "merged_then_new_main",
                                          "unmerged_on_new_main"} else ["-p", tip]
                 commit = run_git(remote, *identity, "commit-tree", tip + "^{tree}", "-p", "main", *parents, "-m", "Land")
                 run_git(remote, "update-ref", "refs/heads/main", tip if case == "fast_forward_outside" else commit)
                 if case == "stacked_retargeted":
                     run_git(remote, "update-ref", "-d", "refs/heads/parent")
                 run_git(remote, "update-ref", "refs/pull/8/head", tip)
-                if case != "advanced_live_merge":
+                if case not in {"advanced_live_merge", "moved_pr_old_base_ahead"}:
                     run_git(remote, "update-ref", "-d", f"refs/heads/{branch}")
                 if case.endswith("_new_main"):
                     run_git(cwd, "fetch", "-q", str(remote), "main")
@@ -2352,7 +2360,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
                                        mergedAt=None, mergeCommit=None, isCrossRepository=False))
             base = "other" if case == "advanced_wrong_base" else "main"
             head = start if case == "advanced_wrong_head" else tip
-            if case == "moved_pr_updated":
+            if case in {"moved_pr_updated", "moved_pr_old_base_ahead"}:
                 head = run_git(remote, "rev-parse", "refs/pull/8/head")
             commit = "f" * 40 if case == "advanced_wrong_merge" else run_git(remote, "rev-parse", "main")
             when = "2001-01-01T00:00:00Z" if case == "advanced_stale_pr" else store.read(TASK)["started_at"]
@@ -2446,7 +2454,10 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
         assert (record["status"], record["error"]) == ("done", None) and not pushes
         assert record["delivery_merge_sha"] == run_git(remote, "rev-parse", "main") and record["head_sha"] == start
         return
-    if case == "moved_pr_old_base_open":  # nothing proves that work delivered: the worker merges the base first
+    if case == "moved_pr_stacked":
+        assert record["placement_landing_refusal"] == "outside_owned_paths: own.txt" and record["status"] == "failed"
+        return
+    if case in {"moved_pr_old_base_open", "moved_pr_old_base_ahead"}:  # nothing proves that work delivered: the worker merges the base first
         assert record["error"] == "placement_landing_refused:not_descendant" and not pushes
         return
     if case == "moved_pr_unchanged":

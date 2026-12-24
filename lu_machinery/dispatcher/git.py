@@ -1388,10 +1388,10 @@ def snapshot_delivery(spec: TaskSpec, record: dict) -> dict:
             if scoped:
                 ownership.verify_task_commits(partial(_verification_git, spec.worktree), base_sha, start_sha)
             raise
-        if inherited := ownership.inherited_heads(record):  # what an earlier holder committed is no delivery of this run
-            walked = local(["rev-list", f"{start_sha}..HEAD"]).stdout.split()
-            ahead = int(local(["rev-list", "--count", f"{start_sha}..HEAD", "--not",
-                               *(sha for sha in inherited if sha in walked)]).stdout)
+        # What an earlier holder committed is no delivery of this run.
+        taken, mine = ownership.taken_over(lambda *args: local([*args]).stdout, record, "HEAD", start_sha)
+        if taken:
+            ahead = len(mine) + int(local(["rev-list", "--count", "HEAD", "--not", start_sha, *taken]).stdout)
         delivery.update(head_sha=head, commits_ahead=ahead)
         # --ignore-submodules=none overrides submodule.<name>.ignore and diff.ignoreSubmodules, so a submodule
         # edit or new submodule commit is reported whatever the tree configures. stat_integrity forces
@@ -1671,7 +1671,7 @@ def _supplemental_paths(record: dict, snapshot: str, start: str,
         return ownership.delivered_paths(run, snapshot, upstream, start, other_bases=other_bases)
 
 
-def merged_delivery(record: dict) -> dict | None:
+def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:
     """The merged pull request that carries this task's delivery, or None when none is proven.
 
     A task that ends with its work merged has nothing left on its own branch to inspect: the
@@ -1688,7 +1688,8 @@ def merged_delivery(record: dict) -> dict | None:
     every path touched by commits since the task's recorded start, read from the PR's final head.
     The walk catches reverted edits and excludes inherited paths. The task's own head must be
     covered by the merged proof or independently published. A published snapshot outside the
-    merged proof also needs its own path walk when the task has an ownership scope.
+    merged proof also needs its own path walk when the task has an ownership scope. ``covered`` accepts no published
+    snapshot: the merged pull requests must contain it.
     """
     from lu_machinery.dispatcher import ownership
 
@@ -1766,7 +1767,7 @@ def merged_delivery(record: dict) -> dict | None:
                 # The exit snapshot may be a reset to the squash merge. Count the PR head's own range.
                 commits_expected = exact_delivery or bool(run("rev-list", "--max-count=1", f"{start}..{pr_head}"))
                 history = ownership.delivered_paths(run, pr_head, parent, start, commits_expected=commits_expected,
-                                                    inherited=ownership.inherited_heads(record))
+                                                    record=record)
                 # GitHub can merge the base into the PR after the worker's last push.
                 snapshot_covered = (snapshot_covered or exact_snapshot or snapshot == merge_sha or
                                     snapshot in run("rev-list", pr_head, "--not", parent, start).splitlines())
@@ -1781,7 +1782,7 @@ def merged_delivery(record: dict) -> dict | None:
             if record.get("merged_delivery_exclusions") and not strong_delivery:
                 return None  # only family-prefix evidence cannot resolve the mixed-task ambiguity
             if not snapshot_covered:
-                if not snapshot:
+                if covered or not snapshot:
                     return None
                 tip, merged = _canonical_publication(
                     record, f"refs/heads/{record.get('publish_branch') or record['worktree_branch']}", snapshot)
@@ -2272,7 +2273,7 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
             upstream, published = _placed_upstream(record, tree, run, branch, tip, held)
             paths = sorted(set(ownership.delivered_paths(
                 run, tip, upstream, start, commits_expected=True,
-                inherited=ownership.inherited_heads(record))) - {""})
+                record=record)) - {""})
             if refuse_paths(paths):
                 raise refuse("outside_owned_paths")
             # Only ownership excludes upstream. Keep the original bundle-wide LFS check, including
@@ -2304,7 +2305,7 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
             # on since, and it may have merged with this tip in it: settlement then finds the same merge.
             given_work = set(ownership.inherited_heads(record)).intersection(
                 run("rev-list", tip, "--not", start, upstream).split())
-            published = bool(given_work) and merged_delivery(dict(record, head_sha=tip, commits_ahead=1)) is not None
+            published = bool(given_work) and merged_delivery(dict(record, head_sha=tip, commits_ahead=1), covered=True) is not None
             if given_work and not published:
                 raise refuse("given_pr_differs")
         if held != tip and not published:

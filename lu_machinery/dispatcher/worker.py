@@ -1519,7 +1519,7 @@ def _enforce_delivery(record: dict) -> None:
                     upstream_sha = run("rev-parse", "--verify", "refs/heads/upstream^{commit}")
                     paths = ownership.delivered_paths(run, record["head_sha"], upstream_sha, start_sha,
                                                       commits_expected=True,
-                                                      inherited=ownership.inherited_heads(record))
+                                                      record=record)
                 if "audit_before" in record or "audit_peer" in record:
                     record["audit_committed"] = [path for path in paths if path]
                 cause = _outside_cause(paths, owned)
@@ -3384,7 +3384,8 @@ def _tip_merged(record: dict, tree: Path, bundle: Path) -> bool:
         tip = git._verification_git(tree, "bundle", "list-heads", str(bundle)).split()[0]
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return False
-    return git.merged_delivery(dict(record, head_sha=tip, commits_ahead=1)) is not None
+    # Without a count, only the run's own and accepted pull requests are asked, as settlement asks them after this.
+    return git.merged_delivery(dict(record, head_sha=tip, commits_ahead=0), covered=True) is not None
 
 
 def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:

@@ -2393,7 +2393,7 @@ def accept_task_pr(
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
     task = store.read(successor, missing_ok=True)
-    # What the task already holds, or wrote on its own branch, is not taken over: that would make its commits inherited.
+    # What the task already holds, or publishes on its own branch, is not taken over from anyone.
     if (task is not None and not custody and not predecessor and _in_scope(task, repo, number)
             and number not in [given["number"] for given in ownership.given_prs(task)]
             and pr["headRefName"] not in (task.get("publish_branch"), task.get("worktree_branch"))
@@ -2434,8 +2434,6 @@ def _give_pr(
     store.read(to)  # an unknown task never creates a lock file
     # The task's lock keeps it out of settlement until it owns the PR. The relay takes the two locks in this order too.
     with store.task_state_lock(store.record_path(to)):
-        if any(to in _commit_task_ids(commit) for commit in pr.get("commits") or []):
-            raise OwnershipError(f"the PR already has commits of {to}; they would count as another task's")
         again = _gh_pr(repo, number, fields=fields)
         if any(again.get(name) != pr.get(name) for name in ("state", "headRefOid", "headRefName", "baseRefName", "baseRefOid")):
             raise OwnershipError("the PR changed while it was read; run the command again")

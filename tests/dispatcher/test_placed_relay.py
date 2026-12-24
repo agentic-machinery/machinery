@@ -308,9 +308,9 @@ def test_one_dispatch_takes_five_foreign_prs_in_a_row(scoped, capsys, scope):
     assert scoped.path.read_bytes() == before
 
 
-@pytest.mark.parametrize("own", ["branch", "ledger", "commit"])
-def test_a_scoped_task_never_inherits_its_own_commits(scoped, capsys, own):
-    """Defect class: accepting a PR with the task's own work in it hides that work from the owned-path check."""
+@pytest.mark.parametrize("own", ["branch", "ledger"])
+def test_a_scoped_task_never_takes_over_its_own_pr(scoped, capsys, own):
+    """Defect class: accepting its own PR hides the task's work from the owned-path check and grants it files."""
     scoped.scope("all")
     record = json.loads(scoped.path.read_text())
     if own == "ledger":  # it holds the PR already, by queue custody
@@ -318,10 +318,8 @@ def test_a_scoped_task_never_inherits_its_own_commits(scoped, capsys, own):
         with pr_ownership.locked(ledger) as data:
             data["handoffs"][f"{REPO}#21"] = {"successor": TASK, "predecessor": "holder", "head": "a" * 40, "custody": [],
                                              "accepted_at": "2026-12-23T00:00:00+00:00", "rerun_allowance": "unspent"}
-    if own == "commit":  # a stacked PR
-        scoped.pr["commits"] = [{"oid": "1" * 40, "messageHeadline": "Fix", "messageBody": f"X-Agent: codex/{TASK}"}]
     code = scoped.accept(21, record["worktree_branch"] if own == "branch" else "claude/holder")
-    assert (code == 0) is (own != "commit"), capsys.readouterr().out
+    assert code == 0, capsys.readouterr().out
     assert not ownership.inherited_heads(json.loads(scoped.path.read_text()))
 
 
