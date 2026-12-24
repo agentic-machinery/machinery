@@ -287,7 +287,8 @@ def exit_dialog_open(text: str) -> bool:
 
     A permission prompt shows the command above its choices, so its last choice 1 is "Yes" whatever the command says.
     """
-    choices = [match[1] for line in text.splitlines()[-8:] if (match := EXIT_CHOICE_RE.match(line))]
+    lines = [line for line in text.splitlines() if line.strip()]
+    choices = [match[1] for line in lines[-8:] if (match := EXIT_CHOICE_RE.match(line))]
     return bool(choices) and choices[-1].startswith(EXIT_DIALOG[1])
 
 
@@ -972,7 +973,8 @@ class Guard:
             done_seen=done,
             nudges=0,
             last_nudge=None,
-            done_floor=None,
+            # A handoff posted before the prompt is older than ``since``; it counts from the start of this watch.
+            done_floor=s.get("watch_since") if done else None,
             anchor_sendbacks=0,
             anchor_alerts=[],
             anchor_blocked=False,

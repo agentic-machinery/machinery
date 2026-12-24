@@ -1514,7 +1514,8 @@ def test_exit_dialog_is_answered_with_exit_and_stop_tasks(
     """Defect class: exit polling multiplies lane delays, waits after exit or bypasses a safety guard."""
     h = Harness(tmp_path, **{session: claude_pane(70) for session in sessions})
     h.tick(*sessions)
-    dialog = claude_text(71, "1. Exit and stop tasks", "2. Move to background and exit")
+    # tmux pads a tall pane with empty lines.
+    dialog = claude_text(71, "1. Exit and stop tasks", "2. Move to background and exit") + "\n" * 10
     waits: list[float] = []
     elapsed = 0.0
     h.guard.tmux.monotonic = lambda: elapsed
@@ -3020,6 +3021,21 @@ def test_only_a_posted_handoff_behind_a_question_is_relaunched(tmp_path: Path, p
         h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == typed
     assert any("respawn-pane" in call for call in h.fake.calls) is posted
+
+
+def test_a_handoff_posted_before_the_prompt_is_relaunched_behind_a_question(tmp_path: Path) -> None:
+    """A lane that hands off early, as its prompt asks, would stand behind the question for good."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
+    h.tick("infra-muse")
+    lane = next(lane for lane in h.guard.registry.lanes if lane.session == "infra-muse")
+    h.advance(1)
+    h.posted[lane.sender] = cg.iso(h.moment)
+    h.pane("infra-muse").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    for _ in range(4):
+        h.advance(5)
+        h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == []
+    assert any("respawn-pane" in call for call in h.fake.calls)
 
 
 # The table of the auto mode trial, which the watch above makes safe (#3456 AC-07).
