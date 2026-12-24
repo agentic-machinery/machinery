@@ -1,12 +1,10 @@
 # What we defend against
 
-Draft awaiting approval under [rules core](../../agents_extensions/shared/rules/core.md) P6. The operator or council may approve it.
-
-It collects rules we already have on one page, so that an author or reviewer can tell a real danger from an imagined one. If it ever disagrees with a source linked here, the source is right.
+This page collects rules we already have, so that an author or reviewer can tell a real danger from an imagined one. If it ever disagrees with a source linked here, the source is right.
 
 ## Who and what
 
-The repository is public, and Ukraine is at war with Russia: "the enemy reads it too" (P8). We protect the project and its people, our credentials, private and personal data, our bulk data, and what reaches `main`.
+The repository is public, and Ukraine is at war with Russia: "the enemy reads it too" ([rules core](../../agents_extensions/shared/rules/core.md), P8). We protect the project and its people, our credentials, private and personal data, our bulk data, and what reaches `main`.
 
 | Danger | What we do | Rule |
 | --- | --- | --- |
