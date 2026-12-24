@@ -892,17 +892,7 @@ class AcpxDiscussionController:
             raise AcpxDiscussionError("LU_ACPX_TRANSPORT=active is required by acp-discuss")
         if not prompt.strip():
             raise AcpxDiscussionError("prompt must be non-empty")
-        normalized_participants = tuple(str(item).strip().lower() for item in participants)
-        if (
-            not MIN_PARTICIPANTS <= len(normalized_participants) <= MAX_PARTICIPANTS
-            or len(set(normalized_participants)) != len(normalized_participants)
-            or any(item not in SUPPORTED_PARTICIPANTS for item in normalized_participants)
-        ):
-            raise AcpxDiscussionError(
-                f"participants must name {MIN_PARTICIPANTS} to {MAX_PARTICIPANTS} distinct "
-                "enabled ACP seats: "
-                + ", ".join(sorted(SUPPORTED_PARTICIPANTS))
-            )
+        normalized_participants = _distinct_enabled_seats(participants)
         if len(prompt.encode("utf-8")) * len(normalized_participants) > CONTENT_BUDGET_BYTES:
             raise AcpxDiscussionError("prompt exceeds the deterministic ACPX content budget")
         if rounds < 1 or rounds > MAX_ROUNDS:
@@ -1238,6 +1228,22 @@ class AcpxDiscussionController:
         }
 
 
+def _distinct_enabled_seats(participants: Sequence[str]) -> tuple[str, ...]:
+    """Return the normalized seats, or raise when the list has a wrong count, a repeated seat or an unknown one."""
+    seats = tuple(str(item).strip().lower() for item in participants)
+    if (
+        not MIN_PARTICIPANTS <= len(seats) <= MAX_PARTICIPANTS
+        or len(set(seats)) != len(seats)
+        or any(item not in SUPPORTED_PARTICIPANTS for item in seats)
+    ):
+        raise AcpxDiscussionError(
+            f"participants must name {MIN_PARTICIPANTS} to {MAX_PARTICIPANTS} distinct "
+            "enabled ACP seats: "
+            + ", ".join(sorted(set(SUPPORTED_PARTICIPANTS) - set(ACPX_TEXT_ONLY_REFUSALS)))
+        )
+    return seats
+
+
 def require_discussion_seats(participants: Sequence[str], models: Mapping[str, str] | None) -> None:
     """Raise ``AcpxDiscussionError`` for a Kimi seat or model, or a seat that cannot start without tools.
 
@@ -1270,7 +1276,9 @@ def require_discussion_seats(participants: Sequence[str], models: Mapping[str, s
 
 
 def run_discussion(**kwargs: Any) -> dict[str, Any]:
-    require_discussion_seats(kwargs.get("participants") or PARTICIPANTS, kwargs.get("models"))
+    participants = kwargs.get("participants") or PARTICIPANTS
+    require_discussion_seats(participants, kwargs.get("models"))
+    _distinct_enabled_seats(participants)  # the store below creates files, so a wrong list must stop here
     root_arg = kwargs.pop("root", None)
     # The plane is the shared-state anchor's, never the discussion's working directory.
     root = Path(root_arg) if root_arg is not None else default_plane_root()

@@ -643,21 +643,14 @@ independence. Sealed review commands remain retired.
 
 #### Explicit comparison pilot
 
-Run the dedicated pilot only from a dispatch/registered worktree. The prompt
-arrives on stdin rather than argv:
-
-```bash
-printf '%s\n' 'Reply with exactly READY.' |
-  LU_ACPX_TRANSPORT=shadow \
-  .venv/bin/python -m lu_machinery.agent_runtime.acpx_pilot \
-  --target grok --cwd . --task-id pilot-6063 \
-  --correlation-id pilot-6063-grok-v1 \
-  --idempotency-key pilot-6063-grok-v1
-```
-
-No target is open today. `--target codex` is refused before the native call,
+The pilot (`lu_machinery.agent_runtime.acpx_pilot`) has no open target today, so
+there is no command to run. `--target codex` is refused before the native call,
 because that ACP seat [cannot be started without tools](acp-capability-refusals.md#codex-adapter).
-Grok, whose adapter selects the existing cached login, is closed for the fleet.
+Grok is closed for the fleet. The rest of this section describes the contract for
+a later target.
+
+The pilot runs only from a dispatch or registered worktree and takes the prompt
+on stdin rather than argv.
 
 This surface calls the native seat first and exactly one ACPX shadow second.
 The native outcome and exit disposition remain authoritative even when the
