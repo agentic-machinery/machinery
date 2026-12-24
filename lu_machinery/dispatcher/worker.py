@@ -3234,6 +3234,9 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 if child.returncode is None:
                     _end_lingering(child, spec)
     finally:
+        with contextlib.suppress(OSError, ValueError):  # as on main: no input reaches a run whose provider has ended
+            record["settling_at"] = store.now()
+            store.replace(record, path, require_existing=True)
         retain_sources = spec.mode == "read-only" and providers.is_ukrainian_content_task(spec.options)
         if retain_sources and spec.agent == "agy":
             # Retain matching Sources bodies in the provider stream before the peer seals it.

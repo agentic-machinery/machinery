@@ -2821,6 +2821,8 @@ printf '%s\\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Pla
                                               worktree=checkout, run_dir=out, peer_state=peer, blobs=blobs)
         if code != 0:
             pytest.fail((out / "stderr").read_text())
+        # The peer hands no input to a run whose provider has ended (#3472 F1).
+        assert json.loads((out / ".task" / "task.json").read_text())["settling_at"]
         if turn:
             assert not (out / placement.COMMITS_BLOB).exists()
             with monkeypatch.context() as caller:

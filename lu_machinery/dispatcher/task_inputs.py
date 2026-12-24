@@ -52,6 +52,7 @@ PRIVATE_INPUT_FORBIDDEN_AGENTS = frozenset({"muse", "opencode"})
 # Bound run nonces to safe single-component ASCII tokens so staged filenames stay deterministic and portable.
 _RUN_NONCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_STAGE_TEMP_RE = re.compile(r"\.stage\.[0-9a-f]{32}\.tmp")  # uuid4().hex, see _write_staged_file
 
 # Any presence of these variables (even empty) marks a dispatched worker, never the CTO seat.
 _WORKER_MARKERS = (*cto_safe_mode._WORKER_MARKERS, "LU_PLACED_LAUNCH", "LU_AGY_REVIEW_BROKER")
@@ -486,9 +487,9 @@ def verify_sources(
 
 
 def _drop_interrupted_link(inputs_fd: int, published: os.stat_result) -> None:
-    """Remove the temporary name that a writer stopped between link and unlink left on its published file."""
+    """Remove the temporary name that ``_write_staged_file``, stopped between link and unlink, left on its file."""
     with os.scandir(inputs_fd) as entries:
-        names = [entry.name for entry in entries if entry.name.startswith(".stage.") and entry.name.endswith(".tmp")]
+        names = [entry.name for entry in entries if _STAGE_TEMP_RE.fullmatch(entry.name)]
     for name in names:
         if os.path.samestat(os.stat(name, dir_fd=inputs_fd, follow_symlinks=False), published):
             os.unlink(name, dir_fd=inputs_fd)
@@ -506,12 +507,9 @@ def _check_existing_staged(inputs_fd: int, filename: str, expected_data: bytes) 
         raise _refuse("destination_conflict", "unreadable destination file") from exc
     try:
         info = os.fstat(fd)
-        if info.st_nlink == 2:
-            _drop_interrupted_link(inputs_fd, info)
-            info = os.fstat(fd)
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
+            or info.st_nlink not in (1, 2)
             or info.st_uid != os.geteuid()
             or (info.st_mode & 0o777) != 0o400
             or info.st_size != len(expected_data)
@@ -526,7 +524,11 @@ def _check_existing_staged(inputs_fd: int, filename: str, expected_data: bytes) 
             chunks.append(chunk)
             remaining -= len(chunk)
         existing = b"".join(chunks)
-        if os.fstat(fd).st_nlink != 1 or existing != expected_data:
+        if existing != expected_data:
+            raise _refuse("destination_conflict")
+        if info.st_nlink == 2:
+            _drop_interrupted_link(inputs_fd, info)
+        if os.fstat(fd).st_nlink != 1:
             raise _refuse("destination_conflict")
         return True
     finally:

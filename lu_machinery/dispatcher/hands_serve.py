@@ -708,24 +708,38 @@ class Host:
         with self.locked():
             run = self._open_run(h)
             launches = self.launches(h)
-            # ``deactivating``: the worker has exited and the unit only runs its ``ExecStopPost``.
-            if not launches or self._unit_state(placement_base.unit_name(h, launches[-1])) not in ("activating", "active"):
+            if not launches:
                 raise Refusal("target_task_not_running")
             tasks = self.launch_dir(h, launches[-1]) / "out" / ".task"
-            record = _read_doc(tasks / "task.json")
-            if record is None:
-                raise Refusal("target_task_not_started")  # the checkout is still being set up
+            record = self._live_worker(h, launches[-1])
             identity = _read_doc(run / "run.json") or {}
             if (record.get("task_id"), record.get("run_nonce")) != (identity.get("task_id"), identity.get("nonce")):
                 raise Refusal("identity_mismatch")
             item = task_inputs.VerifiedTaskResult(source_task_id, source_nonce, sha256, data, {})
             try:
-                rows, _ = task_inputs.stage_into_inputs(
+                rows, created = task_inputs.stage_into_inputs(
                     record["task_id"], [item], tasks_root=tasks, create_dir=record.get("mode") != "read-only",
                     extra_existing=task_inputs._bound_input_count(record))
             except ValueError as exc:
                 raise Refusal(task_inputs.refusal_code(exc)) from None
+            try:
+                self._live_worker(h, launches[-1])
+            except Refusal:  # it ended during the write: take back what this call wrote
+                task_inputs.rollback_staged(record["task_id"], rows, created_dir=created, tasks_root=tasks)
+                raise
             return {"status": rows[0][2]}
+
+    def _live_worker(self, h: str, n: int) -> dict[str, Any]:
+        """The task record of launch ``n`` while its provider runs. As on main, ``settling_at`` ends that time."""
+        # ``deactivating``: the worker has exited and the unit only runs its ``ExecStopPost``.
+        if self._unit_state(placement_base.unit_name(h, n)) not in ("activating", "active"):
+            raise Refusal("target_task_not_running")
+        record = _read_doc(self.launch_dir(h, n) / "out" / ".task" / "task.json")
+        if record is None:
+            raise Refusal("target_task_not_started")  # the checkout is still being set up
+        if record.get("settling_at"):
+            raise Refusal("target_task_not_running")
+        return record
 
     def _drop_input(self, meta_path: Path, part: Path) -> None:
         placement_base._unlink_durable(part)
