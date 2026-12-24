@@ -1684,7 +1684,7 @@ def test_relayed_dispatch_idempotency_ledger_persists_in_artifacts_and_reconcile
 
 @pytest.fixture
 def aged_store(tmp_path, monkeypatch):
-    """A task store holding files from before a turn: ``begin()`` starts it, and every later write is newer."""
+    """A task store holding files from before a run: ``begin()`` starts one, and every later write is newer."""
     root = tmp_path / "tasks"
     (root / "archive").mkdir(parents=True)
     monkeypatch.setattr(store, "tasks_dir", lambda: root)
@@ -1696,14 +1696,14 @@ def aged_store(tmp_path, monkeypatch):
                                     "status": "running", **fields}))
         return path
 
-    def begin(**fields):
-        turn = {"schema_version": 2, "task_id": "turn", "run_nonce": "a" * 32, "status": "running",
-                "started_at": store.now(), **fields}
-        # A file's time comes from a coarser clock than the turn's: go on once that clock has passed the start.
-        started = store.parse_utc_timestamp(turn["started_at"]).timestamp()
-        while write("turn.json", **turn).stat().st_ctime < started:
+    def begin(name="turn.json", **fields):
+        run = {"schema_version": 2, "task_id": "turn", "run_nonce": "a" * 32, "status": "running",
+               "started_at": store.now(), **fields}
+        # A file's time comes from a coarser clock than the run's: go on once that clock has passed the start.
+        started = store.parse_utc_timestamp(run["started_at"]).timestamp()
+        while write(name, **run).stat().st_ctime < started:
             pass
-        return turn
+        return run
 
     return SimpleNamespace(root=root, write=write, begin=begin)
 
@@ -1719,8 +1719,12 @@ def test_settlement_readers_do_not_open_records_older_than_the_run(aged_store, t
     old.add(aged_store.write("archive/old-archived.json").name)
     (aged_store.root / "old-damaged.json").write_text("{")
     old.add("old-damaged.json")
+    moved = aged_store.write("old-moved.json")
     turn = aged_store.begin(worktree_path=str(tree))
     aged_store.write("child.json", worktree_path=str(tree), **CHILD)
+    os.link(moved, aged_store.root / "archive" / moved.name)  # the archiver's move, which renews ctime
+    moved.unlink()
+    old.add(moved.name)
     opened, real_open = [], os.open
 
     def spy(path, *args, **kwargs):
@@ -1746,24 +1750,28 @@ def test_settlement_readers_do_not_open_records_older_than_the_run(aged_store, t
         assert "child.json" in opened and not old & set(opened), name
 
 
-@pytest.mark.parametrize("arrival", ["written", "rewritten", "archived", "linked", "misnamed"])
+@pytest.mark.parametrize("arrival", ["written", "rewritten", "archived", "moved_in", "linked", "misnamed"])
 def test_damaged_file_that_arrived_during_the_turn_still_blocks_done(aged_store, tmp_path, arrival):
     """Defect class: the age check hides a damaged or misnamed file that could be this turn's live child."""
     path = aged_store.root / "suspect.json"
     label = "suspect.json"
     target = tmp_path / "target.json"
     target.write_text("{}")
-    if arrival in ("rewritten", "archived"):
+    outside = tmp_path / "outside.json"
+    outside.write_text("{")
+    if arrival == "rewritten":
         path.write_text("{")
     if arrival == "linked":  # the link itself is older than the turn; what it names is not
         path.symlink_to(target)
     turn = aged_store.begin()
-    if arrival in ("written", "rewritten"):
+    if arrival in ("written", "rewritten", "archived"):
         path.write_text('{"parent_task_id": "turn"')
-    elif arrival == "archived":  # the archiver's move: link, then unlink
-        label = f"archive/{path.name}"
-        os.link(path, aged_store.root / label)
-        path.unlink()
+        if arrival == "archived":  # the archiver's move: link, then unlink
+            label = f"archive/{path.name}"
+            os.link(path, aged_store.root / label)
+            path.unlink()
+    elif arrival == "moved_in":  # it keeps the old time of its last write
+        outside.rename(path)
     elif arrival == "linked":
         target.write_text(json.dumps({"schema_version": 2, "task_id": "suspect", **CHILD}))
     else:
@@ -1786,17 +1794,20 @@ def test_damaged_claim_written_during_the_run_still_keeps_its_tree(aged_store, t
         ignored_task_output.matching_worktree_records(tree, aged_store.root, repo_root=tmp_path, not_before=cutoff)
 
 
-@pytest.mark.parametrize("name", ["adopted.json", "archive/adopted.20261201T000000Z.archived.json", "renamed.json"])
+@pytest.mark.parametrize("name", ["adopted.json", "archive/adopted.json", "renamed.json"])
 def test_adopted_child_older_than_its_new_turn_is_still_found(aged_store, name):
-    """Defect class: a successor loses a live child it took over, because that child began before it did."""
-    aged_store.write(name, task_id="adopted", parent_task_id="earlier-turn", parent_run_nonce="b" * 32)
+    """Defect class: a successor loses a live child it took over, or a copy that contradicts it, for being older."""
     (aged_store.root / "old-damaged.json").write_text("{")
+    child = aged_store.begin(name, task_id="adopted", run_nonce="c" * 32,
+                             parent_task_id="earlier-turn", parent_run_nonce="b" * 32)
+    aged_store.write("copy.json", **child)  # identical until the child's record moves on
     turn = aged_store.begin(**{lineage.ADOPTED_CHILDREN_KEY: [{"task_id": "adopted", "run_nonce": "c" * 32}]})
+    aged_store.write(name, **child, last_output="later")
     scan = worker._scan_turn_children(turn)
-    if name == "renamed.json":  # not found by name, so every older file is read, and the damaged ones refuse
-        assert scan["unreadable"] == ["old-damaged.json", name]
+    if name == "renamed.json":  # its start is unknown, so every older file is read, and the damaged one refuses
+        assert scan["unreadable"] == ["copy.json", "old-damaged.json", name]
     else:
-        assert scan["live"] == ["adopted"] and scan["unreadable"] == []
+        assert scan["live"] == ["adopted"] and scan["unreadable"] == ["copy.json"]
 
 
 @pytest.mark.parametrize("started_at", [None, "yesterday", "2999-01-01T00:00:00+00:00"])

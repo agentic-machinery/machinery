@@ -1024,8 +1024,8 @@ def _scan_turn_children(record: dict) -> dict:
 
     A file last written before this turn started (``store.run_cutoff``) is not opened: a child names its
     parent when its record is created, so whatever that file holds, it is no child of this turn. Only an
-    adopted child can be older. Its files are found by name and always read, and when one of those runs is
-    not found that way every file is read.
+    adopted child can be older, so the scan then goes back to the start of the oldest one, and reads every
+    file when the record of one of those runs cannot say when it started.
     """
     from lu_machinery.orchestration.dispatch_admission import (
         _is_valid_run_identity,
@@ -1035,7 +1035,6 @@ def _scan_turn_children(record: dict) -> dict:
     from lu_machinery.orchestration.task_record_store import (
         ARCHIVE_DIR_NAME,
         TaskIdentityMismatch,
-        candidate_task_record_names,
         parse_task_record,
         task_archive_lock,
         written_before,
@@ -1045,9 +1044,13 @@ def _scan_turn_children(record: dict) -> dict:
     own_nonce = record.get("run_nonce")
     # Runs taken over from the turn that handed off to this one; their records still name that turn as parent.
     adopted = {(row["task_id"], row["run_nonce"]) for row in record.get(lineage.ADOPTED_CHILDREN_KEY) or ()}
-    cutoff = store.run_cutoff(record)
-    skipped: list[tuple[Path, str, str]] = []
-    unfound = set(adopted)
+    cutoffs = [store.run_cutoff(record)]
+    try:
+        cutoffs += [store.run_cutoff(store.read(*child) or {}) for child in adopted]
+    except (OSError, ValueError):
+        cutoffs.append(None)
+    known = [cutoff for cutoff in cutoffs if cutoff is not None]
+    cutoff = min(known) if len(known) == len(cutoffs) else None
     children: dict[tuple[str, str | None, str | None], dict] = {}
     live: list[str] = []
     unknown: list[str] = []
@@ -1061,8 +1064,6 @@ def _scan_turn_children(record: dict) -> dict:
         tid = other.get("task_id")
         if tid == own_id:
             return
-        if isinstance(other.get("run_nonce"), str):
-            unfound.discard((tid, other["run_nonce"]))
         parent_nonce = other.get("parent_run_nonce")
         nonce_malformed = parent_nonce is not None and not _is_valid_run_identity(parent_nonce)
         if (tid, other.get("run_nonce")) not in adopted and (other.get("parent_task_id") != own_id or (
@@ -1124,18 +1125,11 @@ def _scan_turn_children(record: dict) -> dict:
             return
         classify(parsed, listed.stem, f"{key_prefix}:{listed.name}")
 
-    def scan_directory(candidates: list[Path], label_prefix: str, key_prefix: str) -> None:
-        names = [listed.name for listed in candidates]
-        adopted_names = {name for task_id, _ in adopted for name in candidate_task_record_names(task_id, names)}
-        for listed in candidates:
-            if listed.name not in adopted_names and written_before(listed, cutoff):
-                skipped.append((listed, label_prefix, key_prefix))
-            else:
-                scan_entry(listed, label_prefix, key_prefix)
-
     try:
         with task_archive_lock(root):
-            scan_directory(scan_record_candidates(root), "", "hot")
+            for listed in scan_record_candidates(root):
+                if not written_before(listed, cutoff):
+                    scan_entry(listed, "", "hot")
             archive_dir = root / ARCHIVE_DIR_NAME
             try:
                 archive_dir.lstat()
@@ -1152,10 +1146,9 @@ def _scan_turn_children(record: dict) -> dict:
                 except OSError:
                     unreadable.append(ARCHIVE_DIR_NAME)
                     archive_candidates = []
-                scan_directory(archive_candidates, f"{ARCHIVE_DIR_NAME}/", "archive")
-            if unfound:
-                for entry in skipped:
-                    scan_entry(*entry)
+                for listed in archive_candidates:
+                    if not written_before(listed, cutoff):
+                        scan_entry(listed, f"{ARCHIVE_DIR_NAME}/", "archive")
     except (OSError, ValueError):
         unreadable.append("task_store_unreadable")
     return {
