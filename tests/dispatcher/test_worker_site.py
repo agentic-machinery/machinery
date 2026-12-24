@@ -11,7 +11,6 @@ import pytest
 
 import lu_machinery
 from lu_machinery.dispatcher import worker
-from lu_machinery.dispatcher.admission import worker_memory_cap_bytes
 from lu_machinery.dispatcher.environment import WORKER_SHELL, WORKER_SITE, child_env
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.dispatcher.worker import _supervisor_trace_env
@@ -59,14 +58,58 @@ def test_limit():
     assert int(subprocess.check_output([sys.executable, "-c", SHOW])) == {limit} * 1024**2
 """
 
+# A pytest run whose worker has a cap of {mib} MiB, whatever this host sets.
+CAPPED = """
+import sys, lu_worker_test_slots, pytest
+lu_worker_test_slots.worker_cap = lambda: {mib} * 1024**2
+sys.exit(pytest.main(["-q", *sys.argv[1:]]))
+"""
+
+# After each test that grows, one that needs what the failed test held.
 GROWS = """
-def test_before(): pass
-def test_grows():
+import resource, unittest
+import pytest
+
+AT_START = resource.getrlimit(resource.RLIMIT_DATA)[0]
+def grow(step=lambda n: bytearray(1024**2)):
     held = []
     while True:
-        held.append({step})
-def test_after():
-    assert len(bytearray(200 * 1024**2))  # what the failed test held is free again
+        held.append(step(len(held)))
+def fits():
+    assert len(bytearray(200 * 1024**2))
+
+@pytest.fixture
+def grows_in_setup():
+    grow()
+@pytest.fixture
+def grows_in_teardown():
+    yield
+    grow()
+@pytest.fixture
+def fails_in_teardown():
+    yield
+    raise ValueError
+
+def test_the_limit_is_there_before_the_file(): assert AT_START == 400 * 1024**2
+def test_large_steps(): grow()
+def test_fits_1(): fits()
+def test_small_steps(): grow(str)
+def test_fits_2(): fits()
+def test_setup(grows_in_setup): pass
+def test_fits_3(): fits()
+def test_teardown(grows_in_teardown): pass
+def test_fits_4(): fits()
+def test_group(grows_in_teardown, fails_in_teardown): pass
+def test_fits_5(): fits()
+def test_wrapped():
+    try:
+        grow()
+    except MemoryError as error:
+        raise ValueError from error
+def test_fits_6(): fits()
+class TestOfUnittest(unittest.TestCase):
+    def test_a_grows(self): grow()
+    def test_b_fits(self): fits()
 """
 
 
@@ -145,21 +188,25 @@ def test_a_worker_without_a_product_root_can_run_one_file(tmp_path, worker_env) 
 
 def test_a_worker_s_test_process_may_use_half_of_the_worker_s_cap(tmp_path, worker_env) -> None:
     """Defect class: one pytest process of a worker takes the memory of the whole server (#3162)."""
-    half = worker_memory_cap_bytes("workspace-write") // 2 // 1024**2
-    _finish(_start(tmp_path / "suite", READS_ITS_LIMIT.format(limit=half), worker_env))
+    _finish(_start(tmp_path / "suite", READS_ITS_LIMIT.format(limit=4096), worker_env, "-c", CAPPED.format(mib=8192)))
 
 
-@pytest.mark.parametrize(("step", "workers"), [
-    ("bytearray(1024**2)", ()), ("str(len(held))", ()), ("bytearray(1024**2)", ("-n", "1")),
-], ids=["large_steps", "small_steps", "xdist"])
-def test_a_growing_test_fails_alone_and_names_the_limit(tmp_path, worker_env, step, workers) -> None:
-    """Defect class: a test at the limit takes the whole run with it, or fails without saying what to do."""
-    env = {**worker_env, "LU_TEST_PROCESS_MEMORY_MIB": "400"}  # reached quickly
-    run = _start(tmp_path / "suite", GROWS.format(step=step), env, "-m", "pytest", "-q", *workers)
+@pytest.mark.parametrize("workers", [(), ("-n", "1")], ids=["serial", "xdist"])
+def test_a_growing_test_fails_alone_and_names_the_limit(tmp_path, worker_env, workers) -> None:
+    """Defect class: a test at the limit fails the next one too, or fails without saying what to do."""
+    run = _start(tmp_path / "suite", GROWS, worker_env, "-c", CAPPED.format(mib=800), *workers)
     output, _ = run.communicate(timeout=120)
     assert run.returncode == 1, output
-    assert "1 failed, 2 passed" in output
-    assert "memory limit of 400 MiB" in output and "Run one test process at a time" in output
+    # Two of the seven grow in teardown, after their test has passed.
+    assert "4 failed, 10 passed, 3 errors" in output
+    assert output.count("memory limit of 400 MiB") == output.count("Run one test process at a time") == 7
+
+
+def test_a_test_file_that_grows_on_import_names_the_limit(tmp_path, worker_env) -> None:
+    """Defect class: growth outside a test ends the run without saying what to do."""
+    body = "held = []\nwhile True: held.append(bytearray(1024**2))\n"
+    output, _ = _start(tmp_path / "suite", body, worker_env, "-c", CAPPED.format(mib=800)).communicate(timeout=120)
+    assert "1 error" in output and "memory limit of 400 MiB" in output
 
 
 def test_only_a_write_worker_gets_the_plugin_path(tmp_path, sources_product_root, monkeypatch) -> None:
@@ -172,44 +219,68 @@ def test_only_a_write_worker_gets_the_plugin_path(tmp_path, sources_product_root
     assert os.environ["PYTHONPATH"] == str(tmp_path / "elsewhere")
 
 
-def _bash(command: str, *options: str, **env: str) -> subprocess.CompletedProcess[str]:
+def _bash(command: str, *options: str, hook: Path = WORKER_SHELL, **env: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["bash", *options, "-c", command], capture_output=True, text=True, timeout=30, check=False,
-                          env={"PATH": os.environ["PATH"], "BASH_ENV": str(WORKER_SHELL), **env})
+                          env={"PATH": os.environ["PATH"], "BASH_ENV": str(hook), **env})
 
 
-def _cgroup(path: Path, *, kills: int, limit: str = str(6144 * MIB)) -> Path:
-    path.mkdir(exist_ok=True)
-    (path / "memory.events").write_text(f"low 0\nmax 9\noom 3\noom_kill {kills}\noom_group_kill 0\n")
-    (path / "memory.max").write_text(f"{limit}\n")
-    return path
+@pytest.fixture
+def capped(tmp_path: Path) -> tuple[Path, str]:
+    """The shell file on a made-up cgroup tree of 6144 MiB, and a command that counts two more stopped processes."""
+    group = tmp_path / Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
+    group.mkdir(parents=True, exist_ok=True)
+    events = group / "memory.events"
+    events.write_text("low 0\nmax 9\noom 3\noom_kill 1\noom_group_kill 0\n")
+    (group / "memory.max").write_text(f"{6144 * MIB}\n")
+    hook = tmp_path / "hook.bash"
+    hook.write_text(WORKER_SHELL.read_text().replace("/sys/fs/cgroup", str(tmp_path)))
+    return hook, f"sed -i 's/^oom_kill 1/oom_kill 3/' '{events}'"
 
 
-@pytest.mark.parametrize("options", [(), ("-l",), ("-euo", "pipefail")], ids=["plain", "login", "strict"])
-def test_a_stopped_command_names_the_limit_and_keeps_its_exit_status(tmp_path, options) -> None:
+@pytest.mark.parametrize(("command", "status"), [
+    ("{kill}; exit 137", 137), ("trap 'echo cleaned' EXIT; {kill}; exit 3", 3), ("exec {kill}", 0),
+    ("{kill}; kill -KILL $$", 137),
+], ids=["plain", "own_exit_trap", "exec", "shell_itself_stopped"])
+@pytest.mark.parametrize("options", [(), ("-l",), ("-euo", "pipefail")], ids=["default", "login", "strict"])
+def test_a_stopped_command_names_the_limit_and_keeps_its_exit_status(capped, options, command, status) -> None:
     """Defect class: a worker sees only `Killed` and repeats the command that took all its memory."""
-    group = _cgroup(tmp_path / "group", kills=2)
-    result = _bash('_lu_cgroup=$GROUP _lu_kills=0; exit 137', *options, GROUP=str(group))
-    assert result.returncode == 137
+    hook, kill = capped
+    result = _bash(command.format(kill=kill), *options, hook=hook)
+    assert result.returncode == status, result.stderr
     assert "MEMORY LIMIT: the kernel stopped 2 process(es)" in result.stderr
     assert "6144 MiB" in result.stderr and "one test process at a time" in result.stderr
-    assert result.stdout == ""
+    assert result.stdout == ("cleaned\n" if "trap" in command else "")
 
 
-@pytest.mark.parametrize("group", ["unchanged", "unreadable"])
-def test_a_command_that_lost_nothing_prints_nothing(tmp_path, group) -> None:
+def test_a_command_that_lost_nothing_prints_nothing(capped, tmp_path) -> None:
     """Defect class: an earlier kill, or a host without the counters, adds noise to every later command."""
-    _cgroup(tmp_path / "unchanged", kills=2)
-    result = _bash('_lu_cgroup=$GROUP _lu_kills=2; exit 5', "-eu", GROUP=str(tmp_path / group))
-    assert (result.returncode, result.stdout, result.stderr) == (5, "", "")
+    no_counters = tmp_path / "no_counters.bash"
+    no_counters.write_text(WORKER_SHELL.read_text().replace("/sys/fs/cgroup", str(tmp_path / "missing")))
+    for hook in (capped[0], no_counters):
+        result = _bash("exit 5", "-eu", hook=hook)
+        assert (result.returncode, result.stdout, result.stderr) == (5, "", "")
 
 
-def test_only_the_outermost_shell_is_changed() -> None:
-    """Defect class: a script a command runs gets a trap or a second raise, or a shell started by `exec` gets none."""
-    score = int(Path("/proc/self/oom_score_adj").read_text())
-    raised = min(1000, score + 300)
-    nested = _bash("cat /proc/self/oom_score_adj; bash -c 'trap -p EXIT; cat /proc/self/oom_score_adj'")
-    assert nested.stdout.split() == [str(raised), str(raised)]
-    assert "_lu_memory_report" in _bash("exec bash -c 'trap -p EXIT'").stdout
+@pytest.mark.parametrize("options", [(), ("-l",), ("-euo", "pipefail")], ids=["default", "login", "strict"])
+def test_a_command_sees_the_shell_it_would_have_without_the_file(tmp_path, options) -> None:
+    """Defect class: the file changes options, variables, arguments, traps or input of an ordinary command."""
+    shows = 'echo "$0 $# $2 $- $SHELLOPTS $REPLY"; shopt login_shell; trap -p; compgen -v | grep -i lu_; cat; false | true'
+    plain, hooked = (subprocess.run(
+        ["bash", *options, "-c", shows, "name", "a", "b  c"], input="input", capture_output=True, text=True, timeout=30,
+        check=False, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "REPLY": "answer", "LU_COMMAND_SHELL": marker,
+                          "BASH_ENV": str(WORKER_SHELL)}) for marker in ("1", ""))
+    assert (hooked.returncode, hooked.stdout, hooked.stderr) == (plain.returncode, plain.stdout, plain.stderr)
+
+
+def test_only_the_outermost_shell_raises_the_score(tmp_path) -> None:
+    """Defect class: each nested script raises the score again, or a script file started directly gets no raise."""
+    raised = str(min(1000, int(Path("/proc/self/oom_score_adj").read_text()) + 300))
+    script = tmp_path / "script.sh"
+    script.write_text("cat /proc/self/oom_score_adj\n")
+    assert _bash(f"cat /proc/self/oom_score_adj; bash {script}").stdout.split() == [raised, raised]
+    alone = subprocess.run(["bash", script], capture_output=True, text=True, timeout=30, check=False,
+                           env={"PATH": os.environ["PATH"], "BASH_ENV": str(WORKER_SHELL)})
+    assert alone.stdout.strip() == raised
 
 
 def test_only_a_write_worker_reads_the_shell_file(tmp_path, sources_product_root, monkeypatch) -> None:

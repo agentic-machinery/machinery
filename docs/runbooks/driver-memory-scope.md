@@ -459,15 +459,17 @@ part of the release:
 
 | What grows | Limit | What the worker sees |
 | --- | --- | --- |
-| A pytest process, or a process it starts | half of the worker's cap each, 4 GiB of its own memory (`RLIMIT_DATA`, set by `dispatcher/worker_site`). A run has at most two such processes | That test fails with `MemoryError` and a `memory limit` section. The other tests go on. |
-| Anything else: a script, a build, many processes together | the worker's cap of 8 GiB | The kernel stops the largest command. The command's output ends with `MEMORY LIMIT: ...`. |
+| A pytest process, or a process it starts | half of the worker's cap each, 4 GiB of its own memory (`RLIMIT_DATA`, set by `dispatcher/worker_site`). A run has at most two such processes | That test, fixture or test file fails with `MemoryError` and a `memory limit` section. What it held is freed and the other tests go on. |
+| Anything else: a script, a build, many processes together | the worker's cap of 8 GiB | The kernel stops the largest command. That command's output ends with `MEMORY LIMIT: ...`. |
 
 Both messages name the limit and say to run one test process at a time, by name.
 
 - `dispatcher/worker_shell.bash` prints the second message. Bash reads it before each command of a write
   worker (`BASH_ENV`). It also raises the command's `oom_score_adj` by 300 above the provider's, so the
-  kernel takes a command first even when the provider is the largest process. It changes only the outermost
-  shell, not the scripts below it. A command that sets its own `EXIT` trap loses the message, not the limit.
+  kernel takes a command first even when the provider is the largest process. The provider's shell then runs
+  the command in a shell of its own, waits and reports. So the message also comes after a command that uses
+  `exec`, sets an `EXIT` trap or is itself stopped. Shells below it are unchanged. A command under `sh`, or a
+  script file started without `bash -c`, gets the limit but no message.
 - Coordinator turns run in write mode and get the same limits and messages. Read-only workers have the 8 GiB
   cap alone; their task record names it at settlement.
 - A pytest started with `-I` or its own `PYTHONPATH` has only the worker's cap.

@@ -14,15 +14,13 @@ It also gives each pytest process a memory limit (#3162): a test that grows with
 kernel counts reserved memory here and Node and the provider CLIs reserve far more than they use.
 """
 
-import os
 import resource
 import sys
 import traceback
 from collections.abc import Generator
+from pathlib import Path
 from types import ModuleType
 from typing import Any
-
-MEMORY_ENV = "LU_TEST_PROCESS_MEMORY_MIB"  # set by environment.child_env
 
 
 def __getattr__(name: str) -> ModuleType:
@@ -32,8 +30,10 @@ def __getattr__(name: str) -> ModuleType:
     import pytest
 
     pytest.hookimpl(trylast=True)(pytest_load_initial_conftests)  # after pytest itself has loaded the conftests
-    pytest.hookimpl(wrapper=True)(free_what_grew)
+    pytest.hookimpl(wrapper=True)(free_after_phase)
     pytest.hookimpl(wrapper=True)(pytest_runtest_makereport)
+    pytest.hookimpl(wrapper=True)(pytest_make_collect_report)
+    limit_memory()  # before any conftest file of the repository runs
     return sys.modules[__name__]
 
 
@@ -43,7 +43,6 @@ def pytest_load_initial_conftests(early_config, parser, args) -> None:
     Pytest loads entry points first. Importing ``lu_machinery`` there would bind the installed copy, and a worker
     on a machinery checkout would then test that copy instead of its own edits.
     """
-    limit_memory()
     if "lu_machinery" not in sys.modules and (early_config.rootpath / "lu_machinery").is_dir():
         sys.path.insert(0, str(early_config.rootpath))  # a run without conftest files
     try:
@@ -56,37 +55,77 @@ def pytest_load_initial_conftests(early_config, parser, args) -> None:
     pytest_dispatch_cap.pytest_load_initial_conftests(early_config, parser, args)
 
 
+def worker_cap() -> int | None:
+    """The memory limit of this worker's cgroup in bytes, or None on a host that sets none."""
+    try:
+        group = Path("/proc/self/cgroup").read_text(encoding="utf-8").strip().removeprefix("0::")
+        value = Path(f"/sys/fs/cgroup{group}/memory.max").read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    return int(value) if value.isdecimal() else None
+
+
 def limit_memory() -> None:
-    """Refuse this process, and each one it starts, more than :data:`MEMORY_ENV` of its own memory."""
-    if not (value := os.environ.get(MEMORY_ENV, "")).isdecimal():
+    """Allow this process, and each one it starts, half of the worker's cap: a run has at most two test processes."""
+    if (cap := worker_cap()) is None:
         return
     soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
-    limit = int(value) * 1024**2
+    limit = cap // 2
     if soft == resource.RLIM_INFINITY or soft > limit:
         resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
 
 
-def free_what_grew() -> Generator[None, Any, Any]:
-    """Drop what a test or fixture held when it hit the limit. Otherwise nothing is left to report it with."""
+def free_what_grew(error: BaseException | None, seen: set[int] | None = None) -> bool:
+    """Drop what the frames of a MemoryError hold, wherever it is in the chain or group of ``error``.
+
+    Returns whether there was one. Otherwise pytest has nothing left to report it with, and the next test fails too.
+    """
+    seen = set() if seen is None else seen
+    if error is None or id(error) in seen:
+        return False
+    seen.add(id(error))
+    inner = [error.__cause__, error.__context__, *getattr(error, "exceptions", ())]
+    found = any([free_what_grew(each, seen) for each in inner]) or isinstance(error, MemoryError)
+    if found:
+        traceback.clear_frames(error.__traceback__)
+    return found
+
+
+def free_after_phase() -> Generator[None, Any, Any]:
+    """Free it as soon as the phase of the test ends."""
     try:
         return (yield)
-    except MemoryError as error:
-        traceback.clear_frames(error.__traceback__)
+    except BaseException as error:
+        free_what_grew(error)
         raise
 
 
-pytest_pyfunc_call = pytest_fixture_setup = free_what_grew
+pytest_runtest_setup = pytest_runtest_call = pytest_runtest_teardown = free_after_phase
 
 
-def pytest_runtest_makereport(call: Any) -> Generator[None, Any, Any]:
-    """Name the limit in the report of a test that ran into it."""
-    report = yield
+def name_limit(report: Any) -> Any:
     limit = resource.getrlimit(resource.RLIMIT_DATA)[0]
-    if limit != resource.RLIM_INFINITY and call.excinfo is not None and call.excinfo.errisinstance(MemoryError):
+    if limit != resource.RLIM_INFINITY:
         report.sections.append(("memory limit", (
             f"This test process reached its memory limit of {limit // 1024**2} MiB. Do not raise the limit: find what grows in "
             "this test. Run one test process at a time and name this test.")))
     return report
+
+
+def pytest_runtest_makereport(item: Any, call: Any) -> Generator[None, Any, Any]:
+    """Name the limit in the report of a test that ran into it."""
+    # unittest keeps the errors of its tests in `_excinfo`, where pytest takes them from after this line.
+    failures = [call.excinfo, *(getattr(item, "_excinfo", None) or ())]
+    grew = [free_what_grew(failure.value) for failure in failures if failure is not None]
+    report = yield
+    return name_limit(report) if any(grew) else report
+
+
+def pytest_make_collect_report() -> Generator[None, Any, Any]:
+    """The same for a test file that grows while it is imported."""
+    report = yield
+    failure = report.call.excinfo
+    return name_limit(report) if failure is not None and free_what_grew(failure.value) else report
 
 
 def pytest_cmdline_main() -> None:
