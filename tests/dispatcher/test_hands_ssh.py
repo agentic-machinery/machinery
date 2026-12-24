@@ -40,6 +40,7 @@ from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
 from lu_machinery.dispatcher.providers import codex
 from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.review import model_catalog
 from tests.agent_runtime.attempt_boundary_support import BOUND_ACCOUNT_UUID, _mock_selected_account_runtime
 from tests.agent_runtime.test_claude_account_worker import _calls
@@ -2116,8 +2117,10 @@ def staged_peer(peer: PeerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 def test_a_finished_result_reaches_a_worker_on_the_peer(peer, staged_peer, capsys):
     """Defect class (#3162): a result cannot be handed to a worker on the second server, or its file, digest or the
-    target's record differ from a hand-over on main, or it changes the inputs the launch digest covers."""
+    target's record differ from a hand-over on main, or it changes the inputs the launch digest covers, or a small
+    upload chunk limits its size, or a repeat refuses the file that an interrupted call left with its temporary name."""
     assert peer.launch(1, inputs={"spec": b"{}"})["ok"]
+    peer.host.settings = dataclasses.replace(peer.host.settings, chunk_bytes=1)
     assert staged_peer.stage() == 2  # the peer still sets up the checkout
     assert "task_input_refused: target_task_not_started" in capsys.readouterr().err
     inputs = staged_peer.worker_started()
@@ -2130,15 +2133,18 @@ def test_a_finished_result_reaches_a_worker_on_the_peer(peer, staged_peer, capsy
     assert receipt["path"] == f"$LU_TASKS_DIR/{TASK}.inputs/{name}"
     assert (inputs / name).read_bytes() == b"finished result\n"
     assert stat.S_IMODE((inputs / name).stat().st_mode) == 0o400
+    (inputs / ".stage.0.tmp").hardlink_to(inputs / name)
     assert staged_peer.stage() == 0
     assert json.loads(capsys.readouterr().out)["status"] == "unchanged"
+    assert [path.name for path in inputs.iterdir()] == [name]
     [row] = json.loads((staged_peer.tasks / f"{TASK}.json").read_text())["task_inputs"]
     assert (row["relative_path"], row["sha256"]) == (name, digest)
     assert set(peer.host._input_metas(H)) == {"spec"}
 
 
 @pytest.mark.parametrize(("case", "code"), [
-    ("finished", "target_task_not_running"), ("fenced", "target_task_not_running"),
+    ("finished", "target_task_not_running"), ("exiting", "target_task_not_running"),
+    ("fenced", "target_task_not_running"),
     ("replaced", "target_task_not_running"), ("settled_meanwhile", "target_task_not_running"),
     ("unmounted", "target_inputs_not_mounted"), ("full", "more_than_8_inputs"),
     ("tampered", "digest"), ("private", "private_source_unsupported"),
@@ -2146,8 +2152,9 @@ def test_a_finished_result_reaches_a_worker_on_the_peer(peer, staged_peer, capsy
     ("no_answer", "target_server_no_answer"),
 ])
 def test_a_result_the_peer_may_not_take_is_refused(peer, staged_peer, monkeypatch, capsys, case, code):
-    """Defect class (#3162): a finished or replaced run on the peer, changed bytes, a private source or a peer without
-    the request is accepted, or main records an input that the worker never got."""
+    """Defect class (#3162): a finished, exiting or replaced run on the peer, changed bytes, a private source or a peer
+    without the request is accepted, or main records an input that the worker never got, or main waits for a silent peer
+    as long as the relay waits for main, so that a coordinator never reads the refusal."""
     assert peer.launch(1, inputs={})["ok"]
     bound = json.dumps([{"mount": f"/in/{index}"} for index in range(8)])
     inputs = staged_peer.worker_started(**{"unmounted": {"mode": "read-only"},
@@ -2156,6 +2163,9 @@ def test_a_result_the_peer_may_not_take_is_refused(peer, staged_peer, monkeypatc
     ssh = hands_ssh._run
     if case == "finished":
         peer.main_exits(1, 0)
+    elif case == "exiting":  # systemd's state while ExecStopPost writes the seal
+        unit = peer.systemd / "units" / f"{pl.unit_name(H, 1)}.json"
+        unit.write_text(json.dumps({**json.loads(unit.read_text()), "active": "deactivating"}))
     elif case == "fenced":
         pl._write_json(peer.host.run_dir(H) / "fence", {"fenced": True}, root=peer.host.root)
     elif case == "replaced":  # main's record names a later run, which this server does not have
@@ -2176,7 +2186,10 @@ def test_a_result_the_peer_may_not_take_is_refused(peer, staged_peer, monkeypatc
     elif case == "unreachable":
         monkeypatch.setattr(hands_ssh, "_run", lambda *_: (255, b"", False))
     elif case == "no_answer":
-        monkeypatch.setattr(hands_ssh, "_run", lambda *_: (None, b"", True))
+        def silent(_argv: list[str], _stdin: bytes, seconds: float, _limit: int) -> tuple[None, bytes, bool]:
+            assert seconds < peer_relay.SSH_TIMEOUT_S
+            return None, b"", True
+        monkeypatch.setattr(hands_ssh, "_run", silent)
     assert staged_peer.stage() == 2
     assert f"task_input_refused: {code}" in capsys.readouterr().err
     assert "task_inputs" not in json.loads(record.read_text())

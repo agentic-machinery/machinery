@@ -281,9 +281,13 @@ class SshHands:
     def stage(self, h: str, source_task_id: str, source_nonce: str, sha256: str,
               data: bytes) -> Literal["staged", "unchanged"]:
         """Put one finished task's result into the running run's ``.inputs``. A repeat is safe. An older peer refuses
-        the request as ``verb_unknown``."""
+        the request as ``verb_unknown``. A coordinator on a peer waits for this call through the relay, so it ends
+        well before the relay's own deadline and the caller gets this answer."""
+        from lu_machinery.fleet_comms import peer_relay
+
         reply, _ = self._call("stage", {"h": h, "source_task_id": source_task_id, "source_nonce": source_nonce,
-                                        "sha256": sha256, "length": len(data)}, stdin=data)
+                                        "sha256": sha256, "length": len(data)}, stdin=data,
+                              timeout=min(self.timeout_s, peer_relay.SSH_TIMEOUT_S / 2))
         status = reply.get("status")
         if set(reply) != {"ok", "status"} or status not in ("staged", "unchanged"):
             raise HandsReplyLost("stage")

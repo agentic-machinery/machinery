@@ -485,6 +485,15 @@ def verify_sources(
     ]
 
 
+def _drop_interrupted_link(inputs_fd: int, published: os.stat_result) -> None:
+    """Remove the temporary name that a writer stopped between link and unlink left on its published file."""
+    with os.scandir(inputs_fd) as entries:
+        names = [entry.name for entry in entries if entry.name.startswith(".stage.") and entry.name.endswith(".tmp")]
+    for name in names:
+        if os.path.samestat(os.stat(name, dir_fd=inputs_fd, follow_symlinks=False), published):
+            os.unlink(name, dir_fd=inputs_fd)
+
+
 def _check_existing_staged(inputs_fd: int, filename: str, expected_data: bytes) -> bool:
     """Return True if ``filename`` already holds ``expected_data`` safely; False if absent; raise on conflict."""
     try:
@@ -497,6 +506,9 @@ def _check_existing_staged(inputs_fd: int, filename: str, expected_data: bytes) 
         raise _refuse("destination_conflict", "unreadable destination file") from exc
     try:
         info = os.fstat(fd)
+        if info.st_nlink == 2:
+            _drop_interrupted_link(inputs_fd, info)
+            info = os.fstat(fd)
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1
@@ -626,8 +638,7 @@ def stage_into_inputs(
                     else:
                         status = _write_staged_file(inputs_fd, item.filename, item.data)
                     staged_rows.append((item, inputs_dir_path / item.filename, status))
-                if any(status == "staged" for _, _, status in staged_rows):
-                    os.fsync(inputs_fd)
+                os.fsync(inputs_fd)  # also for an unchanged file: the call that wrote it may have stopped before this
             except BaseException:
                 for item, _path, status in staged_rows:
                     if status == "staged":

@@ -484,6 +484,10 @@ class Host:
         An inactive or failed unit has run its ``ExecStopPost`` and has no main process; ``--collect`` removes it
         soon after. A stop answered before that removal therefore reads quiet once its cgroup is gone too.
         """
+        return self._unit_state(unit) not in _ACTIVE_STATES_QUIET
+
+    def _unit_state(self, unit: str) -> str:
+        """The unit's ``ActiveState``; ``inactive`` for a unit that systemd no longer holds."""
         done = self._systemd("systemctl", "show", "--property=LoadState,ActiveState", unit)
         if done.returncode != 0:
             # The user manager can be briefly out of reach (a restart, or a peer still booting): that passes, so
@@ -496,7 +500,7 @@ class Host:
                 props[name] = value
         if set(props) != {"LoadState", "ActiveState"}:
             raise Refusal("systemd_unavailable")
-        return props["LoadState"] != "not-found" and props["ActiveState"] not in _ACTIVE_STATES_QUIET
+        return "inactive" if props["LoadState"] == "not-found" else props["ActiveState"]
 
     def cgroup_present(self, h: str, n: int) -> bool:
         """The cgroup the gate recorded from inside the unit still exists; no record means the gate never ran."""
@@ -704,7 +708,8 @@ class Host:
         with self.locked():
             run = self._open_run(h)
             launches = self.launches(h)
-            if not launches or not self.unit_active(placement_base.unit_name(h, launches[-1])):
+            # ``deactivating``: the worker has exited and the unit only runs its ``ExecStopPost``.
+            if not launches or self._unit_state(placement_base.unit_name(h, launches[-1])) not in ("activating", "active"):
                 raise Refusal("target_task_not_running")
             tasks = self.launch_dir(h, launches[-1]) / "out" / ".task"
             record = _read_doc(tasks / "task.json")
@@ -1682,7 +1687,12 @@ def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int
         elif verb == "prepare":
             header = host.prepare(request["h"], request["task_id"], request["nonce"], request["spec"])
         elif verb in ("put", "stage"):
-            if request["length"] > host.settings.chunk_bytes:
+            limit = host.settings.chunk_bytes
+            if verb == "stage":  # one whole file, so main's limit for an input applies, not the size of a chunk
+                from lu_machinery.dispatcher import agy_sandbox
+
+                limit = agy_sandbox.MAX_INPUT_BYTES
+            if request["length"] > limit:
                 raise Refusal("chunk_too_large")
             chunk = stdin.read(request["length"] + 1)  # one byte more proves nothing follows the chunk
             if len(chunk) != request["length"]:

@@ -209,7 +209,8 @@ copy and has no `placement.artifacts`: look in `<task-id>.artifacts/placed-<run 
 `dispatch stage-result <task-id> --run-nonce <nonce> --to <live-task-id>` works the same for a task on a peer. Main
 checks the source and sends its bytes over the SSH connection that also fetches artifact files. The peer checks the
 SHA-256 again and writes the file, read-only, only into the running worker of that exact task and run nonce. The worker
-reads it at `$LU_TASKS_DIR/<task-id>.inputs/<source>.<nonce>.result`, the `path` in the receipt.
+reads it at `$LU_TASKS_DIR/<task-id>.inputs/<source>.<nonce>.result`, the `path` in the receipt. A coordinator turn on
+a peer gets a receipt without `path`: its `relative_path` is the file name in that folder.
 
 Refusals (`task_input_refused: <code>`) that only a placed target gives:
 
