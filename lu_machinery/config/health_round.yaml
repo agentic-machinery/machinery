@@ -7,3 +7,32 @@ card: agentic-machinery/machinery#2897
 # Seconds each source may take, and the most keys one report lists.
 timeout_s: 20
 max_lines: 20
+
+# Dashboard readings the section watches; in each, higher is worse. One is named when its average of the last day is
+# more than `limit` times its average of the 7 days, or of the 30 days, before. The limits lie above everything seen in
+# the quiet days 9 to 14 December 2026. A card row that starts with `reading:<key>` names the owner, else default_owner.
+default_owner: claude-cto
+# An average counts only with this many hourly samples: half of the last day, and half a week for the time before.
+min_hours_last_day: 12
+min_hours_before: 84
+readings:
+  waste_share:
+    title: token waste share (7 days)
+    query: lu:token_waste_share:ratio{window="7d"}
+    limit: 1.3
+  runs_not_done:
+    title: share of write runs not done (7 days)
+    query: 1 - lu_process_metric_value{metric="worker_done_rate",week="this_week"}
+    limit: 1.3
+  tokens_per_merged_pr:
+    title: tokens per merged pull request (7 days)
+    query: sum(lu_tokens_per_merged_pr{window="7d"})
+    limit: 1.2
+  open_to_merged:
+    title: median seconds from open to merged
+    query: lu_cto_pr_lead_time_median_seconds{repo=""}
+    limit: 1.5
+  ci_recoveries:
+    title: CI recoveries in 24 hours
+    query: lu_cto_ci_recoveries_24h{repo=""}
+    limit: 2.0

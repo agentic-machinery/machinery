@@ -225,6 +225,9 @@ The daily improvement loop's data pack (#1880, #1938):
   starts with the key in backticks (`` `AlertName` `` or `` `run:cause` ``) and ends with the owner and an ISO date.
   Decide each line the same day: repair it, change a wrong limit, or name why it stays. `UNKNOWN` names a source
   that could not be read. The daily timer sends this report to `claude-cto`.
+  Below it stand the dashboard readings that got clearly worse: the last day against the 7 and the 30 days before, with
+  size and owner. Readings, limits and the reason for the limits are in `lu_machinery/config/health_round.yaml`; a card
+  row that starts with `` `reading:<key>` `` names the owner.
 - **Weeks.** This week is the 7 days ending at `until` (default now); last week is the 7 days before. Each metric
   shows both weeks, the change, and per week its `denominator`, `known` items and `unknown_share`. `null` is
   unknown, never zero, and an unknown item never counts as a success.

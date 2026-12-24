@@ -1,8 +1,9 @@
-"""List the warnings and failure groups that nobody has decided, for the daily process report (#2897)."""
+"""List what nobody has decided and which readings got worse, for the daily process report (#2897)."""
 
 from __future__ import annotations
 
 import http.client
+import math
 import re
 import sqlite3
 import subprocess
@@ -75,30 +76,77 @@ def due(
     return lines
 
 
+def _prometheus(query: str) -> list[dict[str, Any]]:
+    from lu_machinery.api.ops_router import _prometheus_vector  # lazy-ok: loads the Monitor's routes
+
+    return _prometheus_vector(query)
+
+
+def worse(
+    settings: Mapping[str, Any],
+    decided: Mapping[str, tuple[str, date]] | None,
+    query: Callable[[str], list[dict[str, Any]]],
+) -> tuple[list[str], list[str]]:
+    """A line per watched reading that is clearly above the week or the 30 days before, and one per other reading
+    with an average that is UNKNOWN: not readable, or with too few hourly samples to stand for its days."""
+    day, before = settings["min_hours_last_day"], settings["min_hours_before"]
+    risen, unknown = [], []
+    for name, reading in settings["readings"].items():
+        values: list[float | None] = []
+        for window, hours in (("[1d:1h]", day), ("[7d:1h] offset 1d", before), ("[30d:1h] offset 1d", before)):
+            span = f"_over_time(({reading['query']}){window})"
+            try:
+                found = query(f"avg{span} and count{span} >= {hours}")
+                value = float(found[0]["value"][1]) if len(found) == 1 else math.nan
+            except _READ_ERRORS:
+                value = math.nan
+            values.append(value if math.isfinite(value) else None)
+        last, week, month = values
+        shown = ["UNKNOWN" if v is None else f"{v:,.0f}" if v >= 100 else f"{v:.3g}" for v in values]
+        line = f"- reading:{name}, {reading['title']}: {shown[0]}. The 7 days before {shown[1]}, the 30 days before {shown[2]}."
+        if last is not None and any(base is not None and last > reading["limit"] * base for base in (week, month)):
+            owner, by = (decided or {}).get(f"reading:{name}", (settings["default_owner"], None))
+            until = f"by {by}" if by else "the card could not be read" if decided is None else "no decision yet"
+            risen.append(f"{line} Owner {owner}, {until}.")
+        elif None in values:
+            unknown.append(line)
+    return risen, unknown
+
+
 def section(
     *,
     now: datetime | None = None,
     fetch: Callable[[str, float], Mapping[str, Any]] = default_json_fetcher,
     card_body: Callable[[str, float], str] = _card_body,
+    query: Callable[[str], list[dict[str, Any]]] = _prometheus,
 ) -> str:
     """The section's text. A source that cannot be read is named: silence never means that all is decided."""
     now = now or datetime.now(UTC)
-    source = "the settings"
     try:
         settings = load_config("health_round.yaml").data
-        card, timeout_s, max_lines = settings["card"], settings["timeout_s"], settings["max_lines"]
+    except _READ_ERRORS as exc:
+        return f"Decisions due: UNKNOWN, the settings could not be read ({type(exc).__name__})."
+    card, timeout_s, max_lines = settings["card"], settings["timeout_s"], settings["max_lines"]
+    decided: dict[str, tuple[str, date]] | None = None
+    source = "the decisions on the card"
+    try:
+        decided = decisions(card_body(card, timeout_s))
         source = "the warnings"
         answer = fetch(f"{DEFAULT_MONITOR_BASE_URL}/api/ops/v1/alerts", timeout_s)
         if answer.get("status") != "ok":
             raise ValueError("alerts not ok")
         source = "the failed runs"
         errors = fetch(f"{DEFAULT_MONITOR_BASE_URL}/api/telemetry/v1/errors?hours=24", timeout_s)["result"]
-        failures = errors["failures_by_code"]
-        source = "the decisions on the card"
-        lines = due(answer["alerts"], failures, decisions(card_body(card, timeout_s)), now)
+        lines = due(answer["alerts"], errors["failures_by_code"], decided, now)
+        text = [f"Decisions due: {len(lines)}. Write each into the table of {card}.", *lines[:max_lines]]
+        if not lines:
+            text = [f"Decisions due: none. Every warning and failure group has a decision in {card}."]
+        elif len(lines) > max_lines:
+            text.append(f"- and {len(lines) - max_lines} more")
     except _READ_ERRORS as exc:
-        return f"Decisions due: UNKNOWN, {source} could not be read ({type(exc).__name__})."
-    if not lines:
-        return f"Decisions due: none. Every warning and failure group has a decision in {card}."
-    more = [f"- and {len(lines) - max_lines} more"] if len(lines) > max_lines else []
-    return "\n".join([f"Decisions due: {len(lines)}. Write each into the table of {card}.", *lines[:max_lines], *more])
+        text = [f"Decisions due: UNKNOWN, {source} could not be read ({type(exc).__name__})."]
+    risen, unknown = worse(settings, decided, query)
+    text += [f"Readings that got clearly worse: {len(risen) or 'none'}.", *risen]
+    if unknown:
+        text += [f"Readings that could not be judged fully: {len(unknown)}.", *unknown]
+    return "\n".join(text)
