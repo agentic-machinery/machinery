@@ -4189,32 +4189,32 @@ def count_turn_children_by_slot(
     if parent_run_nonce is not None:
         with contextlib.suppress(OSError, ValueError):
             not_before = store.run_cutoff(store.read(parent_task_id, parent_run_nonce, tasks_root=tasks_dir) or {})
+    run_slots: dict[tuple[str, str], bool] = {}
     try:
-        records = [record for record in iter_strict_task_inventory(tasks_dir, not_before=not_before)
-                   if record.get("parent_task_id") == parent_task_id]
+        for record in iter_strict_task_inventory(tasks_dir, not_before=not_before):
+            if record.get("parent_task_id") != parent_task_id:
+                continue
+            rec_parent_nonce = record.get("parent_run_nonce")
+            if rec_parent_nonce is not None and not _is_valid_run_identity(rec_parent_nonce):
+                raise ValueError(f"malformed parent_run_nonce on {record['task_id']}")
+            if parent_run_nonce is not None and rec_parent_nonce not in (None, parent_run_nonce):
+                continue
+            rec_run_nonce = record.get("run_nonce")
+            if not isinstance(rec_run_nonce, str) or not _is_valid_run_identity(rec_run_nonce):
+                raise ValueError(f"malformed run_nonce on {record['task_id']}")
+            status = record.get("status")
+            if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
+                raise ValueError(f"malformed status on {record['task_id']}")
+            _, contradiction = classify_never_started_refusal(record)
+            if contradiction is not None:
+                raise ValueError(contradiction)
+            # Legacy runs awaiting finalization still have unfinished work.
+            if status in ACTIVE_STATUSES or status == "needs_finalize":
+                key = (record["task_id"], rec_run_nonce)
+                slot_is_review = is_read_only_review(record)
+                run_slots[key] = run_slots[key] and slot_is_review if key in run_slots else slot_is_review
     except ValueError as exc:
         raise ValueError(f"{exc}: cannot verify turn child count") from None
-    run_slots: dict[tuple[str, str], bool] = {}
-    for record in records:
-        rec_parent_nonce = record.get("parent_run_nonce")
-        if rec_parent_nonce is not None and not _is_valid_run_identity(rec_parent_nonce):
-            raise ValueError(f"malformed parent_run_nonce on {record['task_id']}: cannot verify turn child count")
-        if parent_run_nonce is not None and rec_parent_nonce not in (None, parent_run_nonce):
-            continue
-        rec_run_nonce = record.get("run_nonce")
-        if not isinstance(rec_run_nonce, str) or not _is_valid_run_identity(rec_run_nonce):
-            raise ValueError(f"malformed run_nonce on {record['task_id']}: cannot verify turn child count")
-        status = record.get("status")
-        if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
-            raise ValueError(f"malformed status on {record['task_id']}: cannot verify turn child count")
-        _, contradiction = classify_never_started_refusal(record)
-        if contradiction is not None:
-            raise ValueError(f"{contradiction}: cannot verify turn child count")
-        # Legacy runs awaiting finalization still have unfinished work.
-        if status in ACTIVE_STATUSES or status == "needs_finalize":
-            key = (record["task_id"], rec_run_nonce)
-            slot_is_review = is_read_only_review(record)
-            run_slots[key] = run_slots[key] and slot_is_review if key in run_slots else slot_is_review
     review_count = sum(1 for is_review in run_slots.values() if is_review)
     return len(run_slots) - review_count, review_count
 

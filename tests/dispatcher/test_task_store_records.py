@@ -1861,7 +1861,8 @@ def test_reader_of_the_whole_store_does_not_hold_every_record(aged_store, reader
     """Defect class: a dispatch keeps every parsed record in memory (#3474: 1.7 GB with 30,000 records)."""
     size, records = 200_000, 50
     for index in range(records):
-        aged_store.write(f"old-{index}.json", status="done", started_at=store.now(), last_output="x" * size)
+        aged_store.write(f"old-{index}.json", status="done", started_at=store.now(), last_output="x" * size,
+                         parent_task_id="turn")
     read = {
         "child_count": lambda: dispatch_admission.count_turn_children(aged_store.root, "turn") == 0,
         "live_turns": lambda: dispatch_admission._verified_live_orchestrators(
