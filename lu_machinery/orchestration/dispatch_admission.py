@@ -3855,7 +3855,16 @@ def scan_record_candidates(directory: Path) -> list[Path]:
 
 
 def strict_task_inventory_in(tasks_dir: Path, *, include_archive: bool = True) -> list[dict[str, Any]]:
-    """Return every verified task record under ``tasks_dir`` (and archive) while holding ``task_archive_lock``.
+    """Return every verified task record at once (:func:`iter_strict_task_inventory`)."""
+    return list(iter_strict_task_inventory(tasks_dir, include_archive=include_archive))
+
+
+def iter_strict_task_inventory(
+    tasks_dir: Path, *, include_archive: bool = True, not_before: float | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield every verified task record under ``tasks_dir`` (and archive) while holding ``task_archive_lock``.
+
+    With ``not_before``, a file last written before it (``task_record_store.written_before``) is not opened.
 
     A file ``parse_task_record`` calls foreign (it returns ``None``: a strict JSON object that
     makes no record claim, such as a policy, build or receipt file, or exactly ``[]``) is skipped.
@@ -3867,7 +3876,6 @@ def strict_task_inventory_in(tasks_dir: Path, *, include_archive: bool = True) -
     invalid schema or identity), record without a valid ``task_id``, or misnamed record that is not
     an exact copy of its named sibling.
     """
-    records: list[dict[str, Any]] = []
     with task_record_store.task_archive_lock(tasks_dir):
         candidates = scan_record_candidates(tasks_dir)
         if include_archive:
@@ -3881,6 +3889,8 @@ def strict_task_inventory_in(tasks_dir: Path, *, include_archive: bool = True) -
             if archive_present:
                 candidates.extend(scan_record_candidates(archive_dir))
         for listed in candidates:
+            if task_record_store.written_before(listed, not_before):
+                continue
             try:
                 raw = read_regular_task_record_bytes(listed)
                 parsed = task_record_store.parse_task_record(listed, raw)
@@ -3894,8 +3904,7 @@ def strict_task_inventory_in(tasks_dir: Path, *, include_archive: bool = True) -
                 continue
             if not _is_valid_run_identity(parsed.get("task_id")):
                 raise ValueError(f"unreadable task record {listed.name}")
-            records.append(parsed)
-    return records
+            yield parsed
 
 
 def _is_valid_run_identity(value: object) -> bool:

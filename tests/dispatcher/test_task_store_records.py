@@ -16,8 +16,9 @@ import pytest
 from lu_machinery.common import repo_root
 from lu_machinery.dispatcher import cli, git, item_owner, lineage, ownership, store, verdict_record, worker
 from lu_machinery.dispatcher.types import ReviewAttempt, TaskSpec
+from lu_machinery.fleet import ignored_task_output
 from lu_machinery.fleet_comms import peer_relay
-from lu_machinery.orchestration import task_record_store
+from lu_machinery.orchestration import task_record_store, worker_leftovers, worktree_claims
 from lu_machinery.orchestration.task_record_store import read_task_record
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review import review_lineage
@@ -1679,3 +1680,140 @@ def test_relayed_dispatch_idempotency_ledger_persists_in_artifacts_and_reconcile
         assert in_flight["outcome"] == "in_progress"
     assert store.abort_relayed_dispatch(parent_id, parent_nonce, "key-3", res3["task_id"]) is None
     assert store.count_pending_relayed_dispatches(parent_id, parent_nonce) == 0
+
+
+@pytest.fixture
+def aged_store(tmp_path, monkeypatch):
+    """A task store holding files from before a run: ``begin()`` starts one, and every later write is newer."""
+    root = tmp_path / "tasks"
+    (root / "archive").mkdir(parents=True)
+    monkeypatch.setattr(store, "tasks_dir", lambda: root)
+    monkeypatch.setattr(store, "_RUN_CUTOFF_MARGIN_S", 0.0)
+
+    def write(name, **fields):
+        path = root / name
+        path.write_text(json.dumps({"schema_version": 2, "task_id": path.stem, "run_nonce": "c" * 32,
+                                    "status": "running", **fields}))
+        return path
+
+    def begin(name="turn.json", **fields):
+        run = {"schema_version": 2, "task_id": "turn", "run_nonce": "a" * 32, "status": "running",
+               "started_at": store.now(), **fields}
+        # A file's time comes from a coarser clock than the run's: go on once that clock has passed the start.
+        started = store.parse_utc_timestamp(run["started_at"]).timestamp()
+        while write(name, **run).stat().st_ctime < started:
+            pass
+        return run
+
+    return SimpleNamespace(root=root, write=write, begin=begin)
+
+
+CHILD = {"parent_task_id": "turn", "parent_run_nonce": "a" * 32}
+
+
+def test_settlement_readers_do_not_open_records_older_than_the_run(aged_store, tmp_path, monkeypatch):
+    """Defect class: a settling supervisor reads the whole task history (#3474: 46 of them stopped a server)."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    old = {aged_store.write(f"old-{index}.json", worktree_path=str(tree)).name for index in range(3)}
+    old.add(aged_store.write("archive/old-archived.json").name)
+    (aged_store.root / "old-damaged.json").write_text("{")
+    old.add("old-damaged.json")
+    moved = aged_store.write("old-moved.json")
+    turn = aged_store.begin(worktree_path=str(tree))
+    aged_store.write("child.json", worktree_path=str(tree), **CHILD)
+    os.link(moved, aged_store.root / "archive" / moved.name)  # the archiver's move, which renews ctime
+    moved.unlink()
+    old.add(moved.name)
+    opened, real_open = [], os.open
+
+    def spy(path, *args, **kwargs):
+        opened.append(Path(os.fspath(path)).name if not isinstance(path, int) else path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    monkeypatch.setattr(worker_leftovers.ProcFsReader, "cgroup_procs", lambda _self, _cgroup: [2**22 + 1])
+    readers = {
+        "children": lambda: worker._scan_turn_children(turn)["live"] == ["child"],
+        "running": lambda: worker._running_children(turn) == ["child"],
+        "borrowed": lambda: worker._borrowed(turn) is True,
+        "cgroup": lambda: worker._cgroup_holds_other_active_task(turn, "/scope") is False,
+        "note": lambda: store._handoff_ref_reuse_refusal(turn, "epic:1", {"note"}) is None,
+        "claims": lambda: "claimed by active task child" in worktree_claims.active_worktree_claim_refusal(
+            tree, tasks_dir=aged_store.root, repo_root=tmp_path, owner_task_id="turn", not_before=store.run_cutoff(turn)),
+        "preservation": lambda: [path.name for path, _ in ignored_task_output.matching_worktree_records(
+            tree, aged_store.root, repo_root=tmp_path, not_before=store.run_cutoff(turn))] == ["child.json", "turn.json"],
+    }
+    for name, answers in readers.items():
+        opened.clear()
+        assert answers(), name
+        assert "child.json" in opened and not old & set(opened), name
+
+
+@pytest.mark.parametrize("arrival", ["written", "rewritten", "archived", "moved_in", "linked", "misnamed"])
+def test_damaged_file_that_arrived_during_the_turn_still_blocks_done(aged_store, tmp_path, arrival):
+    """Defect class: the age check hides a damaged or misnamed file that could be this turn's live child."""
+    path = aged_store.root / "suspect.json"
+    label = "suspect.json"
+    target = tmp_path / "target.json"
+    target.write_text("{}")
+    outside = tmp_path / "outside.json"
+    outside.write_text("{")
+    if arrival == "rewritten":
+        path.write_text("{")
+    if arrival == "linked":  # the link itself is older than the turn; what it names is not
+        path.symlink_to(target)
+    turn = aged_store.begin()
+    if arrival in ("written", "rewritten", "archived"):
+        path.write_text('{"parent_task_id": "turn"')
+        if arrival == "archived":  # the archiver's move: link, then unlink
+            label = f"archive/{path.name}"
+            os.link(path, aged_store.root / label)
+            path.unlink()
+    elif arrival == "moved_in":  # it keeps the old time of its last write
+        outside.rename(path)
+    elif arrival == "linked":
+        target.write_text(json.dumps({"schema_version": 2, "task_id": "suspect", **CHILD}))
+    else:
+        aged_store.write("suspect.json", task_id="another-child", **CHILD)
+    scan = worker._scan_turn_children(turn)
+    assert scan["unreadable"] == [label]
+    assert worker._child_state_refusal(scan) is not None
+
+
+def test_damaged_claim_written_during_the_run_still_keeps_its_tree(aged_store, tmp_path):
+    """Defect class: the age check lets a tree go while a damaged record from this run's lifetime names it."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    turn = aged_store.begin(worktree_path=str(tree))
+    (aged_store.root / "borrower.json").write_text(f'{{"worktree_path": "{tree}", "status": "running"')
+    cutoff = store.run_cutoff(turn)
+    assert "unreadable" in worktree_claims.active_worktree_claim_refusal(
+        tree, tasks_dir=aged_store.root, repo_root=tmp_path, owner_task_id="turn", not_before=cutoff)
+    with pytest.raises(ValueError, match="unreadable"):
+        ignored_task_output.matching_worktree_records(tree, aged_store.root, repo_root=tmp_path, not_before=cutoff)
+
+
+@pytest.mark.parametrize("name", ["adopted.json", "archive/adopted.json", "renamed.json"])
+def test_adopted_child_older_than_its_new_turn_is_still_found(aged_store, name):
+    """Defect class: a successor loses a live child it took over, or a copy that contradicts it, for being older."""
+    (aged_store.root / "old-damaged.json").write_text("{")
+    child = aged_store.begin(name, task_id="adopted", run_nonce="c" * 32,
+                             parent_task_id="earlier-turn", parent_run_nonce="b" * 32)
+    aged_store.write("copy.json", **child)  # identical until the child's record moves on
+    turn = aged_store.begin(**{lineage.ADOPTED_CHILDREN_KEY: [{"task_id": "adopted", "run_nonce": "c" * 32}]})
+    aged_store.write(name, **child, last_output="later")
+    scan = worker._scan_turn_children(turn)
+    if name == "renamed.json":  # its start is unknown, so every older file is read, and the damaged one refuses
+        assert scan["unreadable"] == ["copy.json", "old-damaged.json", name]
+    else:
+        assert scan["live"] == ["adopted"] and scan["unreadable"] == ["copy.json"]
+
+
+@pytest.mark.parametrize("started_at", [None, "yesterday", "2999-01-01T00:00:00+00:00"])
+def test_run_without_a_usable_start_time_reads_every_record(aged_store, started_at):
+    """Defect class: a missing, malformed or future start time makes the age check skip a live child."""
+    aged_store.write("child.json", **CHILD)
+    turn = {**aged_store.begin(), "started_at": started_at}
+    assert worker._scan_turn_children(turn)["live"] == ["child"]
+    assert worker._running_children(turn) == ["child"]
