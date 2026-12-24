@@ -1533,6 +1533,30 @@ def _retry_record(exc: AdvanceRetryError, pending: object, now: dt.datetime) -> 
     return None
 
 
+def _red_ci_repaired(ports: AdvancePorts, rel_state: Mapping[str, Any], step: str, version: str) -> bool:
+    """Whether the pull request a red-CI stop names has a new head whose checks are green.
+
+    Everything else, a failed read included, leaves the stop as it is; the next run looks again.
+    """
+    if step == "adopt_ci":
+        tracked, repository, branch = rel_state["adopt"], ports.product_repo, f"release/lu-machinery-{version}"
+    elif step == "post_release_ci":
+        tracked, repository = rel_state["post_release"], ports.machinery_repo
+        branch = f"release/start-{release_cut.next_version(version)}"
+    else:
+        return False
+    try:
+        pr = next((pr for pr in ports.list_prs(repository, branch) if pr.number == tracked.get("pr")), None)
+        if pr is None or pr.state == "CLOSED" or pr.head_sha.strip().lower() == tracked.get("head"):
+            return False
+        return release_ci_wait(
+            *ports.pr_checks_rollup(repository, pr.number), repository, pr.number, pr.head_sha.strip().lower(),
+            step.removesuffix("_ci"), version, before_review=True,
+        ) is None
+    except AdvanceError:
+        return False
+
+
 def _advance_pr(
     ports: AdvancePorts,
     state_dir: Path,
@@ -1981,8 +2005,8 @@ def advance_release(
 
         halted = rel_state.get("halted")
         if isinstance(halted, dict):
-            if resume:
-                halted_step = str(halted.get("step") or "")
+            halted_step = str(halted.get("step") or "")
+            if resume or _red_ci_repaired(ports, rel_state, halted_step, version):
                 rel_state["halted"] = None
                 rel_state["resume_generation"] = _resume_generation(rel_state) + 1
                 if halted_step.startswith(("canary_", "main_", "rollout_")):
@@ -2574,8 +2598,9 @@ class LiveAdvancePorts:
             )
 
         try:
-            receipt = json_depth.loads(proc.stdout, max_depth=128)
-        except ValueError:
+            # The receipt is the last line: dispatch-review may first say which reviewer it chose.
+            receipt = json_depth.loads(proc.stdout.strip().splitlines()[-1], max_depth=128)
+        except (IndexError, ValueError):
             receipt = None
         if not isinstance(receipt, dict) or receipt.get("head") != head_sha:
             raise AdvanceStopError("dispatch_review", "missing or mismatched release review receipt")

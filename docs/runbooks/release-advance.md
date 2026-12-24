@@ -98,6 +98,12 @@ Each `release_cut advance` invocation acquires a non-blocking exclusive lock, sk
      (`admission_limits.json`, one hour) of deferrals the release stops and reports.
    - A review checkout that cannot be read also reports `waiting`. It is tried once more on the next
      run, then the release stops. Any other refusal stops at once.
+   - The recorder finds the reviewed repository's checkout from any fleet checkout it starts in: the
+     product's through `LU_PRODUCT_ROOT`, any other as a sibling. The review's own worktree is not
+     needed; it is removed when the review ends.
+   - A stop for red CI (`adopt_ci`, `post_release_ci`) clears itself once the same pull request has a
+     new head with green checks: the next run goes on as after `--resume`. Green CI on the same head, a
+     closed or replaced pull request and every other stop stay until `--resume`.
 3. **Canary-first rollout and automatic rollback (Stage 3):**
    - Requires release provenance and verified `uv.lock` pin on product `main`.
    - When `rollout.enabled` is `true`, verifies a valid previous release exists for rollback, then:
@@ -226,4 +232,4 @@ keep working unchanged.
 .venv/bin/python -I -m lu_machinery.release_cut advance --resume --json
 ```
 
-Use `--resume` only after resolving a stopped condition manually.
+Use `--resume` only after resolving a stopped condition manually. A repaired red-CI stop needs none.
