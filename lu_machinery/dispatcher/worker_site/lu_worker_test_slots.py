@@ -14,11 +14,11 @@ It also gives each pytest process a memory limit (#3162): a test that grows with
 kernel counts reserved memory here and Node and the provider CLIs reserve far more than they use.
 """
 
-import resource
 import sys
 import traceback
 from collections.abc import Generator
 from pathlib import Path
+from resource import RLIM_INFINITY, RLIMIT_DATA, getrlimit, setrlimit  # by name: a test may patch the module
 from types import ModuleType
 from typing import Any
 
@@ -69,10 +69,10 @@ def limit_memory() -> None:
     """Allow this process, and each one it starts, half of the worker's cap: a run has at most two test processes."""
     if (cap := worker_cap()) is None:
         return
-    soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+    soft, hard = getrlimit(RLIMIT_DATA)
     limit = cap // 2
-    if soft == resource.RLIM_INFINITY or soft > limit:
-        resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
+    if soft == RLIM_INFINITY or soft > limit:
+        setrlimit(RLIMIT_DATA, (limit, hard))
 
 
 def free_what_grew(error: BaseException) -> bool:
@@ -80,8 +80,8 @@ def free_what_grew(error: BaseException) -> bool:
 
     It comes before pytest reports ``error``: nothing is left to report it with, and the next test would fail too.
     """
-    limits = resource.getrlimit(resource.RLIMIT_DATA)
-    resource.setrlimit(resource.RLIMIT_DATA, (limits[1], limits[1]))  # freeing needs some memory itself
+    limits = getrlimit(RLIMIT_DATA)
+    setrlimit(RLIMIT_DATA, (limits[1], limits[1]))  # freeing needs some memory itself
     try:
         related: dict[int, BaseException] = {}
         todo: list[BaseException | None] = [error]
@@ -99,7 +99,7 @@ def free_what_grew(error: BaseException) -> bool:
             traceback.clear_frames(each.__traceback__)
         return True
     finally:
-        resource.setrlimit(resource.RLIMIT_DATA, limits)
+        setrlimit(RLIMIT_DATA, limits)
 
 
 def free_after_phase() -> Generator[None, Any, Any]:
@@ -116,8 +116,8 @@ pytest_runtest_setup = pytest_runtest_call = pytest_runtest_teardown = free_afte
 
 
 def name_limit(report: Any) -> Any:
-    limit = resource.getrlimit(resource.RLIMIT_DATA)[0]
-    if limit != resource.RLIM_INFINITY:
+    limit = getrlimit(RLIMIT_DATA)[0]
+    if limit != RLIM_INFINITY:
         report.sections.append(("memory limit", (
             f"MemoryError: a test process has a memory limit of {limit // 1024**2} MiB here. Do not raise the limit: find what "
             "grows in this test. Run one test process at a time and name this test.")))

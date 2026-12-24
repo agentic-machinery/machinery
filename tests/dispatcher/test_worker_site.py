@@ -221,10 +221,13 @@ def test_an_ordinary_failure_is_reported_as_without_the_plugin(tmp_path, worker_
 class Odd(Exception):
     exceptions = None
 def test_odd(): raise Odd
+def test_patched(monkeypatch):
+    monkeypatch.setattr("resource.getrlimit", None)
+    raise ValueError
 def test_next(): pass
 """
     output, _ = _start(tmp_path / "suite", body, worker_env).communicate(timeout=120)
-    assert "1 failed, 1 passed" in output and "memory limit" not in output
+    assert "2 failed, 1 passed" in output and "memory limit" not in output
 
 
 def test_a_memory_error_behind_a_long_chain_is_found(worker_env) -> None:
