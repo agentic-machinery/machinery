@@ -57,7 +57,8 @@ class World:
         (home / "config").mkdir(mode=0o700)
         (tools / "claude").write_text(CLAUDE)
         (tools / "claude").chmod(0o755)
-        shutil.copytree(PRODUCT_TREE, self.repo)
+        # Without the Node pin: the machine that runs this check need not have that version.
+        shutil.copytree(PRODUCT_TREE, self.repo, ignore=shutil.ignore_patterns(".nvmrc"))
         self.git(self.repo, "init", "-qb", "main")
         self.git(self.repo, "add", ".")
         self.git(self.repo, "commit", "-qm", "start")
