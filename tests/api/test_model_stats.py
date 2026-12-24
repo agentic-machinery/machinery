@@ -7122,7 +7122,7 @@ function makeEl(id) {
 const getEl = (id) => elems.has(id) ? elems.get(id) : makeEl(id);
 globalThis.document = {getElementById: getEl, querySelectorAll: () => []};
 const Machinery = {panelAgeSeconds: () => 30, panelBoundSeconds: () => 420, plainAge: () => "< 1 min old", snapshotClockStamp: () => 0};
-const api = new Function("Machinery", trimmed + "\nreturn {load, renderLevels, retireDisplayedAge, stopPendingTimer, PERIOD_ANSWER_IDS, PERIOD_BODY_IDS, PERIOD_META_IDS};")(Machinery);
+const api = new Function("Machinery", trimmed + "\nreturn {load, renderLevels, renderTokenUse, tokensAnswer, retireDisplayedAge, stopPendingTimer, PERIOD_ANSWER_IDS, PERIOD_BODY_IDS, PERIOD_META_IDS};")(Machinery);
 
 // Every HTML Loading… element (other than #age) must be managed by setUnavailableState.
 const managed = new Set(["age", ...api.PERIOD_ANSWER_IDS, ...api.PERIOD_BODY_IDS, ...api.PERIOD_META_IDS]);
@@ -7175,8 +7175,18 @@ function okPayload(withTokens = true) {
   assert.match(getEl("tokens-answer").innerHTML, /40B tokens/);
   assert.notEqual(getEl("waste").innerHTML, "");
   assert.match(getEl("tokens-body").innerHTML, /loss not decided<\/th><td[^>]*>777</);
-  assert.match(getEl("tokens-body").innerHTML, /Lost: never pushed<\/th>/);
+  assert.match(getEl("tokens-body").innerHTML, /Lost: push unconfirmed or files left uncommitted<\/th>/);
   assert.doesNotMatch(getEl("tokens-body").innerHTML, /Lost: other cause/);
+  assert.match(getEl("tokens-answer").innerHTML, /lost work used 1%/);
+
+  // A snapshot from before the causes counted every failed run: its total is never shown as lost work.
+  const old = okPayload(true).token_use;
+  delete old.lost_by_cause;
+  old.by_work.failed_or_empty = {tokens: 4e10, per_merged_pr: null};
+  old.by_work.implementation.tokens = 1;
+  api.renderTokenUse(old, "7d");
+  assert.equal([...getEl("tokens-body").innerHTML.matchAll(/Lost work<\/th><td[^>]*>unknown</g)].length, 2);
+  assert.doesNotMatch(api.tokensAnswer(old), /lost work/);
 
   // 3. Switch period to 30d and fail: EVERY period element turns to Unknown (HTTP 503); no 7d data remains.
   getEl("window").value = "30d";
