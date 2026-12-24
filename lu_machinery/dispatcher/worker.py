@@ -2845,6 +2845,18 @@ def _receipt_failure(record: dict, text: str | None, *, lock: dict | None = None
 
 
 _CHILD_OOM_SCORE_ADJ_DELTA = 300
+_SUPERVISOR_OOM_SCORE_ADJ = 200  # what the user manager gives a unit
+
+
+def _reset_own_oom_score_adj(path: Path = Path("/proc/self/oom_score_adj")) -> None:
+    """Drop the raised score a supervisor inherits when a worker's command dispatched it (``worker_shell.bash``).
+
+    Without this its provider and the provider's commands would both sit at the maximum, and the kernel could
+    pick the provider. Best-effort: lowering to the user manager's own value needs no privilege.
+    """
+    with contextlib.suppress(OSError, ValueError):
+        if int(path.read_text(encoding="ascii")) > _SUPERVISOR_OOM_SCORE_ADJ:
+            path.write_text(f"{_SUPERVISOR_OOM_SCORE_ADJ}\n", encoding="ascii")
 
 
 def _raise_child_oom_score_adj(pid: int | None) -> None:
@@ -3047,7 +3059,8 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
 
     An inherited ``TRACEPARENT`` never passes through: the dispatcher validated it when it joined that trace, and the
     supervisor's own is this task's (TRACETEL-1128 Slice 3). A record with no trace identity gets none.
-    Neither does ``PYTHONPATH``, which a dispatching write worker has for its own pytest runs (#3227).
+    Neither do ``PYTHONPATH``, which a dispatching write worker has for its own pytest runs (#3227), and
+    ``BASH_ENV`` with its marker, which it has for its own commands (#3162).
     On a bound host the root settings are validated and canonicalized (``environment.canonical_host_roots``,
     #2067): the supervisor imports product hooks, and a genuine conflict refuses this launch.
     A placed worker's launch variables name its own run and private task view. A task it dispatches here is not that
@@ -3058,7 +3071,7 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
     from lu_machinery.telemetry import emit
 
     env = canonical_host_roots({name: value for name, value in os.environ.items()
-                                if name not in (emit.TRACEPARENT_ENV, "PYTHONPATH")})
+                                if name not in (emit.TRACEPARENT_ENV, "PYTHONPATH", "BASH_ENV", "LU_COMMAND_SHELL")})
     if env.get("LU_PLACED_LAUNCH") and configured_host_state_root(env) is not None:
         for name in ("LU_PLACED_LAUNCH", ownership.PLACED_WORKTREE_ENV, "LU_TASKS_DIR"):
             env.pop(name, None)
@@ -4114,6 +4127,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             status, error = "failed", cap_refusal
             start_refusal = StartRefusal.PLACEMENT
             return
+        _reset_own_oom_score_adj()
         if placed_server is None and (initial_mem := _read_own_cgroup_memory_stats()) is not None:
             initial_oom_kill = initial_mem["oom_kill"]
         try:

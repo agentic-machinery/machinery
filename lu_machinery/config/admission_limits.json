@@ -45,8 +45,8 @@
     },
     "worker_mem_cap_gib": {
       "read-only": 8.0,
-      "workspace-write": 10.0,
-      "danger": 10.0,
+      "workspace-write": 8.0,
+      "danger": 8.0,
       "orchestrator": 8.0
     },
     "worker_tasks_max": 4096,

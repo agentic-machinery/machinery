@@ -2171,7 +2171,7 @@ def test_managed_host_memory_cap_refusals_release_orchestrator_turn_lease(
 def test_orchestrator_turn_uses_orchestrator_cap_and_unmanaged_scope_double_is_not_falsely_refused(
     tmp_path, monkeypatch
 ):
-    """Defect class: orchestrator turns (record['orchestrator'] with mode='workspace-write') pick the 10 GiB cap, or unmanaged scope doubles fail readback."""
+    """Defect class: orchestrator turns (record['orchestrator'] with mode='workspace-write') pick the write worker's cap, or unmanaged scope doubles fail readback."""
     from lu_machinery.dispatcher import admission
     from lu_machinery.orchestration import dispatch_isolation
 
@@ -2186,6 +2186,7 @@ def test_orchestrator_turn_uses_orchestrator_cap_and_unmanaged_scope_double_is_n
         )
 
     monkeypatch.setattr(admission, "spawn_supervisor", fake_spawn)
+    monkeypatch.setenv(admission.ENV_WORKER_MEM_CAP_BY_MODE["orchestrator"], "7")  # the defaults are equal
     spec, record, _ = _spawn_refused_record(tmp_path, monkeypatch, "orch-cap-mode")
     record["orchestrator"] = {"stream": "machinery"}
     record["mode"] = "workspace-write"

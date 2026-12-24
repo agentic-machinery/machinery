@@ -5428,18 +5428,18 @@ def test_warm_worker_above_p50_grows_reserve_up_to_memory_max_cap(tmp_path):
     assert grown.pending_bytes == grown.effective_reserve_bytes - int(1.2 * _GIB)
     assert grown.decayed is False and grown.burst_released_bytes == 0
 
-    # Peak 9.0 GiB * 1.25 = 11.25 GiB exceeds workspace-write MemoryMax cap (10 GiB) -> bounded at 10 GiB.
+    # Peak 9.0 GiB * 1.25 = 11.25 GiB exceeds workspace-write MemoryMax cap (8 GiB) -> bounded at 8 GiB.
     capped = adm.account_live_worker(
         state,
         limits,
         pool,
         now=now,
-        measured=int(8.0 * _GIB),
+        measured=int(6.0 * _GIB),
         measured_provided=True,
         hwm_by_key={"warm-grow:nonce-grow": int(9.0 * _GIB)},
         burst_accounting=True,
     )
-    assert capped.effective_reserve_bytes == 10 * _GIB
+    assert capped.effective_reserve_bytes == 8 * _GIB
     assert capped.pending_bytes == 2 * _GIB
 
     # Explicit worker_memory_cap_bytes on the live task record bounds warm growth even tighter.

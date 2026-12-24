@@ -163,6 +163,8 @@ _AUTH = {
 _NPM_SHIMS = Path(__file__).resolve().parent / "npm_shims"
 # Holds only the entry point that loads the test-slot plugin into a worker's pytest runs (#3227).
 WORKER_SITE = Path(__file__).resolve().parent / "worker_site"
+# Bash reads it before each command of a write worker: at the memory limit the command goes, and the next one says why (#3162).
+WORKER_SHELL = Path(__file__).resolve().parent / "worker_shell.bash"
 # Any checkout's npm shim directory, named by this file's location (design-v1 amendment 1).
 _NPM_SHIM_PARTS = (Path(os.path.abspath(__file__)).parents[1].name, "dispatcher", "npm_shims")
 
@@ -389,4 +391,7 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         # Every pytest the worker starts takes host test slots. Only the provider gets this, never a supervisor,
         # and no inherited PYTHONPATH is added to it.
         env["PYTHONPATH"] = str(WORKER_SITE)
+        env["BASH_ENV"] = str(WORKER_SHELL)
+        # Without it bash takes a command whose input is a socket (Claude Code's) for a remote login and skips BASH_ENV.
+        env["SHLVL"] = "1"
     return env

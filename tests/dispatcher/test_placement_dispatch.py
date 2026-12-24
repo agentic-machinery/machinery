@@ -2966,7 +2966,7 @@ def test_agy_peer_refuses_unavailable_login_and_does_not_substitute_the_default(
     assert not (tmp_path / "private").exists()
 
 
-@pytest.mark.parametrize(("mode", "expected_gib"), [("read-only", 8), ("workspace-write", 10)])
+@pytest.mark.parametrize(("mode", "expected_gib"), [("read-only", 8), ("workspace-write", 8)])
 def test_peer_hands_serve_emits_memory_cap_properties_and_seals_cgroup_memory(
     tmp_path, monkeypatch, mode, expected_gib
 ):
