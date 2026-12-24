@@ -163,6 +163,31 @@ For an offline local TruffleHog scan of the work tree or the whole public histor
 (before a credential, identity, transport or hook change, or after a suspected leak),
 see [`secret-scanning.md`](secret-scanning.md).
 
+## Time from opened to merged
+
+**Goal:** the middle time from opened to merged is under 45 minutes on machinery and on learn-ukrainian, and falls every
+week. No gate may be weakened for it. **Owner:** task `cto-opus56-land45` (#2897) in the week of 24 December 2026, then the
+CTO in the Sunday round: measure, take away the largest wait, measure again.
+
+```bash
+.venv/bin/python -m lu_machinery.telemetry.landing_time --repo agentic-machinery/machinery
+.venv/bin/python -m lu_machinery.telemetry.landing_time --repo learn-ukrainian/learn-ukrainian.github.io
+```
+
+Each command reads the last 200 merged changes in under a minute and counts every minute once, for the first wait that
+fits: merge queue, repair, review, tests, waiting for someone to act. Look at the column `middle 40%` for the typical
+change; a few changes that lay for days dominate the column `all`. The command stops with an error when GitHub does not
+return every change.
+
+| Measured (UTC) | Repository | Median | p90 | Largest wait of the typical change |
+| --- | --- | --- | --- | --- |
+| 2026-12-24 08:30 | machinery | 81 min | 247 min | merge queue, 53% |
+| 2026-12-24 08:30 | learn-ukrainian | 84 min | 310 min | merge queue, 42% |
+
+A pass through the queue is the wait for a free place plus one test run. The queue tests two changes at a time, so every
+minute of a run also delays the changes behind it. Shorten the longest job first: `gh run view <run id>` of a
+`merge_group` run shows it.
+
 ## Pull request size
 
 In machinery, `Plan PR pytest shards` measures each pull request before it plans the shards. The budget, the
