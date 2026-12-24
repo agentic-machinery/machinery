@@ -6,6 +6,8 @@ or a source that cannot be read looks like "all is decided".
 
 from __future__ import annotations
 
+import http.client
+import sqlite3
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -47,47 +49,61 @@ def test_only_undecided_and_overdue_keys_are_listed() -> None:
         _alert("DecidedAlert", "2026-11-20T02:00:00+00:00"),
         _alert("LateAlert", "2026-11-19T02:00:00+00:00"),
     ]
-    failures = {"run:work_not_pushed": 5, "run:no_commits": 9, "admission:lane_full": 70, "run:cancelled": 3}
-    text = health_round.section(now=NOW, fetch=_fetch(alerts, failures), card=lambda: CARD)
+    failures = {
+        "run:work_not_pushed": 5,
+        "run:no_commits": 9,
+        "admission:lane_full": 70,
+        "run:cancelled": 3,
+        "run:orchestrator_handoff": 6,
+        "run:orchestrator_blocked": 1,
+    }
+    text = health_round.section(now=NOW, fetch=_fetch(alerts, failures), card_body=lambda *_: CARD)
     assert text.splitlines() == [
-        f"Decisions due: 4. Write each into the table of {health_round.CARD}.",
+        "Decisions due: 5. Write each into the table of agentic-machinery/machinery#2897.",
         "- LateAlert: warning since 19 Nov 02:00 UTC. Its date has passed: 2026-11-20, owner driver-a.",
         "- OldAlert: warning since 26 Nov 02:00 UTC. OLDER THAN A DAY, no decision.",
         "- NewAlert: warning since 29 Nov 01:00 UTC. New, no decision.",
         "- run:work_not_pushed: 5 in 24 hours. New, no decision.",
+        "- run:orchestrator_blocked: 1 in 24 hours. New, no decision.",
     ]
 
 
 def test_a_long_list_says_how_many_it_leaves_out() -> None:
     """Defect class: the list is cut without a word."""
     failures = {f"run:cause_{number}": 1 for number in range(23)}
-    lines = health_round.section(now=NOW, fetch=_fetch([], failures), card=lambda: "").splitlines()
+    lines = health_round.section(now=NOW, fetch=_fetch([], failures), card_body=lambda *_: "").splitlines()
     assert lines[0].startswith("Decisions due: 23.") and lines[-1] == "- and 3 more" and len(lines) == 22
 
 
-def _broken_card() -> str:
-    raise OSError("private detail")
+def _raising(error: Exception) -> Any:
+    def read(*_: object) -> Any:
+        raise error
+
+    return read
 
 
 @pytest.mark.parametrize(
     ("fetch", "card", "source"),
     [
-        (lambda _url, _timeout: {"status": "unavailable", "alerts": []}, lambda: CARD, "the warnings"),
+        (lambda _url, _timeout: {"status": "unavailable", "alerts": []}, lambda *_: CARD, "the warnings"),
         (
             lambda url, _timeout: {"status": "ok", "alerts": []} if "alerts" in url else {},
-            lambda: CARD,
+            lambda *_: CARD,
             "the failed runs",
         ),
-        (_fetch([], {}), _broken_card, "the decisions on the card"),
-        (_fetch([], {}), lambda: "| `A` | x | y | 2026-13-01 |", "the decisions on the card"),
+        (_raising(http.client.IncompleteRead(b"private")), lambda *_: CARD, "the warnings"),
+        (_fetch([], {}), _raising(sqlite3.OperationalError("private")), "the decisions on the card"),
+        (_fetch([], {}), lambda *_: "| `A` | x | y | 2026-13-01 |", "the decisions on the card"),
     ],
 )
 def test_an_unreadable_source_is_named(fetch: Any, card: Any, source: str) -> None:
     """Defect class: a source that cannot be read is reported as "none due"."""
-    text = health_round.section(now=NOW, fetch=fetch, card=card)
+    text = health_round.section(now=NOW, fetch=fetch, card_body=card)
     assert text.startswith(f"Decisions due: UNKNOWN, {source} could not be read (") and "private" not in text
 
 
 def test_all_decided_is_said_in_words() -> None:
     """Defect class: an empty section cannot be told from a section that did not run."""
-    assert health_round.section(now=NOW, fetch=_fetch([], {}), card=lambda: CARD).startswith("Decisions due: none.")
+    assert health_round.section(now=NOW, fetch=_fetch([], {}), card_body=lambda *_: CARD).startswith(
+        "Decisions due: none."
+    )

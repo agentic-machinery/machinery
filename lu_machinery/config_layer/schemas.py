@@ -1844,6 +1844,18 @@ def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
         _fail(file_path, "lesson_report.port", "expected a TCP port")
 
 
+def _validate_health_round(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "card", "timeout_s", "max_lines"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "health-round.v1":
+        _fail(file_path, "schema_version", "expected health-round.v1")
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+#[1-9][0-9]*", _require_str(root["card"], file_path, "card")):
+        _fail(file_path, "card", "expected owner/repository#number")
+    _require_number(root["timeout_s"], file_path, "timeout_s", exclusive_min=0)
+    _require_int(root["max_lines"], file_path, "max_lines", min_val=1)
+
+
 def _validate_path_grants(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     keys = frozenset({"schema_version", "max_paths_per_task", "protected_words", "repositories"})
@@ -1890,6 +1902,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "fleet_communications.yaml": _validate_fleet_communications,
     "fleet_repos.yaml": _validate_fleet_repos,
     "fleet_taxonomy.yaml": _validate_fleet_taxonomy,
+    "health_round.yaml": _validate_health_round,
     "issue_streams.yaml": _validate_issue_streams,
     "job_routing.yaml": _validate_job_routing,
     "launcher_stream_aliases.tsv": _validate_launcher_stream_aliases,

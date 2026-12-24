@@ -1,0 +1,9 @@
+# What the daily report's "Decisions due" section reads (lu_machinery/ops/health_round.py, card #2897).
+schema_version: health-round.v1
+
+# The issue whose table holds the decisions.
+card: agentic-machinery/machinery#2897
+
+# Seconds each source may take, and the most keys one report lists.
+timeout_s: 20
+max_lines: 20
