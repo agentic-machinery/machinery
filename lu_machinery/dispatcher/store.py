@@ -123,11 +123,13 @@ def check_review_attempt(binding: ReviewAttempt, *, claim=False, owner: str | No
 
     ``owner`` is the task claiming the pair from its own supervisor: its own record does not spend it.
     """
-    for record in list_tasks(include_archive=True, strict=True):
+    def spends(record: dict) -> bool:
         bound = record.get("review_attempt")
-        if (isinstance(bound, dict) and record.get("task_id") != owner
-                and all(bound.get(key) == binding[key] for key in ("review_id", "attempt_id"))):
-            raise ValueError("review attempt already spent")
+        return (isinstance(bound, dict) and record.get("task_id") != owner
+                and all(bound.get(key) == binding[key] for key in ("review_id", "attempt_id")))
+
+    if list_tasks(include_archive=True, strict=True, match_record=spends):
+        raise ValueError("review attempt already spent")
     root = receipts_root() / binding["review_id"]
     # Legacy prepare_review_attempt checks all five, including dangling symlinks,
     # before creating anything; failed/partial preparation still spends the pair.
@@ -1473,11 +1475,14 @@ def _driver_state_cli() -> str | None:
     return shutil.which(name)
 
 
-def strict_task_inventory(*, include_archive: bool = True) -> list[dict]:
-    """Return every verified task record under hot (and archive) while holding ``task_archive_lock``."""
-    from lu_machinery.orchestration.dispatch_admission import strict_task_inventory_in
+def strict_task_inventory(
+    *, include_archive: bool = True, match_record: Callable[[dict], bool] = lambda _record: True,
+) -> list[dict]:
+    """Verify every task record under hot (and archive) while holding ``task_archive_lock``; return the matching ones."""
+    from lu_machinery.orchestration.dispatch_admission import iter_strict_task_inventory
 
-    return strict_task_inventory_in(tasks_dir(), include_archive=include_archive)
+    return [record for record in iter_strict_task_inventory(tasks_dir(), include_archive=include_archive)
+            if match_record(record)]
 
 
 def _handoff_ref_reuse_refusal(record: dict, stream: str, refs: set[str]) -> str | None:

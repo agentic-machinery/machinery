@@ -8,17 +8,36 @@ import shutil
 import signal
 import subprocess
 import threading
+import tracemalloc
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from lu_machinery.common import repo_root
-from lu_machinery.dispatcher import cli, git, item_owner, lineage, ownership, store, verdict_record, worker
+from lu_machinery.dispatcher import (
+    cli,
+    git,
+    host_admission,
+    item_owner,
+    lineage,
+    ownership,
+    store,
+    verdict_record,
+    worker,
+)
 from lu_machinery.dispatcher.types import ReviewAttempt, TaskSpec
 from lu_machinery.fleet import ignored_task_output
 from lu_machinery.fleet_comms import peer_relay
-from lu_machinery.orchestration import task_record_store, worker_leftovers, worktree_claims
+from lu_machinery.ops import context_guard
+from lu_machinery.orchestration import (
+    dispatch_admission,
+    orchestrator_control,
+    task_record_store,
+    worker_leftovers,
+    worktree_claims,
+)
 from lu_machinery.orchestration.task_record_store import read_task_record
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review import review_lineage
@@ -1817,3 +1836,50 @@ def test_run_without_a_usable_start_time_reads_every_record(aged_store, started_
     turn = {**aged_store.begin(), "started_at": started_at}
     assert worker._scan_turn_children(turn)["live"] == ["child"]
     assert worker._running_children(turn) == ["child"]
+
+
+def test_child_count_of_a_turn_reads_older_records_only_when_its_start_is_unknown(aged_store):
+    """Defect class: a turn's dispatch reads the whole history, or skips a file that could be its live child."""
+    (aged_store.root / "old-damaged.json").write_text("{")
+    turn = aged_store.begin()
+    aged_store.write("child.json", **CHILD)
+
+    def count(nonce=turn["run_nonce"]):
+        return dispatch_admission.count_turn_children(aged_store.root, "turn", nonce)
+
+    assert count() == 1
+    with pytest.raises(ValueError, match="old-damaged"):  # any run of this task id may be the parent
+        count(nonce=None)
+    (aged_store.root / "turn.json").unlink()
+    with pytest.raises(ValueError, match="old-damaged"):
+        count()
+
+
+@pytest.mark.parametrize("reader", [
+    "child_count", "live_turns", "lease_holder", "lease_release", "review_attempt", "control_inbox", "seat_work"])
+def test_reader_of_the_whole_store_does_not_hold_every_record(aged_store, reader):
+    """Defect class: a dispatch keeps every parsed record in memory (#3474: 1.7 GB with 30,000 records)."""
+    size, records = 200_000, 50
+    for index in range(records):
+        aged_store.write(f"old-{index}.json", status="done", started_at=store.now(), last_output="x" * size,
+                         parent_task_id="turn")
+    read = {
+        "child_count": lambda: dispatch_admission.count_turn_children(aged_store.root, "turn") == 0,
+        "live_turns": lambda: dispatch_admission._verified_live_orchestrators(
+            aged_store.root, pid_alive=None, record_liveness=None, now=datetime.now(UTC)) == (),
+        "lease_holder": lambda: host_admission._held_turn_lease_note("epic:1", lease_digest="0" * 64) is None,
+        "lease_release": lambda: host_admission._release_cleared_predecessor("epic:1", "lease_digest=" + "0" * 64) is False,
+        "review_attempt": lambda: store.check_review_attempt({"review_id": "review", "attempt_id": "1"}) is None,
+        "control_inbox": lambda: [state["task_id"] for state in orchestrator_control.discover_task_states(
+            aged_store.root, limit=2)] == ["old-49", "old-48"],
+        "seat_work": lambda: context_guard.seat_work_reader(
+            aged_store.root, print)() == context_guard.SeatWork(live=0),
+    }[reader]
+    assert read()  # its imports are not what is measured
+    tracemalloc.start()
+    try:
+        assert read()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < size * records / 4
