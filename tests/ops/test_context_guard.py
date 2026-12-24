@@ -3034,6 +3034,34 @@ def test_a_quoted_exit_dialog_above_the_prompt_gets_no_answer(tmp_path: Path, qu
     assert h.fake.typed("infra-muse") == typed
 
 
+def test_a_quoted_dialog_does_not_turn_an_early_handoff_into_a_forced_relaunch(tmp_path: Path) -> None:
+    """A finished lane that wrote about a dialog would lose its scope without an ordinary exit."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
+    h.tick("infra-muse")
+    lane = next(lane for lane in h.guard.registry.lanes if lane.session == "infra-muse")
+    h.advance(1)
+    h.posted[lane.sender] = cg.iso(h.moment)
+    h.pane("infra-muse").text = claude_text(20, EXIT_SCREEN)
+    for _ in range(2):
+        h.advance(5)
+        h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == ["/exit"]
+    assert not any("respawn-pane" in call for call in h.fake.calls)
+
+
+def test_an_exit_dialog_closed_since_the_capture_gets_no_answer(tmp_path: Path) -> None:
+    """A person who presses Escape would find a stray "1" sent to the lane."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
+    h.tick("infra-muse")
+    typed = list(h.fake.typed("infra-muse"))
+    pane = h.pane("infra-muse")
+    pane.text = claude_text(75) + EXIT_SCREEN
+    h.advance(5)
+    before_call(h.guard.tmux, "capture-pane", lambda: setattr(pane, "text", claude_text(75)), nth=2)
+    h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == typed
+
+
 @pytest.mark.parametrize("posted", [True, False])
 def test_only_a_posted_handoff_behind_a_question_is_relaunched(tmp_path: Path, posted: bool) -> None:
     """Withheld exits must not strand a finished lane, and a pane line must not end an unfinished one."""

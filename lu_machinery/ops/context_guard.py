@@ -186,7 +186,6 @@ RELAUNCH_SETTLE_SECONDS = 900
 # The last lines of an open Claude question; the exit dialog is answered on its own path.
 CLAUDE_QUESTION_RE = re.compile(r"\besc to cancel\s*$", re.IGNORECASE)
 EXIT_CHOICE_RE = re.compile(r"^\W*1\.\s+(.*)$")
-QUESTION_FOOTER_LINES = 3  # not-a-parameter: the layout of Claude Code's dialogs
 QUESTION_ALERT_LINES = 16  # not-a-parameter: the height of its permission prompt
 # A forced relaunch waits this long for the predecessor's scope and agent to exit before it respawns.
 PREDECESSOR_EXIT_SECONDS = 60
@@ -282,24 +281,28 @@ class ClaudeCompactionState:
     last_post_compact_base_tokens: int | None
 
 
+def _dialog_lines(text: str) -> list[str]:
+    """The end of a pane with an open Claude dialog, else nothing.
+
+    Claude hides its prompt and status line behind a dialog, so the footer is the last filled line. A tall pane adds
+    empty ones.
+    """
+    lines = [line for line in text.splitlines() if line.strip()][-8:]
+    return lines if lines and CLAUDE_QUESTION_RE.search(lines[-1]) else []
+
+
 def exit_dialog_open(text: str) -> bool:
     """True when the open dialog's choice 1 is "Exit and stop tasks".
 
-    Claude hides its prompt and status line behind a dialog, so the footer is the last filled line (a tall pane adds
-    empty ones). A permission prompt shows the command above its choices, so its last choice 1 is "Yes" whatever the
-    command says.
+    A permission prompt shows the command above its choices, so its last choice 1 is "Yes" whatever the command says.
     """
-    lines = [line for line in text.splitlines() if line.strip()][-8:]
-    if not lines or not CLAUDE_QUESTION_RE.search(lines[-1]):
-        return False
-    choices = [match[1] for line in lines if (match := EXIT_CHOICE_RE.match(line))]
+    choices = [match[1] for line in _dialog_lines(text) if (match := EXIT_CHOICE_RE.match(line))]
     return bool(choices) and choices[-1].startswith(EXIT_DIALOG[1])
 
 
 def question_open(text: str) -> bool:
     """True when a Claude pane ends in an open question, other than the exit dialog the guard answers."""
-    lines = [line for line in text.splitlines() if line.strip()]
-    return not exit_dialog_open(text) and any(CLAUDE_QUESTION_RE.search(x) for x in lines[-QUESTION_FOOTER_LINES:])
+    return bool(_dialog_lines(text)) and not exit_dialog_open(text)
 
 
 def context_pct(kind: str, text: str) -> int | None:
@@ -970,7 +973,8 @@ class Guard:
         if done:
             # A post before the prompt is older than ``since``, so it counts from the watch of this agent. Times have
             # whole seconds: a post in the first one can be the predecessor's.
-            floor = iso(parse_iso(s["watch_since"]) + dt.timedelta(seconds=1))
+            next_second = dt.timedelta(seconds=1)  # not-a-parameter: the precision of iso()
+            floor = iso(parse_iso(s["watch_since"]) + next_second)
         s.update(
             phase="handoff",
             since=iso(self.now()),
@@ -1949,7 +1953,11 @@ class Guard:
             return True
         # "Move to background" keeps a lease-holding fork alive; always "Exit and stop tasks".
         # Delegate workers are separate tasks and keep running.
-        if not self._human(lane) and self._unchanged(lane, snap, "the exit-dialog answer", pct):
+        if (
+            not self._human(lane)
+            and self._unchanged(lane, snap, "the exit-dialog answer", pct)
+            and exit_dialog_open(self.tmux.capture(lane.target))  # a person may have closed it since ``text``
+        ):
             self.tmux.type_into(lane.target, "1")
             self.log(f"{lane.name} handoff ctx_pct={pct}: exit dialog -> chose Exit and stop tasks")
         return True
