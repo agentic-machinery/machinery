@@ -18,9 +18,10 @@ import json
 import logging
 import sqlite3
 import subprocess
+from pathlib import Path
 from typing import Any
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, repo_root
 from lu_machinery.dispatcher import git, item_owner, store
 
 # {"state": <below>, "text": <the recorder's own words>, "at": <ISO-8601 UTC>, "told": <message id, None until sent>}
@@ -80,6 +81,7 @@ def settle(record: dict[str, Any]) -> None:
 def _record(record: dict[str, Any]) -> tuple[str, str]:
     """Run the recorder for one review; the new state and what the recorder said."""
     from lu_machinery.common.github_client import GitHubRateLimited
+    from lu_machinery.fleet_comms import peer_relay
     from lu_machinery.review import record_cf_verdict as recorder
 
     task_id, output = record["task_id"], io.StringIO()
@@ -95,9 +97,14 @@ def _record(record: dict[str, Any]) -> tuple[str, str]:
                 # Review policy: pending CI is not a verdict, and the CTO can classify a missing capability only
                 # while the reply is unpublished.
                 return LEFT, "BLOCKED without a counted finding is never recorded automatically"
-        root, _repository = git.resolve_repo(record.get("repo"))
-        with contextlib.chdir(root), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            code = recorder.main(args)
+        with peer_relay._login_bin_path():
+            try:
+                root, _repository = git.resolve_repo(record.get("repo"))
+            except repo_root.MachineryConfigError:  # a placed author's wait arrives over SSH without a shell's roots
+                repo_root.configure_native_hook_roots(Path.cwd())
+                root, _repository = git.resolve_repo(record.get("repo"))
+            with contextlib.chdir(root), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = recorder.main(args)
     except (GitHubRateLimited, ImportError) as exc:  # ImportError: the release changed under this supervisor
         return PENDING, str(exc)
     except (*_FAILURES, SystemExit) as exc:  # unlike a refusal, its text can carry paths

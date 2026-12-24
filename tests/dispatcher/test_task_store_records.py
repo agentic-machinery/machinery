@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import signal
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery.common import repo_root
 from lu_machinery.dispatcher import cli, git, item_owner, lineage, ownership, store, verdict_record, worker
 from lu_machinery.dispatcher.types import ReviewAttempt, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
@@ -274,6 +276,21 @@ def test_a_verdict_left_by_a_supervisor_that_died_after_its_result_is_recorded_a
     assert (record["status"], code) == ("done", 0)
     assert record["verdict_record"]["state"] == ("pending" if supervisor_lives else "recorded")
     assert len(finished_review.comments) == len(finished_review.mail) == (not supervisor_lives)
+
+
+def test_a_wait_that_came_over_ssh_records_the_verdict(finished_review, monkeypatch, tmp_path):
+    """Defect class: a placed author's wait finds the verdict of a dead supervisor, but runs on main without the host's
+    roots, so the verdict is refused for good."""
+    monkeypatch.setenv("LU_PRIMARY_REPO_ROOT", "")
+
+    def checkout(_repo):
+        if not os.environ["LU_PRIMARY_REPO_ROOT"]:
+            raise repo_root.StateRootError("no repository checkouts root is configured")
+        return tmp_path / "repo", {}
+
+    monkeypatch.setattr(git, "resolve_repo", checkout)
+    monkeypatch.setattr(repo_root, "_native_hook_environment", lambda _cwd: {"LU_PRIMARY_REPO_ROOT": str(tmp_path)})
+    assert finished_review.finish()["state"] == "recorded" and len(finished_review.comments) == 1
 
 
 def test_two_attempts_at_once_give_one_verdict_and_one_message(finished_review, monkeypatch):
