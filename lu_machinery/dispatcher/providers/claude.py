@@ -69,6 +69,11 @@ _BACKGROUND_DENIES = "Monitor,ScheduleWakeup,CronCreate,Workflow"
 # guard and ``claude auth status`` read the run's ``--settings``, so a labelled run always carries one.
 _LABELLED_SETTING_SOURCES = "project,local"
 _LABELLED_SETTINGS = json.dumps({"permissions": {"deny": _BACKGROUND_DENIES.split(",")}}, separators=(",", ":"))
+# What a write worker's first request leaves out (docs/runbooks/claude-worker-start.md): a findings tool no
+# dispatched session called, and the skills copied from the claude.ai account. A labelled run gets no copied
+# skills, because its setting sources omit ``user``. A read-only run has neither, and a coordinator turn keeps both.
+_UNUSED_TOOL_DENIES = "ReportFindings"
+_NO_SYNCED_SKILLS_SETTINGS = json.dumps({"syncClaudeAiSkills": False}, separators=(",", ":"))
 _BACKGROUND_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
 _ADVISOR_OFF_ENV = {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
 # Opus 5.6 advises headless workspace-write workers on Haiku 5.5 only when the dispatch
@@ -294,6 +299,9 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             key: value for key, value in env.items()
             if key != "CLAUDE_CODE_SHELL_PREFIX" and not key.startswith("LU_REVIEW_SHELL_")
         }
+    slim_start = spec.mode == "workspace-write" and not spec.options.get("orchestrator_stream")
+    if slim_start:
+        denies += f",{_UNUSED_TOOL_DENIES}"
     prompt = spec.prompt_file.read_bytes()
     readers: tuple[str, ...] = ()
     writers: tuple[str, ...] = ()
@@ -329,6 +337,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     argv += ["--add-dir", str(artifacts)]
     if spec.claude_account not in (None, "a"):
         argv += ["--settings", _LABELLED_SETTINGS, "--setting-sources", _LABELLED_SETTING_SOURCES]
+    elif slim_start:
+        argv += ["--settings", _NO_SYNCED_SKILLS_SETTINGS]
     env = {**env, **_BACKGROUND_ENV}
     if advisor_enabled(spec):
         argv += ["--advisor", _ADVISOR_MODEL]
