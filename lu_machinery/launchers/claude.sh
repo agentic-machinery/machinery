@@ -60,6 +60,21 @@ launcher_adapter_canary() {
   if [ "$LC_DRY_RUN" = 1 ]; then echo 'claude adapter: provider canary: not run'; fi
   return 0
 }
+launcher_auto_mode_settings() {
+  # A driver lane in auto mode gets these fixed settings: refuse instead of asking
+  # a question nobody answers, and let the publisher merge. The caller still
+  # cannot forward --settings (launcher_claude_cap_guard).
+  local arg previous=''
+  # shellcheck disable=SC2016 # Claude Code reads $defaults, not the shell.
+  local settings='{"permissions":{"denyInsteadOfPrompting":true},"autoMode":{"allow":["$defaults","Fleet Publisher Merge: `-m lu_machinery.publish pr-merge` with `--match-head`, run with the project interpreter, for a pull request of agentic-machinery/machinery or kube-dojo/kube-dojo.github.io. The standing process is an independent AI review of the exact head plus green CI, not a human approval. Does NOT cover `gh pr merge`, `--admin`, `--auto`, a merge without `--match-head`, or any other repository."]}}' # not-a-parameter: a permission text, which no host setting may widen
+  for arg in "${LC_FORWARD_ARGS[@]}"; do
+    if [ "$arg" = --permission-mode=auto ] || [ "$previous $arg" = '--permission-mode auto' ]; then
+      cmd+=(--settings "$settings")
+      return 0
+    fi
+    previous="$arg"
+  done
+}
 launcher_adapter_exec() {
   # Drivers already use the reserved model and must not inherit the routine
   # interactive session's advisor, even when the caller explicitly enables it.
@@ -80,6 +95,7 @@ launcher_adapter_exec() {
   # the one system-prompt addition (launcher_claude_system_prompt).
   [ "${LC_CLAUDE_SYSTEM_PROMPT_READY:-0}" = 1 ] || { launcher_error 'system-prompt addition not prepared.'; exit 1; }
   cmd+=(${LC_CLAUDE_SYSTEM_PROMPT_ARGS[@]+"${LC_CLAUDE_SYSTEM_PROMPT_ARGS[@]}"})
+  if [ "$LC_MODE" = driver ]; then launcher_auto_mode_settings; fi
   cmd+=("${LC_FORWARD_ARGS[@]}")
   if [ "$LC_DRY_RUN" = 1 ]; then printf 'LAUNCHER_DRY_RUN=1: credential_source=%s\nwould exec ' "$LC_AUTH_SOURCE"; launcher_print_argv "${cmd[@]}"; printf '\n'; return 0; fi
   launcher_exec_command "${cmd[@]}"
