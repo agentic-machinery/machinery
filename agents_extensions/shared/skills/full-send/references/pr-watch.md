@@ -74,6 +74,9 @@ When your brief says that you were dispatched with `--pr-scope`, take each PR in
 fetch and check out its branch, then run the `accept` above. It works once the holder has ended and gives you the same
 rights. Outside the scope it is refused; ask the coordinator.
 
+If you end while a PR you took over is still open, merge the base into it first: your last commit must contain the one
+you started from. After its merge this does not matter.
+
 ## The base moves
 
 If the PR is BEHIND or DIRTY, rebase in the authoring lane and push with

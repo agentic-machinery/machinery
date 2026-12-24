@@ -3378,6 +3378,15 @@ def _merged_and_moved_on(record: dict, tree: Path, bundle: Path) -> bool:
     return _merged_without_commits(record)
 
 
+def _tip_merged(record: dict, tree: Path, bundle: Path) -> bool:
+    """Whether a merged pull request of the run has its tip: one it took over may start from an older main than the run."""
+    try:
+        tip = git._verification_git(tree, "bundle", "list-heads", str(bundle)).split()[0]
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+    return git.merged_delivery(dict(record, head_sha=tip, commits_ahead=1)) is not None
+
+
 def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:
     """Land a successful placed write run's commits on the task branch; a refusal code, or None.
 
@@ -3418,6 +3427,8 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
                              "placement_landing_refused:paths_unverifiable"}
                     and _merged_and_moved_on(record, spec.worktree, Path(stream.name))):
                 return None
+            if exc.code == "placement_landing_refused:not_descendant" and _tip_merged(record, spec.worktree, Path(stream.name)):
+                return None  # settlement reads the merged delivery itself, owned paths included
             if exc.pushed is not None:
                 record["placement_landing_unconfirmed"] = exc.pushed  # the ref and tip a push may have published
             return exc.code
