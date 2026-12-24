@@ -56,6 +56,7 @@ from lu_machinery.fleet_comms.authority import (
     _SUPERVISORY_RECIPIENT_RE,
     _SUPERVISORY_REQUEST_KIND,
     DURABLE_CTO_RECIPIENT,
+    NOTICE_DIGEST_KIND,
     AuthorityService,
     AuthorityServiceError,
     AuthorityStaleLeaseError,
@@ -681,6 +682,7 @@ def _list_open_deliveries(
             ),
         )
         for row in rows
+        if row["kind"] != NOTICE_DIGEST_KIND  # never due within the hour: it wakes nobody and waits for the next drain
     ]
 
 

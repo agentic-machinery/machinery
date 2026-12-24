@@ -11,7 +11,7 @@ def _args() -> SimpleNamespace:
     return SimpleNamespace(
         channel="architecture",
         body="Compare the bounded options without tools.",
-        with_agents="codex,claude",
+        with_agents="deepseek,claude",
         max_rounds=2,
         review=False,
         models=None,
@@ -22,7 +22,7 @@ def _args() -> SimpleNamespace:
 def test_discuss_rejects_single_participant_before_provider_call(monkeypatch) -> None:
     monkeypatch.setenv("LU_AGENT_COMM_TRANSPORT", "acp")
     args = _args()
-    args.with_agents = "codex"
+    args.with_agents = "deepseek"
     called = False
 
     def fail_provider(**_kwargs):
@@ -41,12 +41,12 @@ def test_discuss_rejects_five_acp_seats_before_authority_creation(
     monkeypatch.setenv("LU_AGENT_COMM_TRANSPORT", "acp")
     monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "fleet"))
     args = _args()
-    args.with_agents = "codex,cursor,glm,claude,grok"
+    args.with_agents = "deepseek,gemma,glm,claude,grok"
 
     assert _discuss.handle_discuss(args) == 1
 
     error = capsys.readouterr().err
-    assert "codex, cursor, glm, claude, grok" in error
+    assert "deepseek, gemma, glm, claude, grok" in error
     assert "2 to 4" in error
     assert "allowed:" in error
     assert not (tmp_path / "fleet" / "comms.sqlite3").exists()

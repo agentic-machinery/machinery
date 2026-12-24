@@ -7,6 +7,7 @@ import io
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -392,7 +393,7 @@ def test_delivery_storage_error_does_not_leak_path(tmp_path, capsys):
     assert "private-path-sentinel" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("operation", [None, "wait", "claim", "status", "consume", "ack"])
+@pytest.mark.parametrize("operation", [None, "wait", "claim", "receive-all", "settle", "status", "consume", "ack"])
 def test_delivery_cli_help(operation):
     args = [sys.executable, "-m", "lu_machinery.fleet_comms", "deliveries"]
     if operation:
@@ -764,3 +765,203 @@ def test_exhausted_unacknowledged_reply_notifies_once_without_recursive_alerts(p
             notice_message = service.get_message(notices[bodies.index(notice)]["message_id"])
             assert notice_message.in_reply_to == missed.message_id
             assert {service.get_delivery(d).recipient for d in notice_message.delivery_ids} == notified
+
+
+def batch(capsys, *args, expected=EXIT_OK):
+    assert main(["deliveries", *args]) == expected
+    output = capsys.readouterr()
+    assert output.err == ""
+    return json.loads(output.out)
+
+
+def fill(plane, *messages, recipient="claude-cto"):
+    """Publish (body, kind) pairs in this order; their delivery ids."""
+    with AuthorityService(root=plane) as service:
+        return [service.publish_message(
+            sender="worker-1", body=body, recipients=(recipient,), kind=kind, idempotency_key=f"fill-{body}",
+            created_at=f"2026-12-23T10:00:{second:02d}Z", deadline_at="2099-01-01T00:00:00Z",
+        ).delivery_ids[0] for second, (body, kind) in enumerate(messages)]
+
+
+ALL = ("receive-all", "--recipient", "claude-cto", "--worker-id", "seat-1")
+
+
+def test_batch_receive_and_settle_keep_the_lease_fence_and_audit_row_of_each_message(plane, capsys):
+    """Defect class: a batch shares one lease or fence, or leaves a message without its attempt row."""
+    ids = fill(plane, ("one", "message"), ("two", "request"), ("three", "message"))
+    first = batch(capsys, *ALL, "--limit", "2")
+    assert [row["body"] for row in first["deliveries"]] == ["one", "two"] and first["count"] == 2
+    rows = batch(capsys, *ALL)["deliveries"]
+    assert [row["delivery_id"] for row in rows] == ids  # the two still held, then the one that waited
+    assert [row["attempt_count"] for row in rows] == [1, 1, 1]
+    digest = hashlib.sha256(b"outcomes").hexdigest()
+    settle = ["settle", *(f"{row['delivery_id']}:{row['fence_token']}" for row in rows), "--worker-id", "seat-1"]
+    settled = batch(capsys, *settle, "--sha256", digest)
+    assert settled["count"] == 3 and settled["errors"] == 0
+    assert {row["effect_sha256"] for row in settled["settled"]} == {digest}
+    with AuthorityService(root=plane) as service:
+        attempts = service.store.connection.execute(
+            "SELECT delivery_id, fence_token, state FROM authority_delivery_attempts").fetchall()
+        assert sorted(map(tuple, attempts)) == sorted((did, 1, "acknowledged") for did in ids)
+    assert batch(capsys, *ALL) == {"deliveries": [], "count": 0, "errors": 0, "content_included": False}
+
+
+def test_batch_mail_comes_back_when_the_reader_dies_before_settling(plane, capsys):
+    """Defect class: a crash between reading and settling loses the mail, or an old fence still settles it."""
+    (settled_id, lost_id) = fill(plane, ("done", "message"), ("lost", "message"))
+    with AuthorityService(root=plane) as service:
+        leases = service.claim_deliveries("claude-cto", "seat-1", lease_seconds=60, max_attempts=3, now="2026-12-23T11:00:00Z")
+        service.acknowledge_delivery(settled_id, worker_id="seat-1", fence_token=1, now="2026-12-23T11:00:30Z")
+        assert [lease.delivery.delivery_id for lease in leases] == [settled_id, lost_id]
+        assert service.claim_deliveries("claude-cto", "seat-2", lease_seconds=60, max_attempts=3, now="2026-12-23T11:00:59Z") == []
+    (row,) = batch(capsys, "receive-all", "--recipient", "claude-cto", "--worker-id", "seat-2")["deliveries"]
+    assert (row["delivery_id"], row["body"], row["fence_token"]) == (lost_id, "lost", 2)
+    late = batch(capsys, "settle", f"{lost_id}:1", "--worker-id", "seat-1", expected=EXIT_ERROR)
+    assert late["settled"] == [{"delivery_id": lost_id, "error": "stale_delivery_lease"}]
+    assert batch(capsys, "settle", f"{lost_id}:2", "--worker-id", "seat-2")["settled"][0]["state"] == "acknowledged"
+
+
+def test_batch_problem_with_one_message_neither_hides_nor_settles_another(plane, capsys):
+    """Defect class: one unreadable body hides the rest, or one refused item stops or fakes the others."""
+    bad, good = fill(plane, ("unreadable", "message"), ("fine", "message"))
+    with AuthorityService(root=plane) as service:
+        message = service.get_message(service.get_delivery(bad).message_id)
+        service.store.get(message.body_artifact_id).blob_path.unlink()
+    received = batch(capsys, *ALL, expected=EXIT_ERROR)
+    assert received["errors"] == 1 and set(received["deliveries"][0]) == {"delivery_id", "error"}
+    assert received["deliveries"][1]["body"] == "fine"
+    result = batch(capsys, "settle", f"{good}:9", "missing:1", f"{good}:1", "--worker-id", "seat-1", expected=EXIT_ERROR)
+    assert [row.get("error") for row in result["settled"]] == ["stale_delivery_lease", "delivery_not_found", None]
+    assert invoke(capsys, "status", bad)["state"] == "running"
+
+
+def test_batch_limit_is_not_used_up_by_unreadable_or_newly_returned_mail(plane, capsys):
+    """Defect class: a small batch never gets past an unreadable message, or drops the reader's own lease."""
+    bad, returned, held = fill(plane, ("unreadable", "question"), ("returned", "message"), ("held", "message"))
+    with AuthorityService(root=plane) as service:
+        message = service.get_message(service.get_delivery(bad).message_id)
+        service.store.get(message.body_artifact_id).blob_path.unlink()
+        service.store.connection.execute(
+            "UPDATE authority_deliveries SET attempt_count = 1, fence_token = 1 WHERE delivery_id = ?", (returned,))
+        service.store.connection.execute(
+            "UPDATE authority_deliveries SET state = 'running', lease_owner = 'seat-1', fence_token = 1,"
+            " lease_expires_at = '2099-01-01T00:00:00Z' WHERE delivery_id = ?", (held,))
+        service.store.connection.commit()
+    for limit, readable in (("1", ["held"]), ("1", ["held"]), ("2", ["held", "returned"])):
+        rows = batch(capsys, *ALL, "--limit", limit, expected=EXIT_ERROR)["deliveries"]
+        assert [row["body"] for row in rows if "body" in row] == readable
+        assert [row["delivery_id"] for row in rows if "error" in row] == [bad]
+
+
+def test_batch_settle_keeps_an_outcome_recorded_by_an_earlier_session(plane, capsys):
+    """Defect class: settling replaces the outcome a predecessor recorded, so its proof is lost."""
+    (delivery_id,) = fill(plane, ("order", "message"))
+    batch(capsys, *ALL)
+    earlier, later = (hashlib.sha256(text).hexdigest() for text in (b"earlier", b"later"))
+    invoke(capsys, "effect", delivery_id, "--worker-id", "seat-1", "--fence-token", "1", "--sha256", earlier)
+    result = batch(capsys, "settle", f"{delivery_id}:1", "--worker-id", "seat-1", "--sha256", later)
+    assert result["settled"] == [{"delivery_id": delivery_id, "effect_sha256": earlier, "state": "acknowledged"}]
+
+
+def test_question_marked_by_its_sender_is_read_first(plane, capsys):
+    """Defect class: a worker waits behind notices, or text that looks like a question jumps the order."""
+    fill(plane, ("notice", "message"), ("question: only in the text", "message"), ("which option?", "question"))
+    bodies = [row["body"] for row in batch(capsys, *ALL)["deliveries"]]
+    assert bodies == ["which option?", "notice", "question: only in the text"]
+
+
+def test_batch_commands_on_a_peer_refuse_instead_of_reading_a_local_store(plane, capsys, monkeypatch):
+    """Defect class: a peer opens its own empty store and reports an empty inbox."""
+    monkeypatch.setenv("LU_FLEET_COMMS_RELAY", "main-relay")
+    for args in (ALL, ("settle", "delivery:1", "--worker-id", "seat-1")):
+        assert main(["deliveries", *args]) == EXIT_ERROR
+        assert "run on the main server" in capsys.readouterr().err
+    assert not plane.exists()
+
+
+def test_delivery_commands_do_not_load_the_github_metrics_modules():
+    """Defect class: every mail command pays for modules only github-metrics needs."""
+    code = "import sys, lu_machinery.fleet_comms.cli; print('lu_machinery.review.reviewer_resolver' in sys.modules)"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
+    assert result.stdout.strip() == "False"
+
+
+def notice(plane, text, *, key=None, now=None):
+    with AuthorityService(root=plane) as service:
+        return service.publish_notice(sender="dispatcher", recipient="claude-cto", body=text,
+                                      idempotency_key=key or text, now=now)
+
+
+def test_notices_wait_in_one_digest_that_grows_until_it_is_read(plane, capsys):
+    """Defect class: each notice is a message of its own, a retry adds it twice, or a replaced digest drops one."""
+    first = notice(plane, "one")
+    assert notice(plane, "two").delivery_ids == first.delivery_ids
+    notice(plane, "two")
+    with pytest.raises(AuthorityServiceError, match="idempotency_key_reused"):
+        notice(plane, "other text", key="two")
+    (row,) = batch(capsys, *ALL)["deliveries"]
+    assert row["kind"] == "notice-digest"
+    assert [row["body"].count(f"dispatcher] {text}") for text in ("one", "two")] == [1, 1]
+
+
+def test_notice_after_the_digest_was_claimed_starts_a_new_one(plane, capsys):
+    """Defect class: a digest changes under its reader, so a notice is settled that nobody read."""
+    notice(plane, "read")
+    (held,) = batch(capsys, *ALL)["deliveries"]
+    late = notice(plane, "late")
+    assert late.delivery_ids != (held["delivery_id"],)
+    batch(capsys, "settle", f"{held['delivery_id']}:{held['fence_token']}", "--worker-id", "seat-1")
+    (row,) = batch(capsys, *ALL)["deliveries"]
+    assert "late" in row["body"] and "dispatcher] read" not in row["body"]
+
+
+def test_digest_returned_by_a_dead_reader_keeps_its_notices_and_takes_no_new_ones(plane, capsys):
+    """Defect class: a crash loses the notices, or an outcome recorded before it covers a notice that came later."""
+    start = datetime.now(UTC) - timedelta(hours=1)
+    at = [(start + timedelta(minutes=minute)).isoformat() for minute in range(5)]
+    notice(plane, "before", now=at[0])
+    with AuthorityService(root=plane) as service:
+        (lease,) = service.claim_deliveries(
+            "claude-cto", "seat-1", lease_seconds=60, max_attempts=3, now=at[1])
+        service.reclaim_expired_deliveries(recipient="claude-cto", now=at[3])
+    late = notice(plane, "after", now=at[3])
+    assert notice(plane, "last", now=at[4]).delivery_ids == late.delivery_ids
+    stale = batch(capsys, "settle", f"{lease.delivery.delivery_id}:1", "--worker-id", "seat-1", expected=EXIT_ERROR)
+    assert stale["settled"][0]["error"] == "stale_delivery_lease"
+    back, new = batch(capsys, *ALL)["deliveries"]
+    assert (back["delivery_id"], back["fence_token"]) == (lease.delivery.delivery_id, 2)
+    assert "before" in back["body"] and "after" not in back["body"]
+    assert "after" in new["body"] and "last" in new["body"] and "before" not in new["body"]
+
+
+def test_nobody_else_can_write_or_feed_a_digest(plane, capsys):
+    """Defect class: a message that takes the digest's kind hides from the unread count, or the next notice adopts its text."""
+    with AuthorityService(root=plane) as service:
+        for kind in ("notice-digest", " notice-digest ", "\tnotice-digest\n"):
+            with pytest.raises(AuthorityServiceError, match="notice_digest_kind_reserved"):
+                service.publish_message(sender="fleet-comms", body="planted", recipients=("claude-cto",), kind=kind)
+        # A waiting row of that kind from another sender, as an import replays it.
+        with service._write_transaction():
+            planted = service._publish_message_tx(
+                sender="codex", body="planted", channel=None, targets=None, kind="notice-digest", idempotency_key="old",
+                imported_recipients=("claude-cto",), imported_source="test-legacy", deadline_at="2099-01-01T00:00:00Z")
+    own = notice(plane, "own")
+    assert own.delivery_ids != planted.delivery_ids
+    rows = {row["delivery_id"]: row["body"] for row in batch(capsys, *ALL)["deliveries"]}
+    assert rows[planted.delivery_ids[0]] == "planted" and "planted" not in rows[own.delivery_ids[0]]
+
+
+def test_a_waiting_digest_is_no_mail_that_wakes_a_seat(plane, capsys):
+    """Defect class: a reader that wakes a seat on the unread count takes a digest for mail that is due now."""
+    from lu_machinery.ops.context_guard import unread_reader
+
+    pending = ("pending", "--recipient", "claude-cto")
+    notice(plane, "quiet")
+    quiet = batch(capsys, *pending)
+    assert (quiet["count"], quiet["ids"], quiet["notice_digests"]) == (0, [], 1)
+    assert batch(capsys, "wait", "--recipient", "claude-cto", "--timeout", "0")["result"] == "timeout"
+    assert unread_reader(plane, pytest.fail)("claude-cto") == 0
+    fill(plane, ("due", "message"))
+    due = batch(capsys, *pending)
+    assert (due["count"], len(due["ids"]), due["truncated"], due["notice_digests"]) == (1, 1, False, 1)
+    assert len(batch(capsys, *ALL)["deliveries"]) == 2

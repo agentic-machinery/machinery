@@ -603,6 +603,22 @@ def test_f2_held_delivery_expiring_during_journal_write_is_not_claimed_by_seat_w
     assert held_row["attempt_count"] == 1
 
 
+def test_notice_digest_wakes_nobody_and_stays_for_the_next_drain(isolated_env: tuple[Path, Path, Path]) -> None:
+    """Defect class: a digest without anything due wakes the seat, or the wait files it away unread."""
+    plane, tasks, _ = isolated_env
+    with AuthorityService(root=plane) as service:
+        digest = service.publish_notice(sender="dispatcher", recipient="claude-cto", body="You now own 1 item(s)",
+                                        idempotency_key="n1")
+    clock = FakeClock()
+    payload, ok = run_seat_wait(
+        recipient="claude-cto", timeout=5.0, root=plane, tasks_dir=tasks,
+        journal_writer=lambda record: pytest.fail("the digest was filed"),
+        clock=clock.monotonic, sleep_fn=clock.sleep, utc_now=clock.utc_now,
+    )
+    assert ok is True and payload["event"] == "timeout"
+    assert _delivery_row(plane, digest.delivery_ids[0])["state"] == "queued"
+
+
 def test_cleared_keeper_alert_and_start_notice_filed_while_live_alerts_wake(
     isolated_env: tuple[Path, Path, Path],
 ) -> None:

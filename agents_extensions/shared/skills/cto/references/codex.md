@@ -39,7 +39,7 @@ when something is due sooner:
 "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms seat-wait --recipient claude-cto --watch-cto-tasks --timeout 60
 ```
 
-On `event: "mail"`, drain at once with `deliveries receive`. On `event: "workers"`, reconcile each ended worker (`task_id`, `run_nonce`,
+On `event: "mail"`, drain at once with `deliveries receive-all`. On `event: "workers"`, reconcile each ended worker (`task_id`, `run_nonce`,
 `status`). On `event: "timeout"`, handle due work. A nonzero exit (`event: "unknown"`) leaves the state unknown: report the reason and
 restore the wait. Whenever control returns, read submitted owner input and reconcile
 completed workers against the task IDs and run nonces you hold, event or not, because an interrupted wait does not report them

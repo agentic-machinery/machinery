@@ -167,6 +167,28 @@ def test_unregistered_recipient_admitted_publish_refuses_names_no_drain_reads(pl
     ]
 
 
+def test_a_waiting_digest_gives_its_recipient_no_other_standing_than_a_message(plane, tasks, monkeypatch):
+    """Defect class: growing a digest skips the check of a new delivery: a settled task gets notices it never reads,
+    or a turn that handed off is named instead of the turn that reads for it."""
+    from lu_machinery.dispatcher import lineage
+
+    turn, successor = tasks("cto-1-i1-turn", "running"), tasks("cto-1-i2-turn", "running")
+
+    def add(service, recipient, text):
+        return service.publish_notice(sender="dispatcher", recipient=recipient, body=text, idempotency_key=text)
+
+    with AuthorityService(root=plane) as service:
+        add(service, turn, "first")
+        waiting = add(service, successor, "second")
+        tasks(turn, "done")
+        with pytest.raises(AuthorityRecipientRefused, match="recipient_settled"):
+            add(service, turn, "refused")
+        monkeypatch.setattr(lineage, "adopter", lambda name: {"task_id": successor} if name == turn else None)
+        moved = add(service, turn, "third")
+        assert (moved.recipient, moved.delivery_ids) == (successor, waiting.delivery_ids)
+        assert "second" in (body := service.read_message_body(moved.message_id)) and "third" in body
+
+
 def test_declared_external_recipients_are_admitted_and_unknown_names_still_refused(plane, tasks, monkeypatch, tmp_path):
     """Defect class: an external agent declared for an external drain (eggbot, dot, mac-agent, jean, host-verify-canary) is refused as unregistered."""
     from lu_machinery import agent_identity

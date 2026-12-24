@@ -172,7 +172,7 @@ request replays the durable verdict without a provider call or reservation.
   proof of provider liveness and does not authorize early lease reclamation.
 - Compare the decision trace's hard-gate and suitability reasons before blaming
   load: a deliberately stronger suitable model may receive more work.
-- Confirm provider headroom with CodexBar and inspect the durable authority
+- Confirm provider headroom with `lu_machinery.fleet.usage show` and inspect the durable authority
   job/reservation state. A timeout or malformed quota probe retains the last
   known good record and exposes failure metadata separately.
 - Concentration among truly equivalent suitable candidates indicates stale

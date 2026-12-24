@@ -42,7 +42,8 @@ draft, a pending human input or a running command.
 
 ## Inbox
 
-Read each delivery in full, apply it, record the outcome, then acknowledge that one delivery. The
+Read all waiting mail with `deliveries receive-all`, apply each message, record the outcomes, then settle the
+ones you applied with one `deliveries settle`. The
 [drain recipe](references/recipes.md#drain-ordinary-deliveries) says how, and what counts as applied for an
 instruction you must hold.
 

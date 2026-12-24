@@ -229,9 +229,8 @@ floors and runtime health remain binding; these tables grant no permission.
 The machine-readable inventory and reviewer ladders live in
 `lu_machinery/config/model_catalog.yaml`. It records current preferred models, model families,
 quality tiers, strengths, weaknesses, transports, official sources, and risk-specific review
-ladders. Provider pickers may expose additional legacy models; CodexBar is a health/quota signal,
-not the inventory. The catalog is the union of runtime registry, native CLI catalogs, bridge routes,
-Cursor's catalog, and CodexBar health.
+ladders. Provider pickers may expose additional legacy models; they are not the inventory. The
+catalog is the union of runtime registry, native CLI catalogs, bridge routes and Cursor's catalog.
 
 The catalog expires after 30 days. Refresh means re-enumerating the live catalogs, checking current
 official model documentation, checking local bakeoff deltas, updating `reviewed_on`, and running:
@@ -628,7 +627,7 @@ competing lease or makes same-family review independent. Required catalog change
 need advisor review; do not speculate new pins.
 
 Kimi is retired (OO-58, #11327) and is not a worker lane. The historical native `kimi` CLI
-subscription path was never OpenRouter. API-billed lanes such as DeepSeek may be absent from CodexBar by design; absence is unknown
+subscription path was never OpenRouter. API-billed lanes such as DeepSeek may have no usage reading by design; absence is unknown
 headroom, not unavailability. Shed load only to models that meet the same task-risk quality floor.
 
 **Kimi lane (retired):** no dispatch default and no executable model. Historical pins were
@@ -690,8 +689,8 @@ Use `cursor-agent` only on the designated primary host. Cursor pins no formal re
   Historical Grok records retain xAI attribution. Historical Composer records
   retain Moonshot attribution.
 
-For a tool-free Cursor ACP ask with no model specified, the adapter records
-the default `grok-4.7` model and `fast=true` in its provenance.
+An ordinary Cursor ask over ACP is refused: its CLI cannot be started without
+tools, and its only pin is closed.
 
 ## Orchestration operating pattern (operator 2026-07-26 — binding)
 

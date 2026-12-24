@@ -1,6 +1,7 @@
 """Bounded native-plus-ACPX shadow comparison pilot (#6063).
 
-The native Codex or Grok invocation is always authoritative. A single
+The native Codex or Grok invocation is always authoritative. A target whose
+ACP seat keeps its tools is refused before either call. A single
 read-only, stateless ACPX shadow call runs after it under one global
 non-blocking lock. There is no queue, retry, session, dispatch, chat, review,
 or failover behavior on this surface.
@@ -25,6 +26,7 @@ from typing import Any
 from lu_machinery.guardrails.worktree_containment import classify_repo_path
 
 from .adapters.acpx import (
+    ACPX_TEXT_ONLY_REFUSALS,
     GROK_SHADOW_EFFORT,
     GROK_SHADOW_MODEL,
     TRANSPORT_ENV,
@@ -220,6 +222,11 @@ def run_pilot(
     """Run one authoritative native call followed by one observational shadow."""
     if target not in _TARGETS:
         raise ValueError(f"unsupported target {target!r}; choose from {sorted(_TARGETS)}")
+    if target in ACPX_TEXT_ONLY_REFUSALS:
+        raise ValueError(
+            f"comparison with {target} refused before the native call (acp_adapter_incompatible): "
+            f"{ACPX_TEXT_ONLY_REFUSALS[target]}"
+        )
     if os.environ.get(TRANSPORT_ENV) != "shadow":
         raise ValueError(f"{TRANSPORT_ENV}=shadow is required for the explicit comparison pilot")
     if not prompt.strip():
@@ -364,15 +371,18 @@ def main() -> int:
     parser.add_argument("--idempotency-key", required=True)
     parser.add_argument("--hard-timeout", type=int, default=300)
     args = parser.parse_args()
-    result = run_pilot(
-        target=args.target,
-        prompt=_read_prompt(args.prompt_file),
-        cwd=args.cwd,
-        task_id=args.task_id,
-        correlation_id=args.correlation_id,
-        idempotency_key=args.idempotency_key,
-        hard_timeout=args.hard_timeout,
-    )
+    try:
+        result = run_pilot(
+            target=args.target,
+            prompt=_read_prompt(args.prompt_file),
+            cwd=args.cwd,
+            task_id=args.task_id,
+            correlation_id=args.correlation_id,
+            idempotency_key=args.idempotency_key,
+            hard_timeout=args.hard_timeout,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     print(json.dumps(_cli_payload(result), ensure_ascii=False))
     if result.busy:
         return 75

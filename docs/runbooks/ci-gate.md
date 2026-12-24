@@ -17,6 +17,9 @@ unmarked files. Its traversal includes `tests/build/`, which pytest normally
 excludes. It uses the same candidate identity and checkout-integrity checks.
 The invariant step runs even if changed tests defer or fail, unless the run
 is cancelled. Changed-file duration estimates never defer invariants.
+A test that checks the whole package against a list carries `repo_wide`: the
+selector follows edges from the changed files and cannot find such a test, so
+without the marker it fails for the first time in the merge queue.
 It verifies the checked-out candidate against `GITHUB_SHA` and the event's PR
 merge ref. The candidate must have two Git parents and its second parent must
 match the event's PR head. Its first parent supplies the actual tested base for

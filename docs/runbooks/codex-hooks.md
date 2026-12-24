@@ -16,15 +16,15 @@ setting is a compatibility fix, not a V2 disable switch.
 
 Config presence is not behavior proof. A server-side tool-schema rejection can
 kill every new process while an already-running App task remains healthy. Run a
-bounded fresh worker through the same bridge used by the fleet:
+bounded fresh worker through the same native runtime used by the fleet:
 
 ```bash
 .venv/bin/python -m lu_machinery.orchestration.codex_transport_health probe \
   --fresh --json
 ```
 
-The probe starts a new Codex CLI process through `ask-codex` using the current
-native model route and
+The probe starts a new native Codex CLI process, not an ACP ask, using the current
+model route and
 requires its broker response to equal a unique sentinel. It writes only a
 sanitized TTL receipt under ignored `batch_state/runtime/`; no prompt, response,
 or raw error text is retained. A reserved `collaboration.spawn_agent` rejection

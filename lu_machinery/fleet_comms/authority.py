@@ -105,6 +105,10 @@ def _parse_iso(value: str, *, field: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def _default_deadline(created_at: str) -> str:
+    return _iso(_parse_iso(created_at, field="created_at") + timedelta(days=7))
+
+
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -211,6 +215,9 @@ _TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _SUPERVISORY_RECIPIENT_RE = re.compile(r"supervisor:epic:[1-9][0-9]*")
 _SUPERVISORY_REQUEST_KIND = "supervisory-request"
 _SUPERVISORY_CLAIM_PREDICATE = "(? OR m.kind <> ?)"
+NOTICE_DIGEST_KIND = "notice-digest"
+_NOTICE_DIGEST_SENDER = "fleet-comms"  # not-a-parameter: this component's own name on its messages
+_NOTICE_DIGEST_HEAD = "Notices. None needs an action within the hour. Oldest first; the Monitor has the details."
 RecipientStanding = Literal["registered", "live_task", "settled_task", "not_registered", "unknown"]
 _ROSTER_CACHE: dict[tuple[object, ...], tuple[frozenset[str], bool]] = {}
 # Dispatch v2 terminal statuses; only these prove a task has settled. Any other
@@ -664,6 +671,8 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
 
     Unknown storage or schema is an explicit refusal to report an empty inbox.
     Supervisory consumption is distinct from merely observing a wake receipt.
+    ``count`` is mail to come and read now: readers wake a seat on it. A waiting notice
+    digest is due at the next drain only, so it is reported apart, as ``notice_digests``.
     """
     from lu_machinery.fleet_comms.paths import default_plane_root, local_plane_is_retired, validate_plane_root
 
@@ -694,10 +703,17 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
                 AND (d.deadline_at IS NULL OR d.deadline_at > ?)
                 AND NOT EXISTS (SELECT 1 FROM authority_idempotency i
                     WHERE i.namespace = 'supervisory-consumption:' || d.delivery_id)
-                AND """ + _SUPERVISORY_CLAIM_PREDICATE
-            params = (recipient, _iso(), bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient)), _SUPERVISORY_REQUEST_KIND)
+                AND """ + _SUPERVISORY_CLAIM_PREDICATE + " AND m.kind <> ?"
+            params = (recipient, _iso(), bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient)), _SUPERVISORY_REQUEST_KIND,
+                      NOTICE_DIGEST_KIND)
             count = conn.execute(
                 f"SELECT COUNT(*) FROM authority_deliveries d JOIN comms_messages m USING (message_id) WHERE {where}", params,
+            ).fetchone()[0]
+            digests = conn.execute(
+                """SELECT COUNT(*) FROM authority_deliveries d JOIN comms_messages m USING (message_id)
+                   WHERE d.recipient = ? AND d.state IN ('queued', 'running')
+                     AND (d.deadline_at IS NULL OR d.deadline_at > ?) AND m.kind = ?""",
+                (*params[:2], NOTICE_DIGEST_KIND),
             ).fetchone()[0]
             ids = [row[0] for row in conn.execute(
                 f"SELECT d.message_id FROM authority_deliveries d JOIN comms_messages m USING (message_id) WHERE {where} ORDER BY d.message_id LIMIT ?",
@@ -708,6 +724,7 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
         return {
             "count": count, "ids": ids, "truncated": count > len(ids),
             "probe": "ok", "content_included": False,
+            **({"notice_digests": digests} if digests else {}),
         }
     except Exception:
         # Paths, SQL and message content never leave this read boundary.
@@ -1038,6 +1055,8 @@ class AuthorityService:
         """
         targets = _admit_recipients(recipients, mode=BRIDGE_MODE) if recipients is not None else None
         message_key = idempotency_key or new_id("authority-message-key")
+        if _nonempty(kind, field="kind") == NOTICE_DIGEST_KIND:  # as stored: padded text is the same kind
+            raise AuthorityServiceError("notice_digest_kind_reserved: use publish_notice")
         with self._write_transaction():
             return self._publish_message_tx(
                 sender=sender,
@@ -1054,6 +1073,63 @@ class AuthorityService:
                 created_at=created_at,
                 idempotency_key=message_key,
             )
+
+    def publish_notice(
+        self,
+        *,
+        sender: str,
+        recipient: str,
+        body: str,
+        idempotency_key: str,
+        now: str | None = None,
+    ) -> AuthorityMessage:
+        """Add a machine notice to its recipient's one unread digest; the digest message.
+
+        The rule, applied by the sender: a notice that needs an action within the hour is
+        an ordinary message (``publish_message``) and arrives alone. Every other notice
+        comes here. fleet-comms-coordination.md lists the kinds.
+
+        Messages are immutable, so the grown digest is a new message and the waiting
+        delivery moves to it. A digest that a reader has ever claimed is never touched, not
+        even when it comes back: its recorded outcome and its spent attempts must not cover
+        a later notice. The next notice starts a new one. A repeated key adds nothing.
+        """
+        (asked,) = _admit_recipients((recipient,), mode=BRIDGE_MODE)
+        name = _reporting_turn(asked.recipient)
+        (target,) = _admit_recipients((name,), mode=BRIDGE_MODE)
+        text, now_value = _nonempty(body, field="body"), self._now_string(now)
+        payload_sha = _sha256_json({"sender": sender, "recipient": asked.recipient, "body": text})
+        with self._write_transaction():
+            known = self._check_idempotency_tx("notice", idempotency_key, payload_sha)
+            if known is not None:
+                return self.get_message(known)
+            _require_readable_recipients((name,))  # also for a waiting digest: a settled task reads neither
+            waiting = self._conn.execute(
+                """SELECT d.delivery_id, d.message_id FROM authority_deliveries d JOIN comms_messages m USING (message_id)
+                   WHERE d.recipient = ? AND d.state = 'queued' AND d.attempt_count = 0
+                     AND m.kind = ? AND m.sender = ? AND d.deadline_at > ?
+                   ORDER BY d.created_at DESC, d.delivery_id DESC LIMIT 1""",
+                (name, NOTICE_DIGEST_KIND, _NOTICE_DIGEST_SENDER, now_value),
+            ).fetchone()
+            digest = _NOTICE_DIGEST_HEAD
+            if waiting is not None:
+                try:
+                    digest = self.read_message_body(str(waiting["message_id"]))
+                except (AuthorityServiceError, ArtifactStoreError, OSError):
+                    waiting = None  # its reader gets the read error; this notice starts a new digest
+            message = self._publish_message_tx(
+                sender=_NOTICE_DIGEST_SENDER,
+                body=f"{digest}\n\n[{now_value} {sender}] {text}", channel=None,
+                targets=(target,), kind=NOTICE_DIGEST_KIND, created_at=now_value,
+                idempotency_key=new_id("notice-digest"), deliver=waiting is None,
+            )
+            if waiting is not None:
+                self._conn.execute(
+                    "UPDATE authority_deliveries SET message_id = ?, deadline_at = ?, updated_at = ? WHERE delivery_id = ?",
+                    (message.message_id, _default_deadline(now_value), now_value, str(waiting["delivery_id"])),
+                )
+            self._insert_idempotency_tx("notice", idempotency_key, payload_sha, message.message_id)
+            return self.get_message(message.message_id)
 
     def _marker(self, namespace: str, key: str) -> str | None:
         row = self._conn.execute(
@@ -1611,7 +1687,7 @@ class AuthorityService:
         resume_owned: bool = False,
         now: str | None = None,
     ) -> AuthorityDeliveryLease | None:
-        """Claim one recipient delivery; a stale worker cannot later acknowledge it.
+        """Claim one recipient delivery, questions first; a stale worker cannot later acknowledge it.
 
         The claim's reclaim pass requeues or dead-letters expired leases of
         this recipient only, under this caller's ``max_attempts``: another
@@ -1640,7 +1716,7 @@ class AuthorityService:
                     f"""SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
                        WHERE d.recipient = ? AND d.state = 'running' AND d.lease_owner = ?
                          AND {_SUPERVISORY_CLAIM_PREDICATE}
-                       ORDER BY d.created_at ASC, d.delivery_id ASC""",
+                       ORDER BY m.kind <> 'question', d.created_at ASC, d.delivery_id ASC""",
                     (recipient_name, worker, supervisory_inbox, _SUPERVISORY_REQUEST_KIND),
                 ).fetchall()
                 for current in held:
@@ -1657,31 +1733,13 @@ class AuthorityService:
                      AND d.attempt_count < ?
                      AND (d.deadline_at IS NULL OR d.deadline_at > ?)
                      AND {_SUPERVISORY_CLAIM_PREDICATE}
-                   ORDER BY d.created_at ASC, d.delivery_id ASC""",
+                   ORDER BY m.kind <> 'question', d.created_at ASC, d.delivery_id ASC""",
                 (recipient_name, max_attempts, now_value, supervisory_inbox, _SUPERVISORY_REQUEST_KIND),
             )
             row = next((item for item in candidates if not self._stored_kimi_delivery(item)), None)
             if row is None:
                 return None
-            token = int(row["fence_token"]) + 1
-            cursor = self._conn.execute(
-                """UPDATE authority_deliveries
-                   SET state = 'running', lease_owner = ?, lease_expires_at = ?,
-                       fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
-                   WHERE delivery_id = ? AND state = 'queued' AND fence_token = ?""",
-                (worker, lease_until, token, now_value, str(row["delivery_id"]), int(row["fence_token"])),
-            )
-            if cursor.rowcount != 1:
-                raise AuthorityStaleLeaseError("delivery_claim_raced")
-            self._conn.execute(
-                """INSERT INTO authority_delivery_attempts(
-                    attempt_id, delivery_id, fence_token, state, started_at
-                ) VALUES (?, ?, ?, 'running', ?)""",
-                (new_id("authority-delivery-attempt"), str(row["delivery_id"]), token, now_value),
-            )
-            self._record_wake_receipt_tx(
-                str(row["delivery_id"]), recipient_name, token, state="received", now=now_value
-            )
+            self._lease_delivery_tx(row, worker, lease_until, now_value)
             claimed = self._conn.execute(
                 """SELECT d.*, m.body_artifact_id, m.content_sha256
                    FROM authority_deliveries d
@@ -1696,6 +1754,79 @@ class AuthorityService:
                 body_artifact_id=str(claimed["body_artifact_id"]),
                 content_sha256=str(claimed["content_sha256"]),
             )
+
+    def claim_deliveries(
+        self,
+        recipient: str,
+        worker_id: str,
+        *,
+        lease_seconds: int,
+        max_attempts: int,
+        limit: int | None = None,
+        now: str | None = None,
+    ) -> list[AuthorityDeliveryLease]:
+        """Claim all waiting deliveries, or the first ``limit``, in one transaction, as ``claim_next_delivery`` does.
+
+        Each delivery gets its own lease, fence token and attempt row. The worker's current
+        leases are returned too, before new mail, with their fence and expiry unchanged. A
+        question comes first: its sender gave it that kind, and no body is inspected.
+        """
+        (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE, claiming=True)
+        recipient_name = _nonempty(target.recipient, field="recipient")
+        worker = _nonempty(worker_id, field="worker_id")
+        if limit is not None and limit <= 0:
+            raise AuthorityServiceError("claim_limit_must_be_positive")
+        if lease_seconds <= 0 or max_attempts <= 0:
+            raise AuthorityServiceError("lease_and_max_attempts_must_be_positive")
+        now_value = self._now_string(now)
+        lease_until = _iso(_parse_iso(now_value, field="now") + timedelta(seconds=lease_seconds))
+        leases: list[AuthorityDeliveryLease] = []
+        with self._write_transaction():
+            self._reclaim_expired_deliveries_tx(now_value, stale_leases=(recipient_name, max_attempts))
+            rows = self._conn.execute(
+                """SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
+                   WHERE d.recipient = ? AND (? OR m.kind <> ?)
+                     AND ((d.state = 'running' AND d.lease_owner = ?)
+                          OR (d.state = 'queued' AND d.attempt_count < ?
+                              AND (d.deadline_at IS NULL OR d.deadline_at > ?)))
+                   ORDER BY m.kind <> 'question', d.state <> 'running', d.created_at ASC, d.delivery_id ASC""",
+                (recipient_name, bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient_name)), _SUPERVISORY_REQUEST_KIND,
+                 worker, max_attempts, now_value),
+            ).fetchall()
+            for row in rows:
+                if len(leases) == limit:
+                    break
+                if self._stored_kimi_delivery(row):
+                    continue
+                if row["state"] == "queued":
+                    self._lease_delivery_tx(row, worker, lease_until, now_value)
+                message = self.get_message(str(row["message_id"]))
+                leases.append(AuthorityDeliveryLease(
+                    delivery=self.get_delivery(str(row["delivery_id"])),
+                    body_artifact_id=message.body_artifact_id,
+                    content_sha256=message.content_sha256,
+                ))
+        return leases
+
+    def _lease_delivery_tx(self, row: sqlite3.Row, worker: str, lease_until: str, now: str) -> None:
+        """Lease one queued delivery to ``worker`` under a new fence, with its attempt and wake rows."""
+        delivery_id, token = str(row["delivery_id"]), int(row["fence_token"]) + 1
+        cursor = self._conn.execute(
+            """UPDATE authority_deliveries
+               SET state = 'running', lease_owner = ?, lease_expires_at = ?,
+                   fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
+               WHERE delivery_id = ? AND state = 'queued' AND fence_token = ?""",
+            (worker, lease_until, token, now, delivery_id, int(row["fence_token"])),
+        )
+        if cursor.rowcount != 1:
+            raise AuthorityStaleLeaseError("delivery_claim_raced")
+        self._conn.execute(
+            """INSERT INTO authority_delivery_attempts(
+                attempt_id, delivery_id, fence_token, state, started_at
+            ) VALUES (?, ?, ?, 'running', ?)""",
+            (new_id("authority-delivery-attempt"), delivery_id, token, now),
+        )
+        self._record_wake_receipt_tx(delivery_id, str(row["recipient"]), token, state="received", now=now)
 
     def read_delivery_body(self, delivery_id: str, *, worker_id: str, fence_token: int) -> str:
         """Read only under a current lease; report unreadable coordinator replies to both parties."""
@@ -2314,7 +2445,7 @@ class AuthorityService:
         # a null deadline so a historical replay is not expired on the next claim.
         stored_deadline = deadline
         if stored_deadline is None and imported_source is None and imported_delivery_state is None:
-            stored_deadline = _iso(_parse_iso(creation, field="created_at") + timedelta(days=7))
+            stored_deadline = _default_deadline(creation)
         body_bytes = body.encode("utf-8")
         body_sha = _sha256_bytes(body_bytes)
         caller_fields = {

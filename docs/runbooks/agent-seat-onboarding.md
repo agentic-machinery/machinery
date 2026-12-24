@@ -105,7 +105,7 @@ following [the worktree-cleanup runbook](worktree-cleanup.md); never use raw `gi
 | **`discuss`** (bridge) | An observable exception for agent communication that ACP cannot serve; bounded multi-agent deliberation and design input | Implementation, merge authority, or the formal cross-family review gate |
 | **`lu_machinery/dispatch.py dispatch`** | Isolated implementation execution in a worktree | Durable fleet authority or formal CF |
 | **Fleet-comms + legacy file handoffs** | Durable coordination authority in `authority` mode; legacy file stores remain read-only migration/projection inputs | Competing message buses; new legacy writes; silent plane/retention/eligibility flips |
-| **ACPX** | Routine first-choice structured transport for eligible 2-to-4-seat read-only communication; fleet launchers make `discuss` select it automatically for Codex, Grok, Claude, Cursor, Pool, AGY/Gemini, GLM, and DeepSeek (Kimi is retired, OO-58); not a coordination plane | Persistent sessions, backlog, auto-retries, unrestricted chat, plane flips, review eligibility |
+| **ACPX** | Routine first-choice structured transport for eligible 2-to-4-seat read-only communication; fleet launchers make `discuss` select it automatically for the seats that start without tools ([seat table](acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat); Kimi is retired, OO-58); not a coordination plane | Persistent sessions, backlog, auto-retries, unrestricted chat, plane flips, review eligibility |
 | **Buzz** | **Explicitly deferred** | Anything in this rollout — relay-as-authority conflicts with the current authority model |
 
 ### Caveman output-style skill
@@ -483,8 +483,8 @@ in argv:
 
 ```bash
 printf '%s\n' 'Compare the two bounded options and name risks.' |
-  ACPX_AUTH_CHAT_GPT=1 \
   .venv/bin/python -m lu_machinery.fleet_comms acp-discuss --cwd . \
+  --with claude,deepseek \
   --task-id acp-6078 --correlation-id acp-6078-v1 \
   --idempotency-key acp-6078-v1 --rounds 2 --json
 ```
@@ -493,8 +493,10 @@ printf '%s\n' 'Compare the two bounded options and name risks.' |
 
 Every fleet launcher exports ACP as the routine transport. The project
 `discuss` command automatically selects the durable ACP controller when the request names
-2 to 4 distinct enabled participants: Codex, Grok, Claude,
-Cursor, Pool, AGY/Gemini, GLM, or DeepSeek. Never Kimi. The direct `acp-discuss` command remains available for
+2 to 4 distinct enabled participants. Which seats answer, and which are
+refused because they cannot be started without tools, stands in the
+[seat table](acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat).
+Never Kimi. The direct `acp-discuss` command remains available for
 operators and tests. Selection starts no process at cold start and does not
 change `dispatch.py`. Any other count or invalid seat list is rejected loudly
 before it creates a conversation; there is no bridge/provider-execution
@@ -575,8 +577,8 @@ participants to succeed in every requested round, successful native synthesis,
 terminal `COMPLETE`, and an observed replay. It never authorizes a retry.
 
 Participants are 2 to 4 distinct enabled seats from the supported set in
-[Selecting the ACP panel](#selecting-the-acp-panel). `codex,grok` is an example
-pair, not the only pair. Two rounds are the default and three is the hard
+[Selecting the ACP panel](#selecting-the-acp-panel). `claude,deepseek` is an
+example pair, not the only pair. Two rounds are the default and three is the hard
 maximum: parallel initial participant calls, a bounded peer
 cross-response, then authoritative native-Codex synthesis. Each round calls
 every participant once. The default two-seat, two-round panel is five model
@@ -643,21 +645,14 @@ independence. Sealed review commands remain retired.
 
 #### Explicit comparison pilot
 
-Run the dedicated pilot only from a dispatch/registered worktree. The prompt
-arrives on stdin rather than argv. Codex additionally requires its non-secret
-ChatGPT auth-method selector:
+The pilot (`lu_machinery.agent_runtime.acpx_pilot`) has no open target today, so
+there is no command to run. `--target codex` is refused before the native call,
+because that ACP seat [cannot be started without tools](acp-capability-refusals.md#codex-adapter).
+Grok is closed for the fleet. The rest of this section describes the contract for
+a later target.
 
-```bash
-printf '%s\n' 'Reply with exactly READY.' |
-  ACPX_AUTH_CHAT_GPT=1 LU_ACPX_TRANSPORT=shadow \
-  .venv/bin/python -m lu_machinery.agent_runtime.acpx_pilot \
-  --target codex --cwd . --task-id pilot-6063 \
-  --correlation-id pilot-6063-codex-v1 \
-  --idempotency-key pilot-6063-codex-v1
-```
-
-For Grok, use the same command with `--target grok` and omit
-`ACPX_AUTH_CHAT_GPT=1`; the adapter selects the existing cached Grok login.
+The pilot runs only from a dispatch or registered worktree and takes the prompt
+on stdin rather than argv.
 
 This surface calls the native seat first and exactly one ACPX shadow second.
 The native outcome and exit disposition remain authoritative even when the
@@ -698,7 +693,7 @@ counts and outcomes.
 | `AUTH_REQUIRED` with an existing ChatGPT Codex login | Verify `codex login status`, then set the non-secret per-process selector `ACPX_AUTH_CHAT_GPT=1`; `--auth-policy fail` deliberately refuses implicit method selection |
 | `AUTH_REQUIRED` on the Grok shadow seat | Establish the native Grok CLI's cached login outside this adapter; the Grok adapter automatically sets the non-secret per-process selector `ACPX_AUTH_CACHED_TOKEN=1` and scrubs ambient XAI API-key auth selectors so cached native login is the only accepted path |
 | Other auth failure | Fail closed; do not retry in-adapter; fix credentials outside the adapter and never store or log API keys in the repository |
-| `acp_adapter_missing` / `acp_adapter_incompatible` | Follow the [shared ACPX install and verification procedure](#shared-acpx-install-and-e2ereplay-verification) to provision the sealed release prefix and check the installed adapter version |
+| `acp_adapter_missing` / `acp_adapter_incompatible` | When the message says that text-only talk or a discussion was refused, the seat keeps its tools: name another one from the [seat table](acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat). Otherwise follow the [shared ACPX install and verification procedure](#shared-acpx-install-and-e2ereplay-verification) to provision the sealed release prefix and check the installed adapter version |
 | `acp_agent_startup` / `acp_agent_disconnected` | Inspect the provider and adapter installation outside the privacy-limited runtime record; the persisted code deliberately contains no stderr or transcript body |
 | `acp_session_create_timeout` | Treat as a terminal Claude adapter session-creation failure for that call; do not retry or bridge-fallback automatically |
 | `acp_turn_limit` | Ordinary no-tool calls remain capped at one turn. Prompt retries stay at zero; tree review uses the direct toolful route |
@@ -746,19 +741,20 @@ See also: [`docs/SCRIPTS.md`](../SCRIPTS.md) (launcher flags).
 On some machines `ab` is ApacheBench. Always use the explicit project entrypoints:
 
 ```bash
-# Direct operator surface for the default Codex/Grok panel.
-printf '%s\n' 'Bounded read-only task.' | ACPX_AUTH_CHAT_GPT=1 \
-  .venv/bin/python -m lu_machinery.fleet_comms acp-discuss --cwd . \
+# Direct operator surface.
+printf '%s\n' 'Bounded read-only task.' | \
+  .venv/bin/python -m lu_machinery.fleet_comms acp-discuss --cwd . --with claude,deepseek \
   --task-id acp-task --correlation-id acp-task-v1 --idempotency-key acp-task-v1
 
 # Normal fleet-TUI surface: automatically ACP-backed for an enabled pair.
 .venv/bin/python -m lu_machinery.ai_agent_bridge discuss <channel> "..." \
-  --with claude,grok
+  --with claude,deepseek
 
-# More or fewer than two participants reject loudly before provider or
-# authority work; there is no bridge/provider-execution fallback.
+# A seat that cannot start without tools, one seat alone, or more than four
+# reject loudly before provider or authority work; there is no
+# bridge/provider-execution fallback.
 .venv/bin/python -m lu_machinery.ai_agent_bridge discuss <channel> "..." \
-  --with agy,codex,cursor
+  --with agy,codex
 
 # Direct toolful CF: choose a qualified lane outside the author family.
 # Request verdict + findings at the exact PR head, then post them on the PR.

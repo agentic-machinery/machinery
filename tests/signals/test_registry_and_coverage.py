@@ -30,6 +30,7 @@ def _base_registry_dict() -> dict[str, Any]:
     return raw
 
 
+@pytest.mark.repo_wide
 def test_packaged_signals_yaml_validates_and_covers_all_surfaces() -> None:
     """Defect class: missing required fields, broken imports, missing runbook anchors, or unmapped signal surfaces."""
     reg = load_registry(check_imports=True, check_runbooks=True, repo_root=REPO_ROOT)

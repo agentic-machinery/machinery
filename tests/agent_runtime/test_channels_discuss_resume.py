@@ -48,14 +48,14 @@ def test_discuss_uses_acp_and_durable_authority_only(
     args = SimpleNamespace(
         channel="architecture",
         body="Compare.",
-        with_agents="codex,claude",
+        with_agents="deepseek,claude",
         max_rounds=2,
         review=False,
         models=None,
         efforts=None,
     )
     assert _discuss.handle_discuss(args) == 0
-    assert observed["participants"] == ("codex", "claude")
+    assert observed["participants"] == ("deepseek", "claude")
     assert observed["source"] == "codex"
     assert "conversation: " in capsys.readouterr().out
 
@@ -80,7 +80,7 @@ def test_partial_discussion_reports_zero_completed_rounds_not_requested_rounds(
     args = SimpleNamespace(
         channel="architecture",
         body="Compare.",
-        with_agents="codex,claude",
+        with_agents="deepseek,claude",
         max_rounds=2,
         review=False,
         models=None,

@@ -438,9 +438,16 @@ function values(summary, head, rows, textColumns) {
 }
 const TOKEN_WORK = {
   implementation: "Implementation", review_of_record: "Review of record", supplemental_review: "Supplemental reviews",
-  landing_helpers: "Landing helpers", failed_or_empty: "Failed or empty runs", unclassified_review: "Unclassified reviews",
+  landing_helpers: "Landing helpers", failed_or_empty: "Lost work", undecided: "Failed runs, loss not decided",
+  unclassified_review: "Unclassified reviews",
   unclassified_work: "Other or unclassified work",
 };
+const LOST_WORK = {
+  not_pushed: "push unconfirmed or files left uncommitted", commits_missing: "commits missing on the second server", landing_refused: "landing refused",
+  stopped: "stopped before the end", other: "other cause",
+};
+// A snapshot without causes counted every failed run here, so its total is not lost work.
+const lostWork = (data, group) => data.lost_by_cause ? group : null;
 const tokenNumber = (value) => Number.isFinite(value) ? num(value) : "unknown";
 const tokenPercent = (value) => !Number.isFinite(value) ? "unknown"
   : value > 0 && value < 0.0001 ? "&lt;0.01%" : `${num(value * 100, 2)}%`;
@@ -455,11 +462,13 @@ function renderTokenUse(data, label) {
     ["Tokens per merged PR", data.per_merged_pr],
   ].map(([name, value]) => `<div><dt>${name}</dt><dd>${tokenNumber(value)}</dd></div>`).join("");
   const work = Object.entries(TOKEN_WORK).map(([kind, title]) => {
-    const group = data.by_work[kind];
+    const group = kind === "failed_or_empty" ? lostWork(data, data.by_work[kind]) : data.by_work[kind];
     return `<tr><th scope="row">${title}</th>${cell(tokenNumber(group?.tokens))}${cell(tokenNumber(group?.per_merged_pr))}</tr>`;
   });
   const waste = [
-    ["Failed or empty runs", data.waste.failed_or_empty],
+    ["Lost work", lostWork(data, data.waste.failed_or_empty)],
+    ...Object.entries(LOST_WORK).filter(([cause]) => data.lost_by_cause?.[cause]?.tokens)
+      .map(([cause, title]) => [`Lost: ${title}`, data.lost_by_cause[cause]]),
     ["Capped review lineages replaced", data.waste.capped_and_replaced],
     ["Supplemental reviews", data.waste.supplemental_review],
   ].map(([name, group]) => `<tr><th scope="row">${name}</th>${cell(tokenNumber(group?.tokens))}${cell(tokenPercent(group?.share))}</tr>`);
@@ -471,7 +480,7 @@ function renderTokenUse(data, label) {
     + `<p class="note">Recorded usage for ${tokenNumber(data.reported_tasks)} of ${tokenNumber(data.tasks)} settled runs. Observed merged PRs: ${tokenNumber(data.merged_prs)}.</p>`
     + '<div class="token-grid"><div><h3>By work type</h3>' + table(["Work type", "Tokens", "Per merged PR"], work)
     + '</div><div><h3>Waste</h3>' + table(["Runs", "Tokens", "Share"], waste)
-    + '<p class="note">Share is of recorded tokens. Failed runs include pre-start refusals. Supplemental reviews match an exact PR head with a published verdict. Avoidable spend and cap replacements are unknown.</p></div></div>'
+    + '<p class="note">Share is of recorded tokens. Lost work is a failed run whose work reached no main branch, was not handed over and has no published review verdict. Failed runs that cannot be decided are not waste; they stand under work type. Supplemental reviews match an exact PR head with a published verdict. Avoidable spend and cap replacements are unknown.</p></div></div>'
     + '<div class="token-grid"><div><h3>Top five runs by token volume</h3>'
     + (tasks.length ? table(["Model", "Outcome", "Tokens"], tasks, [0, 1]) : '<p class="muted">Unknown</p>')
     + '</div><div>' + (cache.length ? values("Cache hit ratio by model", ["Model", "Cache hit", "Runs with usage"], cache)
@@ -481,11 +490,12 @@ function tokensAnswer(data) {
   if (!data) return "Token use is unknown for this window.";
   if (data.tasks === 0) return "No settled runs recorded token use in this window.";
   if (!Number.isFinite(data.tokens)) return "Token use is unknown for this window.";
-  const [topKind, top] = Object.entries(data.by_work || {}).filter(([, group]) => Number.isFinite(group?.tokens))
+  const [topKind, top] = Object.entries(data.by_work || {})
+    .filter(([kind, group]) => Number.isFinite(group?.tokens) && (kind !== "failed_or_empty" || data.lost_by_cause))
     .sort(([, a], [, b]) => b.tokens - a.tokens)[0] || [];
   const largest = top && data.tokens ? `; ${(TOKEN_WORK[topKind] || topKind).toLowerCase()} used the most (${tokenPercent(top.tokens / data.tokens)})` : "";
-  const waste = data.waste?.failed_or_empty;
-  const wasted = Number.isFinite(waste?.share) ? `, and failed or empty runs used ${tokenPercent(waste.share)}` : "";
+  const waste = lostWork(data, data.waste?.failed_or_empty);
+  const wasted = Number.isFinite(waste?.share) ? `, and lost work used ${tokenPercent(waste.share)}` : "";
   const perPr = Number.isFinite(data.per_merged_pr) ? `, ${compact(data.per_merged_pr)} per merged PR` : "";
   return `Across all models, runs recorded ${compact(data.tokens)} tokens${perPr}${largest}${wasted}.`;
 }

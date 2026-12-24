@@ -8,9 +8,12 @@ import stat
 import sys
 from pathlib import Path
 
+import pytest
+
 from lu_machinery.intake import stack_inventory
 
 
+@pytest.mark.repo_wide
 def test_machinery_repo_every_derived_component_has_mapped_feed() -> None:
     """Defect class: a new dependency, stack pin, or CI workflow scanner added to machinery lacks a mapped intake feed."""
     checkout_root = Path(__file__).resolve().parents[2]

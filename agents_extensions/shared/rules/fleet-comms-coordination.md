@@ -66,6 +66,26 @@ acknowledges each delivery with its returned fence token:
   --worker-id "<launcher-worker-id>" --fence-token "<returned-fence-token>"
 ```
 
+On the main server, a seat with more than one message waiting uses `deliveries receive-all` (claims and reads
+all of them, messages of kind `question` first) and `deliveries settle <delivery-id>:<fence-token> ...`. Each
+message keeps its own lease, fence and audit row, and one that is not settled comes back when its lease ends.
+Read-only workers and peers keep `receive` and `ack`.
+
+**Machine notices.** The sender decides with one question: must someone act within the hour? If yes, it sends an
+ordinary message (`AuthorityService.publish_message`), which arrives alone. If no, it calls `publish_notice`, which adds
+the notice to the one unread digest (kind `notice-digest`) of that recipient. A digest somebody ever claimed is
+never changed; the next notice starts a new one. A digest wakes no seat: `seat-wait` passes it over and the unread
+count leaves it out (`deliveries pending` names it as `notice_digests`). The next drain returns it.
+
+| Notice | Arrives |
+| --- | --- |
+| Ownerless PR: alert and reminder | alone |
+| Protected resource drift, writer unknown | alone |
+| Ownerless-PR alerts cleared | in the digest |
+| "You now own … item(s)" after an owner ended | in the digest |
+| Change audit alert for an ended task | in the digest |
+| Any other machine message, such as a failed copy of a placed task's artifact files | alone, until its sender calls `publish_notice` |
+
 Use the launcher-provided worker identity throughout the
 [delivery procedure](../../../docs/runbooks/driver-seat-cli-move.md#5-restore-open-orders-to-the-new-authority-inbox-slot).
 
@@ -235,11 +255,13 @@ Never auto-reset branches for review thrash. Do not reintroduce sealed formal CF
 For normal **read-only inter-agent communication**, ACP is the only provider
 transport. Fleet launchers make ordinary (non-review) `ask-*` and `discuss`
 calls that name **2 to 4 distinct enabled seats** use the durable ACP controller:
-Codex, Claude, Cursor, Pool, AGY, GLM, and DeepSeek. Kimi seats are never participants (retired, OO-58, #11327; the runtime refuses them). Grok is closed for the fleet. See [model assignment](model-assignment.md) for eligible review routes.
+Codex, Claude, Cursor, Pool, AGY, GLM, and DeepSeek. The runtime refuses Codex and AGY over ACP: those seats cannot be started without tools ([seat table](../../../docs/runbooks/acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat)). Kimi seats are never participants (retired, OO-58, #11327; the runtime refuses them). Grok is closed for the fleet. See [model assignment](model-assignment.md) for eligible review routes.
 Any other participant count is rejected before a conversation begins. Operators
 can inspect the direct command with
 `.venv/bin/python -I -m lu_machinery.fleet_comms acp-discuss --help`.
 Selection starts no process at cold start and does not change `dispatch.py`.
+Cursor and Pool are refused over ACP: those seats cannot be started without tools
+([seat table](../../../docs/runbooks/acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat)).
 The default is two rounds and the hard maximum is three.
 
 **ACP is intercommunication only — never review** (operator 2026-08-23,

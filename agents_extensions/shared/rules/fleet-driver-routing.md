@@ -81,7 +81,7 @@ it reads `/api/state/routing-budget?transport=dispatch`, prepaid balances includ
 **Refuse deficit when cooler seats exist.** Do **not** habit-route to Codex (or any
 subscription lane) while `usage show` / `routing-budget` shows hot / near_cap /
 deficit (visible pace, projected to run out before reset, and more than 2 points
-ahead of pace; near_cap ≥ 90% unchanged) or a thinning reserve **and** `capacity_pick`
+ahead of pace) or a thinning reserve **and** `capacity_pick`
 lists cool/idle free seats
 (Cursor, AGY, …). Dispatch v2 does not substitute lanes from budget signals;
 choose the eligible lane explicitly and record any substitution.

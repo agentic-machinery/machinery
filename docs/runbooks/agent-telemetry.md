@@ -78,7 +78,7 @@ How to read the answers:
 
   | Event | Fields |
   | --- | --- |
-  | `task.settled` | `repo` and integer `pr` identify the PR when known; `pr_source` says where it came from: `dispatched` (the PR the task was dispatched for), `merged_delivery` (its verified merged delivery) or `opened` (the one PR it opened, in any state, so an author run joins its PR while it is open, closed or merged by a successor). `opened_prs` lists the PRs the task opened from its own branch since it started (empty when none); it is null when the settlement could not read them (`opened_prs_lookup` in the task record) and on runs settled before it was recorded. `requested_task_id` is the ID supplied to a refused dispatch. `delegated_children` holds the known live child IDs when visible to the caller. `settle_cause` holds the typed cause, including `orchestrator_orphaned_children`. |
+  | `task.settled` | `repo` and integer `pr` identify the PR when known; `pr_source` says where it came from: `dispatched` (the PR the task was dispatched for), `merged_delivery` (its verified merged delivery) or `opened` (the one PR it opened, in any state, so an author run joins its PR while it is open, closed or merged by a successor). `opened_prs` lists the PRs the task opened from its own branch since it started (empty when none); it is null when the settlement could not read them (`opened_prs_lookup` in the task record) and on runs settled before it was recorded. `requested_task_id` is the ID supplied to a refused dispatch. `delegated_children` holds the known live child IDs when visible to the caller. `settle_cause` holds the typed cause, including `orchestrator_orphaned_children`. For a run that started and did not deliver it is the dispatcher's own code from the record's error, for example `changes_report_missing_or_invalid`, if that code is in the closed list `_ERROR_CODES` in `telemetry/emit.py`; any other error text gives null. |
   | `ci.result` | `repo`, integer `pr`, and `head_sha` identify the PR and its head. `ticket` names the issue when resolvable. `binding` is `exact` when the run ran this head and its `pull_requests[]` names this PR alone. It is `by_head_sha` when the run ran this head but the list is unreadable (missing, not a list, or with any malformed row) or names this PR with others. Otherwise it is `unbound` with a `binding_reason`. The keeper writes no event for a readable list that excludes this PR, including an empty one. |
   | `merge_group.result` | `pr` is a list of PR numbers for the candidate's observed queue ref. `head_sha`, `ticket`, `binding`, and `binding_reason` describe that association. `receipts` names candidate membership, and `blamed_pr` identifies a PR when the evidence attributes a failure to it. |
 
@@ -220,6 +220,14 @@ The daily improvement loop's data pack (#1880, #1938):
 `--prom-out <file>` for Prometheus gauges, `--until <ISO time>` within the last 7 days). The Monitor route is
 `GET /api/telemetry/v1/process-report`.
 
+- **Decisions due** (text output with `--scope all` for all servers) comes first. It lists each active warning and each
+  failure group of the last 24 hours that has no row in the table of card #2897, or whose date has passed. A row
+  starts with the key in backticks (`` `AlertName` `` or `` `run:cause` ``) and ends with the owner and an ISO date.
+  Decide each line the same day: repair it, change a wrong limit, or name why it stays. `UNKNOWN` names a source
+  that could not be read. The daily timer sends this report to `claude-cto`.
+  Below it stand the dashboard readings that got clearly worse: the last day against the 7 and the 30 days before, with
+  size and owner. Readings, limits and the reason for the limits are in `lu_machinery/config/health_round.yaml`; a card
+  row that starts with `` `reading:<key>` `` names the owner.
 - **Weeks.** This week is the 7 days ending at `until` (default now); last week is the 7 days before. Each metric
   shows both weeks, the change, and per week its `denominator`, `known` items and `unknown_share`. `null` is
   unknown, never zero, and an unknown item never counts as a success.
@@ -267,6 +275,20 @@ The daily improvement loop's data pack (#1880, #1938):
 Exit codes: 0 report written, 2 malformed arguments, 4 telemetry or a ledger unreadable, or `--prom-out` not
 written. The route answers 422 and 503 for the same cases.
 
+### Tokens spent on lost work
+
+The model-stats token report and `lu_tokens_waste` count a failed run's tokens as waste only when its work was lost.
+The end status alone does not say that. Each failed run falls in one group:
+
+| Group | Runs | Where it shows |
+| --- | --- | --- |
+| Used | A commit trailer, a verified delivery, a published verdict or a merged pull request it opened shows the work was used. Also a planned handover (`orchestrator_handoff`), and a coordinator turn with a child that finished. | its ordinary work type |
+| Undecided | A pull request that has not merged, a reply without a commit of its own, a coordinator turn whose children are unknown, or no retained public settlement event. | `by_work.undecided`, `work_type="undecided"`; never waste, never zero |
+| Lost | Everything else, by `waste_class`: `not_pushed`, `commits_missing` (on the second server), `landing_refused`, `stopped` (timeout, cancel, crash, rate limit), `other`. | `lost_by_cause`, `lu_tokens_waste` |
+
+The settlement events are kept for 14 days, so the 30-day and longer windows have more undecided runs. An undecided
+run moves to used when its pull request merges. `supplemental_review` stays a waste class of its own.
+
 ### Improving from the report
 
 Anchor the loop on DORA's flow and stability metrics plus first-pass review approval, following the
@@ -289,8 +311,10 @@ ch. 15, *Postmortem Culture*):
   check every open improvement item (`IMP-` in CTO driver state) against its baseline, target,
   direction and counter-metric (reached: close with evidence; moving or inconclusive: keep with a
   new check date; landed with no effect after two daily reads: revert, drop or replace), pick the
-  biggest constraint when under cap, and dispatch its fix the same day. Sunday is a short weekly
-  summary for the owner.
+  biggest constraint when under cap, and dispatch its fix the same day. A worker's question or stop
+  that names two disagreeing texts, or one that is out of date, is a finding too: delete the wrong
+  text the same day, in every repository that repeats it. Sunday is a short weekly summary for the
+  owner.
 - **Guardrails:** (1) at most 3 open improvement items; a new one waits until one closes; (2) each
   item names one existing outcome metric, a target and a counter-metric—never improve telemetry
   for its own sake (a data gap qualifies only when it blocks a decision on a real item), and

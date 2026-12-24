@@ -268,7 +268,7 @@ def test_failed_initial_wave_persists_zero_completed_rounds(tmp_path, monkeypatc
             correlation_id="corr-7159",
             idempotency_key="idem-7159",
             rounds=2,
-            participants=("codex", "claude"),
+            participants=("deepseek", "claude"),
             source="codex",
         )
         receipt = acpx_discuss.verify_discussion_receipt(
@@ -310,6 +310,7 @@ def test_discussion_status_uses_durable_receipt_rounds(tmp_path, monkeypatch) ->
         task_id="task-7159",
         correlation_id="corr-7159",
         idempotency_key="idem-7159",
+        participants=("deepseek", "claude"),
         root=tmp_path / "plane",
     )
 

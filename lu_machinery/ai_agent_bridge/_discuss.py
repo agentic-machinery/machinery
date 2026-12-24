@@ -255,7 +255,7 @@ def handle_discuss(args) -> int:
         )
         return 1
     from lu_machinery.agent_runtime.acpx_discuss import MAX_PARTICIPANTS, MIN_PARTICIPANTS
-    from lu_machinery.agent_runtime.adapters.acpx import ACPX_SUPPORTED_PARTICIPANTS
+    from lu_machinery.agent_runtime.adapters.acpx import ACPX_SUPPORTED_PARTICIPANTS, ACPX_TEXT_ONLY_REFUSALS
 
     acp_participant_routes = ACPX_SUPPORTED_PARTICIPANTS
     with_agents = _parse_csv(args.with_agents)
@@ -293,7 +293,7 @@ def handle_discuss(args) -> int:
             file=sys.stderr,
         )
         return 1
-    allowed_acp_seats = tuple(sorted(acp_participant_routes))
+    allowed_acp_seats = tuple(sorted(set(acp_participant_routes) - set(ACPX_TEXT_ONLY_REFUSALS)))
     if (
         not MIN_PARTICIPANTS <= len(with_agents) <= MAX_PARTICIPANTS
         or len(set(with_agents)) != len(with_agents)
