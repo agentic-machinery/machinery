@@ -7,7 +7,7 @@ Date: 2026-12-24 (UTC), second version. It proposes; no rule, skill or setting c
 **Still worth doing, best first:**
 
 1. Make the three settings that spare every Claude worker about 6,100 tokens at its start ([#3455](https://github.com/agentic-machinery/machinery/pull/3455)).
-2. Start the trial of medium effort. Nothing blocks it except an approval, and nobody has begun.
+2. Get the trial of medium effort going. It is approved, but none of its 40 tasks has run yet.
 3. Run the reviewer test on 27 December, and count how many merged changes needed a repair.
 4. Make faster landing our first piece of work that runs by itself.
 
@@ -34,13 +34,13 @@ So step 3 is right, but we are at its beginning. He names the danger there: "you
 
 ## The nine points today
 
-[#3456](https://github.com/agentic-machinery/machinery/issues/3456) on 24 December, 09:35 UTC:
+[#3456](https://github.com/agentic-machinery/machinery/issues/3456) on 24 December, 09:54 UTC:
 
 | Point | State | Evidence |
 | --- | --- | --- |
 | 1. Check the dispatcher by running it | **Built**; the two-week count follows | [#3459](https://github.com/agentic-machinery/machinery/pull/3459) landed: 15 seconds, and it caught four old faults that were put back |
-| 2. Medium effort | **Not started** | No task, pull request or setting found; 8 of 9 seats use `high` |
-| 3. Landing in under 45 minutes | **Begun** | First measurement 81 minutes. [#3457](https://github.com/agentic-machinery/machinery/pull/3457) landed; [#3460](https://github.com/agentic-machinery/machinery/pull/3460) and [#3461](https://github.com/agentic-machinery/machinery/pull/3461) are open |
+| 2. Medium effort | **Approved, not yet running:** 0 of 40 tasks | Reported by `claude-cto` today; 8 of 9 seats use `high` |
+| 3. Landing in under 45 minutes | **Begun** | First measurement 81 minutes. [#3457](https://github.com/agentic-machinery/machinery/pull/3457) and [#3461](https://github.com/agentic-machinery/machinery/pull/3461) landed; [#3460](https://github.com/agentic-machinery/machinery/pull/3460) is open |
 | 4. Shorter instructions | **Changed:** the binding rules stay as they are on purpose; only double or contradicting text goes | [#3455](https://github.com/agentic-machinery/machinery/pull/3455) landed the list; nothing is removed yet |
 | 5. What we defend against | **Draft**, waits for the council | [#3462](https://github.com/agentic-machinery/machinery/pull/3462), on hold |
 | 6. Does review catch what matters? | **Approved to run** on 27 December; no number yet for repairs after merge | [#3454](https://github.com/agentic-machinery/machinery/pull/3454) landed; the weekly report has [no source](../runbooks/agent-telemetry.md) for that number |
@@ -48,7 +48,7 @@ So step 3 is right, but we are at its beginning. He names the danger there: "you
 | 8. The missing pages | **Partly read:** the adoption steps, yes; the settings page only through its documentation; the shared session not yet | [Two pages behind a login](#two-pages-behind-a-login) |
 | 9. Final page | **Not due** | Needs the results of 1 to 7 |
 
-<a id="2-try-medium-effort-for-everyday-claude-coding"></a>**The trial of point 2.** His screenshot shows "Opus 5.6 Medium", and his team writes: ["Start with medium effort, which is the default"](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/). We chose `high` in August for older models, and our own pages disagree: the rules core says `high`, the [shared doctrine](../../agents_extensions/shared/rules/fleet-shared-doctrine.md) `medium`. So run the next 40 everyday Claude tasks at `medium` and `high` in turn, without security code, reviews, Ukrainian or coordinators. Keep `medium` only if first reviews approve as often and time or allowance per change falls. Forty tasks show only a large difference.
+<a id="2-try-medium-effort-for-everyday-claude-coding"></a>**The trial of point 2.** His screenshot shows "Opus 5.6 Medium", and his team writes: ["Start with medium effort, which is the default"](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/). We chose `high` in August for older models, and our own pages disagree: the rules core says `high`, the [shared doctrine](../../agents_extensions/shared/rules/fleet-shared-doctrine.md) `medium`. The trial runs 40 everyday Claude tasks at `medium` and `high` in turn. Our advice: leave out security code, reviews, Ukrainian and coordinators, and keep `medium` only if first reviews approve as often and time or allowance per change falls. Forty tasks show only a large difference.
 
 ## His twelve tips and us
 
