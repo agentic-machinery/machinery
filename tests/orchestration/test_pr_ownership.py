@@ -1099,6 +1099,22 @@ def test_a_move_cut_off_before_its_grant_is_completed_by_the_same_move(move_worl
     assert json.loads(capsys.readouterr().out)["moved_from"] == ["waiter"]
 
 
+def test_a_scoped_pr_is_taken_with_its_files_or_not_at_all(move_world, monkeypatch, capsys):
+    """Defect class: queue custody makes the task the owner of a scoped PR, and it never gets the PR's files."""
+    holder, taker, _ = move_world.records
+    holder["status"], taker["pr_scope"] = "running", ["42"]
+    move_world.save()
+    monkeypatch.setenv(own.TASK_ENV, "taker")
+    accept = ["accept", "--pr", "42", "--repo", REPO]
+    assert own.main([*accept, "--custody", "--from", "waiter"]) == 1
+    assert "publish_branch_required" in capsys.readouterr().out and not own.load(move_world.path)["handoffs"]
+    holder["status"] = "done"
+    move_world.save()
+    assert own.main(accept) == 0
+    [(granted, _nonce, paths, *_)] = move_world.grants
+    assert (granted, paths) == ("taker", ["old.py", "new.py"])
+
+
 def test_a_move_names_the_worker_behind_a_decision_owner(move_world, capsys):
     """Defect class: the receipt names the person who decided and hides the task whose commits move."""
     with own.locked(move_world.path) as data:

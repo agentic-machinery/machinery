@@ -1,5 +1,6 @@
 """Read-only placement through the dispatch command and its supervisor."""
 
+import contextlib
 import io
 import ipaddress
 import json
@@ -2563,6 +2564,36 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, l
     assert Path(record["result_file"]).read_text() == "Placed write complete."
     assert record.get("changes_report_warning") == ("changes_report_missing_or_invalid" if case == "report_missing" else None)
     assert world.hands.provider_execs == 1 and world.index.count(PEER) == 0
+
+
+def test_an_open_pr_next_to_a_merged_one_counts_without_its_earlier_holder(tmp_path, monkeypatch):
+    """Defect class: a task that merged one PR and ends on a second is charged with what that one's holder reverted."""
+    run_git(tmp_path, "init", "-q")
+    who = ("-c", "user.name=Other", "-c", "user.email=other@example.invalid")
+
+    def commit(name, message, *flags):
+        (tmp_path / name).write_text(message)
+        run_git(tmp_path, "add", name)
+        run_git(tmp_path, *who, "commit", "-qm", message, *flags)
+        return run_git(tmp_path, "rev-parse", "HEAD")
+
+    start = commit("base.txt", "Base")
+    commit("reverted.txt", "Holder edit")
+    run_git(tmp_path, "rm", "-q", "reverted.txt")
+    run_git(tmp_path, *who, "commit", "-qm", "Holder revert")
+    taken = run_git(tmp_path, "rev-parse", "HEAD")
+    tip = commit("fix.txt", f"Fix\n\nX-Agent: codex/{TASK}")
+
+    @contextlib.contextmanager
+    def remote(*_args):
+        yield (lambda *args, strip=True, **_kwargs: git._verification_git(tmp_path, *args, strip=strip)), None
+
+    monkeypatch.setattr(git, "_private_remote_git", remote)
+    monkeypatch.setattr(git, "_advertised_default", lambda run: ("main", start))
+    monkeypatch.setattr(git, "_ownership_fetch", lambda *args, **kwargs: None)
+    record = {"task_id": TASK, "worktree_remote_url": "unused",
+              "owned_path_grants": [{"pull_request": {"number": 9, "branch": "second", "head": taken}}]}
+    assert set(git._supplemental_paths(record, tip, start, set())) - {""} == {"fix.txt"}
 
 
 def test_a_brief_names_the_prs_a_write_task_may_take(world, local_origin, monkeypatch):

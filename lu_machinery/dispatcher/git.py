@@ -1668,7 +1668,7 @@ def _supplemental_paths(record: dict, snapshot: str, start: str,
         if run("rev-parse", "--is-shallow-repository") != "false":
             raise ValueError("supplemental ownership requires complete history")
         # A reset onto upstream has no additional paths. The merged history was already checked.
-        return ownership.delivered_paths(run, snapshot, upstream, start, other_bases=other_bases)
+        return ownership.delivered_paths(run, snapshot, upstream, start, other_bases=other_bases, record=record)
 
 
 def merged_delivery(record: dict, *, covered: bool = False) -> dict | None:

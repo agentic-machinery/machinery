@@ -1439,7 +1439,7 @@ def accept(
     key = pr_key(repo, number)
     previous = data["handoffs"].get(key)
     if (task_id and not order and not (previous and previous["successor"] == task_id)
-            and not _in_scope(by_id.get(task_id), repo, number)):
+            and (custody or not _in_scope(by_id.get(task_id), repo, number))):  # queue custody grants no files
         _require_publish_branch(by_id.get(task_id), pr)
     if predecessor and not custody:
         raise OwnershipError("--from names a live predecessor and needs --custody")
@@ -2393,11 +2393,10 @@ def accept_task_pr(
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
     task = store.read(successor, missing_ok=True)
-    # What the task already holds, or publishes on its own branch, is not taken over from anyone.
+    # What the task was given already, or publishes on its own branch, is not taken over from anyone.
     if (task is not None and not custody and not predecessor and _in_scope(task, repo, number)
             and number not in [given["number"] for given in ownership.given_prs(task)]
-            and pr["headRefName"] not in (task.get("publish_branch"), task.get("worktree_branch"))
-            and accepted_handoffs().get((canonical_repository(repo), number)) != successor):
+            and pr["headRefName"] not in (task.get("publish_branch"), task.get("worktree_branch"))):
         try:
             receipt, _ = _give_pr(repo, number, successor, head=pr["headRefOid"])
         except ValueError as exc:
