@@ -117,8 +117,10 @@ Before each round and after each wait, drain the inbox for a
    moved head that cannot [carry its approval](references/policy.md#carry-an-approval-over-a-clean-update).
    Start at step 0 and put `budget-check`'s `rounds_used`, `final_round` and any extension or
    `repair_round` receipt in the [delta brief](references/brief.md#delta-rounds-round-2-and-later).
-7. **Record the verdict on the open PR**, unless [pending CI](references/policy.md#recording-the-verdict) is its
-   only reason:
+7. **The dispatcher records the verdict** when the review ends and
+   [sends you one line](../../../../docs/runbooks/review-verdicts.md#recorded-by-the-dispatcher). Record by hand only
+   when it says it could not, or to carry an approval, and never when
+   [pending CI](references/policy.md#recording-the-verdict) is the verdict's only reason:
 
    ```bash
    "$PY" -I -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"

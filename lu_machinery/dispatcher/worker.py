@@ -64,6 +64,7 @@ from lu_machinery.dispatcher import (
     runtime_context,
     scratch,
     store,
+    verdict_record,
     write_boundary,
 )
 from lu_machinery.dispatcher.environment import canonical_host_roots, child_env
@@ -361,6 +362,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                                error=current.get("supervisor_error") or "supervisor exited without a result")
                 if recovered is not None:
                     _project_placement(current, recovered)
+                    verdict_record.mark(current)
                 if _placed_server(current):
                     current["provider_pgid"] = None  # there was never a local provider process
                 _discard_read_only_scratch(current)  # a killed supervisor never reached its own cleanup
@@ -382,6 +384,11 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         item_owner.hand_over([record])
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
+    if placement_reconcile and verdict_record.unfinished(record):
+        from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+        if worker_liveness(record) is False:  # a living supervisor records it itself
+            verdict_record.settle(record)
     return record
 
 
@@ -1014,6 +1021,11 @@ def _scan_turn_children(record: dict) -> dict:
     JSON files that ``parse_task_record`` classifies as non-records (``None``) are skipped. An
     absent archive directory is ignored, while an existing archive that cannot be enumerated fails
     closed.
+
+    A file last written before this turn started (``store.run_cutoff``) is not opened: a child names its
+    parent when its record is created, so whatever that file holds, it is no child of this turn. Only an
+    adopted child can be older, so the scan then goes back to the start of the oldest one, and reads every
+    file when the record of one of those runs cannot say when it started.
     """
     from lu_machinery.orchestration.dispatch_admission import (
         _is_valid_run_identity,
@@ -1025,12 +1037,20 @@ def _scan_turn_children(record: dict) -> dict:
         TaskIdentityMismatch,
         parse_task_record,
         task_archive_lock,
+        written_before,
     )
 
     own_id = record.get("task_id")
     own_nonce = record.get("run_nonce")
     # Runs taken over from the turn that handed off to this one; their records still name that turn as parent.
     adopted = {(row["task_id"], row["run_nonce"]) for row in record.get(lineage.ADOPTED_CHILDREN_KEY) or ()}
+    cutoffs = [store.run_cutoff(record)]
+    try:
+        cutoffs += [store.run_cutoff(store.read(*child) or {}) for child in adopted]
+    except (OSError, ValueError):
+        cutoffs.append(None)
+    known = [cutoff for cutoff in cutoffs if cutoff is not None]
+    cutoff = min(known) if len(known) == len(cutoffs) else None
     children: dict[tuple[str, str | None, str | None], dict] = {}
     live: list[str] = []
     unknown: list[str] = []
@@ -1108,7 +1128,8 @@ def _scan_turn_children(record: dict) -> dict:
     try:
         with task_archive_lock(root):
             for listed in scan_record_candidates(root):
-                scan_entry(listed, "", "hot")
+                if not written_before(listed, cutoff):
+                    scan_entry(listed, "", "hot")
             archive_dir = root / ARCHIVE_DIR_NAME
             try:
                 archive_dir.lstat()
@@ -1126,7 +1147,8 @@ def _scan_turn_children(record: dict) -> dict:
                     unreadable.append(ARCHIVE_DIR_NAME)
                     archive_candidates = []
                 for listed in archive_candidates:
-                    scan_entry(listed, f"{ARCHIVE_DIR_NAME}/", "archive")
+                    if not written_before(listed, cutoff):
+                        scan_entry(listed, f"{ARCHIVE_DIR_NAME}/", "archive")
     except (OSError, ValueError):
         unreadable.append("task_store_unreadable")
     return {
@@ -1784,8 +1806,13 @@ def _borrowed(record: dict, borrower_paths: _BorrowerPaths | None = None) -> boo
 
     Liveness outranks status: a terminal borrower (a crashed supervisor) holds the tree until its
     provider is proven gone. A borrower whose supervisor never started (no pid) never ran a provider.
+    A borrower attaches to a tree that this task's own dispatch created, so its record is never older than
+    this run (``store.run_cutoff``).
     """
-    others = store.list_tasks() if borrower_paths is None else borrower_paths.matching(record["worktree_path"])
+    others = store.list_tasks(
+        not_before=store.run_cutoff(record),
+        match_record=lambda other: _same_tree(other.get("worktree_path"), record.get("worktree_path")),
+    ) if borrower_paths is None else borrower_paths.matching(record["worktree_path"])
     return any(
         other.get("task_id") != record["task_id"] and _same_tree(other.get("worktree_path"), record.get("worktree_path"))
         and (not _finished(other) or (other.get("pid") is not None and _provider_alive(other) is not False))
@@ -1798,12 +1825,16 @@ def _running_children(record: dict) -> list[str]:
     A child whose status is not a string is not running: no record may stop this settlement.
     """
     own_nonce = record.get("run_nonce")
+
+    def running_child(other: dict) -> bool:
+        return (other.get("parent_task_id") == record["task_id"]
+                and (other.get("parent_run_nonce") is None or own_nonce is None
+                     or other.get("parent_run_nonce") == own_nonce)
+                and isinstance(other.get("status"), str) and other["status"] in store.ACTIVE)
+
     with contextlib.suppress(OSError, ValueError):
-        return sorted(other["task_id"] for other in store.list_tasks()
-                      if other.get("parent_task_id") == record["task_id"]
-                      and (other.get("parent_run_nonce") is None or own_nonce is None
-                           or other.get("parent_run_nonce") == own_nonce)
-                      and isinstance(other.get("status"), str) and other["status"] in store.ACTIVE)
+        return sorted(other["task_id"] for other in store.list_tasks(
+            match_record=running_child, not_before=store.run_cutoff(record)))
     return []
 
 
@@ -1981,12 +2012,14 @@ def load_post_start_code(bound_review: bool = False) -> None:
         from lu_machinery.utils import claude_version  # noqa: F401
     with contextlib.suppress(Exception):
         from lu_machinery.review import (  # noqa: F401
+            capability_failure,
             capacity,
             isolation,
             record_cf_verdict,
             render_contract,
             repair_round,
             review_contract,
+            review_lineage,
             reviewer_resolver,
             role_resolution,
             subject_seat,
@@ -2047,7 +2080,8 @@ def _cgroup_holds_other_active_task(record: dict, cgroup: str) -> bool:
     scope would cancel that task. Membership that cannot be read counts too,
     and so does a task record or task directory that cannot be read, so the
     stop is skipped and the liveness check keeps the tree. A child that has
-    its own scope is not a member here and does not block the stop.
+    its own scope is not a member here and does not block the stop. Whatever runs in this scope started
+    after this run did, so an older record (``store.run_cutoff``) is not read.
     """
     from lu_machinery.orchestration import worker_leftovers
 
@@ -2063,13 +2097,13 @@ def _cgroup_holds_other_active_task(record: dict, cgroup: str) -> bool:
         if not root.is_dir():
             return True
         next(root.iterdir(), None)
-        others = store.list_tasks(strict=True)
+        others = store.list_tasks(  # a damaged status counts as active
+            strict=True, not_before=store.run_cutoff(record),
+            match_record=lambda other: other.get("task_id") != task_id and not _finished(other))
     except (OSError, ValueError):
         return True
     protected: set[int] = set()
     for other in others:
-        if other.get("task_id") == task_id or _finished(other):  # a damaged status counts as active
-            continue
         for key in ("pid", "provider_pgid"):
             value = other.get(key)
             if type(value) is int and value > 0:
@@ -2490,6 +2524,7 @@ def settle_left_worktrees(salvage: bool = False) -> None:
     retained: list[dict] = []
     housekeeping: list[dict] = []
     owned: list[dict] = []
+    unrecorded: list[dict] = []
     for record in store.list_tasks():
         if record.get("schema_version") != 2:
             continue
@@ -2498,6 +2533,8 @@ def settle_left_worktrees(salvage: bool = False) -> None:
                 record = _observe(record)
             if "owner" in record and _finished(record):
                 owned.append(record)
+            if verdict_record.due(record):
+                unrecorded.append(record)
             if _tree_needs_retry(record):
                 queue = undisposed if record.get("worktree_disposition") is None else retained
                 queue.append(record)
@@ -2512,6 +2549,8 @@ def settle_left_worktrees(salvage: bool = False) -> None:
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
             _settle_left(record, salvage, borrower_paths)
     item_owner.hand_over(owned)
+    for record in unrecorded:
+        verdict_record.settle(record)
 
 
 def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | None = None) -> None:
@@ -4745,6 +4784,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         record["error"] = f"orphaned_child_tasks: {', '.join(children)}; {record['error']}"
                     if schema_rejection is not None and record["status"] == "failed" and record["error"] == error:
                         record.update(error="review_structured_reply_invalid", schema_rejection_detail=schema_rejection)
+                    verdict_record.mark(record)
                     try:
                         store.replace(record, path, require_existing=True)
                     except store.TaskRecordError:
@@ -4771,6 +4811,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             # A child of a settled turn re-runs that turn's release. The turn's own release stays last.
             if "orchestrator" not in record:
                 _release_parent_stream_if_settled(record)
+            if not record_lost:
+                verdict_record.settle(record)  # the run is over: no lock, slot or stream waits for GitHub
             if "orchestrator" in record:
                 # Last, outside the task-state lock (admission's lock order): nothing may follow the release.
                 _release_stream(record, evidence_lost=record_lost or record_damaged

@@ -2,22 +2,50 @@
 
 import hashlib
 import json
+import os
 import re
+import shutil
 import signal
+import subprocess
+import threading
+import tracemalloc
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.dispatcher import cli, item_owner, lineage, ownership, store, worker
+from lu_machinery.common import repo_root
+from lu_machinery.dispatcher import (
+    cli,
+    git,
+    host_admission,
+    item_owner,
+    lineage,
+    ownership,
+    store,
+    verdict_record,
+    worker,
+)
 from lu_machinery.dispatcher.types import ReviewAttempt, TaskSpec
-from lu_machinery.orchestration import task_record_store
+from lu_machinery.fleet import ignored_task_output
+from lu_machinery.fleet_comms import peer_relay
+from lu_machinery.ops import context_guard
+from lu_machinery.orchestration import (
+    dispatch_admission,
+    orchestrator_control,
+    task_record_store,
+    worker_leftovers,
+    worktree_claims,
+)
 from lu_machinery.orchestration.task_record_store import read_task_record
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review import review_lineage
-from tests.dispatcher.conftest import run_git
+from tests.dispatcher.conftest import prior_worktree, run_git
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
+from tests.review.test_capability_charge import blocked_reply
+from tests.review.test_review_to_lint_class import _blocking_reply
 from tests.test_fleet_repos import transferred_catalog
 
 CURRENT_SOL = current_sol()
@@ -80,7 +108,7 @@ def item_seats(tmp_path, monkeypatch):
     from lu_machinery.fleet_comms import authority
 
     tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    tasks.mkdir(exist_ok=True)
     monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
     seats = SimpleNamespace(down=False, sent=[])
 
@@ -101,6 +129,271 @@ def item_seats(tmp_path, monkeypatch):
     monkeypatch.setattr(authority, "open_authority_service", lambda: Plane(root=tmp_path / "plane"))
     seats.write = write
     return seats
+
+
+@pytest.fixture
+def finished_review(low_review, item_seats, tmp_path, monkeypatch):
+    """``finish`` publishes a finished review of PR 1 and settles its verdict through the real recorder.
+
+    ``low_review`` answers for GitHub. ``mail`` holds the author's messages, ``comments`` the pull request's.
+    """
+    from lu_machinery.fleet_comms import authority
+
+    run_git(tmp_path, "init", "-q", str(tmp_path / "repo"))
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)  # a placed test runner is not main's supervisor
+    monkeypatch.setattr(verdict_record.git, "resolve_repo", lambda _repo: (tmp_path / "repo", {}))
+    monkeypatch.setattr("lu_machinery.common.task_store_paths.tasks_dir", store.tasks_dir)
+    mail, service = [], authority.open_authority_service
+
+    class Plane(service().__class__):
+        def publish_message(self, **message):
+            if item_seats.down:
+                raise authority.AuthorityServiceError("plane_down")
+            receipt = super().publish_message(**message)
+            if receipt.message_id not in [sent for _, _, sent in mail]:
+                mail.append((message["recipients"], message["body"], receipt.message_id))
+            return receipt
+
+    monkeypatch.setattr(authority, "open_authority_service", lambda: Plane(root=tmp_path / "plane"))
+    monkeypatch.setattr(worker, "_settle_left", lambda *_args: None)  # the cleanup's other work
+    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda *_pr: None)
+    item_seats.write("author", "running")
+    template = json.loads((store.tasks_dir() / "review-one.json").read_text())
+    (store.tasks_dir() / "review-one.json").unlink()
+
+    def finish(reply=None, **fields):
+        result = store.tasks_dir() / "review-one.result"
+        if reply is not None:
+            result.write_text(reply)
+        record = {**template, "schema_version": 2, "run_nonce": "run-1", "mode": "read-only", "pr": 1,
+                  "review_branch": template["worktree_branch"], "require_review_verdict": True,
+                  "review_mode": "cross_family", "parent_task_id": "author", "owner": "review-one",
+                  "result_sha256": hashlib.sha256(result.read_bytes()).hexdigest(), **fields}
+        verdict_record.mark(record)
+        store.replace(record)
+        verdict_record.settle(record)
+        return store.read("review-one").get("verdict_record")
+
+    return SimpleNamespace(finish=finish, mail=mail, comments=low_review[1], head=template["worktree_base_sha"],
+                           seats=item_seats)
+
+
+@pytest.mark.parametrize(("reply", "verdict"), [(None, "APPROVED"), (_blocking_reply(["P1"]), "CHANGES_REQUESTED")])
+def test_a_finished_review_is_recorded_once_and_its_author_told(finished_review, reply, verdict, capsys):
+    """Defect class: a finished verdict waits for its author, or recording it by hand afterwards posts it twice."""
+    assert finished_review.finish(reply)["state"] == "recorded"
+    [comment] = finished_review.comments
+    assert f"verdict={verdict}" in comment["body"]
+    assert [(seats, body) for seats, body, _ in finished_review.mail] == [
+        (["author"], f"Review review-one, PR #1: {verdict} is recorded at {finished_review.head}.")]
+
+    assert recorder.main(["--task-id", "review-one", "--pr", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)["comment"] == "existing"
+    assert len(finished_review.comments) == 1
+
+
+def test_a_refused_verdict_reaches_the_author_in_the_recorders_words(finished_review, monkeypatch, capsys):
+    """Defect class: an automatic record that skips a hard condition, or hides why it was refused."""
+    monkeypatch.setattr(recorder, "_pr", lambda *_: {
+        "number": 1, "headRefOid": "f" * 40, "headRefName": store.read("review-one")["review_branch"]})
+    refused = finished_review.finish(_blocking_reply(["P1"]))
+    assert recorder.main(["--task-id", "review-one", "--pr", "1"]) == 1
+    assert (refused["state"], refused["text"]) == ("refused", capsys.readouterr().out.strip())
+    [(seats, body, _)] = finished_review.mail
+    assert seats == ["author"] and body.endswith(refused["text"]) and finished_review.comments == []
+
+
+@pytest.mark.parametrize("fields", [
+    {"status": "failed"}, {"require_review_verdict": None}, {"advisory_role": "design"}, {"pr": None, "review_branch": None}])
+def test_only_a_finished_review_of_a_pull_request_is_recorded(finished_review, fields):
+    """Defect class: a failed run, a gate or an advisory reply is published as a verdict."""
+    assert finished_review.finish(**fields) is None
+    assert finished_review.comments == [] and finished_review.mail == []
+
+
+def test_a_blocked_reply_without_findings_is_left_to_its_author(finished_review):
+    """Defect class: pending CI, or a missing capability the CTO may still classify, becomes a recorded rejection."""
+    assert finished_review.finish(blocked_reply())["state"] == "left_to_author"
+    assert finished_review.comments == [] and len(finished_review.mail) == 1
+
+
+def test_a_github_limit_is_retried_by_the_hourly_cleanup(finished_review, monkeypatch):
+    """Defect class: a verdict stopped by GitHub's limit is lost, or its author is told every hour."""
+    from lu_machinery.common.github_client import GitHubRateLimited
+
+    answer, resets = recorder._pr, iter(range(100, 200))
+
+    def limited(*_args):
+        raise GitHubRateLimited(next(resets))
+
+    monkeypatch.setattr(recorder, "_pr", limited)
+    assert finished_review.finish()["state"] == "pending"
+    worker.settle_left_worktrees()
+    assert store.read("review-one")["verdict_record"]["state"] == "pending" and len(finished_review.mail) == 1
+
+    monkeypatch.setattr(recorder, "_pr", answer)
+    worker.settle_left_worktrees()
+    worker.settle_left_worktrees()
+    assert store.read("review-one")["verdict_record"]["state"] == "recorded"
+    assert len(finished_review.comments) == 1 and len(finished_review.mail) == 2
+
+
+def test_a_line_fleet_comms_did_not_take_is_sent_by_the_hourly_cleanup(finished_review):
+    """Defect class: the outcome is saved, its message fails once, and the author waits for it for ever."""
+    finished_review.seats.down = True
+    noted = finished_review.finish()
+    assert (noted["state"], noted["told"], finished_review.mail) == ("recorded", None, [])
+    finished_review.seats.down = False
+    worker.settle_left_worktrees()
+    worker.settle_left_worktrees()
+    assert len(finished_review.mail) == 1 and len(finished_review.comments) == 1
+    assert store.read("review-one")["verdict_record"]["told"] == finished_review.mail[0][2]
+
+
+@pytest.mark.parametrize("found_by", ["its waiting author", "the placement of another task"])
+def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(finished_review, monkeypatch, found_by):
+    """Defect class: a recovered placed review is handed to its author as done, its verdict an hour later, or another
+    turn's settlement waits for GitHub because it found that review."""
+    from lu_machinery.orchestration import dead_worker_state
+
+    released = []
+
+    def reconcile(*_args, read_record, **_ports):
+        assert read_record("review-one", "run-1")["status"] == "done"
+        released.append(len(finished_review.comments))
+
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: False)
+    monkeypatch.setattr(worker, "_open_placed_run", lambda *_a: SimpleNamespace(
+        recover_after_supervisor_death=lambda: "done", read=lambda: {}, hands=SimpleNamespace(server="peer"), settings=None))
+    monkeypatch.setattr(worker, "_collect_placed_artifacts", lambda _run: True)
+    monkeypatch.setattr(worker, "_project_placement", lambda record, _outcome: record.update(status="done"))
+    monkeypatch.setattr(worker.placement, "reconcile", reconcile)
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "_spec", lambda *_a: SimpleNamespace(worktree=None))
+    monkeypatch.setattr(worker.git, "snapshot_delivery", lambda *_a: {})
+    monkeypatch.setattr(worker.change_audit, "settle", lambda *_a, **_k: None)
+    finished_review.finish(status="running", pid=2**30, process_start="gone", placement={"server": "peer"})
+    if found_by == "the placement of another task":
+        worker.reconcile_placement(store.tasks_dir(), SimpleNamespace(server="peer"), None)
+        assert finished_review.comments == []
+    worker._observe(store.read("review-one"))
+    assert store.read("review-one")["verdict_record"]["state"] == "recorded"
+    assert released == [0] and len(finished_review.comments) == len(finished_review.mail) == 1  # the place went first
+
+
+@pytest.mark.parametrize("supervisor_lives", [False, True])
+def test_a_verdict_left_by_a_supervisor_that_died_after_its_result_is_recorded_at_the_next_look(
+        finished_review, monkeypatch, supervisor_lives):
+    """Defect class: a supervisor dies between its terminal record and the recorder, and the author who waits sees
+    "done" an hour before the verdict; or the author's look repeats the work of a living supervisor."""
+    from lu_machinery.orchestration import dead_worker_state
+
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: supervisor_lives)
+    with monkeypatch.context() as died:
+        died.setattr(verdict_record, "settle", lambda _record: None)
+        finished_review.finish()
+    record, code = worker.wait("review-one", "run-1", timeout=5)
+    assert (record["status"], code) == ("done", 0)
+    assert record["verdict_record"]["state"] == ("pending" if supervisor_lives else "recorded")
+    assert len(finished_review.comments) == len(finished_review.mail) == (not supervisor_lives)
+
+
+def test_a_wait_that_came_over_ssh_records_the_verdict(finished_review, monkeypatch, tmp_path):
+    """Defect class: a placed author's wait finds the verdict of a dead supervisor, but runs on main without the host's
+    roots, so the verdict is refused for good."""
+    monkeypatch.setenv("LU_PRIMARY_REPO_ROOT", "")
+
+    def checkout(_repo):
+        if not os.environ["LU_PRIMARY_REPO_ROOT"]:
+            raise repo_root.StateRootError("no repository checkouts root is configured")
+        return tmp_path / "repo", {}
+
+    monkeypatch.setattr(git, "resolve_repo", checkout)
+    monkeypatch.setattr(repo_root, "_native_hook_environment", lambda _cwd: {"LU_PRIMARY_REPO_ROOT": str(tmp_path)})
+    assert finished_review.finish()["state"] == "recorded" and len(finished_review.comments) == 1
+
+
+def test_two_attempts_at_once_give_one_verdict_and_one_message(finished_review, monkeypatch):
+    """Defect class: of two attempts at once, the one GitHub refused overwrites the other's result, or tells the author
+    after it that nothing was recorded."""
+    finished_review.finish(status="running")
+    record = {**store.read("review-one"), "status": "done"}
+    verdict_record.mark(record)
+    store.replace(record)
+    recording, second, attempts = threading.Event(), threading.Event(), []
+    real, lock = verdict_record._record, git._file_lock
+
+    def slow_first(review):
+        attempts.append(threading.current_thread().name)
+        (recording if attempts[-1] == "first" else second).set()
+        assert second.wait(10)  # it is at the lock, or here when nothing holds it back
+        return real(review)
+
+    def seen_lock(*args, **kwargs):
+        if threading.current_thread().name != "first":
+            second.set()
+        return lock(*args, **kwargs)
+
+    monkeypatch.setattr(verdict_record, "_record", slow_first)
+    monkeypatch.setattr(git, "_file_lock", seen_lock)
+    first = threading.Thread(target=verdict_record.settle, args=(dict(record),), name="first")
+    first.start()
+    assert recording.wait(10)
+    verdict_record.settle(dict(record))
+    first.join(10)
+    assert attempts == ["first"] and store.read("review-one")["verdict_record"]["state"] == "recorded"
+    assert len(finished_review.comments) == len(finished_review.mail) == 1
+
+
+@pytest.mark.parametrize("ordered_for", [{"pr": 1}, {"pr": None}], ids=["pull request", "branch only"])
+def test_the_present_owner_of_the_pull_request_is_told(finished_review, monkeypatch, ordered_for):
+    """Defect class: a pull request changes hands during its review and only the former owner hears the verdict."""
+    finished_review.seats.write("successor", "running")
+    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda _repository, number: {1: "successor"}.get(number))
+    finished_review.finish(**ordered_for)
+    [(seats, body, _)] = finished_review.mail
+    assert seats == ["successor"] and body.startswith("Review review-one, PR #1: APPROVED")
+
+
+def test_the_present_owner_is_told_when_only_the_commit_status_fails(finished_review, monkeypatch):
+    """Defect class: the verdict is on the pull request without its status, and the former owner alone hears that it is
+    not recorded."""
+    def refuse(**_status):
+        raise RuntimeError("HTTP 502")
+
+    finished_review.seats.write("successor", "running")
+    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda _repository, number: {1: "successor"}.get(number))
+    monkeypatch.setattr(recorder, "post_commit_status", refuse)
+    assert finished_review.finish(pr=None)["state"] == "refused" and len(finished_review.comments) == 1
+    assert [(seats, body) for seats, body, _ in finished_review.mail] == [
+        (["successor"], f"Review review-one, PR #1: APPROVED is on the pull request at {finished_review.head}, but its "
+                        "commit status failed: HTTP 502")]
+
+
+def test_the_supervisor_records_the_verdict_after_its_result_is_published(sandbox):
+    """Defect class: settlement never calls the recorder, or calls it while the review still counts as running."""
+    from tests.review.record_support import APPROVAL_REPLY
+
+    tree = prior_worktree(sandbox, "reviewed")
+    task = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", APPROVAL_REPLY, "--cwd",
+                       str(tree)).stdout.splitlines()
+    record = sandbox.settle(task)
+    assert "verdict_record" not in record  # not a review
+    path = sandbox.tasks / f"{record['task_id']}.json"
+    path.write_text(json.dumps({**record, "status": "running", "pr": 1, "review_branch": "codex/reviewed",
+                                "require_review_verdict": True}))
+    shutil.rmtree(sandbox.scratch_base / record["task_id"], ignore_errors=True)
+    subprocess.run([sandbox.python, "-c", """
+import json, sys
+from pathlib import Path
+from lu_machinery.dispatcher import verdict_record, worker
+def recorder(record):
+    seen = json.loads(Path(sys.argv[1]).read_text())
+    return "refused", f"{seen['status']} {seen['verdict_record']['state']}"
+verdict_record._record, verdict_record._tell = recorder, lambda _record: "sent"
+worker.supervise(Path(sys.argv[1]), {}, 10)
+""", str(path)], cwd=sandbox.repo, env=sandbox.env, check=True, timeout=60)
+    assert json.loads(path.read_text())["verdict_record"]["text"] == "done pending"
 
 
 def _seats_of(task_id):
@@ -1406,3 +1699,187 @@ def test_relayed_dispatch_idempotency_ledger_persists_in_artifacts_and_reconcile
         assert in_flight["outcome"] == "in_progress"
     assert store.abort_relayed_dispatch(parent_id, parent_nonce, "key-3", res3["task_id"]) is None
     assert store.count_pending_relayed_dispatches(parent_id, parent_nonce) == 0
+
+
+@pytest.fixture
+def aged_store(tmp_path, monkeypatch):
+    """A task store holding files from before a run: ``begin()`` starts one, and every later write is newer."""
+    root = tmp_path / "tasks"
+    (root / "archive").mkdir(parents=True)
+    monkeypatch.setattr(store, "tasks_dir", lambda: root)
+    monkeypatch.setattr(store, "_RUN_CUTOFF_MARGIN_S", 0.0)
+
+    def write(name, **fields):
+        path = root / name
+        path.write_text(json.dumps({"schema_version": 2, "task_id": path.stem, "run_nonce": "c" * 32,
+                                    "status": "running", **fields}))
+        return path
+
+    def begin(name="turn.json", **fields):
+        run = {"schema_version": 2, "task_id": "turn", "run_nonce": "a" * 32, "status": "running",
+               "started_at": store.now(), **fields}
+        # A file's time comes from a coarser clock than the run's: go on once that clock has passed the start.
+        started = store.parse_utc_timestamp(run["started_at"]).timestamp()
+        while write(name, **run).stat().st_ctime < started:
+            pass
+        return run
+
+    return SimpleNamespace(root=root, write=write, begin=begin)
+
+
+CHILD = {"parent_task_id": "turn", "parent_run_nonce": "a" * 32}
+
+
+def test_settlement_readers_do_not_open_records_older_than_the_run(aged_store, tmp_path, monkeypatch):
+    """Defect class: a settling supervisor reads the whole task history (#3474: 46 of them stopped a server)."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    old = {aged_store.write(f"old-{index}.json", worktree_path=str(tree)).name for index in range(3)}
+    old.add(aged_store.write("archive/old-archived.json").name)
+    (aged_store.root / "old-damaged.json").write_text("{")
+    old.add("old-damaged.json")
+    moved = aged_store.write("old-moved.json")
+    turn = aged_store.begin(worktree_path=str(tree))
+    aged_store.write("child.json", worktree_path=str(tree), **CHILD)
+    os.link(moved, aged_store.root / "archive" / moved.name)  # the archiver's move, which renews ctime
+    moved.unlink()
+    old.add(moved.name)
+    opened, real_open = [], os.open
+
+    def spy(path, *args, **kwargs):
+        opened.append(Path(os.fspath(path)).name if not isinstance(path, int) else path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    monkeypatch.setattr(worker_leftovers.ProcFsReader, "cgroup_procs", lambda _self, _cgroup: [2**22 + 1])
+    readers = {
+        "children": lambda: worker._scan_turn_children(turn)["live"] == ["child"],
+        "running": lambda: worker._running_children(turn) == ["child"],
+        "borrowed": lambda: worker._borrowed(turn) is True,
+        "cgroup": lambda: worker._cgroup_holds_other_active_task(turn, "/scope") is False,
+        "note": lambda: store._handoff_ref_reuse_refusal(turn, "epic:1", {"note"}) is None,
+        "claims": lambda: "claimed by active task child" in worktree_claims.active_worktree_claim_refusal(
+            tree, tasks_dir=aged_store.root, repo_root=tmp_path, owner_task_id="turn", not_before=store.run_cutoff(turn)),
+        "preservation": lambda: [path.name for path, _ in ignored_task_output.matching_worktree_records(
+            tree, aged_store.root, repo_root=tmp_path, not_before=store.run_cutoff(turn))] == ["child.json", "turn.json"],
+    }
+    for name, answers in readers.items():
+        opened.clear()
+        assert answers(), name
+        assert "child.json" in opened and not old & set(opened), name
+
+
+@pytest.mark.parametrize("arrival", ["written", "rewritten", "archived", "moved_in", "linked", "misnamed"])
+def test_damaged_file_that_arrived_during_the_turn_still_blocks_done(aged_store, tmp_path, arrival):
+    """Defect class: the age check hides a damaged or misnamed file that could be this turn's live child."""
+    path = aged_store.root / "suspect.json"
+    label = "suspect.json"
+    target = tmp_path / "target.json"
+    target.write_text("{}")
+    outside = tmp_path / "outside.json"
+    outside.write_text("{")
+    if arrival == "rewritten":
+        path.write_text("{")
+    if arrival == "linked":  # the link itself is older than the turn; what it names is not
+        path.symlink_to(target)
+    turn = aged_store.begin()
+    if arrival in ("written", "rewritten", "archived"):
+        path.write_text('{"parent_task_id": "turn"')
+        if arrival == "archived":  # the archiver's move: link, then unlink
+            label = f"archive/{path.name}"
+            os.link(path, aged_store.root / label)
+            path.unlink()
+    elif arrival == "moved_in":  # it keeps the old time of its last write
+        outside.rename(path)
+    elif arrival == "linked":
+        target.write_text(json.dumps({"schema_version": 2, "task_id": "suspect", **CHILD}))
+    else:
+        aged_store.write("suspect.json", task_id="another-child", **CHILD)
+    scan = worker._scan_turn_children(turn)
+    assert scan["unreadable"] == [label]
+    assert worker._child_state_refusal(scan) is not None
+
+
+def test_damaged_claim_written_during_the_run_still_keeps_its_tree(aged_store, tmp_path):
+    """Defect class: the age check lets a tree go while a damaged record from this run's lifetime names it."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    turn = aged_store.begin(worktree_path=str(tree))
+    (aged_store.root / "borrower.json").write_text(f'{{"worktree_path": "{tree}", "status": "running"')
+    cutoff = store.run_cutoff(turn)
+    assert "unreadable" in worktree_claims.active_worktree_claim_refusal(
+        tree, tasks_dir=aged_store.root, repo_root=tmp_path, owner_task_id="turn", not_before=cutoff)
+    with pytest.raises(ValueError, match="unreadable"):
+        ignored_task_output.matching_worktree_records(tree, aged_store.root, repo_root=tmp_path, not_before=cutoff)
+
+
+@pytest.mark.parametrize("name", ["adopted.json", "archive/adopted.json", "renamed.json"])
+def test_adopted_child_older_than_its_new_turn_is_still_found(aged_store, name):
+    """Defect class: a successor loses a live child it took over, or a copy that contradicts it, for being older."""
+    (aged_store.root / "old-damaged.json").write_text("{")
+    child = aged_store.begin(name, task_id="adopted", run_nonce="c" * 32,
+                             parent_task_id="earlier-turn", parent_run_nonce="b" * 32)
+    aged_store.write("copy.json", **child)  # identical until the child's record moves on
+    turn = aged_store.begin(**{lineage.ADOPTED_CHILDREN_KEY: [{"task_id": "adopted", "run_nonce": "c" * 32}]})
+    aged_store.write(name, **child, last_output="later")
+    scan = worker._scan_turn_children(turn)
+    if name == "renamed.json":  # its start is unknown, so every older file is read, and the damaged one refuses
+        assert scan["unreadable"] == ["copy.json", "old-damaged.json", name]
+    else:
+        assert scan["live"] == ["adopted"] and scan["unreadable"] == ["copy.json"]
+
+
+@pytest.mark.parametrize("started_at", [None, "yesterday", "2999-01-01T00:00:00+00:00"])
+def test_run_without_a_usable_start_time_reads_every_record(aged_store, started_at):
+    """Defect class: a missing, malformed or future start time makes the age check skip a live child."""
+    aged_store.write("child.json", **CHILD)
+    turn = {**aged_store.begin(), "started_at": started_at}
+    assert worker._scan_turn_children(turn)["live"] == ["child"]
+    assert worker._running_children(turn) == ["child"]
+
+
+def test_child_count_of_a_turn_reads_older_records_only_when_its_start_is_unknown(aged_store):
+    """Defect class: a turn's dispatch reads the whole history, or skips a file that could be its live child."""
+    (aged_store.root / "old-damaged.json").write_text("{")
+    turn = aged_store.begin()
+    aged_store.write("child.json", **CHILD)
+
+    def count(nonce=turn["run_nonce"]):
+        return dispatch_admission.count_turn_children(aged_store.root, "turn", nonce)
+
+    assert count() == 1
+    with pytest.raises(ValueError, match="old-damaged"):  # any run of this task id may be the parent
+        count(nonce=None)
+    (aged_store.root / "turn.json").unlink()
+    with pytest.raises(ValueError, match="old-damaged"):
+        count()
+
+
+@pytest.mark.parametrize("reader", [
+    "child_count", "live_turns", "lease_holder", "lease_release", "review_attempt", "control_inbox", "seat_work"])
+def test_reader_of_the_whole_store_does_not_hold_every_record(aged_store, reader):
+    """Defect class: a dispatch keeps every parsed record in memory (#3474: 1.7 GB with 30,000 records)."""
+    size, records = 200_000, 50
+    for index in range(records):
+        aged_store.write(f"old-{index}.json", status="done", started_at=store.now(), last_output="x" * size,
+                         parent_task_id="turn")
+    read = {
+        "child_count": lambda: dispatch_admission.count_turn_children(aged_store.root, "turn") == 0,
+        "live_turns": lambda: dispatch_admission._verified_live_orchestrators(
+            aged_store.root, pid_alive=None, record_liveness=None, now=datetime.now(UTC)) == (),
+        "lease_holder": lambda: host_admission._held_turn_lease_note("epic:1", lease_digest="0" * 64) is None,
+        "lease_release": lambda: host_admission._release_cleared_predecessor("epic:1", "lease_digest=" + "0" * 64) is False,
+        "review_attempt": lambda: store.check_review_attempt({"review_id": "review", "attempt_id": "1"}) is None,
+        "control_inbox": lambda: [state["task_id"] for state in orchestrator_control.discover_task_states(
+            aged_store.root, limit=2)] == ["old-49", "old-48"],
+        "seat_work": lambda: context_guard.seat_work_reader(
+            aged_store.root, print)() == context_guard.SeatWork(live=0),
+    }[reader]
+    assert read()  # its imports are not what is measured
+    tracemalloc.start()
+    try:
+        assert read()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < size * records / 4

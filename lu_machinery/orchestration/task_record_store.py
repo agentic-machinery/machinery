@@ -402,6 +402,27 @@ def _read_regular(path: Path, identity: os.stat_result | None = None) -> bytes:
     return b"".join(chunks)
 
 
+def written_before(path: Path, cutoff: float | None) -> bool:
+    """Whether ``path`` is a regular file whose content is older than ``cutoff`` (epoch seconds).
+
+    Such a file names nothing that began at ``cutoff`` or later, whatever it holds: a reader looking for that
+    need not open it. In the hot directory ``st_ctime`` proves it: the kernel sets it on every write, link and
+    rename, and no call can set it back. The archiver's move renews it for a whole batch of old records but keeps
+    their content and ``st_mtime``, the time of the last write, so that time decides in the archive. That holds
+    because the archiver moves only readable, finished records and no writer of this package sets ``st_mtime``
+    back; every later write or damage renews it. A link, a non-regular entry, an entry that cannot be examined and
+    a missing ``cutoff`` prove nothing.
+    """
+    if cutoff is None:
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    written = info.st_mtime if path.parent.name == ARCHIVE_DIR_NAME else info.st_ctime
+    return stat.S_ISREG(info.st_mode) and written < cutoff
+
+
 def task_record_path(tasks_dir: Path, task_id: str) -> Path:
     """Return the task record path dispatch writes for ``task_id``."""
     safe = task_id.replace("/", "_").replace("\\", "_")

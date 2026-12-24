@@ -3855,7 +3855,16 @@ def scan_record_candidates(directory: Path) -> list[Path]:
 
 
 def strict_task_inventory_in(tasks_dir: Path, *, include_archive: bool = True) -> list[dict[str, Any]]:
-    """Return every verified task record under ``tasks_dir`` (and archive) while holding ``task_archive_lock``.
+    """Return every verified task record at once (:func:`iter_strict_task_inventory`)."""
+    return list(iter_strict_task_inventory(tasks_dir, include_archive=include_archive))
+
+
+def iter_strict_task_inventory(
+    tasks_dir: Path, *, include_archive: bool = True, not_before: float | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield every verified task record under ``tasks_dir`` (and archive) while holding ``task_archive_lock``.
+
+    With ``not_before``, a file last written before it (``task_record_store.written_before``) is not opened.
 
     A file ``parse_task_record`` calls foreign (it returns ``None``: a strict JSON object that
     makes no record claim, such as a policy, build or receipt file, or exactly ``[]``) is skipped.
@@ -3867,7 +3876,6 @@ def strict_task_inventory_in(tasks_dir: Path, *, include_archive: bool = True) -
     invalid schema or identity), record without a valid ``task_id``, or misnamed record that is not
     an exact copy of its named sibling.
     """
-    records: list[dict[str, Any]] = []
     with task_record_store.task_archive_lock(tasks_dir):
         candidates = scan_record_candidates(tasks_dir)
         if include_archive:
@@ -3881,6 +3889,8 @@ def strict_task_inventory_in(tasks_dir: Path, *, include_archive: bool = True) -
             if archive_present:
                 candidates.extend(scan_record_candidates(archive_dir))
         for listed in candidates:
+            if task_record_store.written_before(listed, not_before):
+                continue
             try:
                 raw = read_regular_task_record_bytes(listed)
                 parsed = task_record_store.parse_task_record(listed, raw)
@@ -3894,8 +3904,7 @@ def strict_task_inventory_in(tasks_dir: Path, *, include_archive: bool = True) -
                 continue
             if not _is_valid_run_identity(parsed.get("task_id")):
                 raise ValueError(f"unreadable task record {listed.name}")
-            records.append(parsed)
-    return records
+            yield parsed
 
 
 def _is_valid_run_identity(value: object) -> bool:
@@ -4024,12 +4033,11 @@ def _charge_belongs_to_orchestrator(
     tasks_dir: Path,
     task_id: str,
     charge_doc: Mapping[str, Any],
-    records_by_id: Mapping[str, Mapping[str, Any]],
+    hot_turns: Mapping[str, bool],
 ) -> bool:
     """Whether an open placement charge occupies a fleet-wide orchestrator slot (#2960)."""
-    hot = records_by_id.get(task_id)
-    if hot is not None:
-        return orchestrator_stream(hot) is not None
+    if task_id in hot_turns:
+        return hot_turns[task_id]
     archived_path = task_record_store.archived_task_record_path(tasks_dir, task_id)
     try:
         archived_raw = read_regular_task_record_bytes(archived_path)
@@ -4067,20 +4075,23 @@ def _verified_live_orchestrators(
     except FileNotFoundError:
         return ()
     alive = pid_alive or process_alive
-    records = strict_task_inventory_in(tasks_dir, include_archive=False)
-    open_charges = _open_placement_charges(tasks_dir)
-    records_by_id: dict[str, dict[str, Any]] = {state["task_id"]: state for state in records}
-    live_ids: list[str] = []
-    seen_live: set[str] = set()
-    for state in records:
+    # Every record is checked, but only the active turns are kept: a store holds tens of thousands of others.
+    hot_turns: dict[str, bool] = {}
+    active_turns: list[dict[str, Any]] = []
+    for state in iter_strict_task_inventory(tasks_dir, include_archive=False):
         task_id = state["task_id"]
         status = state.get("status")
         if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
             raise ValueError(f"malformed status on {task_id}")
         # Validate orchestrator metadata without swallowing ValueError so a damaged field cannot conceal a live turn.
-        is_orchestrator = orchestrator_stream(state) is not None
-        if not is_orchestrator or status not in ACTIVE_STATUSES:
-            continue
+        hot_turns[task_id] = orchestrator_stream(state) is not None
+        if hot_turns[task_id] and status in ACTIVE_STATUSES:
+            active_turns.append(state)
+    open_charges = _open_placement_charges(tasks_dir)
+    live_ids: list[str] = []
+    seen_live: set[str] = set()
+    for state in active_turns:
+        task_id, status = state["task_id"], state["status"]
         if is_placed(state):
             live_ids.append(task_id)
             seen_live.add(task_id)
@@ -4125,7 +4136,7 @@ def _verified_live_orchestrators(
     for charge_task_id, _charge_nonce, charge_doc in open_charges:
         if charge_task_id in seen_live:
             continue
-        if _charge_belongs_to_orchestrator(tasks_dir, charge_task_id, charge_doc, records_by_id):
+        if _charge_belongs_to_orchestrator(tasks_dir, charge_task_id, charge_doc, hot_turns):
             live_ids.append(charge_task_id)
             seen_live.add(charge_task_id)
     return tuple(live_ids)
@@ -4167,34 +4178,43 @@ def count_turn_children_by_slot(
     parent_task_id: str,
     parent_run_nonce: str | None = None,
 ) -> tuple[int, int]:
-    """Count non-terminal ``(general, review)`` child runs for one orchestrator turn; fail closed."""
+    """Count non-terminal ``(general, review)`` child runs for one orchestrator turn; fail closed.
+
+    A file last written before the turn started (``store.run_cutoff``) cannot be its child and is not read. A turn
+    without a nonce, or whose own record cannot be read, has no known start: every record is read.
+    """
+    from lu_machinery.dispatcher import store
+
+    not_before = None
+    if parent_run_nonce is not None:
+        with contextlib.suppress(OSError, ValueError):
+            not_before = store.run_cutoff(store.read(parent_task_id, parent_run_nonce, tasks_root=tasks_dir) or {})
+    run_slots: dict[tuple[str, str], bool] = {}
     try:
-        records = strict_task_inventory_in(tasks_dir, include_archive=True)
+        for record in iter_strict_task_inventory(tasks_dir, not_before=not_before):
+            if record.get("parent_task_id") != parent_task_id:
+                continue
+            rec_parent_nonce = record.get("parent_run_nonce")
+            if rec_parent_nonce is not None and not _is_valid_run_identity(rec_parent_nonce):
+                raise ValueError(f"malformed parent_run_nonce on {record['task_id']}")
+            if parent_run_nonce is not None and rec_parent_nonce not in (None, parent_run_nonce):
+                continue
+            rec_run_nonce = record.get("run_nonce")
+            if not isinstance(rec_run_nonce, str) or not _is_valid_run_identity(rec_run_nonce):
+                raise ValueError(f"malformed run_nonce on {record['task_id']}")
+            status = record.get("status")
+            if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
+                raise ValueError(f"malformed status on {record['task_id']}")
+            _, contradiction = classify_never_started_refusal(record)
+            if contradiction is not None:
+                raise ValueError(contradiction)
+            # Legacy runs awaiting finalization still have unfinished work.
+            if status in ACTIVE_STATUSES or status == "needs_finalize":
+                key = (record["task_id"], rec_run_nonce)
+                slot_is_review = is_read_only_review(record)
+                run_slots[key] = run_slots[key] and slot_is_review if key in run_slots else slot_is_review
     except ValueError as exc:
         raise ValueError(f"{exc}: cannot verify turn child count") from None
-    run_slots: dict[tuple[str, str], bool] = {}
-    for record in records:
-        if record.get("parent_task_id") != parent_task_id:
-            continue
-        rec_parent_nonce = record.get("parent_run_nonce")
-        if rec_parent_nonce is not None and not _is_valid_run_identity(rec_parent_nonce):
-            raise ValueError(f"malformed parent_run_nonce on {record['task_id']}: cannot verify turn child count")
-        if parent_run_nonce is not None and rec_parent_nonce not in (None, parent_run_nonce):
-            continue
-        rec_run_nonce = record.get("run_nonce")
-        if not isinstance(rec_run_nonce, str) or not _is_valid_run_identity(rec_run_nonce):
-            raise ValueError(f"malformed run_nonce on {record['task_id']}: cannot verify turn child count")
-        status = record.get("status")
-        if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
-            raise ValueError(f"malformed status on {record['task_id']}: cannot verify turn child count")
-        _, contradiction = classify_never_started_refusal(record)
-        if contradiction is not None:
-            raise ValueError(f"{contradiction}: cannot verify turn child count")
-        # Legacy runs awaiting finalization still have unfinished work.
-        if status in ACTIVE_STATUSES or status == "needs_finalize":
-            key = (record["task_id"], rec_run_nonce)
-            slot_is_review = is_read_only_review(record)
-            run_slots[key] = run_slots[key] and slot_is_review if key in run_slots else slot_is_review
     review_count = sum(1 for is_review in run_slots.values() if is_review)
     return len(run_slots) - review_count, review_count
 

@@ -2414,7 +2414,12 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
     a failed or unproven salvage keeps it, and so does every hold _salvage_hold finds.
 
     With preview (a dry run) it only returns what it would decide, without salvage: nothing is written or removed.
+
+    This task's dispatch created the tree, and refuses a path that already exists (create_worktree), so a record
+    last written before the run started (store.run_cutoff) cannot name this tree and is not read for claims on it.
     """
+    from lu_machinery.dispatcher.store import run_cutoff
+
     registry_note: list[str] = []  # what archiving the repository's registry entry did, once the tree is removed
     seen_head: list[str] = []  # the tree's HEAD once read: a retained tree's entry then records it (_refresh_at_settlement)
 
@@ -2488,7 +2493,7 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
         if borrowed():
             return disposition("retained", "borrowed_by_live_task")
         refusal = worktree_claims.active_worktree_claim_refusal(
-            tree, tasks_dir=tasks_dir(), repo_root=repo, owner_task_id=record["task_id"])
+            tree, tasks_dir=tasks_dir(), repo_root=repo, owner_task_id=record["task_id"], not_before=run_cutoff(record))
         if refusal is not None:
             return disposition("retained", "removal_refused", refusal)
         try:
@@ -2526,6 +2531,7 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
         releasable=_not_borrowed,
         force=bool(untracked or changed or salvage), dirty_probe=changed_since_inventory, tasks_dir=tasks_dir(),
         task_record=record, preserve_files=untracked or None, after_removed=_on_removed, check_only=preview,
+        not_before=run_cutoff(record),
     )
     if removal.action == "skipped":
         if removal.reason == "borrowed_by_live_task":

@@ -13,6 +13,24 @@ for recorder commands to keep the worktree off Python's import path.
 - **Backward compatibility:** Old verdict comments and legacy `publications.jsonl` lines without `effort` remain fully valid and readable.
 - **Publication ledger (`batch_state/model-stats/publications.jsonl`):** `review-publication.v1` stores the optional `effort` field extracted from the verdict marker for reviews of record. Binding second reviews and voided chunks stay out of `publications.jsonl` (so they never enter first-pass statistics) and record a separate local readback receipt in `batch_state/model-stats/verdict-receipts.jsonl` (`review-verdict-receipt.v1`).
 
+## Recorded by the dispatcher
+
+When a review ordered with `--require-review-verdict` for a pull request ends `done`, the dispatcher runs
+`record_cf_verdict` for it at once (`lu_machinery/dispatcher/verdict_record.py`), with every check of the command run
+by hand. The task that owns the pull request at that moment, else whoever ordered the review, gets one line through
+Fleet Comms. The review's task record keeps the outcome as `verdict_record`; `told` is the ID of that message. While it
+is empty, the hourly cleanup sends the line again.
+
+| `state` | Meaning | What to do |
+| --- | --- | --- |
+| `recorded` | The verdict is on the pull request. `text` is the recorder's receipt. | After a rejection, label its findings (below). |
+| `refused` | The recorder refused. `text` holds its own words. Nothing was changed, unless `text` is a receipt whose `status` failed: then the verdict is on the pull request without its commit status. | Remove the cause, then record by hand. |
+| `left_to_author` | The reply is `BLOCKED` without a counted finding. The cause may be pending CI or a missing capability, which is no verdict. | Follow the review policy, "Recording the verdict". |
+| `pending` | GitHub's limit stopped the recorder, or the supervisor ended first. | Nothing: the hourly cleanup tries again. After a dead supervisor, `dispatch wait` on the review already does. |
+
+Recording by hand stays safe at any time. The recorder finds the verdict that is already there and answers
+`"comment": "existing"`. It is still needed to carry an approval to a new head.
+
 ## Record outcomes for a blocking verdict
 
 After you record `CHANGES_REQUESTED` or `BLOCKED`, label each blocking finding before the

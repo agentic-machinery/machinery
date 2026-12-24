@@ -44,6 +44,7 @@ from lu_machinery.orchestration.task_record_store import (
     task_archive_lock,
     task_record_path,
     task_state_lock,
+    written_before,
 )
 
 # Deepest JSON this module reads (json_depth): dispatcher task records.
@@ -122,11 +123,13 @@ def check_review_attempt(binding: ReviewAttempt, *, claim=False, owner: str | No
 
     ``owner`` is the task claiming the pair from its own supervisor: its own record does not spend it.
     """
-    for record in list_tasks(include_archive=True, strict=True):
+    def spends(record: dict) -> bool:
         bound = record.get("review_attempt")
-        if (isinstance(bound, dict) and record.get("task_id") != owner
-                and all(bound.get(key) == binding[key] for key in ("review_id", "attempt_id"))):
-            raise ValueError("review attempt already spent")
+        return (isinstance(bound, dict) and record.get("task_id") != owner
+                and all(bound.get(key) == binding[key] for key in ("review_id", "attempt_id")))
+
+    if list_tasks(include_archive=True, strict=True, match_record=spends):
+        raise ValueError("review attempt already spent")
     root = receipts_root() / binding["review_id"]
     # Legacy prepare_review_attempt checks all five, including dangling symlinks,
     # before creating anything; failed/partial preparation still spends the pair.
@@ -1432,6 +1435,23 @@ def parse_utc_timestamp(value: object) -> datetime | None:
         return None
 
 
+# Covers a clock set back during a run, a peer's clock, and the setup between creating the tree and started_at.
+_RUN_CUTOFF_MARGIN_S = 3600.0  # not-a-parameter: part of the proof that run_cutoff gives, not a setting to tune
+
+
+def run_cutoff(run: dict) -> float | None:
+    """Epoch seconds that every record naming ``run``, its tree or its processes was written after.
+
+    Its children, its tree's borrowers and its handoff note all begin after its ``started_at``, or in the moments
+    of setup before it, so a scan for them skips older files (``task_record_store.written_before``). None, which
+    skips nothing, when that time is missing, malformed or in the future.
+    """
+    started = parse_utc_timestamp(run.get("started_at"))
+    if started is None or started > datetime.now(UTC):
+        return None
+    return started.timestamp() - _RUN_CUTOFF_MARGIN_S
+
+
 def _parse_driver_state_utc(value: object) -> datetime | None:
     if not isinstance(value, str) or not _DRIVER_STATE_UTC.fullmatch(value):
         return None
@@ -1455,38 +1475,45 @@ def _driver_state_cli() -> str | None:
     return shutil.which(name)
 
 
-def strict_task_inventory(*, include_archive: bool = True) -> list[dict]:
-    """Return every verified task record under hot (and archive) while holding ``task_archive_lock``."""
-    from lu_machinery.orchestration.dispatch_admission import strict_task_inventory_in
+def strict_task_inventory(
+    *, include_archive: bool = True, match_record: Callable[[dict], bool] = lambda _record: True,
+) -> list[dict]:
+    """Verify every task record under hot (and archive) while holding ``task_archive_lock``; return the matching ones."""
+    from lu_machinery.orchestration.dispatch_admission import iter_strict_task_inventory
 
-    return strict_task_inventory_in(tasks_dir(), include_archive=include_archive)
+    return [record for record in iter_strict_task_inventory(tasks_dir(), include_archive=include_archive)
+            if match_record(record)]
 
 
 def _handoff_ref_reuse_refusal(record: dict, stream: str, refs: set[str]) -> str | None:
-    """Return a refusal when another turn on ``stream`` already referenced any ref in ``refs`` or history is unreadable."""
+    """Return a refusal when another turn on ``stream`` already referenced any ref in ``refs`` or history is unreadable.
+
+    The caller has proven that the note was created after this turn started, so no older file can reference it.
+    """
+    from lu_machinery.orchestration.dispatch_admission import iter_strict_task_inventory
+
     own_task = record.get("task_id")
     own_nonce = record.get("run_nonce")
     try:
-        others = strict_task_inventory(include_archive=True)
+        for other in iter_strict_task_inventory(tasks_dir(), not_before=run_cutoff(record)):
+            if other.get("task_id") == own_task and other.get("run_nonce") == own_nonce:
+                continue
+            receipt = other.get(HANDOFF_RECEIPT_KEY)
+            if receipt is None:
+                continue
+            if not isinstance(receipt, dict):
+                return f"orchestrator_handoff_note_unverified: malformed handoff receipt on {other['task_id']}"
+            if receipt.get("stream") != stream:
+                continue
+            other_ref = receipt.get("handoff_ref")
+            if not isinstance(other_ref, str):
+                return f"orchestrator_handoff_note_unverified: malformed handoff_ref on {other['task_id']}"
+            if other_ref in refs:
+                return "orchestrator_handoff_note_reused: handoff_note is already referenced by another turn on this stream"
     except ValueError as exc:
         return f"orchestrator_handoff_note_unverified: {exc}"
     except OSError:
         return "orchestrator_handoff_note_unverified: cannot inspect task records for handoff_note reuse"
-    for other in others:
-        if other.get("task_id") == own_task and other.get("run_nonce") == own_nonce:
-            continue
-        receipt = other.get(HANDOFF_RECEIPT_KEY)
-        if receipt is None:
-            continue
-        if not isinstance(receipt, dict):
-            return f"orchestrator_handoff_note_unverified: malformed handoff receipt on {other['task_id']}"
-        if receipt.get("stream") != stream:
-            continue
-        other_ref = receipt.get("handoff_ref")
-        if not isinstance(other_ref, str):
-            return f"orchestrator_handoff_note_unverified: malformed handoff_ref on {other['task_id']}"
-        if other_ref in refs:
-            return "orchestrator_handoff_note_reused: handoff_note is already referenced by another turn on this stream"
     return None
 
 
@@ -2024,8 +2051,12 @@ def list_tasks(
     statuses: frozenset[str] | None = None,
     match_metadata: Callable[[str, str, str, str, str, str], bool] | None = None,
     match_record: Callable[[dict], bool] | None = None,
+    not_before: float | None = None,
 ) -> list[dict]:
-    """Apply match_record after parsing, never as a shortcut around strict validation."""
+    """Apply match_record after parsing, never as a shortcut around strict validation.
+
+    With ``not_before``, a full scan does not open a file last written before it (``written_before``).
+    """
     def matches(record: dict) -> bool:
         return (status is None or record.get("status") == status) and (match_record is None or match_record(record))
 
@@ -2071,7 +2102,7 @@ def list_tasks(
                 pass  # the scan reports it
         for listed in iter_task_records(root, include_archive=include_archive,
                                         on_error=refuse_unlisted if strict else None, report_non_regular=strict):
-            if listed in relocated:
+            if listed in relocated or written_before(listed, not_before):
                 continue
             try:
                 path, raw = read_task_record_bytes(listed, tasks_dir=root)

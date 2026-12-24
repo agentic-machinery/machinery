@@ -2425,7 +2425,7 @@ def seat_work_reader(plane_root: Path | None, log: Callable[[str], None]) -> Cal
             from lu_machinery.dispatcher import store
             from lu_machinery.fleet_comms.seat_wait import _is_seat_worker, _worker_state_path, _WorkerWatcher
 
-            tasks = [task for task in store.strict_task_inventory(include_archive=False) if _is_seat_worker(task)]
+            tasks = store.strict_task_inventory(include_archive=False, match_record=_is_seat_worker)
             live = sum(task.get("status") in store.ACTIVE for task in tasks)
             # Read the record after the tasks: a report made in between is then never counted as waiting.
             state_path = _worker_state_path(plane_root, CTO_INBOX_RECIPIENT, store.tasks_dir())

@@ -64,6 +64,7 @@ from lu_machinery.orchestration.task_record_store import (
     read_task_record_bytes,
     task_archive_lock,
     task_record_path,
+    written_before,
 )
 from lu_machinery.path_safety import assert_delete_target
 
@@ -403,6 +404,7 @@ def active_worktree_claim_refusal(
     owner_state_file: Path | None = None,
     settled_claim: Callable[[dict[str, Any]], bool] | None = None,
     review_inputs_only: bool = False,
+    not_before: float | None = None,
 ) -> str | None:
     """Return a skip reason when an unfinished task record still claims ``worktree``.
 
@@ -427,7 +429,9 @@ def active_worktree_claim_refusal(
     candidate that parses as JSON but is not an object is no task record
     and claims nothing. Every
     failure is a skip reason, never an exception. Returns ``None`` when
-    removal may proceed.
+    removal may proceed. ``not_before`` is a time before which the checkout
+    provably did not exist: a file last written earlier
+    (``task_record_store.written_before``) cannot claim it and is not read.
     """
 
     def refused(state_file: Path, problem: str) -> str:
@@ -456,7 +460,7 @@ def active_worktree_claim_refusal(
             owner_identity = (owner_path, nonce)
     try:
         with task_archive_lock(tasks_dir):
-            state_files = sorted(tasks_dir.glob("*.json"))
+            state_files = sorted(path for path in tasks_dir.glob("*.json") if not written_before(path, not_before))
             for state_file in state_files:
                 if is_superseded_record(state_file):
                     continue
@@ -781,6 +785,7 @@ def git_worktree_remove(
     stage_removal: RemovalStager | None = None,
     preserve_files: list[str] | None = None,
     check_only: bool = False,
+    not_before: float | None = None,
 ) -> str | None:
     """Run the repository's only raw ``git worktree remove``; return an error or ``None``.
 
@@ -838,6 +843,7 @@ def git_worktree_remove(
             repo_root=repo_root,
             extra_files=preserve_files,
             check_only=check_only,
+            not_before=not_before,
         )
     except (ControlPlaneError, OSError, ValueError) as exc:
         return f"artifact preservation failed: {exc}; refusing worktree removal"
@@ -900,6 +906,7 @@ def remove_unclaimed_worktree(
     preserve_files: list[str] | None = None,
     after_removed: Callable[[], None] | None = None,
     check_only: bool = False,
+    not_before: float | None = None,
 ) -> WorktreeRemoval:
     """Remove ``worktree`` unless a live task claims it. Every remover comes here (#8610).
 
@@ -935,6 +942,8 @@ def remove_unclaimed_worktree(
     it cannot bypass execution controls, locks or the claim scan.
     ``check_only`` (a dry run) takes no lock and stops before the first write: ``removed`` then means that no
     check refuses the removal.
+    ``not_before``, from a caller that proves the checkout did not exist earlier, bounds both record scans
+    (:func:`active_worktree_claim_refusal`, ``ignored_task_output.matching_worktree_records``).
     """
     branch: str | None = None
     dirty: bool | None = None
@@ -1005,6 +1014,7 @@ def remove_unclaimed_worktree(
                 owner_task_id=owner_task_id,
                 owner_state_file=task_record_path(tasks_dir, owner_task_id) if owner_task_id is not None else None,
                 settled_claim=settled_claim,
+                not_before=not_before,
             )
             if claim_refusal is not None:
                 return outcome("skipped", claim_refusal)
@@ -1026,6 +1036,7 @@ def remove_unclaimed_worktree(
                 preserve_files=preserve_files,
                 **runner_options,
                 check_only=check_only,
+                not_before=not_before,
             )
         except Exception as exc:
             return outcome("error", "worktree removal raised", error=f"{type(exc).__name__}: {exc}")
