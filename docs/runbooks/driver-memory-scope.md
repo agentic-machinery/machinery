@@ -468,8 +468,8 @@ Both messages name the limit and say to run one test process at a time, by name.
   worker (`BASH_ENV`). It also raises the command's `oom_score_adj` by 300 above the provider's, so the
   kernel takes a command first even when the provider is the largest process. It changes only the outermost
   shell, not the scripts below it. A command that sets its own `EXIT` trap loses the message, not the limit.
-- Read-only workers and coordinator turns that are not write workers keep the 8 GiB cap alone. Their task
-  record names it at settlement.
+- Coordinator turns run in write mode and get the same limits and messages. Read-only workers have the 8 GiB
+  cap alone; their task record names it at settlement.
 - A pytest started with `-I` or its own `PYTHONPATH` has only the worker's cap.
 
 The numbers come from measurements, without file cache:
