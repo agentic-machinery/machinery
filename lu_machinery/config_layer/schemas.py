@@ -1847,14 +1847,15 @@ def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
 def _validate_health_round(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     hours = ("min_hours_last_day", "min_hours_before")
-    keys = frozenset({"schema_version", "card", "timeout_s", "max_lines", "default_owner", "readings", *hours})
+    keys = frozenset({"schema_version", "card", "timeout_s", "max_lines", "catalog_notice_days", "default_owner", "readings", *hours})
     _check_keys(root, file_path, "", required=keys, allowed=keys)
     if root["schema_version"] != "health-round.v1":
         _fail(file_path, "schema_version", "expected health-round.v1")
     if not re.fullmatch(r"[\w.-]+/[\w.-]+#[1-9][0-9]*", _require_str(root["card"], file_path, "card")):
         _fail(file_path, "card", "expected owner/repository#number")
     _require_number(root["timeout_s"], file_path, "timeout_s", exclusive_min=0)
-    _require_int(root["max_lines"], file_path, "max_lines", min_val=1)
+    for count_key in ("max_lines", "catalog_notice_days"):
+        _require_int(root[count_key], file_path, count_key, min_val=1)
     _require_str(root["default_owner"], file_path, "default_owner")
     for hour_key in hours:
         _require_int(root[hour_key], file_path, hour_key, min_val=1)

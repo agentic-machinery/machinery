@@ -123,6 +123,23 @@ def test_an_unreadable_source_is_named(fetch: Any, card: Any, source: str) -> No
     assert text.startswith(f"Decisions due: UNKNOWN, {source} could not be read (") and "private" not in text
 
 
+@pytest.mark.parametrize("fetch", [_fetch([], {}), _raising(TimeoutError("private"))])
+def test_the_catalog_review_is_announced_a_week_before_it_blocks_releases(
+    monkeypatch: pytest.MonkeyPatch, fetch: Any
+) -> None:
+    """Defect class: the catalog's review expires unannounced, or a Monitor that is down hides the notice."""
+
+    def text(reviewed_on: str) -> str:
+        catalog = {"reviewed_on": reviewed_on, "refresh_after_days": 30}
+        monkeypatch.setattr(health_round, "load_model_catalog", lambda: catalog)
+        return health_round.section(now=NOW, fetch=fetch, card_body=lambda *_: CARD, query=FLAT)
+
+    assert "model catalog" not in text("2026-11-07")  # eight days left
+    due = "- model catalog: review it again by 2026-12-06; after that no release can be installed. Owner claude-cto."
+    assert due in text("2026-11-06").splitlines() and "Decisions due: none" not in text("2026-11-06")
+    assert "review it again by 2026-11-28;" in text("2026-10-29")  # already expired
+
+
 def test_all_decided_is_said_in_words() -> None:
     """Defect class: an empty section cannot be told from a section that did not run."""
     assert health_round.section(now=NOW, fetch=_fetch([], {}), card_body=lambda *_: CARD, query=FLAT).startswith(

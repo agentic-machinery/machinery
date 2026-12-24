@@ -1030,16 +1030,13 @@ models:
       - https://aistudio.google.com/docs/pricing
       - https://aistudio.google.com/docs/thinking
   gemini-4-argon:
-    routing_wire_ids:
-      agy: gemini-4-argon-medium
     family: google
     tier: frontier_practical
-    lifecycle: active
-    # Same selector shape as gemini-4-carbon. The former catalog id
-    # gemini-4-argon-high still resolves here as an effort variant.
-    runtime_model_ids: [gemini-4-argon-high, gemini-4-argon-low]
-    roles: [implementation, agentic_coding, subagent_work, multimodal_analysis]
-    transports: [agy]
+    lifecycle: retired
+    replaced_by: gemini-4-hydrogen
+    runtime_model_ids: [gemini-4-argon-high, gemini-4-argon-medium, gemini-4-argon-low]
+    roles: [historical_record_resolution]
+    transports: []
     strengths: [one_million_token_context, terminal_bench_coding]
     weaknesses:
       - provider_shut_down_2026_12_15
@@ -1051,15 +1048,10 @@ models:
       - no_published_ukrainian_quality_result
       - agy_selector_thinking_level_mapping_unverified
     notes: >-
-      Do not select it: Google shut gemini-4-argon down on 2026-12-15 and answers
-      requests from existing projects with gemini-4-carbon at Carbon rates, and
-      `agy models` on 2026-12-24 (agy 1.6.3) lists no Argon selector. Its retirement
-      is decided and lands in a separate change (#2897). Hydrogen
-      Medium is the current work default. The 2026-11-10 decision placed Argon behind
-      the now-retired Carbon.
-      Review ladders, review seats, the Ukrainian review route and advisory roles
-      are unchanged until the held-out review test reports; Argon holds no review
-      role. History: catalog id gemini-4-argon-high until 2026-11-10; retired by
+      Retired 2026-12-24 (#2897): Google shut gemini-4-argon down on 2026-12-15 and
+      answers requests from existing projects with gemini-4-carbon at Carbon rates, and
+      `agy models` on 2026-12-24 (agy 1.6.3) lists no Argon selector. Existing receipts
+      retain this identity. History: catalog id gemini-4-argon-high until 2026-11-10; retired by
       operator decision 2026-10-23 (not subscribed; never route or select); a
       2026-11-09 dispatch failed agy_model_identity_unverified because the
       retired row carried no AGY wire id; the 2026-11-10 decision reinstates it.

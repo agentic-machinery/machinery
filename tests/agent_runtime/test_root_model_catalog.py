@@ -1233,27 +1233,26 @@ def test_deepseek_flash_catalog_class_is_opencode_execution_only():
 
 @pytest.mark.parametrize("tier", ["low", "medium", "high"])
 @pytest.mark.parametrize("risk", ["low", "medium", "high", "critical"])
-def test_argon_formal_code_review_is_refused_before_routing_or_launch(monkeypatch, tier, risk):
+def test_work_model_formal_code_review_is_refused_before_routing_or_launch(monkeypatch, tier, risk):
     """An active Gemini work model holds no review role, so it is refused any review of record.
 
-    Argon left retirement on 2026-11-10 as the second Gemini work option; the refusal now
-    comes from its catalog roles, not its lifecycle, and still precedes routing and launch.
+    The refusal comes from its catalog roles, not its lifecycle, and precedes routing and launch.
     """
     from lu_machinery.agent_runtime import target_admission
 
     def forbidden(*args, **kwargs):
-        pytest.fail("Argon formal review must refuse before routing or provider launch")
+        pytest.fail("A work model's formal review must refuse before routing or provider launch")
 
     monkeypatch.setattr("subprocess.run", forbidden)
     monkeypatch.setattr("subprocess.Popen", forbidden)
     with pytest.raises(
         target_admission.ReviewAdmissionRefused,
-        match=r"\(gemini-4-argon\) holds no review, critique or approval role",
+        match=r"\(gemini-4-hydrogen\) holds no review, critique or approval role",
     ):
         target_admission.resolve_and_admit(
             ("agy",),
             mode="read-only",
-            model=f"gemini-4-argon-{tier}",
+            model=f"gemini-4-hydrogen-{tier}",
             review_dispatch=True,
             review_profile="code",
             review_risk=risk,
@@ -1265,7 +1264,7 @@ def test_argon_formal_code_review_is_refused_before_routing_or_launch(monkeypatc
 
 @pytest.mark.parametrize(
     ("agent", "model"),
-    [("agy", "gemini-4-argon-low"), ("claude", "claude-fable-5-2"), ("agy", "gemini-4-hydrogen-low"),
+    [("claude", "claude-fable-5-2"), ("agy", "gemini-4-hydrogen-low"),
      ("agy", "gemini-4-hydrogen-medium"), ("agy", "gemini-4-hydrogen-xhigh")],
 )
 def test_work_only_model_is_refused_a_review_typed_dispatch_before_launch(agent, model):
@@ -1451,7 +1450,7 @@ def test_driver_brief_population_follows_catalog_capabilities():
 @pytest.mark.parametrize(
     ("model", "reason"),
     [
-        ("gemini-4-argon-xhigh", "not an AGY selector"),
+        ("gemini-4-argon-high", "is retired in the model catalog"),
         ("gemini-4-carbon-max", "is retired in the model catalog"),
         ("gemini-4-hydrogen-max", "not an AGY selector"),
         ("claude-opus-5-5-low", "not an AGY selector"),
