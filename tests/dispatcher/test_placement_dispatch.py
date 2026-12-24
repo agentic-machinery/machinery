@@ -2806,6 +2806,11 @@ printf '%s\\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Pla
                 with pytest.raises(placement.PlacementError, match="placement_request_invalid"):
                     placement.validate_request({**blobs, "spec": json.dumps({**spec_doc, **change}).encode()},
                                                task, run.nonce)
+
+        def provider_ended():  # the peer hands no input to such a run, also while it still saves the outputs (#3472 F1)
+            assert json.loads((out / ".task" / "task.json").read_text())["settling_at"]
+
+        export = placement.export_artifacts
         with monkeypatch.context() as unit:
             if host_context.CONTEXT_ENV in os.environ:
                 unit.setenv(host_context.CONTEXT_ENV, os.environ[host_context.CONTEXT_ENV])
@@ -2817,12 +2822,12 @@ printf '%s\\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Pla
             unit.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "")
             unit.setattr(worker.runtime_context, "build", world.build)
             unit.setattr(worker.os, "umask", lambda _: 0o077)
+            unit.setattr(placement, "export_artifacts", lambda *args: (provider_ended(), export(*args))[1])
             code = worker.run_placed_provider(task_id=task, run_nonce=run.nonce, launch_number=n,
                                               worktree=checkout, run_dir=out, peer_state=peer, blobs=blobs)
         if code != 0:
             pytest.fail((out / "stderr").read_text())
-        # The peer hands no input to a run whose provider has ended (#3472 F1).
-        assert json.loads((out / ".task" / "task.json").read_text())["settling_at"]
+        provider_ended()
         if turn:
             assert not (out / placement.COMMITS_BLOB).exists()
             with monkeypatch.context() as caller:
