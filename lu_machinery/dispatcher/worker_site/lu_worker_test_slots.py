@@ -81,10 +81,10 @@ pytest_pyfunc_call = pytest_fixture_setup = free_what_grew
 def pytest_runtest_makereport(call: Any) -> Generator[None, Any, Any]:
     """Name the limit in the report of a test that ran into it."""
     report = yield
-    if call.excinfo is not None and call.excinfo.errisinstance(MemoryError):
-        limit = resource.getrlimit(resource.RLIMIT_DATA)[0] // 1024**2
+    limit = resource.getrlimit(resource.RLIMIT_DATA)[0]
+    if limit != resource.RLIM_INFINITY and call.excinfo is not None and call.excinfo.errisinstance(MemoryError):
         report.sections.append(("memory limit", (
-            f"This test process reached its memory limit of {limit} MiB. Do not raise the limit: find what grows in "
+            f"This test process reached its memory limit of {limit // 1024**2} MiB. Do not raise the limit: find what grows in "
             "this test. Run one test process at a time and name this test.")))
     return report
 
