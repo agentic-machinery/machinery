@@ -37,6 +37,12 @@ Git operation in the primary releases its lock (waiting at most
 that leaves a clean tree is not attributed. Each run is bounded by :data:`GIT_TIMEOUT_S` and :data:`MAX_ENTRIES`; only new
 untracked entries are fingerprinted, at most :data:`MAX_FINGERPRINTS` of them,
 and only files up to :data:`MAX_HASH_BYTES` are hashed.
+
+Late looks: on a busy host a status can exceed its deadline, or the provider can end the hook. The
+snapshot file then stays, and the next look at the same checkout names every path that is dirty now
+and was not in it (:func:`unfinished_snapshots`). Such a path is named but gets no record, because
+the wider window does not prove which call wrote it and a record permits the cleanup command to
+delete the file.
 """
 
 from __future__ import annotations
@@ -51,6 +57,7 @@ import stat
 import subprocess
 import time
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -69,6 +76,8 @@ MAX_HASH_BYTES = 8 * 1024 * 1024
 MAX_COMMAND_CHARS = 4000
 SNAPSHOT_TTL_S = 6 * 3600
 MAX_GC_PER_CALL = 500
+# An older snapshot has lost its comparison.
+ORPHAN_AFTER_S = 15 * 60  # not-a-parameter: must exceed the provider's 10 minute limit for a foreground call
 # Bounded wait for a concurrent Git operation in the primary before the confirmation pass.
 SETTLE_TIMEOUT_S = 1.0
 SETTLE_POLL_S = 0.02
@@ -81,6 +90,10 @@ _DISPATCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 class AuditError(RuntimeError):
     """A snapshot or record could not be taken; the call is unauditable."""
+
+
+class LateLook(AuditError):
+    """Git gave no answer now. The checkout may be dirty, and a later look must say so."""
 
 
 # ---------------------------------------------------------------------------
@@ -165,9 +178,9 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
             timeout=GIT_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired as exc:
-        raise AuditError(f"git {args[0]} exceeded {GIT_TIMEOUT_S:g}s in {root}") from exc
+        raise LateLook(f"git {args[0]} exceeded {GIT_TIMEOUT_S:g}s in {root}") from exc
     except OSError as exc:
-        raise AuditError(f"git unavailable: {exc}") from exc
+        raise LateLook(f"git unavailable: {exc}") from exc
 
 
 def status_entries(root: Path, pathspec: str | None = None) -> dict[str, str]:
@@ -186,6 +199,20 @@ def status_entries(root: Path, pathspec: str | None = None) -> dict[str, str]:
         if len(entries) > MAX_ENTRIES:
             raise AuditError(f"primary checkout {root} has more than {MAX_ENTRIES} dirty entries")
     return entries
+
+
+def look(roots: Iterable[Path]) -> dict[Path, dict[str, str] | AuditError]:
+    """One status of each root, side by side, so all of them together take one deadline and not the sum."""
+
+    def one(root: Path) -> dict[str, str] | AuditError:
+        try:
+            return status_entries(root)
+        except AuditError as exc:
+            return exc
+
+    roots = list(roots)
+    with ThreadPoolExecutor(max(1, len(roots))) as pool:
+        return dict(zip(roots, pool.map(one, roots), strict=True))
 
 
 def settle_git_operation(root: Path, timeout: float = SETTLE_TIMEOUT_S) -> None:
@@ -398,27 +425,37 @@ def take_snapshot(
     state: Path, session_id: str, tool_use_id: str, candidates: Iterable[str | Path | None],
     *, context: host_context.HostContext | None = None,
 ) -> dict:
-    """Record the dirty entries of every protected primary root before a shell call."""
+    """Record the dirty entries of every protected primary root before a shell call.
+
+    ``late`` lists the roots without an answer in time. It is written first with every candidate,
+    so a process that is ended during a look still leaves its question behind.
+    """
     roots: dict[str, dict[str, str]] = {}
     errors: dict[str, str] = {}
-    if context is not None:
-        candidates = list(candidates)
-        configured_primary_roots(os.environ, context=context, candidates=candidates, errors=errors)
-        candidates = [root for root in candidates if str(root) not in errors]
-    for root in protected_primary_roots(candidates):
-        try:
-            roots[str(root)] = status_entries(root)
-        except AuditError as exc:
-            errors[str(root)] = str(exc)
+    candidates = [candidate for candidate in candidates if candidate]
     snapshot = {
         "schema": SCHEMA,
         "session_id": session_id,
         "tool_use_id": tool_use_id,
         "created_at": utc_now(),
         "roots": roots,
+        "late": [str(candidate) for candidate in candidates],
         "errors": errors,
     }
-    write_json_atomic(snapshot_path(state, session_id, tool_use_id), snapshot)
+    path = snapshot_path(state, session_id, tool_use_id)
+    write_json_atomic(path, snapshot)
+    if context is not None:
+        configured_primary_roots(os.environ, context=context, candidates=candidates, errors=errors)
+        candidates = [root for root in candidates if str(root) not in errors]
+    late = snapshot["late"] = []
+    for root, answer in look(protected_primary_roots(candidates)).items():
+        if isinstance(answer, LateLook):
+            late.append(str(root))
+        elif isinstance(answer, AuditError):
+            errors[str(root)] = str(answer)
+        else:
+            roots[str(root)] = answer
+    write_json_atomic(path, snapshot)
     return snapshot
 
 
@@ -458,6 +495,36 @@ def _load_snapshot(path: Path, session_id: str, tool_use_id: str) -> dict | None
     return data
 
 
+def unfinished_snapshots(state: Path, session_id: str, current: Path) -> list[tuple[Path, dict]]:
+    """Snapshots whose comparison is still owed, oldest first.
+
+    Either this session's call ended (``command`` is set then) and its look was late or cut off, or
+    the snapshot is older than any running call: its hook never started, its session ended, or the
+    call was refused.
+    """
+    found = []
+    cutoff = time.time() - ORPHAN_AFTER_S
+    for path in (state / "snapshots").glob("*.json"):
+        with contextlib.suppress(OSError):
+            data = load_record(path) if path != current else None
+            if data is None or not isinstance(data.get("roots"), dict):
+                continue
+            if path.stat().st_mtime < cutoff or (data.get("session_id") == session_id and "command" in data):
+                found.append((path, data))
+    return sorted(found, key=lambda item: str(item[1].get("created_at")))
+
+
+def _keep_unfinished(path: Path, snapshot: dict, answered: Iterable[str]) -> None:
+    """Drop the answered roots from a snapshot, and the file once nothing is owed."""
+    done = set(answered)
+    roots = {root: entries for root, entries in snapshot["roots"].items() if root not in done}
+    late = [root for root in snapshot.get("late") or [] if root not in done]
+    if roots or late:
+        write_json_atomic(path, {**snapshot, "roots": roots, "late": late})
+    else:
+        path.unlink(missing_ok=True)
+
+
 def finish_call(
     state: Path,
     *,
@@ -473,57 +540,64 @@ def finish_call(
 ) -> dict:
     """Compare against the pre-call snapshot and write one record per dirtied root.
 
-    Returns ``{"records": [...], "unaudited": {root: reason}}``. A record is
-    written only for a root that gained at least one dirty path. Native hooks
+    Returns ``{"records": [...], "late": [...], "unaudited": {root: reason}}``. A
+    record is written only for a root that gained at least one dirty path.
+    ``late`` names dirty paths of calls whose own look before or after was late;
+    a root whose look is late now stays owed for the next call. Native hooks
     pass their validated inventory and resolved candidates. Direct callers
     without a binding retain the environment-based classification.
     """
     env = os.environ if environ is None else environ
     path = snapshot_path(state, session_id, tool_use_id)
     snapshot = _load_snapshot(path, session_id, tool_use_id)
-    result: dict[str, object] = {"records": [], "unaudited": {}}
-    unaudited: dict[str, str] = result["unaudited"]  # type: ignore[assignment]
-    records: list[dict] = result["records"]  # type: ignore[assignment]
+    unaudited: dict[str, str] = {}
+    records: list[dict] = []
+    named: list[dict] = []
+    result: dict = {"records": records, "late": named, "unaudited": unaudited}
 
     if snapshot is None:
-        candidates = list(candidates)
+        snapshot = {
+            "schema": SCHEMA, "session_id": session_id, "tool_use_id": tool_use_id, "created_at": utc_now(),
+            "roots": {}, "late": [str(candidate) for candidate in candidates if candidate], "errors": {},
+        }
+    # Say that the call ended before the slow part: if this process is ended too, the next call compares.
+    snapshot["command"] = command[:MAX_COMMAND_CHARS]
+    write_json_atomic(path, snapshot)
+    # Listed before the look, so every call in the list ended before what the look sees.
+    owed = [(path, snapshot), *unfinished_snapshots(state, session_id, path)]
     # The shell can change cwd. Revalidate the snapshot's registered roots,
     # never intersect them with the post-call directory selection.
     configured = configured_primary_roots(
-        env, context=context, candidates=candidates if snapshot is None else snapshot["roots"], errors=unaudited,
+        env, context=context, candidates=[*snapshot["roots"], *(snapshot.get("late") or [])], errors=unaudited,
     )
-
-    if snapshot is None:
-        for root in protected_primary_roots(c for c in candidates if str(c) not in unaudited):
-            try:
-                dirty = status_entries(root)
-            except AuditError as exc:
-                unaudited[str(root)] = str(exc)
-                continue
-            if dirty:
-                unaudited[str(root)] = (
-                    f"pre-call snapshot missing; {len(dirty)} dirty entries cannot be attributed to this call"
-                )
-        return result
 
     for root_text, reason in (snapshot.get("errors") or {}).items():
         unaudited[str(root_text)] = f"pre-call snapshot failed: {reason}"
+
+    # A cut-off snapshot lists every candidate, also those on a branch that is not protected.
+    unknown = protected_primary_roots(root for root in snapshot.get("late") or [] if root not in unaudited)
+    snapshot["late"] = [str(root) for root in unknown]
 
     truncated = len(command) > MAX_COMMAND_CHARS
     task_id, agent = dispatch_writer(env)
     # The X-Agent trailer the dispatcher asks its workers to write is <agent>/<task id>.
     x_agent = f"{agent}/{task_id}" if task_id and agent else env.get("LU_X_AGENT_TRAILER", "")
-    for root_text, before in snapshot["roots"].items():
-        root = Path(root_text)
-        if root_text in unaudited:
+    answers = look([*(Path(text) for text in snapshot["roots"] if text not in unaudited), *unknown])
+    late_now = {str(root) for root, answer in answers.items() if isinstance(answer, LateLook)}
+    for root, answer in answers.items():
+        root_text = str(root)
+        if isinstance(answer, AuditError):
+            unaudited[root_text] = str(answer)
+            if root_text in late_now:
+                unaudited[root_text] += "; the next call in this session names what this one left"
             continue
-        try:
-            after = status_entries(root)
-        except AuditError as exc:
-            unaudited[root_text] = str(exc)
-            continue
-        new_paths = sorted(set(after) - set(before))
-        if not new_paths:
+        after = answer
+        before = snapshot["roots"].get(root_text)
+        earlier = [
+            (call, call["roots"].get(root_text)) for _, call in reversed(owed)
+            if root_text in call["roots"] or root_text in (call.get("late") or [])
+        ]
+        if not any(set(after) - set(entries or ()) for _, entries in earlier):
             continue
         # Another process moving the primary's HEAD (a fast-forward of main) shows
         # its files as dirty until it finishes; a clean tree after it is not dirt.
@@ -533,8 +607,25 @@ def finish_call(
         with contextlib.suppress(AuditError):
             settle_git_operation(root)
             after = status_entries(root)
-        new_paths = sorted(set(after) - set(before))
-        if not new_paths:
+        new_paths = sorted(set(after) - set(before)) if before is not None else []
+        told = set(new_paths)
+        # A call with a look before it says more than one without, so it names a path first.
+        for call, entries in sorted(earlier, key=lambda item: item[1] is None):
+            paths = sorted(set(after) - set(entries or ()) - told)
+            if not paths:
+                continue
+            told.update(paths)
+            named.append({
+                "primary_root": root_text, "entries": [{"path": p, "xy": after[p]} for p in paths],
+                "session_id": call["session_id"], "command": call.get("command"),
+                "since": None if entries is None else call["created_at"],
+            })
+            append_jsonl(state / "audit.jsonl", {
+                "event": "primary_dirt_named_late", "session_id": session_id, "tool_use_id": tool_use_id,
+                "late_session_id": call["session_id"], "late_tool_use_id": call["tool_use_id"],
+                "primary_root": root_text, "paths": paths[:50], "path_count": len(paths), "at": utc_now(),
+            })
+        if not new_paths or before is None:
             continue
         changed = sorted(p for p in set(after) & set(before) if after[p] != before[p])
         entries = []
@@ -588,7 +679,11 @@ def finish_call(
             },
         )
         records.append(record)
-    path.unlink(missing_ok=True)
+    _keep_unfinished(path, snapshot, {*snapshot["roots"], *snapshot["late"]} - late_now)
+    looked = {str(root) for root, answer in answers.items() if isinstance(answer, dict)}
+    for other, call in owed[1:]:
+        if looked & {*call["roots"], *(call.get("late") or [])}:
+            _keep_unfinished(other, call, looked)
     return result
 
 

@@ -10,6 +10,8 @@ Contract, fail closed:
 - A crash, an overdue guard, an unknown or missing guard and a second hook answer
   refuse too. The deadline ends the process, so a guard cannot catch it. A guard
   stuck inside one C call is ended by the provider's own hook timeout.
+- ``AUDIT`` alone is not refused for being overdue. It prevents nothing: it only looks at
+  the checkout before the call, after every guard has answered, and names dirt after it.
 - A guard's changes to the environment, import path, arguments and working directory
   are undone before the next guard runs.
 
@@ -33,6 +35,7 @@ from typing import NoReturn
 
 GUARD_PACKAGE = "agents_extensions.shared.hooks"
 VENV_GUARD = "enforce-venv.sh"
+AUDIT = "audit-primary-checkout-dirt"
 # Every guard for one Claude Bash PreToolUse event, in order, with its deadline in seconds.
 CLAUDE_BASH_GUARDS: tuple[tuple[str, int], ...] = (
     (VENV_GUARD, 10),
@@ -43,7 +46,7 @@ CLAUDE_BASH_GUARDS: tuple[tuple[str, int], ...] = (
     ("guard-secret-print", 10),
     ("guard-primary-checkout-write", 10),
     ("guard-public-github-text", 10),
-    ("audit-primary-checkout-dirt", 10),
+    (AUDIT, 10),
 )
 # Worker settings carry no PostToolUse hook, so the audit's pre-call snapshot would never be compared.
 GUARD_SETS: dict[str, tuple[tuple[str, int], ...]] = {
@@ -149,10 +152,17 @@ def run_guard(name: str, raw: bytes, seconds: float | None, *, overdue_status: i
 
 def run_guards(guards: Sequence[tuple[str, float]], raw: bytes) -> int:
     """Run every guard in order; write the refusal or the single hook answer."""
-    answer, notes = "", ""
+    answer, notes, written = "", "", False
     for name, seconds in guards:
+        if name == AUDIT:
+            # Overdue, it ends the process at once, so what the guards said must be out first.
+            sys.stderr.write(notes)
+            sys.stdout.write(answer)
+            sys.stderr.flush()
+            sys.stdout.flush()
+            notes, written = "", True
         try:
-            code, stdout, stderr = run_guard(name, raw, seconds)
+            code, stdout, stderr = run_guard(name, raw, seconds, overdue_status=0 if name == AUDIT else 2)
         except GuardFailure as exc:
             code, stdout, stderr = 2, "", str(exc)
         if not code and stdout and answer:
@@ -162,7 +172,7 @@ def run_guards(guards: Sequence[tuple[str, float]], raw: bytes) -> int:
             return 2
         answer, notes = answer or stdout, notes + stderr
     sys.stderr.write(notes)
-    sys.stdout.write(answer)
+    sys.stdout.write("" if written else answer)
     return 0
 
 

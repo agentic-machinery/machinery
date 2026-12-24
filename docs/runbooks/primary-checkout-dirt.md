@@ -62,18 +62,42 @@ What it does not do:
   can explain a numeric file but cannot establish who wrote an existing one.
 - It blocks nothing. The call has already run, and a failing snapshot never
   stalls a session. An internal error after the call exits 1, which the
-  harness shows as a hook error. When the pre-call snapshot is missing, a
-  dirty primary is reported as "not audited" rather than attributed.
+  harness shows as a hook error.
 - Paths that were already dirty before the call are never attributed to it.
 - Git-ignored paths never appear, because `git status` omits them.
 - The probe sets `GIT_OPTIONAL_LOCKS=0`, so it never rewrites the primary
   index.
 
-Wiring:
+## A late look on a busy server
+
+A look is late when `git status` exceeds its 3 s deadline or the hook is ended
+first. A late look refuses no call: the write guard has already answered, and
+the audit can only name a write that has happened. It is not lost either:
+
+- **Late before the call:** the comparison after the call names every dirty path
+  and says that it may have been dirty before.
+- **Late after the call:** the snapshot stays in the state directory. The next
+  call in the same session that looks at that checkout names the paths that
+  became dirty since, with the command of the late call.
+- **No comparison at all** (the hook was ended before it started, the session
+  ended or the call was refused): after 15 minutes, the next call of any session
+  that looks at that checkout does the same.
+
+The report is headed `PRIMARY CHECKOUT DIRTY after a late look`. It writes no
+attribution record, only a `primary_dirt_named_late` line in `audit.jsonl`,
+because the longer window does not prove which call wrote the file. The cleanup
+command therefore refuses such a path. Check who wrote it before you remove it.
+
+A snapshot older than 6 hours is deleted, and with it a comparison that nobody
+made. If the hook is ended before it has read the host binding both before and
+after the same call, nothing is on disk and a write by that call is not named.
+
+## Wiring
 
 - Claude: the `Bash` matcher in the deployed `.claude/settings.json`. Before the
   call, the snapshot is the last step of `claude-bash-guards` and runs only after
-  every guard allowed the call; if it crashes or exceeds 10 s, the call is refused.
+  every guard allowed the call. If it exceeds 10 s, the call runs; if it crashes, the
+  call is refused.
   PostToolUse and PostToolUseFailure run `claude-audit-hook`, which is fail-open
   (no `onFailure`).
 - Codex: `lu_machinery/agent_runtime/codex_hook_policy.py` takes the snapshot
@@ -86,13 +110,18 @@ Wiring:
 
 ## Cost
 
-Each shell call runs two status probes. On the full repository (about 33,000
+Each shell call runs two status probes for each checkout. The checkouts are
+probed side by side. On the full repository (about 33,000
 tracked files, clean tree), one probe measured 0.13–0.15 s and about 16 MB
 RSS. The whole hook, interpreter start-up included, measured a median of
 274 ms (max 329 ms) before the call and 198 ms (max 235 ms) after it, over 20
 calls at load average 10 on 16 CPUs. On Claude the pre-call phase shares one
 process with the PreToolUse guards. Each git probe has a 3 s deadline. A status listing more than 20,000
-entries makes the call unauditable rather than slow. Only new untracked files
+entries makes the call unauditable rather than slow. On 2026-12-24 at load 42 on
+16 CPUs, one probe took 0.17–0.30 s on 29,319 tracked files, and 0.6–1.8 s at the
+lowest CPU priority (`nice -n 19`): the wait is for a CPU, not for Git. The
+untracked cache and the file system monitor are not used, because both need
+changes to the primary's index or configuration and save at most about 0.1 s. Only new untracked files
 are fingerprinted: at most 200 per call, and files are hashed only up to
 8 MiB.
 
@@ -151,7 +180,7 @@ name the primary checkout. When both settings are unset, the audit uses
 `~/.local/state` as the default base directory.
 
 Directories are mode `0700` and files `0600`. The audit deletes snapshots
-without a post phase after 6 hours and keeps records as the audit trail.
+without a finished comparison after 6 hours and keeps records as the audit trail.
 
 ## Threat model
 
