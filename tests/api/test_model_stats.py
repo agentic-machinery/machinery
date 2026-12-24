@@ -7139,7 +7139,7 @@ function okPayload(withTokens = true) {
     allowance: [], post_merge_rework_proxy: [], idle_catalog_models: ["claude-haiku-5-5"],
     landed_by: {trailer: 2, delivery: 1, both: 7},
     coverage: {landing: {repositories: {read: 2}}},
-    token_use: withTokens ? {tokens: 40000000000, per_merged_pr: 1000000, tasks: 42, reported_tasks: 40, merged_prs: 10, totals: {fresh_input: 1000, cached_input: 2000, output: 3000}, by_work: {implementation: {tokens: 40000000000, per_merged_pr: 1000000}}, waste: {failed_or_empty: {tokens: 100, share: 0.01}, capped_and_replaced: {tokens: 0, share: 0}, supplemental_review: {tokens: 0, share: 0}}, top_tasks: [], cache_by_model: []} : null,
+    token_use: withTokens ? {tokens: 40000000000, per_merged_pr: 1000000, tasks: 42, reported_tasks: 40, merged_prs: 10, totals: {fresh_input: 1000, cached_input: 2000, output: 3000}, by_work: {implementation: {tokens: 40000000000, per_merged_pr: 1000000}, undecided: {tokens: 777, per_merged_pr: null}}, lost_by_cause: {not_pushed: {tokens: 100, share: 0.01}, other: {tokens: null, share: null}}, waste: {failed_or_empty: {tokens: 100, share: 0.01}, capped_and_replaced: {tokens: 0, share: 0}, supplemental_review: {tokens: 0, share: 0}}, top_tasks: [], cache_by_model: []} : null,
     charts: {
       quality_leaders: {
         code_writing: [{model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], prs: 12, first_round_approved: 0.8, first_round_ci: [0.5, 0.95], approved_eventually: 1.0, rounds_per_pr: 1.2, rework_rate: 0.05, rework_merges: 10, code_tasks: 12, code_landed: 10, code_landed_rate: 0.833, hours_per_merge: 0.5, low_sample: false}],
@@ -7174,6 +7174,9 @@ function okPayload(withTokens = true) {
   assert.match(getEl("quality-code-answer").innerHTML, /gpt-6\.2-sol leads code quality/);
   assert.match(getEl("tokens-answer").innerHTML, /40B tokens/);
   assert.notEqual(getEl("waste").innerHTML, "");
+  assert.match(getEl("tokens-body").innerHTML, /loss not decided<\/th><td[^>]*>777</);
+  assert.match(getEl("tokens-body").innerHTML, /Lost: never pushed<\/th>/);
+  assert.doesNotMatch(getEl("tokens-body").innerHTML, /Lost: other cause/);
 
   // 3. Switch period to 30d and fail: EVERY period element turns to Unknown (HTTP 503); no 7d data remains.
   getEl("window").value = "30d";

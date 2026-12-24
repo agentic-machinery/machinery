@@ -159,6 +159,9 @@ it raised (a timeout inside the collect included), answers 503 and the page show
   Tokens per landed task are computed from total tokens over `landed`. Fresh input includes cache writes; output
   includes reasoning tokens (Codex `output_tokens` already include them; the reasoning or thinking counts of Cursor,
   AGY and OpenCode are added).
+- **Token use** counts a failed run as waste only when its work was lost, by cause (`lost_by_cause`); a failed run that
+  cannot be decided is work type `undecided`. The groups are in
+  [Tokens spent on lost work](agent-telemetry.md#tokens-spent-on-lost-work).
 - **Review figures** use structured findings, recorded verdicts and supported historical Markdown verdicts.
   Task and status totals include all read-only work. A task with neither review metadata nor a readable verdict
   contributes to Evidence absent, exposed by reason in `review_evidence_absent`. Backfill refreshes existing rows
