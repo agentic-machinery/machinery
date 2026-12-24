@@ -21,7 +21,8 @@ closes that observation gap for every shell call. The payload's
 With a resolved product root, the hook refuses nothing: the call already ran when the post phase fires, and
 a failing snapshot must not stall a session, so both phases fail open. An
 internal error in the post phase exits 1, which the harness shows as a hook
-error.
+error. A look that is late on a busy host is not lost: the next call at the
+same checkout names the paths, without a cleanup command.
 Dispatch v2 does not refuse a dirty primary. This hook attributes dirt for
 targeted cleanup.
 Threat model and cost: ``scripts/guardrails/primary_dirt_audit.py``.
@@ -158,6 +159,30 @@ def _report(records: list[dict], session_id: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _report_late(named: list[dict], session_id: str) -> str:
+    lines: list[str] = []
+    for item in named:
+        entries = item["entries"]
+        lines.append(
+            f"PRIMARY CHECKOUT DIRTY after a late look (audit-primary-checkout-dirt, #11253): {len(entries)} "
+            f"path(s) are dirty in the protected checkout {item['primary_root']}."
+        )
+        whose = "" if item["session_id"] == session_id else f" (session {item['session_id']})"
+        lines.append(f"  call without a comparison of its own{whose}: {item['command'] or 'command not recorded'}")
+        if item["since"]:
+            lines.append(f"  They became dirty after {item['since']}, during that call or later.")
+        else:
+            lines.append("  pre-call snapshot missing or late: they may have been dirty before that call.")
+        lines.extend(f"    {entry['xy']} {entry['path']}" for entry in entries[:MAX_LISTED])
+        if len(entries) > MAX_LISTED:
+            lines.append(f"    ... and {len(entries) - MAX_LISTED} more")
+        lines.append(
+            "  No attribution record was written, so the cleanup command does not apply. Remove a file only "
+            "after checking that your own call wrote it."
+        )
+    return "\n".join(lines) + "\n" if lines else ""
+
+
 def main() -> int:
     try:
         payload = json_depth.loads(sys.stdin.read() or "{}", max_depth=_PAYLOAD_MAX_DEPTH)
@@ -191,6 +216,8 @@ def main() -> int:
             snapshot = audit.take_snapshot(state, session_id, tool_use_id, candidates, context=context)
             for reason in snapshot["errors"].values():
                 sys.stderr.write(f"audit-primary-checkout-dirt: checkout not audited: {reason}\n")
+            for root in snapshot["late"]:
+                sys.stderr.write(f"audit-primary-checkout-dirt: late look at {root}; compared after the call\n")
         except Exception:
             return 0
         return 0
@@ -213,8 +240,9 @@ def main() -> int:
         sys.stderr.write(f"audit-primary-checkout-dirt: this call was not audited: {type(exc).__name__}: {exc}\n")
         return 1
 
-    if result["records"]:
-        message = _report(result["records"], session_id)
+    if result["records"] or result["late"]:
+        message = _report(result["records"], session_id) if result["records"] else ""
+        message += _report_late(result["late"], session_id)
         for root, reason in result["unaudited"].items():
             message += f"  also not audited: {root}: {reason}\n"
         sys.stderr.write(message)

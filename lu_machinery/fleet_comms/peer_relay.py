@@ -825,7 +825,7 @@ def _await_review(request: dict[str, Any], authorized: Callable[[], dict[str, An
     The writer's record lock is held only to see who asks: a queued review takes it to start (``Submission.writer_held``)
     and the writer's settlement needs it. The answer checks everything again under the lock.
     """
-    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.dispatcher import store, verdict_record, worker
 
     timeout = min(request.get("timeout") or 0, TURN_WAIT_MAX_TIMEOUT_S)
     if request["verb"] != "review-wait" or timeout <= 0:  # 0 would wait without a limit
@@ -836,8 +836,8 @@ def _await_review(request: dict[str, Any], authorized: Callable[[], dict[str, An
             if request["nonce"] != record.get("run_nonce"):
                 return request
             review = _queued_review(request, record) or _review_child(request, record)[0]
-        if review["status"] == "queued" or review["status"] in store.ACTIVE:
-            worker.wait(review["task_id"], review["run_nonce"], timeout)  # follows it from the queue to its end
+        if review["status"] == "queued" or review["status"] in store.ACTIVE or verdict_record.unfinished(review):
+            worker.wait(review["task_id"], review["run_nonce"], timeout)  # follows it from the queue to its recorded verdict
     return {key: value for key, value in request.items() if key != "timeout"}
 
 

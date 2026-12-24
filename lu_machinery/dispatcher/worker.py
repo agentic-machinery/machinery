@@ -64,6 +64,7 @@ from lu_machinery.dispatcher import (
     runtime_context,
     scratch,
     store,
+    verdict_record,
     write_boundary,
 )
 from lu_machinery.dispatcher.environment import canonical_host_roots, child_env
@@ -361,6 +362,7 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                                error=current.get("supervisor_error") or "supervisor exited without a result")
                 if recovered is not None:
                     _project_placement(current, recovered)
+                    verdict_record.mark(current)
                 if _placed_server(current):
                     current["provider_pgid"] = None  # there was never a local provider process
                 _discard_read_only_scratch(current)  # a killed supervisor never reached its own cleanup
@@ -382,6 +384,11 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         item_owner.hand_over([record])
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
+    if placement_reconcile and verdict_record.unfinished(record):
+        from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+        if worker_liveness(record) is False:  # a living supervisor records it itself
+            verdict_record.settle(record)
     return record
 
 
@@ -2012,12 +2019,14 @@ def load_post_start_code(bound_review: bool = False) -> None:
         from lu_machinery.utils import claude_version  # noqa: F401
     with contextlib.suppress(Exception):
         from lu_machinery.review import (  # noqa: F401
+            capability_failure,
             capacity,
             isolation,
             record_cf_verdict,
             render_contract,
             repair_round,
             review_contract,
+            review_lineage,
             reviewer_resolver,
             role_resolution,
             subject_seat,
@@ -2522,6 +2531,7 @@ def settle_left_worktrees(salvage: bool = False) -> None:
     retained: list[dict] = []
     housekeeping: list[dict] = []
     owned: list[dict] = []
+    unrecorded: list[dict] = []
     for record in store.list_tasks():
         if record.get("schema_version") != 2:
             continue
@@ -2530,6 +2540,8 @@ def settle_left_worktrees(salvage: bool = False) -> None:
                 record = _observe(record)
             if "owner" in record and _finished(record):
                 owned.append(record)
+            if verdict_record.due(record):
+                unrecorded.append(record)
             if _tree_needs_retry(record):
                 queue = undisposed if record.get("worktree_disposition") is None else retained
                 queue.append(record)
@@ -2544,6 +2556,8 @@ def settle_left_worktrees(salvage: bool = False) -> None:
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
             _settle_left(record, salvage, borrower_paths)
     item_owner.hand_over(owned)
+    for record in unrecorded:
+        verdict_record.settle(record)
 
 
 def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | None = None) -> None:
@@ -4777,6 +4791,7 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
                         record["error"] = f"orphaned_child_tasks: {', '.join(children)}; {record['error']}"
                     if schema_rejection is not None and record["status"] == "failed" and record["error"] == error:
                         record.update(error="review_structured_reply_invalid", schema_rejection_detail=schema_rejection)
+                    verdict_record.mark(record)
                     try:
                         store.replace(record, path, require_existing=True)
                     except store.TaskRecordError:
@@ -4803,6 +4818,8 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             # A child of a settled turn re-runs that turn's release. The turn's own release stays last.
             if "orchestrator" not in record:
                 _release_parent_stream_if_settled(record)
+            if not record_lost:
+                verdict_record.settle(record)  # the run is over: no lock, slot or stream waits for GitHub
             if "orchestrator" in record:
                 # Last, outside the task-state lock (admission's lock order): nothing may follow the release.
                 _release_stream(record, evidence_lost=record_lost or record_damaged

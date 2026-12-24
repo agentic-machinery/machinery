@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -251,3 +252,138 @@ def test_unresolvable_tool_directory_cannot_suppress_registered_observations(inv
     post = _native(inventory, "claude", "PostToolUseFailure", cwd=cwd)
     assert post.returncode == 2, post.stderr
     assert [record["primary_root"] for _, record in audit.iter_records(audit.state_dir(inventory.env))] == [str(extra)]
+
+
+@pytest.fixture
+def slow_git(tmp_path):
+    """A ``git`` whose ``status`` hangs while the returned flag file exists."""
+    directory, flag = tmp_path / "slow-bin", tmp_path / "git-is-slow"
+    directory.mkdir()
+    stub = directory / "git"
+    stub.write_text(f'#!/bin/sh\n[ "$3" = status ] && [ -e "{flag}" ] && exec sleep 60\nexec {shutil.which("git", path=os.defpath)} "$@"\n')
+    stub.chmod(0o755)
+    return flag
+
+
+@pytest.fixture
+def shell(tmp_path, slow_git, monkeypatch):
+    """Run the two audit phases of a call around ``work``, each with a fast or a slow Git."""
+    monkeypatch.setenv("PATH", f"{slow_git.parent / 'slow-bin'}{os.pathsep}{os.environ['PATH']}")
+    primary, state = _checkout(tmp_path / "primary"), tmp_path / "state"
+    env = {"LU_PRIMARY_REPO_ROOT": str(primary), "LU_PRODUCT_ROOT": str(primary)}
+
+    def git_is(late):
+        slow_git.touch() if late else slow_git.unlink(missing_ok=True)
+        monkeypatch.setattr(audit, "GIT_TIMEOUT_S", 0.3 if late else 30)
+
+    def before(call, session="session", late=False):
+        git_is(late)
+        return audit.take_snapshot(state, session, call, [primary])
+
+    def after(call, session="session", late=False):
+        git_is(late)
+        return audit.finish_call(
+            state, session_id=session, tool_use_id=call, command=f"run {call}", cwd=str(primary),
+            hook_event="PostToolUse", tool_name="Bash", candidates=[primary], environ=env,
+        )
+
+    return primary, state, before, after
+
+
+def _named(result):
+    return [(item["command"], [entry["path"] for entry in item["entries"]]) for item in result["late"]]
+
+
+def test_a_late_look_before_the_call_loses_the_stray_file(shell):
+    """Defect class: a write that nobody names because the look before the call got no answer."""
+    primary, state, before, after = shell
+    assert before("one", late=True)["late"] == [str(primary)]
+    (primary / "stray").write_text("fixture")
+    result = after("one")
+    assert (result["records"], result["unaudited"], _named(result)) == ([], {}, [("run one", ["stray"])])
+    text = _load_hook()._report_late(result["late"], "session")
+    assert "stray" in text and "may have been dirty before" in text and "--record" not in text
+    # Named without proof of who wrote it, so the cleanup command must not delete it.
+    assert cleanup.run(state, "session", [], apply=True)[0] == cleanup.EXIT_NO_RECORD
+    assert (primary / "stray").exists() and not list((state / "snapshots").iterdir())
+
+
+@pytest.mark.parametrize("first_late", [False, True])
+def test_a_late_look_after_the_call_loses_the_stray_file(shell, first_late):
+    """Defect class: the next call taking the stray file of a late call for dirt that was always there."""
+    primary, state, before, after = shell
+    before("one", late=first_late)
+    (primary / "stray").write_text("fixture")
+    late = after("one", late=True)
+    assert (late["records"], late["late"]) == ([], []) and "next call" in late["unaudited"][str(primary)]
+    assert before("two")["roots"] == {str(primary): {"stray": "??"}}
+    (primary / "own").write_text("fixture")
+    result = after("two")
+    assert [entry["path"] for record in result["records"] for entry in record["entries"]] == ["own"]
+    assert _named(result) == [("run one", ["stray"])]
+    before("three")
+    assert _named(after("three")) == [] and not list((state / "snapshots").iterdir())
+
+
+def test_a_hook_ended_during_its_look_loses_the_stray_file(shell, monkeypatch):
+    """Defect class: a provider or deadline ending the hook process, so that nothing of the question is left."""
+    primary, _, before, after = shell
+    real = audit.look
+
+    def ended(_roots):
+        raise KeyboardInterrupt
+
+    for phase in (before, after):
+        monkeypatch.setattr(audit, "look", ended)
+        with pytest.raises(KeyboardInterrupt):
+            phase("one")
+        (primary / "stray").write_text("fixture")
+    monkeypatch.setattr(audit, "look", real)
+    before("two")
+    assert _named(after("two")) == [("run one", ["stray"])]
+
+
+def test_only_a_snapshot_older_than_any_running_call_is_taken_over(shell):
+    """Defect class: a lost comparison that no session makes, or a running call losing its own snapshot."""
+    primary, state, before, after = shell
+    before("lost", session="ended")
+    (primary / "stray").write_text("fixture")
+    before("two")
+    assert _named(after("two")) == []
+    lost = audit.snapshot_path(state, "ended", "lost")
+    os.utime(lost, (lost.stat().st_mtime - audit.ORPHAN_AFTER_S - 1,) * 2)
+    before("three")
+    assert _named(after("three")) == [(None, ["stray"])]
+    assert not lost.exists()
+
+
+def test_a_clean_checkout_with_late_looks_reports_nothing(shell):
+    """Defect class: a false alarm on every honest command while the server is busy."""
+    _, state, before, after = shell
+    before("one", late=True)
+    after("one", late=True)
+    before("two", late=True)
+    assert after("two") == {"records": [], "late": [], "unaudited": {}}
+    assert not list((state / "snapshots").iterdir())
+
+
+def test_slow_git_refuses_an_honest_command_or_hides_its_stray_file(inventory, slow_git):
+    """Defect class: the deployed guard process refusing a harmless command because git status is slow."""
+    workspace = inventory.data["cto"]["workspace"]
+    env = {**inventory.env, "HOME": workspace, "CLAUDE_PROJECT_DIR": workspace,
+           "PATH": f"{slow_git.parent / 'slow-bin'}{os.pathsep}{os.defpath}"}
+
+    def run(mode, event):
+        payload = {"tool_name": "Bash", "tool_input": {"command": "true"}, "cwd": workspace,
+                   "hook_event_name": event, "session_id": "busy", "tool_use_id": "call"}
+        return subprocess.run(["/bin/sh", "-c", native_hook_command(mode, python=inventory.python)],
+                              input=json.dumps(payload), cwd=workspace, env=env, capture_output=True, text=True,
+                              timeout=60, check=False)
+
+    slow_git.touch()
+    pre = run("claude-bash-guards", "PreToolUse")
+    assert (pre.returncode, pre.stdout) == (0, ""), pre.stderr
+    slow_git.unlink()
+    (Path(inventory.data["repos"]["kube-dojo"]) / "stray").write_text("fixture")
+    post = run("claude-audit-hook", "PostToolUse")
+    assert post.returncode == 2 and "PRIMARY CHECKOUT DIRTY after a late look" in post.stderr and "stray" in post.stderr
