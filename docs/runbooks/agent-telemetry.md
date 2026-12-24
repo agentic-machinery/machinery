@@ -289,8 +289,10 @@ ch. 15, *Postmortem Culture*):
   check every open improvement item (`IMP-` in CTO driver state) against its baseline, target,
   direction and counter-metric (reached: close with evidence; moving or inconclusive: keep with a
   new check date; landed with no effect after two daily reads: revert, drop or replace), pick the
-  biggest constraint when under cap, and dispatch its fix the same day. Sunday is a short weekly
-  summary for the owner.
+  biggest constraint when under cap, and dispatch its fix the same day. A worker's question or stop
+  that names two disagreeing texts, or one that is out of date, is a finding too: delete the wrong
+  text the same day, in every repository that repeats it. Sunday is a short weekly summary for the
+  owner.
 - **Guardrails:** (1) at most 3 open improvement items; a new one waits until one closes; (2) each
   item names one existing outcome metric, a target and a counter-metric—never improve telemetry
   for its own sake (a data gap qualifies only when it blocks a decision on a real item), and

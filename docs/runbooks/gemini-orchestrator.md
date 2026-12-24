@@ -62,7 +62,7 @@ The driver of record (Opus 5.6 or Sol 6.2) monitors usage across the fleet using
 .venv/bin/python -m lu_machinery.fleet.usage show --fresh
 ```
 
-Use `lu_machinery.fleet.usage show` to verify credits, quota windows, and availability before dispatching. `--fresh` bypasses the cached Monitor snapshot. CodexBar v0.69.0 remains a manual cross-check (`codexbar usage --provider <provider> --format json --no-color`); JSON enables its optional Codex reset inventory. Reset credits are informational and spending one requires an operator decision.
+Use `lu_machinery.fleet.usage show` to verify credits, quota windows, and availability before dispatching. `--fresh` bypasses the cached Monitor snapshot. Reset credits are informational and spending one requires an operator decision.
 
 ## Designated Approval Gate
 

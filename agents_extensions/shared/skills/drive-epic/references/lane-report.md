@@ -9,7 +9,7 @@ The one format for lane-to-CTO and CTO-to-operator status reports. At most 8 lin
 4. **FRICTION**: a tool or process that cost time.
 5. **NEXT**.
 
-A usage report lists all 10 pools: Claude a, Claude b, Codex/Sol (+ reset credits), Grok+Cursor, Muse, AGY, OpenRouter, DeepSeek, Claude
+A usage report lists every open pool: Claude a, Claude b, Codex a, Codex b (+ reset credits), Cursor, AGY, OpenRouter, DeepSeek, Claude
 API keys (2), Codex API credits. A pool with no reader says NOT CHECKED plus the command that would read it.
 
 **Lane driver:** answer the CTO's hourly check-in within 20 minutes, through Fleet Comms. While an operator-priority outcome is open, send
