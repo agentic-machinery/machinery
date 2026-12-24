@@ -392,4 +392,6 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         # and no inherited PYTHONPATH is added to it.
         env["PYTHONPATH"] = str(WORKER_SITE)
         env["BASH_ENV"] = str(WORKER_SHELL)
+        # Without it bash takes a command whose input is a socket (Claude Code's) for a remote login and skips BASH_ENV.
+        env["SHLVL"] = "1"
     return env

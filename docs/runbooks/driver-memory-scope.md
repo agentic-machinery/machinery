@@ -471,6 +471,8 @@ Both messages name the limit and say to run one test process at a time, by name.
   was cancelled. Shells below the outermost one are unchanged. A command under `sh`, or a script file started
   without `bash -c`, gets the limit but neither message nor higher score: such a script can be what starts the
   provider, as `cursor-agent` is.
+- The worker's environment sets `SHLVL=1`. Without it bash takes a command whose input is a socket, as Claude Code's
+  is, for a remote login and reads `.bashrc` instead of `BASH_ENV`.
 - Coordinator turns run in write mode and get the same limits and messages. Read-only workers have the 8 GiB
   cap alone; their task record names it at settlement.
 - A pytest started with `-I` or its own `PYTHONPATH` has only the worker's cap.

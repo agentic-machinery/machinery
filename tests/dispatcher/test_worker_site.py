@@ -3,6 +3,7 @@ limit a command that goes alone and says why (#3162, #2960)."""
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import uuid
@@ -336,6 +337,15 @@ def test_a_provider_that_a_script_starts_stays_below_its_commands(tmp_path) -> N
                             env={"PATH": os.environ["PATH"], "BASH_ENV": str(_hook(tmp_path / "tree", kills=1))})
     assert result.stdout.split() == [str(own), str(min(1000, own + 300))]
     assert result.stderr.count("MEMORY LIMIT") == 1
+
+
+def test_a_command_whose_input_is_a_socket_reads_the_shell_file(worker_env) -> None:
+    """Defect class: bash takes such a command, as Claude Code starts it, for a remote login and skips the file."""
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        result = subprocess.run(["bash", "-c", "echo $LU_COMMAND_SHELL"], stdin=theirs, capture_output=True, text=True,
+                                env=worker_env, timeout=30, check=True)
+    assert result.stdout == "1\n"
 
 
 def test_only_a_write_worker_reads_the_shell_file(tmp_path, sources_product_root, monkeypatch) -> None:
