@@ -392,4 +392,9 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         # and no inherited PYTHONPATH is added to it.
         env["PYTHONPATH"] = str(WORKER_SITE)
         env["BASH_ENV"] = str(WORKER_SHELL)
+        # Half of the worker's own cap for each pytest process: a run has at most two (pytest_dispatch_cap).
+        from lu_machinery.dispatcher.admission import worker_memory_cap_bytes
+
+        cap = worker_memory_cap_bytes("orchestrator" if orch_stream else spec.mode)
+        env["LU_TEST_PROCESS_MEMORY_MIB"] = str(cap // 2 // 1024**2)
     return env

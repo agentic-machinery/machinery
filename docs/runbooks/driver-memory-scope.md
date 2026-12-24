@@ -459,7 +459,7 @@ part of the release:
 
 | What grows | Limit | What the worker sees |
 | --- | --- | --- |
-| A pytest process, or a process it starts | 4 GiB of its own memory each (`RLIMIT_DATA`, set by `dispatcher/worker_site`) | That test fails with `MemoryError` and a `memory limit` section. The other tests go on. |
+| A pytest process, or a process it starts | half of the worker's cap each, 4 GiB of its own memory (`RLIMIT_DATA`, set by `dispatcher/worker_site`). A run has at most two such processes | That test fails with `MemoryError` and a `memory limit` section. The other tests go on. |
 | Anything else: a script, a build, many processes together | the worker's cap of 8 GiB | The kernel stops the largest command. The command's output ends with `MEMORY LIMIT: ...`. |
 
 Both messages name the limit and say to run one test process at a time, by name.
@@ -487,7 +487,7 @@ on every command stopped the same build while it used 2.5 GiB, because `RLIMIT_D
 Node reserves far more than it uses. Python does not, so only pytest has it.
 
 A script can therefore still take 8 GiB, more than the 6 GiB that admission keeps free. Repeat the
-kernel proof with `LU_RUN_WORKER_MEMORY_PROOF=1 .venv/bin/python -m pytest -q tests/dispatcher/test_worker_shell.py`;
+kernel proof with `LU_RUN_WORKER_MEMORY_PROOF=1 .venv/bin/python -m pytest -q tests/dispatcher/test_worker_site.py`;
 it needs a systemd user manager and uses scopes of 320 MiB.
 
 Plain dispatch fallback inside a driver or interactive scope is refused with

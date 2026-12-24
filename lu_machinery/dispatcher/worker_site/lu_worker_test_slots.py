@@ -14,6 +14,7 @@ It also gives each pytest process a memory limit (#3162): a test that grows with
 kernel counts reserved memory here and Node and the provider CLIs reserve far more than they use.
 """
 
+import os
 import resource
 import sys
 import traceback
@@ -21,12 +22,7 @@ from collections.abc import Generator
 from types import ModuleType
 from typing import Any
 
-# The largest test process measured over seven days used 3.28 GiB (docs/runbooks/driver-memory-scope.md).
-MEMORY_LIMIT_MIB = 4096
-MEMORY_MESSAGE = (
-    f"This test process reached its memory limit of {MEMORY_LIMIT_MIB} MiB. Do not raise the limit: find what grows in "
-    "this test. Run one test process at a time and name this test."
-)
+MEMORY_ENV = "LU_TEST_PROCESS_MEMORY_MIB"  # set by environment.child_env
 
 
 def __getattr__(name: str) -> ModuleType:
@@ -61,9 +57,11 @@ def pytest_load_initial_conftests(early_config, parser, args) -> None:
 
 
 def limit_memory() -> None:
-    """Refuse this process, and each one it starts, more than :data:`MEMORY_LIMIT_MIB` of its own memory."""
+    """Refuse this process, and each one it starts, more than :data:`MEMORY_ENV` of its own memory."""
+    if not (value := os.environ.get(MEMORY_ENV, "")).isdecimal():
+        return
     soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
-    limit = MEMORY_LIMIT_MIB * 1024**2
+    limit = int(value) * 1024**2
     if soft == resource.RLIM_INFINITY or soft > limit:
         resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
 
@@ -84,7 +82,10 @@ def pytest_runtest_makereport(call: Any) -> Generator[None, Any, Any]:
     """Name the limit in the report of a test that ran into it."""
     report = yield
     if call.excinfo is not None and call.excinfo.errisinstance(MemoryError):
-        report.sections.append(("memory limit", MEMORY_MESSAGE))
+        limit = resource.getrlimit(resource.RLIMIT_DATA)[0] // 1024**2
+        report.sections.append(("memory limit", (
+            f"This test process reached its memory limit of {limit} MiB. Do not raise the limit: find what grows in "
+            "this test. Run one test process at a time and name this test.")))
     return report
 
 
