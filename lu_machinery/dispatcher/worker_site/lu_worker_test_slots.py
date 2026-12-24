@@ -75,24 +75,36 @@ def limit_memory() -> None:
         resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
 
 
-def free_what_grew(error: BaseException | None, seen: set[int] | None = None) -> bool:
-    """Drop what the frames of a MemoryError hold, wherever it is in the chain or group of ``error``.
+def free_what_grew(error: BaseException) -> bool:
+    """Drop what the frames of a MemoryError hold, also of one in the chain or group of ``error``. Say if there was one.
 
-    Returns whether there was one. Otherwise pytest has nothing left to report it with, and the next test fails too.
+    It comes before pytest reports ``error``: nothing is left to report it with, and the next test would fail too.
     """
-    seen = set() if seen is None else seen
-    if error is None or id(error) in seen:
-        return False
-    seen.add(id(error))
-    inner = [error.__cause__, error.__context__, *getattr(error, "exceptions", ())]
-    found = any([free_what_grew(each, seen) for each in inner]) or isinstance(error, MemoryError)
-    if found:
-        traceback.clear_frames(error.__traceback__)
-    return found
+    limits = resource.getrlimit(resource.RLIMIT_DATA)
+    resource.setrlimit(resource.RLIMIT_DATA, (limits[1], limits[1]))  # freeing needs some memory itself
+    try:
+        related: dict[int, BaseException] = {}
+        todo: list[BaseException | None] = [error]
+        while todo:
+            if (each := todo.pop()) is None or id(each) in related:
+                continue
+            related[id(each)] = each
+            todo += [each.__cause__, each.__context__, *(each.exceptions if isinstance(each, BaseExceptionGroup) else ())]
+        if not any(isinstance(each, MemoryError) for each in related.values()):
+            return False
+        for each in related.values():
+            for frame, _ in traceback.walk_tb(each.__traceback__):
+                if frame.f_code.co_name == "<module>" and frame.f_globals.get("__name__") not in sys.modules:
+                    frame.f_globals.clear()  # a module that failed to import
+            traceback.clear_frames(each.__traceback__)
+        return True
+    finally:
+        resource.setrlimit(resource.RLIMIT_DATA, limits)
 
 
 def free_after_phase() -> Generator[None, Any, Any]:
     """Free it as soon as the phase of the test ends."""
+    __tracebackhide__ = True
     try:
         return (yield)
     except BaseException as error:
@@ -107,8 +119,8 @@ def name_limit(report: Any) -> Any:
     limit = resource.getrlimit(resource.RLIMIT_DATA)[0]
     if limit != resource.RLIM_INFINITY:
         report.sections.append(("memory limit", (
-            f"This test process reached its memory limit of {limit // 1024**2} MiB. Do not raise the limit: find what grows in "
-            "this test. Run one test process at a time and name this test.")))
+            f"MemoryError: a test process has a memory limit of {limit // 1024**2} MiB here. Do not raise the limit: find what "
+            "grows in this test. Run one test process at a time and name this test.")))
     return report
 
 
@@ -121,11 +133,26 @@ def pytest_runtest_makereport(item: Any, call: Any) -> Generator[None, Any, Any]
     return name_limit(report) if any(grew) else report
 
 
-def pytest_make_collect_report() -> Generator[None, Any, Any]:
-    """The same for a test file that grows while it is imported."""
-    report = yield
-    failure = report.call.excinfo
-    return name_limit(report) if failure is not None and free_what_grew(failure.value) else report
+def pytest_make_collect_report(collector: Any) -> Generator[None, Any, Any]:
+    """The same for a test file that grows while it is imported. No hook runs between that and its report."""
+    grew = False
+    collect = collector.collect
+
+    def collect_and_free() -> list[Any]:
+        nonlocal grew
+        __tracebackhide__ = True
+        try:
+            return list(collect())
+        except BaseException as error:
+            grew = free_what_grew(error)
+            raise
+
+    collector.collect = collect_and_free
+    try:
+        report = yield
+    finally:
+        del collector.collect
+    return name_limit(report) if grew else report
 
 
 def pytest_cmdline_main() -> None:

@@ -2,6 +2,7 @@
 limit a command that goes alone and says why (#3162, #2960)."""
 
 import os
+import signal
 import subprocess
 import sys
 import uuid
@@ -202,11 +203,41 @@ def test_a_growing_test_fails_alone_and_names_the_limit(tmp_path, worker_env, wo
     assert output.count("memory limit of 400 MiB") == output.count("Run one test process at a time") == 7
 
 
-def test_a_test_file_that_grows_on_import_names_the_limit(tmp_path, worker_env) -> None:
-    """Defect class: growth outside a test ends the run without saying what to do."""
-    body = "held = []\nwhile True: held.append(bytearray(1024**2))\n"
-    output, _ = _start(tmp_path / "suite", body, worker_env, "-c", CAPPED.format(mib=800)).communicate(timeout=120)
-    assert "1 error" in output and "memory limit of 400 MiB" in output
+@pytest.mark.parametrize("step", ["bytearray(1024**2)", "str(len(held))"], ids=["large_steps", "small_steps"])
+def test_a_test_file_that_grows_on_import_fails_alone_and_names_the_limit(tmp_path, worker_env, step) -> None:
+    """Defect class: what a failed import held stays in its module, so a test of the next file fails too."""
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    (suite / "test_next.py").write_text("def test_fits(): assert len(bytearray(200 * 1024**2))\n")
+    output, _ = _start(suite, f"held = []\nwhile True: held.append({step})\n", worker_env, "-c", CAPPED.format(mib=800),
+                       "--continue-on-collection-errors").communicate(timeout=120)
+    assert "1 passed, 1 error" in output
+    assert "memory limit of 400 MiB" in output
+
+
+def test_an_ordinary_failure_is_reported_as_without_the_plugin(tmp_path, worker_env) -> None:
+    """Defect class: the search for a MemoryError trips over an exception of the repository and ends the run."""
+    body = """
+class Odd(Exception):
+    exceptions = None
+def test_odd(): raise Odd
+def test_next(): pass
+"""
+    output, _ = _start(tmp_path / "suite", body, worker_env).communicate(timeout=120)
+    assert "1 failed, 1 passed" in output and "memory limit" not in output
+
+
+def test_a_memory_error_behind_a_long_chain_is_found(worker_env) -> None:
+    """Defect class: a chain longer than the recursion limit ends the run with pytest's internal error."""
+    code = """
+import lu_worker_test_slots
+error = MemoryError()
+for _ in range(5000):
+    error, last = ValueError(), error
+    error.__context__ = last
+assert lu_worker_test_slots.free_what_grew(error)
+"""
+    subprocess.run([sys.executable, "-c", code], env=worker_env, timeout=30, check=True)
 
 
 def test_only_a_write_worker_gets_the_plugin_path(tmp_path, sources_product_root, monkeypatch) -> None:
@@ -224,52 +255,65 @@ def _bash(command: str, *options: str, hook: Path = WORKER_SHELL, **env: str) ->
                           env={"PATH": os.environ["PATH"], "BASH_ENV": str(hook), **env})
 
 
-@pytest.fixture
-def capped(tmp_path: Path) -> tuple[Path, str]:
-    """The shell file on a made-up cgroup tree of 6144 MiB, and a command that counts two more stopped processes."""
-    group = tmp_path / Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
-    group.mkdir(parents=True, exist_ok=True)
-    events = group / "memory.events"
-    events.write_text("low 0\nmax 9\noom 3\noom_kill 1\noom_group_kill 0\n")
+def _hook(root: Path, kills: int) -> Path:
+    """The shell file on a made-up cgroup tree of 6144 MiB in which the kernel has stopped ``kills`` processes."""
+    group = root / Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
+    group.mkdir(parents=True)
+    (group / "memory.events").write_text(f"low 0\nmax 9\noom 3\noom_kill {kills}\noom_group_kill 0\n")
     (group / "memory.max").write_text(f"{6144 * MIB}\n")
-    hook = tmp_path / "hook.bash"
-    hook.write_text(WORKER_SHELL.read_text().replace("/sys/fs/cgroup", str(tmp_path)))
-    return hook, f"sed -i 's/^oom_kill 1/oom_kill 3/' '{events}'"
+    hook = root / "hook.bash"
+    hook.write_text(WORKER_SHELL.read_text().replace("/sys/fs/cgroup", str(root)))
+    return hook
 
 
-@pytest.mark.parametrize(("command", "status"), [
-    ("{kill}; exit 137", 137), ("trap 'echo cleaned' EXIT; {kill}; exit 3", 3), ("exec {kill}", 0),
-    ("{kill}; kill -KILL $$", 137),
-], ids=["plain", "own_exit_trap", "exec", "shell_itself_stopped"])
-@pytest.mark.parametrize("options", [(), ("-l",), ("-euo", "pipefail")], ids=["default", "login", "strict"])
-def test_a_stopped_command_names_the_limit_and_keeps_its_exit_status(capped, options, command, status) -> None:
+SHELLS = pytest.mark.parametrize("options", [(), ("-l",), ("-euo", "pipefail"), ("-O", "nullglob")],
+                                 ids=["default", "login", "strict", "shopt"])
+
+
+@SHELLS
+def test_after_a_stopped_process_each_command_names_the_limit(tmp_path, options) -> None:
     """Defect class: a worker sees only `Killed` and repeats the command that took all its memory."""
-    hook, kill = capped
-    result = _bash(command.format(kill=kill), *options, hook=hook)
-    assert result.returncode == status, result.stderr
-    assert "MEMORY LIMIT: the kernel stopped 2 process(es)" in result.stderr
+    result = _bash("echo out; exit 3", *options, hook=_hook(tmp_path, kills=2))
+    assert (result.returncode, result.stdout) == (3, "out\n")
+    assert "MEMORY LIMIT: so far the kernel has stopped 2 process(es)" in result.stderr
     assert "6144 MiB" in result.stderr and "one test process at a time" in result.stderr
-    assert result.stdout == ("cleaned\n" if "trap" in command else "")
 
 
-def test_a_command_that_lost_nothing_prints_nothing(capped, tmp_path) -> None:
-    """Defect class: an earlier kill, or a host without the counters, adds noise to every later command."""
+def test_a_worker_that_lost_nothing_sees_nothing(tmp_path) -> None:
+    """Defect class: the note, or a missing counter, adds noise to every command of every worker."""
     no_counters = tmp_path / "no_counters.bash"
     no_counters.write_text(WORKER_SHELL.read_text().replace("/sys/fs/cgroup", str(tmp_path / "missing")))
-    for hook in (capped[0], no_counters):
+    for hook in (_hook(tmp_path / "tree", kills=0), no_counters):
         result = _bash("exit 5", "-eu", hook=hook)
         assert (result.returncode, result.stdout, result.stderr) == (5, "", "")
 
 
-@pytest.mark.parametrize("options", [(), ("-l",), ("-euo", "pipefail")], ids=["default", "login", "strict"])
-def test_a_command_sees_the_shell_it_would_have_without_the_file(tmp_path, options) -> None:
-    """Defect class: the file changes options, variables, arguments, traps or input of an ordinary command."""
-    shows = 'echo "$0 $# $2 $- $SHELLOPTS $REPLY"; shopt login_shell; trap -p; compgen -v | grep -i lu_; cat; false | true'
-    plain, hooked = (subprocess.run(
-        ["bash", *options, "-c", shows, "name", "a", "b  c"], input="input", capture_output=True, text=True, timeout=30,
-        check=False, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "REPLY": "answer", "LU_COMMAND_SHELL": marker,
-                          "BASH_ENV": str(WORKER_SHELL)}) for marker in ("1", ""))
-    assert (hooked.returncode, hooked.stdout, hooked.stderr) == (plain.returncode, plain.stdout, plain.stderr)
+@SHELLS
+def test_a_command_runs_as_it_would_without_the_file(tmp_path, options) -> None:
+    """Defect class: the file changes how a command starts, what it sees, or how it ends (#3470, review rounds 1, 2)."""
+    (tmp_path / ".profile").write_text("echo profile; export COUNT=$((COUNT + 1)); in_profile() { :; }\n")
+    commands = (
+        'echo "$0 $# $2 $- $SHELLOPTS $BASHOPTS $REPLY $COUNT $LINENO"; trap -p; declare -F; echo /none*; cat; false | true',
+        "compgen -v | grep -vxE 'LU_COMMAND_SHELL|BASH_LINENO|BASH_ARG[CV]|FUNCNAME|_|SECONDS|EPOCH.*|S?RANDOM'",
+        "trap 'echo cleaned' EXIT; exit 3", "exec false", "no_such_command", "kill -TERM $$", "sh -c 'kill -TERM $$'")
+    for command in commands:
+        plain, hooked = (subprocess.run(
+            ["bash", *options, "-c", command, "name", "a", "b  c"], input="input", capture_output=True, text=True,
+            timeout=30, check=False, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "REPLY": "answer", "COUNT": "0",
+                                          "LU_COMMAND_SHELL": marker, "BASH_ENV": str(WORKER_SHELL)}) for marker in ("1", ""))
+        assert (hooked.returncode, hooked.stdout, hooked.stderr) == (plain.returncode, plain.stdout, plain.stderr)
+
+
+@pytest.mark.parametrize("command", ["{0}", "exec {0}"], ids=["single_command", "exec"])
+def test_a_signal_to_the_shell_still_ends_its_command(command) -> None:
+    """Defect class: a provider cancels the process it started, and the command itself goes on without it."""
+    holds = f"{sys.executable} -c 'import sys; print(1, flush=True); sys.stdin.read()'"
+    run = subprocess.Popen(["bash", "-c", command.format(holds)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           env={"PATH": os.environ["PATH"], "BASH_ENV": str(WORKER_SHELL)})
+    assert run.stdout and run.stdout.readline() == b"1\n"
+    run.terminate()
+    assert run.stdout.read() == b""  # ends only when the command has closed it
+    assert run.wait(timeout=30) == -signal.SIGTERM
 
 
 def test_only_the_outermost_shell_raises_the_score(tmp_path) -> None:
@@ -307,8 +351,9 @@ PROVIDER = """
 import pathlib, subprocess, sys
 held = bytearray(120 * 1024**2)
 pathlib.Path("/proc/self/oom_score_adj").write_text("500")
-run = subprocess.run(["bash", "-c", sys.argv[1]], capture_output=True, text=True)
-print("provider alive", len(held) >> 20, run.returncode, run.stderr)
+subprocess.run(["bash", "-c", sys.argv[1]], capture_output=True)
+run = subprocess.run(["bash", "-c", "echo next command"], capture_output=True, text=True)
+print("provider alive", len(held) >> 20, run.stdout, run.stderr)
 """
 EATS = "import time\\nheld = []\\nfor _ in range({mib}): held.append(bytearray(1024**2))\\ntime.sleep({rest})"
 
@@ -327,5 +372,5 @@ def test_the_kernel_stops_the_command_and_the_provider_goes_on(command) -> None:
         "PATH": os.environ["PATH"], "BASH_ENV": str(WORKER_SHELL), "PYTHON": sys.executable,
         "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
     assert result.returncode == 0, result.stderr
-    assert "provider alive 120" in result.stdout
+    assert "provider alive 120 next command" in result.stdout
     assert "MEMORY LIMIT" in result.stdout and "320 MiB" in result.stdout
