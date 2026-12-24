@@ -957,6 +957,7 @@ def _bypasses(source: str, names: set[str]) -> list[tuple[int, str]]:
     return hits
 
 
+@pytest.mark.repo_wide
 def test_no_new_raw_packaged_reads() -> None:
     """Catch new readers even in modules which already contain a valid config_layer call."""
     from collections import Counter

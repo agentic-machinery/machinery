@@ -5,7 +5,11 @@ import ast
 import re
 from dataclasses import dataclass, field
 
+import pytest
+
 from lu_machinery.common.repo_root import machinery_root
+
+pytestmark = pytest.mark.repo_wide
 
 _SCRIPTS = machinery_root()
 _PACKAGES = ("fleet_comms", "ai_agent_bridge")
