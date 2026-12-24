@@ -44,7 +44,8 @@ If the operator would not miss it, do not dispatch it. A simple manual procedure
 2. **Security.** These findings need a real trigger too. A demonstrated security defect on untrusted data,
    ordering or state that crosses a trust boundary blocks at any priority: cite the less-trusted actor, input,
    consumer, failed control and impact. To exclude one, the author cites the contract and the exact-head control
-   that stops the actor, not labels or assertions. A material threat-model change still needs independent review.
+   that stops the actor, not labels or assertions. A material threat-model change
+   ([what we defend against](../../../../../docs/security/what-we-defend-against.md)) still needs independent review.
 3. **Origin.** Every P0-P2 finding states its `origin`: `new`, `exposed` or `worsened` by this diff, else
    `pre_existing`. A pre-existing defect blocks only when a frozen acceptance criterion requires its fix:
    name the criterion in `why_wrong` and leave `outside_obligation` null. Any other, unless it is a security

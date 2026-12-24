@@ -12,6 +12,8 @@ The template sets the sections. Make sure they hold:
 
 - every author model, the round and `final_round`, and for a successor PR its predecessor and open finding IDs;
 - who can influence the input;
+- for a machinery change, the page [what we defend against](../../../../../docs/security/what-we-defend-against.md),
+  to open before judging a security finding;
 - the `PR size` annotation, and the PR's `Size justification` if it has one;
 - evidence at this head: run IDs, results and checks still pending. A reviewer that cannot read CI logs, such as
   Codex, needs the output inline;
