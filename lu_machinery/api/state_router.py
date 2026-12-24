@@ -4369,7 +4369,9 @@ def compute_account_pace(
             deadline_dt = target_dt if plan_deadline else reset_dt
             deadline_at = subscriptions._iso(deadline_dt) if deadline_dt is not None else None
             deadline_in_s = int((deadline_dt - now).total_seconds()) if deadline_dt is not None else None
-            burn_pp_per_h = panel_values.number(verdict.get("burn_pct_per_hour"))
+            # Just after an early reset the burn is measured but forecasts nothing: the row says "too early".
+            burn_pp_per_h = (None if verdict.get("pace_reason") == "too_early_in_window"
+                             else panel_values.number(verdict.get("burn_pct_per_hour")))
             verdict_required = panel_values.number(verdict.get("required_burn_pct_per_hour"))
             if target_earlier and verdict_required is not None and deadline_dt is not None and deadline_dt > now:
                 affordable_pp_per_h = max(0.0, 100.0 - used_exact) * 3600.0 / (deadline_dt - now).total_seconds()

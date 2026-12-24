@@ -1428,3 +1428,88 @@ assert.doesNotMatch(staleHtml, /1,250\.5 credits left/);
         timeout=15,
     )
     assert res.returncode == 0, res.stderr
+
+
+def _reset_by_hand(now: datetime, used: float, anchor: datetime, readings: Any, *, age_s: float = 0.0) -> tuple[Any, Any]:
+    """Monitor's verdict and pace row for Claude account a, read ``age_s`` ago, whose weekly anchor stays put."""
+    read_at = now - timedelta(seconds=age_s)
+    row = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(read_at),
+        "windows": {"weekly": {"used_pct": used, "resets_at": _iso(anchor), "window_minutes": 10080}},
+    }, now, provider="claude")
+    snapshot = {"generated_at": _iso(now), "sources": {"usage_cache": {"status": "ok"}},
+                "providers": [{"provider": "claude", "accounts": [{"account": "Claude a", **row}]}]}
+    config = subscriptions.read_pace_config()
+    states = subscriptions.pool_statuses(snapshot, plans={}, config=config, now=now, readings=readings)
+    rows = state_router.build_pace_snapshot(now=now, snapshot=snapshot, config=config, pool_states=states, logins={})
+    return states["claude:a"], next(item for item in rows["accounts"] if item["pool"] == "claude:a")
+
+
+def _stored(slot: str, at: datetime, used: float, anchor: datetime) -> dict[str, Any]:
+    from lu_machinery.fleet import quota_history
+
+    return {"provider": "claude", "slot": slot, "window": "weekly", "observed_at": quota_history._utc(at.isoformat()),
+            **quota_history._fields("known", None, at.isoformat(), used, anchor.isoformat())}
+
+
+def test_a_restarted_monitor_shows_the_same_row_after_an_early_reset(tmp_path, monkeypatch):
+    """Defect class: a restart forgets an early reset, and the account is judged by the calendar window again.
+
+    Account a is reset by hand at 21:48, Monitor restarts, and two hours after the reset 5 percent are
+    used. By the calendar window that reads as an almost unused week.
+    """
+    from lu_machinery.fleet import quota_history
+
+    reset, anchor = datetime(2026, 12, 24, 21, 48, tzinfo=UTC), datetime(2026, 12, 28, 23, 0, tzinfo=UTC)
+    before, now = reset - timedelta(minutes=10), reset + timedelta(hours=2)
+    path = tmp_path / "history" / "samples.jsonl"
+    monkeypatch.setenv(quota_history.FILE_ENV, str(path))
+
+    def restarted() -> tuple[Any, Any]:
+        return _reset_by_hand(now, 5.0, anchor, subscriptions.PaceReadings(subscriptions._quota_history))
+
+    assert restarted()[0]["window_start_source"] == "anchor_fallback"  # no history: the reset cannot be known
+    # The other account's reset, and a damaged line, say nothing about this account.
+    quota_history.append(path, [_stored("claude:b", before, 92.0, anchor), _stored("claude:b", reset, 0.0, anchor)])
+    with path.open("ab") as handle:
+        handle.write(b'{"slot": "claude:a", damaged\n')
+    assert restarted()[0]["window_start_source"] == "anchor_fallback"
+
+    quota_history.append(path, [_stored("claude:a", before, 92.0, anchor), _stored("claude:a", reset, 0.0, anchor)])
+    running = subscriptions.PaceReadings()
+    for at, used in ((before, 92.0), (reset, 0.0)):
+        _reset_by_hand(at, used, anchor, running)
+    verdict, row = _reset_by_hand(now, 5.0, anchor, running)
+    assert verdict["window_start_source"] == "early_reset"
+    assert (row["burn_pp_per_h"], row["target_used_pct"]) == (pytest.approx(2.5), pytest.approx(100 * 2 / 84, abs=0.1))
+    assert restarted() == (verdict, row)
+    assert subscriptions.READINGS._history is subscriptions._quota_history  # the process's own readings use it
+
+
+def test_a_stale_reading_does_not_forget_an_early_reset():
+    """Defect class: once the reading ages, the calendar window and its target come back until the next reading."""
+    reset, anchor = datetime(2026, 12, 24, 21, 48, tzinfo=UTC), datetime(2026, 12, 28, 23, 0, tzinfo=UTC)
+    readings = subscriptions.PaceReadings()
+    for minutes, used in ((-10, 92.0), (0, 0.0), (120, 5.0)):
+        fresh, _row = _reset_by_hand(reset + timedelta(minutes=minutes), used, anchor, readings)
+    stale, _row = _reset_by_hand(reset + timedelta(hours=4), 5.0, anchor, readings, age_s=7200)
+    assert (stale["status"], stale["stale"]) == ("unknown", True)
+    assert stale["target_at"] == fresh["target_at"] == _iso(reset + timedelta(hours=84))
+
+
+@pytest.mark.parametrize(("minutes", "status", "reason"), [
+    (30, "unknown", "too_early_in_window"), (59, "unknown", "too_early_in_window"), (60, "runs_dry", "runs_out_before_reset"),
+])
+def test_burn_in_the_first_hour_after_an_early_reset_raises_no_alarm(minutes, status, reason):
+    """Defect class: minutes after a reset one meter step reads as a burn that empties the account early."""
+    reset, anchor = datetime(2026, 12, 24, 21, 48, tzinfo=UTC), datetime(2026, 12, 28, 23, 0, tzinfo=UTC)
+    readings = subscriptions.PaceReadings()
+    for at, used in ((reset - timedelta(minutes=10), 92.0), (reset, 0.0)):
+        _reset_by_hand(at, used, anchor, readings)
+    verdict, row = _reset_by_hand(reset + timedelta(minutes=minutes), 4.0, anchor, readings)
+    assert (row["status"], row["status_reason"]) == (status, reason)
+    early = status == "unknown"
+    assert (row["burn_pp_per_h"] is None, row["runs_out_at"] is None, verdict["runs_out_at"] is None) == (early,) * 3
+    # The account stays open and ranked for dispatch: a missing pace would send all work to the default account.
+    assert verdict["status"] == "cool" and verdict["pace_deficit_pct_per_hour"] is not None
+    assert verdict["target_verdict"] in {"behind", "on_target"}  # readers trust no other verdict (active_pool_pace)
