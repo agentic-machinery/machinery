@@ -7122,7 +7122,7 @@ function makeEl(id) {
 const getEl = (id) => elems.has(id) ? elems.get(id) : makeEl(id);
 globalThis.document = {getElementById: getEl, querySelectorAll: () => []};
 const Machinery = {panelAgeSeconds: () => 30, panelBoundSeconds: () => 420, plainAge: () => "< 1 min old", snapshotClockStamp: () => 0};
-const api = new Function("Machinery", trimmed + "\nreturn {load, renderLevels, retireDisplayedAge, stopPendingTimer, PERIOD_ANSWER_IDS, PERIOD_BODY_IDS, PERIOD_META_IDS};")(Machinery);
+const api = new Function("Machinery", trimmed + "\nreturn {load, renderLevels, renderTokenUse, tokensAnswer, retireDisplayedAge, stopPendingTimer, PERIOD_ANSWER_IDS, PERIOD_BODY_IDS, PERIOD_META_IDS};")(Machinery);
 
 // Every HTML Loading… element (other than #age) must be managed by setUnavailableState.
 const managed = new Set(["age", ...api.PERIOD_ANSWER_IDS, ...api.PERIOD_BODY_IDS, ...api.PERIOD_META_IDS]);
@@ -7139,7 +7139,7 @@ function okPayload(withTokens = true) {
     allowance: [], post_merge_rework_proxy: [], idle_catalog_models: ["claude-haiku-5-5"],
     landed_by: {trailer: 2, delivery: 1, both: 7},
     coverage: {landing: {repositories: {read: 2}}},
-    token_use: withTokens ? {tokens: 40000000000, per_merged_pr: 1000000, tasks: 42, reported_tasks: 40, merged_prs: 10, totals: {fresh_input: 1000, cached_input: 2000, output: 3000}, by_work: {implementation: {tokens: 40000000000, per_merged_pr: 1000000}}, waste: {failed_or_empty: {tokens: 100, share: 0.01}, capped_and_replaced: {tokens: 0, share: 0}, supplemental_review: {tokens: 0, share: 0}}, top_tasks: [], cache_by_model: []} : null,
+    token_use: withTokens ? {tokens: 40000000000, per_merged_pr: 1000000, tasks: 42, reported_tasks: 40, merged_prs: 10, totals: {fresh_input: 1000, cached_input: 2000, output: 3000}, by_work: {implementation: {tokens: 40000000000, per_merged_pr: 1000000}, undecided: {tokens: 777, per_merged_pr: null}}, lost_by_cause: {not_pushed: {tokens: 100, share: 0.01}, other: {tokens: null, share: null}}, waste: {failed_or_empty: {tokens: 100, share: 0.01}, capped_and_replaced: {tokens: 0, share: 0}, supplemental_review: {tokens: 0, share: 0}}, top_tasks: [], cache_by_model: []} : null,
     charts: {
       quality_leaders: {
         code_writing: [{model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], prs: 12, first_round_approved: 0.8, first_round_ci: [0.5, 0.95], approved_eventually: 1.0, rounds_per_pr: 1.2, rework_rate: 0.05, rework_merges: 10, code_tasks: 12, code_landed: 10, code_landed_rate: 0.833, hours_per_merge: 0.5, low_sample: false}],
@@ -7174,6 +7174,19 @@ function okPayload(withTokens = true) {
   assert.match(getEl("quality-code-answer").innerHTML, /gpt-6\.2-sol leads code quality/);
   assert.match(getEl("tokens-answer").innerHTML, /40B tokens/);
   assert.notEqual(getEl("waste").innerHTML, "");
+  assert.match(getEl("tokens-body").innerHTML, /loss not decided<\/th><td[^>]*>777</);
+  assert.match(getEl("tokens-body").innerHTML, /Lost: push unconfirmed or files left uncommitted<\/th>/);
+  assert.doesNotMatch(getEl("tokens-body").innerHTML, /Lost: other cause/);
+  assert.match(getEl("tokens-answer").innerHTML, /lost work used 1%/);
+
+  // A snapshot from before the causes counted every failed run: its total is never shown as lost work.
+  const old = okPayload(true).token_use;
+  delete old.lost_by_cause;
+  old.by_work.failed_or_empty = {tokens: 4e10, per_merged_pr: null};
+  old.by_work.implementation.tokens = 1;
+  api.renderTokenUse(old, "7d");
+  assert.equal([...getEl("tokens-body").innerHTML.matchAll(/Lost work<\/th><td[^>]*>unknown</g)].length, 2);
+  assert.doesNotMatch(api.tokensAnswer(old), /lost work/);
 
   // 3. Switch period to 30d and fail: EVERY period element turns to Unknown (HTTP 503); no 7d data remains.
   getEl("window").value = "30d";
