@@ -444,7 +444,8 @@ def checkout(tmp_path, monkeypatch):
     monkeypatch.setattr(change_capture, "resources", lambda: {"product.data": protected})
     alerts = {}
     monkeypatch.setattr(change_audit, "_alert", lambda key, body: alerts.setdefault(key, body))
-    monkeypatch.setattr(change_audit, "_notice", change_audit._alert)
+    record_alert = change_audit._alert
+    monkeypatch.setattr(change_audit, "_alert", lambda key, body, **_: record_alert(key, body))
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
     return root, protected, alerts
 

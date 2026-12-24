@@ -670,6 +670,8 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
 
     Unknown storage or schema is an explicit refusal to report an empty inbox.
     Supervisory consumption is distinct from merely observing a wake receipt.
+    ``count`` is mail to come and read now: readers wake a seat on it. A waiting notice
+    digest is due at the next drain only, so it is reported apart, as ``notice_digests``.
     """
     from lu_machinery.fleet_comms.paths import default_plane_root, local_plane_is_retired, validate_plane_root
 
@@ -700,10 +702,17 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
                 AND (d.deadline_at IS NULL OR d.deadline_at > ?)
                 AND NOT EXISTS (SELECT 1 FROM authority_idempotency i
                     WHERE i.namespace = 'supervisory-consumption:' || d.delivery_id)
-                AND """ + _SUPERVISORY_CLAIM_PREDICATE
-            params = (recipient, _iso(), bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient)), _SUPERVISORY_REQUEST_KIND)
+                AND """ + _SUPERVISORY_CLAIM_PREDICATE + " AND m.kind <> ?"
+            params = (recipient, _iso(), bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient)), _SUPERVISORY_REQUEST_KIND,
+                      NOTICE_DIGEST_KIND)
             count = conn.execute(
                 f"SELECT COUNT(*) FROM authority_deliveries d JOIN comms_messages m USING (message_id) WHERE {where}", params,
+            ).fetchone()[0]
+            digests = conn.execute(
+                """SELECT COUNT(*) FROM authority_deliveries d JOIN comms_messages m USING (message_id)
+                   WHERE d.recipient = ? AND d.state IN ('queued', 'running')
+                     AND (d.deadline_at IS NULL OR d.deadline_at > ?) AND m.kind = ?""",
+                (*params[:2], NOTICE_DIGEST_KIND),
             ).fetchone()[0]
             ids = [row[0] for row in conn.execute(
                 f"SELECT d.message_id FROM authority_deliveries d JOIN comms_messages m USING (message_id) WHERE {where} ORDER BY d.message_id LIMIT ?",
@@ -714,6 +723,7 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
         return {
             "count": count, "ids": ids, "truncated": count > len(ids),
             "probe": "ok", "content_included": False,
+            **({"notice_digests": digests} if digests else {}),
         }
     except Exception:
         # Paths, SQL and message content never leave this read boundary.
@@ -1044,6 +1054,8 @@ class AuthorityService:
         """
         targets = _admit_recipients(recipients, mode=BRIDGE_MODE) if recipients is not None else None
         message_key = idempotency_key or new_id("authority-message-key")
+        if kind == NOTICE_DIGEST_KIND:
+            raise AuthorityServiceError("notice_digest_kind_reserved: use publish_notice")
         with self._write_transaction():
             return self._publish_message_tx(
                 sender=sender,
@@ -1081,14 +1093,16 @@ class AuthorityService:
         even when it comes back: its recorded outcome and its spent attempts must not cover
         a later notice. The next notice starts a new one. A repeated key adds nothing.
         """
-        (target,) = _admit_recipients((recipient,), mode=BRIDGE_MODE)
-        name = _reporting_turn(target.recipient)
+        (asked,) = _admit_recipients((recipient,), mode=BRIDGE_MODE)
+        name = _reporting_turn(asked.recipient)
+        (target,) = _admit_recipients((name,), mode=BRIDGE_MODE)
         text, now_value = _nonempty(body, field="body"), self._now_string(now)
-        payload_sha = _sha256_json({"sender": sender, "recipient": target.recipient, "body": text})
+        payload_sha = _sha256_json({"sender": sender, "recipient": asked.recipient, "body": text})
         with self._write_transaction():
             known = self._check_idempotency_tx("notice", idempotency_key, payload_sha)
             if known is not None:
                 return self.get_message(known)
+            _require_readable_recipients((name,))  # also for a waiting digest: a settled task reads neither
             waiting = self._conn.execute(
                 """SELECT d.delivery_id, d.message_id FROM authority_deliveries d JOIN comms_messages m USING (message_id)
                    WHERE d.recipient = ? AND d.state = 'queued' AND d.attempt_count = 0

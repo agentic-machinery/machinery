@@ -932,3 +932,21 @@ def test_digest_returned_by_a_dead_reader_keeps_its_notices_and_takes_no_new_one
     assert (back["delivery_id"], back["fence_token"]) == (lease.delivery.delivery_id, 2)
     assert "before" in back["body"] and "after" not in back["body"]
     assert "after" in new["body"] and "last" in new["body"] and "before" not in new["body"]
+
+
+def test_a_waiting_digest_is_no_mail_that_wakes_a_seat(plane, capsys):
+    """Defect class: a reader that wakes a seat on the unread count takes a digest for mail that is due now."""
+    from lu_machinery.ops.context_guard import unread_reader
+
+    pending = ("pending", "--recipient", "claude-cto")
+    notice(plane, "quiet")
+    with AuthorityService(root=plane) as service, pytest.raises(AuthorityServiceError, match="notice_digest_kind_reserved"):
+        service.publish_message(sender="codex", body="b", recipients=("claude-cto",), kind="notice-digest")
+    quiet = batch(capsys, *pending)
+    assert (quiet["count"], quiet["ids"], quiet["notice_digests"]) == (0, [], 1)
+    assert batch(capsys, "wait", "--recipient", "claude-cto", "--timeout", "0")["result"] == "timeout"
+    assert unread_reader(plane, pytest.fail)("claude-cto") == 0
+    fill(plane, ("due", "message"))
+    due = batch(capsys, *pending)
+    assert (due["count"], len(due["ids"]), due["truncated"], due["notice_digests"]) == (1, 1, False, 1)
+    assert len(batch(capsys, *ALL)["deliveries"]) == 2
