@@ -3259,8 +3259,11 @@ def _mark_provider_ended(record: dict, path: Path) -> None:
     """Mark the peer's own record as settling: as on main, no input reaches a run whose provider has ended."""
     if "settling_at" not in record:
         record["settling_at"] = store.now()
-        with contextlib.suppress(OSError, ValueError):
+        try:
             store.replace(record, path, require_existing=True)
+        except (OSError, ValueError):  # the old record still says running: without one, no input is accepted either
+            with contextlib.suppress(OSError):
+                path.unlink()
 
 
 def _require_placed_sources(spec: TaskSpec) -> None:

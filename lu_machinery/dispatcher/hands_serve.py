@@ -726,7 +726,7 @@ class Host:
                 self._live_worker(h, launches[-1])
             except Refusal:  # it ended during the write: take back what this call wrote
                 task_inputs.rollback_staged(record["task_id"], rows, created_dir=created, tasks_root=tasks)
-                raise
+                raise Refusal("target_task_not_running") from None
             return {"status": rows[0][2]}
 
     def _live_worker(self, h: str, n: int) -> dict[str, Any]:

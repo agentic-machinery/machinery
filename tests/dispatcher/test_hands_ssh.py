@@ -2192,6 +2192,7 @@ def test_a_repeat_completes_an_interrupted_hand_over_and_keeps_other_links(peer,
 @pytest.mark.parametrize(("case", "code"), [
     ("finished", "target_task_not_running"), ("exiting", "target_task_not_running"),
     ("provider_ended", "target_task_not_running"), ("exits_meanwhile", "target_task_not_running"),
+    ("end_mark_fails_meanwhile", "target_task_not_running"),
     ("fenced", "target_task_not_running"),
     ("replaced", "target_task_not_running"), ("settled_meanwhile", "target_task_not_running"),
     ("unmounted", "target_inputs_not_mounted"), ("full", "more_than_8_inputs"),
@@ -2215,16 +2216,22 @@ def test_a_result_the_peer_may_not_take_is_refused(peer, staged_peer, monkeypatc
         unit = peer.systemd / "units" / f"{pl.unit_name(H, 1)}.json"
         unit.write_text(json.dumps({**json.loads(unit.read_text()), "active": "deactivating"}))
 
+    def end_mark_fails() -> None:  # the provider has ended, the unit still saves its outputs
+        path = peer.host.launch_dir(H, 1) / "out" / ".task" / "task.json"
+        with monkeypatch.context() as disk:
+            disk.setattr(os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError(errno.EIO, "injected fsync failure")))
+            worker._mark_provider_ended(json.loads(path.read_text()), path)
+
     if case == "finished":
         peer.main_exits(1, 0)
     elif case == "exiting":
         exiting()
-    elif case == "exits_meanwhile":
+    elif case.endswith("_meanwhile") and case != "settled_meanwhile":
         write = task_inputs.stage_into_inputs
 
         def write_then_exit(*args: Any, **kwargs: Any) -> Any:
             result = write(*args, **kwargs)
-            exiting()
+            (exiting if case == "exits_meanwhile" else end_mark_fails)()
             return result
         monkeypatch.setattr(task_inputs, "stage_into_inputs", write_then_exit)
     elif case == "fenced":
