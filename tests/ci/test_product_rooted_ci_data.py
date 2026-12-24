@@ -464,7 +464,7 @@ def test_long_neighbouring_tests_start_first_on_different_workers(tmp_path: Path
     )
     assert done.returncode == 0, done.stdout + done.stderr
     logs = {worker: (tmp_path / worker).read_text(encoding="utf-8").split() for worker in ("gw0", "gw1")}
-    assert (logs["gw0"][0], logs["gw1"][0]) == ("long-0", "long-1")
+    assert {logs["gw0"][0], logs["gw1"][0]} == {"long-0", "long-1"}  # either worker may be ready first
     assert sorted(logs["gw0"] + logs["gw1"]) == ["long-0", "long-1"] + ["quick"] * 9
 
 
