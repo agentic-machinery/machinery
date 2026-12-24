@@ -4,8 +4,9 @@ Settlement runs the author's own command, ``record_cf_verdict``, so every check 
 The task record keeps the outcome under ``verdict_record`` and the author gets one line through Fleet Comms.
 
 ``pending`` is written with the terminal record, before the attempt. It stays when GitHub's limit stopped the
-recorder or the supervisor died first, and the hourly cleanup (``worker.settle_left_worktrees``) tries again.
-Recording by hand at any time is safe: the recorder finds the verdict that is already there.
+recorder or the supervisor died first. The hourly cleanup (``worker.settle_left_worktrees``) tries again, and it
+sends a line that Fleet Comms did not take. Recording by hand at any time is safe: the recorder finds the verdict
+that is already there.
 """
 
 from __future__ import annotations
@@ -22,11 +23,12 @@ from typing import Any
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import git, item_owner, store
 
-KEY = "verdict_record"  # {"state": <below>, "text": <the recorder's own words>, "at": <ISO-8601 UTC>}
+# {"state": <below>, "text": <the recorder's own words>, "at": <ISO-8601 UTC>, "told": <message id, None until sent>}
+KEY = "verdict_record"
 PENDING, RECORDED, REFUSED, LEFT = "pending", "recorded", "refused", "left_to_author"
 _SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
-_FAILURES = (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError, sqlite3.Error,
-             subprocess.SubprocessError)
+_FAILURES = (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError, ImportError,
+             sqlite3.Error, subprocess.SubprocessError)
 _LOG = logging.getLogger(__name__)
 
 
@@ -41,21 +43,22 @@ def mark(record: dict[str, Any]) -> None:
         record[KEY] = {"state": PENDING}
 
 
-def pending(record: dict[str, Any]) -> bool:
+def due(record: dict[str, Any]) -> bool:
+    """Whether the verdict is still to be recorded, or its author still to be told."""
     noted = record.get(KEY)
-    return isinstance(noted, dict) and noted.get("state") == PENDING
+    return isinstance(noted, dict) and (noted.get("state") == PENDING or noted.get("told") is None)
 
 
 def settle(record: dict[str, Any]) -> None:
-    """Record the verdict of a review marked ``pending`` and tell its author; never raises."""
-    if not pending(record):
+    """Record the verdict of a finished review and tell its author, whichever is still due; never raises."""
+    if not due(record):
         return
     try:
-        state, text = _record(record)
-        first = "text" not in record[KEY]
-        _save(record, {"state": state, "text": text, "at": store.now()})
-        if state != PENDING or first:  # a limit that lasts for hours is told once
-            _tell(record, state, text)
+        if record[KEY]["state"] == PENDING:
+            state, text = _record(record)
+            _save(record, {"state": state, "text": text, "at": store.now(), "told": None})
+        if record[KEY].get("told") is None:
+            _save(record, {**record[KEY], "told": _tell(record)})
     except _FAILURES as exc:
         _LOG.warning("verdict of %s not settled: %s", record.get("task_id"), type(exc).__name__)
 
@@ -91,33 +94,46 @@ def _record(record: dict[str, Any]) -> tuple[str, str]:
     return (PENDING if GitHubRateLimited.code in text else REFUSED), text
 
 
-def _save(record: dict[str, Any], outcome: dict[str, str]) -> None:
+def _save(record: dict[str, Any], outcome: dict[str, Any]) -> None:
+    """Store ``outcome`` unless a run at the same time got further; ``record`` then holds what is stored."""
     path = store.record_path(record["task_id"])
     with store.task_state_lock(path):
         current = store.read(record["task_id"], record["run_nonce"])
-        if current is not None:
-            store.replace({**current, KEY: outcome}, path, require_existing=True, settlement_retry=True)
-    record[KEY] = outcome
+        if current is None:
+            raise LookupError("the review's record is gone")
+        stored = current[KEY]
+        final = stored["state"] != PENDING
+        same = (stored["state"], stored.get("text")) == (outcome["state"], outcome["text"])
+        # A final state stays, and a limit that lasts for hours keeps its first text, which is told once.
+        if same or not (final or (outcome["state"] == PENDING and "text" in stored)):
+            stored = {**outcome, "told": outcome["told"] or (stored.get("told") if same else None)}
+            store.replace({**current, KEY: stored}, path, require_existing=True, settlement_retry=True)
+    record[KEY] = stored
 
 
-def _line(record: dict[str, Any], state: str, text: str) -> str:
-    review = f"Review {record['task_id']}, PR #{record.get('pr') or 'unknown'}"
+def _line(record: dict[str, Any]) -> str:
+    review, state, text = f"Review {record['task_id']}, PR #{record.get('pr')}", record[KEY]["state"], record[KEY]["text"]
     if state == RECORDED:
-        receipt = json_depth.loads(text.splitlines()[-1], max_depth=8)
+        receipt = json_depth.loads(text.splitlines()[-1], max_depth=8)  # not-a-parameter: our own recorder's receipt
         return f"{review}: {receipt['verdict']} is recorded at {receipt['head']}."
     if state == PENDING:
         return f"{review}: the verdict is not recorded yet, the hourly cleanup tries again: {text}"
     return f"{review}: the verdict is not recorded: {text}"
 
 
-def _tell(record: dict[str, Any], state: str, text: str) -> None:
+def _tell(record: dict[str, Any]) -> str:
+    """Send the line to the pull request's owner of today, else to whoever ordered the review; its message id."""
+    from lu_machinery.fleet_comms import peer_relay
     from lu_machinery.fleet_comms.authority import open_authority_service
 
-    line = _line(record, state, text)
-    key = hashlib.sha256(json.dumps([record["run_nonce"], line]).encode()).hexdigest()
+    owner = None
+    with contextlib.suppress(peer_relay.Refused):  # an unreadable ownership ledger
+        owner = peer_relay._ledger_owner(record["repository"], record.get("pr") or 0)
+    line, seat = _line(record), item_owner.seat_for({**record, "owner": owner} if owner else record)
+    key = hashlib.sha256(json.dumps([record["run_nonce"], seat, line]).encode()).hexdigest()
     with open_authority_service() as service:
         # Alone, not in the digest: the author is waiting for this review.
-        service.publish_message(
-            sender=_SENDER, body=line, recipients=[item_owner.seat_for(record)], idempotency_key="verdict-record-" + key,
+        return service.publish_message(
+            sender=_SENDER, body=line, recipients=[seat], idempotency_key="verdict-record-" + key,
             provenance={"Source": "dispatcher", "Agent": "dispatcher", "Via": "fleet-comms"},
-        )
+        ).message_id

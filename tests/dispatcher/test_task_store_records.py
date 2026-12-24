@@ -13,6 +13,7 @@ import pytest
 
 from lu_machinery.dispatcher import cli, item_owner, lineage, ownership, store, verdict_record, worker
 from lu_machinery.dispatcher.types import ReviewAttempt, TaskSpec
+from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import task_record_store
 from lu_machinery.orchestration.task_record_store import read_task_record
 from lu_machinery.review import record_cf_verdict as recorder
@@ -123,12 +124,16 @@ def finished_review(low_review, item_seats, tmp_path, monkeypatch):
 
     class Plane(service().__class__):
         def publish_message(self, **message):
+            if item_seats.down:
+                raise authority.AuthorityServiceError("plane_down")
             receipt = super().publish_message(**message)
             if receipt.message_id not in [sent for _, _, sent in mail]:
                 mail.append((message["recipients"], message["body"], receipt.message_id))
             return receipt
 
     monkeypatch.setattr(authority, "open_authority_service", lambda: Plane(root=tmp_path / "plane"))
+    monkeypatch.setattr(worker, "_settle_left", lambda *_args: None)  # the cleanup's other work
+    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda *_pr: None)
     item_seats.write("author", "running")
     template = json.loads((store.tasks_dir() / "review-one.json").read_text())
     (store.tasks_dir() / "review-one.json").unlink()
@@ -146,7 +151,8 @@ def finished_review(low_review, item_seats, tmp_path, monkeypatch):
         verdict_record.settle(record)
         return store.read("review-one").get("verdict_record")
 
-    return SimpleNamespace(finish=finish, mail=mail, comments=low_review[1], head=template["worktree_base_sha"])
+    return SimpleNamespace(finish=finish, mail=mail, comments=low_review[1], head=template["worktree_base_sha"],
+                           seats=item_seats)
 
 
 @pytest.mark.parametrize(("reply", "verdict"), [(None, "APPROVED"), (_blocking_reply(["P1"]), "CHANGES_REQUESTED")])
@@ -198,7 +204,6 @@ def test_a_github_limit_is_retried_by_the_hourly_cleanup(finished_review, monkey
         raise GitHubRateLimited(next(resets))
 
     monkeypatch.setattr(recorder, "_pr", limited)
-    monkeypatch.setattr(worker, "_settle_left", lambda *_args: None)
     assert finished_review.finish()["state"] == "pending"
     worker.settle_left_worktrees()
     assert store.read("review-one")["verdict_record"]["state"] == "pending" and len(finished_review.mail) == 1
@@ -208,6 +213,55 @@ def test_a_github_limit_is_retried_by_the_hourly_cleanup(finished_review, monkey
     worker.settle_left_worktrees()
     assert store.read("review-one")["verdict_record"]["state"] == "recorded"
     assert len(finished_review.comments) == 1 and len(finished_review.mail) == 2
+
+
+def test_a_line_fleet_comms_did_not_take_is_sent_by_the_hourly_cleanup(finished_review):
+    """Defect class: the outcome is saved, its message fails once, and the author waits for it for ever."""
+    finished_review.seats.down = True
+    noted = finished_review.finish()
+    assert (noted["state"], noted["told"], finished_review.mail) == ("recorded", None, [])
+    finished_review.seats.down = False
+    worker.settle_left_worktrees()
+    worker.settle_left_worktrees()
+    assert len(finished_review.mail) == 1 and len(finished_review.comments) == 1
+    assert store.read("review-one")["verdict_record"]["told"] == finished_review.mail[0][2]
+
+
+def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(finished_review, monkeypatch):
+    """Defect class: a recovered placed review is handed to its author as done, its verdict an hour later."""
+    from lu_machinery.orchestration import dead_worker_state
+
+    released = []
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: False)
+    monkeypatch.setattr(worker, "_open_placed_run", lambda *_a: SimpleNamespace(
+        recover_after_supervisor_death=lambda: "done", read=lambda: {}, hands=None, settings=None))
+    monkeypatch.setattr(worker, "_collect_placed_artifacts", lambda _run: True)
+    monkeypatch.setattr(worker, "_project_placement", lambda record, _outcome: record.update(status="done"))
+    monkeypatch.setattr(worker, "reconcile_placement", lambda *_a, **_k: released.append(len(finished_review.comments)))
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "_spec", lambda *_a: SimpleNamespace(worktree=None))
+    monkeypatch.setattr(worker.git, "snapshot_delivery", lambda *_a: {})
+    monkeypatch.setattr(worker.change_audit, "settle", lambda *_a, **_k: None)
+    finished_review.finish(status="running", pid=2**30, process_start="gone", placement={"server": "peer"})
+    assert worker._observe(store.read("review-one"))["verdict_record"]["state"] == "recorded"
+    assert released == [0] and len(finished_review.comments) == len(finished_review.mail) == 1  # the place went first
+
+
+def test_a_slower_attempt_never_replaces_a_recorded_outcome(finished_review, monkeypatch):
+    """Defect class: of two attempts at once, the one GitHub limited undoes the other's result and tells the author so."""
+    finished_review.finish()
+    recorded = store.read("review-one")
+    monkeypatch.setattr(verdict_record, "_record", lambda _record: ("pending", "github_rate_limited"))
+    verdict_record.settle({**recorded, "verdict_record": {"state": "pending"}})
+    assert store.read("review-one") == recorded and len(finished_review.mail) == 1
+
+
+def test_the_present_owner_of_the_pull_request_is_told(finished_review, monkeypatch):
+    """Defect class: a pull request changes hands during its review and only the former owner hears the verdict."""
+    finished_review.seats.write("successor", "running")
+    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda *_pr: "successor")
+    finished_review.finish()
+    assert [seats for seats, _, _ in finished_review.mail] == [["successor"]]
 
 
 def test_the_supervisor_records_the_verdict_after_its_result_is_published(sandbox):
@@ -230,7 +284,7 @@ from lu_machinery.dispatcher import verdict_record, worker
 def recorder(record):
     seen = json.loads(Path(sys.argv[1]).read_text())
     return "refused", f"{seen['status']} {seen['verdict_record']['state']}"
-verdict_record._record, verdict_record._tell = recorder, lambda *_: None
+verdict_record._record, verdict_record._tell = recorder, lambda _record: "sent"
 worker.supervise(Path(sys.argv[1]), {}, 10)
 """, str(path)], cwd=sandbox.repo, env=sandbox.env, check=True, timeout=60)
     assert json.loads(path.read_text())["verdict_record"]["text"] == "done pending"

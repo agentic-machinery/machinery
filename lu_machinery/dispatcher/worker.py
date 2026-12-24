@@ -384,6 +384,8 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         item_owner.hand_over([record])
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
+        if placement_reconcile:  # else the caller still reconciles, and the hourly cleanup records the verdict
+            verdict_record.settle(record)
     return record
 
 
@@ -2503,7 +2505,7 @@ def settle_left_worktrees(salvage: bool = False) -> None:
                 record = _observe(record)
             if "owner" in record and _finished(record):
                 owned.append(record)
-            if verdict_record.pending(record):
+            if verdict_record.due(record):
                 unrecorded.append(record)
             if _tree_needs_retry(record):
                 queue = undisposed if record.get("worktree_disposition") is None else retained

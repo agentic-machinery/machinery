@@ -17,8 +17,9 @@ for recorder commands to keep the worktree off Python's import path.
 
 When a review ordered with `--require-review-verdict` for a pull request ends `done`, the dispatcher runs
 `record_cf_verdict` for it at once (`lu_machinery/dispatcher/verdict_record.py`), with every check of the command run
-by hand. Whoever ordered the review gets one line through Fleet Comms. The review's task record keeps the outcome as
-`verdict_record`:
+by hand. The task that owns the pull request at that moment, else whoever ordered the review, gets one line through
+Fleet Comms. The review's task record keeps the outcome as `verdict_record`; `told` is the ID of that message. While it
+is empty, the hourly cleanup sends the line again.
 
 | `state` | Meaning | What to do |
 | --- | --- | --- |
