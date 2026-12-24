@@ -21,6 +21,10 @@ from lu_machinery.common import json_depth
 from lu_machinery.secret_redactor import redact_text
 
 STILL_SECONDS = 600  # not-a-parameter: part of what the "Minutes still" column means
+COLUMNS = (
+    "Lane", "Sessions", "Judged", "Blocked", "Wrongly blocked", "No verdict",
+    "Refused by our hooks", "Minutes still", "Work landed",
+)
 _MAX_DEPTH = 512  # not-a-parameter: every transcript reader's JSON bound
 
 
@@ -116,11 +120,7 @@ def count(sessions: list[Path], since: dt.datetime, until: dt.datetime) -> LaneC
 
 
 def render(rows: list[tuple[str, LaneCounts]], wrong: int | None, landed: list[str]) -> str:
-    out = [
-        "| Lane | Sessions | Judged | Blocked | Wrongly blocked | No verdict | Refused by our hooks "
-        "| Minutes still | Work landed |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-    ]
+    out = [f"| {' | '.join(COLUMNS)} |", f"| {' | '.join('---' for _ in COLUMNS)} |"]
     for index, (lane, row) in enumerate(rows):
         wrongly = "judge the list" if row.blocked and (index or wrong is None) else str(wrong if row.blocked else 0)
         work = landed[index] if index < len(landed) else "not given"
