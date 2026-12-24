@@ -43,8 +43,11 @@ them: the host settings cannot change `provider_args`, and an older watch would 
 
 1. Check that the host's `driver-lanes.local.json` names no `wrapper` for `kube-dojo`. A wrapper replaces the launch
    command, and with it the mode.
-2. Start the lane as usual. The bottom of its screen must show `⏵⏵ auto mode on`.
-3. If it asks whether to trust the folder, answer once by hand. "No, exit" is preselected.
+2. Claude adds the `autoMode` rules of the account to ours. Run `claude auto-mode config` with the lane's
+   `CLAUDE_CONFIG_DIR` and compare it with `claude auto-mode defaults`. If `allow` holds more than the defaults, ask
+   `claude-cto` before you start.
+3. Start the lane as usual. The bottom of its screen must show `⏵⏵ auto mode on`.
+4. If it asks whether to trust the folder, answer once by hand. "No, exit" is preselected.
 
 ## Switch back
 

@@ -54,7 +54,9 @@ An open Claude question (a permission prompt or any other dialog with an "esc to
 footer) stops a lane nobody watches. The guard alerts ``claude-cto`` on the first tick that
 shows it, then hourly while it stays open. It types nothing into such a pane: a digit or
 Enter would answer the question, and "Yes" is preselected for a command that auto mode
-blocked. A finished handoff behind a question takes the forced relaunch path instead.
+blocked. It looks again before each Enter. A handoff behind a question takes the forced
+relaunch path instead, but only when Fleet holds its ``HANDOFF-DONE`` post: an open
+question means an unfinished turn, so a pane line alone proves nothing.
 
 A missing session is logged on every tick. For a lead lane (the CTO) it also
 alerts ``claude-cto`` once it has been missing for 15 minutes, then hourly, with
@@ -183,6 +185,7 @@ ANCHOR_SENDBACK_PREFIX = "ANCHOR CHECK"
 RELAUNCH_SETTLE_SECONDS = 900
 # The last lines of an open Claude question; the exit dialog is answered on its own path.
 CLAUDE_QUESTION_RE = re.compile(r"\besc to cancel\s*$", re.IGNORECASE)
+EXIT_CHOICE_RE = re.compile(r"^\W*1\.\s+(.*)$")
 QUESTION_FOOTER_LINES = 3  # not-a-parameter: the layout of Claude Code's dialogs
 QUESTION_ALERT_LINES = 16  # not-a-parameter: the height of its permission prompt
 # A forced relaunch waits this long for the predecessor's scope and agent to exit before it respawns.
@@ -279,12 +282,19 @@ class ClaudeCompactionState:
     last_post_compact_base_tokens: int | None
 
 
+def exit_dialog_open(text: str) -> bool:
+    """True when choice 1 of the dialog at the end of the pane is "Exit and stop tasks".
+
+    A permission prompt shows the command above its choices, so its last choice 1 is "Yes" whatever the command says.
+    """
+    choices = [match[1] for line in text.splitlines()[-8:] if (match := EXIT_CHOICE_RE.match(line))]
+    return bool(choices) and choices[-1].startswith(EXIT_DIALOG[1])
+
+
 def question_open(text: str) -> bool:
     """True when a Claude pane ends in an open question, other than the exit dialog the guard answers."""
     lines = [line for line in text.splitlines() if line.strip()]
-    if any(marker in line for line in lines[-8:] for marker in EXIT_DIALOG):
-        return False
-    return any(CLAUDE_QUESTION_RE.search(line) for line in lines[-QUESTION_FOOTER_LINES:])
+    return not exit_dialog_open(text) and any(CLAUDE_QUESTION_RE.search(x) for x in lines[-QUESTION_FOOTER_LINES:])
 
 
 def context_pct(kind: str, text: str) -> int | None:
@@ -835,7 +845,7 @@ class Guard:
     repo_root: Path
     tmux: Tmux
     log: Callable[[str], None]
-    send: Callable[[str, str, str, str], None]  # (recipient, body, key, kind)
+    send: Callable[[str, str, str, str], bool | None]  # (recipient, body, key, kind); False when it failed
     handoff_posted: Callable[[str, str], bool]
     unread_count: Callable[[str], int | None] = _unknown_unread
     seat_work: Callable[[], SeatWork] = SeatWork
@@ -887,11 +897,15 @@ class Guard:
             return True
         return False
 
-    def _question_withholds(self, lane: Lane, what: str) -> bool:
-        """True when a question is open right now, so ``what`` must not be typed: any key could answer it."""
-        if lane.kind != "claude" or not question_open(self.tmux.capture(lane.target)):
+    def _type_message(self, lane: Lane, what: str, text: str) -> bool:
+        """Type one line and Enter, except into an open question: any key could answer it."""
+
+        def question() -> str | None:
+            return "question" if lane.kind == "claude" and question_open(self.tmux.capture(lane.target)) else None
+
+        if question() or self.tmux.type_line(lane.target, text, before_enter=question) == "enter_withheld":
+            self.log(f"{lane.name}: question open in the pane; {what} withheld, retry next tick")
             return False
-        self.log(f"{lane.name}: question open in the pane; {what} not typed, retry next tick")
         return True
 
     def _question_alert(self, lane: Lane, s: dict[str, Any], text: str) -> None:
@@ -906,24 +920,24 @@ class Guard:
         if self._seconds_since(s.get("question_alerted")) < LEAD_MISSING_REALERT_SECONDS or self._human(lane):
             return
         stamp = iso(self.now())
-        s["question_alerted"] = stamp
         lines = [line.strip() for line in (redact_text(text) or "").splitlines() if re.search(r"\w", line)]
         tail = " | ".join(lines[-QUESTION_ALERT_LINES:])[-ALERT_DETAIL_CHARS:]
         self.log(f"{lane.name}: question open since {since}; alerting claude-cto")
-        self.send(
+        sent = self.send(
             CTO_INBOX_RECIPIENT,
             f"CTO-ALERT {stamp}: {lane.name} waits for an answer in tmux session {lane.session} (seen since {since}). "
             f"The guard types nothing while it is open. Pane tail: {tail or '(none captured)'}",
             f"question-{lane.name}-{stamp}",
             ALERT,
         )
+        if sent is not False:
+            s["question_alerted"] = stamp
 
     def _nudge(self, lane: Lane, s: dict[str, Any], pct: int | None) -> None:
-        if self._question_withholds(lane, "HANDOFF NOW"):
-            return
         reminder = int(s.get("nudges", 0)) + 1
         body = self._prompt(lane, self._reason(lane, s, pct), reminder)
-        self.tmux.type_into(lane.target, body)
+        if not self._type_message(lane, "HANDOFF NOW", body):
+            return
         stamp = iso(self.now())
         self.send(lane.sender, body, f"{lane.kind}-handoff-{lane.name}-{stamp}", HANDOFF_REQUEST)
         s.update(nudges=reminder, last_nudge=stamp)
@@ -1084,7 +1098,8 @@ class Guard:
             f"next={verdict.next_count}. Add numbered next actions and working-set details to the lane's DB note "
             "or record missing facts in the stream, then post HANDOFF-DONE again."
         )
-        self.tmux.type_into(lane.target, message)
+        if not self._type_message(lane, ANCHOR_SENDBACK_PREFIX, message):
+            return False
         s["anchor_sendbacks"] = sendbacks + 1
         s["done_seen"] = False
         s["done_marks"] = done_lines(text)
@@ -1917,8 +1932,7 @@ class Guard:
 
         Answering ends the agent, so an agent whose scope is not recorded (``recorded`` False) is held instead.
         """
-        tail = "\n".join(text.splitlines()[-8:])
-        if lane.kind != "claude" or not any(marker in tail for marker in EXIT_DIALOG):
+        if lane.kind != "claude" or not exit_dialog_open(text):
             return False
         if not recorded:
             self._hold_unknown(lane, s, "the agent's scope could not be recorded, so the exit dialog was not answered")
@@ -1987,6 +2001,8 @@ class Guard:
         # After two swallowed exits an idle, completed handoff takes the guarded
         # relaunch path even if an exit dialog remains on screen.
         force_exit = lane.kind == "claude" and done and idle and int(s.get("quit_attempts", 0)) >= 2
+        if force_exit and question_open(text):
+            force_exit = self.handoff_posted(lane.sender, floor)
         if not force_exit and self._answer_exit_dialog(lane, s, text, pct, snap, recorded=recorded):
             return
         quit_due = (
@@ -2019,11 +2035,10 @@ class Guard:
                 return
             if not self._unchanged(lane, snap, command, pct):
                 return
-            if self._question_withholds(lane, command):
+            if not self._type_message(lane, command, command):
                 # Counts as a swallowed exit, so the second one leads to the forced relaunch, which types nothing.
                 s["quit_attempts"] = int(s.get("quit_attempts", 0)) + 1
                 return
-            self.tmux.type_into(lane.target, command)
             s["quit_sent"] = iso(self.now())
             s["quit_attempts"] = int(s.get("quit_attempts", 0)) + 1
             self.log(
@@ -2425,10 +2440,10 @@ def cto_lane_paused() -> bool:
         return True
 
 
-def fleet_sender(identity: str, log: Callable[[str], None]) -> Callable[[str, str, str, str], None]:
-    """Publish one guard message as ``identity``; ``kind`` is ``HANDOFF_REQUEST`` or ``ALERT``."""
+def fleet_sender(identity: str, log: Callable[[str], None]) -> Callable[[str, str, str, str], bool]:
+    """Publish one guard message as ``identity``; ``kind`` is ``HANDOFF_REQUEST`` or ``ALERT``. False: not sent."""
 
-    def send(recipient: str, body: str, key: str, kind: str) -> None:
+    def send(recipient: str, body: str, key: str, kind: str) -> bool:
         try:
             from lu_machinery.fleet_comms.authority import AuthorityService
 
@@ -2444,8 +2459,10 @@ def fleet_sender(identity: str, log: Callable[[str], None]) -> Callable[[str, st
                 idempotency_key=key,
             )
             log(f"send {recipient} ok {message.message_id}")
+            return True
         except Exception as exc:  # a Fleet outage must not stop the pane-side handoff
             log(f"send {recipient} failed {type(exc).__name__}: {exc}")
+            return False
 
     return send
 

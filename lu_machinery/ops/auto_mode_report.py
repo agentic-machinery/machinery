@@ -94,13 +94,16 @@ def count(sessions: list[Path], since: dt.datetime, until: dt.datetime) -> LaneC
             previous: dt.datetime | None = None
             for record in _records(path):
                 moment = _when(record)
-                if moment is None or not since <= moment < until:
+                if moment is None:
+                    continue
+                if path == session:
+                    if previous and (moment - previous).total_seconds() > STILL_SECONDS:
+                        inside = min(moment, until) - max(previous, since)  # only the part within the days asked for
+                        total.still_seconds += max(inside.total_seconds(), 0)
+                    previous = moment
+                if not since <= moment < until:
                     continue
                 seen = True
-                if path == session:
-                    if previous and (gap := (moment - previous).total_seconds()) > STILL_SECONDS:
-                        total.still_seconds += gap
-                    previous = moment
                 for item in _content(record):
                     if item.get("type") == "tool_use":
                         call = item.get("input")

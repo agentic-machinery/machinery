@@ -1011,7 +1011,7 @@ def test_a_failed_scope_lookup_holds_the_ordinary_relaunch_and_alerts_after_the_
         h.fake.override["cat"] = subprocess.CompletedProcess([], 0, output, "")
         h.tick("cto")
         h.posted["claude-epics"] = cg.iso(h.moment)
-        h.pane("cto").text = claude_text(71, "HANDOFF-DONE cto", "Move to background and exit", "Exit and stop tasks")
+        h.pane("cto").text = claude_text(71, "HANDOFF-DONE cto", "1. Exit and stop tasks", "2. Move to background and exit")
         h.advance(5)
         h.tick("cto")  # an exit dialog is on screen, but nothing says which scope this agent holds
         assert "exit_evidence" not in h.state["cto"] and "1" not in h.fake.typed("cto")
@@ -1549,12 +1549,12 @@ def test_exit_dialog_is_answered_with_exit_and_stop_tasks(
                 elapsed += 10
                 h.pane(sessions[0]).text = dialog
 
-            before_call(h.guard.tmux, "capture-pane", slow_capture, nth=3)
+            before_call(h.guard.tmux, "capture-pane", slow_capture, nth=4)
         elif scenario == "agent-gone":
             before_call(h.guard.tmux, "ps", lambda: setattr(h.pane("cto"), "agent", None), nth=3)
         elif scenario != "no-dialog":
-            # Captures of a tick: the pane, the check for an open question before /exit, then the polls.
-            before_call(h.guard.tmux, "capture-pane", show_dialog, nth=5 if scenario == "delayed-dialog" else 3)
+            # Captures of a tick: the pane, the checks for an open question before /exit and its Enter, then the polls.
+            before_call(h.guard.tmux, "capture-pane", show_dialog, nth=6 if scenario == "delayed-dialog" else 4)
     else:
         h.pane("cto").text = dialog
     h.advance(5)
@@ -2954,6 +2954,18 @@ def test_an_open_question_alerts_claude_cto_at_once_then_hourly(tmp_path: Path) 
     assert len(cto_alerts(h)) == 3  # a new question is a new alert
 
 
+def test_a_question_alert_that_failed_is_sent_on_the_next_run(tmp_path: Path) -> None:
+    """One Fleet error would hide a waiting lane for an hour."""
+    h = Harness(tmp_path, **{"kube-dojo": claude_pane(20)})
+    h.pane("kube-dojo").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    h.guard.send = lambda *_message: False
+    h.tick("kube-dojo")
+    h.guard.send = h.send
+    h.advance(5)
+    h.tick("kube-dojo")
+    assert len(cto_alerts(h)) == 1
+
+
 def test_no_key_reaches_an_open_question(tmp_path: Path) -> None:
     """HANDOFF NOW plus Enter would choose the preselected Yes and run the blocked command."""
     h = Harness(tmp_path, **{"kube-dojo": claude_pane(75)})
@@ -2967,17 +2979,47 @@ def test_no_key_reaches_an_open_question(tmp_path: Path) -> None:
     assert any("HANDOFF NOW" in text for text in h.fake.typed("kube-dojo"))
 
 
-def test_a_finished_handoff_behind_a_question_is_relaunched_without_typing(tmp_path: Path) -> None:
-    """Withheld exits must not strand a lane whose handoff is done."""
+@pytest.mark.parametrize("opens_at", [1, 2, 3])
+def test_a_message_gets_no_enter_once_a_question_opens(tmp_path: Path, opens_at: int) -> None:
+    """A question that opens while the watch types would get its Enter as the answer."""
+    h = Harness(tmp_path, **{"kube-dojo": claude_pane(20)})
+    lane = next(lane for lane in h.guard.registry.lanes if lane.session == "kube-dojo")
+    question = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    # Capture 1 is the look before the text, capture 2 the look before Enter; there is no third.
+    before_call(h.guard.tmux, "capture-pane", lambda: setattr(h.pane("kube-dojo"), "text", question), nth=opens_at)
+    assert h.guard._type_message(lane, "ANCHOR CHECK", "text") is (opens_at == 3)
+    assert any("Enter" in call for call in h.fake.calls) is (opens_at == 3)
+
+
+def test_a_command_that_quotes_the_exit_dialog_is_still_a_question(tmp_path: Path) -> None:
+    """The exit-dialog answer "1" would approve a command that names the dialog's choices."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
+    h.tick("infra-muse")
+    typed = list(h.fake.typed("infra-muse"))
+    h.pane("infra-muse").text = "\n".join([
+        claude_text(75), " 1. Exit and stop tasks", " 2. Move to background and exit", *BLOCKED_QUESTION[3:],
+    ])
+    h.advance(5)
+    h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == typed
+    assert any("waits for an answer" in alert for alert in cto_alerts(h))
+
+
+@pytest.mark.parametrize("posted", [True, False])
+def test_only_a_posted_handoff_behind_a_question_is_relaunched(tmp_path: Path, posted: bool) -> None:
+    """Withheld exits must not strand a finished lane, and a pane line must not end an unfinished one."""
     h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
     h.tick("infra-muse")
     typed = list(h.fake.typed("infra-muse"))
     h.pane("infra-muse").text = "\n".join(["HANDOFF-DONE infra", claude_text(75), *BLOCKED_QUESTION])
-    for _ in range(3):
+    if posted:
+        lane = next(lane for lane in h.guard.registry.lanes if lane.session == "infra-muse")
+        h.posted[lane.sender] = cg.iso(h.moment)
+    for _ in range(4):
         h.advance(5)
         h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == typed
-    assert any("respawn-pane" in call for call in h.fake.calls)
+    assert any("respawn-pane" in call for call in h.fake.calls) is posted
 
 
 # The table of the auto mode trial, which the watch above makes safe (#3456 AC-07).
@@ -3031,3 +3073,13 @@ def test_the_table_separates_blocks_from_failed_checks_hooks_and_other_lanes(tmp
     assert "By rule: git_destructive 1" in out
 
     assert auto_mode_report.main([*args[:-3], "2027-01-01", "--until", "2027-01-02"]) == 1  # an empty week is no result
+
+
+def test_a_pause_over_the_edge_of_the_week_counts_only_inside_it(tmp_path: Path) -> None:
+    """Whole or dropped edge pauses would make a lane look stiller or busier than it was."""
+    _write_transcript(tmp_path / "p" / "a.jsonl", "kube-dojo", [
+        {"type": "assistant", "timestamp": f"2026-12-28T{clock}:00.000Z", "message": {}} for clock in ("10:40", "11:20")
+    ])
+    since, until = (dt.datetime(2026, 12, 28, 10, 20, tzinfo=dt.UTC), dt.datetime(2026, 12, 28, 11, 0, tzinfo=dt.UTC))
+    row = auto_mode_report.count(auto_mode_report.lane_sessions(tmp_path, "kube-dojo"), since, until)
+    assert (row.sessions, row.still_seconds) == (1, 40 * 60)
