@@ -1101,6 +1101,36 @@ def _lock_is_free(path):
     return True
 
 
+def test_a_writers_wait_records_the_verdict_a_dead_supervisor_left(authority, tmp_path, monkeypatch, capsys):
+    """Defect class (F4 of #3469): the review is done, its supervisor died before the recorder ran, and the writer's wait
+    hands over the reply an hour before the verdict; or it holds the writer's lock while GitHub answers."""
+    from lu_machinery.dispatcher import store, verdict_record
+    from lu_machinery.orchestration import dead_worker_state
+
+    reply = b"finished review"
+    (tmp_path / "review.result").write_bytes(reply)
+    store._write(store.record_path("review"), {
+        "schema_version": 2, "mode": "read-only", "require_review_verdict": True, "status": "done", "task_id": "review",
+        "run_nonce": CHILD_NONCE, "parent_task_id": TASK, "parent_run_nonce": NONCE, "repository": REPO, "pr": 17,
+        "review_branch": BRANCH, "pinned_head": HEAD, "result_sha256": hashlib.sha256(reply).hexdigest(),
+        "verdict_record": {"state": "pending"}}, exclusive=True)
+    recorded = []
+
+    def record(review):
+        recorded.append(_lock_is_free(store.record_path(TASK)))
+        return "recorded", "the recorder's receipt"
+
+    monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: False)
+    monkeypatch.setattr(verdict_record, "_record", record)
+    monkeypatch.setattr(verdict_record, "_tell", lambda _record: "message")
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": "review", "review_nonce": CHILD_NONCE,
+               "timeout": 1}
+    for _look in range(2):
+        assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO()) == 0
+        assert json.loads(capsys.readouterr().out)["result"] == reply.decode()
+    assert recorded == [True] and store.read("review")["verdict_record"]["state"] == "recorded"
+
+
 @pytest.mark.parametrize("status", ["queued", "running"])
 def test_a_review_can_start_while_its_writer_waits_for_it(authority, monkeypatch, capsys, status):
     """Defect class (F1 of #3348): the wait holds the writer's lock, which a queued review needs to start, so the wait
