@@ -34,13 +34,13 @@ So step 3 is right, but we are at its beginning. He names the danger there: "you
 
 ## The nine points today
 
-[#3456](https://github.com/agentic-machinery/machinery/issues/3456) on 24 December, about 09:30 UTC:
+[#3456](https://github.com/agentic-machinery/machinery/issues/3456) on 24 December, 09:35 UTC:
 
 | Point | State | Evidence |
 | --- | --- | --- |
 | 1. Check the dispatcher by running it | **Built**; the two-week count follows | [#3459](https://github.com/agentic-machinery/machinery/pull/3459) landed: 15 seconds, and it caught four old faults that were put back |
 | 2. Medium effort | **Not started** | No task, pull request or setting found; 8 of 9 seats use `high` |
-| 3. Landing in under 45 minutes | **Begun** | First measurement 81 minutes; [#3457](https://github.com/agentic-machinery/machinery/pull/3457), [#3460](https://github.com/agentic-machinery/machinery/pull/3460) and [#3461](https://github.com/agentic-machinery/machinery/pull/3461) are open |
+| 3. Landing in under 45 minutes | **Begun** | First measurement 81 minutes. [#3457](https://github.com/agentic-machinery/machinery/pull/3457) landed; [#3460](https://github.com/agentic-machinery/machinery/pull/3460) and [#3461](https://github.com/agentic-machinery/machinery/pull/3461) are open |
 | 4. Shorter instructions | **Changed:** the binding rules stay as they are on purpose; only double or contradicting text goes | [#3455](https://github.com/agentic-machinery/machinery/pull/3455) landed the list; nothing is removed yet |
 | 5. What we defend against | **Draft**, waits for the council | [#3462](https://github.com/agentic-machinery/machinery/pull/3462), on hold |
 | 6. Does review catch what matters? | **Approved to run** on 27 December; no number yet for repairs after merge | [#3454](https://github.com/agentic-machinery/machinery/pull/3454) landed; the weekly report has [no source](../runbooks/agent-telemetry.md) for that number |
