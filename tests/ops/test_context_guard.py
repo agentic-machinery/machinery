@@ -3020,13 +3020,15 @@ def test_a_command_that_quotes_the_exit_dialog_is_still_a_question(tmp_path: Pat
     assert any("waits for an answer" in alert for alert in cto_alerts(h))
 
 
-def test_quoted_exit_choices_above_the_prompt_get_no_answer(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "quote", [" 1. Exit and stop tasks\n 2. Move to background and exit\n\n", EXIT_SCREEN], ids=["choices", "screen"]
+)
+def test_a_quoted_exit_dialog_above_the_prompt_gets_no_answer(tmp_path: Path, quote: str) -> None:
     """A lane that writes about the exit dialog would receive a stray "1" as a message."""
     h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
     h.tick("infra-muse")
     typed = list(h.fake.typed("infra-muse"))
-    quote = ("The dialog says:", " 1. Exit and stop tasks", " 2. Move to background and exit", "", "")
-    h.pane("infra-muse").text = claude_text(75, *quote) + "\n" * 22
+    h.pane("infra-muse").text = claude_text(75, quote) + "\n" * 22
     h.advance(5)
     h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == typed
@@ -3049,19 +3051,20 @@ def test_only_a_posted_handoff_behind_a_question_is_relaunched(tmp_path: Path, p
     assert any("respawn-pane" in call for call in h.fake.calls) is posted
 
 
-def test_a_handoff_posted_before_the_prompt_is_relaunched_behind_a_question(tmp_path: Path) -> None:
-    """A lane that hands off early, as its prompt asks, would stand behind the question for good."""
+@pytest.mark.parametrize(("minutes", "relaunched"), [(1, True), (0, False)], ids=["own-post", "predecessor-post"])
+def test_an_early_handoff_behind_a_question_is_relaunched(tmp_path: Path, minutes: int, relaunched: bool) -> None:
+    """An early handoff would stand behind the question for good, or an old post would end a fresh agent."""
     h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
     h.tick("infra-muse")
     lane = next(lane for lane in h.guard.registry.lanes if lane.session == "infra-muse")
-    h.advance(1)
-    h.posted[lane.sender] = cg.iso(h.moment)
+    h.advance(minutes)
+    h.posted[lane.sender] = cg.iso(h.moment)  # with 0 minutes: the second in which the watch first saw this agent
     h.pane("infra-muse").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
     for _ in range(4):
         h.advance(5)
         h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == []
-    assert any("respawn-pane" in call for call in h.fake.calls)
+    assert any("respawn-pane" in call for call in h.fake.calls) is relaunched
 
 
 # The table of the auto mode trial, which the watch above makes safe (#3456 AC-07).
