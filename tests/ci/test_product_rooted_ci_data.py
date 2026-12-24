@@ -460,6 +460,7 @@ def test_long_neighbouring_tests_start_first_on_different_workers(tmp_path: Path
         [sys.executable, "-m", "pytest", "-p", "machinery_ci_recorder", "-p", "no:cacheprovider", "-q",
          "-n", "2", "--dist=worksteal", "-o", "timeout=120", f"--rootdir={tmp_path}", "test_order.py"],
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path)}, capture_output=True, text=True, timeout=90,
+        check=False,
     )
     assert done.returncode == 0, done.stdout + done.stderr
     logs = {worker: (tmp_path / worker).read_text(encoding="utf-8").split() for worker in ("gw0", "gw1")}
