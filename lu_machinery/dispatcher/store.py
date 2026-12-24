@@ -1434,7 +1434,7 @@ def parse_utc_timestamp(value: object) -> datetime | None:
 
 
 # Covers a clock set back during a run, a peer's clock, and the setup between creating the tree and started_at.
-_RUN_CUTOFF_MARGIN_S = 3600.0
+_RUN_CUTOFF_MARGIN_S = 3600.0  # not-a-parameter: part of the proof that run_cutoff gives, not a setting to tune
 
 
 def run_cutoff(run: dict) -> float | None:
