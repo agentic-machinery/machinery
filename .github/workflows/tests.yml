@@ -731,6 +731,27 @@ jobs:
               def pytest_itemcollected(self, item):
                   self.collected.append(item.nodeid)
 
+              @pytest.hookimpl(trylast=True)
+              def pytest_collection_modifyitems(self, config, items):
+                  # worksteal gives each worker one block of neighbouring tests
+                  # and never takes a worker's last two. The scanner tests, seven
+                  # neighbours of up to minutes each, ran one after another while
+                  # the other workers stood idle. Start every block with its share
+                  # of the tests that ask for more than the default time limit.
+                  default = float(config.getini("timeout") or 0)
+                  marks = [item.get_closest_marker("timeout") for item in items]
+                  long = [item for item, mark in zip(items, marks) if mark and mark.args and mark.args[0] > default]
+                  rest = [item for item in items if item not in long]
+                  workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+                  ordered = []
+                  for worker in range(workers):
+                      share = long[worker::workers]
+                      block = (len(items) - len(ordered)) // (workers - worker)  # xdist's own block size
+                      fill = max(block - len(share), 0)
+                      ordered += share + rest[:fill]
+                      del rest[:fill]
+                  items[:] = ordered
+
               def pytest_collectreport(self, report):
                   if report.failed:
                       self.collect_errors += 1
