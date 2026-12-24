@@ -45,7 +45,7 @@ So step 3 is right, but we are at its beginning. He names the danger there: "you
 | 5. What we defend against | **Draft**, waits for the council | [#3462](https://github.com/agentic-machinery/machinery/pull/3462), on hold |
 | 6. Does review catch what matters? | **Approved to run** on 27 December; no number yet for repairs after merge | [#3454](https://github.com/agentic-machinery/machinery/pull/3454) landed; the weekly report has [no source](../runbooks/agent-telemetry.md) for that number |
 | 7. One coordinator in auto mode for a week | **Prepared**; waits to land and for a release | [#3458](https://github.com/agentic-machinery/machinery/pull/3458) is open |
-| 8. The missing pages | **Read**, except the shared session | This page |
+| 8. The missing pages | **Partly read:** the adoption steps, yes; the settings page only through its documentation; the shared session not yet | [Two pages behind a login](#two-pages-behind-a-login) |
 | 9. Final page | **Not due** | Needs the results of 1 to 7 |
 
 <a id="2-try-medium-effort-for-everyday-claude-coding"></a>**The trial of point 2.** His screenshot shows "Opus 5.6 Medium", and his team writes: ["Start with medium effort, which is the default"](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/). We chose `high` in August for older models, and our own pages disagree: the rules core says `high`, the [shared doctrine](../../agents_extensions/shared/rules/fleet-shared-doctrine.md) `medium`. So run the next 40 everyday Claude tasks at `medium` and `high` in turn, without security code, reviews, Ukrainian or coordinators. Keep `medium` only if first reviews approve as often and time or allowance per change falls. Forty tasks show only a large difference.
@@ -75,7 +75,7 @@ So step 3 is right, but we are at its beginning. He names the danger there: "you
 
 ## What does not fit us
 
-- **His cloud, mostly.** Our first version said that only our test runs are in the cloud. That was wrong: our agents already run without a personal computer switched on, which is the main thing he gained. His way still adds a fresh machine for each session, with no old worktrees to clean up, and room when ours is full. It adds no allowance: a session ["counts toward your plan's usage limits"](https://code.claude.com/docs/en/claude-code-on-the-web). So keep it for [test runs](../runbooks/cloud-test-runs.md), and as a reserve for simple, separate tasks when agents wait more than an hour a day for a free place.
+- **His cloud, mostly.** Our first version said that only our test runs are in the cloud. That was wrong: our agents already run without a personal computer switched on, which is the main thing he gained. His way still adds a fresh machine for each session, with no old worktrees to clean up, and room when ours is full. It adds no allowance: a session ["counts toward your plan's usage limits"](https://code.claude.com/docs/en/claude-code-on-the-web). So keep it for [test runs](../runbooks/cloud-test-runs.md). For coding, the reserve named in #3456 is another product, Codex cloud agents: simple, separate tasks, once agents wait more than an hour a day for a free place, and after a check whether they use the same weekly limit.
 - **Projects.** They are in beta and run only Claude, and their cloud threads [do not read](https://code.claude.com/docs/en/claude-projects) a repository's hooks and permission rules, so our guards would not apply.
 - **[Self-hosted environments](https://code.claude.com/docs/en/self-hosted-environments)**, which his team [uses](https://x.com/bcherny/status/2135823407191335003). They run only Claude Code and need a Team or Enterprise plan.
 - **Auto mode for unattended workers.** There a model judges each action. Our fixed tool lists and guard hooks give the same answer every time.
@@ -84,7 +84,7 @@ So step 3 is right, but we are at its beginning. He names the danger there: "you
 
 1. **Order a result with a number, larger than seems possible.** "Pages open in under half a second; keep going until they do" beats a list of steps.
 2. **Ask to be shown:** "Explain this as a page with a drawing."
-3. **After a wrong answer, ask his question:** "what is the context Claude would have needed to do this better?" Have the answer written down where it belongs.
+3. **After a wrong answer, ask [his question](https://x.com/bcherny/status/2135821795576156378):** "what is the context Claude would have needed to do this better?" Have the answer written down where it belongs.
 4. **In hands-on Claude Code sessions, use auto mode (Shift+Tab) and medium effort.** Still look at anything that cannot be undone.
 
 ## Two pages behind a login
@@ -96,4 +96,4 @@ So step 3 is right, but we are at its beginning. He names the danger there: "you
 
 ## How the numbers were made
 
-Measured on 2026-12-24. Signatures: commits on `main` since 24 November with an `X-Agent` line, at `a13801dcb`; the other two are a bot's dependency updates. Running tasks: the Monitor at 09:25 UTC. Tokens and first reviews: #3455. Landing time: #3460. Dispatcher repairs: commit titles in `git log` at `bedc829ee`. The [first version](https://github.com/agentic-machinery/machinery/pull/3452) holds the longer reasons for points 1 to 6. Security settings of single seats do not belong in a public document; they go to the CTO directly.
+Measured on 2026-12-24. Signatures: commits on `main` since 24 November with an `X-Agent` line, at `a13801dcb`; the other two are a bot's dependency updates. Running tasks: the Monitor at 09:25 UTC. Tokens and first reviews: #3455. Landing time: #3460. Dispatcher repairs: commit titles in `git log` at `bedc829ee`. The [first version](https://github.com/agentic-machinery/machinery/pull/3452) holds the longer reasons for points 1 to 6 and the word counts that #3455 compares with. Security settings of single seats do not belong in a public document; they go to the CTO directly.
