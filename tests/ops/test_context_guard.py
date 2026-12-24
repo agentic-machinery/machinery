@@ -2912,7 +2912,8 @@ def test_wake_reaches_an_idle_program_through_a_real_terminal(tmp_path: Path, mo
             minutes += 5
             h.tick("cto")
         for _ in range(100):
-            if received.exists():
+            # The shell creates the file before it writes, so wait for a whole line.
+            if received.exists() and received.read_text(encoding="utf-8").endswith("\n"):
                 break
             cg.time.sleep(0.05)
         assert minutes <= 20, h.logs
