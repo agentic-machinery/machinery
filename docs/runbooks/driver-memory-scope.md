@@ -476,7 +476,8 @@ Both messages name the limit and say to run one test process at a time, by name.
   without `bash -c`, gets the limit but neither message nor higher score: such a script can be what starts the
   provider, as `cursor-agent` is.
 - The worker's environment sets `SHLVL=1`. Without it bash takes a command whose input is a socket, as Claude Code's
-  is, for a remote login and reads `.bashrc` instead of `BASH_ENV`.
+  is, for a remote login and reads `.bashrc` instead of `BASH_ENV`. `worker_shell.bash` reads `.bashrc` for such a
+  command itself, because a host can set variables there before the line that returns for a command.
 - Coordinator turns run in write mode and get the same limits and messages. Read-only workers have the 8 GiB
   cap alone; their task record names it at settlement.
 - A pytest started with `-I` or its own `PYTHONPATH` has only the worker's cap.

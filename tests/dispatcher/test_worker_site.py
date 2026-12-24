@@ -300,6 +300,7 @@ def test_a_worker_that_lost_nothing_sees_nothing(tmp_path) -> None:
 @SHELLS
 def test_a_command_runs_as_it_would_without_the_file(tmp_path, options) -> None:
     """Defect class: the file changes how a command starts, what it sees, or how it ends (#3470, review rounds 1, 2)."""
+    (tmp_path / ".bashrc").write_text("echo only for a socket\n")
     (tmp_path / ".profile").write_text("echo profile; export COUNT=$((COUNT + 1)); in_profile() { :; }\n")
     commands = (
         'echo "$0 $# $2 $- $SHELLOPTS $BASHOPTS $REPLY $COUNT $LINENO"; trap -p; declare -F; echo /none*; cat; false | true',
@@ -345,13 +346,14 @@ def test_a_provider_that_a_script_starts_stays_below_its_commands(tmp_path) -> N
     assert result.stderr.count("MEMORY LIMIT") == 1
 
 
-def test_a_command_whose_input_is_a_socket_reads_the_shell_file(worker_env) -> None:
-    """Defect class: bash takes such a command, as Claude Code starts it, for a remote login and skips the file."""
+def test_a_command_whose_input_is_a_socket_reads_the_shell_file_and_bashrc(tmp_path, worker_env) -> None:
+    """Defect class: bash takes such a command, as Claude Code starts it, for a remote login and reads only one of them."""
+    (tmp_path / ".bashrc").write_text("export OF_THE_HOST=set\nreturn\nOF_THE_HOST=interactive\n")
     ours, theirs = socket.socketpair()
     with ours, theirs:
-        result = subprocess.run(["bash", "-c", "echo $LU_COMMAND_SHELL"], stdin=theirs, capture_output=True, text=True,
-                                env=worker_env, timeout=30, check=True)
-    assert result.stdout == "1\n"
+        result = subprocess.run(["bash", "-c", "echo $LU_COMMAND_SHELL $OF_THE_HOST"], stdin=theirs, capture_output=True,
+                                text=True, env={**worker_env, "HOME": str(tmp_path)}, timeout=30, check=True)
+    assert result.stdout == "1 set\n"
 
 
 def test_only_a_write_worker_reads_the_shell_file(tmp_path, sources_product_root, monkeypatch) -> None:

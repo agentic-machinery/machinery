@@ -7,6 +7,11 @@
 [[ -z ${LU_COMMAND_SHELL-} && -n ${BASH_EXECUTION_STRING+set} ]] || return 0
 export LU_COMMAND_SHELL=1
 
+# Without SHLVL=1 (environment.child_env) bash reads this file in place of BASH_ENV for a command whose input is a
+# socket. Hosts set variables there, so such a command still gets it.
+# shellcheck source=/dev/null
+if [[ -S /dev/stdin && -r ~/.bashrc ]]; then source ~/.bashrc; fi
+
 _lu_worker_memory() {
   local group name value kills=0 limit=max
   # Above the provider's 500 (worker._raise_child_oom_score_adj). The kernel counts the difference as half of the
