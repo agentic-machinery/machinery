@@ -898,6 +898,34 @@ def test_claude_still_forwards_other_provider_arguments(launch_with_usage) -> No
     assert "synthetic" in command
 
 
+@pytest.mark.rules_core_absent
+@pytest.mark.parametrize(
+    ("forwarded", "attached"),
+    (
+        (("--permission-mode", "auto"), True),
+        (("--permission-mode=auto",), True),
+        (("--permission-mode", "plan"), False),
+        (("--dangerously-skip-permissions",), False),
+    ),
+)
+def test_only_a_lane_in_auto_mode_gets_the_lane_settings(forwarded, attached, launch_with_usage, tmp_path) -> None:
+    """Without them the lane waits at a question; with them another lane would lose its own mode."""
+    argv = tmp_path / "argv"
+    result = launch_with_usage(
+        "50", "--epic", "infra", "lane prompt", "--", *forwarded, env={"LAUNCHER_DRY_RUN_ARGV_FILE": str(argv)}
+    )
+    assert result.returncode == 0, result.stderr
+    command = argv.read_text(encoding="utf-8").split("\0")
+    assert command.count("--settings") == int(attached)
+    assert set(forwarded) <= set(command)
+    if attached:
+        settings = json.loads(command[command.index("--settings") + 1])
+        assert settings["permissions"] == {"denyInsteadOfPrompting": True}
+        assert settings.keys() == {"permissions", "autoMode"} and settings["autoMode"].keys() == {"allow"}
+        # Without "$defaults" the list would replace Claude Code's own exceptions.
+        assert settings["autoMode"]["allow"][0] == "$defaults" and len(settings["autoMode"]["allow"]) == 2
+
+
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh"))
 @pytest.mark.parametrize("model", ((), ("--model", "fable")))
 @pytest.mark.parametrize("separator", ((), ("--",)))

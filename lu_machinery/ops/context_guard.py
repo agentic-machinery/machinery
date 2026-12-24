@@ -50,6 +50,12 @@ handoff
     text) while no predecessor process remains: that relaunch is retried once on
     the next tick, and a second refusal alerts as any other failure.
 
+An open Claude question (a permission prompt or any other dialog with an "esc to cancel"
+footer) stops a lane nobody watches. The guard alerts ``claude-cto`` on the first tick that
+shows it, then hourly while it stays open. It types nothing into such a pane: a digit or
+Enter would answer the question, and "Yes" is preselected for a command that auto mode
+blocked. A finished handoff behind a question takes the forced relaunch path instead.
+
 A missing session is logged on every tick. For a lead lane (the CTO) it also
 alerts ``claude-cto`` once it has been missing for 15 minutes, then hourly, with
 what tmux reported; a socket file gone while tmux servers still run is named as
@@ -175,6 +181,10 @@ LAUNCHER_EXIT_RE = re.compile(rf"{re.escape(EXIT_MARKER)}(-?\d+) id=([0-9a-f]{{3
 ANCHOR_MAX_SENDBACKS = 3
 ANCHOR_SENDBACK_PREFIX = "ANCHOR CHECK"
 RELAUNCH_SETTLE_SECONDS = 900
+# The last lines of an open Claude question; the exit dialog is answered on its own path.
+CLAUDE_QUESTION_RE = re.compile(r"\besc to cancel\s*$", re.IGNORECASE)
+QUESTION_FOOTER_LINES = 3  # not-a-parameter: the layout of Claude Code's dialogs
+QUESTION_ALERT_LINES = 16  # not-a-parameter: the height of its permission prompt
 # A forced relaunch waits this long for the predecessor's scope and agent to exit before it respawns.
 PREDECESSOR_EXIT_SECONDS = 60
 # An ordinary relaunch held because the predecessor's scope is unknown alerts claude-cto after this long.
@@ -267,6 +277,14 @@ class ClaudeCompactionState:
     compaction_count: int | None
     last_compact_pre_tokens: int | None
     last_post_compact_base_tokens: int | None
+
+
+def question_open(text: str) -> bool:
+    """True when a Claude pane ends in an open question, other than the exit dialog the guard answers."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if any(marker in line for line in lines[-8:] for marker in EXIT_DIALOG):
+        return False
+    return any(CLAUDE_QUESTION_RE.search(line) for line in lines[-QUESTION_FOOTER_LINES:])
 
 
 def context_pct(kind: str, text: str) -> int | None:
@@ -869,7 +887,40 @@ class Guard:
             return True
         return False
 
+    def _question_withholds(self, lane: Lane, what: str) -> bool:
+        """True when a question is open right now, so ``what`` must not be typed: any key could answer it."""
+        if lane.kind != "claude" or not question_open(self.tmux.capture(lane.target)):
+            return False
+        self.log(f"{lane.name}: question open in the pane; {what} not typed, retry next tick")
+        return True
+
+    def _question_alert(self, lane: Lane, s: dict[str, Any], text: str) -> None:
+        """Alert claude-cto when a question is open in the lane's pane, then hourly until it closes."""
+        if not question_open(text):
+            since = s.pop("question_since", None)
+            s.pop("question_alerted", None)
+            if since:
+                self.log(f"{lane.name}: question closed, open for up to {int(self._seconds_since(since) // 60)} min")
+            return
+        since = s.setdefault("question_since", iso(self.now()))
+        if self._seconds_since(s.get("question_alerted")) < LEAD_MISSING_REALERT_SECONDS or self._human(lane):
+            return
+        stamp = iso(self.now())
+        s["question_alerted"] = stamp
+        lines = [line.strip() for line in (redact_text(text) or "").splitlines() if re.search(r"\w", line)]
+        tail = " | ".join(lines[-QUESTION_ALERT_LINES:])[-ALERT_DETAIL_CHARS:]
+        self.log(f"{lane.name}: question open since {since}; alerting claude-cto")
+        self.send(
+            CTO_INBOX_RECIPIENT,
+            f"CTO-ALERT {stamp}: {lane.name} waits for an answer in tmux session {lane.session} (seen since {since}). "
+            f"The guard types nothing while it is open. Pane tail: {tail or '(none captured)'}",
+            f"question-{lane.name}-{stamp}",
+            ALERT,
+        )
+
     def _nudge(self, lane: Lane, s: dict[str, Any], pct: int | None) -> None:
+        if self._question_withholds(lane, "HANDOFF NOW"):
+            return
         reminder = int(s.get("nudges", 0)) + 1
         body = self._prompt(lane, self._reason(lane, s, pct), reminder)
         self.tmux.type_into(lane.target, body)
@@ -1084,6 +1135,8 @@ class Guard:
             text = self.tmux.capture(lane.target)
             pct = context_pct(lane.kind, text)
             snap = self.tmux.snapshot(lane.target, AGENT_COMMANDS[lane.kind])
+            if lane.kind == "claude":
+                self._question_alert(lane, s, text if snap.agent is not None else "")
             if s["phase"] == "watch":
                 self._watch(lane, st, s, text, pct, snap)
                 if lane.lead and lane.kind == "claude":
@@ -1781,7 +1834,7 @@ class Guard:
             return
         self._enter_handoff(s, pct, done=False)
         self._nudge(lane, s, pct)
-        self.log(f"{lane.name} watch -> handoff: HANDOFF NOW sent")
+        self.log(f"{lane.name} watch -> handoff: HANDOFF NOW {'sent' if s['nudges'] else 'withheld'}")
         self._record_scope(lane, st, s, snap, pct)
 
     def _predecessor_remains(self, s: dict[str, Any], snap: PaneSnapshot) -> str | None:
@@ -1966,6 +2019,10 @@ class Guard:
                 return
             if not self._unchanged(lane, snap, command, pct):
                 return
+            if self._question_withholds(lane, command):
+                # Counts as a swallowed exit, so the second one leads to the forced relaunch, which types nothing.
+                s["quit_attempts"] = int(s.get("quit_attempts", 0)) + 1
+                return
             self.tmux.type_into(lane.target, command)
             s["quit_sent"] = iso(self.now())
             s["quit_attempts"] = int(s.get("quit_attempts", 0)) + 1
@@ -1998,8 +2055,12 @@ class Guard:
             return
         renudge_due = self._seconds_since(s.get("last_nudge")) >= self.setting("handoff_renudge_seconds")
         if not done and renudge_due and not self._human(lane):
+            before = int(s.get("nudges", 0))
             self._nudge(lane, s, pct)
-            self.log(f"{lane.name} handoff ctx_pct={pct}: HANDOFF NOW re-sent (reminder {s['nudges']})")
+            if int(s.get("nudges", 0)) > before:
+                self.log(f"{lane.name} handoff ctx_pct={pct}: HANDOFF NOW re-sent (reminder {s['nudges']})")
+            else:
+                self._stall_alert(lane, s, waited)
             return
         self.log(
             f"{lane.name} handoff ctx_pct={pct} waited={waited}s done={done} idle={idle} "

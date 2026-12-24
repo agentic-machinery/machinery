@@ -1548,11 +1548,12 @@ def test_exit_dialog_is_answered_with_exit_and_stop_tasks(
                 elapsed += 10
                 h.pane(sessions[0]).text = dialog
 
-            before_call(h.guard.tmux, "capture-pane", slow_capture, nth=2)
+            before_call(h.guard.tmux, "capture-pane", slow_capture, nth=3)
         elif scenario == "agent-gone":
             before_call(h.guard.tmux, "ps", lambda: setattr(h.pane("cto"), "agent", None), nth=3)
         elif scenario != "no-dialog":
-            before_call(h.guard.tmux, "capture-pane", show_dialog, nth=4 if scenario == "delayed-dialog" else 2)
+            # Captures of a tick: the pane, the check for an open question before /exit, then the polls.
+            before_call(h.guard.tmux, "capture-pane", show_dialog, nth=5 if scenario == "delayed-dialog" else 3)
     else:
         h.pane("cto").text = dialog
     h.advance(5)
@@ -2918,3 +2919,61 @@ def test_wake_reaches_an_idle_program_through_a_real_terminal(tmp_path: Path, mo
         assert len(lines) == 1 and lines[0].startswith("INBOX WAKE (") and "1 unread" in lines[0], (lines, h.logs)
     finally:
         run(["tmux", "kill-server"])
+
+
+# The end of a real Claude Code 2.1.357 pane after three blocked commands in a row.
+BLOCKED_QUESTION = (
+    " │ Auto mode needs your confirmation for this command.",
+    " │ 3 consecutive actions were blocked. Please review the transcript before continuing.",
+    " ⚠ Claude Code will automatically block this request in 1:50, to avoid holding up an unattended session",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. Yes, and don’t ask again for: git push *",
+    "   3. No",
+    "",
+    " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+)
+
+
+def test_an_open_question_alerts_claude_cto_at_once_then_hourly(tmp_path: Path) -> None:
+    """A lane that waits for an answer nobody gives would stand still unseen."""
+    h = Harness(tmp_path, **{"kube-dojo": claude_pane(20)})
+    h.tick("kube-dojo")
+    assert not cto_alerts(h)
+    asked = h.pane("kube-dojo").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    for _ in range(13):  # one hour of 5-minute ticks
+        h.tick("kube-dojo")
+        h.advance(5)
+    alerts = cto_alerts(h)
+    assert len(alerts) == 2 and "kube-dojo waits for an answer" in alerts[0] and "Do you want to proceed?" in alerts[0]
+    h.pane("kube-dojo").text = claude_text(20)
+    h.tick("kube-dojo")
+    h.pane("kube-dojo").text = asked
+    h.tick("kube-dojo")
+    assert len(cto_alerts(h)) == 3  # a new question is a new alert
+
+
+def test_no_key_reaches_an_open_question(tmp_path: Path) -> None:
+    """HANDOFF NOW plus Enter would choose the preselected Yes and run the blocked command."""
+    h = Harness(tmp_path, **{"kube-dojo": claude_pane(75)})
+    h.pane("kube-dojo").text = "\n".join([claude_text(75), *BLOCKED_QUESTION])
+    h.tick("kube-dojo")
+    h.advance(5)
+    h.tick("kube-dojo")
+    assert h.fake.typed("kube-dojo") == []
+    h.pane("kube-dojo").text = claude_text(75)
+    h.tick("kube-dojo")
+    assert any("HANDOFF NOW" in text for text in h.fake.typed("kube-dojo"))
+
+
+def test_a_finished_handoff_behind_a_question_is_relaunched_without_typing(tmp_path: Path) -> None:
+    """Withheld exits must not strand a lane whose handoff is done."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
+    h.tick("infra-muse")
+    typed = list(h.fake.typed("infra-muse"))
+    h.pane("infra-muse").text = "\n".join(["HANDOFF-DONE infra", claude_text(75), *BLOCKED_QUESTION])
+    for _ in range(3):
+        h.advance(5)
+        h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == typed
+    assert any("respawn-pane" in call for call in h.fake.calls)
