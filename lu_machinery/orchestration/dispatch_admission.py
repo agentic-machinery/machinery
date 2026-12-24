@@ -4033,12 +4033,11 @@ def _charge_belongs_to_orchestrator(
     tasks_dir: Path,
     task_id: str,
     charge_doc: Mapping[str, Any],
-    records_by_id: Mapping[str, Mapping[str, Any]],
+    hot_turns: Mapping[str, bool],
 ) -> bool:
     """Whether an open placement charge occupies a fleet-wide orchestrator slot (#2960)."""
-    hot = records_by_id.get(task_id)
-    if hot is not None:
-        return orchestrator_stream(hot) is not None
+    if task_id in hot_turns:
+        return hot_turns[task_id]
     archived_path = task_record_store.archived_task_record_path(tasks_dir, task_id)
     try:
         archived_raw = read_regular_task_record_bytes(archived_path)
@@ -4076,20 +4075,23 @@ def _verified_live_orchestrators(
     except FileNotFoundError:
         return ()
     alive = pid_alive or process_alive
-    records = strict_task_inventory_in(tasks_dir, include_archive=False)
-    open_charges = _open_placement_charges(tasks_dir)
-    records_by_id: dict[str, dict[str, Any]] = {state["task_id"]: state for state in records}
-    live_ids: list[str] = []
-    seen_live: set[str] = set()
-    for state in records:
+    # Every record is checked, but only the active turns are kept: a store holds tens of thousands of others.
+    hot_turns: dict[str, bool] = {}
+    active_turns: list[dict[str, Any]] = []
+    for state in iter_strict_task_inventory(tasks_dir, include_archive=False):
         task_id = state["task_id"]
         status = state.get("status")
         if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
             raise ValueError(f"malformed status on {task_id}")
         # Validate orchestrator metadata without swallowing ValueError so a damaged field cannot conceal a live turn.
-        is_orchestrator = orchestrator_stream(state) is not None
-        if not is_orchestrator or status not in ACTIVE_STATUSES:
-            continue
+        hot_turns[task_id] = orchestrator_stream(state) is not None
+        if hot_turns[task_id] and status in ACTIVE_STATUSES:
+            active_turns.append(state)
+    open_charges = _open_placement_charges(tasks_dir)
+    live_ids: list[str] = []
+    seen_live: set[str] = set()
+    for state in active_turns:
+        task_id, status = state["task_id"], state["status"]
         if is_placed(state):
             live_ids.append(task_id)
             seen_live.add(task_id)
@@ -4134,7 +4136,7 @@ def _verified_live_orchestrators(
     for charge_task_id, _charge_nonce, charge_doc in open_charges:
         if charge_task_id in seen_live:
             continue
-        if _charge_belongs_to_orchestrator(tasks_dir, charge_task_id, charge_doc, records_by_id):
+        if _charge_belongs_to_orchestrator(tasks_dir, charge_task_id, charge_doc, hot_turns):
             live_ids.append(charge_task_id)
             seen_live.add(charge_task_id)
     return tuple(live_ids)
@@ -4176,15 +4178,24 @@ def count_turn_children_by_slot(
     parent_task_id: str,
     parent_run_nonce: str | None = None,
 ) -> tuple[int, int]:
-    """Count non-terminal ``(general, review)`` child runs for one orchestrator turn; fail closed."""
+    """Count non-terminal ``(general, review)`` child runs for one orchestrator turn; fail closed.
+
+    A file last written before the turn started (``store.run_cutoff``) cannot be its child and is not read. A turn
+    without a nonce, or whose own record cannot be read, has no known start: every record is read.
+    """
+    from lu_machinery.dispatcher import store
+
+    not_before = None
+    if parent_run_nonce is not None:
+        with contextlib.suppress(OSError, ValueError):
+            not_before = store.run_cutoff(store.read(parent_task_id, parent_run_nonce, tasks_root=tasks_dir) or {})
     try:
-        records = strict_task_inventory_in(tasks_dir, include_archive=True)
+        records = [record for record in iter_strict_task_inventory(tasks_dir, not_before=not_before)
+                   if record.get("parent_task_id") == parent_task_id]
     except ValueError as exc:
         raise ValueError(f"{exc}: cannot verify turn child count") from None
     run_slots: dict[tuple[str, str], bool] = {}
     for record in records:
-        if record.get("parent_task_id") != parent_task_id:
-            continue
         rec_parent_nonce = record.get("parent_run_nonce")
         if rec_parent_nonce is not None and not _is_valid_run_identity(rec_parent_nonce):
             raise ValueError(f"malformed parent_run_nonce on {record['task_id']}: cannot verify turn child count")
