@@ -1219,6 +1219,48 @@ def test_placed_relay_replays_only_unanswered_admitted_reads(tmp_path, protocol_
     assert "PRIVATE-DIAGNOSTIC" not in json.dumps(evidence)
 
 
+@pytest.mark.parametrize("probe,alive", [([], True), ([503], False), ([None, None, None, "tool-error"], False)])
+def test_one_slow_read_ends_the_run_only_if_the_service_is_gone(tmp_path, protocol_server, monkeypatch, probe, alive):
+    """One slow outside page killed the provider and lost its whole review, though the service answered every other read."""
+    import socket
+    import threading
+
+    from lu_machinery.ops import verify_run
+    from tests.wait_helpers import wait_until
+
+    stopped = []
+    readers = frozenset({"verify_word", "search_text", "search_heritage"})
+    relay = agy_sandbox.SourcesRelay(tmp_path / "relay", readers, {}, placed=True, on_failure=lambda: stopped.append(1))
+    try:
+        client, server = socket.socketpair()
+        with client, client.makefile("rb") as reader:
+            client.settimeout(10)
+            threading.Thread(target=relay._serve_placed, args=(server,), daemon=True).start()
+            _relay_exchange(client, reader, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}})
+            client.sendall(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            read = {"jsonrpc": "2.0", "method": "tools/call"}
+            _relay_exchange(client, reader, {**read, "id": 1, "params": {"name": "verify_word"}})
+            monkeypatch.setattr(verify_run, "TOOL_TIMEOUT_S", 1.0)
+            protocol_server.faults = ["stall", *probe]
+            client.sendall(json.dumps({**read, "id": 2, "params": {"name": "search_heritage"}}).encode() + b"\n")
+            wait_until(lambda: len(protocol_server.calls) >= 4, timeout=10)
+            assert "failure" not in relay.evidence()  # an answer given meanwhile stands
+            line = reader.readline()
+            if not alive:
+                assert line == b"" and relay.evidence()["failure"] == "read_timeout" and stopped
+                return
+            slow = json.loads(line)
+            assert slow["id"] == 2 and slow["result"]["isError"] is True
+            assert "call_timeout" in slow["result"]["content"][0]["text"]
+            answered = _relay_exchange(client, reader, {**read, "id": 3, "params": {"name": "search_text"}})
+            assert answered["result"]["isError"] is False and not stopped
+            evidence = relay.evidence()
+            assert (evidence["completed"], evidence["failed"]) == (2, 1) and "failure" not in evidence
+    finally:
+        relay.cleanup()
+
+
 def test_read_retry_cannot_restart_the_transport_deadline(monkeypatch):
     """A reset near expiry can consume only the remainder and a late success is no answer."""
     from types import SimpleNamespace

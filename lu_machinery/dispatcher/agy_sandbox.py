@@ -1692,7 +1692,7 @@ def placed_sources_required(agent: str, options: dict, *, prompt: bytes = b"", r
 
 
 def placed_sources_probe(readers: frozenset[str]) -> str | None:
-    """Discover both dictionary and text readers without creating provider call evidence."""
+    """Discover both dictionary and text readers and make one local lookup, without creating provider call evidence."""
     from lu_machinery.ops import verify_run
 
     required = {"verify_word", "search_text"}
@@ -1704,6 +1704,8 @@ def placed_sources_probe(readers: frozenset[str]) -> str | None:
             "protocolVersion": _SOURCES_PROTOCOL, "capabilities": {}, "clientInfo": {"name": "placement", "version": "1"}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "verify_word", "arguments": {"word": verify_run.DEFAULT_WORD}}},
     )
     for request in requests:
         reply, failure, _ = _placed_post(request, deadline=deadline, readers=readers)
@@ -1718,7 +1720,20 @@ def placed_sources_probe(readers: frozenset[str]) -> str | None:
                          if isinstance(tool.get("inputSchema"), dict) and tool["inputSchema"].get("type") == "object"}
             if not required <= available:
                 return "list_protocol"
+        if request["method"] == "tools/call" and reply["result"].get("isError") is True:
+            return "read_failed"
     return None
+
+
+def _slow_read_reply(message: dict) -> dict:
+    """The tool error for a read that ran out of time while the service still answers others."""
+    from lu_machinery.ops import verify_run
+
+    text = (f"Tool call failed: {message['params']['name']} (call_timeout: no answer within {verify_run.TOOL_TIMEOUT_S:g}s; "
+            "the Sources service answers other lookups). This lookup is unanswered, not empty: repeat it once, or "
+            "report it as not checked.")
+    return {"jsonrpc": "2.0", "id": message["id"],
+            "result": {"content": [{"type": "text", "text": text}], "isError": True}}
 
 
 class SourcesRelay:
@@ -1835,11 +1850,16 @@ class SourcesRelay:
                     with self.lock:
                         if self.stopped:
                             return
-                        self.in_flight += 1
+                        # A read the client left open proves nothing and voids nothing: only settled reads count.
+                        self.in_flight += method != "tools/call"
                     response, failure, retries = _placed_post(
                         message, deadline=time.monotonic() + verify_run.TOOL_TIMEOUT_S, readers=self.readers)
+                    if failure == "timeout" and method == "tools/call" and placed_sources_probe(self.readers) is None:
+                        # Some readers fetch a page from an outside site. One slow page is that call's failure, as on
+                        # main. A connection that cannot serve a local lookup either still stops the run.
+                        response, failure = _slow_read_reply(message), ""
                     with self.lock:
-                        self.in_flight -= 1
+                        self.in_flight -= method != "tools/call"
                         self.retries += retries
                         if failure and (failure != "rpc" or method != "tools/call"):
                             self.placed_failure = self.placed_failure or f"{_SOURCES_PHASE[method]}_{failure}"
