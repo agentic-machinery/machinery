@@ -64,14 +64,24 @@ def _content(record: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in content if isinstance(item, dict)] if isinstance(content, list) else []
 
 
+def _opening_prompt(path: Path) -> str:
+    """The session's first prompt; later text or a tool result may quote another lane's."""
+    for record in _records(path):
+        if record.get("type") != "user" or record.get("isMeta") or record.get("isSidechain"):
+            continue
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            return content
+        if texts := [str(item.get("text")) for item in _content(record) if item.get("type") == "text"]:
+            return "\n".join(texts)
+    return ""
+
+
 def lane_sessions(projects: Path, lane: str) -> list[Path]:
     """The lane's own session files: the launcher's prompt names the lease it claimed."""
     marker = f"The launcher already claimed the {lane} lease"
-    return [
-        path
-        for path in sorted(projects.glob("*/*.jsonl"))
-        if any(marker in json.dumps(record.get("message")) for record in _records(path) if record.get("type") == "user")
-    ]
+    return [path for path in sorted(projects.glob("*/*.jsonl")) if marker in _opening_prompt(path)]
 
 
 def count(sessions: list[Path], since: dt.datetime, until: dt.datetime) -> LaneCounts:
@@ -112,6 +122,8 @@ def count(sessions: list[Path], since: dt.datetime, until: dt.datetime) -> LaneC
                     continue
                 total.blocked += 1
                 for item in _content(record):
+                    if item.get("type") != "tool_result":
+                        continue
                     command = commands.get(str(item.get("tool_use_id")), "unknown call")
                     line = " ".join((redact_text(command) or "").split())[:160]
                     total.blocks.append(f"{moment:%m-%d %H:%M} [{decision.get('classifierCategory')}] {line}")

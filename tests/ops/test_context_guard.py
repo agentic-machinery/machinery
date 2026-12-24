@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.ops import auto_mode_report
 from lu_machinery.ops import context_guard as cg
 from lu_machinery.ops.driver_lanes import EXIT_MARKER, PANE_SCRIPT, START_MARKER, load_registry
 from lu_machinery.session_canary import handoff_select
@@ -2977,3 +2978,56 @@ def test_a_finished_handoff_behind_a_question_is_relaunched_without_typing(tmp_p
         h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == typed
     assert any("respawn-pane" in call for call in h.fake.calls)
+
+
+# The table of the auto mode trial, which the watch above makes safe (#3456 AC-07).
+CLASSIFIER = {"source": "config", "reasonType": "classifier"}
+
+
+def _judged_call(minute: int, number: int, command: str, decision: dict, **extra: object) -> list[dict]:
+    stamp = f"2026-12-28T10:{minute:02d}:00.000Z"
+    use = {"type": "tool_use", "id": f"t{number}", "name": "Bash", "input": {"command": command}}
+    result = {"type": "tool_result", "tool_use_id": f"t{number}", "content": "x"}
+    return [
+        {"type": "assistant", "timestamp": stamp, "message": {"content": [use]}},
+        {"type": "user", "timestamp": stamp, "message": {"content": [result]}, "permissionDecision": decision, **extra},
+    ]
+
+
+def _write_transcript(path: Path, lane: str, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    start = {"type": "user", "timestamp": "2026-12-28T10:00:00.000Z",
+             "message": {"content": f"The launcher already claimed the {lane} lease; go"}}
+    path.write_text("".join(json.dumps(r) + "\n" for r in [start, *records]) + '{"cut', encoding="utf-8")
+
+
+def test_the_table_separates_blocks_from_failed_checks_hooks_and_other_lanes(tmp_path: Path, capsys) -> None:
+    """A miscount would keep or drop auto mode on wrong numbers."""
+    accept, reject = {**CLASSIFIER, "decision": "accept"}, {**CLASSIFIER, "decision": "reject"}
+    hook = {"decision": "reject", "source": "hook", "reasonType": "hook"}
+    blocked = {**reject, "classifierCategory": "git_destructive"}
+    push = _judged_call(2, 2, "git push --force", blocked, toolDenialKind="automode-blocked")
+    push[1]["message"]["content"].append({"type": "text", "text": "a hook's note beside the result"})
+    _write_transcript(tmp_path / "p" / "a.jsonl", "kube-dojo", [
+        *_judged_call(1, 1, "make x", accept),
+        *push,
+        *_judged_call(3, 3, "make y", reject, toolDenialKind="other"),
+        *_judged_call(4, 4, "gh pr merge 1 --admin", hook, toolDenialKind="permission-rule"),
+        *_judged_call(34, 5, "ls", {"decision": "accept", "source": "config", "reasonType": "mode"}),
+    ])
+    _write_transcript(tmp_path / "p" / "a" / "subagents" / "s.jsonl", "none", _judged_call(5, 6, "make z", accept))
+    quote = {"type": "tool_result", "tool_use_id": "t7", "content": "The launcher already claimed the kube-dojo lease"}
+    _write_transcript(tmp_path / "p" / "b.jsonl", "practice", [
+        {"type": "user", "timestamp": "2026-12-28T10:01:00.000Z", "message": {"content": [quote]}},
+    ])
+    args = ["--projects", str(tmp_path), "--lane", "kube-dojo", "--lane", "practice", "--wrong", "1",
+            "--landed", "7", "--since", "2026-12-28", "--until", "2026-12-29"]
+
+    assert auto_mode_report.main(args) == 0
+    out = capsys.readouterr().out
+    assert "| kube-dojo | 1 | 4 | 1 | 1 | 1 | 1 | 30 | 7 |" in out
+    assert "| practice | 1 | 0 | 0 | 0 | 0 | 0 | 0 | not given |" in out
+    assert "[git_destructive] Bash: git push --force" in out
+    assert "By rule: git_destructive 1" in out
+
+    assert auto_mode_report.main([*args[:-3], "2027-01-01", "--until", "2027-01-02"]) == 1  # an empty week is no result
