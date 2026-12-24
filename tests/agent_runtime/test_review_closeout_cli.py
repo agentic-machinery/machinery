@@ -1360,6 +1360,8 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
 def test_default_resolver_output_matches_retirement_golden(tmp_path, author, risk, path, digest, mode):
     import hashlib
 
+    from lu_machinery.review.model_catalog import load_model_catalog
+
     result = _run_cli(
         tmp_path / "state.json",
         "resolve-reviewer",
@@ -1372,7 +1374,9 @@ def test_default_resolver_output_matches_retirement_golden(tmp_path, author, ris
         *mode,
     )
     assert result.returncode == 0, result.stderr
-    assert hashlib.sha256(result.stdout.encode()).hexdigest() == digest
+    # The digests hold the review date of their first pin, so a new catalog review alone never changes them.
+    stdout = result.stdout.replace(load_model_catalog()["reviewed_on"], "2026-11-23")
+    assert hashlib.sha256(stdout.encode()).hexdigest() == digest
 
 
 @pytest.mark.parametrize("outside_available", [True, False])
