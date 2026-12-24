@@ -84,6 +84,8 @@ def test_unknown_balance_and_stale_review_seat_cannot_become_eligible_by_losing_
     stale = pool("claude:a", 0.9, status="unknown", stale=True, spend_allowed=False)
     snapshot = budget(codex_a=unknown, codex_b=pool("codex:b", 0.5), claude_a=stale)
     assert choose("everyday_code", snapshot)["pool"] == "codex:b"
+    assert choose("ukrainian_review", snapshot, author_model=NEON)["pool"] == "claude:b"
+    snapshot["pools"]["claude:b"] = pool("claude:b", 0.5, status="near_cap")
     assert choose("ukrainian_review", snapshot, author_model=NEON)["reason"] == "no_eligible_model"
 
 
@@ -193,9 +195,13 @@ def test_unknown_pace_cannot_admit_astra_or_invent_a_security_fallback():
         assert choose("machinery_security_code", snapshot)["reason"] == "no_eligible_model"
 
 
-def test_fixed_review_seat_never_borrows_a_sibling_meter_or_reviews_its_own_family():
+def test_review_compares_both_accounts_of_a_seat_and_never_reviews_its_own_family():
+    """Defect class: the table compares a review on the default account's pace while its twin is far behind."""
     snapshot = budget(agy_gemini_b=pool("agy:gemini:b", 5), claude_a=pool("claude:a", 0.2))
-    assert choose("ukrainian_review", snapshot, author_model=ASTRA)["model"] == OPUS
+    review = choose("ukrainian_review", snapshot, author_model=ASTRA)
+    assert (review["model"], review["pool"]) == (NEON, "agy:gemini:b")
+    assert review["candidates"][NEON]["account_reason"] == "largest_deficit"
+    assert choose("ukrainian_review", snapshot, author_model=NEON)["model"] == OPUS
     assert choose("ukrainian_review", snapshot, author_model=HAIKU)["model"] == NEON
     assert choose("ukrainian_review", snapshot)["reason"] == "author_family_unknown"
     assert choose("council", snapshot, named_model=SOL)["reason"] == "no_eligible_model"

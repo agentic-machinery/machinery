@@ -428,8 +428,9 @@ express this today.
 
     `refusal(label)` also gets the check, so a paced choice never lands on a paused label. A
     pinned `--claude-account` or `--codex-account` on a paused pool is refused, the same rule
-    as a pinned reviewer. Reviews keep the default account (`review_keeps_default`). For them
-    the resolver's pause decides, because it judges the candidate on that account.
+    as a pinned reviewer. A review whose invocation names an account is such a pin: the resolver
+    judged the seat on that account, so its pause decides. An unpinned review takes the same
+    paced choice as other work, with the same check of the final label.
   - The refusal code is `OPS_OVERRIDE_PAUSED:<id>`.
 - **`prefer`** reorders and never admits. In the resolver it adds a leading term to
   `selection_score`: 0 for a preferred candidate, 1 otherwise. It acts only among candidates with

@@ -790,9 +790,9 @@ def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, objec
 def choose_account(args, agent: str, requested_mode: str | None = None) -> dict | None:
     """The account choice record of a Claude, Codex or AGY dispatch; it sets an unpinned dispatch's label.
 
-    A pinned label wins and records its ``--account-reason`` (``None`` when unstated). A review
-    keeps the default account, the one the reviewer resolver judged the seat on. Any other
-    unpinned dispatch takes :func:`pool_pace.choose`: the eligible account furthest under its pace
+    A pinned label wins and records its ``--account-reason`` (``None`` when unstated). So does the account
+    a reviewer resolver judged a seat on: its invocation names that account. Every other dispatch, an
+    unpinned review included, takes :func:`pool_pace.choose`: the eligible account furthest under its pace
     (the least ahead when all are ahead), else the default. The record lists every candidate's
     inputs and goes on the task record; a pace choice is also printed as one stderr line (a kept
     default is recorded, not printed). An AGY dispatch has a choice only while the fleet has two AGY accounts (agy_accounts.json exists).
@@ -825,9 +825,6 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
     if args.account_reason is not None:
         raise ValueError("--account-reason requires --claude-account, --codex-account or --agy-account")
     default, default_source = admission.default_account(agent)
-    if admission.review_typed(vars(args)) or args.risk:
-        return {**base, "default": default, "default_source": default_source, "chosen": default,
-                "source": "default", "reason": "review_keeps_default"}
     if agent == "agy":
         from lu_machinery.agent_runtime.agy_accounts import is_claude_gpt_model
 

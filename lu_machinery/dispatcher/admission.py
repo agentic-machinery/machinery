@@ -256,6 +256,7 @@ def account_refusal(agent: str, model: str, label: str, record: dict) -> str | N
     from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS, resolve_codex_account_label
     from lu_machinery.dispatcher import headroom, host_admission
 
+    review = review_typed(record) or bool(record.get("risk"))
     try:
         if agent == "codex" and resolve_codex_account_label(label) not in CODEX_SUBSCRIPTION_ACCOUNTS:
             return "api_key_label"
@@ -266,11 +267,11 @@ def account_refusal(agent: str, model: str, label: str, record: dict) -> str | N
                 return "api_key_label"
         elif agent == "agy":
             fields = agy_account(agent, label, mode=record.get("mode"), model=model, paced=True,
-                                 review=review_typed(record) or bool(record.get("risk")))
+                                 review=review)
         else:
             fields = codex_account(agent, label)
         candidate = {**record, **fields}
-        headroom.check_plan(agent, model, candidate, review=False)
+        headroom.check_plan(agent, model, candidate, review=review)
         host_admission.check_credit(agent, model, fields.get("codex_account"))
         headroom.check_runtime(agent, model, codex_account=fields.get("codex_account"),
                                agy_account=fields.get("agy_account"))

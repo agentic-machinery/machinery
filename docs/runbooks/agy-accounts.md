@@ -130,8 +130,8 @@ directory, or the reverse).
 Gemini dispatch on a two-account fleet takes the account furthest behind pace
 (`dispatcher/pool_pace.py`, pools `agy:gemini` and `agy:gemini:b` in
 `config/pool_pace.yaml`), else a. An unpinned Claude or GPT dispatch keeps a
-(`agy_claude_gpt_keeps_default`). An unpinned review keeps a; the resolver pins b in the
-invocation when b has more room (above). `--dry-run` prints `agy_account`,
+(`agy_claude_gpt_keeps_default`). An unpinned Gemini review takes the same paced choice;
+an account the resolver names in the invocation is a pin and wins. `--dry-run` prints `agy_account`,
 `agy_pool` and `agy_home` (the login's home directory, never the login itself).
 
 ## Meters, pace and holds
