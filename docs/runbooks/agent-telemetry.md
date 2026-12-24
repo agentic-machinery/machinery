@@ -267,6 +267,20 @@ The daily improvement loop's data pack (#1880, #1938):
 Exit codes: 0 report written, 2 malformed arguments, 4 telemetry or a ledger unreadable, or `--prom-out` not
 written. The route answers 422 and 503 for the same cases.
 
+### Tokens spent on lost work
+
+The model-stats token report and `lu_tokens_waste` count a failed run's tokens as waste only when its work was lost.
+The end status alone does not say that. Each failed run falls in one group:
+
+| Group | Runs | Where it shows |
+| --- | --- | --- |
+| Used | A commit trailer, a verified delivery, a published verdict or a merged pull request it opened shows the work was used. Also a planned handover (`orchestrator_handoff`), and a coordinator turn with a child that finished. | its ordinary work type |
+| Undecided | A pull request that has not merged, a reply without a commit of its own, a coordinator turn whose children are unknown, or no retained public settlement event. | `by_work.undecided`, `work_type="undecided"`; never waste, never zero |
+| Lost | Everything else, by `waste_class`: `not_pushed`, `commits_missing` (on the second server), `landing_refused`, `stopped` (timeout, cancel, crash, rate limit), `other`. | `lost_by_cause`, `lu_tokens_waste` |
+
+The settlement events are kept for 14 days, so the 30-day and longer windows have more undecided runs. An undecided
+run moves to used when its pull request merges. `supplemental_review` stays a waste class of its own.
+
 ### Improving from the report
 
 Anchor the loop on DORA's flow and stability metrics plus first-pass review approval, following the

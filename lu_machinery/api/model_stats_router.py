@@ -48,7 +48,7 @@ import subprocess
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -148,7 +148,16 @@ _UNSERVED = frozenset({"windows", "page_windows", "sample_windows", "metrics", "
 STATUSES = ("done", "no_deliverable", "failed", "timeout", "rate_limited", "cancelled", "crashed", NEVER_STARTED)
 FAILED_RUNS = frozenset(STATUSES) - {"done"}
 TOKEN_FIELDS = ("fresh_input", "cached_input", "output")
-TOKEN_WASTE_CLASSES = ("failed_or_empty", "supplemental_review")
+# Why a run's work was lost, from the settlement's typed cause. A cause outside this map is ``other``.
+LOST_CAUSES = {
+    "work_not_pushed_or_unknown": "not_pushed", "worktree_dirty_or_unknown": "not_pushed",
+    "placement_commits_missing": "commits_missing",
+    "outside_owned_paths": "landing_refused", "owned_paths_verification_failed": "landing_refused",
+    "paths_unverifiable": "landing_refused", "not_descendant": "landing_refused",
+    "publication_unverifiable": "landing_refused", "placement_landing_refused": "landing_refused",
+}
+LOST_CLASSES = ("not_pushed", "commits_missing", "landing_refused", "stopped", "other")
+TOKEN_WASTE_CLASSES = (*LOST_CLASSES, "supplemental_review")
 TOKEN_METRIC_WINDOWS = frozenset({"24h", "7d"})
 START_REFUSAL_CODES = frozenset(StartRefusal)
 UNPARSED_REASON_KEYS = (*UNPARSED_REASONS, "not_done", "unknown")
@@ -1532,18 +1541,65 @@ def _reviewed_pr(row: _Row) -> _PrKey | None:
     return (row.raw["repo"], pr) if isinstance(pr, int) and pr > 0 else None
 
 
-def _token_work(rows: Sequence[_Row]) -> dict[str, str]:
-    """Classify recorded work without using task names, model names or reply text."""
+_Settlements = Mapping[tuple[str, Any], Mapping[str, Any]]
+
+
+def _settlements(batch_state_dir: Path, until: datetime, catalog: Mapping[str, FleetRepo] | None) -> _Settlements:
+    """The retained public settlement events by run. An unreadable log is empty, so its runs stay undecided."""
+    try:
+        events = telemetry_reader.settlements(batch_state_dir, "public", today=until, repos=catalog or {})
+    except (OSError, ValueError):
+        return {}
+    return {(event["task_id"], event["run_nonce"]): event for event in events}
+
+
+def _failed_work(row: _Row, event: Mapping[str, Any] | None, merged: Container[tuple[str, str]],
+                 by_task: Mapping[str, _Row]) -> str | None:
+    """A failed run's lost class, ``undecided``, or None when its work was used or handed over as planned.
+
+    The status says how a run ended, not whether its work was lost. Three cases prove neither: a pull request that
+    has not merged, a run that ended normally with a reply but no commit of its own, and a missing settlement event.
+    """
+    if row.landed or row.published is not None:
+        return None
+    if row.status == NEVER_STARTED:
+        return "other"  # it recorded no tokens
+    if event is None:
+        return "undecided"
+    cause = event.get("settle_cause")
+    if cause == "orchestrator_handoff" or event.get("delivery_prs"):
+        return None
+    if cause == "orchestrator_orphaned_children":
+        children = [by_task.get(task) for task in event.get("delegated_children") or ()]
+        return None if any(child and (child.landed or child.status == "done") for child in children) else "undecided"
+    if row.raw.get("mode") == "workspace-write":
+        opened = event.get("opened_prs")
+        if any((row.raw["repo"], str(pr)) in merged for pr in opened or ()):
+            return None
+        if opened is None or opened or cause == "no_commits_or_unknown":
+            return "undecided"
+    if row.status in ("timeout", "cancelled", "crashed", "rate_limited"):
+        return "stopped"
+    return LOST_CAUSES.get(cause or "", "other")
+
+
+def _token_work(rows: Sequence[_Row], settlements: _Settlements,
+                merged: Container[tuple[str, str]]) -> dict[str, tuple[str, str | None]]:
+    """Each task's (work type, waste class) without using task names, model names or reply text."""
+    by_task = {row.task_id: row for row in rows}
     published_heads: dict[tuple[str, str], set[int]] = defaultdict(set)
     for row in rows:
         if row.published_pr is not None and isinstance(head := row.raw.get("pinned_head"), str):
             published_heads[row.raw["repo"], head].add(row.published_pr)
 
-    work = {}
+    work: dict[str, tuple[str, str | None]] = {}
     for row in rows:
-        if row.status in FAILED_RUNS:
-            kind = "failed_or_empty"
-        elif row.published is not None:
+        failed = (_failed_work(row, settlements.get((row.task_id, row.raw.get("run_nonce"))), merged, by_task)
+                  if row.status in FAILED_RUNS else None)
+        if failed is not None:
+            work[row.task_id] = (failed, None) if failed == "undecided" else ("failed_or_empty", failed)
+            continue
+        if row.published is not None:
             kind = "review_of_record"
         elif row.role == "review":
             # The supplemental dispatch omits the PR and author flags, but pins the exact head.
@@ -1557,7 +1613,7 @@ def _token_work(rows: Sequence[_Row]) -> dict[str, str]:
             kind = "implementation"
         else:
             kind = "unclassified_work"
-        work[row.task_id] = kind
+        work[row.task_id] = (kind, kind if kind in TOKEN_WASTE_CLASSES else None)
     return work
 
 
@@ -1582,30 +1638,37 @@ def _token_totals(rows: Sequence[_Row], merged: int | None) -> dict[str, Any]:
 _TokenMetricRows = list[tuple[str, str, dict[str, int]]]
 
 
-def _token_use(rows: list[_Row], work: Mapping[str, str], merged: int | None, *,
-               include_metrics: bool) -> tuple[dict[str, Any], _TokenMetricRows]:
+def _token_use(rows: list[_Row], work: Mapping[str, tuple[str, str | None]], merged: int | None, *,
+               include_metrics: bool) -> tuple[dict[str, Any], _TokenMetricRows, _TokenMetricRows]:
     def model_name(row: _Row) -> str:
         return OTHER if retired_subscription_model(row.model) else _page_model(row.model)
 
     by_work: dict[str, list[_Row]] = defaultdict(list)
     by_model: dict[str, list[_Row]] = defaultdict(list)
+    by_waste: dict[str, list[_Row]] = defaultdict(list)
     by_model_work: dict[tuple[str, str], list[_Row]] = defaultdict(list)
+    by_model_waste: dict[tuple[str, str], list[_Row]] = defaultdict(list)
     for row in rows:
-        kind, model = work[row.task_id], model_name(row)
+        (kind, waste_class), model = work[row.task_id], model_name(row)
         by_work[kind].append(row)
         by_model[model].append(row)
+        if waste_class is not None:
+            by_waste[waste_class].append(row)
         if include_metrics:
             by_model_work[model, kind].append(row)
+            if waste_class is not None:
+                by_model_waste[model, waste_class].append(row)
     overall = _token_totals(rows, merged)
-    kinds = ("implementation", "review_of_record", "supplemental_review", "failed_or_empty",
+    kinds = ("implementation", "review_of_record", "supplemental_review", "failed_or_empty", "undecided",
              "unclassified_review", "unclassified_work")
     work_totals = {kind: _token_totals(by_work[kind], merged) for kind in kinds}
-    waste = {}
-    for kind in TOKEN_WASTE_CLASSES:
-        group = work_totals[kind]
+
+    def shared(group: dict[str, Any]) -> dict[str, Any]:
         amount = group["tokens"]
-        waste[kind] = {**group, "share": amount / overall["tokens"]
-                       if amount is not None and overall["tokens"] else None}
+        return {**group, "share": amount / overall["tokens"]
+                if amount is not None and overall["tokens"] else None}
+
+    waste = {kind: shared(work_totals[kind]) for kind in ("failed_or_empty", "supplemental_review")}
 
     cache = []
     for model, tasks in sorted(by_model.items()):
@@ -1619,13 +1682,17 @@ def _token_use(rows: list[_Row], work: Mapping[str, str], merged: int | None, *,
                        key=lambda row: (sum(row.tokens), row.task_id))
     report = {
         **overall, "merged_prs": merged, "by_work": {**work_totals, "landing_helpers": None},
-        "waste": {**waste, "capped_and_replaced": None}, "avoidable_share": None, "cache_by_model": cache,
+        "waste": {**waste, "capped_and_replaced": None},
+        "lost_by_cause": {cause: shared(_token_totals(by_waste[cause], None)) for cause in LOST_CLASSES},
+        "avoidable_share": None, "cache_by_model": cache,
         "top_tasks": [{"model": model_name(row), "status": row.status, "tokens": sum(row.tokens)}
                       for row in largest],
     }
-    metrics = [(model, kind, totals) for (model, kind), tasks in sorted(by_model_work.items())
-               if (totals := _token_totals(tasks, None)["totals"]) is not None]
-    return report, metrics
+    metrics, waste_metrics = (
+        [(model, kind, totals) for (model, kind), tasks in sorted(groups.items())
+         if (totals := _token_totals(tasks, None)["totals"]) is not None]
+        for groups in (by_model_work, by_model_waste))
+    return report, metrics, waste_metrics
 
 
 def _review_order(row: _Row) -> tuple[datetime, str]:
@@ -2794,7 +2861,7 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
             pr["diff_size"] = merged.size
     # Token spend covers every recorded model and effort, including historical routes absent from today's tables.
     token_rows = rows
-    token_work = _token_work(token_rows)
+    token_work = _token_work(token_rows, _settlements(batch_state_dir, until, catalog), landing.prs)
     merge_times = [pr.at for (repo, _number), pr in landing.prs.items()
                    if pr.at < until and (not public_only or repo in public_keys)]
     read_repositories = landing.repositories["read"]
@@ -2825,10 +2892,11 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         window = {"name": name, "since": since.isoformat(), "until": until.isoformat(), "days": days,
                   "cohort": "finished_at, else started_at, in [since, until)"}
         merged_prs = sum(since <= at for at in merge_times) if complete_landing else None
-        token_use, token_metrics = _token_use([row for row in token_rows if since <= row.moment], token_work,
-                                             merged_prs, include_metrics=name in TOKEN_METRIC_WINDOWS)
+        token_use, token_metrics, waste_metrics = _token_use(
+            [row for row in token_rows if since <= row.moment], token_work, merged_prs,
+            include_metrics=name in TOKEN_METRIC_WINDOWS)
         if name in TOKEN_METRIC_WINDOWS:
-            token_windows[name] = {"rows": token_metrics, "merged_prs": merged_prs}
+            token_windows[name] = {"rows": token_metrics, "waste": waste_metrics, "merged_prs": merged_prs}
         rework = _post_merge_rework(merge_outcomes, rework_since)
         code_rework = _post_merge_rework(code_merge_outcomes, rework_since)
         windows[name] = {"window": window, **summarize(
@@ -3564,11 +3632,10 @@ class ModelStatsCollector:
                 values = [name, model, kind]
                 for count_name, gauge in usage.items():
                     gauge.add_metric(values, totals[count_name])
-                volume = sum(totals.values())
-                if kind in TOKEN_WASTE_CLASSES:
-                    waste.add_metric(values, volume)
                 if merged:
-                    per_pr.add_metric(values, volume / merged)
+                    per_pr.add_metric(values, sum(totals.values()) / merged)
+            for model, waste_class, totals in window["waste"]:
+                waste.add_metric([name, model, waste_class], sum(totals.values()))
         yield from usage.values()
         yield per_pr
         yield waste
