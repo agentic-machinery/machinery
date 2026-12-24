@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.ops import auto_mode_report
 from lu_machinery.ops import context_guard as cg
 from lu_machinery.ops.driver_lanes import EXIT_MARKER, PANE_SCRIPT, START_MARKER, load_registry
 from lu_machinery.session_canary import handoff_select
@@ -1010,7 +1011,7 @@ def test_a_failed_scope_lookup_holds_the_ordinary_relaunch_and_alerts_after_the_
         h.fake.override["cat"] = subprocess.CompletedProcess([], 0, output, "")
         h.tick("cto")
         h.posted["claude-epics"] = cg.iso(h.moment)
-        h.pane("cto").text = claude_text(71, "HANDOFF-DONE cto", "Move to background and exit", "Exit and stop tasks")
+        h.pane("cto").text = claude_text(71, "HANDOFF-DONE cto", "1. Exit and stop tasks", "2. Move to background and exit")
         h.advance(5)
         h.tick("cto")  # an exit dialog is on screen, but nothing says which scope this agent holds
         assert "exit_evidence" not in h.state["cto"] and "1" not in h.fake.typed("cto")
@@ -1548,11 +1549,12 @@ def test_exit_dialog_is_answered_with_exit_and_stop_tasks(
                 elapsed += 10
                 h.pane(sessions[0]).text = dialog
 
-            before_call(h.guard.tmux, "capture-pane", slow_capture, nth=2)
+            before_call(h.guard.tmux, "capture-pane", slow_capture, nth=4)
         elif scenario == "agent-gone":
             before_call(h.guard.tmux, "ps", lambda: setattr(h.pane("cto"), "agent", None), nth=3)
         elif scenario != "no-dialog":
-            before_call(h.guard.tmux, "capture-pane", show_dialog, nth=4 if scenario == "delayed-dialog" else 2)
+            # Captures of a tick: the pane, the checks for an open question before /exit and its Enter, then the polls.
+            before_call(h.guard.tmux, "capture-pane", show_dialog, nth=6 if scenario == "delayed-dialog" else 4)
     else:
         h.pane("cto").text = dialog
     h.advance(5)
@@ -2910,7 +2912,8 @@ def test_wake_reaches_an_idle_program_through_a_real_terminal(tmp_path: Path, mo
             minutes += 5
             h.tick("cto")
         for _ in range(100):
-            if received.exists():
+            # The shell creates the file before it writes, so wait for a whole line.
+            if received.exists() and received.read_text(encoding="utf-8").endswith("\n"):
                 break
             cg.time.sleep(0.05)
         assert minutes <= 20, h.logs
@@ -2918,3 +2921,166 @@ def test_wake_reaches_an_idle_program_through_a_real_terminal(tmp_path: Path, mo
         assert len(lines) == 1 and lines[0].startswith("INBOX WAKE (") and "1 unread" in lines[0], (lines, h.logs)
     finally:
         run(["tmux", "kill-server"])
+
+
+# The end of a real Claude Code 2.1.357 pane after three blocked commands in a row.
+BLOCKED_QUESTION = (
+    " │ Auto mode needs your confirmation for this command.",
+    " │ 3 consecutive actions were blocked. Please review the transcript before continuing.",
+    " ⚠ Claude Code will automatically block this request in 1:50, to avoid holding up an unattended session",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. Yes, and don’t ask again for: git push *",
+    "   3. No",
+    "",
+    " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+)
+
+
+def test_an_open_question_alerts_claude_cto_at_once_then_hourly(tmp_path: Path) -> None:
+    """A lane that waits for an answer nobody gives would stand still unseen."""
+    h = Harness(tmp_path, **{"kube-dojo": claude_pane(20)})
+    h.tick("kube-dojo")
+    assert not cto_alerts(h)
+    asked = h.pane("kube-dojo").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    for _ in range(13):  # one hour of 5-minute ticks
+        h.tick("kube-dojo")
+        h.advance(5)
+    alerts = cto_alerts(h)
+    assert len(alerts) == 2 and "kube-dojo waits for an answer" in alerts[0] and "Do you want to proceed?" in alerts[0]
+    h.pane("kube-dojo").text = claude_text(20)
+    h.tick("kube-dojo")
+    h.pane("kube-dojo").text = asked
+    h.tick("kube-dojo")
+    assert len(cto_alerts(h)) == 3  # a new question is a new alert
+
+
+def test_a_question_alert_that_failed_is_sent_on_the_next_run(tmp_path: Path) -> None:
+    """One Fleet error would hide a waiting lane for an hour."""
+    h = Harness(tmp_path, **{"kube-dojo": claude_pane(20)})
+    h.pane("kube-dojo").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    h.guard.send = lambda *_message: False
+    h.tick("kube-dojo")
+    h.guard.send = h.send
+    h.advance(5)
+    h.tick("kube-dojo")
+    assert len(cto_alerts(h)) == 1
+
+
+def test_no_key_reaches_an_open_question(tmp_path: Path) -> None:
+    """HANDOFF NOW plus Enter would choose the preselected Yes and run the blocked command."""
+    h = Harness(tmp_path, **{"kube-dojo": claude_pane(75)})
+    h.pane("kube-dojo").text = "\n".join([claude_text(75), *BLOCKED_QUESTION])
+    h.tick("kube-dojo")
+    h.advance(5)
+    h.tick("kube-dojo")
+    assert h.fake.typed("kube-dojo") == []
+    h.pane("kube-dojo").text = claude_text(75)
+    h.tick("kube-dojo")
+    assert any("HANDOFF NOW" in text for text in h.fake.typed("kube-dojo"))
+
+
+@pytest.mark.parametrize("opens_at", [1, 2, 3])
+def test_a_message_gets_no_enter_once_a_question_opens(tmp_path: Path, opens_at: int) -> None:
+    """A question that opens while the watch types would get its Enter as the answer."""
+    h = Harness(tmp_path, **{"kube-dojo": claude_pane(20)})
+    lane = next(lane for lane in h.guard.registry.lanes if lane.session == "kube-dojo")
+    question = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    # Capture 1 is the look before the text, capture 2 the look before Enter; there is no third.
+    before_call(h.guard.tmux, "capture-pane", lambda: setattr(h.pane("kube-dojo"), "text", question), nth=opens_at)
+    assert h.guard._type_message(lane, "ANCHOR CHECK", "text") is (opens_at == 3)
+    assert any("Enter" in call for call in h.fake.calls) is (opens_at == 3)
+
+
+def test_a_command_that_quotes_the_exit_dialog_is_still_a_question(tmp_path: Path) -> None:
+    """The exit-dialog answer "1" would approve a command that names the dialog's choices."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
+    h.tick("infra-muse")
+    typed = list(h.fake.typed("infra-muse"))
+    h.pane("infra-muse").text = "\n".join([
+        claude_text(75), " 1. Exit and stop tasks", " 2. Move to background and exit", *BLOCKED_QUESTION[3:],
+    ])
+    h.advance(5)
+    h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == typed
+    assert any("waits for an answer" in alert for alert in cto_alerts(h))
+
+
+@pytest.mark.parametrize("posted", [True, False])
+def test_only_a_posted_handoff_behind_a_question_is_relaunched(tmp_path: Path, posted: bool) -> None:
+    """Withheld exits must not strand a finished lane, and a pane line must not end an unfinished one."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
+    h.tick("infra-muse")
+    typed = list(h.fake.typed("infra-muse"))
+    h.pane("infra-muse").text = "\n".join(["HANDOFF-DONE infra", claude_text(75), *BLOCKED_QUESTION])
+    if posted:
+        lane = next(lane for lane in h.guard.registry.lanes if lane.session == "infra-muse")
+        h.posted[lane.sender] = cg.iso(h.moment)
+    for _ in range(4):
+        h.advance(5)
+        h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == typed
+    assert any("respawn-pane" in call for call in h.fake.calls) is posted
+
+
+# The table of the auto mode trial, which the watch above makes safe (#3456 AC-07).
+CLASSIFIER = {"source": "config", "reasonType": "classifier"}
+
+
+def _judged_call(minute: int, number: int, command: str, decision: dict, **extra: object) -> list[dict]:
+    stamp = f"2026-12-28T10:{minute:02d}:00.000Z"
+    use = {"type": "tool_use", "id": f"t{number}", "name": "Bash", "input": {"command": command}}
+    result = {"type": "tool_result", "tool_use_id": f"t{number}", "content": "x"}
+    return [
+        {"type": "assistant", "timestamp": stamp, "message": {"content": [use]}},
+        {"type": "user", "timestamp": stamp, "message": {"content": [result]}, "permissionDecision": decision, **extra},
+    ]
+
+
+def _write_transcript(path: Path, lane: str, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    start = {"type": "user", "timestamp": "2026-12-28T10:00:00.000Z",
+             "message": {"content": f"The launcher already claimed the {lane} lease; go"}}
+    path.write_text("".join(json.dumps(r) + "\n" for r in [start, *records]) + '{"cut', encoding="utf-8")
+
+
+def test_the_table_separates_blocks_from_failed_checks_hooks_and_other_lanes(tmp_path: Path, capsys) -> None:
+    """A miscount would keep or drop auto mode on wrong numbers."""
+    accept, reject = {**CLASSIFIER, "decision": "accept"}, {**CLASSIFIER, "decision": "reject"}
+    hook = {"decision": "reject", "source": "hook", "reasonType": "hook"}
+    blocked = {**reject, "classifierCategory": "git_destructive"}
+    push = _judged_call(2, 2, "git push --force", blocked, toolDenialKind="automode-blocked")
+    push[1]["message"]["content"].append({"type": "text", "text": "a hook's note beside the result"})
+    _write_transcript(tmp_path / "p" / "a.jsonl", "kube-dojo", [
+        *_judged_call(1, 1, "make x", accept),
+        *push,
+        *_judged_call(3, 3, "make y", reject, toolDenialKind="other"),
+        *_judged_call(4, 4, "gh pr merge 1 --admin", hook, toolDenialKind="permission-rule"),
+        *_judged_call(34, 5, "ls", {"decision": "accept", "source": "config", "reasonType": "mode"}),
+    ])
+    _write_transcript(tmp_path / "p" / "a" / "subagents" / "s.jsonl", "none", _judged_call(5, 6, "make z", accept))
+    quote = {"type": "tool_result", "tool_use_id": "t7", "content": "The launcher already claimed the kube-dojo lease"}
+    _write_transcript(tmp_path / "p" / "b.jsonl", "practice", [
+        {"type": "user", "timestamp": "2026-12-28T10:01:00.000Z", "message": {"content": [quote]}},
+    ])
+    args = ["--projects", str(tmp_path), "--lane", "kube-dojo", "--lane", "practice", "--wrong", "1",
+            "--landed", "7", "--since", "2026-12-28", "--until", "2026-12-29"]
+
+    assert auto_mode_report.main(args) == 0
+    out = capsys.readouterr().out
+    assert "| kube-dojo | 1 | 4 | 1 | 1 | 1 | 1 | 30 | 7 |" in out
+    assert "| practice | 1 | 0 | 0 | 0 | 0 | 0 | 0 | not given |" in out
+    assert "[git_destructive] Bash: git push --force" in out
+    assert "By rule: git_destructive 1" in out
+
+    assert auto_mode_report.main([*args[:-3], "2027-01-01", "--until", "2027-01-02"]) == 1  # an empty week is no result
+
+
+def test_a_pause_over_the_edge_of_the_week_counts_only_inside_it(tmp_path: Path) -> None:
+    """Whole or dropped edge pauses would make a lane look stiller or busier than it was."""
+    _write_transcript(tmp_path / "p" / "a.jsonl", "kube-dojo", [
+        {"type": "assistant", "timestamp": f"2026-12-28T{clock}:00.000Z", "message": {}} for clock in ("10:40", "11:20")
+    ])
+    since, until = (dt.datetime(2026, 12, 28, 10, 20, tzinfo=dt.UTC), dt.datetime(2026, 12, 28, 11, 0, tzinfo=dt.UTC))
+    row = auto_mode_report.count(auto_mode_report.lane_sessions(tmp_path, "kube-dojo"), since, until)
+    assert (row.sessions, row.still_seconds) == (1, 40 * 60)

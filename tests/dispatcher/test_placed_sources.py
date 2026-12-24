@@ -113,4 +113,4 @@ def test_placed_writer_requires_the_bound_sources_transport_before_provider_setu
         worker.run_placed_provider(task_id=spec.task_id, run_nonce=record["run_nonce"], launch_number=1,
                                    worktree=configured_roots.primary, run_dir=out, peer_state=tmp_path, blobs=blobs)
     methods = [request["method"] for _, request in protocol_server.calls]
-    assert methods == (["initialize", "notifications/initialized", "tools/list"] if configured else [])
+    assert methods == (["initialize", "notifications/initialized", "tools/list", "tools/call"] if configured else [])

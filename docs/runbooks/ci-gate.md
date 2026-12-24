@@ -163,6 +163,41 @@ For an offline local TruffleHog scan of the work tree or the whole public histor
 (before a credential, identity, transport or hook change, or after a suspected leak),
 see [`secret-scanning.md`](secret-scanning.md).
 
+## Time from opened to merged
+
+**Goal:** the middle time from opened to merged is under 45 minutes on machinery and on learn-ukrainian, and falls every
+week. No gate may be weakened for it. **Owner:** task `cto-opus56-land45` (#2897) in the week of 24 December 2026, then the
+CTO in the Sunday round: measure, take away the largest wait, measure again.
+
+```bash
+.venv/bin/python -m lu_machinery.telemetry.landing_time --repo agentic-machinery/machinery
+.venv/bin/python -m lu_machinery.telemetry.landing_time --repo learn-ukrainian/learn-ukrainian.github.io
+```
+
+Each command reads the last 200 merged changes in one to two minutes and counts every minute once, for the first wait
+that fits: merge queue, repair, review, tests, waiting for someone to act. Run them one after the other, never at the
+same time: one run costs about 350 of the 5,000 GraphQL points an hour that the whole fleet shares, and parallel runs
+reach GitHub's short-term limit, which then also holds the start of reviews. Look at the column `middle 40%` for the typical
+change; a few changes that lay for days dominate the column `all`. The command stops with an error when GitHub does not
+return every change.
+
+| Measured (UTC) | Repository | Median | p90 | Largest wait of the typical change |
+| --- | --- | --- | --- | --- |
+| 2026-12-24 08:30 | machinery | 81 min | 247 min | merge queue, 53% |
+| 2026-12-24 08:30 | learn-ukrainian | 84 min | 310 min | merge queue, 42% |
+| 2026-12-24 09:52 | machinery | 78 min | 243 min | merge queue, 54% |
+| 2026-12-24 09:54 | learn-ukrainian | 84 min | 310 min | merge queue, 42% |
+
+The last 200 changes on machinery still hold the pile-up of 22 and 23 December; the 60 changes before 08:30 on 24 December
+had a median of 46 minutes. Since then the longest tests start first (#3457), the tests run in sixteen shards (#3461) and
+each scanning worker has its own CPU (#3465). The first queue run with all three took 7.4 minutes; the 29 runs before them
+had a median of 10.9.
+
+Queue time runs from entering the queue to leaving it: the wait for a free place and every test run in between, because
+GitHub tests a change again when one ahead of it drops out. The queue tests two changes at a time, so every minute of a
+run also delays the changes behind it. Shorten the longest job first: `gh run view <run id>` of a
+`merge_group` run shows it.
+
 ## Pull request size
 
 In machinery, `Plan PR pytest shards` measures each pull request before it plans the shards. The budget, the

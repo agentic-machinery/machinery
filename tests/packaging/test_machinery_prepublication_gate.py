@@ -237,6 +237,12 @@ def _verify(repo: Path, clearance: Path, refs: list[str]) -> subprocess.Complete
     return _run_gate(command)
 
 
+def _own_cpu(allowed: set[int]) -> int:
+    """The CPU of this pytest-xdist worker: scans of different workers must not share one."""
+    worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
+    return sorted(allowed)[worker % len(allowed)]
+
+
 def _run_gate(command: list[str]) -> subprocess.CompletedProcess[str]:
     """Run the gate on one CPU, the share of one pytest-xdist worker.
 
@@ -248,11 +254,21 @@ def _run_gate(command: list[str]) -> subprocess.CompletedProcess[str]:
     scan results do not depend on the core count; only its speed does.
     """
     allowed = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, {min(allowed)})
+    os.sched_setaffinity(0, {_own_cpu(allowed)})
     try:
         return subprocess.run(command, capture_output=True, text=True, timeout=SCAN_TIMEOUT, check=False)
     finally:
         os.sched_setaffinity(0, allowed)
+
+
+def test_scans_of_different_workers_run_on_different_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: parallel scans are all pinned to one CPU and take as long as one after another."""
+    used = []
+    for worker in ("gw0", "gw1", "gw2", "gw3", "gw4"):
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+        used.append(_own_cpu({2, 3, 5, 7}))
+    monkeypatch.delenv("PYTEST_XDIST_WORKER")
+    assert (used, _own_cpu({2, 3})) == ([2, 3, 5, 7, 2], 2)
 
 
 def _jsonl_count(path: Path) -> int:

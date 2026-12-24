@@ -91,7 +91,7 @@ def protocol_server(monkeypatch):
                     tools.append({"name": "search_text", "inputSchema": {"type": "object"}})
                 result = {"tools": tools}
             else:
-                result = {"content": [{"type": "text", "text": "matches in VESUM"}]}
+                result = {"content": [{"type": "text", "text": "matches in VESUM"}], "isError": fault == "tool-error"}
             response = {"jsonrpc": "2.0", "id": request.get("id"), "result": result}
             if fault == "id":
                 response["id"] = True
@@ -1011,7 +1011,7 @@ def test_placed_generic_task_gets_sources_without_mandatory_call(world, protocol
     assert record["status"] == "done", record["error"]
     assert record["sources_mcp_call_count"] == 0
     assert [request["method"] for _, request in protocol_server.calls] == [
-        "initialize", "notifications/initialized", "tools/list"]
+        "initialize", "notifications/initialized", "tools/list", "tools/call"]
 
 
 @pytest.mark.parametrize("flag,value", [
@@ -1035,7 +1035,7 @@ def test_ukrainian_peer_preserves_sources_requirement_and_verified_count(world, 
     assert record["sources_mcp_call_count"] == record["write_boundary"]["sources"]["completed"] == 3
     assert protocol_server.health == 1
     assert [(path, req["method"]) for path, req in protocol_server.calls] == [
-        ("/mcp", "initialize"), ("/mcp", "notifications/initialized"), ("/mcp", "tools/list")]
+        ("/mcp", "initialize"), ("/mcp", "notifications/initialized"), ("/mcp", "tools/list"), ("/mcp", "tools/call")]
     assert protocol_server.calls[0][1]["params"]["protocolVersion"] == "2025-06-18"
 
 
@@ -1047,6 +1047,7 @@ def test_ukrainian_peer_preserves_sources_requirement_and_verified_count(world, 
     ([None, 403], "initialized_http_403"), ([None, None, "writers"], "list_protocol"),
     ([None, None, "no-search"], "list_protocol"),
     (["stall"], "initialize_timeout"),
+    ([None, None, None, "stall"], "read_timeout"), ([None, None, None, "tool-error"], "read_failed"),
 ])
 def test_healthy_get_does_not_authorize_unusable_sources(world, protocol_server, faults, reason, monkeypatch):
     """A real exec refusal must survive the seal and leave no fallback, review or delivery."""
@@ -1055,7 +1056,7 @@ def test_healthy_get_does_not_authorize_unusable_sources(world, protocol_server,
     world.hands.expect_sources = True
     world.hands.exec_refusal = "placement_sources_" + reason
     protocol_server.faults = list(faults)
-    if faults == ["stall"]:
+    if "stall" in faults:
         monkeypatch.setattr(verify_run, "TOOL_TIMEOUT_S", 0.5)
     start = time.monotonic()
     code, output = world.dispatch("--language-lane", "ukrainian", "--server", PEER)
@@ -1103,7 +1104,7 @@ def test_placed_result_needs_a_client_handshake_and_read_after_preflight(world, 
     assert code == 0, output.err
     record = world.supervise()
     assert (record["status"], record["error"]) == ("failed", "placement_sources_" + reason)
-    assert len(protocol_server.calls) == 3 and not world.messages and not Path(record["result_file"]).exists()
+    assert len(protocol_server.calls) == 4 and not world.messages and not Path(record["result_file"]).exists()
 
 
 def test_placed_writer_cannot_publish_after_denied_initialization(world, local_origin, protocol_server, sources_product):
@@ -1168,7 +1169,7 @@ def test_placed_writer_settles_with_the_client_count_used_for_admission(
     assert code == 0, output.err
     record = world.supervise()
     assert [request["method"] for _, request in protocol_server.calls] == [
-        "initialize", "notifications/initialized", "tools/list"]
+        "initialize", "notifications/initialized", "tools/list", "tools/call"]
     if completed or family == "curriculum":
         assert record["status"] == "done", record["error"]
     else:
@@ -1209,7 +1210,7 @@ def test_placed_probe_never_covers_a_different_writer_transport(
     assert not protocol_server.calls
     config.write_text(json.dumps({"mcpServers": {"sources": {key: url}}}))
     worker._require_placed_sources(spec)
-    assert len(protocol_server.calls) == 3
+    assert len(protocol_server.calls) == 4
 
 
 @pytest.fixture

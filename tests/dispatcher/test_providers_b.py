@@ -408,8 +408,12 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
                 "Bash(gh api -F *),Bash(gh api --field *),Bash(gh api --raw-field *),Bash(gh api --input *),"
                 "Bash(gh workflow run *)," + denies
             )
+        else:
+            denies = denies.replace("Workflow,", "Workflow,ReportFindings,", 1)
         expected += ["--disallowedTools", denies]
         expected += ["--add-dir", str(tmp_path / "provider-b.artifacts")]
+        if mode == "workspace-write":
+            expected += ["--settings", '{"syncClaudeAiSkills":false}']
     elif provider == "cursor":
         expected += (["--disable-project-configs", "--approve-mcps"] if mode == "read-only"
                      else ["--approve-mcps", "--sandbox", "disabled", "--force"])
@@ -499,6 +503,29 @@ def test_claude_task_exposes_only_the_trusted_sources_mcp_readers(tmp_path, mode
     denied = set(argv[argv.index("--disallowedTools") + 1].split(","))
     assert {f"mcp__sources__{name}" for name in writers} <= denied
     assert ({"Edit", "Write", "NotebookEdit"} <= denied) is (mode == "read-only")
+
+
+@pytest.mark.parametrize(("mode", "account", "options", "tool_denied", "settings"), [
+    ("workspace-write", None, {}, True, {"syncClaudeAiSkills": False}),
+    ("workspace-write", "a", {}, True, {"syncClaudeAiSkills": False}),
+    # No user setting source, so no copied skills. The launch guard checks these exact settings.
+    ("workspace-write", "b", {}, True, {"permissions": {"deny": ["Monitor", "ScheduleWakeup", "CronCreate", "Workflow"]}}),
+    ("workspace-write", None, {"orchestrator_stream": "infra-harness"}, False, None),
+    ("read-only", None, {}, False, None),
+])
+def test_claude_slim_start_reaches_write_workers_only(tmp_path, mode, account, options, tool_denied, settings):
+    """Defect class: a worker setting that also strips a coordinator turn, or takes memory or our own skills away."""
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Do X")
+    spec = TaskSpec("slim-start", "claude", "claude-opus-5-6", None, mode, tmp_path, prompt, tmp_path / "final.md",
+                    claude_account=account, options=options)
+    invocation = load("claude").build(spec, {})
+    argv = invocation.argv
+    assert ("ReportFindings" in argv[argv.index("--disallowedTools") + 1].split(",")) is tool_denied
+    assert (json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else None) == settings
+    # Workers read and write lessons, and briefs name shared skills: neither may be switched off here.
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in invocation.env
+    assert not {"--disable-slash-commands", "--bare"} & set(argv)
 
 
 def test_claude_parse_counts_completed_sources_mcp_calls_from_the_stream():
@@ -1217,6 +1244,48 @@ def test_placed_relay_replays_only_unanswered_admitted_reads(tmp_path, protocol_
     assert evidence["completed"] == len(capture.getvalue().splitlines()) == int(expected == "result")
     assert evidence["failed"] == int(expected == "error")
     assert "PRIVATE-DIAGNOSTIC" not in json.dumps(evidence)
+
+
+@pytest.mark.parametrize("probe,alive", [([], True), ([503], False), ([None, None, None, "tool-error"], False)])
+def test_one_slow_read_ends_the_run_only_if_the_service_is_gone(tmp_path, protocol_server, monkeypatch, probe, alive):
+    """One slow outside page killed the provider and lost its whole review, though the service answered every other read."""
+    import socket
+    import threading
+
+    from lu_machinery.ops import verify_run
+    from tests.wait_helpers import wait_until
+
+    stopped = []
+    readers = frozenset({"verify_word", "search_text", "search_heritage"})
+    relay = agy_sandbox.SourcesRelay(tmp_path / "relay", readers, {}, placed=True, on_failure=lambda: stopped.append(1))
+    try:
+        client, server = socket.socketpair()
+        with client, client.makefile("rb") as reader:
+            client.settimeout(10)
+            threading.Thread(target=relay._serve_placed, args=(server,), daemon=True).start()
+            _relay_exchange(client, reader, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}})
+            client.sendall(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            read = {"jsonrpc": "2.0", "method": "tools/call"}
+            _relay_exchange(client, reader, {**read, "id": 1, "params": {"name": "verify_word"}})
+            monkeypatch.setattr(verify_run, "TOOL_TIMEOUT_S", 1.0)
+            protocol_server.faults = ["stall", *probe]
+            client.sendall(json.dumps({**read, "id": 2, "params": {"name": "search_heritage"}}).encode() + b"\n")
+            wait_until(lambda: len(protocol_server.calls) >= 4, timeout=10)
+            assert "failure" not in relay.evidence()  # an answer given meanwhile stands
+            line = reader.readline()
+            if not alive:
+                assert line == b"" and relay.evidence()["failure"] == "read_timeout" and stopped
+                return
+            slow = json.loads(line)
+            assert slow["id"] == 2 and slow["result"]["isError"] is True
+            assert "call_timeout" in slow["result"]["content"][0]["text"]
+            answered = _relay_exchange(client, reader, {**read, "id": 3, "params": {"name": "search_text"}})
+            assert answered["result"]["isError"] is False and not stopped
+            evidence = relay.evidence()
+            assert (evidence["completed"], evidence["failed"]) == (2, 1) and "failure" not in evidence
+    finally:
+        relay.cleanup()
 
 
 def test_read_retry_cannot_restart_the_transport_deadline(monkeypatch):
