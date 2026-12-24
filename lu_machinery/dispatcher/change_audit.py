@@ -5,13 +5,20 @@ from pathlib import Path
 
 from lu_machinery.dispatcher import change_capture, change_report, git, ownership, store
 
+_SENDER = "dispatcher"  # not-a-parameter: this component's own name on its messages
 
-def _alert(key: str, message: str) -> str:
-    from lu_machinery.fleet_comms.authority import open_authority_service
+
+def _alert(key: str, message: str, *, digest: bool = False) -> str:
+    """Tell the CTO: alone, or in the notice digest when nothing is due within the hour."""
+    from lu_machinery.fleet_comms.authority import DURABLE_CTO_RECIPIENT, open_authority_service
 
     with open_authority_service() as service:
+        if digest:
+            return service.publish_notice(
+                sender=_SENDER, recipient=DURABLE_CTO_RECIPIENT, body=message, idempotency_key="change-audit-" + key,
+            ).message_id
         receipt = service.publish_message(
-            sender="dispatcher", body=message, recipients=["claude-cto"],
+            sender=_SENDER, body=message, recipients=[DURABLE_CTO_RECIPIENT],
             idempotency_key="change-audit-" + key,
             provenance={"Source": "dispatcher", "Agent": "dispatcher", "Via": "fleet-comms"},
         )
@@ -25,7 +32,7 @@ def _notify(record: dict, audit: dict) -> None:
         message = (f"Change audit alert for task {record['task_id']}. "
                    "Inspect change discrepancies and inventory gaps in Monitor task detail.")
         if key not in receipts:
-            receipts[key] = _alert(key, message)
+            receipts[key] = _alert(key, message, digest=True)  # the task has ended; the Monitor keeps the discrepancy
     for resource in audit["actual"]["protected"]:
         key = change_capture.digest([resource, audit["fingerprints"][resource][1]])
         if key not in receipts:

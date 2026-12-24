@@ -85,11 +85,12 @@ def item_seats(tmp_path, monkeypatch):
     seats = SimpleNamespace(down=False, sent=[])
 
     class Plane(authority.AuthorityService):
-        def publish_message(self, **message):
+        def publish_notice(self, **message):
             if seats.down:
                 raise authority.AuthorityServiceError("plane_down")
-            receipt = super().publish_message(**message)
-            seats.sent.append((message["recipients"], message["body"], receipt.message_id))
+            receipt = super().publish_notice(**message)
+            assert receipt.kind == authority.NOTICE_DIGEST_KIND  # defect class: each moved item interrupts its owner
+            seats.sent.append(([message["recipient"]], message["body"], receipt.message_id))
             return receipt
 
     def write(task_id, status="failed", **fields):

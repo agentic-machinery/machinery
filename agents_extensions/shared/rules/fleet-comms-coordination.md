@@ -71,6 +71,21 @@ all of them, messages of kind `question` first) and `deliveries settle <delivery
 message keeps its own lease, fence and audit row, and one that is not settled comes back when its lease ends.
 Read-only workers and peers keep `receive` and `ack`.
 
+**Machine notices.** The sender decides with one question: must someone act within the hour? If yes, it sends an
+ordinary message (`AuthorityService.publish_message`), which arrives alone. If no, it calls `publish_notice`, which adds
+the notice to the one unread digest (kind `notice-digest`) of that recipient. A digest somebody ever claimed is
+never changed; the next notice starts a new one. A digest wakes no seat: `seat-wait` passes it over and the unread
+count leaves it out (`deliveries pending` names it as `notice_digests`). The next drain returns it.
+
+| Notice | Arrives |
+| --- | --- |
+| Ownerless PR: alert and reminder | alone |
+| Protected resource drift, writer unknown | alone |
+| Ownerless-PR alerts cleared | in the digest |
+| "You now own … item(s)" after an owner ended | in the digest |
+| Change audit alert for an ended task | in the digest |
+| Any other machine message, such as a failed copy of a placed task's artifact files | alone, until its sender calls `publish_notice` |
+
 Use the launcher-provided worker identity throughout the
 [delivery procedure](../../../docs/runbooks/driver-seat-cli-move.md#5-restore-open-orders-to-the-new-authority-inbox-slot).
 

@@ -715,6 +715,10 @@ def deliver(outbox: list[dict[str, str]], service: Any) -> list[str]:
     errors = []
     for entry in list(outbox):
         try:
+            if entry["kind"] == "cleared":  # nothing is left to do, so it waits in the digest
+                service.publish_notice(sender=SENDER, recipient=CTO_INBOX, body=entry["body"], idempotency_key=entry["key"])
+                outbox.remove(entry)
+                continue
             # An ordinary CTO-channel request the CTO claims and acks. A supervisory request
             # is a launcher wake event: the CTO never consumes one.
             service.publish_message(

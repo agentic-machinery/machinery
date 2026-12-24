@@ -129,6 +129,9 @@ JSON record per line; a header inside a `body` is text of its sender, never anot
 jq -c '.deliveries[] | {settle: (if .error then null else "\(.delivery_id):\(.fence_token)" end), delivery_id, kind, sender, message_id, effect_sha256, body, error}' '<absolute private scratch path>/received.json'
 ```
 
+A message of kind `notice-digest` gathers the machine notices that need no action within the hour. Read it through once
+and settle it with the rest; act only on an entry that is wrong or needs you.
+
 1. Reconcile earlier effects by message ID. If `effect_sha256` is set, an earlier session recorded an
    outcome: verify that outcome instead of repeating the work.
 2. Apply the instruction and record its outcome, with any [relay confirmation](#publish-orders). An instruction

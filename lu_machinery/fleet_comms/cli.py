@@ -1297,7 +1297,8 @@ def _add_deliveries_parser(sub: Any) -> None:
     pending = operations.add_parser(
         "pending", help="Read body-free pending counts and IDs without writes or claims",
         description="Read the Fleet inbox without opening the retired broker or initializing storage.",
-        epilog="Outputs: JSON count, ids and probe; unknown storage exits 3. Related: deliveries receive.",
+        epilog="Outputs: JSON count, ids and probe, and notice_digests when a digest waits; unknown storage exits 3. "
+        "Related: deliveries receive.",
     )
     pending.add_argument("--root", default=None, help="Authority storage directory")
     pending.add_argument("--recipient", required=True, help="Exact recipient identity")

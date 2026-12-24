@@ -7,6 +7,7 @@ import io
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -883,3 +884,84 @@ def test_delivery_commands_do_not_load_the_github_metrics_modules():
     code = "import sys, lu_machinery.fleet_comms.cli; print('lu_machinery.review.reviewer_resolver' in sys.modules)"
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
     assert result.stdout.strip() == "False"
+
+
+def notice(plane, text, *, key=None, now=None):
+    with AuthorityService(root=plane) as service:
+        return service.publish_notice(sender="dispatcher", recipient="claude-cto", body=text,
+                                      idempotency_key=key or text, now=now)
+
+
+def test_notices_wait_in_one_digest_that_grows_until_it_is_read(plane, capsys):
+    """Defect class: each notice is a message of its own, a retry adds it twice, or a replaced digest drops one."""
+    first = notice(plane, "one")
+    assert notice(plane, "two").delivery_ids == first.delivery_ids
+    notice(plane, "two")
+    with pytest.raises(AuthorityServiceError, match="idempotency_key_reused"):
+        notice(plane, "other text", key="two")
+    (row,) = batch(capsys, *ALL)["deliveries"]
+    assert row["kind"] == "notice-digest"
+    assert [row["body"].count(f"dispatcher] {text}") for text in ("one", "two")] == [1, 1]
+
+
+def test_notice_after_the_digest_was_claimed_starts_a_new_one(plane, capsys):
+    """Defect class: a digest changes under its reader, so a notice is settled that nobody read."""
+    notice(plane, "read")
+    (held,) = batch(capsys, *ALL)["deliveries"]
+    late = notice(plane, "late")
+    assert late.delivery_ids != (held["delivery_id"],)
+    batch(capsys, "settle", f"{held['delivery_id']}:{held['fence_token']}", "--worker-id", "seat-1")
+    (row,) = batch(capsys, *ALL)["deliveries"]
+    assert "late" in row["body"] and "dispatcher] read" not in row["body"]
+
+
+def test_digest_returned_by_a_dead_reader_keeps_its_notices_and_takes_no_new_ones(plane, capsys):
+    """Defect class: a crash loses the notices, or an outcome recorded before it covers a notice that came later."""
+    start = datetime.now(UTC) - timedelta(hours=1)
+    at = [(start + timedelta(minutes=minute)).isoformat() for minute in range(5)]
+    notice(plane, "before", now=at[0])
+    with AuthorityService(root=plane) as service:
+        (lease,) = service.claim_deliveries(
+            "claude-cto", "seat-1", lease_seconds=60, max_attempts=3, now=at[1])
+        service.reclaim_expired_deliveries(recipient="claude-cto", now=at[3])
+    late = notice(plane, "after", now=at[3])
+    assert notice(plane, "last", now=at[4]).delivery_ids == late.delivery_ids
+    stale = batch(capsys, "settle", f"{lease.delivery.delivery_id}:1", "--worker-id", "seat-1", expected=EXIT_ERROR)
+    assert stale["settled"][0]["error"] == "stale_delivery_lease"
+    back, new = batch(capsys, *ALL)["deliveries"]
+    assert (back["delivery_id"], back["fence_token"]) == (lease.delivery.delivery_id, 2)
+    assert "before" in back["body"] and "after" not in back["body"]
+    assert "after" in new["body"] and "last" in new["body"] and "before" not in new["body"]
+
+
+def test_nobody_else_can_write_or_feed_a_digest(plane, capsys):
+    """Defect class: a message that takes the digest's kind hides from the unread count, or the next notice adopts its text."""
+    with AuthorityService(root=plane) as service:
+        for kind in ("notice-digest", " notice-digest ", "\tnotice-digest\n"):
+            with pytest.raises(AuthorityServiceError, match="notice_digest_kind_reserved"):
+                service.publish_message(sender="fleet-comms", body="planted", recipients=("claude-cto",), kind=kind)
+        # A waiting row of that kind from another sender, as an import replays it.
+        with service._write_transaction():
+            planted = service._publish_message_tx(
+                sender="codex", body="planted", channel=None, targets=None, kind="notice-digest", idempotency_key="old",
+                imported_recipients=("claude-cto",), imported_source="test-legacy", deadline_at="2099-01-01T00:00:00Z")
+    own = notice(plane, "own")
+    assert own.delivery_ids != planted.delivery_ids
+    rows = {row["delivery_id"]: row["body"] for row in batch(capsys, *ALL)["deliveries"]}
+    assert rows[planted.delivery_ids[0]] == "planted" and "planted" not in rows[own.delivery_ids[0]]
+
+
+def test_a_waiting_digest_is_no_mail_that_wakes_a_seat(plane, capsys):
+    """Defect class: a reader that wakes a seat on the unread count takes a digest for mail that is due now."""
+    from lu_machinery.ops.context_guard import unread_reader
+
+    pending = ("pending", "--recipient", "claude-cto")
+    notice(plane, "quiet")
+    quiet = batch(capsys, *pending)
+    assert (quiet["count"], quiet["ids"], quiet["notice_digests"]) == (0, [], 1)
+    assert batch(capsys, "wait", "--recipient", "claude-cto", "--timeout", "0")["result"] == "timeout"
+    assert unread_reader(plane, pytest.fail)("claude-cto") == 0
+    fill(plane, ("due", "message"))
+    due = batch(capsys, *pending)
+    assert (due["count"], len(due["ids"]), due["truncated"], due["notice_digests"]) == (1, 1, False, 1)
+    assert len(batch(capsys, *ALL)["deliveries"]) == 2
