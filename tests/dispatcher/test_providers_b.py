@@ -408,8 +408,12 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
                 "Bash(gh api -F *),Bash(gh api --field *),Bash(gh api --raw-field *),Bash(gh api --input *),"
                 "Bash(gh workflow run *)," + denies
             )
+        else:
+            denies = denies.replace("Workflow,", "Workflow,ReportFindings,", 1)
         expected += ["--disallowedTools", denies]
         expected += ["--add-dir", str(tmp_path / "provider-b.artifacts")]
+        if mode == "workspace-write":
+            expected += ["--settings", '{"syncClaudeAiSkills":false}']
     elif provider == "cursor":
         expected += (["--disable-project-configs", "--approve-mcps"] if mode == "read-only"
                      else ["--approve-mcps", "--sandbox", "disabled", "--force"])
@@ -499,6 +503,29 @@ def test_claude_task_exposes_only_the_trusted_sources_mcp_readers(tmp_path, mode
     denied = set(argv[argv.index("--disallowedTools") + 1].split(","))
     assert {f"mcp__sources__{name}" for name in writers} <= denied
     assert ({"Edit", "Write", "NotebookEdit"} <= denied) is (mode == "read-only")
+
+
+@pytest.mark.parametrize(("mode", "account", "options", "tool_denied", "settings"), [
+    ("workspace-write", None, {}, True, {"syncClaudeAiSkills": False}),
+    ("workspace-write", "a", {}, True, {"syncClaudeAiSkills": False}),
+    # No user setting source, so no copied skills. The launch guard checks these exact settings.
+    ("workspace-write", "b", {}, True, {"permissions": {"deny": ["Monitor", "ScheduleWakeup", "CronCreate", "Workflow"]}}),
+    ("workspace-write", None, {"orchestrator_stream": "infra-harness"}, False, None),
+    ("read-only", None, {}, False, None),
+])
+def test_claude_slim_start_reaches_write_workers_only(tmp_path, mode, account, options, tool_denied, settings):
+    """Defect class: a worker setting that also strips a coordinator turn, or takes memory or our own skills away."""
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Do X")
+    spec = TaskSpec("slim-start", "claude", "claude-opus-5-6", None, mode, tmp_path, prompt, tmp_path / "final.md",
+                    claude_account=account, options=options)
+    invocation = load("claude").build(spec, {})
+    argv = invocation.argv
+    assert ("ReportFindings" in argv[argv.index("--disallowedTools") + 1].split(",")) is tool_denied
+    assert (json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else None) == settings
+    # Workers read and write lessons, and briefs name shared skills: neither may be switched off here.
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in invocation.env
+    assert not {"--disable-slash-commands", "--bare"} & set(argv)
 
 
 def test_claude_parse_counts_completed_sources_mcp_calls_from_the_stream():
