@@ -34,6 +34,21 @@ ECHO = (
 )
 
 
+# The exit dialog of Claude Code 2.1.357 on a pane of 50 lines; tmux keeps the empty lines below it.
+EXIT_SCREEN = """
+  Background work is running
+  The following will stop when you exit:
+
+  shell · Sleep 90 seconds in background
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  enter to confirm · esc to cancel
+""" + "\n" * 22
+
+
 def claude_text(pct: int, *lines: str, busy: bool = False) -> str:
     status = "✻ Thinking… (esc to interrupt)" if busy else ">"
     return "\n".join([*lines, status, f"  ctx: {pct * 10}K/1000K ({pct}%)"])
@@ -1011,7 +1026,7 @@ def test_a_failed_scope_lookup_holds_the_ordinary_relaunch_and_alerts_after_the_
         h.fake.override["cat"] = subprocess.CompletedProcess([], 0, output, "")
         h.tick("cto")
         h.posted["claude-epics"] = cg.iso(h.moment)
-        h.pane("cto").text = claude_text(71, "HANDOFF-DONE cto", "1. Exit and stop tasks", "2. Move to background and exit")
+        h.pane("cto").text = claude_text(71, "HANDOFF-DONE cto") + EXIT_SCREEN
         h.advance(5)
         h.tick("cto")  # an exit dialog is on screen, but nothing says which scope this agent holds
         assert "exit_evidence" not in h.state["cto"] and "1" not in h.fake.typed("cto")
@@ -1514,8 +1529,7 @@ def test_exit_dialog_is_answered_with_exit_and_stop_tasks(
     """Defect class: exit polling multiplies lane delays, waits after exit or bypasses a safety guard."""
     h = Harness(tmp_path, **{session: claude_pane(70) for session in sessions})
     h.tick(*sessions)
-    # tmux pads a tall pane with empty lines.
-    dialog = claude_text(71, "1. Exit and stop tasks", "2. Move to background and exit") + "\n" * 10
+    dialog = claude_text(71) + EXIT_SCREEN
     waits: list[float] = []
     elapsed = 0.0
     h.guard.tmux.monotonic = lambda: elapsed
@@ -1836,7 +1850,7 @@ def test_exit_dialog_answer_is_not_typed_into_a_replaced_agent(tmp_path: Path) -
     h = Harness(tmp_path, **{"cto": claude_pane(70)})
     h.tick("cto")
     pane = h.pane("cto")
-    pane.text = claude_text(71, "1. Exit and stop tasks", "2. Move to background and exit")
+    pane.text = claude_text(71) + EXIT_SCREEN
     h.advance(5)
     before_call(h.guard.tmux, "list-clients", lambda: setattr(pane, "agent_pid", "201"))
     h.tick("cto")
@@ -3004,6 +3018,18 @@ def test_a_command_that_quotes_the_exit_dialog_is_still_a_question(tmp_path: Pat
     h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == typed
     assert any("waits for an answer" in alert for alert in cto_alerts(h))
+
+
+def test_quoted_exit_choices_above_the_prompt_get_no_answer(tmp_path: Path) -> None:
+    """A lane that writes about the exit dialog would receive a stray "1" as a message."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
+    h.tick("infra-muse")
+    typed = list(h.fake.typed("infra-muse"))
+    quote = ("The dialog says:", " 1. Exit and stop tasks", " 2. Move to background and exit", "", "")
+    h.pane("infra-muse").text = claude_text(75, *quote) + "\n" * 22
+    h.advance(5)
+    h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == typed
 
 
 @pytest.mark.parametrize("posted", [True, False])
