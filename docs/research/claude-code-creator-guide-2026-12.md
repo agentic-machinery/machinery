@@ -18,7 +18,7 @@ Boris Cherny gives Claude a large goal, a way to check the result by really runn
 | 6. Say what, not how | **Worse**: our rule agrees, our briefs do not, change 4 |
 | 7. Give it your tools | Same, with a [daily check](../runbooks/tool-readiness.md) per role |
 | 8. Principles and threat models in the repository | **Partly**, change 5 |
-| 9. Automatic review and approval | Stricter: another company's model reviews all but trivial changes |
+| 9. Automatic review and approval | Stricter: another company's model reviews all ordinary code; only trivial changes land unreviewed |
 | 10. Optimize towards a number | **Worse**, change 3 |
 | 11. Explanations as pages and videos | Rarely, see the operator's part |
 | 12. Ask for what seems too hard | Partly: a `moonshot` skill, but small everyday briefs |
@@ -44,7 +44,7 @@ Boris Cherny gives Claude a large goal, a way to check the result by really runn
 ### 3. One weekly order with a number in it
 
 - **He:** "optimize 90th percentile ci time to be <5 mins, and keep tuning it weekly" (tip 10).
-- **We:** the [CI runbook](../runbooks/ci-gate.md) names a target of 20 minutes from opened to merged. The last 200 pull requests had a median of 81 and a 90th percentile of 230; one met the target. The median wait in the merge queue was 19 minutes, against 6 for CI. The weekly test clean-up has landed two clean-ups here, both on 7 December.
+- **We:** the [CI runbook](../runbooks/ci-gate.md) names a target of 20 minutes from opened to merged. The last 200 pull requests had a median of 81 and a 90th percentile of 230; one met the target. The median wait in the merge queue was 19 minutes, against 6 for CI. The weekly test clean-up has landed only two changes here, both on 7 December.
 - **Smallest change:** a standing order in the CTO's Sunday round: "Median from opened to merged under 45 minutes. Find the largest wait, remove it, measure again." No new timer, since [#3334](https://github.com/agentic-machinery/machinery/issues/3334) is reducing them. Dead code comes next.
 - **In two weeks:** two measurements, two landed improvements, a falling median.
 - **Cost:** one worker task a week. No gate may be weakened for speed.
