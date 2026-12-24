@@ -3,21 +3,25 @@
 import hashlib
 import json
 import re
+import shutil
 import signal
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.dispatcher import cli, item_owner, lineage, ownership, store, worker
+from lu_machinery.dispatcher import cli, item_owner, lineage, ownership, store, verdict_record, worker
 from lu_machinery.dispatcher.types import ReviewAttempt, TaskSpec
 from lu_machinery.orchestration import task_record_store
 from lu_machinery.orchestration.task_record_store import read_task_record
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review import review_lineage
-from tests.dispatcher.conftest import run_git
+from tests.dispatcher.conftest import prior_worktree, run_git
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
+from tests.review.test_capability_charge import blocked_reply
+from tests.review.test_review_to_lint_class import _blocking_reply
 from tests.test_fleet_repos import transferred_catalog
 
 CURRENT_SOL = current_sol()
@@ -80,7 +84,7 @@ def item_seats(tmp_path, monkeypatch):
     from lu_machinery.fleet_comms import authority
 
     tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    tasks.mkdir(exist_ok=True)
     monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
     seats = SimpleNamespace(down=False, sent=[])
 
@@ -101,6 +105,135 @@ def item_seats(tmp_path, monkeypatch):
     monkeypatch.setattr(authority, "open_authority_service", lambda: Plane(root=tmp_path / "plane"))
     seats.write = write
     return seats
+
+
+@pytest.fixture
+def finished_review(low_review, item_seats, tmp_path, monkeypatch):
+    """``finish`` publishes a finished review of PR 1 and settles its verdict through the real recorder.
+
+    ``low_review`` answers for GitHub. ``mail`` holds the author's messages, ``comments`` the pull request's.
+    """
+    from lu_machinery.fleet_comms import authority
+
+    run_git(tmp_path, "init", "-q", str(tmp_path / "repo"))
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)  # a placed test runner is not main's supervisor
+    monkeypatch.setattr(verdict_record.git, "resolve_repo", lambda _repo: (tmp_path / "repo", {}))
+    monkeypatch.setattr("lu_machinery.common.task_store_paths.tasks_dir", store.tasks_dir)
+    mail, service = [], authority.open_authority_service
+
+    class Plane(service().__class__):
+        def publish_message(self, **message):
+            receipt = super().publish_message(**message)
+            if receipt.message_id not in [sent for _, _, sent in mail]:
+                mail.append((message["recipients"], message["body"], receipt.message_id))
+            return receipt
+
+    monkeypatch.setattr(authority, "open_authority_service", lambda: Plane(root=tmp_path / "plane"))
+    item_seats.write("author", "running")
+    template = json.loads((store.tasks_dir() / "review-one.json").read_text())
+    (store.tasks_dir() / "review-one.json").unlink()
+
+    def finish(reply=None, **fields):
+        result = store.tasks_dir() / "review-one.result"
+        if reply is not None:
+            result.write_text(reply)
+        record = {**template, "schema_version": 2, "run_nonce": "run-1", "mode": "read-only", "pr": 1,
+                  "review_branch": template["worktree_branch"], "require_review_verdict": True,
+                  "review_mode": "cross_family", "parent_task_id": "author", "owner": "review-one",
+                  "result_sha256": hashlib.sha256(result.read_bytes()).hexdigest(), **fields}
+        verdict_record.mark(record)
+        store.replace(record)
+        verdict_record.settle(record)
+        return store.read("review-one").get("verdict_record")
+
+    return SimpleNamespace(finish=finish, mail=mail, comments=low_review[1], head=template["worktree_base_sha"])
+
+
+@pytest.mark.parametrize(("reply", "verdict"), [(None, "APPROVED"), (_blocking_reply(["P1"]), "CHANGES_REQUESTED")])
+def test_a_finished_review_is_recorded_once_and_its_author_told(finished_review, reply, verdict, capsys):
+    """Defect class: a finished verdict waits for its author, or recording it by hand afterwards posts it twice."""
+    assert finished_review.finish(reply)["state"] == "recorded"
+    [comment] = finished_review.comments
+    assert f"verdict={verdict}" in comment["body"]
+    assert [(seats, body) for seats, body, _ in finished_review.mail] == [
+        (["author"], f"Review review-one, PR #1: {verdict} is recorded at {finished_review.head}.")]
+
+    assert recorder.main(["--task-id", "review-one", "--pr", "1"]) == 0
+    assert json.loads(capsys.readouterr().out)["comment"] == "existing"
+    assert len(finished_review.comments) == 1
+
+
+def test_a_refused_verdict_reaches_the_author_in_the_recorders_words(finished_review, monkeypatch, capsys):
+    """Defect class: an automatic record that skips a hard condition, or hides why it was refused."""
+    monkeypatch.setattr(recorder, "_pr", lambda *_: {
+        "number": 1, "headRefOid": "f" * 40, "headRefName": store.read("review-one")["review_branch"]})
+    refused = finished_review.finish(_blocking_reply(["P1"]))
+    assert recorder.main(["--task-id", "review-one", "--pr", "1"]) == 1
+    assert (refused["state"], refused["text"]) == ("refused", capsys.readouterr().out.strip())
+    [(seats, body, _)] = finished_review.mail
+    assert seats == ["author"] and body.endswith(refused["text"]) and finished_review.comments == []
+
+
+@pytest.mark.parametrize("fields", [
+    {"status": "failed"}, {"require_review_verdict": None}, {"advisory_role": "design"}, {"pr": None, "review_branch": None}])
+def test_only_a_finished_review_of_a_pull_request_is_recorded(finished_review, fields):
+    """Defect class: a failed run, a gate or an advisory reply is published as a verdict."""
+    assert finished_review.finish(**fields) is None
+    assert finished_review.comments == [] and finished_review.mail == []
+
+
+def test_a_blocked_reply_without_findings_is_left_to_its_author(finished_review):
+    """Defect class: pending CI, or a missing capability the CTO may still classify, becomes a recorded rejection."""
+    assert finished_review.finish(blocked_reply())["state"] == "left_to_author"
+    assert finished_review.comments == [] and len(finished_review.mail) == 1
+
+
+def test_a_github_limit_is_retried_by_the_hourly_cleanup(finished_review, monkeypatch):
+    """Defect class: a verdict stopped by GitHub's limit is lost, or its author is told every hour."""
+    from lu_machinery.common.github_client import GitHubRateLimited
+
+    answer, resets = recorder._pr, iter(range(100, 200))
+
+    def limited(*_args):
+        raise GitHubRateLimited(next(resets))
+
+    monkeypatch.setattr(recorder, "_pr", limited)
+    monkeypatch.setattr(worker, "_settle_left", lambda *_args: None)
+    assert finished_review.finish()["state"] == "pending"
+    worker.settle_left_worktrees()
+    assert store.read("review-one")["verdict_record"]["state"] == "pending" and len(finished_review.mail) == 1
+
+    monkeypatch.setattr(recorder, "_pr", answer)
+    worker.settle_left_worktrees()
+    worker.settle_left_worktrees()
+    assert store.read("review-one")["verdict_record"]["state"] == "recorded"
+    assert len(finished_review.comments) == 1 and len(finished_review.mail) == 2
+
+
+def test_the_supervisor_records_the_verdict_after_its_result_is_published(sandbox):
+    """Defect class: settlement never calls the recorder, or calls it while the review still counts as running."""
+    from tests.review.record_support import APPROVAL_REPLY
+
+    tree = prior_worktree(sandbox, "reviewed")
+    task = sandbox.cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", APPROVAL_REPLY, "--cwd",
+                       str(tree)).stdout.splitlines()
+    record = sandbox.settle(task)
+    assert "verdict_record" not in record  # not a review
+    path = sandbox.tasks / f"{record['task_id']}.json"
+    path.write_text(json.dumps({**record, "status": "running", "pr": 1, "review_branch": "codex/reviewed",
+                                "require_review_verdict": True}))
+    shutil.rmtree(sandbox.scratch_base / record["task_id"], ignore_errors=True)
+    subprocess.run([sandbox.python, "-c", """
+import json, sys
+from pathlib import Path
+from lu_machinery.dispatcher import verdict_record, worker
+def recorder(record):
+    seen = json.loads(Path(sys.argv[1]).read_text())
+    return "refused", f"{seen['status']} {seen['verdict_record']['state']}"
+verdict_record._record, verdict_record._tell = recorder, lambda *_: None
+worker.supervise(Path(sys.argv[1]), {}, 10)
+""", str(path)], cwd=sandbox.repo, env=sandbox.env, check=True, timeout=60)
+    assert json.loads(path.read_text())["verdict_record"]["text"] == "done pending"
 
 
 def _seats_of(task_id):
