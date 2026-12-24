@@ -78,7 +78,7 @@ def _run(
     evidence = tmp_path / "evidence"
     captured = records if records is not None else []
     return run_pilot(
-        target="codex",
+        target="grok",
         prompt="Return READY",
         cwd=Path.cwd(),
         task_id="task-6063",
@@ -122,12 +122,12 @@ def test_pilot_runs_native_then_one_shadow_and_persists_sanitized_evidence(
     assert result.native_outcome == "ok"
     assert result.shadow_outcome == "ok"
     assert result.classification_parity is True
-    assert calls[0]["agent"] == "codex"
+    assert calls[0]["agent"] == "grok"
     assert calls[0]["entrypoint"] == "acpx-pilot-native"
-    assert calls[1]["agent"] == "acpx-codex-shadow"
+    assert calls[1]["agent"] == "acpx-grok-shadow"
     assert calls[1]["tool_config"] == {
         "acpx_shadow": True,
-        "target_agent": "codex",
+        "target_agent": "grok",
         "correlation_id": "corr-secret",
         "idempotency_key": "idem-1",
     }
@@ -197,7 +197,7 @@ def test_busy_lock_refuses_without_queueing_or_model_calls(tmp_path, monkeypatch
 
     try:
         result = run_pilot(
-            target="codex",
+            target="grok",
             prompt="Return READY",
             cwd=Path.cwd(),
             task_id="task-6063",
@@ -234,7 +234,7 @@ def test_pilot_refuses_primary_checkout_before_any_model_call(tmp_path, monkeypa
 
     with pytest.raises(ValueError, match="worktree"):
         run_pilot(
-            target="codex",
+            target="grok",
             prompt="Return READY",
             cwd=tmp_path,
             task_id="task-6063",
@@ -245,6 +245,26 @@ def test_pilot_refuses_primary_checkout_before_any_model_call(tmp_path, monkeypa
             shadow_call=call,
         )
     assert called is False
+
+
+def test_cli_refuses_a_target_that_keeps_its_tools_with_the_reason_before_the_native_call(
+    tmp_path, monkeypatch, capsys
+):
+    """Fails when the comparison runs the native leg, or hides why its ACP leg cannot run (#3410)."""
+    monkeypatch.setenv("LU_ACPX_TRANSPORT", "shadow")
+    monkeypatch.setattr(acpx_pilot, "_invoke_captured", lambda *_a, **_k: pytest.fail("a leg was called"))
+    monkeypatch.setattr(acpx_pilot, "_read_prompt", lambda _path: "prompt")
+    monkeypatch.setattr(sys, "argv", [
+        "acpx_pilot.py", "--target", "codex", "--cwd", str(tmp_path), "--task-id", "task-6063",
+        "--correlation-id", "corr-5", "--idempotency-key", "idem-5",
+    ])
+
+    with pytest.raises(SystemExit) as ended:
+        acpx_pilot.main()
+
+    told = capsys.readouterr().err
+    assert ended.value.code == 2
+    assert "acp_adapter_incompatible" in told and acpx_pilot.ACPX_TEXT_ONLY_REFUSALS["codex"] in told
 
 
 def test_normal_loader_still_refuses_cached_direct_only_adapter():

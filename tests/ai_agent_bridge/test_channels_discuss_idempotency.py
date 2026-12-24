@@ -47,7 +47,7 @@ def _args(
     return SimpleNamespace(
         channel=channel,
         body=body,
-        with_agents="codex,claude",
+        with_agents="deepseek,claude",
         max_rounds=2,
         review=False,
         models=None,

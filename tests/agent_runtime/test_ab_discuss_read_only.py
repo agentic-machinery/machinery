@@ -11,7 +11,7 @@ def _args() -> SimpleNamespace:
     return SimpleNamespace(
         channel="architecture",
         body="Compare the bounded options without tools.",
-        with_agents="codex,claude",
+        with_agents="deepseek,claude",
         max_rounds=2,
         review=False,
         models=None,
@@ -22,7 +22,7 @@ def _args() -> SimpleNamespace:
 def test_discuss_rejects_single_participant_before_provider_call(monkeypatch) -> None:
     monkeypatch.setenv("LU_AGENT_COMM_TRANSPORT", "acp")
     args = _args()
-    args.with_agents = "codex"
+    args.with_agents = "deepseek"
     called = False
 
     def fail_provider(**_kwargs):

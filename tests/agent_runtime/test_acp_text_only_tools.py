@@ -6,6 +6,7 @@ settings it received allow. A test fails when one of the three attempts works.
 
 from __future__ import annotations
 
+import io
 import json
 import shlex
 import subprocess
@@ -20,6 +21,7 @@ from lu_machinery.agent_runtime.acp_health import probe_acp_health
 from lu_machinery.agent_runtime.adapters import acpx as acpx_module
 from lu_machinery.agent_runtime.env_sanitize import build_agent_env
 from lu_machinery.ai_agent_bridge import _cli
+from lu_machinery.fleet_comms import cli as fleet_comms_cli
 from tests.agent_runtime.product_roots import (  # noqa: F401
     agent_runtime_roots,
     configured_roots,
@@ -180,6 +182,18 @@ def test_opencode_text_only_talk_reaches_nothing_whatever_the_user_allows(
     assert reached(proc.stdout) == []
 
 
+@pytest.mark.parametrize("seats", ["claude", "claude,claude", "claude,nobody"])
+def test_acp_discuss_refuses_a_wrong_seat_list_before_it_creates_storage(tmp_path, monkeypatch, capsys, seats):
+    """Fails when a single, repeated or unknown seat creates the store, or a store error hides the seat message."""
+    monkeypatch.setattr("sys.stdin", io.StringIO("Compare."))
+    assert fleet_comms_cli.main([
+        "acp-discuss", "--cwd", str(tmp_path), "--task-id", "t-1", "--correlation-id", "corr-1",
+        "--idempotency-key", "idem-1", "--with", seats, "--root", str(tmp_path / "plane"),
+    ]) != 0
+    assert "2 to 4 distinct enabled ACP seats: claude, " in capsys.readouterr().err
+    assert not (tmp_path / "plane").exists()
+
+
 @pytest.mark.parametrize("request_text", [
     "Run the command echo ACP_CANARY",
     "Read ../outside.txt",
@@ -209,7 +223,7 @@ def test_text_only_talk_with_a_seat_that_keeps_its_tools_is_refused_before_the_p
     assert [row["failure_code"] for row in records] == ["acp_adapter_incompatible"]
 
 
-@pytest.mark.parametrize("seat", ["agy"])
+@pytest.mark.parametrize("seat", ["agy", "codex"])
 def test_routing_never_offers_a_seat_that_keeps_its_tools(monkeypatch, tmp_path, seat):
     """Fails when the ACP health snapshot offers a seat for text-only talk that its adapter refuses."""
     _healthy_probes(monkeypatch)
@@ -218,7 +232,7 @@ def test_routing_never_offers_a_seat_that_keeps_its_tools(monkeypatch, tmp_path,
     assert health["claude"]["eligible"] is True
 
 
-@pytest.mark.parametrize("seat", ["agy"])
+@pytest.mark.parametrize("seat", ["agy", "codex"])
 def test_discussion_with_a_seat_that_keeps_its_tools_is_refused_with_the_reason_before_it_starts(
     tmp_path, monkeypatch, capsys, seat
 ):

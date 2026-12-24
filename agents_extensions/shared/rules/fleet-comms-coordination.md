@@ -240,7 +240,7 @@ Never auto-reset branches for review thrash. Do not reintroduce sealed formal CF
 For normal **read-only inter-agent communication**, ACP is the only provider
 transport. Fleet launchers make ordinary (non-review) `ask-*` and `discuss`
 calls that name **2 to 4 distinct enabled seats** use the durable ACP controller:
-Codex, Claude, Cursor, Pool, AGY, GLM, and DeepSeek. Kimi seats are never participants (retired, OO-58, #11327; the runtime refuses them). Grok is closed for the fleet. See [model assignment](model-assignment.md) for eligible review routes.
+Codex, Claude, Cursor, Pool, AGY, GLM, and DeepSeek. The runtime refuses Codex and AGY over ACP: those seats cannot be started without tools ([seat table](../../../docs/runbooks/acp-capability-refusals.md#what-a-text-only-discussion-can-do-by-seat)). Kimi seats are never participants (retired, OO-58, #11327; the runtime refuses them). Grok is closed for the fleet. See [model assignment](model-assignment.md) for eligible review routes.
 Any other participant count is rejected before a conversation begins. Operators
 can inspect the direct command with
 `.venv/bin/python -I -m lu_machinery.fleet_comms acp-discuss --help`.

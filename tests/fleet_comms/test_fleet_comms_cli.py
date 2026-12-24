@@ -247,19 +247,30 @@ def test_formal_job_get_missing_db(tmp_path: Path, capsys) -> None:
     assert "plane DB not found" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("caller", "initiator"), [(None, "operator"), ("claude", "claude")])
 def test_acp_discuss_cli_scopes_active_transport_and_restores_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys,
+    caller,
+    initiator,
 ) -> None:
+    """Also fails when a shell without agent identity starts a discussion whose legs refuse the unknown Source."""
     from lu_machinery.agent_runtime import acpx_discuss
 
-    observed: list[str | None] = []
+    observed: list[object] = []
 
-    def fake_run_discussion(**_kwargs):
-        observed.append(os.environ.get("LU_ACPX_TRANSPORT"))
+    def fake_run_discussion(**kwargs):
+        observed.extend((os.environ.get("LU_ACPX_TRANSPORT"), kwargs["participants"], kwargs["initiator"]))
         return {"state": "COMPLETE"}
 
+    for variable in (
+        "LU_RUNTIME_INITIATOR", "SESSION_HANDOFF_AGENT", "CODEX_THREAD_ID", "CODEX_SESSION",
+        "CLAUDE_AGENT_NAME", "GROK_AGENT", "GEMINI_SESSION",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    if caller:
+        monkeypatch.setenv("SESSION_HANDOFF_AGENT", caller)
     monkeypatch.setenv("LU_ACPX_TRANSPORT", "shadow")
     monkeypatch.setattr(acpx_discuss, "run_discussion", fake_run_discussion)
     monkeypatch.setattr("sys.stdin", io.StringIO("bounded design question"))
@@ -275,6 +286,8 @@ def test_acp_discuss_cli_scopes_active_transport_and_restores_environment(
             "corr-6094",
             "--idempotency-key",
             "idem-6094",
+            "--with",
+            "claude,deepseek",
             "--rounds",
             "2",
             "--json",
@@ -282,7 +295,7 @@ def test_acp_discuss_cli_scopes_active_transport_and_restores_environment(
     )
 
     assert rc == EXIT_OK
-    assert observed == ["active"]
+    assert observed == ["active", ("claude", "deepseek"), initiator]
     assert os.environ["LU_ACPX_TRANSPORT"] == "shadow"
     assert json.loads(capsys.readouterr().out) == {"state": "COMPLETE"}
 

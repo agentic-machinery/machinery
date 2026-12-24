@@ -66,7 +66,7 @@ def test_acp_provider_contract_failure_is_scoped_and_recovers(monkeypatch, tmp_p
     assert acp_health.probe_acp_health(tmp_path)["deepseek"]["eligible"] is True
 
 
-@pytest.mark.parametrize("lane", ["codex", "cursor", "claude"])
+@pytest.mark.parametrize("lane", ["cursor", "claude"])
 def test_acp_missing_builtin_exec_excludes_only_that_lane(monkeypatch, tmp_path, lane):
     _healthy_probes(monkeypatch)
     monkeypatch.setattr(acpx, "ACPX_TEXT_ONLY_REFUSALS", {})  # the missing command alone must exclude the lane
