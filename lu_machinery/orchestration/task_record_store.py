@@ -408,8 +408,10 @@ def written_before(path: Path, cutoff: float | None) -> bool:
     Such a file names nothing that began at ``cutoff`` or later, whatever it holds: a reader looking for that
     need not open it. In the hot directory ``st_ctime`` proves it: the kernel sets it on every write, link and
     rename, and no call can set it back. The archiver's move renews it for a whole batch of old records but keeps
-    their content and ``st_mtime``, the time of the last write, so that time decides in the archive. A link, a
-    non-regular entry, an entry that cannot be examined and a missing ``cutoff`` prove nothing.
+    their content and ``st_mtime``, the time of the last write, so that time decides in the archive. That holds
+    because the archiver moves only readable, finished records and no writer of this package sets ``st_mtime``
+    back; every later write or damage renews it. A link, a non-regular entry, an entry that cannot be examined and
+    a missing ``cutoff`` prove nothing.
     """
     if cutoff is None:
         return False
