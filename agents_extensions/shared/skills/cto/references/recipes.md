@@ -216,6 +216,10 @@ for that task to end or cancel it, then run the move again. The same holds for a
 proven stopped. A move cut off halfway leaves the PR with you (`unfinished move to <task>`): run it again. A review still in the queue is refused at its start; the
 new owner orders it again. Tell the new owner through Fleet Comms.
 
+When a card names several PRs, or every open PR of a repository, give them at dispatch instead: `--pr-scope <N>`
+(repeatable) or `--pr-scope all`, with `--owned-path` for the task's own files, and say so in the brief. The task then accepts each of them
+itself once its holder has ended, without another grant.
+
 Read `pr_ownership status` before using custody:
 
 - The prior worker is live and waits in the merge queue: the successor runs

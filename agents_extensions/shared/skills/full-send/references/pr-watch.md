@@ -70,6 +70,13 @@ The coordinator can also give the PR of an ended task to your running task (`pr_
 with its branch, its reviews and its remaining rounds: check out its branch, push to it, and use the usual commands
 with its number. Its changed files join your owned paths; the commits you took over do not count as yours.
 
+When your brief says that you were dispatched with `--pr-scope`, take each PR in it yourself, one after the other:
+fetch and check out its branch, then run the `accept` above. It works once the holder has ended and gives you the same
+rights. Outside the scope it is refused; ask the coordinator.
+
+If you end while a PR you took over is still open, merge the base into it first: your last commit must contain the one
+you started from. After its merge this does not matter.
+
 ## The base moves
 
 If the PR is BEHIND or DIRTY, rebase in the authoring lane and push with

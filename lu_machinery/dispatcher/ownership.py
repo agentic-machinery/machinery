@@ -118,14 +118,34 @@ def effective_scope(record: dict) -> list[str]:
     return list(dict.fromkeys(owned)) if record.get("owned_paths") else []
 
 
+def in_pr_scope(record: object, number: int) -> bool:
+    """Whether the coordinator's dispatch (``--pr-scope``) lets this write task take over the PR of its repository."""
+    scope = record.get("pr_scope") if isinstance(record, dict) and record.get("mode") == "workspace-write" else None
+    return isinstance(scope, list) and ("all" in scope or str(number) in scope)
+
+
 def given_prs(record: dict) -> list[dict]:
-    """The open pull requests main gave this run (``pr_ownership move``): number, branch and head at that moment."""
+    """The open pull requests main gave this run (``pr_ownership``): number, branch and head at that moment."""
     return [grant["pull_request"] for grant in record.get("owned_path_grants") or [] if grant.get("pull_request")]
 
 
 def inherited_heads(record: dict) -> list[str]:
     """Heads the run took over with a pull request: like the task start, their history is not its own work."""
     return [given["head"] for given in given_prs(record)]
+
+
+def taken_over(run: Callable[..., str], record: dict, head_sha: str, *bases: str) -> tuple[list[str], list[str]]:
+    """The inherited heads that ``head_sha`` contains beyond ``bases``, and the run's own commits below them.
+
+    A pull request stacked on the run's work has that work below its head, and it stays the run's own.
+    """
+    if not (heads := inherited_heads(record)):
+        return [], []
+    walked = set(run("rev-list", head_sha, "--not", *bases).split())  # this repository may lack the other heads
+    if not (heads := [sha for sha in heads if sha in walked]):
+        return [], []
+    trailer = rf"^X-Agent:[[:space:]]+[a-z0-9-]+/{record['task_id'].replace('.', '[.]')}[[:space:]]*$"
+    return heads, run("rev-list", "--extended-regexp", f"--grep={trailer}", *heads, "--not", *bases).split()
 
 
 def grants_used(record: dict, paths: Iterable[str]) -> list[dict]:
@@ -149,36 +169,37 @@ def outside_owned(paths: Iterable[str], owned: Sequence[str]) -> list[str]:
 
 def delivered_paths(run: Callable[..., str], head_sha: str, upstream_sha: str, start_sha: str, *,
                     commits_expected: bool = False, other_bases: Sequence[str] = (),
-                    inherited: Sequence[str] = ()) -> list[str]:
+                    record: dict | None = None) -> list[str]:
     """Every path the task's own commits touch, as settlement reads them.
 
-    Exclude every ancestor of the task start, trusted upstream and already checked commits.
+    Exclude every ancestor of the task start, trusted upstream and already checked commits, and what the run of
+    ``record`` took over with a pull request.
     A merge's own edits are its remerge diff: what it holds beyond re-running the merge of its
     parents. A merge built from a newer upstream tree than its recorded parent carries upstream
     changes there too, so a remerge path counts only when the merge's content for it differs
     from the trusted upstream's (#2153). Older Git and octopus merges cannot prove those edits
     absent.
     """
-    if inherited:  # only one the walk contains counts; this repository may lack the others
-        walked = run("rev-list", head_sha, "--not", upstream_sha, start_sha).split()
-        other_bases = (*other_bases, *(sha for sha in inherited if sha in walked))
-    revision_range = (head_sha, "--not", upstream_sha, start_sha, *other_bases)
+    bases = (upstream_sha, start_sha, *other_bases)
+    heads, own = taken_over(run, record or {}, head_sha, *bases)
     if commits_expected and not run("rev-list", "--max-count=1", head_sha, "--not", upstream_sha, start_sha):
         raise ValueError("empty ownership range with recorded commits ahead")
     version = tuple(int(part) for part in run("version").split()[2].split(".")[:2])
-    if run("rev-list", "--min-parents=3" if version >= (2, 36) else "--min-parents=2", *revision_range):
-        raise ValueError("merge resolution paths cannot be verified")
-    paths = run(
-        "log", "--format=", "--name-only", "-z", "-r", "--no-renames", "--root", "--no-merges",
-        *revision_range, strip=False,
-    ).split("\0")
-    for merge in run("rev-list", "--merges", *revision_range).split():
-        edits = set(run("log", "-1", "--format=", "--name-only", "-z", "-r", "--no-renames", "--remerge-diff",
-                        merge, strip=False).split("\0")) - {""}
-        if edits:
-            upstream_differs = run("diff-tree", "-r", "-z", "--no-renames", "--name-only", merge, upstream_sha,
-                                   strip=False).split("\0")
-            paths += sorted(edits.intersection(upstream_differs))
+    paths: list[str] = []
+    for revision_range in ((head_sha, "--not", *bases, *heads), *([("--no-walk", *own)] if own else [])):
+        if run("rev-list", "--min-parents=3" if version >= (2, 36) else "--min-parents=2", *revision_range):
+            raise ValueError("merge resolution paths cannot be verified")
+        paths += run(
+            "log", "--format=", "--name-only", "-z", "-r", "--no-renames", "--root", "--no-merges",
+            *revision_range, strip=False,
+        ).split("\0")
+        for merge in run("rev-list", "--merges", *revision_range).split():
+            edits = set(run("log", "-1", "--format=", "--name-only", "-z", "-r", "--no-renames", "--remerge-diff",
+                            merge, strip=False).split("\0")) - {""}
+            if edits:
+                upstream_differs = run("diff-tree", "-r", "-z", "--no-renames", "--name-only", merge, upstream_sha,
+                                       strip=False).split("\0")
+                paths += sorted(edits.intersection(upstream_differs))
     return paths
 
 
@@ -314,7 +335,7 @@ def _pushed_paths(run: Callable[..., str], record: dict, updates: str) -> list[s
             continue
         if not _OBJECT_NAME.fullmatch(fields[1]):
             raise ValueError("pushed head must be a full object name")
-        paths += delivered_paths(run, fields[1], upstream_sha, start_sha, inherited=inherited_heads(record))
+        paths += delivered_paths(run, fields[1], upstream_sha, start_sha, record=record)
     return paths
 
 

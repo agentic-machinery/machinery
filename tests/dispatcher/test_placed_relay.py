@@ -269,6 +269,72 @@ def test_a_moved_pr_reaches_the_placed_task_with_its_files_branch_and_history(pl
     assert ownership.inherited_heads(scope) == ["b" * 40]
 
 
+@pytest.fixture
+def scoped(placed, monkeypatch):
+    """A placed task whose dispatch names no branch; ``scope`` sets what its brief put in its PR scope."""
+    from lu_machinery.orchestration.integration_sweep import GitHubAdapter
+
+    monkeypatch.setattr(pr_ownership, "_rerun_allowance", lambda *args: "unspent")
+    monkeypatch.setattr(pr_ownership, "liveness", lambda row: bool(row) and row["status"] == "running")
+    monkeypatch.setattr(GitHubAdapter, "pr_files", lambda self, repo, number: [f"theirs-{number}.py"])
+    monkeypatch.setattr(peer_relay, "placed_head", lambda: placed.pr["headRefOid"])
+
+    def scope(*items, **fields):
+        record = {**json.loads(placed.path.read_text()), "pr_scope": list(items), **fields}
+        record.pop("publish_branch", None)
+        placed.path.write_text(json.dumps(record))
+
+    def accept(number, branch="claude/holder", head=None):
+        placed.pr.update(number=number, headRefName=branch, headRefOid=head or f"{number:040x}")
+        return pr_ownership.main(["accept", "--repo", REPO, "--pr", str(number)])
+
+    return SimpleNamespace(**vars(placed), scope=scope, accept=accept)
+
+
+@pytest.mark.parametrize("scope", [["all"], ["21", "22", "23", "24", "25"]])
+def test_one_dispatch_takes_five_foreign_prs_in_a_row(scoped, capsys, scope):
+    """Defect class (#3414): a task whose card names several PRs is held to one branch and one folder."""
+    scoped.scope(*scope)
+    for number in range(21, 26):
+        assert scoped.accept(number, f"claude/holder-{number}") == 0, capsys.readouterr().out
+    record = json.loads(scoped.path.read_text())
+    assert ownership.effective_scope(record) == ["original.py", *(f"theirs-{number}.py" for number in range(21, 26))]
+    assert [given["branch"] for given in ownership.given_prs(record)] == [f"claude/holder-{n}" for n in range(21, 26)]
+    handoffs = pr_ownership.load(scoped.tasks.parent / "pr_ownership" / "state.json")["handoffs"]
+    assert {handoff["successor"] for handoff in handoffs.values()} == {TASK} and len(handoffs) == 5
+    # Accepting one again, at its own newer head, must not turn its new commits into inherited ones.
+    before = scoped.path.read_bytes()
+    assert scoped.accept(25, "claude/holder-25", head="c" * 40) == 0
+    assert scoped.path.read_bytes() == before
+
+
+def test_a_scoped_task_never_takes_over_its_own_pr(scoped, capsys):
+    """Defect class: accepting its own PR hides the task's work from the owned-path check and grants it files."""
+    scoped.scope("all")
+    assert scoped.accept(21, json.loads(scoped.path.read_text())["worktree_branch"]) == 0, capsys.readouterr().out
+    assert not ownership.inherited_heads(json.loads(scoped.path.read_text()))
+
+
+@pytest.mark.parametrize(("defect", "error"), [
+    ("outside", "relay_review_branch_mismatch"), ("none", "relay_review_branch_mismatch"),
+    ("read-only", "relay_review_parent_mismatch"), ("holder", "relay_pr_ownership_refused"),
+    ("fork", "relay_review_cross_repository"),
+])
+def test_a_pr_scope_opens_no_other_pr(scoped, capsys, defect, error):
+    """Defect class: a scope lets a task take a PR it was not given, or one another task still works on."""
+    scoped.scope(*{"outside": ["2", "210"], "none": []}.get(defect, ["all"]),
+                 mode="read-only" if defect == "read-only" else "workspace-write")
+    if defect == "holder":
+        holder = {**json.loads(scoped.path.read_text()), "task_id": "holder", "worktree_branch": "claude/holder"}
+        (scoped.tasks / "holder.json").write_text(json.dumps(holder))
+    scoped.pr["isCrossRepository"] = defect == "fork"
+    before = scoped.path.read_bytes()
+    assert scoped.accept(21) != 0
+    assert json.loads(capsys.readouterr().out)["error"] == error
+    assert scoped.path.read_bytes() == before
+    assert not pr_ownership.load(scoped.tasks.parent / "pr_ownership" / "state.json")["handoffs"]
+
+
 def test_placed_accept_never_drops_an_explicit_empty_predecessor(placed, monkeypatch):
     """An empty queue-custody argument must not silently become an ordinary ownership transfer."""
     monkeypatch.setattr(pr_ownership, "liveness", bool)

@@ -134,7 +134,7 @@ def settle(record: dict, tree: Path, *, placed: bool, drafts: list[str] | None =
                 with git.ownership_git(dict(record, head_sha=head)) as run:
                     upstream = run("rev-parse", "--verify", "refs/heads/upstream^{commit}")
                     committed = ownership.delivered_paths(run, head, upstream, start, commits_expected=True,
-                                                          inherited=ownership.inherited_heads(record))
+                                                          record=record)
             except Exception:
                 # A subsequent forge receipt replaces the provisional commit range, never the dirty edits.
                 gaps.add("unverified_range")
