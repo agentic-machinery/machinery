@@ -9,6 +9,64 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.147"></a>
+## [0.1.147] - 2026-12-24
+
+### Added
+
+- Show the cloud test sessions on the fleet page ([#3397](https://github.com/agentic-machinery/machinery/pull/3397))
+- Show the external coordinators on the fleet page ([#3403](https://github.com/agentic-machinery/machinery/pull/3403))
+- A start waits while the server is above its load aim ([#3398](https://github.com/agentic-machinery/machinery/pull/3398))
+- Validate scoped account-watch jobs before enqueue ([#3415](https://github.com/agentic-machinery/machinery/pull/3415))
+- Report test-slot counts for placement peers ([#3416](https://github.com/agentic-machinery/machinery/pull/3416))
+- Give every worker a limit on its own processes (#2798) ([#3404](https://github.com/agentic-machinery/machinery/pull/3404))
+- Start scoped work in coordinator order throughout the week ([#3425](https://github.com/agentic-machinery/machinery/pull/3425))
+- Send questions for toolful seats as a read-only dispatch (#3410) ([#3430](https://github.com/agentic-machinery/machinery/pull/3430))
+- Mark a blocked worker's question so it is read first (#3431) ([#3436](https://github.com/agentic-machinery/machinery/pull/3436))
+- Move an ended task's pull request to a running task ([#3421](https://github.com/agentic-machinery/machinery/pull/3421))
+- Read and settle all waiting mail with two commands ([#3434](https://github.com/agentic-machinery/machinery/pull/3434))
+- The daily report lists what nobody has decided (#2897) ([#3440](https://github.com/agentic-machinery/machinery/pull/3440))
+- The brief asks for the three checks that reviews miss most (#2897) ([#3445](https://github.com/agentic-machinery/machinery/pull/3445))
+- The daily report names readings that got clearly worse (#2897) ([#3448](https://github.com/agentic-machinery/machinery/pull/3448))
+- Show the causes of lost work and what is not decided (#2897) ([#3449](https://github.com/agentic-machinery/machinery/pull/3449))
+- Gather machine notices in one unread digest (#3431) ([#3442](https://github.com/agentic-machinery/machinery/pull/3442))
+- Name the pull requests a write task may take over ([#3441](https://github.com/agentic-machinery/machinery/pull/3441))
+
+### Changed
+
+- Pin the product commit that starts the CTO seat on Opus 5.6 (#2798) ([#3406](https://github.com/agentic-machinery/machinery/pull/3406))
+- Wait for the renderer's system call filter (#2798) ([#3417](https://github.com/agentic-machinery/machinery/pull/3417))
+- Cut merge-group pytest time with eleven shards ([#3422](https://github.com/agentic-machinery/machinery/pull/3422))
+- Say what the Ukrainian review refusal checks ([#3426](https://github.com/agentic-machinery/machinery/pull/3426))
+- Run the whole-package list tests on every pull request (#2897) ([#3446](https://github.com/agentic-machinery/machinery/pull/3446))
+- Push the branch before ending blocked (#2897) ([#3444](https://github.com/agentic-machinery/machinery/pull/3444))
+
+### Fixed
+
+- Preserve verified merge times in daily outcomes ([#3407](https://github.com/agentic-machinery/machinery/pull/3407))
+- Align the Opus 5.6 catalog and CTO reference ([#3411](https://github.com/agentic-machinery/machinery/pull/3411))
+- Let the ownership ledger decide who acts on a pull request ([#3419](https://github.com/agentic-machinery/machinery/pull/3419))
+- Start text-only talk with Claude without any tool ([#3418](https://github.com/agentic-machinery/machinery/pull/3418))
+- Name the check that refused a placed start ([#3420](https://github.com/agentic-machinery/machinery/pull/3420))
+- Name 13 alert rules that showed as UnrecognizedAlert ([#3428](https://github.com/agentic-machinery/machinery/pull/3428))
+- Triage untrusted text only on a model without tools ([#3427](https://github.com/agentic-machinery/machinery/pull/3427))
+- Run OpenCode text-only talk as its own agent without tools ([#3423](https://github.com/agentic-machinery/machinery/pull/3423))
+- Keep files mentioned in a prompt out of Claude text-only talk (#3410) ([#3429](https://github.com/agentic-machinery/machinery/pull/3429))
+- Refuse text-only talk with the AGY seat (#3410) ([#3435](https://github.com/agentic-machinery/machinery/pull/3435))
+- An unused subscription pool is no longer shown as unknown ([#3437](https://github.com/agentic-machinery/machinery/pull/3437))
+- Refuse text-only talk with the Cursor and Pool seats (#3410) ([#3439](https://github.com/agentic-machinery/machinery/pull/3439))
+- Record why a failed run failed (#2897) ([#3438](https://github.com/agentic-machinery/machinery/pull/3438))
+- Count only lost work as token waste, by cause (#2897) ([#3443](https://github.com/agentic-machinery/machinery/pull/3443))
+- Refuse text-only talk with the Codex seat, which cannot start without tools ([#3412](https://github.com/agentic-machinery/machinery/pull/3412))
+
+### Removed
+
+- Remove three more addresses that nothing reads (#3334) ([#3393](https://github.com/agentic-machinery/machinery/pull/3393))
+- Remove the issue map that nothing reads (#3334) ([#3401](https://github.com/agentic-machinery/machinery/pull/3401))
+- Remove the observer presence address (#3334) ([#3402](https://github.com/agentic-machinery/machinery/pull/3402))
+- Remove the AGY output parser that nothing calls (#3410) ([#3433](https://github.com/agentic-machinery/machinery/pull/3433))
+- Remove quota texts that no longer match the tools ([#3447](https://github.com/agentic-machinery/machinery/pull/3447))
+
 <a id="v0.1.146"></a>
 ## [0.1.146] - 2026-12-23
 
@@ -3557,7 +3615,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.146...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.147...HEAD
+[0.1.147]: https://github.com/agentic-machinery/machinery/compare/v0.1.146...v0.1.147
 [0.1.146]: https://github.com/agentic-machinery/machinery/compare/v0.1.145...v0.1.146
 [0.1.145]: https://github.com/agentic-machinery/machinery/compare/v0.1.144...v0.1.145
 [0.1.144]: https://github.com/agentic-machinery/machinery/compare/v0.1.143...v0.1.144
