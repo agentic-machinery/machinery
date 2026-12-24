@@ -3,14 +3,18 @@
 A frozen set for measuring recall on known defects and false alarms on clean controls
 (operator order VERIFY-ADOPT item 4). The active seats are listed in `protocol.yaml`.
 `lu_machinery/bakeoff/review_eval.py` runs it. Paid runs start only after the CTO approves the
-frozen criteria below.
+frozen criteria below. No version has been run so far.
 
-The 2026-12-23 protocol moves the Opus review seat and judge to Opus 5.6 (#3160). It has no run approval
-yet: before a paid run, give it its own output directory and run label and get fresh approval. The
-2026-12-05 protocol, which moved Grok to the native CLI and ran Opus 5.5, stays in Git history for its
-results. The AGY and Grok planning figures carry over from earlier protocols and need measurement in
-the canary. Live formal Grok runs also require the catalog's
-`review_scheduler.endpoints.grok.formal_review_eligible` switch.
+The 2026-12-24 protocol asks one question: how many of the 43 faulty changes does each current review
+seat (GPT-6.2 Sol, Claude Opus 5.6, Gemini 4 Neon) catch, and how many of the 20 clean changes does it
+blame? **It has no run approval yet.** Against the 2026-12-23 version:
+
+- Neon runs on the formal review path, like its real reviews. Before, it was measured on another path.
+- Both splits are run and counted, because nothing was ever tuned on the `tune` split. Before, only 23
+  faulty and 10 clean changes counted.
+- The routing rule fits three seats that take turns. Before, it asked who replaces the first reviewer.
+- The canary is the first case of the `tune` run. The runner has no option for a single case.
+- Grok is not run: it holds no review seat.
 
 | File | Content |
 | --- | --- |
@@ -62,39 +66,69 @@ the canary. Live formal Grok runs also require the catalog's
   returned findings to that answer key: same root cause, same faulty behaviour, at or near the
   same code. Each finding counts for at most one defect. A control raises a false alarm when the
   seat returns any P0, P1 or P2 finding on it.
-- **Held-out evaluation.** Scores come from the `test` split only. Prompt or protocol tuning may
-  read only the `tune` split. Changing any of the three files after approval voids it; the runner
-  prints their SHA-256 in every plan and summary.
-- **Denominator.** Per seat: 28 test-split defects for recall and 10 test-split controls for the
-  false-alarm rate. Recall is also reported over defects whose source reviewer is from another
+- **Held-out evaluation.** Both splits count while nobody has changed the brief, the runner or the
+  protocol after seeing a result. If the `tune` run leads to such a change, only the `test` split
+  counts. Changing any of the three files after approval voids it; the runner prints their SHA-256 in
+  every plan and summary.
+- **Denominator.** Per seat: 43 faulty changes with 54 defects, and 20 clean changes. A faulty change
+  is caught when the seat finds at least one of its defects, since that stops the merge. Recall is
+  reported over defects, also over defects whose source reviewer is from another
   family (`recall_other_family_sources`); the set comes mostly from Sol's recorded rounds, so this
   is the figure that compares seats fairly. A failed or missing review counts as finding nothing.
   A failed control review is left out of the false-alarm denominator and reported as a failure.
-- **Canary first.** Before the full run, run one tune-split case per seat. Check that the reply
-  parses as a findings object at the attested model and exact head, and that the judge returns a
-  matches object. A canary that fails these checks stops that seat's run.
+- **Canary first.** The `tune` split runs first, and its first case is the canary. Check that the
+  reply parses as a findings object at the attested model and exact head, that the judge returns a
+  matches object, and what the review used of its allowance. If a check fails, or the use is more than
+  twice the planning figure, stop that seat and ask the CTO.
 - **Stop criteria (enforced by the runner).** A seat is refused before any dispatch when its
-  worst-case cost (every review retried once) exceeds `usd_ceiling_per_seat` ($300). The set is
+  worst-case cost (every review retried once) exceeds `usd_ceiling_per_seat` ($300, checked per split
+  because each call runs one). The set is
   refused when a control's window is not a closed 14 days after merge or its clean check found
   anything. A seat stops after 3 failed reviews in a row, and the run stops when a judge fails
   twice. `journal.jsonl` records every dispatch before its wait, so a rerun waits on an
   unsettled dispatch, reuses a settled review, retries only failed or unfinished cases, and
   never reuses a task id.
-- **Cost.** Per seat on the test split: 33 reviews and up to 23 judgements. The planning
-  estimate is $77.5 to $141.2 per seat ($155 to $282.4 worst case), from the assumed figures in
-  `protocol.yaml`; these seats run on subscription allowances, so the canary measures real
-  usage.
-- **What changes routing.** A seat replaces the current first reviewer for a profile only if its
-  test-split `recall_other_family_sources` is at least 0.15 higher, its false-alarm rate is no
-  worse by more than one control, and its median minutes are at most 1.5 times as long. Any other
-  result changes nothing. Results go to the CTO as a model-assignment proposal; this set approves
-  nothing by itself.
+- **Cost of one run.** Planning figures from the assumptions in `protocol.yaml`, never measured. Real
+  use is drawn from allowances or credits. The worst case retries everything once.
+
+  | Seat | Reviews | Judgements, by | Planned | Worst case | Hours |
+  | --- | --- | --- | --- | --- | --- |
+  | Sol | 63 | 43, Opus | $210.50 | $421.00 | 17.9 |
+  | Opus | 63 | 43, Sol | $269.20 | $538.40 | 17.9 |
+  | Neon | 63 | 43, Opus | $147.50 | $295.00 | 14.8 |
+  | **Together** | 189 | 129 | **$627.20** | **$1,254.40** | 17.9 side by side |
+
+- **What changes routing.** The three seats take turns, so the question is whether one should stop. A
+  seat is proposed for removal only if, against the best other seat, its recall is at least 0.15 lower
+  both over all defects and in `recall_other_family_sources`, or it blames more than two more of the
+  20 clean changes. Any other result keeps it. Minutes are reported and decide nothing. Results go to
+  the CTO as one table and one sentence of advice per seat; this set approves nothing by itself.
 
 ## Running it
 
+A run starts on the main server: a worker placed on another server may only start reviews of its own
+pull request. It takes hours, so run it detached, one process per seat, `tune` before `test`:
+
 ```bash
-.venv/bin/python -m lu_machinery.bakeoff.review_eval --seat sol --seat neon --dry-run
-.venv/bin/python -m lu_machinery.bakeoff.review_eval --seat neon --run-label r1 --out <dir>
+.venv/bin/python -m lu_machinery.bakeoff.review_eval --seat sol --split tune --dry-run
+.venv/bin/python -m lu_machinery.bakeoff.review_eval --seat sol --split tune --run-label r1 --out <dir>/sol-tune
+.venv/bin/python -m lu_machinery.bakeoff.review_eval --seat sol --split test --run-label r1 --out <dir>/sol-test
+```
+
+The dry run prints every planned dispatch and starts nothing; it does not ask the dispatcher whether it
+would accept them. Add `--dry-run` to one printed dispatch per seat for that.
+
+Each `summary.json` covers one split. This counts both, per seat; a failed review of a faulty change
+counts as not caught, and `clean_reviewed` shows how many clean changes have a result:
+
+```bash
+jq -s '[group_by([.seat, .case_id])[] | last] | group_by(.seat)[] | {seat: .[0].seat,
+  caught_of_43: map(select((.matched // {}) != {})) | length,
+  defects_of_54: map(.matched // {} | length) | add,
+  clean_blamed: map(select(.kind == "control" and any(.findings[]?; .priority != "P3"))) | length,
+  clean_rejected: map(select(.kind == "control" and .correctness == "incorrect")) | length,
+  clean_reviewed: map(select(.kind == "control" and .status == "done")) | length,
+  failed: map(select(.status != "done")) | length}' <dir>/*/results.jsonl
 ```
 
 A Claude-hosted caller strips its own `CLAUDE*` and `ANTHROPIC*` variables first, or the
@@ -107,7 +141,14 @@ directory needs a new `--run-label`: the dispatcher refuses task ids that alread
 ## Limits
 
 - Small denominators: 95% Wilson intervals are reported because a difference of a few defects is
-  inside the noise at n = 28 defects and 10 controls.
+  inside the noise, even at n = 54 defects and 20 controls.
+- The seats read the brief of November. It asks for every defect and leaves the trigger and origin of a
+  finding to the reply schema, while a real review brief also carries the review policy. A blamed clean
+  change may therefore hold a finding that would not block a merge today; `clean_rejected` counts the
+  clean changes whose verdict was to request changes.
+- The answer keys have been public in this repository since 2026-11-17. The brief rules out commits
+  after the reviewed head but cannot enforce it: search each review's log for `known-answers` and count
+  a hit as a failed review.
 - Controls come from the public repository only, and the largest size band is thin.
 - A task that settles as failed after returning a complete reply (an AGY transport error at
   exit, as Carbon's first review of this PR did) is a failed review. Its retry usually recovers
