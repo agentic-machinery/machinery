@@ -6,12 +6,13 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.dispatcher import cli, item_owner, lineage, ownership, store, verdict_record, worker
+from lu_machinery.dispatcher import cli, git, item_owner, lineage, ownership, store, verdict_record, worker
 from lu_machinery.dispatcher.types import ReviewAttempt, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import task_record_store
@@ -227,42 +228,76 @@ def test_a_line_fleet_comms_did_not_take_is_sent_by_the_hourly_cleanup(finished_
     assert store.read("review-one")["verdict_record"]["told"] == finished_review.mail[0][2]
 
 
-def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(finished_review, monkeypatch):
+@pytest.mark.parametrize("found_by", ["its waiting author", "the placement of another task"])
+def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(finished_review, monkeypatch, found_by):
     """Defect class: a recovered placed review is handed to its author as done, its verdict an hour later."""
     from lu_machinery.orchestration import dead_worker_state
 
     released = []
+
+    def reconcile(*_args, read_record, **_ports):
+        assert read_record("review-one", "run-1")["status"] == "done"
+        released.append(len(finished_review.comments))
+
     monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda _record: False)
     monkeypatch.setattr(worker, "_open_placed_run", lambda *_a: SimpleNamespace(
-        recover_after_supervisor_death=lambda: "done", read=lambda: {}, hands=None, settings=None))
+        recover_after_supervisor_death=lambda: "done", read=lambda: {}, hands=SimpleNamespace(server="peer"), settings=None))
     monkeypatch.setattr(worker, "_collect_placed_artifacts", lambda _run: True)
     monkeypatch.setattr(worker, "_project_placement", lambda record, _outcome: record.update(status="done"))
-    monkeypatch.setattr(worker, "reconcile_placement", lambda *_a, **_k: released.append(len(finished_review.comments)))
+    monkeypatch.setattr(worker.placement, "reconcile", reconcile)
     monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_k: None)
     monkeypatch.setattr(worker, "_spec", lambda *_a: SimpleNamespace(worktree=None))
     monkeypatch.setattr(worker.git, "snapshot_delivery", lambda *_a: {})
     monkeypatch.setattr(worker.change_audit, "settle", lambda *_a, **_k: None)
     finished_review.finish(status="running", pid=2**30, process_start="gone", placement={"server": "peer"})
-    assert worker._observe(store.read("review-one"))["verdict_record"]["state"] == "recorded"
+    if found_by == "its waiting author":
+        worker._observe(store.read("review-one"))
+    else:
+        worker.reconcile_placement(store.tasks_dir(), SimpleNamespace(server="peer"), None)
+    assert store.read("review-one")["verdict_record"]["state"] == "recorded"
     assert released == [0] and len(finished_review.comments) == len(finished_review.mail) == 1  # the place went first
 
 
-@pytest.mark.parametrize("slower", ["pending", "refused"])
-def test_a_slower_attempt_never_replaces_a_recorded_outcome(finished_review, monkeypatch, slower):
-    """Defect class: of two attempts at once, the one GitHub limited undoes the other's result and tells the author so."""
-    finished_review.finish()
-    recorded = store.read("review-one")
-    monkeypatch.setattr(verdict_record, "_record", lambda _record: (slower, "the other attempt"))
-    verdict_record.settle({**recorded, "verdict_record": {"state": "pending"}})
-    assert store.read("review-one") == recorded and len(finished_review.mail) == 1
+def test_two_attempts_at_once_give_one_verdict_and_one_message(finished_review, monkeypatch):
+    """Defect class: of two attempts at once, the one GitHub refused overwrites the other's result, or tells the author
+    after it that nothing was recorded."""
+    finished_review.finish(status="running")
+    record = {**store.read("review-one"), "status": "done"}
+    verdict_record.mark(record)
+    store.replace(record)
+    recording, second, attempts = threading.Event(), threading.Event(), []
+    real, lock = verdict_record._record, git._file_lock
+
+    def slow_first(review):
+        attempts.append(threading.current_thread().name)
+        (recording if attempts[-1] == "first" else second).set()
+        assert second.wait(10)  # it is at the lock, or here when nothing holds it back
+        return real(review)
+
+    def seen_lock(*args, **kwargs):
+        if threading.current_thread().name != "first":
+            second.set()
+        return lock(*args, **kwargs)
+
+    monkeypatch.setattr(verdict_record, "_record", slow_first)
+    monkeypatch.setattr(git, "_file_lock", seen_lock)
+    first = threading.Thread(target=verdict_record.settle, args=(dict(record),), name="first")
+    first.start()
+    assert recording.wait(10)
+    verdict_record.settle(dict(record))
+    first.join(10)
+    assert attempts == ["first"] and store.read("review-one")["verdict_record"]["state"] == "recorded"
+    assert len(finished_review.comments) == len(finished_review.mail) == 1
 
 
-def test_the_present_owner_of_the_pull_request_is_told(finished_review, monkeypatch):
+@pytest.mark.parametrize("ordered_for", [{"pr": 1}, {"pr": None}], ids=["pull request", "branch only"])
+def test_the_present_owner_of_the_pull_request_is_told(finished_review, monkeypatch, ordered_for):
     """Defect class: a pull request changes hands during its review and only the former owner hears the verdict."""
     finished_review.seats.write("successor", "running")
-    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda *_pr: "successor")
-    finished_review.finish()
-    assert [seats for seats, _, _ in finished_review.mail] == [["successor"]]
+    monkeypatch.setattr(peer_relay, "_ledger_owner", lambda _repository, number: {1: "successor"}.get(number))
+    finished_review.finish(**ordered_for)
+    [(seats, body, _)] = finished_review.mail
+    assert seats == ["successor"] and body.startswith("Review review-one, PR #1: APPROVED")
 
 
 def test_the_supervisor_records_the_verdict_after_its_result_is_published(sandbox):
