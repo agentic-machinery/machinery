@@ -102,10 +102,10 @@ def _save(record: dict[str, Any], outcome: dict[str, Any]) -> None:
         if current is None:
             raise LookupError("the review's record is gone")
         stored = current[KEY]
-        final = stored["state"] != PENDING
         same = (stored["state"], stored.get("text")) == (outcome["state"], outcome["text"])
-        # A final state stays, and a limit that lasts for hours keeps its first text, which is told once.
-        if same or not (final or (outcome["state"] == PENDING and "text" in stored)):
+        # "recorded" is the last word. A limit that lasts for hours keeps its first text, which is told once.
+        first = stored["state"] == PENDING and (outcome["state"] != PENDING or "text" not in stored)
+        if same or first or (outcome["state"] == RECORDED != stored["state"]):
             stored = {**outcome, "told": outcome["told"] or (stored.get("told") if same else None)}
             store.replace({**current, KEY: stored}, path, require_existing=True, settlement_retry=True)
     record[KEY] = stored

@@ -247,11 +247,12 @@ def test_a_placed_review_whose_supervisor_died_is_recorded_when_it_is_recovered(
     assert released == [0] and len(finished_review.comments) == len(finished_review.mail) == 1  # the place went first
 
 
-def test_a_slower_attempt_never_replaces_a_recorded_outcome(finished_review, monkeypatch):
+@pytest.mark.parametrize("slower", ["pending", "refused"])
+def test_a_slower_attempt_never_replaces_a_recorded_outcome(finished_review, monkeypatch, slower):
     """Defect class: of two attempts at once, the one GitHub limited undoes the other's result and tells the author so."""
     finished_review.finish()
     recorded = store.read("review-one")
-    monkeypatch.setattr(verdict_record, "_record", lambda _record: ("pending", "github_rate_limited"))
+    monkeypatch.setattr(verdict_record, "_record", lambda _record: (slower, "the other attempt"))
     verdict_record.settle({**recorded, "verdict_record": {"state": "pending"}})
     assert store.read("review-one") == recorded and len(finished_review.mail) == 1
 
