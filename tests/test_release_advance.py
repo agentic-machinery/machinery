@@ -2936,3 +2936,115 @@ def test_real_review_refusal_still_stops_the_release_at_once(tmp_path: Path, mon
     ports = _review_ports(tmp_path, monkeypatch, "adopt", [(1, "dispatch-review failed: REVIEW_BUDGET_EXHAUSTED")])
     report = _advance_after(ports, tmp_path, 0)
     assert (report.status, report.step, len(ports.messages)) == ("stopped", "adopt_dispatch_review", 1)
+
+
+def _red_adoption_stop(root: Path) -> tuple[ReplayPorts, tuple[str, str]]:
+    """Ports whose release has stopped once on the adoption pull request's red CI."""
+    ports = ReplayPorts(task_root=root / "tasks", release=_release_134(REL_134_COMMIT))
+    key = (PRODUCT_REPO, "release/lu-machinery-0.1.134")
+    ports.prs[key] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD)]
+    ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+    ports.rollups[(PRODUCT_REPO, 14041)] = _failing_rollup(REL_134_ADOPT_HEAD)
+    report = _advance_after(ports, root, 0)
+    assert (report.status, report.step, len(ports.messages)) == ("stopped", "adopt_ci", 1)
+    return ports, key
+
+
+@pytest.mark.parametrize("stage", ["adopt", "post_release"])
+def test_red_ci_stop_stays_after_a_new_head_of_the_same_pr_is_green(tmp_path: Path, stage: str) -> None:
+    """Defect class (#3357): a repaired release pull request waits for a person to type ``advance --resume``."""
+    ports = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT))
+    post, new_head = stage == "post_release", "b" * 40
+    adopt_key, post_key = (PRODUCT_REPO, "release/lu-machinery-0.1.134"), (MACHINERY_REPO, "release/start-0.1.135")
+    ports.prs[adopt_key] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="MERGED" if post else "OPEN")]
+    ports.prs[post_key] = [_post_pr("0.1.134", 2904, REL_134_POST_HEAD)]
+    pr_key, list_key, head = (
+        ((MACHINERY_REPO, 2904), post_key, REL_134_POST_HEAD) if post
+        else ((PRODUCT_REPO, 14041), adopt_key, REL_134_ADOPT_HEAD)
+    )
+    ports.qstatus[pr_key], ports.rollups[pr_key] = _qstatus(head), _failing_rollup(head)
+    assert _advance_after(ports, tmp_path, 0).step == f"{stage}_ci"
+
+    ports.prs[list_key] = [dataclasses.replace(ports.prs[list_key][0], head_sha=new_head)]
+    ports.qstatus[pr_key] = _qstatus(new_head)
+    for rollup in (_pending_rollup(new_head), _failing_rollup(new_head)):
+        ports.rollups[pr_key] = rollup
+        assert _advance_after(ports, tmp_path, 5).status == "stopped"
+    ports.rollups[pr_key] = _green_rollup(new_head)
+    report = _advance_after(ports, tmp_path, 10)
+    assert (report.status, report.step) == ("advanced", f"{stage}_dispatch_review")
+    assert len(ports.messages) == 1
+
+
+@pytest.mark.parametrize("case", ["rejected_review", "wrong_digest", "closed_pr", "closed_after_red_ci", "replaced_after_red_ci"])
+def test_stop_that_green_ci_does_not_repair_clears_itself(tmp_path: Path, case: str) -> None:
+    """Defect class (#3357): a new green head lifts a stop whose cause was not red CI on that open pull request."""
+    if case.endswith("after_red_ci"):
+        ports, key = _red_adoption_stop(tmp_path)
+    else:
+        ports, key = ReplayPorts(task_root=tmp_path / "tasks", release=_release_134(REL_134_COMMIT)), (
+            PRODUCT_REPO, "release/lu-machinery-0.1.134")
+        ports.prs[key] = [_adopt_pr("0.1.134", 14041, REL_134_ADOPT_HEAD, state="CLOSED" if case == "closed_pr" else "OPEN")]
+        ports.qstatus[(PRODUCT_REPO, 14041)] = _qstatus(REL_134_ADOPT_HEAD)
+        ports.rollups[(PRODUCT_REPO, 14041)] = _green_rollup(REL_134_ADOPT_HEAD)
+        if case == "rejected_review":
+            ports.comments[(PRODUCT_REPO, 14041)] = [
+                _approved_comment(sha=REL_134_ADOPT_HEAD, task="rev-a", verdict="CHANGES_REQUESTED")
+            ]
+        elif case == "wrong_digest":
+            ports.release = _make_release(
+                "0.1.134", commit=REL_134_COMMIT, wheel=REL_134_WHEEL, sdist=REL_134_SDIST, sums=REL_134_SUMS,
+                notes_wheel_override="0" * 64,
+            )
+        assert _advance_after(ports, tmp_path, 0).status == "stopped"
+    stopped = (tmp_path / "state/state.json").read_bytes()
+
+    number = 14099 if case == "replaced_after_red_ci" else 14041
+    ports.prs[key] = [_adopt_pr("0.1.134", number, "b" * 40, state="CLOSED" if "closed" in case else "OPEN")]
+    ports.qstatus[(PRODUCT_REPO, number)] = _qstatus("b" * 40)
+    ports.rollups[(PRODUCT_REPO, number)] = _green_rollup("b" * 40)
+    assert _advance_after(ports, tmp_path, 5).status == "stopped"
+    assert (tmp_path / "state/state.json").read_bytes() == stopped and len(ports.messages) == 1
+
+
+def test_routing_note_above_the_receipt_stops_a_review_that_has_just_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class (#3357): ``dispatch-review`` names its reviewer first, so its receipt counts as missing."""
+    ports = _review_ports(tmp_path, monkeypatch, "adopt", [])
+    live = _live_ports(ports.task_root)
+    cut = object.__new__(release_cut.Cut)
+    cut.started = 0.0
+    cut.say("adoption review routed to gemini-4-neon-high (agy:b)")
+    output = capsys.readouterr().out + json.dumps({"head": REL_134_ADOPT_HEAD, "review_status": "dispatched"}) + "\n"
+    monkeypatch.setattr(live, "_run", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, output, ""))
+    monkeypatch.setattr(ports, "dispatch_review", live.dispatch_review)
+    started = _advance_after(ports, tmp_path, 0)
+    assert (started.status, started.step) == ("advanced", "adopt_dispatch_review")
+    ports.runs[(PRODUCT_REPO, 14041, "release/lu-machinery-0.1.134")] = [_write_review_task(
+        ports.task_root, task_id="rev", repository=PRODUCT_REPO, pr_number=14041,
+        branch="release/lu-machinery-0.1.134", head=REL_134_ADOPT_HEAD, status="running",
+    )]
+    running = _advance_after(ports, tmp_path, 5)
+    assert (running.status, running.step, ports.messages) == ("waiting", "adopt_review", [])
+
+
+def test_product_review_is_refused_when_recorded_from_the_machinery_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3357): the product's checkout is taken to be the one the recorder starts in, whatever that is."""
+    from lu_machinery.review import record_cf_verdict
+
+    checkouts = {MACHINERY_REPO: tmp_path / "machinery", PRODUCT_REPO: tmp_path / "product"}
+    for repository, checkout in checkouts.items():
+        checkout.mkdir()
+        _git(checkout, "init", "--quiet", "--initial-branch=main")
+        _git(checkout, "remote", "add", "origin", f"https://github.com/{repository}.git")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(checkouts[PRODUCT_REPO]))
+    for start in checkouts.values():
+        assert record_cf_verdict._review_repository_root(PRODUCT_REPO, start) == checkouts[PRODUCT_REPO]
+
+    # A configured product that is another repository is still refused.
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(checkouts[MACHINERY_REPO]))
+    with pytest.raises(record_cf_verdict.RecordError, match="review repository checkout unavailable"):
+        record_cf_verdict._review_repository_root(PRODUCT_REPO, checkouts[MACHINERY_REPO])

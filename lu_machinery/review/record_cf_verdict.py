@@ -4219,14 +4219,26 @@ def _review_github(repository: str) -> _ReviewGitHub:
 
 
 def _review_repository_root(repository: str, root: Path) -> Path:
-    """The registered primary checkout of the task's target repository (either baked slug of its row)."""
+    """The registered primary checkout of the task's target repository (either baked slug of its row).
+
+    ``root`` is only where the recorder was started. From there the resolver finds a sibling, but it takes the
+    default repository to be ``root`` itself; started in another repository, that one is ``LU_PRODUCT_ROOT``.
+    """
+    from lu_machinery.common.repo_root import MachineryConfigError, configured_product_root, main_checkout_root
+
     try:
-        key = resolve_payload_fleet_repo(repository, repos=load_fleet_repos()).repo.key
+        repo = resolve_payload_fleet_repo(repository, repos=load_fleet_repos()).repo
     except FleetRepoError as exc:
         raise RecordError(f"review repository is not uniquely registered: {exc}") from None
     try:
-        return resolve_review_repository(root, key, mode="pr")
-    except (FleetRepoError, TargetResolutionError, OSError, subprocess.TimeoutExpired):
+        try:
+            return resolve_review_repository(root, repo.key, mode="pr")
+        except TargetResolutionError:
+            product = configured_product_root() if repo.default else None
+            if product is None:
+                raise
+            return resolve_review_repository(main_checkout_root(product), repo.key, mode="pr")
+    except (FleetRepoError, TargetResolutionError, MachineryConfigError, OSError, subprocess.TimeoutExpired):
         raise RecordError("review repository checkout unavailable") from None
 
 
