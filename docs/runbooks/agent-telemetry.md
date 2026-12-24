@@ -225,6 +225,8 @@ The daily improvement loop's data pack (#1880, #1938):
   starts with the key in backticks (`` `AlertName` `` or `` `run:cause` ``) and ends with the owner and an ISO date.
   Decide each line the same day: repair it, change a wrong limit, or name why it stays. `UNKNOWN` names a source
   that could not be read. The daily timer sends this report to `claude-cto`.
+  From seven days before the model catalog's review expires, a line names the last day and the owner, because no
+  release can be installed after it; it goes away with the release that holds the new review.
   Below it stand the dashboard readings that got clearly worse: the last day against the 7 and the 30 days before, with
   size and owner. Readings, limits and the reason for the limits are in `lu_machinery/config/health_round.yaml`; a card
   row that starts with `` `reading:<key>` `` names the owner.

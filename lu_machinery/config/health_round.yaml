@@ -8,6 +8,10 @@ card: agentic-machinery/machinery#2897
 timeout_s: 20
 max_lines: 20
 
+# The model catalog blocks every release once its review is older than its refresh_after_days (model_catalog.yaml).
+# The section names it this many days before, for default_owner.
+catalog_notice_days: 7
+
 # Dashboard readings the section watches; in each, higher is worse. One is named when its average of the last day is
 # more than `limit` times its average of the 7 days, or of the 30 days, before. The limits lie above everything seen in
 # the quiet days 9 to 14 December 2026. A card row that starts with `reading:<key>` names the owner, else default_owner.

@@ -13,6 +13,7 @@ from typing import Any
 
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.config_layer import load_config
+from lu_machinery.review.model_catalog import load_model_catalog
 from lu_machinery.signals.detectors.telemetry import DEFAULT_MONITOR_BASE_URL, default_json_fetcher
 
 # Waiting for a place, a shift change and cancelled work are no faults (rule 6 of the card).
@@ -76,6 +77,18 @@ def due(
     return lines
 
 
+def catalog_due(notice_days: int, owner: str, now: datetime) -> list[str]:
+    """One line from ``notice_days`` before the model catalog's review expires: then no release can be installed."""
+    try:
+        catalog = load_model_catalog()
+        last = date.fromisoformat(catalog["reviewed_on"]) + timedelta(days=catalog["refresh_after_days"])
+    except _READ_ERRORS as exc:
+        return [f"- model catalog: UNKNOWN, its review date could not be read ({type(exc).__name__}). Owner {owner}."]
+    if (last - now.date()).days > notice_days:
+        return []
+    return [f"- model catalog: review it again by {last}; after that no release can be installed. Owner {owner}."]
+
+
 def _prometheus(query: str) -> list[dict[str, Any]]:
     from lu_machinery.api.ops_router import _prometheus_vector  # lazy-ok: loads the Monitor's routes
 
@@ -127,6 +140,7 @@ def section(
     except _READ_ERRORS as exc:
         return f"Decisions due: UNKNOWN, the settings could not be read ({type(exc).__name__})."
     card, timeout_s, max_lines = settings["card"], settings["timeout_s"], settings["max_lines"]
+    catalog = catalog_due(settings["catalog_notice_days"], settings["default_owner"], now)
     decided: dict[str, tuple[str, date]] | None = None
     source = "the decisions on the card"
     try:
@@ -137,14 +151,14 @@ def section(
             raise ValueError("alerts not ok")
         source = "the failed runs"
         errors = fetch(f"{DEFAULT_MONITOR_BASE_URL}/api/telemetry/v1/errors?hours=24", timeout_s)["result"]
-        lines = due(answer["alerts"], errors["failures_by_code"], decided, now)
+        lines = [*catalog, *due(answer["alerts"], errors["failures_by_code"], decided, now)]
         text = [f"Decisions due: {len(lines)}. Write each into the table of {card}.", *lines[:max_lines]]
         if not lines:
             text = [f"Decisions due: none. Every warning and failure group has a decision in {card}."]
         elif len(lines) > max_lines:
             text.append(f"- and {len(lines) - max_lines} more")
     except _READ_ERRORS as exc:
-        text = [f"Decisions due: UNKNOWN, {source} could not be read ({type(exc).__name__})."]
+        text = [f"Decisions due: UNKNOWN, {source} could not be read ({type(exc).__name__}).", *catalog]
     risen, unknown = worse(settings, decided, query)
     text += [f"Readings that got clearly worse: {len(risen) or 'none'}.", *risen]
     if unknown:
