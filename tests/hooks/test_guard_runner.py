@@ -180,6 +180,19 @@ def test_an_overdue_guard_refuses_even_when_it_catches_everything(tmp_path):
     assert (done.returncode, done.stderr) == (2, "BLOCKED: guard hang exceeded 0.2s; refusing the call.\n")
 
 
+def test_an_overdue_audit_lets_the_call_run_and_keeps_the_guards_answer(tmp_path):
+    """Defect class: a look that prevents nothing refusing a call on a busy server, or losing a guard's answer."""
+    (tmp_path / "slow_guards").mkdir()
+    (tmp_path / "slow_guards/first.py").write_text("import sys; print('{}'); print('note', file=sys.stderr)\n")
+    (tmp_path / f"slow_guards/{guard_runner.AUDIT}.py").write_text("import threading\nthreading.Event().wait(60)\n")
+    code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from lu_machinery.agent_runtime import guard_runner as r\n"
+            "r.GUARD_PACKAGE = 'slow_guards'; sys.exit(r.run_guards([('first', 5), (r.AUDIT, 0.2)], b'{}'))")
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True,
+                          check=False, timeout=30, cwd=Path(guard_runner.__file__).parents[2])
+    assert (done.returncode, done.stdout, done.stderr) == (0, "{}\n", "note\n")
+
+
 # (denying guard or None, event). When both deny, the secret guard speaks.
 AGY_CASES = [
     (None, {"name": "run_command", "args": {"CommandLine": "git status"}}),

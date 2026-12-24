@@ -37,6 +37,11 @@ def at_dispatch(task_id: str, linkage: dict[str, Any], initiator: str | None) ->
     return {"owner": task_id, "deputy": next(seats, None)}
 
 
+def seat_for(record: dict[str, Any]) -> str:
+    """The live seat to tell about ``record``: whoever ordered it, else the next in line, at last the CTO."""
+    return next(_seats(record, functools.cache(_live)))
+
+
 def hand_over(records: Iterable[dict[str, Any]]) -> None:
     """Give each finished task's item to its next live seat and tell that seat; never raises.
 

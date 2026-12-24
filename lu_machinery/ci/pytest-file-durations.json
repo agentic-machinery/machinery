@@ -320,6 +320,7 @@
   "tests/dispatcher/test_pool_selector.py": 1.253,
   "tests/dispatcher/test_providers_b.py": 39.052,
   "tests/dispatcher/test_providers_c.py": 9.102,
+  "tests/dispatcher/test_real_run.py": 10.711,
   "tests/dispatcher/test_retention_inventory.py": 84.46,
   "tests/dispatcher/test_review_metadata.py": 13.74,
   "tests/dispatcher/test_review_tools.py": 30.662,

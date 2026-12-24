@@ -971,10 +971,8 @@ def _held_turn_lease_note(stream: str, *, lease_digest: str | None = None, task_
             if _record_matches_turn_lease(candidate, stream, lease_digest):
                 matched = candidate
         if matched is None:
-            for candidate in store.list_tasks():
-                if _record_matches_turn_lease(candidate, stream, lease_digest):
-                    matched = candidate
-                    break
+            holders = store.list_tasks(match_record=lambda held: _record_matches_turn_lease(held, stream, lease_digest))
+            matched = next(iter(holders), None)
         if matched is None:
             return None
         tid = _single_line(matched.get("task_id"), limit=64)
@@ -1006,11 +1004,8 @@ def _release_cleared_predecessor(stream: str, detail: str, prompt: bytes = b"") 
     try:
         from lu_machinery.dispatcher import worker
 
-        matched = None
-        for candidate in store.list_tasks():
-            if _record_matches_turn_lease(candidate, stream, digest):
-                matched = candidate
-                break
+        holders = store.list_tasks(match_record=lambda held: _record_matches_turn_lease(held, stream, digest))
+        matched = next(iter(holders), None)
         if not isinstance(matched, dict) or matched.get("status") in store.ACTIVE:
             return False
         if not worker._children_hold_may_rerelease(matched):

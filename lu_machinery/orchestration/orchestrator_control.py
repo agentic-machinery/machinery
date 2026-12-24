@@ -13,11 +13,13 @@ rediscovering raw state files by hand.
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -233,21 +235,21 @@ def discover_task_states(task_dir: Path, *, limit: int) -> list[dict[str, Any]]:
     """
     if not task_dir.exists():
         return []
-    tasks: list[dict[str, Any]] = []
-    for path in iter_task_records(task_dir, include_archive=False):
-        try:
-            state = read_task_record(path)
-        except (OSError, ValueError):
-            continue
-        if not state:
-            continue
-        state["_state_file"] = str(path)
-        tasks.append(state)
-    tasks.sort(
+
+    def states() -> Iterator[dict[str, Any]]:
+        for path in iter_task_records(task_dir, include_archive=False):
+            try:
+                state = read_task_record(path)
+            except (OSError, ValueError):
+                continue
+            if state:
+                state["_state_file"] = str(path)
+                yield state
+
+    return heapq.nlargest(  # holds only ``limit`` records at a time
+        max(1, limit), states(),
         key=lambda item: parse_iso_datetime(item.get("started_at")) or datetime.min.replace(tzinfo=UTC),
-        reverse=True,
     )
-    return tasks[: max(1, limit)]
 
 
 def read_text_excerpt(path: Path, max_chars: int) -> tuple[str | None, bool]:

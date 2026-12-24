@@ -210,3 +210,10 @@ def test_preserve_single_inventory_scan(tmp_path, monkeypatch):
     output.matching_worktree_records(tree_b, tasks, repo_root=primary, publish_cache=True)
     assert archived_unrelated[0] in read_paths
     assert not any(path in read_paths for path in archived_unrelated[1:])
+
+    # A scan bounded by the checkout's age sees few records, so it must not replace the cache that covers them all.
+    cache = output._identity_cache_path(tasks)
+    before = cache.read_bytes()
+    newest = max(path.stat().st_ctime for path in tasks.rglob("*.json"))
+    output.matching_worktree_records(tree_b, tasks, repo_root=primary, not_before=newest)
+    assert cache.read_bytes() == before

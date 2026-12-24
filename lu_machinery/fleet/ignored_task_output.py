@@ -36,6 +36,7 @@ from lu_machinery.orchestration.task_record_store import (
     read_task_record_bytes,
     task_archive_lock,
     task_record_path,
+    written_before,
 )
 from lu_machinery.orchestration.validate_fleet_taxonomy import (
     FleetTaxonomyValidationError,
@@ -302,7 +303,7 @@ class _InventoryReadError(ValueError):
 
 
 def matching_worktree_records(
-    worktree: Path, tasks_dir: Path, *, repo_root: Path, publish_cache: bool = True
+    worktree: Path, tasks_dir: Path, *, repo_root: Path, publish_cache: bool = True, not_before: float | None = None
 ) -> list[tuple[Path, dict[str, Any]]]:
     """Read coherent archive groups and retry once after a concurrent redispatch.
 
@@ -311,10 +312,13 @@ def matching_worktree_records(
     simply omit a failed read.
     A vanished name needs a visible archive counterpart before retrying.
     ``publish_cache=False`` suppresses publication on both inventory attempts.
+    ``not_before`` is a time before which the checkout provably did not exist. A file last written earlier
+    cannot name it and is not read, and the identity cache, which covers every record, is neither read nor written.
     """
     with task_archive_lock(tasks_dir):
         try:
-            matches = _matching_worktree_records_once(worktree, tasks_dir, repo_root=repo_root, publish_cache=publish_cache)
+            matches = _matching_worktree_records_once(
+                worktree, tasks_dir, repo_root=repo_root, publish_cache=publish_cache, not_before=not_before)
         except _InventoryReadError as exc:
             print("Task identity inventory read failed; retrying complete inventory once", file=sys.stderr)
             matches = _matching_worktree_records_once(
@@ -323,6 +327,7 @@ def matching_worktree_records(
                 repo_root=repo_root,
                 publish_cache=publish_cache,
                 missing_path=exc.path if exc.missing else None,
+                not_before=not_before,
             )
     # Retention and record-change checks need every claim, including history.
     # Only creator attribution may disregard proven force-new attempts.
@@ -376,6 +381,7 @@ def _matching_worktree_records_once(
     repo_root: Path,
     publish_cache: bool = True,
     missing_path: Path | None = None,
+    not_before: float | None = None,
 ) -> list[tuple[Path, dict[str, Any]]]:
     """Resolve identity from canonical records, never from a caller's hint.
 
@@ -402,11 +408,12 @@ def _matching_worktree_records_once(
         resolved_worktree = None
     claim_paths: dict[str, Path | None] = {}
     cache_path = _identity_cache_path(tasks_dir)
-    cached = _read_identity_cache(cache_path)
+    cached = _read_identity_cache(cache_path) if not_before is None else {}
     identities = {}
     changed = False
-    inventory = [("", path) for path in sorted(tasks_dir.glob("*.json"))] + [
-        ("archive/", path) for path in sorted((tasks_dir / "archive").glob("*.json"))
+    inventory = [
+        (prefix, path) for prefix in ("", "archive/")
+        for path in sorted(found for found in (tasks_dir / prefix).glob("*.json") if not written_before(found, not_before))
     ]
     if missing_path is not None and not any(
         path == missing_path
@@ -567,7 +574,7 @@ def _matching_worktree_records_once(
                 )
             ):
                 raise ValueError("ambiguous retention task binding")
-    if publish_cache and (changed or cached.keys() != identities.keys()):
+    if publish_cache and not_before is None and (changed or cached.keys() != identities.keys()):
         _write_identity_cache(cache_path, identities)
     return matches
 
@@ -1774,6 +1781,7 @@ def preserve_worktree_artifacts(
     repo_root: Path | None = None,
     extra_files: list[str] | None = None,
     check_only: bool = False,
+    not_before: float | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Mandatory preservation and retention gate, under the remover's lock.
 
@@ -1784,6 +1792,7 @@ def preserve_worktree_artifacts(
     Vanished paths require fresh lstat absence proof; byte changes still refuse.
     Caller records and task IDs are hints, never retention authority.
     ``check_only`` (a dry run) stops before the first copy or record write, with the refusal known by then.
+    ``not_before`` bounds the record scans (:func:`matching_worktree_records`).
     """
     from lu_machinery.orchestration.worktree_claims import (
         _created_worktree,
@@ -1826,6 +1835,7 @@ def preserve_worktree_artifacts(
             tasks_dir,
             repo_root=repo_root,
             publish_cache=not check_only and identity_cache_publication_allowed(worktree, tasks_dir),
+            not_before=not_before,
         )
         # Task creators keep their existing attribution and retention rules.
         # Only a cohort consisting entirely of borrowers may use helper custody.
@@ -2031,7 +2041,7 @@ def preserve_worktree_artifacts(
             current = json_depth.loads(record_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
             if disposition is not None:
                 current_members = matching_worktree_records(
-                    worktree, tasks_dir, repo_root=repo_root, publish_cache=False
+                    worktree, tasks_dir, repo_root=repo_root, publish_cache=False, not_before=not_before
                 )
                 if current_members != disposition_members:
                     raise ValueError("disposition task records changed during preservation")
