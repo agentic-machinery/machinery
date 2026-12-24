@@ -216,6 +216,7 @@ _SUPERVISORY_RECIPIENT_RE = re.compile(r"supervisor:epic:[1-9][0-9]*")
 _SUPERVISORY_REQUEST_KIND = "supervisory-request"
 _SUPERVISORY_CLAIM_PREDICATE = "(? OR m.kind <> ?)"
 NOTICE_DIGEST_KIND = "notice-digest"
+_NOTICE_DIGEST_SENDER = "fleet-comms"  # not-a-parameter: this component's own name on its messages
 _NOTICE_DIGEST_HEAD = "Notices. None needs an action within the hour. Oldest first; the Monitor has the details."
 RecipientStanding = Literal["registered", "live_task", "settled_task", "not_registered", "unknown"]
 _ROSTER_CACHE: dict[tuple[object, ...], tuple[frozenset[str], bool]] = {}
@@ -1054,7 +1055,7 @@ class AuthorityService:
         """
         targets = _admit_recipients(recipients, mode=BRIDGE_MODE) if recipients is not None else None
         message_key = idempotency_key or new_id("authority-message-key")
-        if kind == NOTICE_DIGEST_KIND:
+        if _nonempty(kind, field="kind") == NOTICE_DIGEST_KIND:  # as stored: padded text is the same kind
             raise AuthorityServiceError("notice_digest_kind_reserved: use publish_notice")
         with self._write_transaction():
             return self._publish_message_tx(
@@ -1106,9 +1107,9 @@ class AuthorityService:
             waiting = self._conn.execute(
                 """SELECT d.delivery_id, d.message_id FROM authority_deliveries d JOIN comms_messages m USING (message_id)
                    WHERE d.recipient = ? AND d.state = 'queued' AND d.attempt_count = 0
-                     AND m.kind = ? AND d.deadline_at > ?
+                     AND m.kind = ? AND m.sender = ? AND d.deadline_at > ?
                    ORDER BY d.created_at DESC, d.delivery_id DESC LIMIT 1""",
-                (name, NOTICE_DIGEST_KIND, now_value),
+                (name, NOTICE_DIGEST_KIND, _NOTICE_DIGEST_SENDER, now_value),
             ).fetchone()
             digest = _NOTICE_DIGEST_HEAD
             if waiting is not None:
@@ -1117,7 +1118,7 @@ class AuthorityService:
                 except (AuthorityServiceError, ArtifactStoreError, OSError):
                     waiting = None  # its reader gets the read error; this notice starts a new digest
             message = self._publish_message_tx(
-                sender="fleet-comms",  # not-a-parameter: this component's own name on its messages
+                sender=_NOTICE_DIGEST_SENDER,
                 body=f"{digest}\n\n[{now_value} {sender}] {text}", channel=None,
                 targets=(target,), kind=NOTICE_DIGEST_KIND, created_at=now_value,
                 idempotency_key=new_id("notice-digest"), deliver=waiting is None,

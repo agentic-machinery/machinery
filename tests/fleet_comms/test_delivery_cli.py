@@ -934,14 +934,29 @@ def test_digest_returned_by_a_dead_reader_keeps_its_notices_and_takes_no_new_one
     assert "after" in new["body"] and "last" in new["body"] and "before" not in new["body"]
 
 
+def test_nobody_else_can_write_or_feed_a_digest(plane, capsys):
+    """Defect class: a message that takes the digest's kind hides from the unread count, or the next notice adopts its text."""
+    with AuthorityService(root=plane) as service:
+        for kind in ("notice-digest", " notice-digest ", "\tnotice-digest\n"):
+            with pytest.raises(AuthorityServiceError, match="notice_digest_kind_reserved"):
+                service.publish_message(sender="fleet-comms", body="planted", recipients=("claude-cto",), kind=kind)
+        # A waiting row of that kind from another sender, as an import replays it.
+        with service._write_transaction():
+            planted = service._publish_message_tx(
+                sender="codex", body="planted", channel=None, targets=None, kind="notice-digest", idempotency_key="old",
+                imported_recipients=("claude-cto",), imported_source="test-legacy", deadline_at="2099-01-01T00:00:00Z")
+    own = notice(plane, "own")
+    assert own.delivery_ids != planted.delivery_ids
+    rows = {row["delivery_id"]: row["body"] for row in batch(capsys, *ALL)["deliveries"]}
+    assert rows[planted.delivery_ids[0]] == "planted" and "planted" not in rows[own.delivery_ids[0]]
+
+
 def test_a_waiting_digest_is_no_mail_that_wakes_a_seat(plane, capsys):
     """Defect class: a reader that wakes a seat on the unread count takes a digest for mail that is due now."""
     from lu_machinery.ops.context_guard import unread_reader
 
     pending = ("pending", "--recipient", "claude-cto")
     notice(plane, "quiet")
-    with AuthorityService(root=plane) as service, pytest.raises(AuthorityServiceError, match="notice_digest_kind_reserved"):
-        service.publish_message(sender="codex", body="b", recipients=("claude-cto",), kind="notice-digest")
     quiet = batch(capsys, *pending)
     assert (quiet["count"], quiet["ids"], quiet["notice_digests"]) == (0, [], 1)
     assert batch(capsys, "wait", "--recipient", "claude-cto", "--timeout", "0")["result"] == "timeout"
