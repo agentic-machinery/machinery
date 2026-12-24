@@ -402,6 +402,22 @@ def _read_regular(path: Path, identity: os.stat_result | None = None) -> bytes:
     return b"".join(chunks)
 
 
+def written_before(path: Path, cutoff: float | None) -> bool:
+    """Whether ``path`` is a regular file whose content, name and place are all older than ``cutoff`` (epoch seconds).
+
+    The kernel sets ``st_ctime`` on every write, link and rename, and no call can set it back, so such a file
+    names nothing that began at ``cutoff`` or later, whatever it holds: a reader looking for that need not open
+    it. A link, a non-regular entry, an entry that cannot be examined and a missing ``cutoff`` prove nothing.
+    """
+    if cutoff is None:
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_ctime < cutoff
+
+
 def task_record_path(tasks_dir: Path, task_id: str) -> Path:
     """Return the task record path dispatch writes for ``task_id``."""
     safe = task_id.replace("/", "_").replace("\\", "_")
