@@ -1051,7 +1051,8 @@ models:
       Retired 2026-12-24 (#2897): Google shut gemini-4-argon down on 2026-12-15 and
       answers requests from existing projects with gemini-4-carbon at Carbon rates, and
       `agy models` on 2026-12-24 (agy 1.6.3) lists no Argon selector. Existing receipts
-      retain this identity. History: catalog id gemini-4-argon-high until 2026-11-10; retired by
+      retain this identity; as for Carbon, a new agy stream that reports it is not
+      attested. History: catalog id gemini-4-argon-high until 2026-11-10; retired by
       operator decision 2026-10-23 (not subscribed; never route or select); a
       2026-11-09 dispatch failed agy_model_identity_unverified because the
       retired row carried no AGY wire id; the 2026-11-10 decision reinstates it.
