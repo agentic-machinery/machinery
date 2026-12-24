@@ -8,10 +8,10 @@
 export LU_COMMAND_SHELL=1
 
 _lu_worker_memory() {
-  local score group name value kills=0 limit=max
-  # Above the provider's score (worker._raise_child_oom_score_adj), so the kernel picks a command first.
-  { read -r score </proc/self/oom_score_adj &&
-    echo $((score > 700 ? 1000 : score + 300)) >/proc/self/oom_score_adj; } 2>/dev/null
+  local group name value kills=0 limit=max
+  # Above the provider's 500 (worker._raise_child_oom_score_adj). The kernel counts the difference as half of the
+  # worker's limit, so it picks a command unless the provider is larger than every one by that much.
+  { echo 1000 >/proc/self/oom_score_adj; } 2>/dev/null
   { read -r group </proc/self/cgroup; } 2>/dev/null || return 0
   group=/sys/fs/cgroup${group#0::}
   while read -r name value; do

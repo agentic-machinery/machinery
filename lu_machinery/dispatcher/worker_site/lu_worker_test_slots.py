@@ -14,6 +14,7 @@ It also gives each pytest process a memory limit (#3162): a test that grows with
 kernel counts reserved memory here and Node and the provider CLIs reserve far more than they use.
 """
 
+import contextlib
 import sys
 import traceback
 from collections.abc import Generator
@@ -75,24 +76,30 @@ def limit_memory() -> None:
         setrlimit(RLIMIT_DATA, (limit, hard))
 
 
+def chain(error: BaseException) -> list[BaseException]:
+    """``error`` and every exception behind it or in its groups."""
+    related: dict[int, BaseException] = {}
+    todo: list[BaseException | None] = [error]
+    while todo:
+        if (each := todo.pop()) is None or id(each) in related:
+            continue
+        related[id(each)] = each
+        todo += [each.__cause__, each.__context__, *(each.exceptions if isinstance(each, BaseExceptionGroup) else ())]
+    return list(related.values())
+
+
 def free_what_grew(error: BaseException) -> bool:
     """Drop what the frames of a MemoryError hold, also of one in the chain or group of ``error``. Say if there was one.
 
     It comes before pytest reports ``error``: nothing is left to report it with, and the next test would fail too.
     """
+    with contextlib.suppress(MemoryError):  # no memory left even to look
+        if not any(isinstance(each, MemoryError) for each in chain(error)):
+            return False
     limits = getrlimit(RLIMIT_DATA)
     setrlimit(RLIMIT_DATA, (limits[1], limits[1]))  # freeing needs some memory itself
     try:
-        related: dict[int, BaseException] = {}
-        todo: list[BaseException | None] = [error]
-        while todo:
-            if (each := todo.pop()) is None or id(each) in related:
-                continue
-            related[id(each)] = each
-            todo += [each.__cause__, each.__context__, *(each.exceptions if isinstance(each, BaseExceptionGroup) else ())]
-        if not any(isinstance(each, MemoryError) for each in related.values()):
-            return False
-        for each in related.values():
+        for each in chain(error):
             for frame, _ in traceback.walk_tb(each.__traceback__):
                 if frame.f_code.co_name == "<module>" and frame.f_globals.get("__name__") not in sys.modules:
                     frame.f_globals.clear()  # a module that failed to import

@@ -2,6 +2,7 @@
 limit a command that goes alone and says why (#3162, #2960)."""
 
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -219,6 +220,10 @@ def test_a_test_file_that_grows_on_import_fails_alone_and_names_the_limit(tmp_pa
 def test_an_ordinary_failure_is_reported_as_without_the_plugin(tmp_path, worker_env) -> None:
     """Defect class: the search for a MemoryError trips over an exception of the repository and ends the run."""
     body = """
+import sys
+def refuse(event, args):
+    if event == "resource.setrlimit": raise RuntimeError(event)
+sys.addaudithook(refuse)
 class Odd(Exception):
     exceptions = None
 def test_odd(): raise Odd
@@ -262,7 +267,7 @@ def _bash(command: str, *options: str, hook: Path = WORKER_SHELL, **env: str) ->
 def _hook(root: Path, kills: int) -> Path:
     """The shell file on a made-up cgroup tree of 6144 MiB in which the kernel has stopped ``kills`` processes."""
     group = root / Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
-    group.mkdir(parents=True)
+    group.mkdir(parents=True, exist_ok=True)  # in a cgroup namespace it can be the root itself
     (group / "memory.events").write_text(f"low 0\nmax 9\noom 3\noom_kill {kills}\noom_group_kill 0\n")
     (group / "memory.max").write_text(f"{6144 * MIB}\n")
     hook = root / "hook.bash"
@@ -314,18 +319,19 @@ def test_a_signal_to_the_shell_still_ends_its_command(command) -> None:
     holds = f"{sys.executable} -c 'import sys; print(1, flush=True); sys.stdin.read()'"
     run = subprocess.Popen(["bash", "-c", command.format(holds)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            env={"PATH": os.environ["PATH"], "BASH_ENV": str(WORKER_SHELL)})
-    assert run.stdout and run.stdout.readline() == b"1\n"
-    run.terminate()
-    assert run.stdout.read() == b""  # ends only when the command has closed it
-    assert run.wait(timeout=30) == -signal.SIGTERM
+    with run:  # at the end it closes the input, which lets a command that is still there end
+        assert run.stdout and select.select([run.stdout], [], [], 30)[0] and run.stdout.readline() == b"1\n"
+        run.terminate()
+        # Readable only when the command has closed it.
+        assert select.select([run.stdout], [], [], 30)[0] and run.stdout.read() == b""
+        assert run.wait(timeout=30) == -signal.SIGTERM
 
 
-def test_only_the_outermost_shell_raises_the_score(tmp_path) -> None:
-    """Defect class: each nested script raises the score again."""
-    raised = str(min(1000, int(Path("/proc/self/oom_score_adj").read_text()) + 300))
+def test_a_command_and_the_scripts_below_it_go_first(tmp_path) -> None:
+    """Defect class: a command, or a script below it, can go after the provider."""
     script = tmp_path / "script.sh"
     script.write_text("cat /proc/self/oom_score_adj\n")
-    assert _bash(f"cat /proc/self/oom_score_adj; bash {script}").stdout.split() == [raised, raised]
+    assert _bash(f"cat /proc/self/oom_score_adj; bash {script}").stdout.split() == ["1000", "1000"]
 
 
 def test_a_provider_that_a_script_starts_stays_below_its_commands(tmp_path) -> None:
@@ -335,7 +341,7 @@ def test_a_provider_that_a_script_starts_stays_below_its_commands(tmp_path) -> N
     provider.write_text("cat /proc/self/oom_score_adj; exec env bash -c 'cat /proc/self/oom_score_adj'\n")
     result = subprocess.run(["bash", provider], capture_output=True, text=True, timeout=30, check=False,
                             env={"PATH": os.environ["PATH"], "BASH_ENV": str(_hook(tmp_path / "tree", kills=1))})
-    assert result.stdout.split() == [str(own), str(min(1000, own + 300))]
+    assert result.stdout.split() == [str(own), "1000"]
     assert result.stderr.count("MEMORY LIMIT") == 1
 
 
@@ -367,10 +373,10 @@ def test_a_supervisor_drops_the_score_of_the_command_that_started_it(tmp_path, i
     assert score.read_text().strip() == expected
 
 
-# Stands in for a provider of 120 MiB that is larger than each process of its command.
+# Stands in for a provider of 150 MiB, larger than each process of its command by over a third of the worker's limit.
 PROVIDER = """
 import pathlib, subprocess, sys
-held = bytearray(120 * 1024**2)
+held = bytearray(150 * 1024**2)
 pathlib.Path("/proc/self/oom_score_adj").write_text("500")
 subprocess.run(["bash", "-c", sys.argv[1]], capture_output=True)
 run = subprocess.run(["bash", "-c", "echo next command"], capture_output=True, text=True)
@@ -382,7 +388,7 @@ EATS = "import time\\nheld = []\\nfor _ in range({mib}): held.append(bytearray(1
 @pytest.mark.skipif(os.environ.get("LU_RUN_WORKER_MEMORY_PROOF") != "1", reason="opt-in: needs a systemd user manager")
 @pytest.mark.parametrize("command", [
     f'''"$PYTHON" -c "$(printf '{EATS.format(mib=4000, rest=0)}')"''',
-    f'''for i in 1 2 3 4 5 6; do "$PYTHON" -c "$(printf '{EATS.format(mib=60, rest=3)}')" & done; wait''',
+    f'''for i in 1 2 3 4 5 6 7 8; do "$PYTHON" -c "$(printf '{EATS.format(mib=25, rest=3)}')" & done; wait''',
 ], ids=["one_grows", "many_small"])
 def test_the_kernel_stops_the_command_and_the_provider_goes_on(command) -> None:
     """Defect class: the kernel picks the provider, because it is the largest process at the worker's limit."""
@@ -393,5 +399,5 @@ def test_the_kernel_stops_the_command_and_the_provider_goes_on(command) -> None:
         "PATH": os.environ["PATH"], "BASH_ENV": str(WORKER_SHELL), "PYTHON": sys.executable,
         "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
     assert result.returncode == 0, result.stderr
-    assert "provider alive 120 next command" in result.stdout
+    assert "provider alive 150 next command" in result.stdout
     assert "MEMORY LIMIT" in result.stdout and "320 MiB" in result.stdout

@@ -459,14 +459,18 @@ part of the release:
 
 | What grows | Limit | What the worker sees |
 | --- | --- | --- |
-| A pytest process, or a process it starts | half of the worker's cap each, 4 GiB of its own memory (`RLIMIT_DATA`, set by `dispatcher/worker_site`). A run has at most two such processes | That test, fixture or test file fails with `MemoryError` and a `memory limit` section. What it held is freed and the other tests go on. |
+| A pytest process, or a process it starts | half of the worker's cap each, 4 GiB of its own memory (`RLIMIT_DATA`, set by `dispatcher/worker_site`). A run has at most two such processes | That test or fixture fails with `MemoryError` and a `memory limit` section. What it held is freed and the other tests go on. |
 | Anything else: a script, a build, many processes together | the worker's cap of 8 GiB | The kernel stops the largest command. Every later command of that worker starts with `MEMORY LIMIT: ...`. |
 
 Both messages name the limit and say to run one test process at a time, by name.
 
+- A test file that reaches the limit while it is imported gets the same section. As for every import error, pytest
+  then runs no test unless it has `--continue-on-collection-errors`. A process that a test starts fails by itself, a
+  Python one with its own `MemoryError`; the report of that test has no section.
 - `dispatcher/worker_shell.bash` prints the second message. Bash reads it before each command of a write
-  worker (`BASH_ENV`). It also raises the command's `oom_score_adj` by 300 above the provider's, so the
-  kernel takes a command first even when the provider is the largest process. The message comes with the next
+  worker (`BASH_ENV`). It also sets the command's `oom_score_adj` to 1000, 500 above the provider's, so the
+  kernel takes a command first unless the provider is 4 GiB larger than every process of a command. The largest
+  provider seen on 2026-12-24 had 0.24 GiB. The message comes with the next
   command, not with the stopped one: a trap or a waiting shell around a command changed how it started, ended or
   was cancelled. Shells below the outermost one are unchanged. A command under `sh`, or a script file started
   without `bash -c`, gets the limit but neither message nor higher score: such a script can be what starts the
