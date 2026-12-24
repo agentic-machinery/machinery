@@ -34,6 +34,21 @@ ECHO = (
 )
 
 
+# The exit dialog of Claude Code 2.1.357 on a pane of 50 lines; tmux keeps the empty lines below it.
+EXIT_SCREEN = """
+  Background work is running
+  The following will stop when you exit:
+
+  shell · Sleep 90 seconds in background
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  enter to confirm · esc to cancel
+""" + "\n" * 22
+
+
 def claude_text(pct: int, *lines: str, busy: bool = False) -> str:
     status = "✻ Thinking… (esc to interrupt)" if busy else ">"
     return "\n".join([*lines, status, f"  ctx: {pct * 10}K/1000K ({pct}%)"])
@@ -1011,7 +1026,7 @@ def test_a_failed_scope_lookup_holds_the_ordinary_relaunch_and_alerts_after_the_
         h.fake.override["cat"] = subprocess.CompletedProcess([], 0, output, "")
         h.tick("cto")
         h.posted["claude-epics"] = cg.iso(h.moment)
-        h.pane("cto").text = claude_text(71, "HANDOFF-DONE cto", "1. Exit and stop tasks", "2. Move to background and exit")
+        h.pane("cto").text = claude_text(71, "HANDOFF-DONE cto") + EXIT_SCREEN
         h.advance(5)
         h.tick("cto")  # an exit dialog is on screen, but nothing says which scope this agent holds
         assert "exit_evidence" not in h.state["cto"] and "1" not in h.fake.typed("cto")
@@ -1514,7 +1529,7 @@ def test_exit_dialog_is_answered_with_exit_and_stop_tasks(
     """Defect class: exit polling multiplies lane delays, waits after exit or bypasses a safety guard."""
     h = Harness(tmp_path, **{session: claude_pane(70) for session in sessions})
     h.tick(*sessions)
-    dialog = claude_text(71, "1. Exit and stop tasks", "2. Move to background and exit")
+    dialog = claude_text(71) + EXIT_SCREEN
     waits: list[float] = []
     elapsed = 0.0
     h.guard.tmux.monotonic = lambda: elapsed
@@ -1835,7 +1850,7 @@ def test_exit_dialog_answer_is_not_typed_into_a_replaced_agent(tmp_path: Path) -
     h = Harness(tmp_path, **{"cto": claude_pane(70)})
     h.tick("cto")
     pane = h.pane("cto")
-    pane.text = claude_text(71, "1. Exit and stop tasks", "2. Move to background and exit")
+    pane.text = claude_text(71) + EXIT_SCREEN
     h.advance(5)
     before_call(h.guard.tmux, "list-clients", lambda: setattr(pane, "agent_pid", "201"))
     h.tick("cto")
@@ -3006,6 +3021,48 @@ def test_a_command_that_quotes_the_exit_dialog_is_still_a_question(tmp_path: Pat
     assert any("waits for an answer" in alert for alert in cto_alerts(h))
 
 
+@pytest.mark.parametrize(
+    "quote", [" 1. Exit and stop tasks\n 2. Move to background and exit\n\n", EXIT_SCREEN], ids=["choices", "screen"]
+)
+def test_a_quoted_exit_dialog_above_the_prompt_gets_no_answer(tmp_path: Path, quote: str) -> None:
+    """A lane that writes about the exit dialog would receive a stray "1" as a message."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
+    h.tick("infra-muse")
+    typed = list(h.fake.typed("infra-muse"))
+    h.pane("infra-muse").text = claude_text(75, quote) + "\n" * 22
+    h.advance(5)
+    h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == typed
+
+
+def test_a_quoted_dialog_does_not_turn_an_early_handoff_into_a_forced_relaunch(tmp_path: Path) -> None:
+    """A finished lane that wrote about a dialog would lose its scope without an ordinary exit."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
+    h.tick("infra-muse")
+    lane = next(lane for lane in h.guard.registry.lanes if lane.session == "infra-muse")
+    h.advance(1)
+    h.posted[lane.sender] = cg.iso(h.moment)
+    h.pane("infra-muse").text = claude_text(20, EXIT_SCREEN)
+    for _ in range(2):
+        h.advance(5)
+        h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == ["/exit"]
+    assert not any("respawn-pane" in call for call in h.fake.calls)
+
+
+def test_an_exit_dialog_closed_since_the_capture_gets_no_answer(tmp_path: Path) -> None:
+    """A person who presses Escape would find a stray "1" sent to the lane."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(75)})
+    h.tick("infra-muse")
+    typed = list(h.fake.typed("infra-muse"))
+    pane = h.pane("infra-muse")
+    pane.text = claude_text(75) + EXIT_SCREEN
+    h.advance(5)
+    before_call(h.guard.tmux, "capture-pane", lambda: setattr(pane, "text", claude_text(75)), nth=2)
+    h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == typed
+
+
 @pytest.mark.parametrize("posted", [True, False])
 def test_only_a_posted_handoff_behind_a_question_is_relaunched(tmp_path: Path, posted: bool) -> None:
     """Withheld exits must not strand a finished lane, and a pane line must not end an unfinished one."""
@@ -3021,6 +3078,22 @@ def test_only_a_posted_handoff_behind_a_question_is_relaunched(tmp_path: Path, p
         h.tick("infra-muse")
     assert h.fake.typed("infra-muse") == typed
     assert any("respawn-pane" in call for call in h.fake.calls) is posted
+
+
+@pytest.mark.parametrize(("minutes", "relaunched"), [(1, True), (0, False)], ids=["own-post", "predecessor-post"])
+def test_an_early_handoff_behind_a_question_is_relaunched(tmp_path: Path, minutes: int, relaunched: bool) -> None:
+    """An early handoff would stand behind the question for good, or an old post would end a fresh agent."""
+    h = Harness(tmp_path, **{"infra-muse": claude_pane(20)})
+    h.tick("infra-muse")
+    lane = next(lane for lane in h.guard.registry.lanes if lane.session == "infra-muse")
+    h.advance(minutes)
+    h.posted[lane.sender] = cg.iso(h.moment)  # with 0 minutes: the second in which the watch first saw this agent
+    h.pane("infra-muse").text = "\n".join([claude_text(20), *BLOCKED_QUESTION])
+    for _ in range(4):
+        h.advance(5)
+        h.tick("infra-muse")
+    assert h.fake.typed("infra-muse") == []
+    assert any("respawn-pane" in call for call in h.fake.calls) is relaunched
 
 
 # The table of the auto mode trial, which the watch above makes safe (#3456 AC-07).
