@@ -25,7 +25,7 @@ Boris Cherny gives Claude a large goal, a way to check the result by really runn
 
 ## Changes worth making, best first
 
-### 1. Check the dispatcher by running it.
+### 1. Check the dispatcher by running it
 
 - **He:** "It's super important that Claude has a way to test its work end-to-end" (tip 4). His `verify` skill builds the program, runs it and tries to break the change.
 - **We:** [`verify`](../../agents_extensions/shared/skills/verify/SKILL.md) covers the API, Sources and host units, not the dispatcher. Of the last 200 merged pull requests 75 touched the dispatcher or agent runtime; 6 of those mention `verify_run`. In 30 days 116 of 164 `dispatch` and `dispatcher` commits were fixes. In an earlier sample of 74 rejected first reviews, 58% were faults the author could have found by running the change ([#1966](https://github.com/agentic-machinery/machinery/issues/1966)).
@@ -33,7 +33,7 @@ Boris Cherny gives Claude a large goal, a way to check the result by really runn
 - **In two weeks:** 80% of dispatcher pull requests name the check, and the share of fixes falls.
 - **Cost:** one medium change, then a short run each time.
 
-### 2. Try medium effort for everyday Claude coding.
+### 2. Try medium effort for everyday Claude coding
 
 - **He:** his screenshot in tip 1 shows "Opus 5.6 Medium". His team: ["Start with medium effort, which is the default"](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/).
 - **We:** 8 of 9 seats in [`driver_lanes.json`](../../lu_machinery/config/driver_lanes.json) and the Claude worker default use `high`, a choice made in August for older models. The rules core says `high`; the [shared doctrine](../../agents_extensions/shared/rules/fleet-shared-doctrine.md) says `medium` for day-to-day coding.
@@ -41,7 +41,7 @@ Boris Cherny gives Claude a large goal, a way to check the result by really runn
 - **In two weeks:** keep `medium` only if first-review approvals hold and time or allowance per landed change falls.
 - **Cost:** no code; perhaps some extra review rounds. Forty tasks show only a large difference.
 
-### 3. One weekly order with a number in it.
+### 3. One weekly order with a number in it
 
 - **He:** "optimize 90th percentile ci time to be <5 mins, and keep tuning it weekly" (tip 10).
 - **We:** the [CI runbook](../runbooks/ci-gate.md) names a target of 20 minutes from opened to merged. The last 200 pull requests had a median of 81 and a 90th percentile of 230; one met the target. The median wait in the merge queue was 19 minutes, against 6 for CI. The weekly test clean-up has landed two clean-ups here, both on 7 December.
@@ -49,7 +49,7 @@ Boris Cherny gives Claude a large goal, a way to check the result by really runn
 - **In two weeks:** two measurements, two landed improvements, a falling median.
 - **Cost:** one worker task a week. No gate may be weakened for speed.
 
-### 4. Cut what every worker must read.
+### 4. Cut what every worker must read
 
 - **He:** "just give Claude a high level prompt the way you would a coworker" (tip 6). His team removed [over 80%](https://claude.dev/blog/the-new-rules-of-context-engineering-for-claude-5-generation-models/) of Claude Code's system prompt "with no measurable loss on our coding evaluations".
 - **We:** this session held about 47,000 tokens before its first action. In a month the rules core shrank from 5,411 to 5,122 words, but all shared rules and skills grew from 95,097 to 99,515. A third of this task's brief was standard clauses, several repeating the core.
@@ -58,7 +58,7 @@ Boris Cherny gives Claude a large goal, a way to check the result by really runn
 - **In two weeks:** a core under 3,500 words, with first-review approvals and guard refusals no worse.
 - **Cost:** one audit and a few small pull requests; a rule that mattered could be lost, so go in steps.
 
-### 5. One page that says what we defend against.
+### 5. One page that says what we defend against
 
 - **He:** without threat models "Claude can assume the worst and be overly conservative" (tip 8).
 - **We:** [`SECURITY.md`](../../SECURITY.md) only explains how to report a problem, still calls itself a draft and links to the repository's old address. Threat assumptions sit in single pages such as the [retention runbook](../runbooks/tmp-retention.md).
@@ -66,7 +66,7 @@ Boris Cherny gives Claude a large goal, a way to check the result by really runn
 - **In two weeks:** fewer security findings marked not applicable, none that matters missed.
 - **Cost:** one page and a council decision; a wrong assumption would mislead every reviewer.
 
-### 6. Measure whether review catches what matters.
+### 6. Measure whether review catches what matters
 
 - **His team:** ["Any incidents are now an eval"](https://claude.dev/blog/solving-code-review-at-anthropic/), run against their reviewer daily.
 - **We:** a [test set](../review-eval/README.md) of 43 faulty and 20 clean changes exists, but its current version is not approved to run. The weekly report shows "Rework after merge: unknown". Counting reverts does not help, because we repair forward: 2 of 1,148 commits in 30 days were reverts, 569 were titled as fixes.
