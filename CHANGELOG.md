@@ -9,6 +9,39 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.148"></a>
+## [0.1.148] - 2026-12-24
+
+### Added
+
+- Announce the catalog review a week before it blocks releases ([#3451](https://github.com/agentic-machinery/machinery/pull/3451))
+- Try auto mode on the kube-dojo lane for a week ([#3458](https://github.com/agentic-machinery/machinery/pull/3458))
+- Show where the time from opened to merged goes ([#3460](https://github.com/agentic-machinery/machinery/pull/3460))
+- Record a finished review's verdict at once ([#3469](https://github.com/agentic-machinery/machinery/pull/3469))
+
+### Changed
+
+- Review the model catalog against live lists and official pages ([#3450](https://github.com/agentic-machinery/machinery/pull/3450))
+- [hold] docs(research): what we can learn from the guide of the creator of Claude Code ([#3452](https://github.com/agentic-machinery/machinery/pull/3452))
+- Make the reviewer test answer for all 63 changes ([#3454](https://github.com/agentic-machinery/machinery/pull/3454))
+- Prove a dispatcher change with one real run before review ([#3459](https://github.com/agentic-machinery/machinery/pull/3459))
+- What our agents read twice, or need not read at all ([#3455](https://github.com/agentic-machinery/machinery/pull/3455))
+- Start the longest tests first so one shard stops holding the merge queue ([#3457](https://github.com/agentic-machinery/machinery/pull/3457))
+- Split the merge-group tests over sixteen shards ([#3461](https://github.com/agentic-machinery/machinery/pull/3461))
+- Give the scans of each pytest worker their own CPU ([#3465](https://github.com/agentic-machinery/machinery/pull/3465))
+- Start Claude write workers without skills and a tool they never use ([#3467](https://github.com/agentic-machinery/machinery/pull/3467))
+- Wait for a whole line before reading what the wake sent ([#3468](https://github.com/agentic-machinery/machinery/pull/3468))
+- Complete the study of the Claude Code creator's guide ([#3463](https://github.com/agentic-machinery/machinery/pull/3463))
+- One page on what we defend against ([#3462](https://github.com/agentic-machinery/machinery/pull/3462))
+- Link what we defend against from the review brief and policy ([#3471](https://github.com/agentic-machinery/machinery/pull/3471))
+
+### Fixed
+
+- Let a placed run survive one slow dictionary page ([#3464](https://github.com/agentic-machinery/machinery/pull/3464))
+- Relaunch an early handoff that stands behind a question (#3456) ([#3466](https://github.com/agentic-machinery/machinery/pull/3466))
+- A late primary-checkout audit no longer refuses a command ([#3473](https://github.com/agentic-machinery/machinery/pull/3473))
+- Settle a task without reading older task records ([#3477](https://github.com/agentic-machinery/machinery/pull/3477))
+
 <a id="v0.1.147"></a>
 ## [0.1.147] - 2026-12-24
 
@@ -3615,7 +3648,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.147...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.148...HEAD
+[0.1.148]: https://github.com/agentic-machinery/machinery/compare/v0.1.147...v0.1.148
 [0.1.147]: https://github.com/agentic-machinery/machinery/compare/v0.1.146...v0.1.147
 [0.1.146]: https://github.com/agentic-machinery/machinery/compare/v0.1.145...v0.1.146
 [0.1.145]: https://github.com/agentic-machinery/machinery/compare/v0.1.144...v0.1.145
