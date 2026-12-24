@@ -36,6 +36,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -562,13 +563,14 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
     for path in declared_outputs(spec, invocation):
         argv += ["--output", str(path)]
     savant = spec.agent == "opencode" and spec.provider == SAVANT_PROVIDER
-    openai_api = False
+    openai_api = gemini_api = False
     if spec.agent == "opencode" and not savant:
         from lu_machinery.dispatcher.providers import opencode
 
         openai_api = opencode.is_openai_endpoint(spec.provider)
+        gemini_api = opencode.is_gemini_endpoint(opencode.endpoint(spec.provider))
     if placement_launch is not None:
-        if spec.mode != "read-only" or savant or openai_api or placement_state is None:
+        if spec.mode != "read-only" or savant or openai_api or gemini_api or placement_state is None:
             raise ValueError("placement_boundary_unsupported")
         argv += ["--placement-launch", str(placement_launch), "--placement-state", str(placement_state)]
         argv += [arg for network in placement_networks for arg in ("--placement-github-network", network)]
@@ -583,6 +585,13 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         # Only the selected account's validated key file enters the read-only view (read-only bind), never
         # ~/.local/share/opencode/auth.json or another account's key file.
         argv += ["--openai-api-key", "--credential", str(opencode.openai_api_key_file(spec.provider))]
+    elif gemini_api:
+        if spec.mode != "read-only":
+            raise ValueError("write_boundary_refused: Gemini API boundary launch requires read-only mode")
+        from lu_machinery.dispatcher.providers import opencode
+
+        # The launcher's host relay reads the selected account's key; no key file or saved login enters the view.
+        argv += ["--gemini-api-key-file", str(opencode.gemini_api_key_file(spec.provider))]
     elif not savant and not placed_agy:
         for path in credential_files(spec.agent, invocation.env):
             argv += ["--credential", str(path)]
@@ -718,6 +727,11 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
         build = summary["cli_build"]
         if not isinstance(build, dict) or build.get("stable") is not True:
             return summary, "write_boundary_unproven: the provider CLI build changed while the run set up or ran"
+    if "gemini_api" in receipt:  # the host relay's evidence of the model Google served (#3162)
+        from lu_machinery.dispatcher import gemini_api_relay
+
+        summary["gemini_api"] = receipt["gemini_api"]
+        return summary, gemini_api_relay.refusal(receipt["gemini_api"])
     return summary, None
 
 
@@ -2246,6 +2260,18 @@ class _Boundary:
             self.receipt["launch_id"] = f"{self.args.task_id}:{nonce}:{placement_launch}"
             final_delivery = _final_delivery(record, self.args.task_id, nonce)
             deferred_delivery = Path(self.args.receipt).with_name("final-delivery")
+        gemini_key = None
+        if self.args.gemini_api_key_file is not None:
+            from lu_machinery.dispatcher.providers import opencode as opencode_provider
+
+            key_file = Path(self.args.gemini_api_key_file)
+            if not key_file.is_absolute() or any(
+                    _overlaps(Path(os.path.realpath(key_file)), root) for root in (repository, self.worktree)):
+                raise Refused("the Gemini API key file is not an absolute path outside the primary and worktree")
+            try:
+                gemini_key = opencode_provider.read_gemini_api_key(key_file)
+            except ValueError as exc:
+                raise Refused(str(exc)) from None
         credentials = []
         logins: dict[Path, tuple[Path, bytes]] = {}  # login directory -> its task-local copy, original login
         for raw in self.args.credential or []:
@@ -2613,7 +2639,12 @@ class _Boundary:
                 raise Refused("read-only OpenAI API worktree contains a symlink resolving outside the worktree")
 
         networks = github_networks() if placement_launch is None else tuple(self.args.placement_github_network)
-        self.egress = agy_sandbox.MonitorReadEgress(
+        egress: Callable[..., agy_sandbox.MonitorReadEgress] = agy_sandbox.MonitorReadEgress
+        if gemini_key is not None:
+            from lu_machinery.dispatcher.gemini_api_relay import GeminiApiEgress
+
+            egress = partial(GeminiApiEgress, api_key=gemini_key)
+        self.egress = egress(
             boundary / "egress.sock", monitor=self.args.monitor_reads, refused_domains=GITHUB_DOMAINS,
             refused_networks=networks, upload_ceiling=self.args.upload_ceiling)
         report_read, report_write = os.pipe()
@@ -3141,6 +3172,11 @@ class _Boundary:
         for path in bound_login_files(dict(os.environ)):
             probes.append({"op": "stat", "path": str(path), "expect_any": ["ENOENT"]})
             seen.add(path)
+        if self.args.gemini_api_key_file is not None:  # the host relay's key is proved absent inside
+            if not _hidden(Path(self.args.gemini_api_key_file), masks, restores):
+                # Refused here, not by the canary, whose message would put the key's place in the task record.
+                raise Refused("the Gemini API key file lies where the run's view would show it")
+            probes.append({"op": "stat", "path": self.args.gemini_api_key_file, "expect_any": ["ENOENT"]})
         for path in others:
             for name in (path, Path(os.path.realpath(path))):
                 if name not in credentials:
@@ -3435,6 +3471,8 @@ class _Boundary:
             self.receipt["egress_overflow_count"] = self.egress.overflow_count
             if isinstance(self.egress, agy_sandbox.MonitorReadEgress):
                 self.receipt["monitor_reads"] = self.egress.monitor_evidence()
+            if self.args.gemini_api_key_file is not None:
+                self.receipt["gemini_api"] = self.egress.gemini_evidence()
             if self.egress.upload_ceiling is not None:
                 self.receipt["upload_ceiling"] = {"limit": self.egress.upload_ceiling, "sent": self.egress.uploaded,
                                                   "reached": self.egress.ceiling_reached}
@@ -3556,6 +3594,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--openai-api-key", action="store_true",
                         help="Read-only OpenCode OpenAI API-key launch: omit the worktree .venv alias and refuse "
                              "escaping symlinks in the final projected worktree (default: false)")
+    parser.add_argument("--gemini-api-key-file",
+                        help="Host path of the Gemini API key the launcher's relay adds to this read-only OpenCode "
+                             "run's Neon requests, e.g. /path/to/key; the file never enters the view (default: no relay)")
     parser.add_argument("--cursor-build", choices=("any", "legacy"),
                         help="Identify and record the cursor-agent build the provider is; legacy also refuses every "
                         "other build, for a run that can become a review of record (default: no check)")
@@ -3606,6 +3647,11 @@ def main(argv: list[str]) -> int:
             or args.sources_mcp != "opencode" or len(args.credential or ()) != 1):
         parser.error("--openai-api-key requires read-only --sources-mcp opencode with one --credential "
                      "and no --placement-launch or --snapshot-bytes")
+    if args.gemini_api_key_file is not None and (
+            write or args.placement_launch is not None or args.snapshot_bytes is not None or args.openai_api_key
+            or args.sources_mcp != "opencode" or args.credential):
+        parser.error("--gemini-api-key-file requires read-only --sources-mcp opencode without --credential, "
+                     "--openai-api-key, --placement-launch or --snapshot-bytes")
     if write != (args.draft_patch_fd is not None) or write != bool(args.owned_path) or (
             write and (args.snapshot_bytes is None or args.upload_ceiling is None or not args.no_github_relays
                        or not args.no_sources_relay or args.sources_mcp is not None)):

@@ -94,9 +94,14 @@ _CONFIG_TIMEOUT_S = 60.0
 # Gemini API endpoints (owner order 2026-12-10): Gemini 4 Neon on the paid Gemini API key of one Google AI
 # plan account, so its monthly Gemini API credits pay for the run. One endpoint per account, never pooled.
 # OpenCode's built-in ``google`` provider (@ai-sdk/google) serves the model with tools; its reasoning
-# variants are low, medium and high (the SDK has no xhigh). Author work only: review and advice are refused.
+# variants are low, medium and high (the SDK has no xhigh). A write run is author work only; a read-only run may
+# read or advise, and its key stays with the host relay (``gemini_api_relay``). No review of record.
 GEMINI_ENDPOINTS = {"gemini-a": "a", "gemini-b": "b"}
 GEMINI_MODEL_ID = "gemini-4-neon"
+_GEMINI_MODEL = {
+    "id": GEMINI_MODEL_ID, "name": "Gemini 4 Neon", "reasoning": True, "tool_call": True,
+    "limit": {"context": 1_048_576, "output": 65_536},
+}
 _GEMINI_PROVIDER = "google"
 _GEMINI_VARIANTS = ("low", "medium", "high")
 _GEMINI_DEFAULT_VARIANT = "high"
@@ -272,12 +277,12 @@ def openai_api_binding(account: str, environ: Mapping[str, str] | None = None) -
     )
 
 
-def _read_api_key(binding: ApiKeyBinding, *, max_bytes: int, prefix: str) -> str:
-    """The bound key file's one raw key. Keep the path and value out of diagnostics and task records."""
+def _read_api_key(key_file: Path, *, max_bytes: int, prefix: str) -> str:
+    """The key file's one raw key. Keep the path and value out of diagnostics and task records."""
     from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused, _read_private_bytes
 
     try:
-        raw = _read_private_bytes(binding.key_file, limit=max_bytes, code="claude_account_binding")
+        raw = _read_private_bytes(key_file, limit=max_bytes, code="claude_account_binding")
     except ClaudeAccountRefused as exc:
         raise ValueError(f"{prefix}_refused: {exc.code.replace('claude_account_binding', f'{prefix}_key')}") from None
     try:
@@ -289,12 +294,12 @@ def _read_api_key(binding: ApiKeyBinding, *, max_bytes: int, prefix: str) -> str
     return key
 
 
-def _gemini_api_key(binding: GeminiApiBinding) -> str:
-    return _read_api_key(binding, max_bytes=_GEMINI_KEY_MAX_BYTES, prefix="gemini_api")
+def read_gemini_api_key(key_file: Path) -> str:
+    return _read_api_key(key_file, max_bytes=_GEMINI_KEY_MAX_BYTES, prefix="gemini_api")
 
 
 def _openai_api_key(binding: OpenAiApiBinding) -> str:
-    return _read_api_key(binding, max_bytes=_OPENAI_KEY_MAX_BYTES, prefix="openai_api")
+    return _read_api_key(binding.key_file, max_bytes=_OPENAI_KEY_MAX_BYTES, prefix="openai_api")
 
 
 def _key_outside_workspace(key_file: Path, *roots: Path | None, prefix: str) -> None:
@@ -363,6 +368,16 @@ def openai_api_key_file(provider: str | None, environ: Mapping[str, str] | None 
     return _resolved_key_file(binding, prefix="openai_api")
 
 
+def gemini_api_key_file(provider: str | None, environ: Mapping[str, str] | None = None) -> Path:
+    """Validated canonical key-file path for a Gemini OpenCode endpoint, for the read-only run's host relay."""
+    selected = endpoint(provider)
+    if not is_gemini_endpoint(selected):
+        raise ValueError(f"gemini_api_refused: {selected} is not a Gemini API endpoint")
+    binding = gemini_api_binding(GEMINI_ENDPOINTS[selected], environ)
+    read_gemini_api_key(binding.key_file)
+    return _resolved_key_file(binding, prefix="gemini_api")
+
+
 def _dispatch_roles_for_spec(spec: TaskSpec) -> frozenset[str]:
     from lu_machinery.agent_runtime.model_pause import dispatch_roles
     from lu_machinery.review.language_lane import language_lane_enabled
@@ -380,17 +395,18 @@ def _dispatch_roles_for_spec(spec: TaskSpec) -> frozenset[str]:
 
 
 def _gemini_role_refusal(spec: TaskSpec) -> str | None:
-    """The route is author work only: a review or advisory typing, or another model, is refused."""
+    """A write run is author work only and a read-only run reads or advises; no run reviews, drives or changes model."""
     from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
 
     if canonical_model_id(spec.model, load_model_catalog()) != GEMINI_MODEL_ID:
         return f"gemini_api_model_refused: the Gemini API endpoints serve only {GEMINI_MODEL_ID}"
     roles = _dispatch_roles_for_spec(spec)
-    if roles & {"review", "advice", "driving"}:
-        return "gemini_api_role_refused: the Gemini API route takes author work only, never review or advice"
-    if spec.mode != "workspace-write":
-        # OpenCode reads the key file itself (``_gemini_config_dict``); the read-only view hides the host home.
-        return "gemini_api_mode_refused: the Gemini API route runs workspace-write author work only"
+    if roles & {"review", "driving"}:
+        return "gemini_api_role_refused: the Gemini API route takes no review of record and no driving"
+    if spec.mode not in ("read-only", "workspace-write"):
+        return "gemini_api_mode_refused: the Gemini API route supports read-only and workspace-write modes only"
+    if "advice" in roles and spec.mode != "read-only":
+        return "gemini_api_role_refused: the Gemini API route advises in read-only mode only"
     return None
 
 
@@ -869,7 +885,11 @@ def endpoint_refusal(
         return str(exc)
     if is_gemini_endpoint(selected):
         try:
-            key = _gemini_api_key(gemini_api_binding(GEMINI_ENDPOINTS[selected]))
+            binding = gemini_api_binding(GEMINI_ENDPOINTS[selected])
+            key = read_gemini_api_key(binding.key_file)
+            if spec is not None and spec.mode == "read-only":
+                _key_outside_workspace(_resolved_key_file(binding, prefix="gemini_api"), worktree, repo, spec.worktree,
+                                       prefix="gemini_api")
         except ValueError as exc:
             return f"opencode_endpoint_no_access: {selected}: {exc}"
         if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
@@ -1035,22 +1055,31 @@ def _gemini_subagent_refusal(env: dict[str, str], cwd: Path) -> str | None:
     return _subagent_refusal(env, cwd, prefix="gemini_api")
 
 
-def _gemini_provider_block(route: str, key_file: Path | None = None) -> dict[str, object]:
-    block: dict[str, object] = {"whitelist": [route.removeprefix(f"{_GEMINI_PROVIDER}/")]}
-    if key_file is not None:
-        # OpenCode substitutes the file's content itself, so the key is in no environment a tool inherits.
-        block["options"] = {"apiKey": f"{{file:{key_file}}}"}
-    return block
+def _gemini_access(binding: GeminiApiBinding, mode: str) -> dict[str, object]:
+    """The provider block's launch part: how this run's OpenCode reaches the model."""
+    if mode == "read-only":
+        from lu_machinery.dispatcher.gemini_api_relay import BASE_URL, PLACEHOLDER_KEY
+
+        # The view has no cached model list, and the one built into OpenCode 1.19.6 does not know Neon. Reasoning
+        # makes OpenCode derive the same low, medium and high thinking variants as its published metadata.
+        return {"models": {GEMINI_MODEL_ID: dict(_GEMINI_MODEL)},
+                "options": {"apiKey": PLACEHOLDER_KEY, "baseURL": BASE_URL}}
+    # OpenCode substitutes the file's content itself, so the key is in no environment a tool inherits.
+    return {"options": {"apiKey": f"{{file:{binding.key_file}}}"}}
 
 
-def _gemini_config_dict(route: str, key_file: Path | None = None) -> dict[str, object]:
+def _gemini_provider_block(route: str, access: Mapping[str, object] | None = None) -> dict[str, object]:
+    return {"whitelist": [route.removeprefix(f"{_GEMINI_PROVIDER}/")], **(access or {})}
+
+
+def _gemini_config_dict(route: str, access: Mapping[str, object] | None = None) -> dict[str, object]:
     """Pin every agent, the title call included, to the one model on the one provider the key pays for."""
     return {
         "enabled_providers": [_GEMINI_PROVIDER],
         "model": route,
         "small_model": route,
         "agent": {name: {"model": route} for name in _PINNED_AGENTS},
-        "provider": {_GEMINI_PROVIDER: _gemini_provider_block(route, key_file)},
+        "provider": {_GEMINI_PROVIDER: _gemini_provider_block(route, access)},
     }
 
 
@@ -1149,12 +1178,13 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         if refusal := _gemini_role_refusal(spec) or gemini_credit_refusal(selected, launching_task_id=spec.task_id):
             raise ValueError(refusal)
         binding = gemini_api_binding(GEMINI_ENDPOINTS[selected])
-        key = _gemini_api_key(binding)
+        key = read_gemini_api_key(binding.key_file)
         if key.encode("ascii") in spec.prompt_file.read_bytes():
             raise ValueError("gemini_api_prompt_refused: prompt contains the configured Gemini API credential")
-        # Only the selected account's key reaches OpenCode, as a file reference in its config; no key is in the
-        # environment, which OpenCode's shell tool and every command it runs inherit.
-        config = _gemini_config_dict(wire_route, binding.key_file)
+        # A write run's OpenCode reads only the selected account's key, as a file reference in its config; no key is
+        # in the environment, which its shell tool and every command it runs inherit. A read-only run's config names
+        # the write boundary's host relay instead, which adds the key outside the sandbox.
+        config = _gemini_config_dict(wire_route, _gemini_access(binding, spec.mode))
         child_env = {name: value for name, value in env.items()
                      if name != "DEEPSEEK_API_KEY" and name not in _GOOGLE_KEY_NAMES}
         # No saved OpenCode login applies: an empty auth map replaces auth.json, so a saved Google key cannot
