@@ -439,17 +439,10 @@ def test_stage_result_idempotency_and_target_guards(tmp_path, monkeypatch, capsy
     after = dest.stat()
     assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
 
-    # Ineligible targets are refused: non-running, remote placed, muse, savant, isolated review, unmounted read-only.
+    # Ineligible targets are refused: non-running, muse, savant, isolated review, unmounted read-only.
     _write_task(tasks, "done-target", run_nonce="c" * 32, status="done", mode="workspace-write", result_bytes=b"x")
     assert cli.main(["stage-result", "src", "--run-nonce", nonce, "--to", "done-target"]) == 2
     assert "task_input_refused: target_task_not_running" in capsys.readouterr().err
-
-    _write_task(
-        tasks, "remote-target", run_nonce="d" * 32, status="running", mode="workspace-write",
-        result_bytes=None, extra={"server": "peer-a", "placement": {"server": "peer-a"}},
-    )
-    assert cli.main(["stage-result", "src", "--run-nonce", nonce, "--to", "remote-target"]) == 2
-    assert "task_input_refused: target_task_placed_remote" in capsys.readouterr().err
 
     _write_task(tasks, "muse-target", run_nonce="e" * 32, status="running", mode="read-only", agent="muse", result_bytes=None)
     assert cli.main(["stage-result", "src", "--run-nonce", nonce, "--to", "muse-target"]) == 2

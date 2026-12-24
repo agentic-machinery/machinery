@@ -33,7 +33,7 @@ import subprocess
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import placement, placement_base
@@ -277,6 +277,17 @@ class SshHands:
         reply, _ = self._call("put", {"h": h, "name": name, "sha256": sha256, "total": total, "offset": offset,
                                       "length": len(chunk)}, stdin=chunk, timeout=timeout)
         return cast(int, reply.get("committed"))  # placement.upload checks its type
+
+    def stage(self, h: str, source_task_id: str, source_nonce: str, sha256: str,
+              data: bytes) -> Literal["staged", "unchanged"]:
+        """Put one finished task's result into the running run's ``.inputs``. A repeat is safe. An older peer refuses
+        the request as ``verb_unknown``."""
+        reply, _ = self._call("stage", {"h": h, "source_task_id": source_task_id, "source_nonce": source_nonce,
+                                        "sha256": sha256, "length": len(data)}, stdin=data)
+        status = reply.get("status")
+        if set(reply) != {"ok", "status"} or status not in ("staged", "unchanged"):
+            raise HandsReplyLost("stage")
+        return cast(Literal["staged", "unchanged"], status)
 
     def start(self, h: str, n: int, launch_digest: str) -> str:
         reply, _ = self._call("start", {"h": h, "n": n, "launch_digest": launch_digest})
