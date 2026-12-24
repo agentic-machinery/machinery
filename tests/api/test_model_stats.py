@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +37,7 @@ from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import store, worker
 from lu_machinery.github_rest_cache import RestPage, RestResult
 from lu_machinery.orchestration.fleet_repos import FleetRepo
+from lu_machinery.telemetry import emit
 
 NOW = datetime(2026, 11, 15, 12, tzinfo=UTC)
 SINCE = NOW - timedelta(days=7)
@@ -660,7 +662,9 @@ def test_per_model_figures_survive_settlement_backfill_and_retention(tmp_path, m
     assert snapshot["windows"]["24h"]["token_use"]["per_merged_pr"] is None
     assert token_use["by_work"]["implementation"]["tokens"] == 1100
     assert token_use["by_work"]["landing_helpers"] is None
-    assert token_use["waste"]["failed_or_empty"]["share"] == 1 / 3
+    # w3 has no settlement event: its loss is unknown, never waste and never zero.
+    assert token_use["by_work"]["undecided"]["tokens"] == 1100
+    assert token_use["waste"]["failed_or_empty"]["tokens"] is None
     assert token_use["waste"]["capped_and_replaced"] is token_use["avoidable_share"] is None
     assert token_use["cache_by_model"] == [
         {"model": "claude-opus-5-5", "tasks": 3, "reported_tasks": 0, "ratio": None},
@@ -678,12 +682,7 @@ def test_per_model_figures_survive_settlement_backfill_and_retention(tmp_path, m
         assert registry.get_sample_value("lu_tokens_output", labels) == 100
         assert registry.get_sample_value("lu_tokens_per_merged_pr", labels) == (1100 if window == "7d" else None)
     assert registry.get_sample_value("lu_token_data_age_seconds") == 1
-    assert registry.get_sample_value("lu_tokens_waste", {
-        "window": "7d", "model": "gpt-6.1-sol", "waste_class": "failed_or_empty",
-    }) == 1100
-    assert registry.get_sample_value("lu_tokens_waste", {
-        "window": "7d", "model": "gpt-6.1-sol", "waste_class": "capped_and_replaced",
-    }) is None
+    assert "lu_tokens_waste{" not in generate_latest(registry).decode()
     landing.repositories["unavailable"] = 1
     snapshot = stats.collect(batch_state, tmp_path, NOW, landing=landing)
     partial = snapshot["page_windows"]["7d"]["token_use"]
@@ -5010,6 +5009,64 @@ def test_work_category_classifies_structured_and_legacy_tasks_without_other_floo
     ]
     for raw, expected in cases:
         assert rows.work_category(raw) == expected, raw
+
+
+def test_only_lost_work_is_token_waste_and_each_loss_has_its_cause(tmp_path):
+    """Defect class: a run's end label counts as waste although its work was used or handed over, or what cannot be
+    decided counts as waste or disappears."""
+    batch_state, tasks = _state(tmp_path)
+    write = {"mode": "workspace-write", "opened_prs": []}
+    ended = {"status": "no_deliverable"}
+    cases = {
+        # used or handed over
+        "trailer": ({**write, "status": "failed"}, None),
+        "merged-pr": ({**write, "status": "failed", "opened_prs": [7]}, None),
+        "verified": ({**write, "status": "timeout", "delivery_prs": [8]}, None),
+        "handover": ({**ended, "settle_cause": "orchestrator_handoff"}, None),
+        "turn-used": ({**ended, "settle_cause": "orchestrator_orphaned_children",
+                       "delegated_children": ["child"]}, None),
+        # not decidable
+        "turn-open": ({**ended, "settle_cause": "orchestrator_orphaned_children",
+                       "delegated_children": None}, "undecided"),
+        "open-pr": ({**write, "status": "failed", "opened_prs": [9]}, "undecided"),
+        "prs-unread": ({**write, "status": "failed", "opened_prs": None}, "undecided"),
+        "report-only": ({**write, **ended, "settle_cause": "no_commits_or_unknown"}, "undecided"),
+        "no-event": (None, "undecided"),
+        # lost
+        "unpushed": ({**write, **ended, "settle_cause": "work_not_pushed_or_unknown"}, "not_pushed"),
+        "missing": ({**write, "status": "failed", "settle_cause": "placement_commits_missing"}, "commits_missing"),
+        "refused": ({**write, **ended, "settle_cause": "outside_owned_paths"}, "landing_refused"),
+        "stopped": ({**write, "status": "timeout"}, "stopped"),
+        "unnamed": ({**write, "status": "failed", "settle_cause": "a_new_code"}, "other"),
+    }
+    for index, (task, (event, _)) in enumerate(cases.items()):
+        nonce = f"{index:032x}"
+        _record(tasks, task, run_nonce=nonce, status=(event or ended)["status"],
+                mode=(event or write).get("mode", "read-only"), usage={
+                    "input_tokens": 1 << index, "cached_input_tokens": 0, "output_tokens": 0})
+        if event is not None:
+            assert emit.append_event(batch_state, {
+                "schema": emit.EVENT_SCHEMA_V2, "event_type": emit.SETTLEMENT_EVENT, "ts": NOW.isoformat(),
+                "visibility": "public", "repo": "public", "task_id": task, "run_nonce": nonce, **event,
+            }, now=NOW) == "written"
+    _record(tasks, "child", usage={"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0})
+    rows.backfill(tasks, batch_state)
+    landing = stats.Landing(task_ids={"trailer"})
+    landing.prs["public", "7"] = stats._MergedPR("7" * 40, NOW, set(), set(), set())
+    snapshot = stats.collect(batch_state, tmp_path, NOW, landing=landing)
+
+    expected = Counter()
+    for index, (_, kind) in enumerate(cases.values()):
+        expected[kind] += 1 << index
+    use = snapshot["windows"]["7d"]["token_use"]
+    assert {cause: group["tokens"] for cause, group in use["lost_by_cause"].items()} == {
+        cause: expected[cause] for cause in stats.LOST_CLASSES}
+    assert use["by_work"]["undecided"]["tokens"] == expected["undecided"]
+    lost = sum(expected[cause] for cause in stats.LOST_CLASSES)
+    assert use["waste"]["failed_or_empty"]["share"] == lost / sum(expected.values())
+    exported = snapshot["metrics"]["token_windows"]["7d"]["waste"]
+    assert {cause: totals["fresh_input"] for _, cause, totals in exported} == {
+        cause: expected[cause] for cause in stats.LOST_CLASSES}
 
 
 def test_waste_alerts_exclude_read_only_and_refused_tasks(tmp_path):
