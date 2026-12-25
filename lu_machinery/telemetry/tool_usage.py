@@ -302,7 +302,8 @@ def _split_segments(command: str) -> list[tuple[str, str, str]]:
         blank = "".join(blank_buf).strip()
         raw_buf.clear()
         blank_buf.clear()
-        if raw or blank:
+        # A group boundary and the operator after it can be adjacent, e.g. (prepare) && pytest.
+        if raw or blank or (operator and (operator != "\n" or (segments and segments[-1][2] == ")"))):
             segments.append((raw, blank, operator))
 
     while i < n:
@@ -520,7 +521,7 @@ def _text(output: object) -> str:
 class _Collector:
     def __init__(self) -> None:
         self.usage = ToolUsage()
-        self._pending_tests: dict[str, tuple[str, bool]] = {}  # Claude id -> runner, needs execution evidence
+        self._pending_tests: dict[str, tuple[str, bool, bool]] = {}  # Claude id -> runner, needs evidence, straight chain
         self._command_chars = 0
 
     def call(self, name: str, arguments: object, *, output: object = None, has_output: bool = False,
@@ -563,15 +564,25 @@ class _Collector:
         looped = False
         segments = _split_segments(command)
         # A zero exit proves an entire straight && chain ran. A later command can mask a failed guard.
-        chain_passed = (type(exit_code) is int and exit_code == 0
-                        and all(op in {"&&", ""} for _, _, op in segments))
+        straight_chain = all(op in {"&&", ""} for _, _, op in segments)
+        chain_passed = type(exit_code) is int and exit_code == 0 and straight_chain
         guarded = False
+        outer_guards: list[bool] = []
         for raw_seg, blank_seg, operator in segments:
             conditional = guarded and not chain_passed
-            if operator in {"&&", "||"}:
+            # A separator inside a conditional group still depends on the outer guard.
+            if blank_seg.split(maxsplit=1)[:1] == ["{"]:
+                outer_guards.append(guarded)
+            if blank_seg == "}" and outer_guards:
+                guarded = outer_guards.pop()
+            if operator in {"(", "$("}:
+                outer_guards.append(guarded)
+            elif operator == ")" and outer_guards:
+                guarded = outer_guards.pop()
+            elif operator in {"&&", "||"}:
                 guarded = True
             elif operator in {";", "\n", "&"}:
-                guarded = False
+                guarded = outer_guards[-1] if outer_guards else False
             try:
                 tokens = shlex.split(blank_seg)
             except ValueError:
@@ -619,7 +630,7 @@ class _Collector:
         elif has_output:
             self.result(output, runner=runners[0], needs_evidence=not confirmed)
         elif call_id is not None:
-            self._pending_tests[call_id] = runners[0], not confirmed
+            self._pending_tests[call_id] = runners[0], not confirmed, straight_chain
         else:
             usage.test_runs_unparsed += 1
 
@@ -640,18 +651,19 @@ class _Collector:
             self.usage.edited_paths.add(path)
 
     def result(self, output: object, call_id: str | None = None, *, runner: str = "",
-               needs_evidence: bool = False) -> None:
+               needs_evidence: bool = False, succeeded: bool = False) -> None:
+        straight_chain = False
         if call_id is not None:
             if call_id not in self._pending_tests:
                 return
-            runner, needs_evidence = self._pending_tests.pop(call_id)
+            runner, needs_evidence, straight_chain = self._pending_tests.pop(call_id)
         counts = test_counts(_text(output), runner)
+        if needs_evidence and (counts is not None or (succeeded and straight_chain)):
+            self.usage.test_runs += 1
+            self.usage.test_runners[runner] += 1
         if counts is None:
             self.usage.test_runs_unparsed += 1
             return
-        if needs_evidence:
-            self.usage.test_runs += 1
-            self.usage.test_runners[runner] += 1
         self.usage.tests_passed += counts[0]
         self.usage.tests_failed += counts[1]
 
@@ -673,7 +685,7 @@ def _claude(event: Mapping[str, Any], collector: _Collector) -> bool:
             call_id = item.get("id")
             collector.call(item["name"], item.get("input"), call_id=call_id if isinstance(call_id, str) else None)
         elif item.get("type") == "tool_result" and isinstance(item.get("tool_use_id"), str):
-            collector.result(item.get("content"), item["tool_use_id"])
+            collector.result(item.get("content"), item["tool_use_id"], succeeded=item.get("is_error") is False)
     return True
 
 
