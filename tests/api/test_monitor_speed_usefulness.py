@@ -1228,7 +1228,7 @@ def test_projects_blocked_issue_is_not_labelled_as_a_blocker():
     _node(_projects_script() + r"""
 const html = renderProjectsOverview(ms, analyzePlanning(planningWith(40), null, now), now, null, fresh).html;
 assert.doesNotMatch(html, /Open blocker|known blocker/);
-assert.match(html, /<li>Blocked work \(<a href="[^"]+\/issues\/11">#11<\/a>\) <span class="bad">blocked<\/span> by <a href="[^"]+\/issues\/9">#9<\/a>/);
+assert.match(html, /<li data-detail-key="[^"]+">Blocked work \(<a href="[^"]+\/issues\/11">#11<\/a>\) <span class="bad">blocked<\/span> by <a href="[^"]+\/issues\/9">#9<\/a>/);
 """)
 
 

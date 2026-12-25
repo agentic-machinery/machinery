@@ -169,8 +169,8 @@ function renderChips(latest) {
   const p = latest?.news;
   if (!p || p.availability !== "available") return "";
   const out = [], urgent = Array.isArray(p.entries) ? p.entries.filter(e => e.urgency === "urgent").length : 0;
-  if (urgent > 0) out.push(chip("#news", urgent, "urgent", "bad"));
-  if (Number.isInteger(p.total) && p.total >= 0) out.push(chip("#news", p.total, p.total === 1 ? "item" : "items"));
+  if (urgent > 0) out.push(chip("#news", urgent, "urgent", "bad", "urgent"));
+  if (Number.isInteger(p.total) && p.total >= 0) out.push(chip("#news", p.total, p.total === 1 ? "item" : "items", "", "items"));
   return out.join("");
 }
 const PANELS = [{
