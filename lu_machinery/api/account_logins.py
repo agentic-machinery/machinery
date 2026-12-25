@@ -70,8 +70,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from lu_machinery.agent_runtime.agy_accounts import (
+    AGY_ACCOUNT_LABELS,
     AGY_NOT_HERE_CODES,
     AGY_SIGNED_OUT_CODES,
+    DEFAULT_AGY_ACCOUNT,
     AgyAccountRefused,
     agy_login_home,
 )
@@ -112,7 +114,7 @@ _MAX_BANKED_COUNT = 999
 # Display names: account a/b, the names the usage rows use.
 _CLAUDE_NAMES = {DEFAULT_CLAUDE_ACCOUNT: "Claude a", "b": "Claude b"}
 _CODEX_NAMES = {DEFAULT_CODEX_ACCOUNT: "Codex a", "b-sub": "Codex b"}
-_AGY_NAMES = {"agy:a": "AGY", "agy:b": "AGY b"}
+_AGY_NAMES = {f"agy:{label}": "AGY" if label == DEFAULT_AGY_ACCOUNT else f"AGY {label}" for label in AGY_ACCOUNT_LABELS}
 # What a placed run can sign in with. No work runs on Grok, so only main asks for it.
 _PLACED_NAMES = {**_CODEX_NAMES, **_CLAUDE_NAMES, **_AGY_NAMES}
 _LOGIN_NAMES = {**_PLACED_NAMES, "grok": "Grok"}
@@ -309,7 +311,7 @@ def _login_row(login: Mapping[str, Any]) -> dict[str, Any]:
     if label in _CODEX_NAMES:
         return _codex_row(login)
     if label not in _CLAUDE_NAMES:  # neither AGY nor Grok tells an end
-        return {"account": _LOGIN_NAMES[label], "provider": "grok" if label == "grok" else "agy",
+        return {"account": _LOGIN_NAMES[label], "provider": label.partition(":")[0],
                 "logged_in": True if code is None else False if code in _NATIVE_SIGNED_OUT else None, "error": code}
     works = code is None or (code.startswith("claude_account_renewal_") and login["ends_at"] is not None)
     return {**_claude_fields(label),
@@ -563,21 +565,21 @@ def _refresh() -> None:
             _refreshing = False
 
 
-def _aged(rows: list[dict[str, Any]], read_at: str | None) -> list[dict[str, Any]]:
+def _aged(rows: list[dict[str, Any]], read_at: str | None, now: datetime) -> list[dict[str, Any]]:
     """``rows``, or that nothing is known any more when they were read too long ago."""
-    if read_at is None or (datetime.now(UTC) - datetime.fromisoformat(read_at)).total_seconds() <= _OLD_S:
+    if read_at is None or (now - datetime.fromisoformat(read_at)).total_seconds() <= _OLD_S:
         return rows
     return [{**row, "logged_in": None, "error": _OLD_READING, "expires_at": None} for row in rows]
 
 
-def cached_snapshot() -> dict[str, Any] | None:
-    """The last sign-in snapshot as it may be shown now; asks nobody and starts nothing."""
+def cached_snapshot(now: datetime) -> dict[str, Any] | None:
+    """The last sign-in snapshot as it may be shown at ``now``; asks nobody and starts nothing."""
     with _lock:
         snapshot = _snapshot
     if snapshot is None:
         return None
-    return {**snapshot, "accounts": _aged(snapshot["accounts"], snapshot.get("read_at")),
-            "servers": _aged(snapshot.get("servers", []), snapshot.get("servers_read_at"))}
+    return {**snapshot, "accounts": _aged(snapshot["accounts"], snapshot.get("read_at"), now),
+            "servers": _aged(snapshot.get("servers", []), snapshot.get("servers_read_at"), now)}
 
 
 def logins_snapshot() -> dict[str, Any]:
@@ -591,7 +593,7 @@ def logins_snapshot() -> dict[str, Any]:
             _refreshing = True
     if start:
         threading.Thread(target=_refresh, name="account-logins-refresh", daemon=True).start()
-    shown = cached_snapshot()
+    shown = cached_snapshot(datetime.now(UTC))
     return {"state": "pending", "accounts": [], "servers": [], "read_at": None} if shown is None else {"state": "ok", **shown}
 
 

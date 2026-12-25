@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery.api import account_logins, runtime_router
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import placement
 
 
@@ -320,6 +322,25 @@ def test_a_gemini_account_without_an_answer_is_unknown_and_only_a_long_silence_i
     assert fleet.run(3) == 1 and "AGY b on server main" in fleet.sent[0][1] and "probe_failed" in fleet.sent[0][1]
 
 
+def test_the_page_shows_account_b_of_gemini_its_own_sign_in(fleet):
+    """Defect class: account b's quota rows say that nobody reads their sign-in, or show the one of account a."""
+    fleet.native["AGY b"] = {"logged_in": False}
+    fleet.servers["peer-x"] = [_login(account="agy:a", ends_at=None), _login(account="agy:b", ends_at=None)]
+    fleet.run()
+    script = """
+const assert = require("node:assert/strict"), Machinery = require(process.argv[1]);
+const logins = JSON.parse(process.argv[2]), shown = account => String(Machinery.signInCell(account, logins));
+for (const quota of ["Gemini", "Claude/GPT"]) {
+  assert.match(shown(`AGY ${quota}`), /main · signed in.*peer-x · signed in/);
+  assert.match(shown(`AGY b ${quota}`), /main · SIGNED OUT.*peer-x · signed in/);
+}
+"""
+    logins = runtime_router._public_logins({"state": "ok", **account_logins._snapshot}, {})
+    result = subprocess.run(["node", "-e", script, str(machinery_path("api/dashboards/machinery.js")), json.dumps(logins)],
+                            capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_an_account_that_main_never_had_has_no_row_and_a_lost_one_is_told(fleet, monkeypatch):
     """Defect class: a fleet with one Gemini account reports the other one as broken, or nobody hears that an account's
     binding is gone."""
@@ -367,7 +388,7 @@ def test_an_old_reading_is_unknown(fleet, monkeypatch):
     """Defect class: the refreshes stopped, and the page goes on to say "signed in"."""
     fleet.servers["peer-w"] = [_login()]
     fleet.run()
-    shown = account_logins.cached_snapshot()
+    shown = account_logins.logins_snapshot()
     assert {row["logged_in"] for row in shown["accounts"] + shown["servers"]} == {True}
     old = datetime.fromtimestamp(time.time() - account_logins._OLD_S - 1, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     monkeypatch.setattr(account_logins, "_snapshot", {**account_logins._snapshot, "read_at": old, "servers_read_at": old})

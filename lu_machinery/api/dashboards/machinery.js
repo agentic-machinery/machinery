@@ -877,6 +877,10 @@
     ["AGY Claude/GPT", "AGY"],
     ["Gemini account a (Gemini)", "AGY"],
     ["Gemini account a (Claude/GPT)", "AGY"],
+    ["AGY b Gemini", "AGY b"],
+    ["AGY b Claude/GPT", "AGY b"],
+    ["Gemini account b (Gemini)", "AGY b"],
+    ["Gemini account b (Claude/GPT)", "AGY b"],
     ["Grok bot", "Grok"],
   ]);
 
