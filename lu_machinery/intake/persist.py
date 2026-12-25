@@ -851,7 +851,7 @@ def alert_cto_if_high(
         prior = prior_states.get(item.event_key) if prior_states else None
         is_kev_reraise = item.in_kev and prior is not None and (prior.dropped or prior.judged)
         state_key = f"kev:{item.event_key}" if is_kev_reraise else item.event_key
-        if state_key in alerted_keys:
+        if state_key in alerted_keys or (item.in_kev and f"kev:{item.event_key}" in alerted_keys):
             continue
         pending_entries[state_key] = _build_pending_entry(item, verdict, now_iso=now_iso, prior=prior)
 

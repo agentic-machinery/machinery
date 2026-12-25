@@ -27,6 +27,7 @@ from lu_machinery.intake.persist import (
     alert_cto_if_high,
     default_state_dir,
     fetch_existing_event_keys,
+    load_alert_state,
     persist_items,
 )
 from lu_machinery.intake.secnews import collect_secnews
@@ -244,6 +245,14 @@ def run_intake(
     # without its original verdict would undo a LOW or MEDIUM classification.
     # Confirmed exposure can change after first sight, e.g. a later KEV listing,
     # while respecting prior human drop/daily judgments (F2 of #3560).
+    prior_alerted_keys: Mapping[str, str] = {}
+    alert_state_unreadable = False
+    if state_dir is not None:
+        try:
+            prior_alerted_keys = load_alert_state(state_dir)["alerted_keys"]
+        except AlertStateError:
+            alert_state_unreadable = True
+
     exposures: list[IntakeItem] = []
     promotions: list[IntakeItem] = []
     for item in all_items:
@@ -261,8 +270,11 @@ def run_intake(
             continue
         if prior.urgency == "urgent":
             continue
-        if prior.judged and not item.in_kev:
-            # An entry a person set to daily is not raised by exposure alone.
+        if prior.judged and (
+            not item.in_kev or alert_state_unreadable or f"kev:{item.event_key}" in prior_alerted_keys
+        ):
+            # An entry a person set to daily is not raised by exposure alone, and an
+            # already-raised KEV listing must not overwrite a later daily judgment.
             continue
         exposures.append(item)
         promotions.append(item)

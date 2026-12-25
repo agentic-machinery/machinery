@@ -235,6 +235,56 @@ def test_dropped_entry_in_kev_stays_dropped_and_alerts_once_naming_prior_decisio
     assert "dropped" in alerts[0].lower()
     assert "claude-cto" in alerts[0]
 
+    # Even after dropped-row retention cleanup removes a row that was never alerted pre-KEV,
+    # the same KEV listing must not re-alert.
+    clean_kev = replace(
+        _sample_item(key="advisories:CVE-2026-5503", urgency="daily"),
+        collector="advisories",
+        in_kev=True,
+        active_exposure=True,
+    )
+    clean_alerts: list[str] = []
+
+    class CleanableNews:
+        def __init__(self) -> None:
+            self.rows: list[dict[str, Any]] = [
+                {
+                    "id": 12,
+                    "event_key": clean_kev.event_key,
+                    "urgency": "daily",
+                    "judged_by": "claude-cto",
+                    "disposition": "dropped",
+                }
+            ]
+
+        def execute(self, _query: str, _params: Any) -> CleanableNews:
+            return self
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return list(self.rows)
+
+    cleanable = CleanableNews()
+    c1 = runner.run_intake(
+        collectors=("advisories",),
+        news_conn=cleanable,
+        state_dir=state_dir,
+        collector_overrides={"advisories": lambda: CollectorResult("advisories", "ok", (clean_kev,))},
+        direct_add_fn=lambda _conn, **fields: pytest.fail("dropped row must not be resubmitted"),
+        cto_publisher=lambda body, _key: clean_alerts.append(body) or {"ok": True},
+    )
+    assert c1["status"] == "ok" and len(clean_alerts) == 1
+    cleanable.rows.clear()  # Simulate 14-day dropped-row cleanup.
+    c2 = runner.run_intake(
+        collectors=("advisories",),
+        news_conn=cleanable,
+        state_dir=state_dir,
+        collector_overrides={"advisories": lambda: CollectorResult("advisories", "ok", (clean_kev,))},
+        direct_add_fn=lambda _conn, **fields: {"created": True},
+        cto_publisher=lambda body, _key: clean_alerts.append(body) or {"ok": True},
+    )
+    assert c2["status"] == "ok"
+    assert len(clean_alerts) == 1
+
     # An entry already alerted while in KEV and then dropped must not re-alert on the next run.
     already_kev = replace(
         _sample_item(key="advisories:CVE-2026-5502", urgency="urgent"),
@@ -351,6 +401,21 @@ def test_judged_daily_entry_is_not_raised_by_exposure_alone_but_promotes_on_kev(
         assert len(writes) == expected_writes
     assert len(alerts) == 1
     assert "daily" in alerts[0].lower() and "claude-cto" in alerts[0]
+
+    # If a person sets the already-alerted KEV entry back to daily, later runs must keep it daily.
+    news.row["urgency"] = "daily"
+    r3 = runner.run_intake(
+        collectors=("secnews",),
+        news_conn=news,
+        state_dir=tmp_path,
+        collector_overrides={"secnews": lambda: CollectorResult("secnews", "ok", (in_kev,))},
+        direct_add_fn=promote,
+        cto_publisher=lambda body, _key: alerts.append(body) or {"ok": True},
+    )
+    assert r3["status"] == "ok"
+    assert news.row["urgency"] == "daily"
+    assert len(writes) == 1
+    assert len(alerts) == 1
 
 
 def test_cto_alert_fires_once_for_high_impact_and_stays_silent_otherwise() -> None:
