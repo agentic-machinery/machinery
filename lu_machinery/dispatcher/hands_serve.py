@@ -918,13 +918,16 @@ class Host:
 
         exported, staged = launch / "artifacts", launch / "artifacts.partial"
         if not _synced(exported):
-            task_id = (_read_doc(self.run_dir(h) / "run.json") or {}).get("task_id")
+            identity = _read_doc(self.run_dir(h) / "run.json") or {}
+            task_id, nonce = identity.get("task_id"), identity.get("nonce")
+            if (not isinstance(task_id, str) or not placement_base._ID.fullmatch(task_id)
+                    or not isinstance(nonce, str) or placement_base.run_hash(task_id, nonce) != h):
+                raise Refusal("identity_mismatch")
             source = launch / "out" / ".task" / f"{task_id}.artifacts"
             try:
                 _remove_durable(staged)
                 staged.mkdir(mode=0o700)
-                if os.path.lexists(source):
-                    placement.export_artifacts(source, staged)
+                placement.export_artifacts(source, staged, collect=True)
                 for name in os.listdir(staged):  # durable before the name is: a missing manifest means "no file"
                     fd = os.open(staged / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
                     try:
