@@ -785,6 +785,17 @@ def _routing_budget_used_pct_from_view(
     return _used_pct_from_view(bound_view, lane, account, now or datetime.now(UTC))
 
 
+def _is_revalidating_claude_row(view: Mapping[str, Any], account: ClaudeAccount | None) -> bool:
+    """True when ``account``'s row is temporarily withheld as ``not_probed`` while Monitor revalidates."""
+    if account is None or not account.resolved:
+        return False
+    rows = view.get("claude_accounts")
+    row = rows.get(f"claude:{account.label}") if isinstance(rows, Mapping) else None
+    if not isinstance(row, Mapping) or row.get("status") != "unknown":
+        return False
+    return row.get("reason_code") == "not_probed" or row.get("reason") == "not_probed"
+
+
 def routing_budget_used_pct(
     lane: str,
     *,
@@ -815,7 +826,25 @@ def routing_budget_used_pct(
     bound_view = _bound_routing_view(account)
     if bound_view is None:
         return None
-    return _used_pct_from_view(bound_view, lane, account, now or datetime.now(UTC))
+    used = _used_pct_from_view(bound_view, lane, account, now or datetime.now(UTC))
+    if used is None and lane == "claude" and _is_revalidating_claude_row(bound_view, account):
+        # A warm routing-budget read withholds a label whose login or credential file just changed
+        # as ``not_probed`` while Monitor revalidates in the background. Wait briefly for that
+        # revalidation to settle before refusing a dispatch as unknown.
+        deadline = time.monotonic() + _MONITOR_RETRY_PAUSE_S
+        pause = _MONITOR_RETRY_PAUSE_S / 4.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(pause, remaining))
+            bound_view = _bound_routing_view(account)
+            if bound_view is None:
+                return None
+            used = _used_pct_from_view(bound_view, lane, account, now or datetime.now(UTC))
+            if used is not None or not _is_revalidating_claude_row(bound_view, account):
+                break
+    return used
 
 
 _DEFAULT_ROUTING_BUDGET_USED_PCT = routing_budget_used_pct
