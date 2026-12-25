@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -23,59 +24,84 @@ import sys
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from lu_machinery.common import json_depth
-from lu_machinery.common.git_context import sanitized_git_env
-from lu_machinery.common.repo_root import MachineryConfigError
-from lu_machinery.common.task_store_paths import (
-    kernel_follows_write_path,
-    require_not_direct_task_store_path,
-    tasks_dir,
-    write_path_argument,
-)
-from lu_machinery.fleet import claude_account_lane, credit_lane
-from lu_machinery.identity import UNKNOWN_AUTHOR_FAMILY, resolve_author_family
-from lu_machinery.review.evidence import compute_target_input_fingerprint
-from lu_machinery.review.findings import FindingEvent, FindingsLedger, FindingsLedgerError
-from lu_machinery.review.model_catalog import (
-    REVIEW_SELECTION_PROFILES,
-    VALID_REVIEW_PROFILES,
-    VALID_RISKS,
-    invocation_model,
-)
-from lu_machinery.review.record_cf_verdict import (
-    BranchFactsError,
-    authorship_exclude_sha,
-    collect_branch_review_facts,
-    refuse_excluded_only_range,
-)
-from lu_machinery.review.reviewer_resolver import (
-    REVIEW_CANDIDATES,
-    RedTeamResolution,
-    ResolverInputs,
-    resolve_reviewer,
-)
-from lu_machinery.review.scope_baseline import (
-    ScopeBaseline,
-    check_cycle_convergence_breaker,
-    check_expansion_breaker,
-)
-from lu_machinery.review.security_paths import git_changed_paths
-from lu_machinery.review.target_resolution import (
-    ReviewTarget,
-    TargetResolutionError,
-    _origin_github_repo,
-    diff_against_base,
-    repository_target_error,
-    resolve_branch_target,
-    resolve_local_target,
-    resolve_review_repository,
-    resolve_review_target,
-    rev_parse,
-)
+
+if TYPE_CHECKING:
+    from lu_machinery.review.findings import FindingsLedger
+    from lu_machinery.review.scope_baseline import ScopeBaseline
+    from lu_machinery.review.target_resolution import ReviewTarget
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "json_depth": ("lu_machinery.common.json_depth", None),
+    "sanitized_git_env": ("lu_machinery.common.git_context", "sanitized_git_env"),
+    "MachineryConfigError": ("lu_machinery.common.repo_root", "MachineryConfigError"),
+    "kernel_follows_write_path": ("lu_machinery.common.task_store_paths", "kernel_follows_write_path"),
+    "require_not_direct_task_store_path": ("lu_machinery.common.task_store_paths", "require_not_direct_task_store_path"),
+    "tasks_dir": ("lu_machinery.common.task_store_paths", "tasks_dir"),
+    "write_path_argument": ("lu_machinery.common.task_store_paths", "write_path_argument"),
+    "claude_account_lane": ("lu_machinery.fleet.claude_account_lane", None),
+    "credit_lane": ("lu_machinery.fleet.credit_lane", None),
+    "UNKNOWN_AUTHOR_FAMILY": ("lu_machinery.identity", "UNKNOWN_AUTHOR_FAMILY"),
+    "resolve_author_family": ("lu_machinery.identity", "resolve_author_family"),
+    "compute_target_input_fingerprint": ("lu_machinery.review.evidence", "compute_target_input_fingerprint"),
+    "FindingEvent": ("lu_machinery.review.findings", "FindingEvent"),
+    "FindingsLedger": ("lu_machinery.review.findings", "FindingsLedger"),
+    "FindingsLedgerError": ("lu_machinery.review.findings", "FindingsLedgerError"),
+    "REVIEW_SELECTION_PROFILES": ("lu_machinery.review.model_catalog", "REVIEW_SELECTION_PROFILES"),
+    "VALID_REVIEW_PROFILES": ("lu_machinery.review.model_catalog", "VALID_REVIEW_PROFILES"),
+    "VALID_RISKS": ("lu_machinery.review.model_catalog", "VALID_RISKS"),
+    "invocation_model": ("lu_machinery.review.model_catalog", "invocation_model"),
+    "BranchFactsError": ("lu_machinery.review.record_cf_verdict", "BranchFactsError"),
+    "authorship_exclude_sha": ("lu_machinery.review.record_cf_verdict", "authorship_exclude_sha"),
+    "collect_branch_review_facts": ("lu_machinery.review.record_cf_verdict", "collect_branch_review_facts"),
+    "refuse_excluded_only_range": ("lu_machinery.review.record_cf_verdict", "refuse_excluded_only_range"),
+    "REVIEW_CANDIDATES": ("lu_machinery.review.reviewer_resolver", "REVIEW_CANDIDATES"),
+    "RedTeamResolution": ("lu_machinery.review.reviewer_resolver", "RedTeamResolution"),
+    "ResolverInputs": ("lu_machinery.review.reviewer_resolver", "ResolverInputs"),
+    "resolve_reviewer": ("lu_machinery.review.reviewer_resolver", "resolve_reviewer"),
+    "ScopeBaseline": ("lu_machinery.review.scope_baseline", "ScopeBaseline"),
+    "check_cycle_convergence_breaker": ("lu_machinery.review.scope_baseline", "check_cycle_convergence_breaker"),
+    "check_expansion_breaker": ("lu_machinery.review.scope_baseline", "check_expansion_breaker"),
+    "git_changed_paths": ("lu_machinery.review.security_paths", "git_changed_paths"),
+    "ReviewTarget": ("lu_machinery.review.target_resolution", "ReviewTarget"),
+    "TargetResolutionError": ("lu_machinery.review.target_resolution", "TargetResolutionError"),
+    "_origin_github_repo": ("lu_machinery.review.target_resolution", "_origin_github_repo"),
+    "diff_against_base": ("lu_machinery.review.target_resolution", "diff_against_base"),
+    "repository_target_error": ("lu_machinery.review.target_resolution", "repository_target_error"),
+    "resolve_branch_target": ("lu_machinery.review.target_resolution", "resolve_branch_target"),
+    "resolve_local_target": ("lu_machinery.review.target_resolution", "resolve_local_target"),
+    "resolve_review_repository": ("lu_machinery.review.target_resolution", "resolve_review_repository"),
+    "resolve_review_target": ("lu_machinery.review.target_resolution", "resolve_review_target"),
+    "rev_parse": ("lu_machinery.review.target_resolution", "rev_parse"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    mod = importlib.import_module(module_name)
+    value = mod if attr_name is None else getattr(mod, attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
+
+def _write_path_arg(raw: str) -> Path:
+    path: Path = _lazy("write_path_argument")(raw)
+    return path
+
+
+_CLI_RISKS = ("critical", "high", "low", "medium")
 
 BEHAVIOR_PROOF_SCHEMA_VERSION = "behavior-proof.v1"
 
@@ -95,7 +121,7 @@ def _load_state(state_file: Path) -> dict:
             "findings": [],
         }
     try:
-        state = json_depth.loads(state_file.read_text(encoding="utf-8"), max_depth=512)
+        state = _lazy("json_depth").loads(state_file.read_text(encoding="utf-8"), max_depth=512)
     except (OSError, UnicodeDecodeError) as exc:
         raise CloseoutStateError(f"state_unreadable:{exc}") from exc
     except json.JSONDecodeError as exc:
@@ -107,14 +133,14 @@ def _load_state(state_file: Path) -> dict:
 
 def _require_writable_path(path: Path, *, label: str) -> None:
     try:
-        require_not_direct_task_store_path(path, label=label)
+        _lazy("require_not_direct_task_store_path")(path, label=label)
     except ValueError as exc:
         raise CloseoutStateError(str(exc)) from None
 
 
 def _save_state(state_file: Path, state: dict) -> None:
     _require_writable_path(state_file, label="closeout state")
-    if not kernel_follows_write_path(state_file):
+    if not _lazy("kernel_follows_write_path")(state_file):
         raise CloseoutStateError(
             f"state_unwritable: {state_file} is a directory, or a component of it cannot be followed"
         )
@@ -153,7 +179,7 @@ def _target_from_dict(data: object) -> ReviewTarget:
         raise CloseoutStateError("target_description_invalid")
     if base_ref_name is not None and (not isinstance(base_ref_name, str) or not base_ref_name.strip()):
         raise CloseoutStateError("target_base_ref_invalid")
-    return ReviewTarget(
+    target: ReviewTarget = _lazy("ReviewTarget")(
         mode=mode,
         base_sha=base_sha,
         head_sha=head_sha,
@@ -163,6 +189,7 @@ def _target_from_dict(data: object) -> ReviewTarget:
         description=description,
         base_ref_name=base_ref_name,
     )
+    return target
 
 
 def _target_args_from_state(state: dict) -> dict:
@@ -175,7 +202,11 @@ def _target_args_from_state(state: dict) -> dict:
 
 
 def _ledger_from_state(state: dict) -> FindingsLedger:
-    return FindingsLedger.from_events(FindingEvent(**raw) for raw in state.get("findings", []))
+    finding_event = _lazy("FindingEvent")
+    ledger: FindingsLedger = _lazy("FindingsLedger").from_events(
+        finding_event(**raw) for raw in state.get("findings", [])
+    )
+    return ledger
 
 
 def _parse_positive_pr_arg(raw: str) -> int:
@@ -202,8 +233,10 @@ def _cmd_target(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    target_resolution_error = _lazy("TargetResolutionError")
+    repository_target_error = _lazy("repository_target_error")
     try:
-        repo_root = resolve_review_repository(
+        repo_root = _lazy("resolve_review_repository")(
             Path(args.repo_root).resolve(),
             args.repo,
             mode=args.mode,
@@ -220,7 +253,7 @@ def _cmd_target(args: argparse.Namespace) -> int:
                 and state.get("target") is not None
             ):
                 expected_head_sha = _target_from_dict(state["target"]).head_sha
-        target = resolve_review_target(
+        target = _lazy("resolve_review_target")(
             args.mode,
             repo_root,
             commit=args.commit,
@@ -229,7 +262,7 @@ def _cmd_target(args: argparse.Namespace) -> int:
             pr_number=args.pr,
             expected_head_sha=expected_head_sha,
         )
-    except (TargetResolutionError, OSError, subprocess.TimeoutExpired) as exc:
+    except (target_resolution_error, OSError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({"error": str(repository_target_error(args.repo, exc))}), file=sys.stderr)
         return 1
     except UnicodeDecodeError:
@@ -237,7 +270,9 @@ def _cmd_target(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "error": str(
-                        repository_target_error(args.repo, TargetResolutionError("checkout origin is not valid ASCII"))
+                        repository_target_error(
+                            args.repo, target_resolution_error("checkout origin is not valid ASCII")
+                        )
                     )
                 }
             ),
@@ -263,7 +298,7 @@ def _cmd_target(args: argparse.Namespace) -> int:
 
 
 # code and infra select a reviewer. ukrainian only freezes a behavior-proof carrier.
-PROOF_CARRIER_PROFILES = VALID_REVIEW_PROFILES | {"ukrainian"}
+PROOF_CARRIER_PROFILES = frozenset({"code", "infra", "ukrainian"})
 
 
 def _cmd_freeze(args: argparse.Namespace) -> int:
@@ -302,7 +337,7 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
         return 1
 
     target = _target_from_dict(state["target"])
-    baseline = ScopeBaseline.freeze(
+    baseline = _lazy("ScopeBaseline").freeze(
         issue_ref=args.issue,
         intended_behavior=args.intended_behavior,
         non_goals=args.non_goals,
@@ -353,7 +388,7 @@ def _baseline_from_state(state: dict) -> ScopeBaseline:
     target = data.get("target")
     if not isinstance(target, dict):
         raise CloseoutStateError("baseline_target_invalid")
-    return ScopeBaseline(
+    baseline: ScopeBaseline = _lazy("ScopeBaseline")(
         issue_ref=data["issue_ref"],
         intended_behavior=data["intended_behavior"],
         non_goals=data["non_goals"],
@@ -364,6 +399,7 @@ def _baseline_from_state(state: dict) -> ScopeBaseline:
         frozen_files=frozenset(frozen_files),
         frozen_non_test_loc=frozen_non_test_loc,
     )
+    return baseline
 
 
 def _cmd_check_expansion(args: argparse.Namespace) -> int:
@@ -391,9 +427,10 @@ def _cmd_check_expansion(args: argparse.Namespace) -> int:
         repo_root = Path(args.repo_root).resolve()
     mode = target_args.get("mode") or baseline.target.mode
 
+    target_resolution_error = _lazy("TargetResolutionError")
     try:
         if mode == "local":
-            current = resolve_local_target(repo_root)
+            current = _lazy("resolve_local_target")(repo_root)
             current_files = frozenset(current.changed_paths)
             current_non_test_loc = current.non_test_loc
         else:
@@ -418,28 +455,30 @@ def _cmd_check_expansion(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            current_head_sha = rev_parse(repo_root, args.current_head)
+            current_head_sha = _lazy("rev_parse")(repo_root, args.current_head)
             if mode in {"branch", "pr"}:
                 base = target_args.get("base")
                 if not isinstance(base, str) or not base.strip():
-                    raise TargetResolutionError(f"check-expansion for mode={mode!r} requires the stored base branch")
+                    raise target_resolution_error(f"check-expansion for mode={mode!r} requires the stored base branch")
                 if mode == "pr":
                     base = f"refs/remotes/origin/{base}"
-                current = resolve_branch_target(repo_root, current_head_sha, base)
+                current = _lazy("resolve_branch_target")(repo_root, current_head_sha, base)
                 current_files = frozenset(current.changed_paths)
                 current_non_test_loc = current.non_test_loc
             else:
-                changed_paths, non_test_loc = diff_against_base(repo_root, baseline.target.base_sha, current_head_sha)
+                changed_paths, non_test_loc = _lazy("diff_against_base")(
+                    repo_root, baseline.target.base_sha, current_head_sha
+                )
                 current_files = frozenset(changed_paths)
                 current_non_test_loc = non_test_loc
-    except TargetResolutionError as exc:
+    except target_resolution_error as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
     except UnicodeDecodeError:
         print(json.dumps({"error": "repository metadata is not valid UTF-8"}), file=sys.stderr)
         return 1
 
-    result = check_expansion_breaker(baseline, current_files, current_non_test_loc)
+    result = _lazy("check_expansion_breaker")(baseline, current_files, current_non_test_loc)
     print(json.dumps({"triggered": result.triggered, "reason": result.reason}, indent=2))
     return 0
 
@@ -456,7 +495,7 @@ def _cmd_record_cycle(args: argparse.Namespace) -> int:
         )
         return 1
     state.setdefault("cycle_outstanding_counts", []).append(args.outstanding_count)
-    result = check_cycle_convergence_breaker(state["cycle_outstanding_counts"])
+    result = _lazy("check_cycle_convergence_breaker")(state["cycle_outstanding_counts"])
     _save_state(args.state_file, state)
     print(
         json.dumps(
@@ -475,7 +514,7 @@ def _checkout_git(repo_root: Path, *args: str) -> str:
             text=True,
             check=False,
             timeout=30,
-            env=sanitized_git_env(),
+            env=_lazy("sanitized_git_env")(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CloseoutStateError(f"git {args[0]} unavailable") from exc
@@ -490,9 +529,11 @@ def _checkout_repository(repo_root: Path) -> str:
     Parsed exactly as target resolution parses it: a case-insensitive, exact
     ``github.com`` host, so a lookalike host is never read as a repository.
     """
+    target_resolution_error = _lazy("TargetResolutionError")
+    origin: str | None
     try:
-        origin = _origin_github_repo(repo_root)
-    except TargetResolutionError as exc:
+        origin = _lazy("_origin_github_repo")(repo_root)
+    except target_resolution_error as exc:
         raise CloseoutStateError(f"repository unknown: {exc}") from exc
     except (OSError, subprocess.TimeoutExpired):
         origin = None
@@ -537,7 +578,7 @@ def _resolve_on_authority(args: argparse.Namespace) -> int:
             code, output = peer_relay.coordinator_call("turn-review-resolve", fields)
         else:
             code, output = peer_relay.review_call("review-resolve", fields)
-        result = json_depth.loads(output, max_depth=64)
+        result = _lazy("json_depth").loads(output, max_depth=64)
         if not isinstance(result, dict):
             raise ValueError("relay_review_reply_invalid")
     except ValueError as exc:
@@ -558,12 +599,13 @@ def resolve_placed_pr(
 
     from lu_machinery.dispatcher import git
 
+    target_resolution_error = _lazy("TargetResolutionError")
     try:
         root, _ = git.resolve_repo(repo)
-        target = resolve_review_target("pr", root, pr_number=number, expected_head_sha=head)
+        target = _lazy("resolve_review_target")("pr", root, pr_number=number, expected_head_sha=head)
         if target.head_sha != head:
             return 1, {"selected": None, "reason_code": "relay_review_head_moved"}
-    except (OSError, ValueError, TargetResolutionError, subprocess.SubprocessError):
+    except (OSError, ValueError, target_resolution_error, subprocess.SubprocessError):
         return 1, {"selected": None, "reason_code": "relay_review_target_unavailable"}
     with TemporaryDirectory(prefix="peer-review-") as directory:
         state_file = Path(directory) / "state.json"
@@ -601,19 +643,20 @@ def resolve_placed_pr(
 
 
 def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
-    from lu_machinery.fleet_comms import peer_relay
+    if os.environ.get("LU_PLACED_WORKTREE"):
+        from lu_machinery.fleet_comms import peer_relay
 
-    if peer_relay.placed_review():
-        if args.routing_snapshot_file:
-            raise CloseoutStateError("relay_review_options_unsupported: the authority supplies the routing snapshot")
-        return _resolve_on_authority(args)
+        if peer_relay.placed_review():
+            if args.routing_snapshot_file:
+                raise CloseoutStateError("relay_review_options_unsupported: the authority supplies the routing snapshot")
+            return _resolve_on_authority(args)
     automation = args.author_family == "automation"
     if automation and args.author_model is not None:
         raise CloseoutStateError("--author-family automation cannot be combined with --author-model")
     if not automation and args.author_model is None:
         raise CloseoutStateError("pass --author-model or --author-family automation")
     profile = args.review_profile.strip().casefold()
-    domains = REVIEW_SELECTION_PROFILES if profile == "ukrainian" else VALID_REVIEW_PROFILES
+    domains = _lazy("REVIEW_SELECTION_PROFILES") if profile == "ukrainian" else _lazy("VALID_REVIEW_PROFILES")
     if args.domain.strip().casefold() not in domains:
         print(
             json.dumps(
@@ -628,8 +671,9 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
             )
         )
         return 1
+    credit_lane = _lazy("credit_lane")
     if args.routing_snapshot_file:
-        routing_snapshot = json_depth.loads(Path(args.routing_snapshot_file).read_text(encoding="utf-8"), max_depth=512)
+        routing_snapshot = _lazy("json_depth").loads(Path(args.routing_snapshot_file).read_text(encoding="utf-8"), max_depth=512)
         snapshot_source = "file"
     else:
         routing_snapshot = credit_lane.read_routing_budget(timeout=8.0)
@@ -660,12 +704,13 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
         if not isinstance(repo_root_value, str) or not repo_root_value:
             raise CloseoutStateError("target_repo_root_missing")
         repo_root = Path(repo_root_value)
+        target_resolution_error = _lazy("TargetResolutionError")
         try:
-            base_sha = rev_parse(repo_root, "HEAD") if target.mode == "local" else target.base_sha
+            base_sha = _lazy("rev_parse")(repo_root, "HEAD") if target.mode == "local" else target.base_sha
             if base_sha is None:
                 raise CloseoutStateError("target_sha_invalid")
-            literal_paths = git_changed_paths(repo_root, base_sha, target.head_sha)
-        except TargetResolutionError as exc:
+            literal_paths = _lazy("git_changed_paths")(repo_root, base_sha, target.head_sha)
+        except target_resolution_error as exc:
             raise CloseoutStateError(str(exc)) from exc
         except UnicodeDecodeError as exc:
             raise CloseoutStateError("repository metadata is not valid UTF-8") from exc
@@ -674,12 +719,14 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
             # A committed target has complete Git authorship: select from the
             # same facts the verdict recorder accepts (#9739). --author-model is
             # added to them, never substituted for them.
+            branch_facts_error = _lazy("BranchFactsError")
+            machinery_config_error = _lazy("MachineryConfigError")
             try:
                 head_sha = target.head_sha
                 if head_sha is None:
                     raise CloseoutStateError("target_sha_invalid")
                 raw_base = target_args.get("base")
-                exclude = authorship_exclude_sha(repo_root, base_branch=raw_base if isinstance(raw_base, str) else None)
+                exclude = _lazy("authorship_exclude_sha")(repo_root, base_branch=raw_base if isinstance(raw_base, str) else None)
                 # Resolution previews the explicit plan on the frozen target.
                 # Executing dispatch and publication still require the writer's
                 # admission receipt; this read-only preview creates no allowance.
@@ -688,8 +735,8 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                     if args.review_mode == "red_team"
                     else ()
                 )
-                task_root = (Path(args.task_root) if args.task_root else tasks_dir()).absolute()
-                facts = collect_branch_review_facts(
+                task_root = (Path(args.task_root) if args.task_root else _lazy("tasks_dir")()).absolute()
+                facts = _lazy("collect_branch_review_facts")(
                     repository=args.repository or _checkout_repository(repo_root),
                     repo_root=repo_root,
                     base_tip_sha=base_sha,
@@ -701,8 +748,8 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                     authorship_exclude_sha=exclude,
                     unknown_history=history,
                 )
-                refuse_excluded_only_range(facts, repo_root=repo_root, exclude_sha=exclude)
-            except (BranchFactsError, CloseoutStateError, MachineryConfigError) as exc:
+                _lazy("refuse_excluded_only_range")(facts, repo_root=repo_root, exclude_sha=exclude)
+            except (branch_facts_error, CloseoutStateError, machinery_config_error) as exc:
                 failed: dict[str, Any] = {
                     "selected": None,
                     "fail_closed_reason": f"branch review facts unavailable: {exc}",
@@ -715,7 +762,7 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
             if automation:
                 if not facts.app_bot_commits:
                     unknown_authors.append("--author-family automation without a verified app-bot commit")
-            elif resolve_author_family(args.author_model, args.author_family) == UNKNOWN_AUTHOR_FAMILY:
+            elif _lazy("resolve_author_family")(args.author_model, args.author_family) == _lazy("UNKNOWN_AUTHOR_FAMILY"):
                 unknown_authors.append(f"--author-model {args.author_model!r}")
             if unknown_authors:
                 failed = {
@@ -739,6 +786,7 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
     # default-account file, else the built-in default (#10619, #10733, #2102).
     # Its seats are judged on that account; one that cannot be resolved or
     # bound removes only the claude seats, and its code is recorded on the receipt.
+    claude_account_lane = _lazy("claude_account_lane")
     account = claude_account_lane.resolve_route_account(args.claude_account, strict=False)
     evidence: dict[str, Any] = {"label": account.label, "meter": None}
     if isinstance(routing_snapshot, dict):
@@ -747,10 +795,11 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
         evidence = {"label": account.label, "meter": None, "route": "api-key"}
     first_reviewer_family = None
     if args.first_seat_model is not None:
+        inv_model = _lazy("invocation_model")
         first_reviewer = next(
-            (candidate for candidate in REVIEW_CANDIDATES.values()
+            (candidate for candidate in _lazy("REVIEW_CANDIDATES").values()
              if "ukrainian" in candidate.review_profiles
-             and invocation_model(candidate.invocation) == args.first_seat_model),
+             and inv_model(candidate.invocation) == args.first_seat_model),
             None,
         )
         if profile != "ukrainian" or first_reviewer is None:
@@ -780,7 +829,7 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                 repository = _checkout_repository(repo_root)
             except CloseoutStateError:
                 repository = None
-        inputs = ResolverInputs(
+        inputs = _lazy("ResolverInputs")(
             review_profile=args.review_profile,
             risk=args.risk,
             changed_paths=changed_paths,
@@ -790,7 +839,7 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
             repository=repository,
             **common,
         )
-    resolution = resolve_reviewer(inputs, review_mode=args.review_mode)
+    resolution = _lazy("resolve_reviewer")(inputs, review_mode=args.review_mode)
     payload: dict[str, Any] = {
         "selected": asdict(resolution.selected) if resolution.selected else None,
         "routing_snapshot": snapshot_receipt,
@@ -828,7 +877,7 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
     # Persist the durable receipt: drivers downstream expect the resolution on
     # disk, not just on stdout. Merge with any prior state; without a target,
     # code/infra resolution needs explicit owned paths.
-    if args.review_mode == "red_team" and isinstance(resolution, RedTeamResolution):
+    if args.review_mode == "red_team" and isinstance(resolution, _lazy("RedTeamResolution")):
         payload.update(review_mode=resolution.review_mode, limitation=resolution.limitation)
     state["resolved_reviewer"] = payload
     _save_state(args.state_file, state)
@@ -857,7 +906,7 @@ def _cmd_finding(args: argparse.Namespace) -> int:
         elif args.finding_action == "report":
             print(ledger.render_report())
             return 0
-    except FindingsLedgerError as exc:
+    except _lazy("FindingsLedgerError") as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
 
@@ -880,7 +929,7 @@ def _cmd_behavior_proof(args: argparse.Namespace) -> int:
         print(json.dumps({"error": "frozen target has no repository root"}), file=sys.stderr)
         return 1
     try:
-        target_input_sha256 = compute_target_input_fingerprint(Path(repo_root_raw), baseline.target)
+        target_input_sha256 = _lazy("compute_target_input_fingerprint")(Path(repo_root_raw), baseline.target)
     except Exception as exc:
         print(json.dumps({"error": f"target_fingerprint_unavailable:{exc}"}), file=sys.stderr)
         return 1
@@ -981,7 +1030,7 @@ def load_pull_request_comments(
         if completed.returncode:
             raise CloseoutStateError("ukrainian_behavior_proof_comments_unavailable")
         try:
-            return json_depth.loads(completed.stdout or "null", max_depth=512)
+            return _lazy("json_depth").loads(completed.stdout or "null", max_depth=512)
         except json.JSONDecodeError as exc:
             raise CloseoutStateError("ukrainian_behavior_proof_comments_unavailable") from exc
 
@@ -1024,7 +1073,7 @@ def _proof_author_attributions(
         listed = _checkout_git(repo_root, "rev-list", "--reverse", f"{base}..{head}")
         shas = [sha for sha in listed.split() if sha]
         # Same reachability resolve-reviewer uses: the tip is read, never stored.
-        exclude = authorship_exclude_sha(repo_root, base_branch=base_branch)
+        exclude = _lazy("authorship_exclude_sha")(repo_root, base_branch=base_branch)
         if exclude and shas:
             narrowed = _checkout_git(repo_root, "rev-list", "--reverse", f"{base}..{head}", f"^{exclude}")
             own = [sha for sha in narrowed.split() if sha]
@@ -1037,7 +1086,7 @@ def _proof_author_attributions(
         shas = [head]
     repository = _checkout_repository(repo_root)
     # The dispatcher's configured store, the same resolver resolve-reviewer uses.
-    task_root = tasks_dir().absolute()
+    task_root = _lazy("tasks_dir")().absolute()
     pairs: dict[str, str] = {}
     for sha in shas:
         message = _checkout_git(repo_root, "log", "-1", "--format=%B", sha)
@@ -1101,7 +1150,7 @@ def _cmd_behavior_proof_receipt(args: argparse.Namespace) -> int:
             stored_base = target_args.get("base")
             named_base = stored_base if isinstance(stored_base, str) and stored_base.strip() else None
         attributions = _proof_author_attributions(repo_root, asdict(target), base_branch=named_base)
-        input_sha256 = compute_target_input_fingerprint(repo_root, target)
+        input_sha256 = _lazy("compute_target_input_fingerprint")(repo_root, target)
     except CloseoutStateError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
@@ -1130,7 +1179,7 @@ def _cmd_behavior_proof_receipt(args: argparse.Namespace) -> int:
         return 1
     # Re-validate and resolve once before writing so a relative --state-file prints a path reconciliation accepts.
     _require_writable_path(raw_receipt_path, label="behavior-proof receipt")
-    if not kernel_follows_write_path(raw_receipt_path):
+    if not _lazy("kernel_follows_write_path")(raw_receipt_path):
         raise CloseoutStateError(
             f"receipt_unwritable: {raw_receipt_path} is a directory, or a component of it cannot be followed"
         )
@@ -1270,7 +1319,7 @@ def _checklist_git(repo_root: Path, *args: str) -> bytes:
             capture_output=True,
             check=False,
             timeout=120,
-            env=sanitized_git_env(),
+            env=_lazy("sanitized_git_env")(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CloseoutStateError(f"git {args[0]} unavailable") from exc
@@ -1813,13 +1862,14 @@ def _checklist_brief(
 
 
 def _cmd_checklist(args: argparse.Namespace) -> int:
+    target_resolution_error = _lazy("TargetResolutionError")
     try:
         # Like a local target, the checklist is bound to the named checkout.
-        repo_root = resolve_review_repository(args.repo_root, args.repo, mode="local")
+        repo_root = _lazy("resolve_review_repository")(args.repo_root, args.repo, mode="local")
         report = reliability_checklist(repo_root, args.base, args.head)
     except CloseoutStateError:
         raise
-    except TargetResolutionError as exc:
+    except target_resolution_error as exc:
         raise CloseoutStateError(str(exc)) from exc
     except Exception as exc:
         # Every input this command reads (Git objects, both YAML files, the diff) is parsed here;
@@ -1917,7 +1967,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--state-file",
         required=True,
-        type=write_path_argument,
+        type=_write_path_arg,
         help=(
             "Path to the closeout state JSON file (global argument — must precede the "
             "subcommand). Created on first write; subcommands merge into any existing state. "
@@ -2103,7 +2153,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reviewer.add_argument(
         "--risk",
         default="medium",
-        choices=sorted(VALID_RISKS),
+        choices=_CLI_RISKS,
         help="Risk ladder to walk. Default: medium. Example: high. One of low, medium, high, critical.",
     )
     p_reviewer.add_argument(
