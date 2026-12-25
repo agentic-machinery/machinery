@@ -78,7 +78,7 @@ _MAX_TITLE_SCAN_BYTES = 16 * 1024  # not-a-parameter: structural prefix cap for 
 
 _RECEIPT_KINDS = {"owner_read", "live_check", "a1_sound"}
 _OWNER_IDENTITIES = {"owner", "site-owner", "operator"}
-_ACTIVE_TASK_STATUSES = frozenset({"queued", "admitted", "starting", "running", "in_progress"})
+_ACTIVE_TASK_STATUSES = ("queued", "admitted", "starting", "running", "in_progress")
 _PLAN_FP_KEYS = frozenset({
     "workflow_sha256",
     "workflow_version",
@@ -3839,7 +3839,7 @@ def collect_page_life_snapshot(
             live_check_step_obj: dict[str, Any] | None = None
             live_check_url_val: str | None = None
             active_page_task_id = next(
-                (t["task_id"] for t in public_tasks if t.get("status") in _ACTIVE_TASK_STATUSES),
+                (t["task_id"] for t in public_tasks if isinstance(t.get("status"), str) and t["status"] in _ACTIVE_TASK_STATUSES),
                 None,
             )
 
@@ -4042,7 +4042,7 @@ def collect_page_life_snapshot(
                     step_dates.append(when)
 
                 active_step_task_id = next(
-                    (t["task_id"] for t in step_tasks if t.get("status") in _ACTIVE_TASK_STATUSES),
+                    (t["task_id"] for t in step_tasks if isinstance(t.get("status"), str) and t["status"] in _ACTIVE_TASK_STATUSES),
                     None,
                 )
                 step_actionable = (
