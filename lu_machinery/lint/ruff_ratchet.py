@@ -19,10 +19,17 @@ census exactly, so stale or new violations fail.
 ``lu_machinery/``. The baseline names the local rules it has frozen, and such a rule
 may add rows only until ``origin/main`` names it.
 
+Pass ``--project-config`` (optionally with a path) to run against the checked
+repository's own Ruff configuration (``.ruff.toml``, ``ruff.toml``, or
+``[tool.ruff]`` in ``pyproject.toml``) instead of the built-in machinery rule
+profiles and local rules. With ``--project-config``, ``--root`` defaults to the
+current working directory and ``--targets`` defaults to ``.``.
+
 Examples:
   .venv/bin/python -m lu_machinery.lint.ruff_ratchet
   .venv/bin/python -m lu_machinery.lint.ruff_ratchet --ruff-bin /path/to/ruff
   .venv/bin/python -m lu_machinery.lint.ruff_ratchet --write-baseline
+  .venv/bin/python -m lu_machinery.lint.ruff_ratchet --project-config --baseline lint/ruff_baseline.json
 
 Outputs: one violation per new site, stale row, shrink failure, or fatal runner
 error on stderr, or a one-line pass message on stdout. ``--write-baseline`` is
@@ -47,6 +54,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -63,6 +71,11 @@ _GIT_TIMEOUT_SECONDS = 30
 _VERSION_TIMEOUT_SECONDS = 30
 _SHRINK_REFS = ("HEAD", "HEAD^", "origin/main")
 _DEFAULT_TARGET_CANDIDATES = ("lu_machinery", "tests")
+_PROJECT_CONFIG_CANDIDATES = (".ruff.toml", "ruff.toml", "pyproject.toml")
+_NO_PROJECT_CONFIG_DETAIL = (
+    "no project Ruff configuration found (checked .ruff.toml, ruff.toml, and [tool.ruff] in pyproject.toml)"
+)
+_AUTO_PROJECT_CONFIG = object()
 _PRUNE_COMMAND = "python -m lu_machinery.lint.ruff_ratchet --write-baseline"
 _INSTALL_HINT = "uv sync --locked --no-build --only-group lint"
 _VERSION_RE = re.compile(r"^ruff\s+(\S+)")
@@ -250,9 +263,97 @@ def check_ruff_version(root: Path, ruff_bin: Path) -> tuple[str | None, str | No
     return version, None
 
 
-def ruff_command(ruff_bin: Path, target: str, profile: RuleProfile) -> list[str]:
-    """Build the isolated, cache-free Ruff invocation for one target."""
+def _validate_project_config_file(path: Path, *, require_ruff_table: bool) -> str | None:
+    """Validate that ``path`` is a readable TOML file (with ``[tool.ruff]`` for pyproject.toml)."""
 
+    try:
+        stat_res = os.stat(path)
+    except FileNotFoundError:
+        if path.is_symlink():
+            return f"{path}: project Ruff config is a broken symlink"
+        return f"{path}: project Ruff config does not exist"
+    except OSError as exc:
+        return f"{path}: cannot read project Ruff config: {exc}"
+    if not stat.S_ISREG(stat_res.st_mode):
+        return f"{path}: project Ruff config is not a regular file"
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except UnicodeError as exc:
+        return f"{path}: project Ruff config is not valid UTF-8: {exc}"
+    except OSError as exc:
+        return f"{path}: cannot read project Ruff config: {exc}"
+    except tomllib.TOMLDecodeError as exc:
+        return f"{path}: invalid TOML in project Ruff config: {exc}"
+    if require_ruff_table:
+        tools = data.get("tool")
+        if tools is not None and not isinstance(tools, dict):
+            return f"{path}: [tool] in project Ruff config must be a table"
+        ruff_table = tools.get("ruff") if isinstance(tools, dict) else None
+        if ruff_table is None:
+            return f"{path}: pyproject.toml has no [tool.ruff] table"
+        if not isinstance(ruff_table, dict):
+            return f"{path}: [tool.ruff] in project Ruff config must be a table"
+    return None
+
+
+def resolve_project_config(
+    root: Path,
+    project_config: bool | Path | None = True,
+) -> tuple[Path | None, str | None]:
+    """Resolve and validate the checked repository's Ruff configuration file."""
+
+    if project_config is None or project_config is False:
+        return None, None
+    root_resolved = root.resolve()
+    if isinstance(project_config, Path):
+        if not str(project_config).strip():
+            return None, "project Ruff config path must not be empty"
+        raw_candidate = project_config if project_config.is_absolute() else root_resolved / project_config
+        candidate = Path(os.path.normpath(raw_candidate.absolute()))
+        error = _validate_project_config_file(candidate, require_ruff_table=candidate.name == "pyproject.toml")
+        return (None, error) if error is not None else (candidate, None)
+
+    for name in _PROJECT_CONFIG_CANDIDATES:
+        candidate = root_resolved / name
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return None, f"{candidate}: cannot read project Ruff config: {exc}"
+        is_pyproject = name == "pyproject.toml"
+        error = _validate_project_config_file(candidate, require_ruff_table=is_pyproject)
+        if error is None:
+            return candidate, None
+        if is_pyproject and error == f"{candidate}: pyproject.toml has no [tool.ruff] table":
+            return None, f"{root_resolved}: {_NO_PROJECT_CONFIG_DETAIL}"
+        return None, error
+
+    return None, f"{root_resolved}: {_NO_PROJECT_CONFIG_DETAIL}"
+
+
+def ruff_command(
+    ruff_bin: Path,
+    target: str,
+    profile: RuleProfile | None = None,
+    *,
+    config_path: Path | None = None,
+) -> list[str]:
+    """Build the cache-free Ruff invocation for one target."""
+
+    if config_path is not None:
+        return [
+            str(ruff_bin),
+            "check",
+            "--no-cache",
+            "--config",
+            str(config_path),
+            "--output-format",
+            "json",
+            target,
+        ]
+    if profile is None:
+        raise ValueError("profile is required when config_path is not set")
     return [
         str(ruff_bin),
         "check",
@@ -282,7 +383,12 @@ def _relative_posix(root_resolved: Path, raw_filename: str) -> str | None:
     return rel
 
 
-def _resolve_targets(root: Path, targets: Sequence[str] | None) -> tuple[list[str], list[str]]:
+def _resolve_targets(
+    root: Path,
+    targets: Sequence[str] | None,
+    *,
+    project_config: bool = False,
+) -> tuple[list[str], list[str]]:
     if targets:
         normalized: list[str] = []
         fatal: list[str] = []
@@ -304,6 +410,8 @@ def _resolve_targets(root: Path, targets: Sequence[str] | None) -> tuple[list[st
                 continue
             normalized.append(rel)
         return normalized, fatal
+    if project_config:
+        return ["."], []
     defaults = [name for name in _DEFAULT_TARGET_CANDIDATES if (root / name).is_dir()]
     if not defaults:
         return [], [f"no default target directories ({', '.join(_DEFAULT_TARGET_CANDIDATES)}) found under {root}"]
@@ -312,6 +420,8 @@ def _resolve_targets(root: Path, targets: Sequence[str] | None) -> tuple[list[st
 
 def _covers(path: str, target: str) -> bool:
     normalized = target.replace("\\", "/").strip("/")
+    if normalized in ("", "."):
+        return True
     return path == normalized or path.startswith(normalized + "/")
 
 
@@ -434,10 +544,16 @@ def collect(
     root: Path,
     ruff_bin: Path,
     targets: Sequence[str] | None = None,
+    *,
+    project_config: bool | Path | None = False,
 ) -> tuple[list[RuffFinding], list[str]]:
     """Run Ruff on the selected targets and return normalized findings and fatal errors."""
 
-    resolved_targets, fatal = _resolve_targets(root, targets)
+    config_path, config_error = resolve_project_config(root, project_config)
+    if config_error is not None:
+        return [], [config_error]
+
+    resolved_targets, fatal = _resolve_targets(root, targets, project_config=config_path is not None)
     if fatal:
         return [], fatal
 
@@ -445,8 +561,13 @@ def collect(
     file_cache: dict[str, tuple[list[str], list[tuple[int, int, int, str]]]] = {}
     all_raw: list[tuple[str, str, str, str, int, int]] = []
     for target in resolved_targets:
-        profile = _profile_for_target(target)
-        command = ruff_command(ruff_bin, target, profile)
+        if config_path is not None:
+            command = ruff_command(ruff_bin, target, config_path=config_path)
+            run_local_rules = False
+        else:
+            profile = _profile_for_target(target)
+            command = ruff_command(ruff_bin, target, profile)
+            run_local_rules = profile is PROD_PROFILE
         try:
             # Validated executable path, fixed Ruff argv list, shell=False (default), bounded timeout.
             result = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
@@ -470,7 +591,7 @@ def collect(
         if parse_fatal:
             return [], parse_fatal
         all_raw.extend(raw_rows)
-        if profile is PROD_PROFILE:
+        if run_local_rules:
             local_rows, local_fatal = _local_rows(root_resolved, target)
             if local_fatal:
                 return [], local_fatal
@@ -563,14 +684,20 @@ def load_entries(path: Path) -> list[RuffFinding]:
     return _load_baseline(path)[1]
 
 
-def write_baseline(path: Path, entries: Sequence[RuffFinding], *, ruff_version: str) -> None:
+def write_baseline(
+    path: Path,
+    entries: Sequence[RuffFinding],
+    *,
+    ruff_version: str,
+    local_rules: Iterable[str] | None = None,
+) -> None:
     """Replace the baseline atomically: a failed write leaves the old file intact."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema": SCHEMA,
         "ruff": ruff_version,
-        "local_rules": sorted(LOCAL_RULES),
+        "local_rules": sorted(LOCAL_RULES if local_rules is None else local_rules),
         "entries": [
             {
                 "path": item.path,
@@ -650,15 +777,24 @@ def _baseline_at(root: Path, ref: str, rel: str) -> tuple[list[RuffFinding], fro
     return _entries_from_rows(payload.get("entries"), where), _frozen_local_rules(payload, where)
 
 
-def _first_freeze(root: Path, baseline: Path, frozen: frozenset[str]) -> set[str]:
+def _first_freeze(
+    root: Path,
+    baseline: Path,
+    frozen: frozenset[str],
+    *,
+    local_rules: Iterable[str] | None = None,
+) -> set[str]:
     """Local rules that may still add rows: ``origin/main`` has not frozen them, or without one this baseline."""
 
+    active = set(LOCAL_RULES) if local_rules is None else set(local_rules)
+    if not active:
+        return set()
     path, base = baseline.resolve(), root.resolve()
     if (root / ".git").exists() and path.is_relative_to(base):
         landed = _baseline_at(root, "origin/main", path.relative_to(base).as_posix())
         if landed is not None:
             frozen = landed[1]
-    return LOCAL_RULES.keys() - frozen
+    return active - frozen
 
 
 def _counts(entries: Iterable[RuffFinding]) -> Counter[tuple[str, str, str, str, int]]:
@@ -671,7 +807,13 @@ def _is_subset(current: Sequence[RuffFinding], previous: Sequence[RuffFinding]) 
     return all(count <= previous_counts[key] for key, count in current_counts.items())
 
 
-def shrink_violations(root: Path, baseline: Path, entries: Sequence[RuffFinding]) -> list[str]:
+def shrink_violations(
+    root: Path,
+    baseline: Path,
+    entries: Sequence[RuffFinding],
+    *,
+    local_rules: Iterable[str] | None = None,
+) -> list[str]:
     """Reject growth against ``HEAD``, ``HEAD^``, and ``origin/main`` once landed on ``origin/main``."""
 
     if not (root / ".git").exists():
@@ -686,6 +828,7 @@ def shrink_violations(root: Path, baseline: Path, entries: Sequence[RuffFinding]
         return [f"{rel}: baseline at origin/main is unreadable: {exc}"]
     if origin_baseline is None:
         return []
+    active = set(LOCAL_RULES) if local_rules is None else set(local_rules)
     violations: list[str] = []
     for ref in _SHRINK_REFS:
         try:
@@ -695,7 +838,7 @@ def shrink_violations(root: Path, baseline: Path, entries: Sequence[RuffFinding]
         if previous is None:
             continue
         rows, frozen = previous
-        first_freeze = LOCAL_RULES.keys() - (frozen & origin_baseline[1])
+        first_freeze = active - (frozen & origin_baseline[1])
         if not _is_subset([entry for entry in entries if entry.code not in first_freeze], rows):
             violations.append(f"{rel}: baseline may only shrink; freeze/growth differs from {ref}")
     return violations
@@ -715,6 +858,7 @@ def evaluate(
     *,
     ruff_bin: Path | None = None,
     targets: Sequence[str] | None = None,
+    project_config: bool | Path | None = False,
 ) -> list[str]:
     """Return violation strings. An empty list is a pass."""
 
@@ -724,24 +868,28 @@ def evaluate(
     version, version_error = check_ruff_version(root, resolved_bin)
     if version_error is not None or version is None:
         return [version_error or "ruff version check failed"]
+    config_path, config_error = resolve_project_config(root, project_config)
+    if config_error is not None:
+        return [config_error]
+    active_local_rules: frozenset[str] = frozenset() if config_path is not None else frozenset(LOCAL_RULES)
     recorded, entries, frozen = _load_baseline(baseline)
     if recorded is not None and recorded != version:
         return [_version_mismatch_message(baseline, recorded, version)]
-    resolved_targets, target_fatal = _resolve_targets(root, targets)
+    resolved_targets, target_fatal = _resolve_targets(root, targets, project_config=config_path is not None)
     if target_fatal:
         return target_fatal
-    if not targets:
+    if not targets and config_path is None:
         missing_targets = _missing_default_targets(root, entries)
         if missing_targets:
             return [f"missing default target directory with baseline entries: {', '.join(missing_targets)}"]
-    current, fatal = collect(root, resolved_bin, targets=resolved_targets)
+    current, fatal = collect(root, resolved_bin, targets=resolved_targets, project_config=config_path)
     if fatal:
         return fatal
     baseline_scope = [entry for entry in entries if _in_scope(entry.path, resolved_targets)] if targets else entries
     violations = compare(current, baseline_scope)
-    if unnamed := sorted(LOCAL_RULES.keys() - frozen):
+    if unnamed := sorted(active_local_rules - frozen):
         violations.append(f"{baseline}: local_rules must name {', '.join(unnamed)}; run {_PRUNE_COMMAND}")
-    violations.extend(shrink_violations(root, baseline, entries))
+    violations.extend(shrink_violations(root, baseline, entries, local_rules=active_local_rules))
     return violations
 
 
@@ -751,6 +899,8 @@ def prune_baseline(
     *,
     ruff_bin: Path | None = None,
     allow_initial_write: bool = False,
+    targets: Sequence[str] | None = None,
+    project_config: bool | Path | None = False,
 ) -> tuple[int, list[str]]:
     """Write an initial baseline (with ``allow_initial_write``) or prune stale rows atomically."""
 
@@ -760,41 +910,59 @@ def prune_baseline(
     version, version_error = check_ruff_version(root, resolved_bin)
     if version_error is not None or version is None:
         return 0, [version_error or "ruff version check failed"]
+    config_path, config_error = resolve_project_config(root, project_config)
+    if config_error is not None:
+        return 0, [config_error]
+    if targets and config_path is None:
+        return 0, ["--write-baseline analyses the full target set; --targets would prune on a partial census"]
+    active_local_rules: frozenset[str] = frozenset() if config_path is not None else frozenset(LOCAL_RULES)
+    resolved_targets, target_fatal = _resolve_targets(root, targets, project_config=config_path is not None)
+    if target_fatal:
+        return 0, target_fatal
 
     if not baseline.exists():
         if not allow_initial_write:
             return 0, [f"{baseline}: baseline does not exist; pass --allow-initial-write to create it"]
-        current, fatal = collect(root, resolved_bin)
+        current, fatal = collect(root, resolved_bin, targets=resolved_targets, project_config=config_path)
         if fatal:
             return 0, fatal
-        refused = shrink_violations(root, baseline, current)
+        refused = shrink_violations(root, baseline, current, local_rules=active_local_rules)
         if refused:
             return 0, refused
-        write_baseline(baseline, current, ruff_version=version)
+        write_baseline(baseline, current, ruff_version=version, local_rules=active_local_rules)
         return len(current), []
 
     recorded, entries, frozen = _load_baseline(baseline)
     if recorded is not None and recorded != version:
         return 0, [_version_mismatch_message(baseline, recorded, version)]
-    missing_targets = _missing_default_targets(root, entries)
-    if missing_targets:
-        return 0, [f"missing default target directory with baseline entries: {', '.join(missing_targets)}"]
-    current, fatal = collect(root, resolved_bin)
+    if config_path is None:
+        missing_targets = _missing_default_targets(root, entries)
+        if missing_targets:
+            return 0, [f"missing default target directory with baseline entries: {', '.join(missing_targets)}"]
+    elif targets:
+        outside = sorted({entry.path for entry in entries if not _in_scope(entry.path, resolved_targets)})
+        if outside:
+            detail = (
+                f"{baseline}: --write-baseline with --targets cannot prune while baseline has out-of-scope entries "
+                f"(e.g. {outside[0]})"
+            )
+            return 0, [detail]
+    current, fatal = collect(root, resolved_bin, targets=resolved_targets, project_config=config_path)
     if fatal:
         return 0, fatal
-    first_freeze = _first_freeze(root, baseline, frozen)
+    first_freeze = _first_freeze(root, baseline, frozen, local_rules=active_local_rules)
     new_items = sorted(item for item in set(current) - set(entries) if item.code not in first_freeze)
     if new_items:
         return 0, [
             f"{item.path}: new {item.code} in {item.scope} occurrence {item.occurrence} ({item.line_fingerprint})"
             for item in new_items
         ]
-    refused = shrink_violations(root, baseline, current)
+    refused = shrink_violations(root, baseline, current, local_rules=active_local_rules)
     if refused:
         return 0, refused
     removed = len(set(entries) - set(current))
-    if set(entries) != set(current) or LOCAL_RULES.keys() - frozen:
-        write_baseline(baseline, current, ruff_version=version)
+    if set(entries) != set(current) or active_local_rules - frozen:
+        write_baseline(baseline, current, ruff_version=version, local_rules=active_local_rules)
     return removed, []
 
 
@@ -820,6 +988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "  .venv/bin/python -m lu_machinery.lint.ruff_ratchet\n"
             "  .venv/bin/python -m lu_machinery.lint.ruff_ratchet --ruff-bin /path/to/ruff\n"
             "  .venv/bin/python -m lu_machinery.lint.ruff_ratchet --write-baseline\n"
+            "  .venv/bin/python -m lu_machinery.lint.ruff_ratchet --project-config --baseline lint/ruff_baseline.json\n"
             "\n"
             "Exit codes:\n"
             "  0  census matches the baseline, or baseline written/pruned\n"
@@ -830,7 +999,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--root",
         type=Path,
         default=None,
-        help="Repository root to scan (default: cwd if it contains pyproject.toml and lu_machinery/ or tests/).",
+        help=(
+            "Repository root to scan (default: cwd with --project-config, or cwd if it contains "
+            "pyproject.toml and lu_machinery/ or tests/)."
+        ),
     )
     parser.add_argument(
         "--baseline",
@@ -848,7 +1020,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--targets",
         nargs="+",
         default=None,
-        help="Relative target directories or files to scan (default: existing of lu_machinery, tests).",
+        help=(
+            "Relative target directories or files to scan "
+            "(default: '.' with --project-config, else existing of lu_machinery, tests)."
+        ),
+    )
+    parser.add_argument(
+        "--project-config",
+        nargs="?",
+        const=_AUTO_PROJECT_CONFIG,
+        default=None,
+        metavar="PATH",
+        help=(
+            "Use the checked repository's own Ruff configuration instead of the built-in rules "
+            "(discovers .ruff.toml, ruff.toml, or [tool.ruff] in pyproject.toml under --root, "
+            "or uses PATH when given)."
+        ),
     )
     parser.add_argument(
         "--write-baseline",
@@ -861,12 +1048,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Allow --write-baseline to create a missing baseline from scratch (initial freeze or tests).",
     )
     args = parser.parse_args(argv)
-    if args.write_baseline and args.targets:
+    use_project_config = args.project_config is not None
+    if args.write_baseline and args.targets and not use_project_config:
         parser.error("--write-baseline analyses the full target set; --targets would prune on a partial census")
     if args.allow_initial_write and not args.write_baseline:
         parser.error("--allow-initial-write requires --write-baseline")
+    if args.project_config is None:
+        project_config: bool | Path = False
+    elif args.project_config is _AUTO_PROJECT_CONFIG:
+        project_config = True
+    else:
+        raw_config = str(args.project_config)
+        if not raw_config.strip():
+            print("ruff ratchet could not run: project Ruff config path must not be empty", file=sys.stderr)
+            return 1
+        project_config = Path(raw_config)
     try:
-        root = (args.root if args.root is not None else _default_root()).resolve()
+        root = (
+            args.root
+            if args.root is not None
+            else (Path.cwd().resolve() if use_project_config else _default_root())
+        ).resolve()
         baseline = args.baseline if args.baseline is not None else root / BASELINE_PATH
         if not baseline.is_absolute():
             baseline = root / baseline
@@ -877,6 +1079,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 baseline,
                 ruff_bin=args.ruff_bin,
                 allow_initial_write=args.allow_initial_write,
+                targets=args.targets,
+                project_config=project_config,
             )
             if refusals:
                 print("baseline not written:\n" + "\n".join(refusals), file=sys.stderr)
@@ -886,7 +1090,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"Wrote {count} ruff ratchet entries to {baseline}")
             return 0
-        violations = evaluate(root, baseline, ruff_bin=args.ruff_bin, targets=args.targets)
+        violations = evaluate(
+            root,
+            baseline,
+            ruff_bin=args.ruff_bin,
+            targets=args.targets,
+            project_config=project_config,
+        )
         total = 0 if violations else len(load_entries(baseline))
     except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
         print(f"ruff ratchet could not run: {exc}", file=sys.stderr)
