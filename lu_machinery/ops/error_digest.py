@@ -473,12 +473,34 @@ class Digest:
 def build_report(day: date, *, deadline: float | None = None) -> dict[str, Any]:
     start, end = _window(day)
     task_store_error = None
+    digest = Digest([])
+
+    def relevant_index(row: Any) -> bool:
+        if row.task_id:
+            digest.task_ids.add(row.task_id)
+        if row.agent:
+            digest.agent_names.add(row.agent)
+        finished = store.parse_utc_timestamp(row.finished_at or None)
+        return row.status not in store.TERMINAL or finished is None or start <= finished < end
+
+    def relevant(record: dict) -> bool:
+        # Even old identities redact today's journal. Preserve malformed lifecycles for the error count.
+        if task_id := _text(record, "task_id"):
+            digest.task_ids.add(task_id)
+        if agent := _text(record, "agent"):
+            digest.agent_names.add(agent)
+        status = _text(record, "status")
+        if status in store.ACTIVE:
+            return False
+        finished = store.parse_utc_timestamp(record.get("finished_at"))
+        return status not in store.TERMINAL or finished is None or start <= finished < end
+
     try:
-        records = store.list_tasks(strict=True)
+        records = store.list_tasks(strict=True, match_record=relevant, match_index=relevant_index)
     except (OSError, ValueError) as exc:
+        digest = Digest([])  # discard partial identities too
         records = []
         task_store_error = type(exc).__name__
-    digest = Digest(records)
     if task_store_error:
         digest.add("digest", (), "error", f"digest/task-store-unreadable/{task_store_error}", literal=True)
     if deadline is None:

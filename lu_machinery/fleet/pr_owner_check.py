@@ -205,10 +205,10 @@ def main(argv: list[str] | None = None) -> int:
         unknown = [k for k in keys if k not in repos]
         if unknown:
             raise FleetRepoError(f"unknown fleet repo key(s): {', '.join(unknown)}")
-        from lu_machinery.dispatcher import store
+        from lu_machinery.orchestration.pr_ownership import _owner_records
 
-        records = store.list_tasks(strict=True)
         open_prs = fetch_fleet_open_prs({key: repos[key] for key in keys})
+        records = _owner_records(open_prs, repos, {})
         unowned = evaluate(open_prs, records, repos)
     except (FleetRepoError, RuntimeError, ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
         print(f"UNKNOWN: {type(exc).__name__}: {exc}", file=sys.stderr)
