@@ -532,7 +532,7 @@ function renderPage(data) {
   const site = publicSite(page);
   const address = safeHttpUrl(site?.url)
     || (content.site && typeof page.url === "string" && /^\/(?!\/)/.test(page.url) ? content.site + page.url : null);
-  const link = isPublic(page) && address ? ` · <a href="${escapeHtml(address)}">Open the public page</a>` : "";
+  const link = isPublic(page) && address ? ` · <a data-detail-key="public" href="${escapeHtml(address)}">Open the public page</a>` : "";
   const summary = steps.length
     ? `${count(steps.length, "step is", "steps are")} planned. ${done} ${done === 1 ? "is" : "are"} done, with proof.`
       + (accepted ? ` ${accepted} ${accepted === 1 ? "was" : "were"} accepted without being done.` : "")

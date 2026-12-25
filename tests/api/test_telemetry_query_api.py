@@ -2597,7 +2597,7 @@ def test_approved_palette_lives_once_in_machinery_css_not_in_single_pages():
         r"--(?:bg|card|fg|muted|line|ok|ok-fill|warn|warn-fill|bad|unknown|unknown-fill|link|soft|focus|attn-fill|unk|unk-fill)\s*:"
     )
     html_pages = sorted(dashboards.glob("*.html"))
-    assert len(html_pages) == 14
+    assert len(html_pages) == 15
     for page in html_pages:
         body = page.read_text(encoding="utf-8")
         assert '<link rel="stylesheet" href="/machinery.css">' in body, page.name

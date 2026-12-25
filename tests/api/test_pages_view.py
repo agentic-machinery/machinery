@@ -37,7 +37,7 @@ def _run(tmp_path: Path, script: str) -> None:
         f"(async () => {{{script}}})().catch(error => {{ console.error(error); process.exit(1); }});\n",
         encoding="utf-8",
     )
-    result = subprocess.run(["node", str(program)], capture_output=True, text=True, timeout=30)
+    result = subprocess.run(["node", str(program)], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
 
 
