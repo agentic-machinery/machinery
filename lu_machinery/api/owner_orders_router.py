@@ -321,10 +321,13 @@ def _parse_cli_payload(
         if (
             not isinstance(item_id, str)
             or not _ITEM_ID_RE.fullmatch(item_id)
+            or not isinstance(kind, str)
             or kind not in _ALLOWED_KINDS
+            or not isinstance(category, str)
             or category not in _ALLOWED_CATEGORIES
             or lane is None
             or owner is None
+            or not isinstance(status, str)
             or status not in _ALLOWED_STATUSES
             or created_utc is None
             or age_days is None
@@ -335,7 +338,7 @@ def _parse_cli_payload(
         if issues is None:
             return None
         raw_flags = raw.get("red_flags")
-        if not isinstance(raw_flags, list) or any(f not in _ALLOWED_RED_FLAGS for f in raw_flags):
+        if not isinstance(raw_flags, list) or any(not isinstance(f, str) or f not in _ALLOWED_RED_FLAGS for f in raw_flags):
             return None
         raw_joined = raw.get("joined_ids")
         if not isinstance(raw_joined, list) or any(
@@ -597,8 +600,8 @@ async def get_owner_orders(request: Request, view: str | None = None) -> JSONRes
     cached = cache_get_with_age(cache_key, OWNER_ORDERS_HTTP_TTL_S)
     if cached is not None:
         cached_payload, age = cached
-        assert isinstance(cached_payload, dict)
-        return await respond(cached_payload, age)
+        if isinstance(cached_payload, dict):
+            return await respond(cached_payload, age)
 
     def _compute() -> dict[str, Any]:
         result = owner_orders_reading(ctx)

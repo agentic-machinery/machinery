@@ -461,8 +461,10 @@ def add(conn: psycopg.Connection[DictRow], **values: Any) -> str:
         )
         record_event(conn, ident, "link", "", f"issue:{issue_ref}")
     if standing_check is not None:
-        assert period_hours is not None
-        payload = json.dumps({"check": standing_check, "period_hours": period_hours}, sort_keys=True)
+        resolved_period = (
+            OWNER_ORDERS_DEFAULT_STANDING_PERIOD_HOURS if period_hours is None else period_hours
+        )
+        payload = json.dumps({"check": standing_check, "period_hours": resolved_period}, sort_keys=True)
         record_event(conn, ident, STANDING_CHECK_EVENT, "Standing step check registered", payload)
     elif standing_rule:
         record_event(conn, ident, STANDING_RULE_EVENT, "Marked as standing rule at creation", "true")
@@ -1652,7 +1654,7 @@ def _require_order_close_proof(conn: psycopg.Connection[DictRow], ident: str) ->
     if row is None:
         return
     kind = row.get("kind")
-    if kind not in {"operator_order", "standing_order", "decision"}:
+    if not isinstance(kind, str) or kind not in {"operator_order", "standing_order", "decision"}:
         return
     if kind == "decision" and not decision_requires_action(row.get("statement") or "", row.get("done_when") or ""):
         return
@@ -2002,7 +2004,8 @@ def owner_orders_list(
         now = as_of.astimezone(UTC)
     else:
         as_of_row = conn.execute("SELECT now() AS as_of").fetchone()
-        assert as_of_row is not None
+        if as_of_row is None:
+            raise ValueError("clock query returned no row")
         now = as_of_row["as_of"]
 
     items_rows = conn.execute(
