@@ -1000,6 +1000,8 @@ def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
         _spec("runtime:agents", "/api/runtime/agents", wave=0),
         _spec("owner-waits:default", "/api/state/owner-waits/v1", scope="local_only", wave=0),
         _spec("owner-waits:monitor", "/api/state/owner-waits/v1", query="view=monitor", scope="local_only", wave=0),
+        _spec("owner-orders:default", "/api/state/owner-orders/v1", scope="local_only", wave=0),
+        _spec("owner-orders:monitor", "/api/state/owner-orders/v1", query="view=monitor", scope="local_only", wave=0),
         _spec("cto:retros", "/api/cto/retros", scope="local_only", wave=0),
         _spec(
             "journal:monitor:24h:100", "/api/journal", query="since=24h&limit=100&view=monitor", scope="local_only",
@@ -1373,6 +1375,18 @@ def resolve_request_snapshot(
             return SNAPSHOT_SPECS_BY_KEY["owner-waits:default"], {}
         if view == "monitor":
             return SNAPSHOT_SPECS_BY_KEY["owner-waits:monitor"], {}
+        return None
+
+    if path == "/api/state/owner-orders/v1":
+        if set(params) - {"view"}:
+            return None
+        ok, view = _single_param(params, "view")
+        if not ok:
+            return None
+        if view is None:
+            return SNAPSHOT_SPECS_BY_KEY["owner-orders:default"], {}
+        if view == "monitor":
+            return SNAPSHOT_SPECS_BY_KEY["owner-orders:monitor"], {}
         return None
 
     if path == "/api/journal":

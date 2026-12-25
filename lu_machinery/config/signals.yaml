@@ -540,6 +540,8 @@ signals:
       - {kind: route, ref: /api/git/pull-requests}
       - {kind: route, ref: /api/issues/upkeep}
       - {kind: route, ref: /api/state/owner-waits/v1}
+      - {kind: route, ref: /api/state/owner-orders/v1}
+      - {kind: ui_predicate, ref: "index.html:renderBriefOwnerOrders"}
       - {kind: route, ref: /api/state/pages/v1}
       - {kind: route, ref: "/api/state/page/v1/{kind}/{slug}"}
       - {kind: route, ref: /api/worktrees}

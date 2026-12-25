@@ -2354,10 +2354,7 @@ def collect_page_life_snapshot(
                                 "proved": False,
                                 "has_record": True,
                                 "reason": "fingerprint_unverifiable",
-                                "explanation": (
-                                    "Cannot confirm whether the recorded teacher-read fingerprint matches "
-                                    "the current page text because commit history is unavailable."
-                                ),
+                                "explanation": "Cannot confirm whether the recorded teacher-read fingerprint matches the current page text because commit history is unavailable.",
                             }
                         elif _page_changed_after_proof(page_commit, proof_commit):
                             ev = {
