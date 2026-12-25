@@ -718,7 +718,7 @@ def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostic
         and c["row"] == "totals-plan"
         and c["fact"] == "plan_reviewed"
     )
-    assert prod_zero["reason_code"] == "zero_to_empty"
+    assert prod_zero["reason_code"] == "zero_to_empty", bad_prod_text
 
 
 # Fake browsers for the startup phases. Each ignores Chrome's flags; the adapter
