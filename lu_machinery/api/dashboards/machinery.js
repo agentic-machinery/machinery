@@ -1376,7 +1376,7 @@
 
   const DEFAULT_OPTIONAL = new Set(["/api/git/pull-requests", "/api/state/routing-budget", "/api/runtime/logins"]);
 
-  const ROW_KEY_ATTRS = ["data-delivery-key", "data-delivery-id", "data-thread-id", "data-disk-key", "data-fold-key", "data-subfold-key", "data-detail-key", "data-details-key"];
+  const ROW_KEY_ATTRS = ["data-entry-id", "data-decision-key", "data-delivery-key", "data-delivery-id", "data-thread-id", "data-disk-key", "data-fold-key", "data-subfold-key", "data-detail-key", "data-details-key"];
   const FOCUS_KEY_ATTRS = ["data-retry-panel", "data-delivery-key", "data-delivery-id", "data-open-message", "data-thread-id", "data-select-task", "data-filter-host", "data-filter-failure-stage", "data-filter-failure-code", "data-outcome", "href", "name", "aria-label"];
 
   function nearestRowKey(el, container) {
@@ -1442,12 +1442,10 @@
     if (!desc) return null;
     if (desc.by === "id" || !container || typeof container.querySelectorAll !== "function") return {...desc, nth: 0};
     const nodes = Array.from(container.querySelectorAll(desc.tag));
-    let nth = 0;
-    for (const node of nodes) {
-      if (node === el) return {...desc, nth};
-      if (sameFocusDescriptor(focusDescriptor(node, container), desc)) nth += 1;
-    }
-    return {...desc, nth: 0};
+    const matches = nodes.filter(node => sameFocusDescriptor(focusDescriptor(node, container), desc));
+    // A duplicate link can change position or disappear while its destination stays.
+    if (desc.tag === "a" && matches.length !== 1) return null;
+    return {...desc, nth: matches.indexOf(el)};
   }
 
   function restoreFocus(container, key) {
@@ -1458,13 +1456,8 @@
       if (found && (typeof container.contains !== "function" || container.contains(found))) target = found;
     } else if (typeof container.querySelectorAll === "function") {
       const nodes = Array.from(container.querySelectorAll(key.tag));
-      let seen = 0;
-      for (const node of nodes) {
-        if (sameFocusDescriptor(focusDescriptor(node, container), key)) {
-          if (seen === (key.nth || 0)) { target = node; break; }
-          seen += 1;
-        }
-      }
+      const matches = nodes.filter(node => sameFocusDescriptor(focusDescriptor(node, container), key));
+      if (key.tag !== "a" || matches.length === 1) target = matches[key.nth];
     }
     if (target && typeof target.focus === "function") {
       try { target.focus({preventScroll: true}); } catch { target.focus(); }

@@ -1012,24 +1012,7 @@ assert.equal(selectedMonitorProject(msData.monitor, "project-lu")?.key, "lu");
     _run_projects_node(node_code)
 
 
-def test_projects_sources_note_guides_to_monitor_sources_and_refresh_preserves_focus_and_details() -> None:
-    """Defect class: Projects' unselected-sources note fails to lead to Monitor sources, or a refresh
-    (no-op or updating another card, under any fetch arrival order) replaces unchanged cards or header
-    chips and drops keyboard focus or open details. An unsettled harness must fail even if Node exits 0."""
-    from lu_machinery.common.repo_root import machinery_path
-
-    dashboards = machinery_path("api/dashboards")
-    page = (dashboards / "projects.html").read_text(encoding="utf-8")
-    script = page.split('<script src="/machinery.js"></script>', 1)[1].split("<script>", 1)[1].split("</script>", 1)[0]
-    machinery_js = str(dashboards / "machinery.js")
-
-    harness = r"""
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const [machineryPath] = process.argv.slice(1);
-const pageScript = fs.readFileSync(0, "utf8");
-const Machinery = require(machineryPath);
-
+_MONITOR_DOM = r"""
 const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"]);
 const ATTR_RE = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
 
@@ -1105,6 +1088,7 @@ function makeDom() {
         set: (_, prop, val) => { this.attrs.set("data-" + String(prop).replace(/[A-Z]/g, c => "-" + c.toLowerCase()), String(val)); return true; },
       });
     }
+    get parentElement() { return this.parentNode; }
     get id() { return this.attrs.get("id") || ""; }
     set id(v) { if (v) this.attrs.set("id", String(v)); else this.attrs.delete("id"); }
     get className() { return this.attrs.get("class") || ""; }
@@ -1203,6 +1187,84 @@ function makeDom() {
   return doc;
 }
 
+"""
+
+
+@pytest.mark.parametrize("page", ["journal", "routing"])
+def test_refresh_does_not_move_focus_to_another_row_with_the_same_link(page):
+    from lu_machinery.common.repo_root import machinery_path
+
+    dashboards = machinery_path("api/dashboards")
+    script = (dashboards / f"{page}.html").read_text().split("<script>", 1)[1]
+    script = script.split("function renderJournal" if page == "journal" else "function fillPoolFilter", 1)[0]
+    harness = _MONITOR_DOM + r"""
+const assert = require("node:assert/strict");
+const [machineryPath, page] = process.argv.slice(1);
+const Machinery = require(machineryPath);
+const doc = global.document = makeDom();
+const box = doc.getElementById("projects-live");
+const render = new Function("Machinery", require("node:fs").readFileSync(0, "utf8")
+  + (page === "journal" ? "\nreturn renderEntry;" : "\nreturn decisionRow;"))(Machinery);
+function row(id) {
+  const started = "2030-01-15T12:00:00Z";
+  if (page === "journal") return render({id, occurred_at: started, type: "note",
+    links: [{url: "https://github.com/ex/kd/issues/5", label: "Ticket"}]}, new Map(), false);
+  return "<tr>" + render({task_id: "job-" + id, started_at: started, ticket: "ex/kd#5"}).join("") + "</tr>";
+}
+const refresh = ids => Machinery.replaceHtmlPreservingFocus(box, ids.map(row).join(""));
+refresh([2, 1]);
+box.querySelectorAll("a")[1].focus();
+refresh([3, 2, 1]);
+assert.ok(doc.activeElement === box.querySelectorAll("a")[2], "focus moved on prepend");
+refresh([4, 3, 2]);
+assert.ok(doc.activeElement === doc.body, "a different row took focus on removal");
+"""
+    result = subprocess.run(
+        ["node", "-e", harness, str(dashboards / "machinery.js"), page],
+        input=script, text=True, capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_ambiguous_links_cannot_steal_focus_when_a_row_appears_or_disappears():
+    from lu_machinery.common.repo_root import machinery_path
+
+    harness = _MONITOR_DOM + r"""
+const assert = require("node:assert/strict");
+const Machinery = require(process.argv[1]);
+const doc = global.document = makeDom(), box = doc.getElementById("projects-live");
+const link = '<a href="/projects">Details</a>';
+const refresh = count => Machinery.replaceHtmlPreservingFocus(box, link.repeat(count));
+refresh(1);
+box.querySelector("a").focus();
+refresh(2);
+assert.ok(doc.activeElement === doc.body, "an ambiguous new link took focus");
+box.querySelector("a").focus();
+refresh(1);
+assert.ok(doc.activeElement === doc.body, "the only remaining link took focus");
+"""
+    subprocess.run(["node", "-e", harness, str(machinery_path("api/dashboards/machinery.js"))], check=True, timeout=15)
+
+
+def test_projects_sources_note_guides_to_monitor_sources_and_refresh_preserves_focus_and_details() -> None:
+    """Defect class: Projects' unselected-sources note fails to lead to Monitor sources, or a refresh
+    (no-op, age-only or updating another card, under any fetch arrival order) replaces unchanged cards or header
+    chips and drops keyboard focus or open details. An unsettled harness must fail even if Node exits 0."""
+    from lu_machinery.common.repo_root import machinery_path
+
+    dashboards = machinery_path("api/dashboards")
+    page = (dashboards / "projects.html").read_text(encoding="utf-8")
+    script = page.split('<script src="/machinery.js"></script>', 1)[1].split("<script>", 1)[1].split("</script>", 1)[0]
+    machinery_js = str(dashboards / "machinery.js")
+
+    harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const [machineryPath] = process.argv.slice(1);
+const pageScript = fs.readFileSync(0, "utf8");
+const Machinery = require(machineryPath);
+
+""" + _MONITOR_DOM + r"""
 function msPayload(rev) {
   return {
     status: "ok", age_seconds: 30 + rev * 10, stale: false, observed_at: "2030-01-15T12:00:00Z",
@@ -1330,6 +1392,32 @@ async function runOrder(order) {
   assert.equal(doc.querySelector("#project-kd details.goal-details")?.open, true);
   assert.equal(doc.querySelector("#project-lu details.goal-details")?.open, true);
   assert.match(doc.querySelector("#project-lu .goal-count-text")?.textContent || "", /5 of 6 issues closed/);
+
+  // The stale badge, last-known counts and progress label age together without rebuilding the goal.
+  async function staleRefresh(minutes, closed = 2) {
+    const data = msPayload(1);
+    Object.assign(data.repositories[0], {stale: true, age_seconds: minutes * 60});
+    data.repositories[0].milestones[0].closed_issues = closed;
+    const pending = api.runner.refreshAll();
+    await resolveFetch("/api/milestones", data);
+    await pending;
+  }
+  await staleRefresh(10);
+  const staleDetails = kdCard.querySelector("details.goal-details");
+  staleDetails.open = true;
+  const summary = staleDetails.querySelector("summary");
+  summary.focus();
+  const badge = kdCard.querySelector(".ms-badge.warn");
+  assert.match(badge.textContent, /10 min old/);
+  const writes = kdCard._writes;
+  await staleRefresh(11);
+  assert.equal(kdCard._writes, writes, "age-only refresh replaced the stale card contents");
+  assert.ok(doc.activeElement === summary && staleDetails.open);
+  assert.match(badge.textContent, /11 min old/);
+  assert.match(kdCard.querySelector(".goal-count-text").textContent, /11 min old/);
+  assert.match(kdCard.querySelector("progress").getAttribute("aria-label"), /11 min old/);
+  await staleRefresh(12, 3);
+  assert.match(kdCard.querySelector(".goal-count-text").textContent, /3 of 4 issues closed/);
 
   // 4. Selecting #project-kd shows the Monitor sources button which opens #project-sources and focuses its summary without dropping #project-kd.
   win.location.hash = "#project-kd";

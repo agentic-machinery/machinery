@@ -674,6 +674,8 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
     [
         # The plan's deadline (a limit reset that expires before the weekly reset) is the deadline.
         ({"deadline": 67.0}, 24.0, 67.0, "leaves_unused"),
+        # A bound deadline still governs when it coincides with the 84-hour routing target.
+        ({"deadline": 54.0}, 24.0, 54.0, "leaves_unused"),
         ({"deadline": 67.0, "cto_reserve_pct": 1.0}, 24.0, 67.0, "leaves_unused"),
         ({"deadline": 67.0}, 80.0, 67.0, "runs_dry"),
         # No usable deadline: the weekly reset stays the deadline.
@@ -683,7 +685,7 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
         ({"deadline": 67.0, "after": 5.0}, 24.0, 138.0, "runs_dry"),
         ({"deadline": 67.0, "window_resets_at": 100.0}, 24.0, 138.0, "runs_dry"),
     ],
-    ids=["deadline", "deadline-and-reserve", "dry-before-deadline", "no-plan", "reserve-only", "expired", "not-started", "other-window"],
+    ids=["deadline", "matches-model-target", "deadline-and-reserve", "dry-before-deadline", "no-plan", "reserve-only", "expired", "not-started", "other-window"],
 )
 def test_pace_view_and_routing_budget_use_the_same_configured_deadline(
     tmp_path, monkeypatch, plan, used_pct, deadline_h, expected_status, even_use,
@@ -1475,6 +1477,38 @@ def _stored(slot: str, at: datetime, used: float, anchor: datetime) -> dict[str,
             **quota_history._fields("known", None, at.isoformat(), used, anchor.isoformat())}
 
 
+def test_an_unknown_weekly_marker_never_falls_back_to_the_shorter_model_schedule():
+    reset = _iso(_NOW + timedelta(hours=88))
+    row = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(_NOW),
+        "windows": {"weekly": {"used_pct": 40, "resets_at": reset, "window_minutes": 10080}},
+    }, _NOW, provider="claude")
+    row["pace"] = {"status": "unknown"}
+    verdict = _judged(40, 88, 1, 1.5, target_at=_iso(_NOW + timedelta(hours=4)), target_source="model",
+                      target_used_pct=95.2)
+    pace = state_router.compute_account_pace("Claude a", "claude:a", "claude", row, verdict,
+                                              login_row=None, logins_state="unknown", now=_NOW)
+    assert pace["used_pct"] == 40
+    assert pace["target_used_pct"] is None
+
+
+@pytest.mark.parametrize("baseline", [0.0, 8.0])
+def test_even_pace_after_early_reset_tracks_the_remaining_week_not_the_routing_target(baseline):
+    readings = subscriptions.PaceReadings()
+    start = _NOW - timedelta(hours=40)
+    anchor = _NOW + timedelta(hours=88)
+    for at, used in ((start - timedelta(minutes=10), 92.0), (start, baseline), (_NOW - timedelta(hours=1), 39.0)):
+        _reset_by_hand(at, used, anchor, readings)
+    verdict, row = _reset_by_hand(_NOW, 40.0, anchor, readings)
+
+    assert verdict["window_start_source"] == "early_reset"
+    assert verdict["target_used_pct"] == round(baseline + (100 - baseline) * 40 / 84, 1)
+    assert row["deadline_at"] == _iso(anchor)
+    assert (row["status"], row["used_pct"]) == ("runs_dry", 40.0)
+    assert row["affordable_pp_per_h"] == pytest.approx(60 / 88)
+    assert row["target_used_pct"] == round(baseline + (100 - baseline) * 40 / 128, 1)
+
+
 def test_a_restarted_monitor_shows_the_same_row_after_an_early_reset(tmp_path, monkeypatch):
     """Defect class: a restart forgets an early reset, and the account is judged by the calendar window again.
 
@@ -1504,7 +1538,9 @@ def test_a_restarted_monitor_shows_the_same_row_after_an_early_reset(tmp_path, m
         _reset_by_hand(at, used, anchor, running)
     verdict, row = _reset_by_hand(now, 5.0, anchor, running)
     assert verdict["window_start_source"] == "early_reset"
-    assert (row["burn_pp_per_h"], row["target_used_pct"]) == (pytest.approx(2.5), pytest.approx(100 * 2 / 84, abs=0.1))
+    assert row["burn_pp_per_h"] == pytest.approx(2.5)
+    assert verdict["target_used_pct"] == pytest.approx(100 * 2 / 84, abs=0.1)
+    assert row["target_used_pct"] == round(100 * (now - reset) / (anchor - reset), 1)
     assert restarted() == (verdict, row)
     assert _PROCESS_READINGS._history is subscriptions._quota_history  # the process's own readings use it
 
