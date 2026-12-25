@@ -560,12 +560,9 @@ def test_ordinary_work_waits_until_the_even_line_of_its_account_catches_up(tmp_p
     ({"used": 93.0, "elapsed_h": 140.0}, 144.0),  # the last day begins before the line catches up
     ({"used": 30.0, "elapsed_h": 42.0, "spend_down": True}, None),  # spends bought credits
     # An operator's plan to finish by a deadline: 42 of 84 hours are over, so 40% is behind it.
-    ({"used": 40.0, "elapsed_h": 42.0, "target_source": "plan", "deadline_h": 84.0}, None),
-    ({"used": 60.0, "elapsed_h": 42.0, "target_source": "plan", "deadline_h": 84.0}, 59 * 0.84),
-    # A plan that sets no deadline, only a reserve, leaves the pool its own target, which is not the line's end.
-    ({"used": 40.0, "elapsed_h": 42.0, "target_reason": "plan", "target_source": "model", "deadline_h": 84.0}, 39 * 1.68),
-], ids=["behind", "last day", "last day, used up", "last day comes first", "credits", "behind its plan", "ahead of its plan",
-        "plan without a deadline"])
+    ({"used": 40.0, "elapsed_h": 42.0, "deadline_h": 84.0}, None),
+    ({"used": 60.0, "elapsed_h": 42.0, "deadline_h": 84.0}, 59 * 0.84),
+], ids=["behind", "last day", "last day, used up", "last day comes first", "credits", "behind its plan", "ahead of its plan"])
 def test_the_even_line_keeps_the_standing_orders(row, expected):
     """Defect class: the wait lasts into the last day, holds a pool that spends credits, or defeats a drain plan's deadline.
 
@@ -575,7 +572,7 @@ def test_the_even_line_keeps_the_standing_orders(row, expected):
     start = now - timedelta(hours=row["elapsed_h"])
     fields = dict(row)
     if (deadline_h := fields.pop("deadline_h", None)) is not None:
-        fields["target_at"] = (start + timedelta(hours=deadline_h)).isoformat()
+        fields["drain_deadline_at"] = (start + timedelta(hours=deadline_h)).isoformat()
     starts_at = pool_pace.line(_line_budget(now, **fields)["pools"]["codex:b"], now)["starts_at"]
     assert (None if starts_at is None else (datetime.fromisoformat(starts_at) - start).total_seconds() / 3600) == (
         None if expected is None else pytest.approx(expected, abs=0.001))

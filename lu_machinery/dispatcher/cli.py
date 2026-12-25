@@ -711,12 +711,13 @@ def _dispatched_here(task_id: str, nonce: str | None, parent: str) -> bool:
     return record is not None and bool(parent) and record.get("parent_task_id") == parent
 
 
-def _parent_linkage(task_id: str) -> dict:
+def _parent_linkage(task_id: str, queued_by: str | None = None) -> dict:
     """The parent fields of a task dispatched from inside another task's run.
 
     A child of an orchestrator turn also names the turn's run nonce and stream, so the CTO can find
-    it after a crash; a turn that is not running (settled or settling) dispatches nothing. A child of
-    any other running task names that task's run nonce.
+    it after a crash; a turn that is not running (settled or settling) dispatches nothing new. A start that
+    it queued while it was live (``queued_by``: that run of it) still starts. A child of any other running
+    task names that task's run nonce.
     """
     from lu_machinery.dispatcher import ownership, store
     from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
@@ -740,7 +741,7 @@ def _parent_linkage(task_id: str) -> dict:
     status = record.get("status")
     running = isinstance(status, str) and status in store.ACTIVE and not record.get("settling_at")
     if stream is not None:
-        if not running:
+        if not running and (queued_by is None or queued_by != record.get("run_nonce")):
             raise ValueError("orchestrator_parent_not_running: an orchestrator turn that has settled, or is "
                              "settling, dispatches nothing")
         fields.update(parent_run_nonce=record.get("run_nonce"), parent_stream=stream)
@@ -1281,7 +1282,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if previous is not None and not _dispatch_admission.is_unspawned_terminal_record(previous):
         raise ValueError("task id already exists; choose a new task id")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
-        linkage = _parent_linkage(task_id)
+        queued_by = None if submission is None else submission.turn
+        linkage = _parent_linkage(task_id, queued_by)
         author_span = linkage.pop("review_author_span", None)
         if args.mode == "read-only" and args.pr is not None and author_span is not None:
             refusal_context["review_author_span"] = author_span
@@ -1296,7 +1298,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             raise ValueError("orchestrator_turn_writer_refused: a task an orchestrator turn dispatches cannot borrow "
                              "a tree (--cwd)")
         if (
-            linkage.get("parent_stream") is not None
+            linkage.get("parent_stream") is not None and queued_by is None  # else it was asked when the turn queued it
             and isinstance(parent_task_id := linkage.get("parent_task_id"), str)
             and isinstance(parent_run_nonce := linkage.get("parent_run_nonce"), str)
         ):
@@ -1309,6 +1311,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 notify=not args.dry_run,
             ):
                 raise ValueError(refusal)
+        if submission is not None:
+            submission.ordered_by(linkage)
     from lu_machinery.orchestration import release_pause as _release_pause
 
     review_flags = any((

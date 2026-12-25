@@ -777,6 +777,7 @@ def test_an_early_reset_ends_the_drain_deadline() -> None:
 
     after = _claude_a(start, 0.0, anchor, plan, readings)
     assert (after["target_reason"], after["target_source"], after["spend_allowed"]) == ("reset", "model", True)
+    assert (before["drain_deadline_at"], after["drain_deadline_at"]) == ("2026-12-24T17:15:00Z", None)
     assert after["required_burn_pct_per_hour"] == pytest.approx(100 / 84)
     # It stays ended while the new allowance is used, and past the old deadline.
     for hours, used in ((2, 12.0), (12, 20.0)):
@@ -812,10 +813,10 @@ def _served_pools(monkeypatch, tmp_path, now: datetime, accounts: dict[str, dict
 
 
 @pytest.mark.parametrize(("deadline_h", "plan", "line_pct"), [
-    (84, {}, 50.0), (60, {}, 70.0), (None, {"cto_reserve_pct": 15}, 25.0), (None, None, 25.0),
-], ids=["deadline at the pool's own target", "other deadline", "only a reserve", "no plan"])
+    (84, {}, 50.0), (60, {}, 70.0), (30, {}, 100.0), (None, {"cto_reserve_pct": 15}, 25.0), (None, None, 25.0),
+], ids=["deadline at the pool's own target", "other deadline", "deadline has passed", "only a reserve", "no plan"])
 def test_only_a_drain_deadline_ends_the_even_line_before_the_reset(monkeypatch, tmp_path, deadline_h, plan, line_pct) -> None:
-    """Defect class: a deadline that equals the pool's own target reads as none, or a reserve reads as a deadline.
+    """Defect class: a deadline that equals the pool's own target or has passed reads as none, or a reserve reads as one.
 
     Then ordinary work waits against the operator's order to drain, or runs ahead without one.
     """
@@ -823,18 +824,20 @@ def test_only_a_drain_deadline_ends_the_even_line_before_the_reset(monkeypatch, 
     if deadline_h is not None:
         plan = {"deadline": (now + timedelta(hours=deadline_h - 42)).isoformat()}
     pools = _served_pools(monkeypatch, tmp_path, now, {"a": _deficit_row(now, 40.0, reset_hours=126)}, plan)
-    assert pools["claude:a"]["target_reason"] == ("reset" if plan is None else "plan")
     even = pool_pace.line(pools["claude:a"], now)
     assert (even["line_pct"], even["starts_at"] is None) == (line_pct, deadline_h is not None)
 
 
-def test_new_work_moves_to_an_account_that_was_just_reset(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("reset_known", [True, False])  # some meters name the next reset only after the first use
+def test_new_work_moves_to_an_account_that_was_just_reset(monkeypatch, tmp_path, reset_known) -> None:
     """Defect class: a just reset account has no measured burn, so new work waits on its twin, which is ahead of its line."""
     now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
 
     def choose(used_a: float, reading_b: str = "fresh") -> dict[str, object]:
         twin = _deficit_row(now, 0.0, reset_hours=168)
         twin.update(pace=subscriptions._unknown("too_early_in_window"), reading={**twin["reading"], "status": reading_b})
+        if not reset_known:
+            twin["weekly"]["resets_at"] = None
         pools = _served_pools(monkeypatch, tmp_path, now, {"a": _deficit_row(now, used_a, reset_hours=126), "b": twin})
         assert pools["claude:b"]["pace_deficit_pct_per_hour"] is None
         return pool_pace.choose("claude", "a", {"generated_at": now.isoformat(), "pools": pools}, lambda _label: None, now=now)

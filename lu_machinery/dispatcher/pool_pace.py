@@ -153,7 +153,8 @@ def in_final_day(reset: datetime | None, room: float | None, now: datetime) -> b
 def line(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     """The pool's use beside its even line: all of it spread evenly from the last real reset to the next one.
 
-    A bound drain plan's deadline ends the line instead of the reset. ``starts_at`` is when an account that is
+    A bound drain plan's deadline ends the line instead of the reset, and after it the line stays at its end.
+    An unused week without a reset time has not begun: nothing in it is ahead. ``starts_at`` is when an account that is
     more than ``LINE_TOLERANCE_PCT`` ahead takes ordinary new work again if nothing more is spent; it is None
     for an account that takes it now. Without a current reading ``unknown`` says why, and nobody waits for it.
     A pool that spends down credits has no line, and in its last day (:func:`in_final_day`) nothing holds a pool.
@@ -162,12 +163,16 @@ def line(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
         return {"starts_at": None}
     used, start = _number(row.get("used_pct")), _moment(row.get("window_started_at"))
     reset = _moment(row.get("weekly_resets_at"))
-    end = _moment(row.get("target_at")) if row.get("target_source") == "plan" else reset
+    deadline = _moment(row.get("drain_deadline_at"))
     if row.get("status") == "unknown" or used is None:
         return {"unknown": str(row.get("pace_reason") or "no_reading"), "starts_at": None}
-    if start is None or reset is None or end is None or not start <= now < end:
+    if used == 0 and reset is None:
+        return {"used_pct": used, "line_pct": 0.0, "starts_at": None}
+    if start is None or reset is None or not start <= now < reset:
         return {"unknown": "no_window", "starts_at": None}
-    result: dict[str, Any] = {"used_pct": used, "line_pct": round(100.0 * ((now - start) / (end - start)), 1), "starts_at": None}
+    end = deadline if deadline is not None and deadline > start else reset
+    line_pct = round(100.0 * min(1.0, (now - start) / (end - start)), 1)
+    result: dict[str, Any] = {"used_pct": used, "line_pct": line_pct, "starts_at": None}
     opens = start + (end - start) * ((used - LINE_TOLERANCE_PCT) / 100.0)
     if 100.0 - used > TARGET_LEFT_PCT:
         opens = min(opens, reset - timedelta(hours=FINAL_DAY_HOURS))

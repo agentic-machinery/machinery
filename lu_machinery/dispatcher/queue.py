@@ -198,10 +198,13 @@ def _ahead(ticket: Ticket, servers: Iterable[str], tasks: Path | None = None) ->
 
 
 def _ahead_on_meter(ticket: Ticket, meter: str | None, tasks: Path | None = None) -> list[Ticket]:
-    """The earlier tickets that wait only for their turn on the subscription this one would use."""
+    """The earlier tickets that wait only for their turn on the subscription this one would use.
+
+    A start that the even line does not hold passes those that wait for the line, and no others.
+    """
     return [] if meter is None else _earlier(
         ticket, lambda other: bool(other.get("holds_turn")) and other.get("meter") == meter
-        and (ticket.get("keeps_line", True) or not other.get("keeps_line", True)), tasks)
+        and (ticket.get("keeps_line", True) or not _held_by_line(other)), tasks)
 
 
 def _earlier(ticket: Ticket, blocks: Callable[[Ticket], bool], tasks: Path | None = None) -> list[Ticket]:
@@ -435,6 +438,16 @@ class Submission:
             self.ticket = _load(directory() / name, run_nonce)
             if self.ticket is None:
                 raise ValueError(_GONE)
+
+    @property
+    def turn(self) -> str | None:
+        """The run of the orchestrator turn that queued this start while it was live. The start outlives the turn."""
+        return None if self.ticket is None else self.ticket.get("turn")
+
+    def ordered_by(self, linkage: Mapping[str, Any]) -> None:
+        """Keep the live turn that dispatches this start, for the tries that come after the turn has ended."""
+        if self.ticket is None and self.request is not None and linkage.get("parent_stream") is not None:
+            self.request["turn"] = linkage["parent_run_nonce"]
 
     @property
     def run_nonce(self) -> str | None:

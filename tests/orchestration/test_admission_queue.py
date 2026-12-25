@@ -784,11 +784,11 @@ def test_a_start_waits_for_the_even_line_and_the_queue_says_why_and_until_when(w
     queue.Queued(ticket).report()
     told = capsys.readouterr().err
     assert "codex:b is 40% used, its even line is at 25%" in told and shown["line"]["starts_at"] in told
-    # A later ordinary start keeps the order. Work the line does not hold passes, and another account is free.
-    later = _submit("later", brief=b"2", meter="codex:b")
-    assert later.ticket["limits"] == ["subscription_pace"]
+    # Work the line does not hold passes, and another account is free. A later ordinary start keeps the order.
     assert isinstance(_submit("helper", brief=b"3", meter="codex:b", keeps_line=False), queue.Submission)
     assert isinstance(_submit("other", brief=b"4", meter="codex:a"), queue.Submission)
+    later = _submit("later", brief=b"2", meter="codex:b")
+    assert later.ticket["limits"] == ["subscription_pace"]
     # It still waits for the line at the next try, and starts by itself once a try is admitted.
     assert _retry(monkeypatch, ticket, _ahead_of_line(tmp_path, used=39.0)).again
     assert queue._held(ticket)["line"]["used_pct"] == 39.0
@@ -812,6 +812,47 @@ def test_a_caller_that_never_queues_learns_when_to_ask_again(tmp_path):
     assert soon.retry_after_s == pytest.approx(4 * 1.68 * 3600, abs=60)
     # The relay carries a day at most: a longer wait asks again then.
     assert cli._classify_dispatch_exception(_ahead_of_line(tmp_path, used=60.0)).retry_after_s == 86_400
+
+
+def test_a_start_free_of_the_line_does_not_take_the_turn_of_a_writer_that_waits_for_another_reason(waiting, tmp_path):
+    """Defect class: a helper passes a writer that waits for the launch interval, and restarts that writer's wait."""
+    _submit("writer", brief=b"1", refusal=_paced(tmp_path))
+    helper = _submit("helper", brief=b"2", meter="codex:b", keeps_line=False)
+    assert helper.ticket["limits"] == ["subscription_pace"]
+
+
+def test_a_turns_child_that_waits_for_the_line_starts_after_its_turn_has_ended(
+        waiting, dispatch, monkeypatch, tmp_path, capsys):  # noqa: F811
+    """Defect class: a queued child is lost when its orchestrator turn ends, or an ended turn can still dispatch new work."""
+    from lu_machinery.dispatcher import ownership
+    from lu_machinery.orchestration import coordinator_handoff
+
+    turn = {"schema_version": 2, "task_id": "turn", "run_nonce": "b" * 32, "status": "running", "agent": "claude",
+            "mode": "workspace-write", "pid": os.getpid(), "started_at": store.now(), "orchestrator": {"stream": "epic:1"}}
+    monkeypatch.setenv("LU_TASKS_DIR", str(waiting.tasks))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "turn")
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+    monkeypatch.setattr(ownership, "placed_parent", lambda _task: None)  # the tests may run inside a placed task
+    handoff_due = []
+    monkeypatch.setattr(coordinator_handoff, "child_dispatch_refusal", lambda *_a, **_k: "handoff" if handoff_due else None)
+    refusals = [_ahead_of_line(tmp_path), _ahead_of_line(tmp_path, used=39.0)]
+    monkeypatch.setattr(host_admission, "check", lambda *_a, **_k: (_ for _ in ()).throw(refusals.pop(0)))
+
+    def start(task_id):
+        code = cli.main(["dispatch", "--agent", "sol", "--model", "gpt-6.2-sol", "--mode", "read-only", "--repo", "public",
+                         "--task-id", task_id, "--prompt", task_id], initialize_process=True)
+        return code, capsys.readouterr().err
+
+    store._write(store.record_path("turn"), turn)
+    assert start("child")[0] == 0
+    [ticket] = queue.tickets()
+    handoff_due.append(True)
+    store._write(store.record_path("turn"), {**turn, "status": "done", "finished_at": store.now()})
+    assert "orchestrator_parent_not_running" in start("late")[1]
+    monkeypatch.setenv(queue.TICKET_ENV, _own(ticket))
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"child")))  # the waiting process hands over the brief
+    assert start("child") == (os.EX_TEMPFAIL, "")  # it waits on: only the account's line, read again, holds it
+    assert queue._held(ticket)["line"]["used_pct"] == 39.0
 
 
 def test_an_override_never_starts_a_job_twice(waiting, tmp_path):
@@ -850,7 +891,7 @@ def test_only_new_ordinary_work_keeps_to_the_line(dispatch, monkeypatch, flags, 
     """Defect class: a coordinator's new work passes the line, or a review or a running task's helper waits for it."""
     from lu_machinery.orchestration import coordinator_handoff
 
-    monkeypatch.setattr(cli, "_parent_linkage", lambda _task: dict(linkage))
+    monkeypatch.setattr(cli, "_parent_linkage", lambda *_a: dict(linkage))
     monkeypatch.setattr(coordinator_handoff, "child_dispatch_refusal", lambda *_a, **_k: None)
     monkeypatch.setattr(host_admission, "check_turn_child_cap", lambda *_a, **_k: None)
     asked = []
