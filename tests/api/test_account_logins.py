@@ -111,7 +111,6 @@ def test_codex_row_follows_the_provider_and_shows_the_real_end(monkeypatch):
     """Defect class: an ended or refused login reads as signed in, a failed check as signed out, or its end is lost."""
     end = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
     monkeypatch.setattr(account_logins, "codex_login_end", lambda label: end)
-    monkeypatch.setattr(account_logins, "codex_login_expiry", lambda label: end)
     assert account_logins._codex_row("b-sub") == {
         "account": "Codex b", "provider": "codex", "logged_in": True, "expires_at": "2030-01-02T03:04:05Z",
         "expiry_reported": True}
@@ -119,13 +118,14 @@ def test_codex_row_follows_the_provider_and_shows_the_real_end(monkeypatch):
                             ("codex_account_not_logged_in", False), ("codex_account_login_unverified", None),
                             ("codex_account_unbound", None)):
         def refuse(label, code=code):
-            raise account_logins.CodexAccountRefused(code)
+            raise account_logins.CodexAccountRefused(code, ends_at=end)
 
         monkeypatch.setattr(account_logins, "codex_login_end", refuse)
         row = account_logins._codex_row("sub")
         assert row["logged_in"] is logged_in and row["error"] == code
         shown = runtime_router._public_logins({"accounts": [row]}, {})["accounts"][0]
-        assert (shown["reason_code"], shown["expires_at"]) == (code, "2030-01-02T03:04:05Z")
+        # A signed-out row has no date: a login that is refused does not work until then.
+        assert (shown["reason_code"], shown.get("expires_at")) == (code, "2030-01-02T03:04:05Z" if logged_in is None else None)
 
 
 def test_probe_output_over_the_cap_is_unknown_and_not_kept(tmp_path, monkeypatch):

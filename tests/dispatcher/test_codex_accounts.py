@@ -3,13 +3,14 @@
 import base64
 import dataclasses
 import errno
-import itertools
 import json
 import math
 import os
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -576,7 +577,7 @@ def test_server_offers_a_codex_account_only_with_a_proven_login(codex_provider, 
 
 def test_an_unanswered_check_keeps_the_last_answer(codex_provider, monkeypatch):
     """Defect class: an outage of the check takes a good account out, or puts a rejected or unknown one back."""
-    monkeypatch.setattr(codex_accounts.codex_login_end, "__kwdefaults__", {"max_age_s": 0.0})
+    monkeypatch.setattr(codex_accounts, "LOGIN_PROOF_MAX_AGE_S", 0.0)
     offered = lambda: "codex:sub" in hands_serve.runnable_accounts()  # noqa: E731
     outage, rejected = {"usage": "503 Service Unavailable"}, {"usage": "401 Unauthorized"}
     codex_provider.write(_login("key-1", days=9))
@@ -642,20 +643,68 @@ def test_main_raises_the_alert_of_a_peer(codex_provider, alerts, monkeypatch):
     assert len(alerts.sent) == 2 and "server peer-w" in alerts.sent[1][1]
 
 
-def test_an_unanswered_check_does_not_undo_a_rejection_made_meanwhile(codex_provider, monkeypatch):
-    """Defect class: two checks run at once; the one without an answer ends last and puts the rejected account back."""
+@pytest.mark.parametrize("full_disk", [False, True])
+def test_checks_of_one_login_never_overlap(codex_provider, monkeypatch, full_disk):
+    """Defect class: a check that was accepted before a rejection ends after it and puts the rejected account back."""
     codex_provider.write(_login("key-1", days=9))
-    codex_accounts.codex_login_end("sub")
-    home = codex_provider.auth.parent
+    ask, replace, asked, go = codex_accounts._codex_answer, write_boundary._replace_below, threading.Event(), threading.Event()
 
-    def rejected_meanwhile(*_):
-        codex_accounts._record_answer(
-            home, codex_accounts._login_version(home), "codex_account_login_rejected", asked_at=time.time())
-        return None
+    def accepted_and_slow(*args, **options):
+        answer = ask(*args, **options)
+        asked.set()
+        assert go.wait(20)
+        return answer
 
-    monkeypatch.setattr(codex_accounts, "_codex_answer", rejected_meanwhile)
-    assert _refusal(lambda: codex_accounts.codex_login_end("sub", max_age_s=0)) == "codex_account_login_rejected"
-    assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_rejected"
+    def refused_later(*args, **options):
+        codex_provider.state(usage="401 Unauthorized")
+        if full_disk:
+            monkeypatch.setattr(write_boundary, "_replace_below", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+        return ask(*args, **options)
+
+    with ThreadPoolExecutor(2) as pool:
+        monkeypatch.setattr(codex_accounts, "_codex_answer", accepted_and_slow)
+        first = pool.submit(codex_accounts.codex_login_end, "sub", max_age_s=0)
+        assert asked.wait(20)
+        monkeypatch.setattr(codex_accounts, "_codex_answer", refused_later)
+        second = pool.submit(_refusal, lambda: codex_accounts.codex_login_end("sub", max_age_s=0))
+        assert not wait([second], timeout=0.3).done  # it waits for the first
+        go.set()
+        first.result(20)
+        assert second.result(20) == "codex_account_login_rejected"
+    monkeypatch.setattr(write_boundary, "_replace_below", replace)
+    monkeypatch.setattr(codex_accounts, "_codex_answer", ask)
+    codex_provider.state(usage="503 Service Unavailable")
+    assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) in (
+        "codex_account_login_rejected", "codex_account_login_unverified")
+
+
+def test_who_waited_for_a_check_takes_its_answer(codex_provider):
+    """Defect class: servers, timer and Monitor each start a Codex of their own for the same question."""
+    codex_provider.write(_login("key-1", days=9))
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: codex_accounts.require_usable_codex_login("sub"), range(4)))
+    assert codex_provider.state()["asked"] == 1
+
+
+def test_a_report_is_about_one_login_only(codex_provider, alerts, monkeypatch):
+    """Defect class: the timer replaces a late login during a report, which then warns of the old one under the new
+    one's name, so the warning is missing when the new one is late itself."""
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    codex_provider.write(_login("key-1", days=5.5))
+    ask = codex_accounts._codex_answer
+
+    def replaced_meanwhile(*args, **options):
+        monkeypatch.setattr(codex_accounts, "_codex_answer", ask)
+        codex_provider.write(_login("key-2", days=10))
+        return ask(*args, **options)
+
+    monkeypatch.setattr(codex_accounts, "_codex_answer", replaced_meanwhile)
+    alerts.round()
+    assert alerts.sent == []
+    ahead[0] = 4.5 * DAY
+    alerts.round()
+    assert len(alerts.sent) == 1 and "codex_account_renewal_failed" in alerts.sent[0][1]
 
 
 @pytest.mark.parametrize(("usage", "offered"), [("200", True), ("401 Unauthorized", False)])
@@ -680,25 +729,6 @@ def test_an_answer_never_counts_for_a_login_that_came_later(codex_provider, monk
     assert codex_provider.state()["asked"] == 2
 
 
-def test_an_older_acceptance_does_not_undo_a_newer_rejection(codex_provider, monkeypatch):
-    """Defect class: two checks run at once; the one that was accepted first is kept last and hides the rejection."""
-    codex_provider.write(_login("key-1", days=9))
-    ask = codex_accounts._codex_answer
-
-    def rejected_meanwhile(*args, **options):
-        answer = ask(*args, **options)
-        monkeypatch.setattr(codex_accounts, "_codex_answer", ask)
-        codex_provider.state(usage="401 Unauthorized")
-        assert _refusal(lambda: codex_accounts.codex_login_end("sub")) == "codex_account_login_rejected"
-        return answer
-
-    monkeypatch.setattr(codex_accounts, "_codex_answer", rejected_meanwhile)
-    for _ in range(2):
-        assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_rejected"
-    codex_provider.state(usage="200")
-    codex_accounts.codex_login_end("sub", max_age_s=0)  # a later question can undo it
-
-
 def test_a_full_disk_keeps_the_provider_s_last_word(codex_provider, alerts, monkeypatch):
     """Defect class: an answer that cannot be written leaves an older acceptance in force after a rejection, or an
     outage takes a good account out."""
@@ -717,19 +747,6 @@ def test_a_full_disk_keeps_the_provider_s_last_word(codex_provider, alerts, monk
     assert len(alerts.sent) == 2 and "codex_account_login_rejected" in alerts.sent[1][1]
     codex_provider.state(usage="503 Service Unavailable")
     assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_unverified"
-
-
-@pytest.mark.parametrize("first", ["silent", "rejected"])
-def test_three_checks_at_once_never_undo_the_latest_rejection(codex_provider, first):
-    """Defect class: an earlier check ends between two others and hides which of them was asked for later."""
-    home, start = codex_provider.auth.parent, time.time() - 10
-    codes = {"silent": "codex_account_login_unverified", "accepted": None, "rejected": "codex_account_login_rejected"}
-    asked = [(first, start), ("accepted", start + 1), ("rejected", start + 2)]
-    for order in itertools.permutations(asked):
-        codex_provider.write(_login("key-1", days=9))
-        for name, asked_at in order:
-            codex_accounts._record_answer(home, codex_accounts._login_version(home), codes[name], asked_at=asked_at)
-        assert _refusal(lambda: codex_accounts.require_usable_codex_login("sub")) == "codex_account_login_rejected"
 
 
 def test_an_outage_that_quotes_a_refusal_is_no_refusal(codex_provider):
