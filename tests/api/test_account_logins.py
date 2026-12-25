@@ -532,7 +532,7 @@ const html = fs.readFileSync(process.argv[2], "utf8"), tag = '<script src="/mach
 const after = html.slice(html.indexOf(tag) + tag.length);
 const body = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("const PANELS = ["));
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
-console.log(new Function("Machinery", `${body};return subscriptionRows;`)(Machinery)(input.subs, input.budget, input.logins).groups);
+console.log(new Function("Machinery", `${body};return renderUsage;`)(Machinery)(input.subs, input.budget, input.logins));
 """
     logins = {"state": "ok", "accounts": [{"account": "AGY", "logged_in": True}], "servers": [
         {"server": "peer-x", "account": name, "logged_in": name == "AGY"} for name in ("AGY", "AGY b")]}
@@ -545,7 +545,7 @@ console.log(new Function("Machinery", `${body};return subscriptionRows;`)(Machin
             input=json.dumps({"subs": {"providers": [{"provider": "agy", "label": "AGY", "accounts": [account]}]},
                               "budget": budget, "logins": logins}),
             capture_output=True, text=True, check=True, timeout=15).stdout
-        return [row for row in page.split("<tr")[1:] if "AGY b" in row or "account b" in row]
+        return [row for row in page.split("<tr")[1:] if 'data-label="Sign-in"' in row and ("AGY b" in row or "account b" in row)]
 
     [row] = rows(None)
     assert "peer-x · SIGNED OUT" in row and row.count("<td") == 12

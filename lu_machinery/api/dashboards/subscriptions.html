@@ -417,16 +417,18 @@ function subscriptionRows(subs, budget, logins) {
       extraPoolGroup = `<tr class="group"><th colspan="${SUBSCRIPTION_HEADERS.length}">Additional routing pools</th></tr>${extraRows}`;
     }
   }
-  // An account that only another server has: main reads no quota for it, but its sign-in can end like any other.
+  return {groups: groups + extraPoolGroup, hidden, seenLogins};
+}
+
+// An account that only another server has: main reads no quota for it, but its sign-in can end like any other.
+function otherSignInRows(logins, seenLogins) {
   const servers = Array.isArray(logins?.servers) ? logins.servers : [];
-  const elsewhere = [...new Set(servers.map(row => row.account))].filter(account => !seenLogins.has(account));
-  const signInGroup = !elsewhere.length ? ""
-    : `<tr class="group"><th colspan="${SUBSCRIPTION_HEADERS.length}">Signed in on other servers only</th></tr>`
-      + elsewhere.map(account => `<tr>${labelled([
-        text(account), ...Array(SUBSCRIPTION_HEADERS.length - 3).fill(text("not read here", "muted")),
-        signInCell(account, logins), text("sign-in only", "muted"),
-      ], SUBSCRIPTION_HEADERS)}</tr>`).join("");
-  return {groups: groups + extraPoolGroup + signInGroup, hidden};
+  const accounts = [...new Set(servers.map(row => row.account))].filter(account => !seenLogins.has(account));
+  return !accounts.length ? "" : `<tr class="group"><th colspan="${SUBSCRIPTION_HEADERS.length}">Sign-ins of other servers</th></tr>`
+    + accounts.map(account => `<tr>${labelled([
+      text(account), ...Array(SUBSCRIPTION_HEADERS.length - 3).fill(text("not read here", "muted")),
+      signInCell(account, logins), text("sign-in only", "muted"),
+    ], SUBSCRIPTION_HEADERS)}</tr>`).join("");
 }
 
 const PROBE_REASONS = {
@@ -698,7 +700,8 @@ function renderUsage(subs, budget, logins, aiAccounts = null, receivedAt = Date.
   const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
     : unknown("API account balances: the routing budget did not answer");
   if (!subs) return limitsHtml + burnPlan(budget) + unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;
-  const {groups, hidden} = subscriptionRows(subs, budget, logins);
+  const {groups: ownGroups, hidden, seenLogins} = subscriptionRows(subs, budget, logins);
+  const groups = ownGroups + otherSignInRows(logins, seenLogins);
   const snapshotStale = budget?.diagnostics?.stale === true, unattributed = budget?.unattributed_in_flight;
   const facts = subs.sources?.plan_facts, cache = subs.sources?.usage_cache, notes = [];
   if (!snapshotStale && typeof unattributed === "number" && unattributed > 0)
