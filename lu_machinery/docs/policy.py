@@ -9,8 +9,10 @@ import json
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -410,28 +412,48 @@ def is_plain(block: str) -> bool:
     )
 
 
+def _drop_common_dated(before: list[str], after: list[str]) -> tuple[list[str], list[str]]:
+    common = Counter(b for b in before if not is_plain(b)) & Counter(a for a in after if not is_plain(a))
+    kept_before: list[str] = []
+    rem = Counter(common)
+    for block in before:
+        if rem[block] > 0:
+            rem[block] -= 1
+        else:
+            kept_before.append(block)
+    kept_after: list[str] = []
+    rem = Counter(common)
+    for block in after:
+        if rem[block] > 0:
+            rem[block] -= 1
+        else:
+            kept_after.append(block)
+    return kept_before, kept_after
+
+
 def has_substantive_block_change(before: list[str], after: list[str]) -> bool:
-    """True when no order-preserving alignment explains before->after using only equal or dated-block steps."""
+    """True when at least one changed, added or removed block lacks digits and month names before and after."""
     if not after or before == after:
         return False
-    plain_b = [is_plain(b) for b in before]
-    plain_a = [is_plain(a) for a in after]
-    m = len(after)
-    # dp[j]: before[:i] can reach after[:j] with zero plain-only edits.
-    dp = [False] * (m + 1)
-    dp[0] = True
-    for j in range(1, m + 1):
-        dp[j] = dp[j - 1] and not plain_a[j - 1]
-    for i, b in enumerate(before):
-        pb = plain_b[i]
-        nxt = [False] * (m + 1)
-        nxt[0] = dp[0] and not pb
-        for j, a in enumerate(after, 1):
-            pa = plain_a[j - 1]
-            ok = (dp[j - 1] and (b == a or not pb or not pa)) or (dp[j] and not pb) or (nxt[j - 1] and not pa)
-            nxt[j] = ok
-        dp = nxt
-    return not dp[m]
+    if [b for b in before if is_plain(b)] == [b for b in after if is_plain(b)]:
+        return False
+    left, right = _drop_common_dated(before, after)
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        bh, ah = left[i1:i2], right[j1:j2]
+        if tag == "insert":
+            if any(is_plain(b) for b in ah):
+                return True
+        elif tag == "delete":
+            if any(is_plain(b) for b in bh):
+                return True
+        elif len(bh) == len(ah):
+            if any(is_plain(b) and is_plain(a) for b, a in zip(bh, ah, strict=True)):
+                return True
+        elif all(is_plain(b) for b in bh) and all(is_plain(a) for a in ah):
+            return True
+    return False
 
 
 def doc_impact_trailer(base: Tree, head: Tree) -> tuple[str, bool, bool]:
