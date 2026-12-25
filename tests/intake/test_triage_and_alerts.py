@@ -585,3 +585,14 @@ def test_manifest_rules_report_no_code_match_without_rewriting_a_quotation() -> 
     assert "No matching" in writes[0] and "New color palette." in writes[0]
     assert "Altered spacing" not in writes[0] and "xxxxxxxx" not in writes[0]
     assert "truncated" in writes[0]
+
+    # Short complete notes with a trailing newline or blank paragraph line must not be flagged as truncated.
+    short = cli_watch.collect_cli_releases(
+        clis=["agy"], installed_versions={},
+        fetcher=lambda *_: json.dumps({"version": "1.2.4", "notes": "New color palette.\n\nMinor polish.\n"}).encode(),
+    )
+    short_writes: list[str] = []
+    short_verdicts, _ = triage.triage_items(short.items, no_llm=True)
+    persist.persist_items(short.items, short_verdicts, direct_add_fn=lambda _c, **f: short_writes.append(f["summary"]) or {"created": True})
+    assert "New color palette." in short_writes[0] and "Minor polish." in short_writes[0]
+    assert "truncated" not in short_writes[0].lower()

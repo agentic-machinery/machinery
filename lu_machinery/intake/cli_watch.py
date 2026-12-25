@@ -85,8 +85,9 @@ def _release(notes: str, *, context: str, **fields: Any) -> ReleaseItem:
         if text and len(text) <= 320 and text == safe_summary(text) and not _UNSAFE_QUOTE.search(text):
             lines.append(text)
     context = safe_summary(context)[:360]
+    non_empty = [ln for ln in notes.splitlines() if ln.strip()]
     return ReleaseItem(
-        **fields, context=context, lines=tuple(lines), truncated="\n".join(lines) != notes.replace("\r\n", "\n"),
+        **fields, context=context, lines=tuple(lines), truncated=len(notes) > 1200 or lines != non_empty,
         summary=safe_summary(f"{context} {' '.join(lines)}"),
     )
 
