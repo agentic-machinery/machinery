@@ -1025,6 +1025,10 @@ def test_r1_f1_workflow_proof_conditions_enforced_and_unknown_keys_rejected(tmp_
     lesson_path = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
     lesson_path.parent.mkdir(parents=True, exist_ok=True)
     lesson_path.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    # Real teacher_read.py fingerprint: SHA-256 of canonical learner-visible text JSON (never raw lesson.ts bytes).
+    learner_fp = hashlib.sha256(
+        json.dumps({"page": "a1/lesson-01", "lines": ["Hello!", "Привіт!"]}, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
     _write_json(
         repo / "plans/teacher-reads/a1/lesson-01.json",
         {
@@ -1032,7 +1036,7 @@ def test_r1_f1_workflow_proof_conditions_enforced_and_unknown_keys_rejected(tmp_
             "model": "gemini-4-neon-high",
             "date": "2026-12-25",
             "tutor_sha256": "1" * 64,
-            "fingerprint": "0" * 64,
+            "fingerprint": learner_fp,
             "could_count": 0,
             "must": [],
         },
@@ -1061,14 +1065,53 @@ def test_r1_f1_workflow_proof_conditions_enforced_and_unknown_keys_rejected(tmp_
     ev_r = telemetry_emit.review_round_event(infra_rev, pr=14527, reviewed_sha="c" * 40, review_round=1, verdict="APPROVED", now=now)
     (pub_dir / "2026-12-25.jsonl").write_text(json.dumps(ev_s) + "\n" + json.dumps(ev_r) + "\n", encoding="utf-8")
 
+    # Positive case: real teacher_read.py fingerprint resolves teacher_reread to done; infra approval fails profile='ukrainian'.
     snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)
     assert any(err["file"] == "bad.json" and "unknown_proof_keys" in err["error"] for err in snap["workflow_errors"])
     by_id = {s["id"]: s for s in snap["pages"]["a1/lesson-01"]["steps"]}
     assert by_id["teacher_read"]["status"] == "done"
-    assert by_id["teacher_reread"]["status"] == "does not count"
-    assert by_id["teacher_reread"]["reason"] == "fingerprint_mismatch"
+    assert by_id["teacher_reread"]["status"] == "done"
     assert by_id["review_of_record"]["status"] == "does not count"
     assert by_id["review_of_record"]["reason"] == "wrong_review_profile"
+
+    # Later edit to lesson.ts invalidates teacher_reread as outdated.
+    lesson_path.write_text("export const lesson = { title: 'Hello again!' };\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, timeout=30)
+    later_env = {
+        "GIT_AUTHOR_DATE": "2026-12-26T12:00:00Z",
+        "GIT_COMMITTER_DATE": "2026-12-26T12:00:00Z",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "commit", "-q", "-m", "fix(a1): edit lesson 1 (#14601)"], cwd=repo, env=later_env, check=True, timeout=30)
+    snap_after_edit = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)
+    by_id_after = {s["id"]: s for s in snap_after_edit["pages"]["a1/lesson-01"]["steps"]}
+    assert by_id_after["teacher_reread"]["status"] == "does not count"
+    assert by_id_after["teacher_reread"]["reason"] == "outdated"
+
+    # Without git history, require_exact_fingerprint fails closed as fingerprint_unverifiable.
+    nogit_a1 = tmp_path / "nogit-a1"
+    _write_json(nogit_a1 / "plans/workflow/a1.json", json.loads((repo / "plans/workflow/a1.json").read_text(encoding="utf-8")))
+    (nogit_a1 / "site/src/data/a1/lessons/lesson-01").mkdir(parents=True, exist_ok=True)
+    (nogit_a1 / "site/src/data/a1/lessons/lesson-01/lesson.ts").write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    _write_json(
+        nogit_a1 / "plans/teacher-reads/a1/lesson-01.json",
+        {
+            "page": "a1/lesson-01",
+            "model": "gemini-4-neon-high",
+            "date": "2026-12-25",
+            "tutor_sha256": "1" * 64,
+            "fingerprint": learner_fp,
+            "could_count": 0,
+            "must": [],
+        },
+    )
+    snap_nogit_a1 = page_life.collect_page_life_snapshot(fixture_context(tmp_path / "nogit-ctx"), repo_root=nogit_a1, now=now)
+    by_id_nogit = {s["id"]: s for s in snap_nogit_a1["pages"]["a1/lesson-01"]["steps"]}
+    assert by_id_nogit["teacher_reread"]["status"] == "does not count"
+    assert by_id_nogit["teacher_reread"]["reason"] == "fingerprint_unverifiable"
 
 
 def test_r1_f2_shared_course_inputs_do_not_leak_prs_or_verdicts_across_lessons(tmp_path: Path) -> None:
@@ -1330,3 +1373,88 @@ def test_r1_f7_and_f8_repo_scoped_prs_and_git_unavailable_fail_closed(tmp_path: 
     sc = next(s for s in snap_nogit["pages"]["bio/oleksa-dovbush"]["steps"] if s["id"] == "source_check")
     assert sc["status"] == "does not count"
     assert sc["reason"] == "git_unavailable"
+
+
+def test_r2_f10_and_f11_directory_url_inputs_and_title_regex_edge_cases(tmp_path: Path) -> None:
+    """Defect class: trailing-slash directory inputs drop a valid workflow, or OverflowError/optional-group title_regex crashes collection."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    _write_json(
+        repo / "plans/workflow/a1.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "a1",
+            "title": "A1 lessons",
+            "url_template": "/a1/{slug}/",
+            "pages": {
+                "page_file": "site/src/data/a1/lessons/{slug}/lesson.ts",
+                "title_regex": r"(zzz)?title:\s*'([^']+)'",
+                "published_field": None,
+                "discovery": ["site/src/data/a1/lessons/{slug}/lesson.ts"],
+            },
+            "steps": [
+                {
+                    "id": "sound",
+                    "title": "Sound sourcing",
+                    "required_for_publish": True,
+                    "needs": [],
+                    "inputs": ["site/public/audio/a1/{slug}/", "/a1/{slug}/"],
+                    "proof": {"kind": "file", "path": "site/src/data/a1/lessons/{slug}/lesson.ts"},
+                }
+            ],
+        },
+    )
+    # OverflowError regex in another workflow must land in workflow_errors without crashing a1.
+    _write_json(
+        repo / "plans/workflow/overflow.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "overflow",
+            "title": "Overflow",
+            "url_template": "/overflow/{slug}/",
+            "pages": {
+                "page_file": "p/{slug}.txt",
+                "title_regex": "(a{99999999999})",
+                "discovery": ["p/{slug}.txt"],
+            },
+            "steps": [{"id": "s1", "title": "S1", "needs": [], "proof": {"kind": "file", "path": "p/{slug}.txt"}}],
+        },
+    )
+    # Traversal and double-slash inputs must still be rejected.
+    _write_json(
+        repo / "plans/workflow/badinp.json",
+        {
+            "schema": "page-workflow.v1",
+            "kind": "badinp",
+            "title": "Bad Input",
+            "url_template": "/badinp/{slug}/",
+            "pages": {"page_file": "p/{slug}.txt", "discovery": ["p/{slug}.txt"]},
+            "steps": [
+                {
+                    "id": "s1",
+                    "title": "S1",
+                    "needs": [],
+                    "inputs": ["site/public//audio/{slug}/"],
+                    "proof": {"kind": "file", "path": "p/{slug}.txt"},
+                }
+            ],
+        },
+    )
+    lesson_path = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson_path.parent.mkdir(parents=True, exist_ok=True)
+    lesson_path.write_text("export const lesson = { title: 'Hello!' };\n", encoding="utf-8")
+    audio_dir = repo / "site/public/audio/a1/lesson-01"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    (audio_dir / "hello.mp3").write_bytes(b"mp3")
+    _git_commit_all(repo, "feat(a1): lesson 1 with audio dir (#14527)")
+
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert snap["availability"] == "ok"
+    assert "a1/lesson-01" in snap["pages"]
+    sound_step = snap["pages"]["a1/lesson-01"]["steps"][0]
+    assert sound_step["status"] == "done"
+    inputs_by_path = {inp["path"]: inp for inp in sound_step["inputs"]}
+    assert inputs_by_path["site/public/audio/a1/lesson-01/"]["exists"] is True
+    assert inputs_by_path["/a1/lesson-01/"]["exists"] is True
+    assert any(err["file"] == "overflow.json" and "invalid_title_regex" in err["error"] for err in snap["workflow_errors"])
+    assert any(err["file"] == "badinp.json" and "step_s1_invalid_inputs" in err["error"] for err in snap["workflow_errors"])

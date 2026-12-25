@@ -53,6 +53,7 @@ _SAFE_STEP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _PAGE_REF_RE = re.compile(r"^([a-z0-9][a-z0-9_-]{0,63})/([a-z0-9][a-z0-9_-]{0,127})$")
 _PR_IN_SUBJECT_RE = re.compile(r"\(#([1-9][0-9]{0,7})\)")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _MAX_WORKFLOW_FILES = 64  # not-a-parameter: structural safety cap on workflow file count
 _MAX_STEPS_PER_WORKFLOW = 64  # not-a-parameter: structural safety cap on steps per workflow
@@ -239,6 +240,21 @@ def _expand_url_template(template: str, *, kind: str, slug: str) -> str | None:
     if "{" in expanded or "}" in expanded or _has_control_or_bidi(expanded):
         return None
     return expanded
+
+
+def _expand_input_template(template: str, *, kind: str, slug: str) -> tuple[str, bool, bool] | None:
+    """Expand a display-only step input template into ``(expanded, is_dir, is_url)``."""
+    if not isinstance(template, str) or not template:
+        return None
+    if template.startswith("/"):
+        url = _expand_url_template(template, kind=kind, slug=slug)
+        return (url, False, True) if url is not None else None
+    is_dir = template.endswith("/")
+    trimmed = template[:-1] if is_dir else template
+    rel = _expand_template(trimmed, kind=kind, slug=slug)
+    if rel is None:
+        return None
+    return (rel + "/" if is_dir else rel, is_dir, False)
 
 
 def _validate_proof_spec(sid: str, proof: Mapping[str, Any], *, kind: str) -> str | None:
@@ -462,7 +478,7 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
             return None, "invalid_title_regex"
         try:
             compiled_title = re.compile(title_regex_raw)
-        except re.error:
+        except (re.error, OverflowError, RecursionError):
             return None, "invalid_title_regex"
         if compiled_title.groups < 1:
             return None, "invalid_title_regex_no_group"
@@ -493,12 +509,7 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
             return None, f"step_{sid}_invalid_needs"
         inputs_raw = raw_step.get("inputs", [])
         if not isinstance(inputs_raw, list) or not all(
-            isinstance(i, str)
-            and (
-                _expand_url_template(i, kind=kind, slug="sample-slug") is not None
-                if i.startswith("/")
-                else _expand_template(i, kind=kind, slug="sample-slug") is not None
-            )
+            isinstance(i, str) and _expand_input_template(i, kind=kind, slug="sample-slug") is not None
             for i in inputs_raw
         ):
             return None, f"step_{sid}_invalid_inputs"
@@ -1443,17 +1454,16 @@ def _evaluate_teacher_read(
     require_settled = proof_cfg.get("require_settled")
     check_settled = require_settled is not False
     require_exact_fp = proof_cfg.get("require_exact_fingerprint") is True
-    fingerprint_verified = False
     fp_err: str | None = None
     if require_exact_fp:
-        page_path = _resolve_under(repo_root, page_rel) if page_rel else None
-        page_bytes = _read_regular_bytes(page_path) if page_path is not None and page_path.is_file() else None
-        page_sha = _sha256_bytes(page_bytes) if page_bytes is not None else None
-        recorded_file_sha = data.get("page_file_sha256") if isinstance(data.get("page_file_sha256"), str) else None
-        if page_sha is not None and (fp == page_sha or recorded_file_sha == page_sha):
-            fingerprint_verified = True
-        else:
-            fp_err = "Recorded teacher-read fingerprint does not match the current page text."
+        # teacher_read.py computes `fingerprint` from canonical learner text extracted from built HTML
+        # (never the raw page source file bytes). Validate digest shape and page binding here, then rely
+        # on git commit ordering (failing closed as `fingerprint_unverifiable` when git history is absent).
+        recorded_page = data.get("page")
+        if not _SHA256_HEX_RE.fullmatch(fp.strip().lower()):
+            fp_err = "Teacher-read record has a malformed page fingerprint."
+        elif isinstance(recorded_page, str) and recorded_page.strip() and recorded_page.strip() != page_key:
+            fp_err = f"Teacher-read record is for {recorded_page.strip()!r}, not {page_key!r}."
 
     if older_err is not None:
         proved = False
@@ -1461,7 +1471,7 @@ def _evaluate_teacher_read(
         explanation: str | None = older_err
     elif fp_err is not None:
         proved = False
-        reason = "fingerprint_mismatch"
+        reason = "invalid_fingerprint"
         explanation = fp_err
     elif check_settled and open_must > 0:
         proved = False
@@ -1474,7 +1484,7 @@ def _evaluate_teacher_read(
     return {
         "proved": proved,
         "has_record": True,
-        "fingerprint_verified": fingerprint_verified,
+        "require_exact_fingerprint": require_exact_fp,
         "reason": reason,
         "explanation": explanation,
         "who": [model],
@@ -1943,9 +1953,11 @@ def _read_page_meta(
             if isinstance(title_regex, str):
                 try:
                     m = re.search(title_regex, text[:_MAX_TITLE_SCAN_BYTES])
-                    if m and m.lastindex and m.lastindex >= 1 and m.group(1).strip():
-                        title = _safe_text(m.group(1), max_chars=_TEXT_MEDIUM)
-                except re.error:
+                    if m and m.lastindex and m.lastindex >= 1:
+                        captured = (m.group(1) or "").strip()
+                        if captured:
+                            title = _safe_text(captured, max_chars=_TEXT_MEDIUM)
+                except (re.error, OverflowError, RecursionError):
                     pass
             elif isinstance(title_field, str) and title_field.strip():
                 extracted = _extract_ts_string_field(text, title_field.strip())
@@ -2330,9 +2342,32 @@ def collect_page_life_snapshot(
                 else:
                     ev = {"proved": False, "reason": f"unsupported_proof_kind:{pkind}"}
 
-                # Finding 7 & F8: check steps count only when the page file's change history is known and not newer.
+                # Finding 7, F1 & F8: check steps count only when the page file's change history is known and not newer.
                 if ev.get("proved") and pkind in {"source_check", "language_check", "teacher_read", "a1_receipt"}:
-                    if not git_ok and not ev.get("fingerprint_verified"):
+                    proof_obj_tmp = ev.get("proof")
+                    proof_rel_tmp = proof_obj_tmp.get("path") if isinstance(proof_obj_tmp, Mapping) else None
+                    proof_commit = file_commits.get(proof_rel_tmp) if isinstance(proof_rel_tmp, str) else None
+                    if ev.get("require_exact_fingerprint"):
+                        if not git_ok or page_commit is None or proof_commit is None:
+                            ev = {
+                                **ev,
+                                "proved": False,
+                                "has_record": True,
+                                "reason": "fingerprint_unverifiable",
+                                "explanation": (
+                                    "Cannot confirm whether the recorded teacher-read fingerprint matches "
+                                    "the current page text because commit history is unavailable."
+                                ),
+                            }
+                        elif _page_changed_after_proof(page_commit, proof_commit):
+                            ev = {
+                                **ev,
+                                "proved": False,
+                                "has_record": True,
+                                "reason": "outdated",
+                                "explanation": "Outdated: the page file changed after this teacher-read fingerprint was recorded.",
+                            }
+                    elif not git_ok:
                         ev = {
                             **ev,
                             "proved": False,
@@ -2340,18 +2375,14 @@ def collect_page_life_snapshot(
                             "reason": "git_unavailable",
                             "explanation": "Cannot confirm whether the page file changed after this check because git history is unavailable.",
                         }
-                    elif page_commit is not None:
-                        proof_obj_tmp = ev.get("proof")
-                        proof_rel_tmp = proof_obj_tmp.get("path") if isinstance(proof_obj_tmp, Mapping) else None
-                        proof_commit = file_commits.get(proof_rel_tmp) if isinstance(proof_rel_tmp, str) else None
-                        if _page_changed_after_proof(page_commit, proof_commit):
-                            ev = {
-                                **ev,
-                                "proved": False,
-                                "has_record": True,
-                                "reason": "outdated",
-                                "explanation": "Outdated: the page file changed after this check was recorded.",
-                            }
+                    elif page_commit is not None and _page_changed_after_proof(page_commit, proof_commit):
+                        ev = {
+                            **ev,
+                            "proved": False,
+                            "has_record": True,
+                            "reason": "outdated",
+                            "explanation": "Outdated: the page file changed after this check was recorded.",
+                        }
                 raw_evals.append(ev)
 
             title_by_id = {step["id"]: step["title"] for step in wf["steps"]}
@@ -2466,18 +2497,30 @@ def collect_page_life_snapshot(
                 # Inputs & sources.
                 step_inputs: list[dict[str, Any]] = []
                 for inp_tmpl in step.get("inputs") or []:
-                    rel_inp = _expand_template(inp_tmpl, kind=kind, slug=slug)
-                    if rel_inp is None:
+                    expanded_inp = _expand_input_template(inp_tmpl, kind=kind, slug=slug)
+                    if expanded_inp is None:
                         continue
-                    inp_path = _resolve_under(root, rel_inp)
-                    exists = bool(inp_path is not None and inp_path.is_file())
-                    inp_commit = file_commits.get(rel_inp)
-                    inp_entry = {
-                        "path": rel_inp,
-                        "exists": exists,
-                        "commit": inp_commit["short_sha"] if inp_commit else None,
-                        "commit_date": inp_commit["date"] if inp_commit else None,
-                    }
+                    rel_inp, is_dir_inp, is_url_inp = expanded_inp
+                    if is_url_inp:
+                        inp_entry = {
+                            "path": rel_inp,
+                            "exists": bool(published) if published is not None else None,
+                            "commit": None,
+                            "commit_date": None,
+                        }
+                    else:
+                        lookup_rel = rel_inp[:-1] if is_dir_inp else rel_inp
+                        inp_path = _resolve_under(root, lookup_rel)
+                        exists = bool(
+                            inp_path is not None and (inp_path.is_dir() if is_dir_inp else inp_path.is_file())
+                        )
+                        inp_commit = None if is_dir_inp else file_commits.get(lookup_rel)
+                        inp_entry = {
+                            "path": rel_inp,
+                            "exists": exists,
+                            "commit": inp_commit["short_sha"] if inp_commit else None,
+                            "commit_date": inp_commit["date"] if inp_commit else None,
+                        }
                     step_inputs.append(inp_entry)
                     if rel_inp not in seen_sources:
                         seen_sources.add(rel_inp)
