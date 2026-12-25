@@ -79,7 +79,7 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -894,6 +894,7 @@ def _record(
     accounts: _Accounts | None = None,
     forget: bool = False,
 ) -> None:
+    log_event: tuple[str, tuple[Any, ...]] | None = None
     with _lock:
         if row is not None:
             if accounts is None:
@@ -902,20 +903,55 @@ def _record(
             measured = _timestamp(row.get("updated"))
             # The state cannot be newer than the moment it was observed.
             source_at = observed if measured is None else min(measured.timestamp(), observed)
+            prev = _last_good.get(label)
+            ttl_s = _codexbar_cache_ttl_s()
+            prev_age_s = None if prev is None else max(0.0, observed - prev.source_at)
+            reading_age_s = max(0.0, observed - source_at)
             windows = {name: dict(row[name]) for _key, name in _WINDOWS}
             sample = _Sample(source_at, windows, accounts, row.get("provider_usage"))
             _last_good[label] = sample
             _persist_sample(label, sample)
             _last_failure.pop(label, None)
             _probe_not_before.pop(label, None)
-            return
-        if forget:
-            _last_good.pop(label, None)
-        _last_failure[label] = failure or "probe_error"
-        if failure == "rate_limited":
-            # On-demand kicks probe again as soon as the last one finishes.
-            # Hold this label for one scheduler interval so they cannot retry sooner.
-            _probe_not_before[label] = time.time() + _codexbar_refresh_interval_s()
+            if prev_age_s is not None and prev_age_s >= ttl_s:
+                log_event = (
+                    "claude account usage probe late: at=%s label=%s reason=%s prev_age_s=%.1f",
+                    (_iso(datetime.fromtimestamp(observed, UTC)), label, "late_renewal", prev_age_s),
+                )
+            elif reading_age_s >= _subscription_usage._CLAUDE_ACCOUNT_TTL_SLACK_S:
+                log_event = (
+                    "claude account usage probe late: at=%s label=%s reason=%s age_s=%.1f",
+                    (_iso(datetime.fromtimestamp(observed, UTC)), label, "late_reading", reading_age_s),
+                )
+        else:
+            if forget:
+                _last_good.pop(label, None)
+            code = failure or "probe_error"
+            _last_failure[label] = code
+            now_epoch = time.time()
+            if code == "rate_limited":
+                # Both the account scheduler and on-demand kicks respect this hold so a
+                # rate-limited label is not probed again for one full scheduler interval;
+                # the scheduler wakes for this label as soon as the hold expires.
+                _probe_not_before[label] = now_epoch + _codexbar_refresh_interval_s()
+            log_code = code if code in ROW_REASON_CODES else "probe_error"
+            log_event = (
+                "claude account usage probe failed: at=%s label=%s reason=%s",
+                (_iso(datetime.fromtimestamp(now_epoch, UTC)), label, log_code),
+            )
+    if log_event is not None:
+        _log.warning(log_event[0], *log_event[1])
+
+
+def probe_outcome(label: str) -> tuple[float | None, str | None, float | None]:
+    """Return ``(source_at, failure_code, not_before_epoch)`` for ``label`` under lock."""
+    with _lock:
+        sample = _last_good.get(label)
+        return (
+            None if sample is None else sample.source_at,
+            _last_failure.get(label),
+            _probe_not_before.get(label),
+        )
 
 
 # One entry per label, overwritten by each good probe, beside provider_lkg.json.
@@ -1150,13 +1186,15 @@ def _probe_labels() -> tuple[str, ...]:
     return CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
 
 
-def refresh_claude_account_usage(*, timeout_s: float = PROBE_TIMEOUT_S) -> None:
-    """Probe the labels :func:`_probe_labels` names, in parallel. Background refresh only."""
-    labels = _probe_labels()
-    if not labels:
+def refresh_claude_account_usage(
+    *, timeout_s: float = PROBE_TIMEOUT_S, labels: Iterable[str] | None = None
+) -> None:
+    """Probe the requested labels (default: :func:`_probe_labels`), in parallel. Background refresh only."""
+    selected = _probe_labels() if labels is None else tuple(dict.fromkeys(labels))
+    if not selected:
         return
-    with ThreadPoolExecutor(max_workers=len(labels)) as executor:
-        list(executor.map(lambda label: _refresh_one(label, timeout_s), labels))
+    with ThreadPoolExecutor(max_workers=len(selected)) as executor:
+        list(executor.map(lambda label: _refresh_one(label, timeout_s), selected))
 
 
 def _ambiguous(samples: Mapping[str, _Sample]) -> bool:
