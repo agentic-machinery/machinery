@@ -1632,3 +1632,58 @@ def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> Non
     _git_commit_all(repo, "Lesson with an ordinary teacher record")
     snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
     assert [s["status"] for s in snap["pages"]["a1/lesson-01"]["steps"]] == ["missing", "done", "missing"]
+
+
+def test_a1_unit_is_looked_up_per_lesson_for_proof_and_input_without_guessing(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _a1_workflow()
+    source = "plans/a1-course/sources/unit-{unit}.md"
+    wf["steps"][0]["inputs"] = [source]
+    wf["steps"].insert(0, {"id": "sources", "title": "Sources", "proof": {"kind": "file", "path": source}})
+    _write_json(repo / "plans/workflow/a1.json", wf)
+    course = repo / "plans/a1-course"
+    (course / "sources").mkdir(parents=True)
+    (course / "lessons.tsv").write_text("lesson\tunit\ttitle\n1\t2\tFirst\n2\t3\tSecond\n3\t1\tA\n3\t2\tB\n")
+    for number in ("01", "02", "03", "04"):
+        plan = course / "lessons" / f"lesson-{number}" / "plan.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text("Plan")
+    pack = course / "sources/unit-02.md"
+    pack.write_text("Shared sources")
+    commit = _git_commit_all(repo, "Add unit pack and plans")
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert snap["workflow_errors"] == []
+    first, plan_step = snap["pages"]["a1/lesson-01"]["steps"][:2]
+    assert first["status"] == "done"
+    assert first["proof"]["path"] == plan_step["inputs"][0]["path"] == pack.relative_to(repo).as_posix()
+    assert first["proof"]["commit"] == commit
+    assert snap["pages"]["a1/lesson-02"]["steps"][0]["status"] == "missing"
+    for number in ("03", "04"):
+        step = snap["pages"][f"a1/lesson-{number}"]["steps"][0]
+        assert step["status"] == "unknown" and "unit" in step["reason"] and step["proof"] is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"proof": {"kind": "file", "path": "plans/{future}.md"}},
+    {"proof": {"kind": "file", "paths": ["p/{unit}.json", "plans/bio-drafts/{slug}/draft.md"]}},
+    {"proof": {"kind": "file", "path": "plans/bio-drafts/{slug}/draft.md", "future_condition": True}},
+    {"inputs": ["plans/{future}.md"]},
+])
+def test_unreadable_step_spec_cannot_hide_pages_or_credit_partial_proofs(tmp_path: Path, extra: dict[str, Any]) -> None:
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["steps"][1].update(extra)
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    listing = page_life.project_list_response(snap, missing="draft")
+    assert listing["total_pages"] == 2
+    for row in listing["pages"]:
+        detail = page_life.project_detail_response(snap, kind="bio", slug=row["slug"])
+        assert detail is not None
+        for page in (row, detail["page"]):
+            sources, draft = page["steps"][:2]
+            assert sources["status"] == "done"
+            assert draft["status"] == "unknown" and draft["reason"].startswith("step_draft_")
+        assert detail["page"]["steps"][1]["proof"] is None

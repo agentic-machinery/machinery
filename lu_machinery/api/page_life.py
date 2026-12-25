@@ -14,7 +14,9 @@ explanation), ``outdated``, ``unknown``, ``next``, or ``not yet`` — never gues
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
+import io
 import os
 import re
 import stat
@@ -261,6 +263,43 @@ def _expand_input_template(template: str, *, kind: str, slug: str) -> tuple[str,
     if rel is None:
         return None
     return (rel + "/" if is_dir else rel, is_dir, False)
+
+
+def _a1_units(root: Path) -> dict[str, str | None]:
+    """Map canonical lesson slugs to two-digit units. Ambiguous rows prove nothing."""
+    path = _resolve_under(root, "plans/a1-course/lessons.tsv")
+    raw = _read_regular_bytes(path, max_bytes=_MAX_WORKFLOW_BYTES) if path else None
+    if not raw:
+        return {}
+    units: dict[str, str | None] = {}
+    try:
+        rows = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t", strict=True)
+        if not rows.fieldnames or any(rows.fieldnames.count(key) != 1 for key in ("lesson", "unit")):
+            return {}
+        for row in rows:
+            lesson, unit = row["lesson"] or "", row["unit"] or ""
+            if not re.fullmatch(r"[0-9]{1,4}", lesson) or not int(lesson):
+                continue
+            slug = f"lesson-{int(lesson):02d}"
+            valid = slug not in units and re.fullmatch(r"[0-9]{1,2}", unit) and int(unit)
+            units[slug] = f"{int(unit):02d}" if valid else None
+    except (UnicodeDecodeError, csv.Error):
+        return {}
+    return units
+
+
+def _unit_paths(proof: dict[str, Any], inputs: list[Any], unit: str) -> tuple[dict[str, Any], list[Any]]:
+    """Bind only path slots, leaving the shared workflow and other proof fields untouched."""
+    def bind(value: Any) -> Any:
+        return value.replace("{unit}", unit) if isinstance(value, str) else value
+
+    result = dict(proof)
+    for key in ("path", "waiting_list"):
+        if key in proof:
+            result[key] = bind(proof[key])
+    if isinstance(proof.get("paths"), list):
+        result["paths"] = [bind(value) for value in proof["paths"]]
+    return result, [bind(value) for value in inputs]
 
 
 def _validate_proof_spec(sid: str, proof: Mapping[str, Any], *, kind: str) -> str | None:
@@ -515,22 +554,26 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
         if not stitle:
             return None, f"step_{sid}_missing_title"
         proof = raw_step.get("proof")
-        if not isinstance(proof, dict):
-            return None, f"step_{sid}_invalid_proof"
-        proof_err = _validate_proof_spec(sid, proof, kind=kind)
-        if proof_err is not None:
-            return None, proof_err
-        if proof["kind"] not in _ALLOWED_PROOF_KEYS:
-            proof = {"kind": proof["kind"]}
+        inputs_raw = raw_step.get("inputs", [])
         needs_raw = raw_step.get("needs", [])
         if not isinstance(needs_raw, list) or not all(isinstance(n, str) for n in needs_raw):
             return None, f"step_{sid}_invalid_needs"
-        inputs_raw = raw_step.get("inputs", [])
+        if not isinstance(proof, dict):
+            proof = {}
+        # Validate a sample expansion before allowing paths into git or task discovery.
+        inputs = inputs_raw if isinstance(inputs_raw, list) else []
+        sample = _unit_paths(proof, inputs, "01") if kind == "a1" else (proof, inputs)
+        uses_unit = sample != (proof, inputs)
+        step_error = _validate_proof_spec(sid, sample[0], kind=kind)
         if not isinstance(inputs_raw, list) or not all(
             isinstance(i, str) and _expand_input_template(i, kind=kind, slug="sample-slug") is not None
-            for i in inputs_raw
+            for i in sample[1]
         ):
-            return None, f"step_{sid}_invalid_inputs"
+            step_error = step_error or f"step_{sid}_invalid_inputs"
+        if step_error or proof["kind"] not in _ALLOWED_PROOF_KEYS:
+            proof = {"kind": proof.get("kind") if isinstance(proof.get("kind"), str) else ""}
+            inputs = []
+            uses_unit = False
         prompt_raw = raw_step.get("prompt")
         if prompt_raw is not None and not isinstance(prompt_raw, dict):
             return None, f"step_{sid}_invalid_prompt"
@@ -549,7 +592,9 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
             "required_since": _parse_iso_day(raw_step.get("required_since")),
             "needs": list(needs_raw),
             "applies_to": raw_step.get("applies_to"),
-            "inputs": list(inputs_raw),
+            "inputs": inputs,
+            "uses_unit": uses_unit,
+            "step_error": step_error,
             "prompt": dict(prompt_raw) if isinstance(prompt_raw, dict) else None,
             "redo": dict(redo_raw) if isinstance(redo_raw, dict) else None,
             "proof": dict(proof),
@@ -621,6 +666,9 @@ def load_workflows(
             errors.append({"file": candidate.name, "error": f"duplicate_kind:{wf['kind']}"})
             continue
         seen_kinds.add(wf["kind"])
+        for step in wf["steps"]:
+            if step["step_error"]:
+                errors.append({"file": candidate.name, "error": step["step_error"]})
         workflows.append(wf)
     if not workflows:
         return [], errors, "no_valid_workflows"
@@ -708,7 +756,7 @@ def _workflow_git_prefixes(workflows: Sequence[Mapping[str, Any]]) -> list[str]:
     def _add_template(tmpl: object, kind: str) -> None:
         if not isinstance(tmpl, str) or not tmpl.strip():
             return
-        resolved = tmpl.replace("{kind}", kind)
+        resolved = tmpl.replace("{kind}", kind).replace("{unit}", "{slug}")
         before_slug = resolved.split("{slug}", 1)[0].rstrip("/")
         if not before_slug:
             return
@@ -2406,6 +2454,7 @@ def collect_page_life_snapshot(
     for wf in workflows:
         kind = wf["kind"]
         slugs = discover_pages(root, wf)
+        units = _a1_units(root) if any(s["uses_unit"] for s in wf["steps"]) else {}
         teacher_paths = {
             s["proof"]["path"] for s in wf["steps"]
             if s["proof"]["kind"] == "teacher_read" and "path" in s["proof"]
@@ -2428,7 +2477,19 @@ def collect_page_life_snapshot(
             if published_day is None and page_commit is not None:
                 published_day = _parse_iso_day(page_commit.get("date"))
 
-            page_exact_paths, page_dir_prefixes = _collect_page_paths_and_dirs(wf, kind=kind, slug=slug)
+            steps = []
+            for step in wf["steps"]:
+                if step["uses_unit"]:
+                    unit = units.get(slug)
+                    if unit is None:
+                        step = {**step, "step_error": "a1_unit_unknown"}
+                    else:
+                        proof, inputs = _unit_paths(step["proof"], step["inputs"], unit)
+                        step = {**step, "proof": proof, "inputs": inputs}
+                steps.append(step)
+            page_exact_paths, page_dir_prefixes = _collect_page_paths_and_dirs(
+                {**wf, "steps": steps}, kind=kind, slug=slug,
+            )
             page_pr_set: set[int] = set()
             page_commits_by_pr: dict[int, list[dict[str, Any]]] = {}
             for rel_p in page_exact_paths:
@@ -2493,11 +2554,13 @@ def collect_page_life_snapshot(
             # First pass: evaluate raw proof for every step.
             raw_evals: list[dict[str, Any]] = []
             recordings: list[dict[str, Any]] = []
-            for step in wf["steps"]:
+            for step in steps:
                 proof_cfg = step["proof"]
                 pkind = proof_cfg["kind"]
                 ev: dict[str, Any]
-                if pkind == "file" and not step["required_for_publish"] and proof_cfg.get("path") in teacher_paths:
+                if step["step_error"]:
+                    ev = {"proved": False, "unknown": True, "reason": step["step_error"]}
+                elif pkind == "file" and not step["required_for_publish"] and proof_cfg.get("path") in teacher_paths:
                     # The older workflow pointed at a teacher reading, which proves nothing about the live page.
                     ev = {"proved": False, "reason": "missing_live_receipt", "explanation": "No post-publication receipt."}
                 elif pkind == "file":
@@ -2586,7 +2649,6 @@ def collect_page_life_snapshot(
                         }
                 raw_evals.append(ev)
 
-            steps = wf["steps"]
             if any(s["proof"]["kind"] in _RECEIPT_KINDS for s in steps):
                 steps, raw_evals = _bind_receipts(steps, raw_evals, slug=slug)
             title_by_id = {step["id"]: step["title"] for step in steps}
@@ -2623,7 +2685,7 @@ def collect_page_life_snapshot(
                 if ev.get("unknown"):
                     status = "unknown"
                     reason = ev["reason"]
-                    explanation = "This proof kind is not supported by the reader."
+                    explanation = f"The reader cannot verify this step ({reason})."
                     invalid_steps.append(sid)
                     missing_by_step[sid] += 1
                 elif proved:
