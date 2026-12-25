@@ -1093,6 +1093,8 @@ _MAX_WINDOW_HOURS = 24 * 31
 _RESET_JITTER_S = 300.0
 # A fresh used percent this far below the last fresh reading of the same window is an early reset.
 _EARLY_RESET_DROP_PCT = 5.0
+# Two readings of one unchanged meter differ by less: stored ones are rounded, live ones exact.
+_METER_NOISE_PCT = 1.0  # not-a-parameter: one step of a whole-point meter
 # Twelve series of about 250 bytes every ten minutes: over a week of quota-history samples.
 _QUOTA_HISTORY_TAIL_BYTES = 4 * 1024 * 1024  # not-a-parameter: read bound, over one weekly window
 # A measured credit burn needs a baseline reading at least this old.
@@ -1419,8 +1421,9 @@ class PaceReadings:
         """Percentage points used per hour over the last hours (``_RECENT_USE``) up to this reading.
 
         ``None`` with less than an hour of readings since the last reset. ``since`` is a recorded early reset:
-        the allowance was full then, so it is the first point when it is among the last hours. Only readings
-        before this one count: a caller may judge a kept reading after another one saw a reset.
+        the allowance was full then, so it is the first point when it is among the last hours. A fall by less than
+        ``_METER_NOISE_PCT`` is no reset; one that small is told by ``since``, or costs the speed under a point.
+        Only readings before this one count: a caller may judge a kept reading after another one saw a reset.
         """
         with self._lock:
             kept = [point for point in self._recent.get(pool, []) if read_at - _RECENT_USE <= point[0] < read_at]
@@ -1428,7 +1431,7 @@ class PaceReadings:
         later = used
         for at, level, end in reversed(kept):
             # Less used later on, or another weekly date, is a reset in between: the measured use starts after it.
-            if level > later or abs((end - reset).total_seconds()) > _RESET_JITTER_S:
+            if level - later >= _METER_NOISE_PCT or abs((end - reset).total_seconds()) > _RESET_JITTER_S:
                 break
             points.insert(0, (at, level))
             later = level
@@ -1437,7 +1440,7 @@ class PaceReadings:
         if not points or (read_at - points[0][0]).total_seconds() < _EARLY_RESET_SETTLE_S:
             return None
         start, before = points[0]
-        return (used - before) * 3600.0 / (read_at - start).total_seconds()
+        return max(0.0, used - before) * 3600.0 / (read_at - start).total_seconds()
 
     def _observe(
         self, pool: str, used: float, reset: datetime, read_at: datetime,
@@ -1483,19 +1486,21 @@ class PaceReadings:
 def _quota_history(pool: str) -> list[tuple[float, datetime, datetime]]:
     """The pool's stored weekly readings, oldest first: used percent, reset, read time.
 
-    The ten-minute samples of ``fleet/quota_history.py``, whose slots carry the pool ids. Only the
+    The samples of ``fleet/quota_history.py``, under the pool's own slot (``POOL_HISTORY_SLOT``). Only the
     newest ones are read, over a week of them. A missing or unreadable file gives none, as before a
     restart was covered: the window then keeps its anchor's start.
     """
     from lu_machinery.fleet import quota_history  # noqa: PLC0415  # lazy-ok: only a process's first reading needs it
+    from lu_machinery.fleet.account_watch import POOL_HISTORY_SLOT  # noqa: PLC0415  # lazy-ok: as above
 
+    slot = POOL_HISTORY_SLOT.get(pool, pool)
     try:
         with quota_history.default_path().open("rb") as handle:
             handle.seek(max(0, handle.seek(0, os.SEEK_END) - _QUOTA_HISTORY_TAIL_BYTES))
             lines = handle.read().split(b"\n")
     except OSError:
         return []
-    marker = json.dumps(pool).encode()
+    marker = json.dumps(slot).encode()
     points = []
     for line in lines:
         if marker not in line:
@@ -1504,7 +1509,7 @@ def _quota_history(pool: str) -> list[tuple[float, datetime, datetime]]:
             sample = quota_history._validate(json_depth.loads(line, max_depth=2))  # not-a-parameter: a sample is one flat object
         except (TypeError, ValueError, RecursionError):  # a damaged line, or the cut first one
             continue
-        if sample is None or (sample["slot"], sample["window"], sample["status"]) != (pool, "weekly", "known"):
+        if sample is None or (sample["slot"], sample["window"], sample["status"]) != (slot, "weekly", "known"):
             continue
         reset, read_at = _moment(sample["resets_at"]), _moment(sample["source_observed_at"])
         if reset is not None and read_at is not None:

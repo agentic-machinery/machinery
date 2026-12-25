@@ -223,8 +223,9 @@ def _slot_fields(slot: str, window: str, payload: dict[str, Any], observed: dt.d
             # Same rule as the Claude account rows: this account's own probe, not ``agents.codex``.
             account_meta = _node(row, "codexbar") or {}
             used = _pct(account_meta.get("weekly_used_pct"))
-            source, resets = account_meta.get("fetched_at"), account_meta.get("weekly_resets_at")
-            label, stale_flag = account_meta.get("freshness"), account_meta.get("stale")
+            # The probe can report the percent alone; the pool's verdict then has the meter's reset.
+            resets = account_meta.get("weekly_resets_at") or (_node(row, "pool_pace") or {}).get("weekly_resets_at")
+            source, label, stale_flag = account_meta.get("fetched_at"), account_meta.get("freshness"), account_meta.get("stale")
         snapshot_expired = False
     else:
         # The antigravity slot reads the Monitor's aggregate ``gemini`` agent row.

@@ -3507,17 +3507,18 @@ def _tip_merged(record: dict, tree: Path, bundle: Path) -> tuple[bool, str | Non
     """Return ``(merged, tip_for_settlement)`` when a merged pull request of the run covers the bundle's ``HEAD``.
 
     When the tip is already on the remote default branch (e.g. a ``--branch`` takeover that moved to its squash
-    commit), pass ``commits_ahead=0`` so commit-PR lookup is skipped for upstream commits and settlement resolves
-    the merged PR directly without setting ``placement_merged_tip``. Otherwise pass ``commits_ahead=1`` so
+    commit or a later main commit), decide with ``_merged_without_commits`` so settlement resolves the merged PR
+    directly without setting ``placement_merged_tip`` (#3505 F8). Otherwise pass ``commits_ahead=1`` so
     commit-PR association finds squash-merged PRs on renamed or follow-up branches while ``merged_delivery``
     still enforces task attribution and exact coverage.
     """
     tip = _bundle_head(tree, bundle)
     if not tip or tip == record.get("worktree_start_sha"):
         return False, None
-    on_upstream = _tip_on_upstream(record, tree, tip)
-    if git.merged_delivery(dict(record, head_sha=tip, commits_ahead=0 if on_upstream else 1), covered=True) is not None:
-        return True, None if on_upstream else tip
+    if _tip_on_upstream(record, tree, tip):
+        return _merged_without_commits(record), None
+    if git.merged_delivery(dict(record, head_sha=tip, commits_ahead=1), covered=True) is not None:
+        return True, tip
     return False, None
 
 

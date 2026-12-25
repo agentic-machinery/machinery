@@ -167,12 +167,14 @@ def test_quota_history_records_both_codex_accounts() -> None:
         "codex:b": {
             "codexbar": {
                 "weekly_used_pct": 11,
-                "weekly_resets_at": "2026-10-24T10:00:00Z",
+                "weekly_resets_at": None,
                 "fetched_at": "2026-10-20T07:56:00Z",
                 "stale": False,
                 "freshness": "fresh",
                 "identity": SENTINELS[2],
-            }
+            },
+            # Defect class: the probe names no reset, and the stored reading is of no use after a restart.
+            "pool_pace": {"weekly_resets_at": "2026-10-24T10:00:00Z"},
         },
     }
     rows = _by_slot(_collect_from_payload(payload))
