@@ -556,3 +556,53 @@ def test_owner_priority_passes_the_even_line_while_hard_limits_still_refuse(tmp_
     hard_limit = adm.evaluate("workspace-write", tasks, placed=True, meter="codex:b",
                               keeps_line=False, meter_budget=conserve_budget)
     assert not hard_limit.admitted and hard_limit.meter_refused
+
+
+def test_placed_owner_parent_passes_priority_to_local_helper_via_scope_reply(tmp_path, monkeypatch):
+    """Defect class (PR #3627 F1 / AC-02): a helper started by a placed owner task on a peer loses owner priority."""
+    from lu_machinery.dispatcher import cli, ownership
+    from lu_machinery.fleet_comms import peer_relay
+
+    parent_record = {
+        "task_id": "placed-owner", "repository": "agentic-machinery/machinery", "agent": "codex",
+        "model": "gpt-6.2-sol", "resolved_model": "gpt-6.2-sol", "resolved_model_known": True,
+        "run_nonce": "a" * 32, "mode": "workspace-write", "status": "running",
+        "owned_paths": ["lu_machinery/dispatcher/queue.py"], "owned_path_grants": [],
+        "worktree_base_sha": "0" * 40, "worktree_start_sha": "0" * 40,
+        "worktree_base_ref": "origin/main", "worktree_remote_url": "https://github.com/agentic-machinery/machinery.git",
+        "priority": "owner", "priority_reason": "owner waiting on peer",
+    }
+    reply = peer_relay._scope_reply(parent_record, unread_stop=False)
+    assert set(reply["scope"]) == set(peer_relay.SCOPE_FIELDS)
+
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "placed-owner")
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path))
+    monkeypatch.setenv(peer_relay.RELAY_ENV, "main-relay")
+    monkeypatch.delenv("LU_PLACED_LAUNCH", raising=False)
+    monkeypatch.setattr(
+        peer_relay, "_ssh",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, json.dumps(reply).encode(), b""),
+    )
+
+    helper_args = cli.build_parser().parse_args([
+        "dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only",
+        "--task-id", "peer-helper", "--prompt", "check helper",
+    ])
+    assert cli._resolve_priority(helper_args, "peer-helper", None) == ("owner", "owner waiting on peer", True)
+
+    # Older main reply without priority stays compatible and yields no inherited priority.
+    legacy_reply = {k: v for k, v in reply.items() if k not in {"priority", "priority_reason"}}
+    monkeypatch.setattr(
+        peer_relay, "_ssh",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, json.dumps(legacy_reply).encode(), b""),
+    )
+    assert cli._resolve_priority(helper_args, "peer-helper", None) == (None, None, False)
+
+    # Unexpected priority values in a scope reply fail closed.
+    bad_reply = {**legacy_reply, "priority": "unexpected"}
+    monkeypatch.setattr(
+        peer_relay, "_ssh",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, json.dumps(bad_reply).encode(), b""),
+    )
+    with pytest.raises(ValueError, match="relay_scope_invalid"):
+        peer_relay.task_scope("main-relay", "placed-owner", include_status=True)
