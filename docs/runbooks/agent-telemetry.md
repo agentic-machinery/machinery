@@ -253,8 +253,9 @@ The daily improvement loop's data pack (#1880, #1938):
   available and falls back to the verified time carried by the run's settlement event. `refused_starts` over
   `refused_jobs` shows how often callers submitted the same task again. The days start with the first one of which every scope still has
   a segment. An earlier day is shown only if one of its runs remains. The counts are minimums (`complete: false`) for
-  those earlier days, when the log lost events that day or later, or when a qualifying run's verified merge has no
-  timestamp in either retained event.
+  those earlier days, when the log lost events that day or later, or when a qualifying run opened a PR with no
+  retained merge time. Without verified delivery, a PR that never merged and one whose landing aged out look
+  identical. Neither supplies evidence for the merge counts.
   Not covered: a task that delivers only a reply, and one that only finished another task's pull request. Only the
   trusted caller gets them.
 - **Sources.** Telemetry metrics read the event log. First-pass approval and worker outcomes read the durable
