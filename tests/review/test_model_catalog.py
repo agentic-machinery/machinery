@@ -1074,7 +1074,7 @@ def test_packaged_opus_5_6_admits_working_roles_and_native_efforts(monkeypatch, 
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "69bbcf6ffbf6d4251e15ea29a65df8a768d0627ba17b48b85b3b45ef57230263",
+    "v2-baseline.json.gz": "e80539e1aab54c3e9bea5649303e2e9e28ade87335cc8eee18579dbea2ac56f9",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",

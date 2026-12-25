@@ -55,11 +55,14 @@ from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
 from lu_machinery.review.capacity import (
     ALLOWANCE_EXHAUSTED,
     ALLOWANCE_EXHAUSTION_REASONS,
+    HEADROOM_BLOCKED,
+    POOL_CLOSED,
     STALE_ROUTE,
     ReviewCapacity,
     review_capacity,
     review_capacity_action,
 )
+from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE, GEMINI_REVIEW_TRANSPORTS, GEMINI_ROUTE_REFUSAL
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.model_catalog import (
     REVIEW_SELECTION_PROFILES,
@@ -72,12 +75,14 @@ from lu_machinery.review.model_catalog import (
     risk_reviewer_refusal,
 )
 from lu_machinery.review.reviewer_scheduler import (
+    _candidate_pool,
     _route_record,
     agy_account_key,
     bind_agy_review_account,
     bind_codex_review_account,
     circuit_exclusion_reason,
     codex_account_key,
+    gemini_api_provider,
 )
 from lu_machinery.review.role_resolution import invocation_agy_account, invocation_codex_account
 from lu_machinery.review.security_paths import effective_review_risk, is_security_sensitive_change
@@ -101,6 +106,8 @@ _RECENT_REVIEW_MAX_LINE_BYTES = 1024 * 1024
 _CODE_INFRA_REVIEW_CLASSES = frozenset(
     f"{profile}/{risk}" for profile in VALID_REVIEW_PROFILES for risk in (*VALID_RISKS, "unknown")
 )
+_AGY_ACCOUNT_UNUSABLE = "AGY_ACCOUNT_UNUSABLE"
+_AGY_POOL_SPENT = "AGY pool at its limit or ahead of its pace: the review runs on the Gemini API credit (#3162)"
 _BROWSER_UNAVAILABLE = "REVIEW_BROWSER_UNAVAILABLE"
 _ROUTING_STALE = "REVIEW_ROUTING_STALE"
 
@@ -1367,6 +1374,8 @@ def _health_of(candidate: ReviewerCandidate, health: Mapping[str, str] | None) -
     """``candidate``'s status in a :func:`normalize_routing_snapshot` route-health map."""
     if not health:
         return None
+    if gemini_api_provider(candidate) is not None:  # never the health of the lanes that share its harness or family
+        return health.get(candidate.name)
     return (
         health.get(candidate.name)
         or health.get(candidate.route)
@@ -1414,6 +1423,62 @@ def _contributor_mode_off(invocation: str) -> bool:
         return False
     idx = indices[0]
     return idx + 1 < len(tokens) and tokens[idx + 1] == "off"
+
+
+def _gemini_api_refusal(provider: str, inputs: ResolverInputs) -> str | None:
+    """Why a review may not be offered on the Gemini API endpoint ``provider`` (#3162), as its dispatch would refuse.
+
+    A private repository never goes to this route. The credit is read from the snapshot, whose reader sees every run;
+    a finished review (``structural``) is not judged on what the credit is now.
+    """
+    from lu_machinery.dispatcher.agy_sandbox import private_repository
+    from lu_machinery.dispatcher.providers.opencode import (
+        GEMINI_DISPATCH_FLOOR_USD,
+        GEMINI_ENDPOINTS,
+        credit_floor_refusal,
+    )
+
+    if inputs.repository and private_repository(inputs.repository):
+        return "the Gemini API route takes no private repository"
+    if inputs.structural:
+        return None
+    rows = (inputs.routing_snapshot or {}).get("gemini_api_credit")
+    row = rows.get(GEMINI_ENDPOINTS.get(provider)) if isinstance(rows, Mapping) else None
+    return credit_floor_refusal(provider, row if isinstance(row, Mapping) else {}, GEMINI_DISPATCH_FLOOR_USD)
+
+
+def _pool_spent(candidate: ReviewerCandidate, snapshot: Mapping[str, object] | None) -> bool:
+    """Whether the subscription pool ``candidate`` draws is at its limit, held, or used faster than its pace allows."""
+    record = _route_record(candidate, snapshot, prefer_route=True)
+    view: Mapping[str, object] = snapshot if isinstance(snapshot, Mapping) else {}
+    diagnostics, pools = view.get("diagnostics"), view.get("pools")
+    capacity = review_capacity(record, diagnostics if isinstance(diagnostics, Mapping) else None, lane=candidate.route)
+    verdict = pools.get(_candidate_pool(candidate)) if isinstance(pools, Mapping) else None
+    statuses = (
+        credit_lane.pool_pace_status(record, str(record.get("status") or "").strip().lower()),
+        verdict.get("status") if isinstance(verdict, Mapping) else None,
+    )
+    return (
+        capacity.near_cap or capacity.pressure > 0 or any(status in ("hot", "near_cap") for status in statuses)
+        or capacity.hard_reason in {*ALLOWANCE_EXHAUSTION_REASONS, POOL_CLOSED, HEADROOM_BLOCKED}
+    )
+
+
+def _agy_pools_spent(seats: Iterable[tuple[ReviewerCandidate, CandidateResult]], inputs: ResolverInputs) -> bool:
+    """Whether every AGY pool this review could draw is spent (#3162).
+
+    An unpinned seat counts with its catalog account and with the account it was bound to. A seat this host cannot
+    dispatch on offers no pool. An unhealthy route or an unknown meter is no spent pool: the credit is for a
+    used-up subscription only.
+    """
+    pools = {
+        pool for candidate, result in seats
+        if (candidate.route, candidate.family) == ("agy", "google")
+        and inputs.review_profile.strip().casefold() in candidate.review_profiles
+        and not (result.reason or "").startswith(_AGY_ACCOUNT_UNUSABLE)
+        for pool in (candidate, replace(candidate, invocation=result.invocation))
+    }
+    return bool(pools) and all(_pool_spent(pool, inputs.routing_snapshot) for pool in pools)
 
 
 def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs) -> str | None:
@@ -1489,7 +1554,8 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
             return "sealed ACP participant or review executable identity is missing"
         native_agy = candidate.route == "agy" and candidate.adapter_transport == "native_agy"
         native_muse = candidate.route == "muse" and candidate.adapter_transport == "native_muse"
-        native_review = native_agy or native_muse
+        native_api = candidate.route == GEMINI_API_ROUTE and candidate.adapter_transport == "native_opencode"
+        native_review = native_agy or native_muse or native_api
         if candidate.route == "agy" and not native_agy:
             return "native AGY review endpoint identity is required; ACP wrapper is not a formal review route"
         if native_agy:
@@ -1502,6 +1568,18 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
                 or candidate.sealed_executable != _NATIVE_REVIEW_EXECUTABLE
             ):
                 return "native AGY review endpoint identity is invalid"
+        elif native_api:
+            from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS
+
+            if (
+                candidate.participant != "opencode"
+                or candidate.catalog_transport != "opencode"
+                or candidate.transport != "opencode"
+                or candidate.sealed_executable != _NATIVE_REVIEW_EXECUTABLE
+                or candidate.family != "google"
+                or gemini_api_provider(candidate) not in GEMINI_ENDPOINTS
+            ):
+                return "Gemini API review endpoint identity is invalid"
         elif native_muse:
             if (
                 candidate.participant != "muse"
@@ -1533,6 +1611,10 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
             or candidate.capacity_weight <= 0
         ):
             return "formal-review capacity configuration is invalid"
+    if (provider := gemini_api_provider(candidate)) is not None and (
+        refusal := _gemini_api_refusal(provider, inputs)
+    ):
+        return refusal
     review_profile = inputs.review_profile.strip().casefold()
     if inputs.first_reviewer_family == candidate.family:
         return "sampled second review requires a family outside the first reviewer's family"
@@ -1755,7 +1837,7 @@ def _evaluate_candidate(
             quality_tier=candidate.quality_tier,
             requires_silence_timeout=candidate.requires_silence_timeout,
             status="excluded",
-            reason="AGY_ACCOUNT_UNUSABLE: this host cannot dispatch on the seat's AGY account now "
+            reason=f"{_AGY_ACCOUNT_UNUSABLE}: this host cannot dispatch on the seat's AGY account now "
                    "(binding, login or recent rate limits)",
             health=health,
         )
@@ -1868,11 +1950,10 @@ def _evaluate_candidate(
                 capacity=capacity,
             )
 
-    # #10073 / NEON-SOLTIER-1120: Gemini code/infra review runs only through native AGY.
+    # #10073 / NEON-SOLTIER-1120 / #3162: Gemini review runs only through native AGY or the Gemini API route.
     # Pins, custom ladders, advisory evaluation and forged roles cannot bypass the transport boundary.
-    if (model_family == "google" or (candidate.route == "agy" and model_family != "anthropic")) and (
-        candidate.route != "agy"
-        or candidate.transport != "agy"
+    if (model_family == "google" and (candidate.route, candidate.transport) not in GEMINI_REVIEW_TRANSPORTS) or (
+        candidate.route == "agy" and model_family != "anthropic" and candidate.transport != "agy"
     ):
         return CandidateResult(
             name=candidate.name,
@@ -1884,7 +1965,7 @@ def _evaluate_candidate(
             quality_tier=candidate.quality_tier,
             requires_silence_timeout=candidate.requires_silence_timeout,
             status="excluded",
-            reason="Gemini code review requires the native AGY route (#10073)",
+            reason=GEMINI_ROUTE_REFUSAL,
             health=health,
             capacity=capacity,
         )
@@ -2519,6 +2600,16 @@ def resolve_reviewer(
         name: quality_tiers[candidate.quality_tier] for name, candidate in REVIEW_CANDIDATES.items()
     }
 
+    # The automatic choice alone offers the Gemini API credit, and only here, before a review starts (#3162). A caller
+    # with its own ladder keeps it: such a caller may name only seat and model, never the account that pays.
+    if ladder is None and not inputs.pinned_candidate and _agy_pools_spent(
+        [(candidate, _evaluate_candidate(candidate, inputs, author_family=author_family, review_mode=review_mode))
+         for rung in active_ladder for candidate in rung if candidate.route == "agy"],
+        inputs,
+    ):
+        active_ladder = (*active_ladder, tuple(
+            candidate for candidate in REVIEW_CANDIDATES.values() if gemini_api_provider(candidate) is not None
+        ))
     for rung_index, rung in enumerate(active_ladder):
         for candidate_index, candidate in enumerate(rung):
             result = _evaluate_candidate(candidate, inputs, author_family=author_family, review_mode=review_mode)
@@ -2584,6 +2675,19 @@ def resolve_reviewer(
                     result.credit is not None and codex_account_key(candidate) != "codex:a",
                 )
                 eligible_by_fit_and_tier.setdefault(fit_key, []).append((candidate, result, rung_index))
+
+    if not inputs.pinned_candidate and any(
+        gemini_api_provider(candidate) is not None
+        for entries in eligible_by_fit_and_tier.values() for candidate, _, _ in entries
+    ):  # a spent AGY seat that is still eligible yields to the same model on the API credit
+        spent = {row.name for row in trace if (row.route, row.family) == ("agy", "google") and row.status == "eligible"}
+        eligible_by_fit_and_tier = {
+            key: kept for key, entries in eligible_by_fit_and_tier.items()
+            if (kept := [item for item in entries if item[0].name not in spent])
+        }
+        trace = [
+            replace(row, status="excluded", reason=_AGY_POOL_SPENT) if row.name in spent else row for row in trace
+        ]
 
     if review_mode == "red_team":
         outside_family = {
@@ -2775,6 +2879,11 @@ def resolve_reviewer(
         if inputs.pinned_candidate:
             substitution_notes.append(
                 f"explicit pressure override selected {selected.name}: {inputs.pressure_override_reason.strip()}"
+            )
+        if (provider := gemini_api_provider(selected)) is not None and not inputs.pinned_candidate:
+            substitution_notes.append(
+                f"selected {selected.name}: every AGY pool this review could draw is at its limit or ahead of its "
+                f"pace, so it bills the Gemini API credit of {provider} (#3162)"
             )
         if selected.credit is not None:
             substitution_notes.append(

@@ -289,7 +289,8 @@ One bubblewrap invocation per launch, built in full by the launcher:
   `NODE_USE_ENV_PROXY=1` makes Node's own `fetch` use the proxy.
 - Gemini API (#3162): for a read-only `gemini-a` or `gemini-b` run (`--gemini-api-key-file`), the same proxy
   answers streaming Neon requests for `http://gemini-api.invalid`. This host process reads the account's key,
-  adds it and sends the request to Google; the canary proves the key file absent inside. See
+  adds it and sends the request to Google; the canary proves the key file absent inside. A Ukrainian run's
+  Sources calls and answers are kept in the task's `logs` directory, as Claude's are. See
   `docs/runbooks/gemini-api-credits.md`.
 - Monitor reads (#2468): for read-only Claude and Codex on their subscription logins (`--monitor-reads`;
   never their API-key accounts) and read-only AGY, the
@@ -473,6 +474,9 @@ LU_MACHINERY_WHEELHOUSE=<host-wheelhouse> .venv/bin/python -m lu_machinery.revie
 # Inspect the complete command plan from a worker or host:
 .venv/bin/python -m lu_machinery.review.contract_canary run --repo machinery --head <40-hex-release-candidate-sha> --dry-run
 ```
+
+It runs one review on each required route: AGY, Claude and Codex. A seat that only stands in for another
+(`transport_fallback_for`, the Gemini API credit seats) is not a required route.
 
 The host needs the existing provider credentials and account bindings, a working
 systemd user bus, `git`, `uv` at the candidate's pinned version, `mksquashfs`,

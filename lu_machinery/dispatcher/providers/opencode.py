@@ -405,18 +405,18 @@ def _dispatch_roles_for_spec(spec: TaskSpec) -> frozenset[str]:
 
 
 def _gemini_role_refusal(spec: TaskSpec) -> str | None:
-    """A write run is author work only and a read-only run reads or advises; no run reviews, drives or changes model."""
+    """A write run is author work only; a read-only run reads, advises or reviews; no run drives or changes model."""
     from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
 
     if canonical_model_id(spec.model, load_model_catalog()) != GEMINI_MODEL_ID:
         return f"gemini_api_model_refused: the Gemini API endpoints serve only {GEMINI_MODEL_ID}"
     roles = _dispatch_roles_for_spec(spec)
-    if roles & {"review", "driving"}:
-        return "gemini_api_role_refused: the Gemini API route takes no review of record and no driving"
+    if "driving" in roles:
+        return "gemini_api_role_refused: the Gemini API route takes no driving"
     if spec.mode not in ("read-only", "workspace-write"):
         return "gemini_api_mode_refused: the Gemini API route supports read-only and workspace-write modes only"
-    if "advice" in roles and spec.mode != "read-only":
-        return "gemini_api_role_refused: the Gemini API route advises in read-only mode only"
+    if roles & {"advice", "review"} and spec.mode != "read-only":
+        return "gemini_api_role_refused: the Gemini API route advises and reviews in read-only mode only"
     return None
 
 
@@ -445,7 +445,7 @@ def _openai_role_refusal(spec: TaskSpec) -> str | None:
     return None
 
 
-def _credit_floor_refusal(selected: str, reading: Mapping[str, Any], floor: Decimal) -> str | None:
+def credit_floor_refusal(selected: str, reading: Mapping[str, Any], floor: Decimal) -> str | None:
     remaining = reading.get("estimated_remaining_usd")
     if type(remaining) is not float or not math.isfinite(remaining):
         return f"opencode_endpoint_balance_unknown: {selected} estimated credit could not be read"
@@ -472,7 +472,7 @@ def gemini_credit_refusal(
                                              launching_task_id=launching_task_id)
     except Exception:  # any failure leaves the balance unknown, which refuses
         reading = {}
-    return _credit_floor_refusal(selected, reading, GEMINI_DISPATCH_FLOOR_USD)
+    return credit_floor_refusal(selected, reading, GEMINI_DISPATCH_FLOOR_USD)
 
 
 def openai_credit_refusal(
@@ -488,7 +488,7 @@ def openai_credit_refusal(
                                              launching_task_id=launching_task_id)
     except Exception:  # any failure leaves the balance unknown, which refuses
         reading = {}
-    return _credit_floor_refusal(selected, reading, OPENAI_DISPATCH_FLOOR_USD)
+    return credit_floor_refusal(selected, reading, OPENAI_DISPATCH_FLOOR_USD)
 
 
 class OpenCodeEffortRefused(ValueError):
@@ -894,6 +894,8 @@ def endpoint_refusal(
     except OpenCodeEffortRefused as exc:
         return str(exc)
     if is_gemini_endpoint(selected):
+        if spec is not None and (refusal := _gemini_role_refusal(spec)):
+            return refusal
         try:
             binding = gemini_api_binding(GEMINI_ENDPOINTS[selected])
             key = read_gemini_api_key(binding.key_file)

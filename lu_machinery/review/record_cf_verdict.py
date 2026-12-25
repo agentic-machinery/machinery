@@ -121,6 +121,7 @@ from lu_machinery.orchestration.task_record_store import (
 )
 from lu_machinery.publish.github import REVIEW_ROUND_EXTENSION_MARKER_PREFIX, CfVerdictRecord, Request, request_run
 from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT, listing_app_bot_login, verified_app_bot_login
+from lu_machinery.review.family_exclusions import GEMINI_API_ROUTE
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import (
     REVIEW_ACTIVITY,
@@ -165,7 +166,7 @@ from lu_machinery.review.reviewer_resolver import (
     resolve_reviewer,
     review_task_id_comparison_keys,
 )
-from lu_machinery.review.role_resolution import resolve_routing_reference
+from lu_machinery.review.role_resolution import invocation_provider, resolve_routing_reference
 from lu_machinery.review.security_paths import git_changed_paths, is_security_sensitive_change
 from lu_machinery.review.subject_seat import prepare_subject_exclusion
 from lu_machinery.review.target_resolution import TargetResolutionError, resolve_review_repository
@@ -2305,6 +2306,9 @@ def _review_candidates(task: Mapping[str, Any], model: str, *, published: bool =
     ]
     if published and not candidates:
         return _superseded_seat(agent, canonical)
+    if agent == GEMINI_API_ROUTE:
+        # Each seat of this harness names the endpoint that serves and bills it: no other endpoint borrows it (#3162).
+        return [candidate for candidate in candidates if invocation_provider(candidate.invocation) == task.get("provider")]
     if agent != "agy":
         return candidates
     # #2356 AC-04: a seat pinned to an AGY account qualifies only a review that ran on that account, so an
@@ -4072,6 +4076,18 @@ def _require_formal_reviewer(
         raise RecordError(f"reviewer model refused: {refusal}")
 
 
+def _require_gemini_api_attestation(task: Mapping[str, Any]) -> None:
+    """Refuse an OpenCode review unless the boundary's host relay saw Google serve Neon in every answer (#3162)."""
+    from lu_machinery.dispatcher import gemini_api_relay
+    from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS
+
+    boundary = task.get("write_boundary")
+    if (task.get("provider") not in tuple(GEMINI_ENDPOINTS) or not isinstance(boundary, Mapping)
+            or boundary.get("status") != "ran" or boundary.get("canary_passed") is not True
+            or gemini_api_relay.refusal(boundary.get("gemini_api"))):
+        raise RecordError("OpenCode reviewer model unattested: the Gemini API relay's proof is required")
+
+
 def reviewer_identity(
     task: Mapping[str, Any], *, historical_second_review: bool = False, published_model: str | None = None,
 ) -> tuple[str, str]:
@@ -4093,6 +4109,8 @@ def reviewer_identity(
     source = task.get("resolved_model_source")
     if cursor and not (isinstance(source, str) and source in RUNTIME_REPORTED_MODEL_SOURCES):
         raise RecordError("Cursor reviewer model unattested: its source is not a runtime report")
+    if agent == GEMINI_API_ROUTE:
+        _require_gemini_api_attestation(task)
     if native_grok and (task.get("resolved_model_known") is not True or source != "grok-model-usage"):
         raise RecordError("native Grok reviewer model unattested: modelUsage runtime report required")
     # Only Cursor's runtime reports display names; record its catalog id.
@@ -5487,10 +5505,10 @@ def _item_chunk(
         raise RecordError(str(exc)) from None
 
 
-def _retained_claude_sources(
+def _retained_relay_sources(
     task: Mapping[str, Any], task_id: str, task_root: Path,
 ) -> tuple[dict[str, Any], ...] | None:
-    """Read the launcher's private Sources artifact bound to this run's receipt."""
+    """Read the launcher's private Sources artifact bound to this run's receipt (Claude, and Neon on the Gemini API)."""
     boundary = task.get("write_boundary")
     if not isinstance(boundary, dict):
         return None
@@ -5499,7 +5517,7 @@ def _retained_claude_sources(
         return None  # Older tasks have only the provider stream.
     digest = sources["capture_sha256"]
     if (
-        task.get("agent") != "claude" or boundary.get("status") != "ran"
+        task.get("agent") not in ("claude", GEMINI_API_ROUTE) or boundary.get("status") != "ran"
         or boundary.get("canary_passed") is not True
         or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
     ):
@@ -5547,7 +5565,7 @@ def _require_ukrainian_claim_support(
             raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: invalid review-attempt binding")
         ledger_path = store.receipts_root() / binding["review_id"] / f"{binding['attempt_id']}.jsonl"
     else:
-        retained = _retained_claude_sources(task, task_id, task_root)
+        retained = _retained_relay_sources(task, task_id, task_root)
         if retained is None:
             path = _hot_or_archived(task_root, f"logs/{task_id}.stdout.log")
             try:

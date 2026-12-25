@@ -348,7 +348,7 @@ def receipt_file(task_file: Path) -> Path:
 
 
 def sources_capture_path(task_root: Path, task_id: str, run_nonce: object) -> Path:
-    """The host-only Sources trace for one native Claude review run."""
+    """The host-only Sources trace of one Ukrainian review run by native Claude or by Neon on the Gemini API."""
     if not _TASK_ID.fullmatch(task_id) or not isinstance(run_nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", run_nonce):
         raise ValueError("invalid Sources capture identity")
     return task_root / "logs" / f"{task_id}.{run_nonce}.sources.jsonl"
@@ -2608,7 +2608,8 @@ class _Boundary:
                 from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 
                 readers, _writers = sources_tool_sets()
-                if retain_sources and self.args.sources_mcp == "claude":
+                # Neither stream holds the calls in the form a Ukrainian verdict is checked against, so keep the relay's.
+                if retain_sources and (self.args.sources_mcp == "claude" or self.args.gemini_api_key_file is not None):
                     path = sources_capture_path(Path(self.args.receipt).parent, self.args.task_id, record.get("run_nonce"))
                     if state_dir is not None:
                         path.parent.mkdir(mode=0o700, exist_ok=True)

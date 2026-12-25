@@ -22,9 +22,9 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
 - `--model` must name Neon (`gemini-4-neon-high` or another Neon spelling). Any other model is refused.
 - `--effort` is `low`, `medium` or `high` (default `high`), the Gemini API thinking level of the same
   name. `xhigh` is refused, because the Google SDK in OpenCode has no such level.
-- `--mode workspace-write` takes author work. `--mode read-only` takes reading and advisory work and
-  uses the host relay below. A review of record or a driving dispatch is refused in both modes, and
-  advice in a write run too (`gemini_api_role_refused`).
+- `--mode workspace-write` takes author work. `--mode read-only` takes reading, advisory work and
+  reviews of record, and uses the host relay below. Driving is refused in both modes, and advice or a
+  review in a write run too (`gemini_api_role_refused`).
 - The binding and key files exist only on the main host, so dispatch never places a Gemini run on a
   peer, whether `--provider` names it or the configured default endpoint does.
 - The run's OpenCode config enables only the `google` provider and pins every agent (the summary
@@ -59,6 +59,24 @@ the `modelVersion` Google named in its answers, never a request, an answer or th
 answer names no model (`gemini_api_unattested`) or one that is not Neon or a numbered revision of it
 (`gemini_api_model_mismatch`), and when Google gave no complete answer. An answer that broke off reaches the
 run without an end and is counted apart (`interrupted`).
+
+## Reviews of record
+
+The reviewer resolver offers `gemini-4-neon-high-api-a`, then `-b`, in its automatic choice only, and only when:
+
+- every AGY pool the review could use is spent: used up, near its cap, held by its plan, or ahead of its pace.
+  An unhealthy AGY route or an unknown meter is not a spent pool;
+- the account's credit estimate is known and at least USD 5;
+- the change's repository is public, and the change does not touch this route's own code.
+
+Once offered, these seats stand in for the AGY Neon seats. The substitution note names the account that pays. A
+review that has started never changes its route. A caller that brings its own ladder, and the council, never get
+these seats.
+
+The recorder accepts the verdict only with what the write boundary recorded: a passed canary and the relay's
+proof that Google served Neon for every answer. Without it the verdict is refused as unattested. For a Ukrainian
+review the boundary also keeps each Sources call and its answer, as it does for Claude. The
+[review contract canary](write-worker-boundary.md#review-contract-canary) does not run this route.
 
 ## Private binding
 
@@ -127,4 +145,5 @@ Studio, then re-baseline the entry as above.
 ## Spend order
 
 Use Anthropic API credits first, then OpenAI API credits, then these Gemini credits, which last
-longest. Choose this route when AGY Neon quota is low or by choice. Nothing selects it automatically.
+longest. Choose this route when AGY Neon quota is low or by choice. Only the reviewer resolver selects it
+automatically, as [above](#reviews-of-record).

@@ -1,0 +1,231 @@
+"""Neon as a reviewer on the Gemini API credit (#3162): when it is offered, and what its verdict must prove."""
+
+import hashlib
+import json
+from dataclasses import replace
+
+import pytest
+
+from lu_machinery.dispatcher import gemini_api_relay
+from lu_machinery.review import contract_canary, record_cf_verdict, reviewer_resolver
+from lu_machinery.review.model_catalog import ModelCatalogError, load_model_catalog, validate_catalog
+from lu_machinery.review.reviewer_resolver import (
+    REVIEW_CANDIDATES,
+    REVIEW_LADDERS,
+    ResolverInputs,
+    evaluate_candidate,
+    resolve_reviewer,
+)
+from lu_machinery.review.role_resolution import resolve_role
+from tests.claude_route_accounts import HOST_ACCOUNT
+
+API_A, API_B = "gemini-4-neon-high-api-a", "gemini-4-neon-high-api-b"
+AGY = {"gemini-4-neon-high", "gemini-4-neon-high-b"}
+FRESH = {"freshness": "fresh", "age_s": 60.0}
+ROOM = {"status": "cool", "remaining_pct": 90.0, **FRESH}
+USED_UP = {"status": "near_cap", "remaining_pct": 0.0, **FRESH}
+AHEAD = {"status": "hot", "remaining_pct": 40.0, "weekly_pace_delta_pct": 12.0, **FRESH}
+PACE_ONLY = {**ROOM, "weekly_pace_delta_pct": 12.0}  # the meter has no status of its own for it
+# Neon goes first among equal seats, so that the choice shows its route.
+OTHERS_BUSY = {"gpt-6.2-sol": 9, "claude-opus-5-6": 9}
+
+
+@pytest.fixture(autouse=True)
+def both_accounts_usable(monkeypatch):
+    monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda candidate: True)
+
+
+def _credit(usd):
+    return {"kind": "prepaid_credits", "estimated_remaining_usd": usd}
+
+
+def _snapshot(a, b, *, credit=(90.0, 90.0), **extra):
+    return {
+        "diagnostics": {"stale": False},
+        "agents": {"agy": a, "gemini": a, "opencode": {"status": "unhealthy"}, "google": {"status": "unhealthy"}},
+        "agy_accounts": {"agy:gemini:b": {**b, "agy_account": "b"}},
+        "gemini_api_credit": dict(zip("ab", map(_credit, credit), strict=True)),
+        **extra,
+    }
+
+
+def _inputs(snapshot, **changes):
+    return ResolverInputs(**{
+        "author_model": "claude-opus-5-6", "review_profile": "code", "domain": "code", "risk": "critical",
+        "routing_snapshot": snapshot, "claude_account": HOST_ACCOUNT, **changes,
+    })
+
+
+def _resolve(snapshot, **changes):
+    return resolve_reviewer(_inputs(snapshot, **changes), recent_review_counts=OTHERS_BUSY)
+
+
+@pytest.mark.parametrize(("a", "b", "extra"), [
+    (USED_UP, USED_UP, {}), (AHEAD, AHEAD, {}), (USED_UP, AHEAD, {}), (PACE_ONLY, PACE_ONLY, {}),
+    (ROOM, ROOM, {"pools": {"agy:gemini": {"status": "near_cap"}, "agy:gemini:b": {"status": "near_cap"}}}),
+    (ROOM, ROOM, {"pools": {"agy:gemini": {"conserve": True}, "agy:gemini:b": {"conserve": True}}}),
+])
+@pytest.mark.parametrize("profile", ["code", "infra", "ukrainian"])
+def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, extra, profile):
+    """Defect class: both subscription pools are used up, ahead of pace or held, and Neon's review still goes to
+    them or to nobody; or the choice does not say which route and account pay."""
+    resolution = _resolve(_snapshot(a, b, **extra), review_profile=profile,
+                          risk="high" if profile == "ukrainian" else "critical")  # Ukrainian has no critical tier
+    assert resolution.selected.name == API_A, [(row.name, row.status, row.reason) for row in resolution.trace]
+    assert "--agent opencode --provider gemini-a --model gemini-4-neon-high" in resolution.selected.invocation
+    assert "bills the Gemini API credit of gemini-a" in resolution.substitution_note
+    assert not {row.name for row in resolution.trace if row.name in AGY and row.status != "excluded"}
+
+
+@pytest.mark.parametrize(("a", "b"), [
+    (ROOM, USED_UP), (USED_UP, ROOM), (ROOM, AHEAD), ({}, USED_UP), (USED_UP, {}),
+    ({"status": "unhealthy"}, {"status": "unhealthy"}),
+])
+def test_the_api_credit_is_not_offered_while_a_pool_may_have_room(a, b):
+    """Defect class: paid credit is spent although one subscription pool has room, reads unknown, or is only
+    unhealthy."""
+    resolution = _resolve(_snapshot(a, b))
+    assert not [row.name for row in resolution.trace if row.route == "opencode"]
+
+
+def test_only_the_automatic_choice_offers_the_api_credit():
+    """Defect class: a caller with its own ladder, which hands on a seat and a model but no account, gets a seat
+    whose account it then drops."""
+    spent = _inputs(_snapshot(USED_UP, USED_UP))
+    own = resolve_reviewer(spent, ladder=REVIEW_LADDERS["critical"], recent_review_counts=OTHERS_BUSY)
+    assert not [row.name for row in own.trace if row.route == "opencode"]
+    assert not {seat.name for ladder in REVIEW_LADDERS.values() for rung in ladder for seat in rung} & {API_A, API_B}
+
+
+@pytest.mark.parametrize(("credit", "chosen"), [
+    ((4.99, 90.0), API_B), ((None, 5.0), API_B), ((4.99, None), None), ((None, None), None),
+])
+def test_an_account_without_known_credit_is_not_offered(credit, chosen):
+    """Defect class: a review is offered on an account whose credit is used up or unknown, where the same key bills
+    the paid balance; or Neon is lost although its nearly spent subscription seat can still run."""
+    nearly = {**AHEAD, "remaining_pct": 20.0}
+    resolution = _resolve(_snapshot(nearly, nearly, credit=credit))
+    if chosen:
+        assert resolution.selected.name == chosen
+    else:
+        assert resolution.selected.name in AGY
+        assert "opencode_endpoint_" in next(row.reason for row in resolution.trace if row.name == API_A)
+
+
+def test_the_other_lanes_that_share_a_name_do_not_decide_the_seats_health():
+    """Defect class: DeepSeek's ``opencode`` lane or the ``google`` family row marks the API seat down (or up)."""
+    result = evaluate_candidate(REVIEW_CANDIDATES[API_A], _inputs(_snapshot(ROOM, ROOM)))
+    assert (result.status, result.health) == ("eligible", None), result.reason
+    role = resolve_role("legacy_reviewers", purpose="inspect", health={"opencode": "unhealthy", "google": "unhealthy"})
+    assert {row.route_name: row.health for row in role.candidates if row.transport == "opencode"} == {
+        "api_a": "unknown", "api_b": "unknown"}
+
+
+def test_the_route_keeps_every_other_gate(monkeypatch):
+    """Defect classes: the new route lets Neon review its own family's work, the code that runs this very seat, or a
+    private repository's change, which its dispatch refuses."""
+    seat, spent = REVIEW_CANDIDATES[API_A], _snapshot(USED_UP, USED_UP)
+    own = evaluate_candidate(seat, _inputs(spent, author_model="gemini-4-neon-high"))
+    assert own.status == "excluded" and "same family" in own.reason
+    for path in ("lu_machinery/dispatcher/providers/opencode.py", "lu_machinery/dispatcher/gemini_api_relay.py"):
+        assert API_A not in _eligible(_inputs(spent, owned_paths=(path,)))
+        assert "gemini-4-neon-high" in _eligible(_inputs(_snapshot(ROOM, ROOM), owned_paths=(path,)))
+    from lu_machinery.dispatcher import agy_sandbox
+
+    monkeypatch.setattr(agy_sandbox, "private_repository", lambda slug: slug == "fixture/private")
+    for structural in (False, True):
+        hidden = evaluate_candidate(seat, _inputs(spent, repository="fixture/private", structural=structural))
+        assert hidden.status == "excluded" and "private repository" in hidden.reason
+    assert evaluate_candidate(seat, _inputs(spent, repository="fixture/public")).status == "eligible"
+
+
+def _eligible(inputs):
+    return {row.name for row in resolve_reviewer(inputs, recent_review_counts=OTHERS_BUSY).trace
+            if row.status in ("eligible", "selected")}
+
+
+@pytest.mark.parametrize("change", [
+    {"participant": "deepseek"}, {"adapter_transport": "acp"}, {"sealed_executable": "elsewhere.py"},
+    {"invocation": "x dispatch --agent opencode --provider openrouter --model gemini-4-neon-high"},
+    {"invocation": "x dispatch --agent opencode --model gemini-4-neon-high"},
+    {"transport": "agy"}, {"route": "cursor"},
+])
+def test_a_seat_with_another_identity_is_no_gemini_api_reviewer(change):
+    """Defect class: a Gemini review is admitted on a harness, endpoint or account no proof exists for."""
+    seat = replace(REVIEW_CANDIDATES[API_A], **change)
+    assert evaluate_candidate(seat, _inputs(_snapshot(ROOM, ROOM))).status == "excluded"
+
+
+def test_the_catalog_refuses_gemini_reviews_on_any_third_route():
+    """Defect class: a catalog edit gives Gemini a review seat on a route without the model proof."""
+    from copy import deepcopy
+
+    from lu_machinery.review.role_resolution import expanded_legacy_view
+
+    catalog = deepcopy(expanded_legacy_view(load_model_catalog()))
+    validate_catalog(deepcopy(catalog))
+    catalog["review_candidates"][API_A]["route"] = "cursor"
+    with pytest.raises(ModelCatalogError, match=r"requires the native AGY route .* or the Gemini API route"):
+        validate_catalog(catalog)
+
+
+def test_the_api_route_is_no_council_seat_and_needs_no_paid_canary():
+    """Defect classes: the council's role resolution offers the paid review route, or every release must buy a
+    canary run on it."""
+    council = resolve_role("designated_authorities", purpose="inspect")
+    assert "opencode" not in {row.transport for row in council.candidates}
+    assert contract_canary.required_routes() == ("agy", "claude", "codex")
+
+
+EVIDENCE = {"model": "gemini-4-neon", "requests": 2, "refused": 0, "answered": 2, "attested": 2,
+            "statuses": {"200": 2}, "model_versions": ["gemini-4-neon"]}
+
+
+def _task(**changes):
+    boundary = {"status": "ran", "canary_passed": True, "gemini_api": EVIDENCE}
+    return {"agent": "opencode", "provider": "gemini-a", "model": "gemini-4-neon-high", "review_profile": "code",
+            "write_boundary": boundary, **changes}
+
+
+def _boundary(**changes):
+    return {"write_boundary": {**_task()["write_boundary"], **changes}}
+
+
+def test_the_recorder_accepts_the_attested_run_as_its_own_seat():
+    """Defect class: a review on account a's credit is qualified by account b's seat, or not at all."""
+    assert gemini_api_relay.refusal(EVIDENCE) is None
+    assert record_cf_verdict.reviewer_identity(_task()) == ("gemini-4-neon-high", "google")
+    for provider, names in {"gemini-a": [API_A], "gemini-b": [API_B], "deepseek": [], None: []}.items():
+        seats = record_cf_verdict._review_candidates(_task(provider=provider), "gemini-4-neon-high")
+        assert [seat.name for seat in seats] == names
+
+
+@pytest.mark.parametrize("changes", [
+    {"write_boundary": None}, _boundary(gemini_api=None), _boundary(status="refused"), _boundary(canary_passed=False),
+    _boundary(gemini_api={**EVIDENCE, "attested": 1}),
+    _boundary(gemini_api={**EVIDENCE, "model_versions": ["gemini-4-hydrogen"]}),
+    {"provider": "openrouter"}, {"provider": ["gemini-a"]}, {"provider": None},
+])
+def test_a_verdict_without_the_relays_model_proof_is_refused(changes):
+    """Defect class: a verdict is recorded for Neon although nothing outside the run shows which model answered."""
+    with pytest.raises(record_cf_verdict.RecordError, match="unattested"):
+        record_cf_verdict.reviewer_identity(_task(**changes))
+
+
+@pytest.mark.parametrize("agent", ["opencode", "codex"])
+def test_the_recorder_reads_the_captured_sources_calls_of_an_api_review(tmp_path, agent):
+    """Defect class: a Ukrainian verdict on the API route cannot be checked against its Sources results, or an agent
+    without a captured trace borrows the trust given to one."""
+    nonce, logs = "a" * 32, tmp_path / "logs"
+    logs.mkdir()
+    capture = json.dumps({"tool": "verify_word", "arguments": {"word": "щодня"},
+                          "result": {"content": [{"type": "text", "text": "щодня adv"}]}}).encode() + b"\n"
+    (logs / f"review.{nonce}.sources.jsonl").write_bytes(capture)
+    sources = {"completed": 1, "capture_sha256": hashlib.sha256(capture).hexdigest()}
+    task = _task(agent=agent, run_nonce=nonce, **_boundary(sources=sources))
+    if agent == "opencode":
+        events = record_cf_verdict._retained_relay_sources(task, "review", tmp_path)
+        assert [(event["tool"], event["arguments"]) for event in events] == [("verify_word", {"word": "щодня"})]
+    else:
+        with pytest.raises(record_cf_verdict.RecordError, match="unverified retained Sources capture"):
+            record_cf_verdict._retained_relay_sources(task, "review", tmp_path)

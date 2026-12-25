@@ -283,7 +283,7 @@ def test_placed_claude_review_requires_capture_bound_to_its_receipt(world, tampe
     else:
         worker._settle_placed_provider(*args)
         worker._project_placement(record, world.record())
-        events = record_cf_verdict._retained_claude_sources(record, TASK, world.state)
+        events = record_cf_verdict._retained_relay_sources(record, TASK, world.state)
         assert events and events[0]["tool"] == "reader"
 
 
