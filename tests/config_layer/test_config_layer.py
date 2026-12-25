@@ -615,6 +615,7 @@ def _operating_readers():
     from lu_machinery.review import contract_canary, model_catalog
     from lu_machinery.security import advisory_watch
     from lu_machinery.signals import registry as signals_registry
+    from lu_machinery.telemetry import cost_report
 
     def cooldown() -> int | None:
         chain = failover.load_failover_chain("codex", effective_model="gpt-6.2-sol")
@@ -639,6 +640,10 @@ def _operating_readers():
         )["claude"][1]["--claude-account"],
         "coordinator_reporting.yaml": reporting,
         "model_catalog.yaml": lambda: model_catalog.load_model_catalog()["refresh_after_days"],
+        "model_prices.yaml": lambda: (
+            float(prepaid_status.load_model_prices().lookup("gpt-6.2-sol").input),  # type: ignore[union-attr]
+            cost_report.load_cost_rates()["gpt-6.2-sol"]["input"],
+        ),
         "monitor_schedule.yaml": lambda: lesson_acceptance.settings()["port"],
         "routing_defaults.yaml": lambda: routing_policy.resolve_job("implement")["handoff"],
         "agent_budgets.yaml": lambda: (
@@ -680,6 +685,8 @@ def _operating_readers():
         ("coordinator_reporting.yaml", "streams: [{epic: 7994, name: Fixture, milestone: Sample}]", "Fixture",
          "streams: [{epic: 7994, name: Fixture, milestone: Sample, silence_minutes: -2}]", "streams[0].silence_minutes"),
         ("model_catalog.yaml", "refresh_after_days: 19", 19, "models: []", "models"),
+        ("model_prices.yaml", "models: {'gpt-6.2-sol': {input: 99}}", (99.0, 99.0),
+         "models: {'gpt-6.2-sol': {input: -1}}", "models.gpt-6.2-sol.input"),
         ("monitor_schedule.yaml", "lesson_report: {port: 4321}", 4321, "lesson_report: {port: closed}", "lesson_report.port"),
         ("routing_defaults.yaml", "handoff: {default: [codex, claude]}", ["codex", "claude"], "handoff: []", "handoff"),
         ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", (39, 39, 39), "deepseek: {warm_usd: -1}", "deepseek.warm_usd"),
@@ -1260,3 +1267,61 @@ def test_c_and_python_yaml_loaders_refuse_same_malformed_inputs_with_same_error(
     assert c_exc.value.code == py_exc.value.code
     assert c_exc.value.file_path == py_exc.value.file_path == str(override_file)
     assert c_exc.value.key_path == py_exc.value.key_path == expected_key
+
+
+@pytest.mark.parametrize(
+    ("override", "field"),
+    [
+        ("models: {'gpt-6.2-sol': {date: '2026-02-30'}}", "models.gpt-6.2-sol.date"),
+        ("models: {'gpt-6.2-sol': {source: '   '}}", "models.gpt-6.2-sol.source"),
+        ("models: {'gpt-6.2-sol': {output: -0.5}}", "models.gpt-6.2-sol.output"),
+        ("models: {'gpt-6.2-sol': {long_context: {threshold_input_tokens: 0}}}",
+         "models.gpt-6.2-sol.long_context.threshold_input_tokens"),
+        ("models: {default: {date: '2026-12-25', source: 'test', input: 1, output: 2}}", "models.default"),
+        ("models: {unknown: {date: '2026-12-25', source: 'test', input: 1, output: 2}}", "models.unknown"),
+        ("models: {invented-a: {date: '2026-12-25', source: 'test', input: 1, output: 2, aliases: ['gpt-6.2-sol']}}",
+         "models.invented-a.aliases[0]"),
+        ("credit_estimates: {codex_alert_fraction: 1.0}", "credit_estimates.codex_alert_fraction"),
+        ("credit_estimates: {gemini_alert_fraction: 0}", "credit_estimates.gemini_alert_fraction"),
+        ("cost_report: {prompt_bloat_threshold_chars: 0}", "cost_report.prompt_bloat_threshold_chars"),
+        ("{merge_mode: replace, schema_version: model-prices.v1}", "claude_multipliers"),
+    ],
+)
+def test_model_prices_schema_refuses_unusable_entries(tmp_path: Path, override: str, field: str) -> None:
+    """Defect class: malformed dates, missing provenance, reserved fallback rates, duplicate aliases or
+    invalid thresholds enter model_prices.yaml instead of failing validation with file and key."""
+    directory = _make_override_dir(tmp_path)
+    _write_override(directory, "model_prices.yaml", override)
+    with pytest.raises(ConfigOverrideError) as exc:
+        load_config("model_prices.yaml", override_dir=directory)
+    assert exc.value.key_path == field
+
+
+def test_packaged_model_prices_covers_every_active_paid_catalog_model() -> None:
+    """Defect class: an active pay-per-use catalog model is added without a dated, sourced price entry
+    in model_prices.yaml, or the deleted legacy cost_rates.yaml table reappears."""
+    from lu_machinery.fleet.prepaid_status import load_model_prices
+    from lu_machinery.telemetry.cost_report import load_cost_rates
+
+    assert not (machinery_root() / "telemetry" / "cost_rates.yaml").exists()
+
+    catalog = load_config("model_catalog.yaml", env={}).data
+    prices_doc = load_config("model_prices.yaml", env={}).data
+    prices = load_model_prices(env={})
+    report_rates = load_cost_rates()
+
+    # Active catalog models not paid per token by use (subscription-only refused or open-weight).
+    unpriced_active = {"grok-4.7", "google-ais/gemma-4-31b-it"}
+    for model_id, entry in catalog["models"].items():
+        if entry.get("lifecycle") != "active" or model_id in unpriced_active:
+            continue
+        assert model_id in prices_doc["models"], f"active paid catalog model {model_id!r} missing from model_prices.yaml"
+        row = prices_doc["models"][model_id]
+        assert row["date"] and row["source"]
+        assert prices.lookup(model_id) is not None
+        assert model_id in report_rates
+        for wire_id in (entry.get("routing_wire_ids") or {}).values():
+            assert prices.lookup(wire_id) is not None, f"wire id {wire_id!r} of {model_id!r} unresolved"
+        for rt_id in entry.get("runtime_model_ids") or ():
+            assert prices.lookup(rt_id) is not None, f"runtime id {rt_id!r} of {model_id!r} unresolved"
+

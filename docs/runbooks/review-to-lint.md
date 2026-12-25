@@ -14,7 +14,10 @@ From [`docs/research/2026-12-21-lint-plan.md`](../research/2026-12-21-lint-plan.
 
 - Existing `batch_state/model-stats/finding-outcomes.jsonl` rows without `finding_class` remain 100% valid and load with `finding_class = None`.
 - Releases predating Slice 3 enforce a closed key set on `kind == "label"` rows and reject lines containing `finding_class` as malformed. Pass `--finding-class` only after Slice 3 is live in the active host release.
-- Placed peer relay calls (`turn-review-finding` / `review-finding`) do not yet forward `--finding-class` and refuse the flag rather than dropping it.
+- Placed workers need the release that adds `finding_class` to `review-finding` on both the worker and the authority.
+  An older worker refuses the flag locally. An older authority returns `relay_request_invalid` before recording anything.
+  After both upgrades, repeat the original command with its class. The first label fixes the class permanently.
+  Calls without the option keep the old request format. Placed coordinator turns (`turn-review-finding`) still refuse the flag.
 
 ## Procedure
 

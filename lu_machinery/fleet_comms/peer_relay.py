@@ -98,7 +98,7 @@ _REVIEW_FIELDS = {
     "review-budget": _REVIEW_TARGET | {"profile"},
     "review-wait": frozenset({"review_task", "review_nonce", "timeout", "reply"}),
     "review-record": frozenset({"review_task", "pr"}),
-    "review-finding": frozenset({"review_task", "pr", "finding", "label"}),
+    "review-finding": frozenset({"review_task", "pr", "finding", "label", "finding_class"}),
 }
 TURN_WAIT_MAX_TIMEOUT_S = 15
 _COORDINATOR_DISPATCH_MODES = frozenset({"read-only", "workspace-write"})
@@ -532,6 +532,11 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
         _token(request["review_nonce"], _NONCE)
     if verb == "review-finding":
         _token(request.get("label"))
+        if "finding_class" in request:
+            from lu_machinery.api.model_stats_rows import valid_finding_class
+
+            if not valid_finding_class(request["finding_class"]):
+                raise Refused("relay_request_invalid")
     for key in ("agent", "model", "effort", "job_kind", "review_task", "finding", "label", "author_model",
                 "first_seat_model", *_ACCOUNT_FLAGS, "provider"):
         if key in request:
@@ -1068,6 +1073,8 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
             args = ["finding-outcome", *args, f"--label={request['label']}"]
             if "finding" in request:
                 args.append(f"--finding={request['finding']}")
+            if "finding_class" in request:
+                args.append(f"--finding-class={request['finding_class']}")
             if body:
                 args.append(f"--evidence={body}")
             return int(recorder.main(args))

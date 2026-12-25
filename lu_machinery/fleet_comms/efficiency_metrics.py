@@ -954,7 +954,7 @@ def _new_buckets() -> dict[str, dict[str, list[float]]]:
 
 
 def _add_event(
-    buckets: dict[str, dict[str, dict[str, list[float]]]],
+    buckets: dict[str, dict[str, dict[str, dict[str, list[float]]]]],
     *,
     dimension: str,
     identity: str | None,
@@ -1365,7 +1365,7 @@ def collect_stream_bottleneck_metrics(
     Dispatch history includes records archived into ``tasks_dir/archive/`` (#8625).
     """
     clock = (now or datetime.now(UTC)).astimezone(UTC)
-    buckets: dict[str, dict[str, dict[str, list[float]]]] = {
+    buckets: dict[str, dict[str, dict[str, dict[str, list[float]]]]] = {
         "by_stream_epic": {},
         "by_task_family": {},
     }
