@@ -264,3 +264,35 @@ def test_documented_module_invocation_shows_help():
         capture_output=True, text=True, timeout=60, check=False,
     )
     assert proc.returncode == 0 and "Exit codes:" in proc.stdout
+
+
+def test_cli_discards_irrelevant_payloads_but_refuses_unreadable_history(tmp_path, monkeypatch, capsys):
+    """A closed branch must neither fill memory nor conceal an unreadable potential owner."""
+    import weakref
+
+    from lu_machinery.dispatcher import store
+
+    class Row(dict):
+        pass
+
+    retained = weakref.WeakValueDictionary()
+    parse = store.parse_task_record
+
+    def track(path, raw):
+        row = Row(parse(path, raw))
+        retained[path.name] = row
+        assert len(retained) <= 4
+        return row
+
+    monkeypatch.setattr(store, "tasks_dir", lambda: tmp_path)
+    monkeypatch.setattr(store, "parse_task_record", track)
+    monkeypatch.setattr(check, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(check, "fetch_fleet_open_prs", lambda _: {PUBLIC: [pr(1, "open")]})
+    for i in range(20):
+        row = task(f"old-{i:02}", "open" if i % 2 else "closed", "done")
+        (tmp_path / f"{i:02}.json").write_text(json.dumps(row))
+    assert check.main(["--json"]) == 1
+    assert json.loads(capsys.readouterr().out)[0]["last_task"] == "old-01"
+    (tmp_path / "zzz.json").write_text("{")
+    assert check.main(["--json"]) == 2
+    assert not capsys.readouterr().out
