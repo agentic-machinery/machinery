@@ -2022,7 +2022,7 @@ def build_snapshot_response(
                 panel_values.mapping(account.get("reading")).get("status") != "fresh"
                 for provider in panel_values.rows(section.get("providers"), 16)
                 for account in panel_values.rows(provider.get("accounts"), 16)
-                if not panel_values.mapping(account.get("plan")).get("ended"))
+                if not panel_values.mapping(account.get("plan")).get("ended") and account.get("watch_only") is not True)
     freshness = panel_values.snapshot_headers(
         None if record.unavailable else age_s,
         record.stale_after_s,

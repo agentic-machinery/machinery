@@ -1801,12 +1801,13 @@ def test_the_pool_says_why_the_plan_does_not_steer_it(tmp_path, monkeypatch, doc
 def test_a_closed_account_is_shown_nowhere(monkeypatch):
     """Defect class: an account whose plan has ended still counts as a limit that is running out or left over."""
     monkeypatch.undo()
-    assert "grok" in subscriptions.active_pool_ids().values()  # it still routes Cursor's share
-    assert "grok" not in subscriptions.shown_pool_ids().values()
+    monkeypatch.setattr(subscriptions, "closed_pools", lambda: frozenset({"codex:b"}))
+    assert "codex:b" in subscriptions.active_pool_ids().values()
+    assert "codex:b" not in subscriptions.shown_pool_ids().values()
     at = _iso(_NOW)
     snapshot = {"generated_at": at, "providers": [{"provider": provider, "accounts": [
         {"account": name, "reading": {"status": "fresh", "read_at": at, "age_s": 0}}]}
-        for provider, name in (("claude", "Claude a"), ("grok", "Grok+Cursor"))]}
+        for provider, name in (("claude", "Claude a"), ("codex", "Codex b"))]}
     assert [row["provider"] for row in runtime_router._public_subscriptions(snapshot)["providers"]] == ["claude"]
     pace = state_router.build_pace_snapshot(now=_NOW, snapshot=snapshot, config=subscriptions.read_pace_config(), logins={})
     assert [row["pool"] for row in pace["accounts"]] == ["claude:a"]

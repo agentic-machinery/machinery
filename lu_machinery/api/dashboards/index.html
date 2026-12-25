@@ -652,9 +652,11 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
   const headroom = formatPaceHeadroom(effective);
   const creditsLeft = formatPaceCreditsLeft(effective?.credits_left, rowStale);
   const ratesText = formatPaceRates(effective);
-  const usedSummary = hasUsed
+  const resetDt = rowStale ? null : toDate(effective?.resets_at);
+  const resetText = resetDt && resetDt.getTime() > now ? ` · resets ${formatPaceWeekdayUtc(effective.resets_at)}` : "";
+  const usedSummary = (hasUsed
     ? `${Math.round(usedW)}% used${hasTarget ? ` · even ${Math.round(effective.target_used_pct)}%` : ""}`
-    : "used unknown";
+    : "used unknown") + resetText;
   const ariaParts = [
     `${label}: ${badgeLabel}`,
     hasUsed ? `${Math.round(usedW)}% used` : "usage unknown",

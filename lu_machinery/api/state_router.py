@@ -3950,7 +3950,7 @@ _SIGN_IN_ACCOUNT_BY_ROW: Mapping[str, str] = {
     "AGY Claude/GPT": "AGY",
     "AGY b Gemini": "AGY b",
     "AGY b Claude/GPT": "AGY b",
-    "Grok+Cursor": "Grok",
+    "Grok bot": "Grok",
 }
 
 
@@ -4518,7 +4518,7 @@ def build_pace_snapshot(
     )
     burn_pools = panel_values.mapping(panel_values.mapping(burn_snapshot).get("pools"))
 
-    active_pools = subscriptions.shown_pool_ids()
+    active_pools = subscriptions.paced_pool_ids()
     plan_credit_accounts = {
         str(model["account"])
         for model in panel_values.mapping(panel_values.mapping(pace_cfg).get("credit_pools")).values()
@@ -4563,18 +4563,19 @@ def build_pace_snapshot(
             )
 
     bound_s = int(subscriptions.STALE_AFTER_S)
+    judged = [acct for acct in accounts if not subscriptions.is_watch_only(acct["account"])]
     fresh_stamps = [
         acct["reading"]["read_at"]
-        for acct in accounts
+        for acct in judged
         if acct["reading"]["status"] == "fresh" and isinstance(acct["reading"]["read_at"], str)
     ]
     all_stamps = [
         acct["reading"]["read_at"]
-        for acct in accounts
+        for acct in judged
         if isinstance(acct["reading"]["read_at"], str)
     ]
-    any_stale = any(acct["reading"]["status"] == "stale" for acct in accounts)
-    any_unknown = any(acct["status"] == "unknown" for acct in accounts)
+    any_stale = any(acct["reading"]["status"] == "stale" for acct in judged)
+    any_unknown = any(acct["status"] == "unknown" for acct in judged)
 
     observed_at: str | None
     age_s: float | None

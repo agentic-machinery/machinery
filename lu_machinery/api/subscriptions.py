@@ -9,7 +9,7 @@ provider can be compared side by side. The reader takes its data only from:
 * the background usage cache that the host's usage-cache timer writes every
   five minutes (``~/.cache/lu-usage/codexbar.json``; ``LU_USAGE_CACHE_FILE``
   overrides, empty means none). It holds one CodexBar reading per pool:
-  Codex a and b, AGY and Grok+Cursor. The AGY pool carries two
+  Codex a and b, AGY and Grok+Cursor (shown as Grok bot). The AGY pool carries two
   quota groups, Gemini and Claude/GPT, as titled weekly and 5-hour windows;
   each group is its own row;
 * the Monitor's validated per-account Claude and AGY b readings
@@ -158,7 +158,7 @@ PROVIDERS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...] = 
     ("codex", "Codex", (("Codex a", "codex_a", "cache", "Codex a"), ("Codex b", "codex_b", "cache", "Codex b"))),
     ("agy", "AGY", (("AGY Gemini", "agy", "cache", "AGY"), ("AGY Claude/GPT", "agy", "cache", "AGY"),
                     AGY_B_ACCOUNT, AGY_B_CLAUDE_GPT_ACCOUNT)),
-    ("grok", "Grok", (("Grok+Cursor", "grok", "cache", "Grok+Cursor"),)),
+    ("grok", "Grok", (("Grok bot", "grok", "cache", "Grok+Cursor"),)),
 )
 
 
@@ -702,13 +702,29 @@ def age_snapshot(snapshot: dict[str, Any], elapsed_s: float) -> dict[str, Any]:
 # The routing pool id of each account row; AGY's two quota groups are separate pools.
 POOL_IDS = {
     "Claude a": "claude:a", "Claude b": "claude:b", "Codex a": "codex:a", "Codex b": "codex:b",
-    "AGY Gemini": "agy:gemini", "AGY Claude/GPT": "agy:claude_gpt", "Grok+Cursor": "grok",
+    "AGY Gemini": "agy:gemini", "AGY Claude/GPT": "agy:claude_gpt", "Grok bot": "grok",
     "AGY b Gemini": "agy:gemini:b", "AGY b Claude/GPT": "agy:claude_gpt:b",
 }
 
 
+# The owner's own use of a subscription. Its row is shown and its early end is reported to the CTO, but no list that
+# work is chosen from names it, and its missing reading leaves no section incomplete.
+WATCH_ONLY_POOLS = frozenset({POOL_IDS["Grok bot"]})
+
+
+def is_watch_only(account: object) -> bool:
+    """Whether this account row is there for watching only (:data:`WATCH_ONLY_POOLS`)."""
+    return isinstance(account, str) and POOL_IDS.get(account) in WATCH_ONLY_POOLS
+
+
 def shown_pool_ids() -> dict[str, str]:
-    """:func:`active_pool_ids` without the closed accounts: what pages and limit lists show."""
+    """:func:`active_pool_ids` without the closed and the watch-only accounts: what limit and steering lists show."""
+    hidden = closed_pools() | WATCH_ONLY_POOLS
+    return {account: pool for account, pool in active_pool_ids().items() if pool not in hidden}
+
+
+def paced_pool_ids() -> dict[str, str]:
+    """:func:`active_pool_ids` without the closed accounts: every account whose weekly pace is shown."""
     closed = closed_pools()
     return {account: pool for account, pool in active_pool_ids().items() if pool not in closed}
 

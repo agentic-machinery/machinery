@@ -854,7 +854,8 @@
       if (model.startsWith("claude") || model.startsWith("gpt")) return `${acctLabel} (Claude/GPT)`;
       return acctLabel;
     }
-    if (task.agent === "cursor" || task.agent === "grok") return "Grok+Cursor";
+    if (task.agent === "cursor") return "Cursor";
+    if (task.agent === "grok") return "Grok";
     if (task.agent === "opencode") return "OpenCode";
     return null;
   }
@@ -867,13 +868,13 @@
     return freshnessCell(state, reading?.age_s);
   }
 
-  // Both Gemini quota rows share one sign-in. The Grok probe covers Grok in the shared quota row.
+  // Both Gemini quota rows share one sign-in.
   const SIGN_IN_ACCOUNTS = new Map([
     ["AGY Gemini", "AGY"],
     ["AGY Claude/GPT", "AGY"],
     ["Gemini account a (Gemini)", "AGY"],
     ["Gemini account a (Claude/GPT)", "AGY"],
-    ["Grok+Cursor", "Grok"],
+    ["Grok bot", "Grok"],
   ]);
 
   // A login can end after the snapshot was taken.
@@ -881,11 +882,10 @@
 
   function signInCell(account, logins) {
     const loginAccount = SIGN_IN_ACCOUNTS.get(account) ?? account;
-    const label = account === "Grok+Cursor" ? "Grok · " : "";
-    if (!logins) return text(`${label}unknown`, "muted");
-    if (logins.state === "pending") return text(`${label}checking…`, "muted");
+    if (!logins) return text("unknown", "muted");
+    if (logins.state === "pending") return text("checking…", "muted");
     const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === loginAccount);
-    if (!row) return text(`${label}no sign-in reader`, "muted");
+    if (!row) return text("no sign-in reader", "muted");
     const line = (login, start) => {
       const why = login.reason_code ? ` (${String(login.reason_code).replaceAll("_", " ")})` : "";
       if (signInEnded(login)) return [`${start}SIGNED OUT · ended ${relative(login.expires_at)}`, "bad"];
@@ -896,7 +896,7 @@
       return [`${start}signed in${why}${ends}`, daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok"];
     };
     const others = (Array.isArray(logins.servers) ? logins.servers : []).filter(item => item.account === loginAccount);
-    if (!others.length) return text(...line(row, label));
+    if (!others.length) return text(...line(row, ""));
     return td([line(row, "main · "), ...others.map(item => line(item, `${item.server} · `))]
       .map(([value, cls]) => `<div class="${cls}">${escapeHtml(value)}</div>`).join(""));
   }
@@ -911,6 +911,7 @@
     let redCount = 0, amberCount = 0, greenCount = 0, runsOut = 0, unknownCount = 0;
     for (const row of accounts) {
       const headroom = row.unspent_headroom || {};
+      if (row.watch_only && headroom.status !== "runs_out") continue;  // nobody can use up what it leaves
       if (headroom.status === "red") redCount += 1;
       else if (headroom.status === "amber") amberCount += 1;
       else if (headroom.status === "green") greenCount += 1;
@@ -918,7 +919,7 @@
       else unknownCount += 1;
     }
     const signedOut = [logins?.accounts, logins?.servers].flatMap(rows => Array.isArray(rows) ? rows : [])
-      .filter(row => (row.logged_in === false || signInEnded(row)) && row.account !== "Grok").length;  // closed account
+      .filter(row => (row.logged_in === false || signInEnded(row)) && row.account !== "Grok").length;  // no work runs on it
     return {total: accounts.length, redCount, amberCount, greenCount, runsOut, unknownCount, signedOut};
   }
 

@@ -3159,6 +3159,7 @@ def _public_subscriptions(raw: object, *, routing_pools: Mapping[str, Any] | Non
             if name is None or subscriptions.POOL_IDS[name] in closed:
                 continue
             row: dict[str, Any] = {"account": name, "plan_key": accounts[name],
+                   "watch_only": subscriptions.is_watch_only(name),
                    "source": panel_values.choice(account.get("source"), {"usage_cache", "monitor"})}
             for section in ("reading", "weekly", "session", "pace", "credits", "banked_resets", "plan"):
                 row[section] = _subscription_section(account.get(section))
@@ -3252,7 +3253,7 @@ def runtime_subscriptions():
     """
     payload = _public_subscriptions(subscriptions.subscriptions_snapshot())
     readings = [account.get("reading", {}) for provider in payload["providers"] for account in provider["accounts"]
-                if not account.get("plan", {}).get("ended")]
+                if not account.get("plan", {}).get("ended") and not account["watch_only"]]
     # A fresh or stale row is a reading the panel can show. Unknown is a gap in
     # that row, not an empty panel, so it must not discard the other ages.
     usable = [reading for reading in readings if reading.get("status") in {"fresh", "stale"}]
