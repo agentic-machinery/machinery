@@ -692,6 +692,7 @@ signals:
       - {kind: alert, ref: UsageFleetAvailabilityLow}
       - {kind: alert, ref: UsagePoolReadingStale}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:dispatch_failed"}
+      - {kind: watcher, ref: "lu_machinery.fleet.account_watch:early_end"}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:ledger_fault"}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:overspend"}
       - {kind: watcher, ref: "lu_machinery.fleet.account_watch:queue_empty_expiring_allowance"}
