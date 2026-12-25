@@ -2,6 +2,7 @@
 
 
 
+import contextlib
 import hashlib
 import json
 import os
@@ -2771,6 +2772,183 @@ def test_unwritable_publication_marker_never_undoes_the_publication(monkeypatch,
     counts = recorder.import_publications(days=1, dry_run=False, task_root=tasks, only=("owner/repo", 42))
     assert (counts["prs_read"], counts["added"], calls["posts"]) == (1, 1, 1)
     assert [entry["verdict"] for entry in _ledger(tmp_path)] == ["APPROVED"]
+
+
+@pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
+@pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.parametrize("busy_tries", [1, None])
+def test_finished_verdict_lost_or_doubled_while_the_statistics_lock_is_busy(monkeypatch, tmp_path, busy_tries):
+    """Defect class: a finished review is refused because another writer holds the rows lock for one wait, is stored or
+    posted twice once the lock is free, or a lock that stays busy ends without the command that records it later."""
+    import fcntl
+
+    from lu_machinery.api import model_stats_rows
+
+    tasks, _comments, calls = setup_record(monkeypatch, tmp_path)
+    write_task(tasks, reply=_blocking_reply(["P1"]))
+    monkeypatch.setattr(model_stats_rows, "SETTLEMENT_LOCK_WAIT_S", 0.0)
+    (tmp_path / "model-stats").mkdir()
+    holder = os.open(tmp_path / "model-stats" / model_stats_rows.LOCK_FILE, os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    real, tries = model_stats_rows._locked, []
+
+    def counted(*args, **kwargs):
+        if len(tries) == busy_tries:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+        tries.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(model_stats_rows, "_locked", counted)
+
+    def record():
+        return recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+
+    try:
+        if busy_tries is None:
+            with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_UNAVAILABLE") as refused:
+                record()
+            assert str(refused.value).endswith(f"{recorder.RECORDER_COMMAND} --task-id review-one --pr 42")
+            assert calls["posts"] == 0 and _outcomes(tmp_path) == [] and len(tries) < 10
+            fcntl.flock(holder, fcntl.LOCK_UN)
+        assert record()["publication_marker"] == "stored"
+    finally:
+        os.close(holder)
+    assert calls["posts"] == 1
+    assert [line["kind"] for line in _outcomes(tmp_path)] == ["verdict_requirement"]
+    assert [line["verdict"] for line in _ledger(tmp_path)] == ["CHANGES_REQUESTED"]
+
+
+def _stats_writers(tmp_path):
+    """Each writer of a shared statistics file as (file name, a call that stores the entry of that number)."""
+    from lu_machinery.api import model_stats_rows as rows
+
+    stamp, repository = "2026-12-25T19:46:00+00:00", "owner/repo"
+    tasks = tmp_path / "tasks"
+    tasks.mkdir(exist_ok=True)
+
+    def verdict(number):
+        return {"task_id": f"review-{number}", "repository": repository, "pr": 42, "head": SHA}
+
+    def backfill(number):
+        record = tasks / f"review-{number}.json"
+        if not record.exists():  # a rewritten record is a newer version, which rightly gets a new row
+            record.write_text(json.dumps({"task_id": record.stem, "agent": "codex", "status": "done",
+                                          "started_at": stamp, "finished_at": stamp}))
+        return rows.backfill(tasks, tmp_path)["added"]
+
+    def ruff(number):
+        receipt = dict.fromkeys(rows._RUFF_KEYS) | {
+            "schema": rows.RUFF_SCHEMA, "repository": repository, "repository_id": 1, "pr": 42,
+            "measured_head_sha": SHA, "check_name": "Ruff", "check_run_id": number, "status": "completed",
+            "observed_at": stamp}
+        return rows.record_ruff_attempts(tmp_path, [receipt])
+
+    return {
+        "outcomes": (rows.OUTCOMES_FILE, lambda n: rows.record_finding_outcomes(tmp_path, [rows.verdict_outcome(
+            **verdict(n), started_at=stamp, recorded_at=stamp, finding_ids=["F1"])])),
+        "publications": (rows.PUBLICATIONS_FILE, lambda n: rows.record_publications(tmp_path, [rows.publication(
+            **verdict(n), verdict="APPROVED", published_at=stamp)])),
+        "receipts": (rows.VERDICT_RECEIPTS_FILE, lambda n: rows.record_verdict_receipts(tmp_path, [
+            rows.verdict_receipt(**verdict(n), verdict="APPROVED", published_at=stamp)])),
+        "ruff": (rows.RUFF_FILE, ruff),
+        "rows": (rows.ROWS_FILE, backfill),
+    }
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize("writer", ["outcomes", "publications", "receipts", "ruff", "rows"])
+def test_statistics_writer_reads_or_rewrites_the_stored_file_under_the_lock(monkeypatch, tmp_path, writer):
+    """Defect class: a writer parses the lines already stored, or rewrites the file, while it holds the rows lock, so
+    every other writer waits longer the larger the file is."""
+    from lu_machinery.api import model_stats_rows as rows
+
+    name, store = _stats_writers(tmp_path)[writer]
+    path = tmp_path / rows.ROWS_DIR / name
+    assert store(1) == store(2) == 1
+    inode, holding, parsed = path.stat().st_ino, [], []
+    real_locked, real_load = rows._locked, rows._load_line
+
+    @contextlib.contextmanager
+    def locked(*args, **kwargs):
+        with real_locked(*args, **kwargs) as held:
+            holding.append(True)
+            try:
+                yield held
+            finally:
+                holding.pop()
+
+    def load(line):
+        parsed.append(bool(holding))
+        return real_load(line)
+
+    monkeypatch.setattr(rows, "_locked", locked)
+    monkeypatch.setattr(rows, "_load_line", load)
+    assert store(3) == 1
+    assert parsed.count(False) >= 2 and True not in parsed
+    assert path.stat().st_ino == inode and len(path.read_bytes().splitlines()) == 3
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize("change", ["appended", "half-written", "replaced"])
+@pytest.mark.parametrize("writer", ["outcomes", "publications", "receipts", "ruff", "rows"])
+def test_line_stored_between_the_read_and_the_lock_is_missed(monkeypatch, tmp_path, writer, change):
+    """Defect class: a writer that read the file before it got the lock overlooks what another writer stored meanwhile
+    (a line, the rest of a line whose first half was already there, or an older release's backfill that puts a longer
+    copy in the file's place) and stores the same entry twice or loses a line."""
+    from lu_machinery.api import model_stats_rows as rows
+
+    name, store = _stats_writers(tmp_path)[writer]
+    path = tmp_path / rows.ROWS_DIR / name
+    assert store(1) == store(2) == 1
+    complete = path.read_bytes()
+    first, second = complete.splitlines(keepends=True)
+    path.write_bytes(first + (second[:20] if change == "half-written" else b""))
+    real_locked = rows._locked
+
+    @contextlib.contextmanager
+    def locked(*args, **kwargs):
+        if change == "replaced":
+            copy = path.with_name("copy")
+            copy.write_bytes(second + first)
+            os.replace(copy, path)
+        else:
+            with path.open("ab") as stream:
+                stream.write(complete[path.stat().st_size:])
+        with real_locked(*args, **kwargs) as held:
+            yield held
+
+    monkeypatch.setattr(rows, "_locked", locked)
+    assert store(2) == 0
+    assert sorted(path.read_bytes().splitlines(keepends=True)) == sorted([first, second])
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_backfill_keeps_the_lock_for_all_rows_at_once(monkeypatch, tmp_path):
+    """Defect class: a backfill with many rows to write holds the rows lock until the last one, so a verdict or a
+    settlement that waits meanwhile is refused; or a batch boundary loses or repeats a row."""
+    from lu_machinery.api import model_stats_rows as rows
+
+    _name, store = _stats_writers(tmp_path)["rows"]
+    template = tmp_path / "tasks" / "review-0.json"
+    store(0)
+    for number in range(1, 6):
+        template.with_name(f"review-{number}.json").write_text(
+            template.read_text().replace("review-0", f"review-{number}"))
+    monkeypatch.setattr(rows, "_BACKFILL_BATCH", 2, raising=False)
+    real_locked, held = rows._locked, []
+
+    @contextlib.contextmanager
+    def locked(*args, **kwargs):
+        with real_locked(*args, **kwargs) as path:
+            before = len(path.read_bytes().splitlines())
+            yield path
+            held.append(len(path.read_bytes().splitlines()) - before)
+
+    monkeypatch.setattr(rows, "_locked", locked)
+    assert rows.backfill(tmp_path / "tasks", tmp_path) == {
+        "added": 5, "already_present": 1, "refreshed": 0, "settled_records": 6}
+    assert held == [2, 2, 1]
+    assert {row["task_id"] for row in rows.read_rows(tmp_path)[0]} == {f"review-{n}" for n in range(6)}
 
 
 @pytest.mark.usefixtures("configured_roots")

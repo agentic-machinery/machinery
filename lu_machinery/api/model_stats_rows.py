@@ -51,11 +51,11 @@ import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
 from lu_machinery.api.opsec_scan import scan_text
@@ -1371,6 +1371,9 @@ def rows_path(batch_state_dir: Path) -> Path:
 
 # A settlement never waits longer than this for the rows lock; the backfill repairs a row it skipped.
 SETTLEMENT_LOCK_WAIT_S = 5.0
+_LOCK_POLL_S = 0.05
+# Rows a backfill writes per hold of the lock: it re-reads each one's sidecar there, and other writers wait.
+_BACKFILL_BATCH = 64
 _NOFOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -1400,10 +1403,67 @@ def _locked(batch_state_dir: Path, wait_s: float | None = None) -> Iterator[Path
                     if time.monotonic() >= deadline:
                         raise TimeoutError("the model-stats rows lock is busy") from None
                     # flock has no timeout; this poll interval bounds a settlement's wait to wait_s.
-                    time.sleep(0.05)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+                    time.sleep(_LOCK_POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         yield directory / ROWS_FILE
     finally:
         os.close(fd)
+
+
+class _LedgerLines:
+    """The lines of one append-only file, read before the lock is taken and completed under it.
+
+    Parsing a whole ledger takes longer than another writer waits, so a writer reads the file first and, once it
+    holds ``rows.lock``, only the lines added since. The backfill of an older release replaces ``rows.jsonl`` with a
+    copy that has more lines; such a file is read again from its start. The open file keeps its inode from being
+    reused, so a replacement is always seen.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._stream: BinaryIO | None = None
+        self._offset = 0
+
+    def __enter__(self) -> _LedgerLines:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._stream is not None:
+            self._stream.close()
+
+    def unread(self, *, locked: bool = False) -> Iterator[bytes]:
+        """Each line not returned yet. Without the lock, a last line that is still being written is left for later."""
+        try:
+            stream = os.fdopen(_open(self._path, os.O_RDONLY), "rb")
+        except FileNotFoundError:
+            return
+        if self._stream is not None and os.path.samestat(os.fstat(self._stream.fileno()), os.fstat(stream.fileno())):
+            stream.close()
+        else:
+            if self._stream is not None:
+                self._stream.close()
+            self._stream, self._offset = stream, 0
+        self._stream.seek(self._offset)
+        for line in self._stream:
+            if not locked and not line.endswith(b"\n"):
+                return
+            self._offset += len(line)
+            yield line
+
+
+def _entries(lines: Iterable[bytes], valid: Callable[[object], bool], counts: Counter[str]) -> list[dict[str, Any]]:
+    """The entries of a ledger's lines; a line without the writer's shape is counted and skipped."""
+    entries = []
+    with pinned_catalog_reading():
+        for line in lines:
+            try:
+                entry = _load_line(line)
+            except (ValueError, RecursionError):
+                entry = None
+            if not valid(entry):
+                counts["malformed_lines"] += 1
+                continue
+            entries.append(entry)
+    return entries
 
 
 def _line(row: Mapping[str, Any]) -> bytes:
@@ -1604,29 +1664,23 @@ def _publication_lines(path: Path, counts: Counter[str]) -> list[dict[str, Any]]
     except FileNotFoundError:
         counts["missing"] += 1
         return []
-    entries = []
-    with os.fdopen(fd, "rb") as stream, pinned_catalog_reading():
-        for line in stream:
-            try:
-                entry = _load_line(line)
-            except (ValueError, RecursionError):
-                entry = None
-            if not _publication_ok(entry):
-                counts["malformed_lines"] += 1
-                continue
-            entries.append(entry)
+    with os.fdopen(fd, "rb") as stream:
+        entries = _entries(stream, _publication_ok, counts)
     counts["lines"] = len(entries)
     return entries
 
 
-def publication_key(entry: Mapping[str, Any]) -> tuple[str, int | str, int, str, str]:
+def publication_key(entry: Mapping[str, Any], *,
+                    identity: Callable[[str], int | str] = repository_identity) -> tuple[str, int | str, int, str, str]:
     """Identify one task's verdict for one PR head, including across a repository rename."""
-    return (entry["task_id"], repository_identity(entry["repository"]), entry["pr"], entry["head"], entry["verdict"])
+    return (entry["task_id"], identity(entry["repository"]), entry["pr"], entry["head"], entry["verdict"])
 
 
 def publication_keys(batch_state_dir: Path) -> set[tuple[str, int | str, int, str, str]]:
     """The keys of every well-formed ledger line."""
-    return {publication_key(e) for e in _publication_lines(batch_state_dir / ROWS_DIR / PUBLICATIONS_FILE, Counter())}
+    identity = _identity_per_read()
+    return {publication_key(e, identity=identity)
+            for e in _publication_lines(batch_state_dir / ROWS_DIR / PUBLICATIONS_FILE, Counter())}
 
 
 def record_publications(batch_state_dir: Path, entries: Iterable[Mapping[str, Any]],
@@ -1638,6 +1692,7 @@ def record_publications(batch_state_dir: Path, entries: Iterable[Mapping[str, An
     TimeoutError when ``wait_s`` passes before the lock is free; OSError when the ledger cannot be written.
     """
     checked = []
+    identity = _identity_per_read()
     for entry in entries:
         try:
             row = dict(entry)
@@ -1650,17 +1705,26 @@ def record_publications(batch_state_dir: Path, entries: Iterable[Mapping[str, An
             raise ValueError("publication field has the wrong shape") from exc
         if not _publication_ok(snapshot):
             raise ValueError("publication field has the wrong shape")
-        checked.append((publication_key(snapshot), line))
-    with _locked(batch_state_dir, wait_s) as rows_file:
-        path = rows_file.with_name(PUBLICATIONS_FILE)
-        present = {publication_key(e) for e in _publication_lines(path, Counter())}
-        added = 0
-        for key, line in checked:
-            if key not in present:
-                _append_line(path, line)
-                present.add(key)
-                added += 1
-        return added
+        checked.append((publication_key(snapshot, identity=identity), line))
+    return _append_absent(batch_state_dir, PUBLICATIONS_FILE, checked, _publication_ok,
+                          lambda entry: publication_key(entry, identity=identity), wait_s)
+
+
+def _append_absent(batch_state_dir: Path, name: str, checked: Iterable[tuple[object, bytes]],
+                   valid: Callable[[object], bool], key: Callable[[Mapping[str, Any]], object],
+                   wait_s: float | None) -> int:
+    """Append, under ``rows.lock``, each ``(key, line)`` whose key the ledger ``name`` does not hold; the count added."""
+    with _LedgerLines(batch_state_dir / ROWS_DIR / name) as ledger:
+        present = {key(entry) for entry in _entries(ledger.unread(), valid, Counter())}
+        with _locked(batch_state_dir, wait_s) as rows_file:
+            present.update(key(entry) for entry in _entries(ledger.unread(locked=True), valid, Counter()))
+            added = 0
+            for new, line in checked:
+                if new not in present:
+                    _append_line(rows_file.with_name(name), line)
+                    present.add(new)
+                    added += 1
+            return added
 
 
 def read_publications(batch_state_dir: Path) -> tuple[dict[str, list[dict[str, Any]]], Counter[str]]:
@@ -1770,25 +1834,18 @@ def _verdict_receipt_lines(path: Path, counts: Counter[str]) -> list[dict[str, A
     except FileNotFoundError:
         counts["missing"] += 1
         return []
-    entries = []
-    with os.fdopen(fd, "rb") as stream, pinned_catalog_reading():
-        for line in stream:
-            try:
-                entry = _load_line(line)
-            except (ValueError, RecursionError):
-                entry = None
-            if not _verdict_receipt_ok(entry):
-                counts["malformed_lines"] += 1
-                continue
-            entries.append(entry)
+    with os.fdopen(fd, "rb") as stream:
+        entries = _entries(stream, _verdict_receipt_ok, counts)
     counts["lines"] = len(entries)
     return entries
 
 
-def _verdict_receipt_key(entry: Mapping[str, Any]) -> tuple[str, int | str, int, str, str, bool, str | None]:
+def _verdict_receipt_key(
+    entry: Mapping[str, Any], identity: Callable[[str], int | str],
+) -> tuple[str, int | str, int, str, str, bool, str | None]:
     return (
         entry["task_id"],
-        repository_identity(entry["repository"]),
+        identity(entry["repository"]),
         entry["pr"],
         entry["head"],
         entry["verdict"],
@@ -1802,6 +1859,7 @@ def record_verdict_receipts(
 ) -> int:
     """Append, under ``rows.lock``, each verdict receipt the local readback ledger does not hold yet."""
     checked = []
+    identity = _identity_per_read()
     for entry in entries:
         try:
             row = dict(entry)
@@ -1813,17 +1871,9 @@ def record_verdict_receipts(
             raise ValueError("verdict receipt field has the wrong shape") from exc
         if not _verdict_receipt_ok(snapshot):
             raise ValueError("verdict receipt field has the wrong shape")
-        checked.append((_verdict_receipt_key(snapshot), line))
-    with _locked(batch_state_dir, wait_s) as rows_file:
-        path = rows_file.with_name(VERDICT_RECEIPTS_FILE)
-        present = {_verdict_receipt_key(e) for e in _verdict_receipt_lines(path, Counter())}
-        added = 0
-        for key, line in checked:
-            if key not in present:
-                _append_line(path, line)
-                present.add(key)
-                added += 1
-        return added
+        checked.append((_verdict_receipt_key(snapshot, identity), line))
+    return _append_absent(batch_state_dir, VERDICT_RECEIPTS_FILE, checked, _verdict_receipt_ok,
+                          lambda entry: _verdict_receipt_key(entry, identity), wait_s)
 
 
 def read_verdict_receipts(batch_state_dir: Path) -> tuple[dict[str, list[dict[str, Any]]], Counter[str]]:
@@ -2065,21 +2115,15 @@ def _outcome_lines(path: Path, counts: Counter[str]) -> list[dict[str, Any]]:
     except FileNotFoundError:
         counts["missing"] += 1
         return []
-    entries = []
-    with os.fdopen(fd, "rb") as stream, pinned_catalog_reading():
-        for line in stream:
-            try:
-                entry = _load_line(line)
-            except (ValueError, RecursionError):
-                entry = None
-            if not _outcome_ok(entry, any_label=True):
-                counts["malformed_lines"] += 1
-                continue
-            if isinstance(entry, dict) and _is_prior_hold(entry):
-                continue
-            entries.append(entry)
+    with os.fdopen(fd, "rb") as stream:
+        entries = _outcome_entries(stream, counts)
     counts["lines"] = len(entries)
     return entries
+
+
+def _outcome_entries(lines: Iterable[bytes], counts: Counter[str]) -> list[dict[str, Any]]:
+    entries = _entries(lines, lambda entry: _outcome_ok(entry, any_label=True), counts)
+    return [entry for entry in entries if not _is_prior_hold(entry)]
 
 
 class OutcomeConflict(ValueError):
@@ -2118,8 +2162,10 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
             raise ValueError("finding outcome field has the wrong shape")
         checked.append((snapshot, line))
 
+    identity = _identity_per_read()
+
     def base_key(entry: Mapping[str, Any]) -> tuple[str, str, int | str, int, str, str]:
-        return (entry["kind"], entry["task_id"], repository_identity(entry["repository"]), entry["pr"],
+        return (entry["kind"], entry["task_id"], identity(entry["repository"]), entry["pr"],
                 entry.get("finding_id", ""), entry.get("contested_by") or "")
 
     def run_key(entry: Mapping[str, Any]) -> tuple[str, datetime] | None:
@@ -2128,10 +2174,12 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
     def key(entry: Mapping[str, Any]) -> tuple[str, str, int | str, int, str, str, tuple[str, datetime] | None]:
         return (*base_key(entry), run_key(entry))
 
-    with _locked(batch_state_dir, wait_s) as rows_file:
-        path = rows_file.with_name(OUTCOMES_FILE)
-        present: dict[tuple[str, str, int | str, int, str, str, tuple[str, datetime] | None], dict[str, Any]] = {}
-        for existing in _outcome_lines(path, Counter()):
+    present: dict[tuple[str, str, int | str, int, str, str, tuple[str, datetime] | None], dict[str, Any]] = {}
+    with _LedgerLines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE) as ledger, ExitStack() as stack:
+        for existing in _outcome_entries(ledger.unread(), Counter()):
+            present.setdefault(key(existing), existing)
+        path = stack.enter_context(_locked(batch_state_dir, wait_s)).with_name(OUTCOMES_FILE)
+        for existing in _outcome_entries(ledger.unread(locked=True), Counter()):
             present.setdefault(key(existing), existing)
 
         def legacy_match(snapshot: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -2632,8 +2680,16 @@ def _read_rows(batch_state_dir: Path) -> tuple[list[dict[str, Any]], Counter[str
     except FileNotFoundError:
         counts["missing"] += 1
         return [], counts
-    with os.fdopen(fd, "rb") as stream, pinned_catalog_reading():
-        for line in stream:
+    with os.fdopen(fd, "rb") as stream:
+        _index_rows(stream, latest, counts)
+    counts["rows"] = len(latest)
+    return list(latest.values()), counts
+
+
+def _index_rows(lines: Iterable[bytes], latest: dict[str, dict[str, Any]], counts: Counter[str]) -> None:
+    """Put each well-formed row in ``latest`` under its task id; a later line supersedes an earlier one."""
+    with pinned_catalog_reading():
+        for line in lines:
             try:
                 row = _load_line(line)
             except (ValueError, RecursionError):
@@ -2645,8 +2701,6 @@ def _read_rows(batch_state_dir: Path) -> tuple[list[dict[str, Any]], Counter[str
                 continue
             counts["lines"] += 1
             latest[row["task_id"]] = _sanitised(row)
-    counts["rows"] = len(latest)
-    return list(latest.values()), counts
 
 
 def _settled_records(tasks_dir: Path, counts: Counter[str]) -> Iterator[tuple[Path, dict[str, Any], int]]:
@@ -2693,7 +2747,7 @@ def _stale(present: Mapping[str, Any] | None, candidate: Mapping[str, Any]) -> b
 
 
 def backfill(tasks_dir: Path, batch_state_dir: Path, *, dry_run: bool = False) -> dict[str, int]:
-    """Add a row for every settled record without a current one; idempotent. Records are read outside the lock.
+    """Add a row for every settled record without a current one; idempotent. Records and stored rows are read outside the lock.
 
     A new last line supersedes an older record version, or a row whose review its record's sidecar no longer gives.
     """
@@ -2713,42 +2767,32 @@ def backfill(tasks_dir: Path, batch_state_dir: Path, *, dry_run: bool = False) -
             counts["would_refresh"] = sum(row["task_id"] in present and _stale(present[row["task_id"]], row)
                                           for _, _, row in candidates)
             return dict(sorted(counts.items()))
-        with _locked(batch_state_dir) as path:
-            present = {row["task_id"]: row for row in read_rows(batch_state_dir)[0]}
-            written = []
-            for source, record, row in candidates:
-                stored = present.get(row["task_id"])
-                if _stale(stored, row):
-                    # Role and the payload can both follow the sidecar, including when the unlocked
-                    # payload is null. Re-read under the lock before this row replaces a stored one.
-                    row = summary_row(source, record, row["source_mtime_ns"]) or row
-                if _stale(stored, row):
-                    written.append(row)
-            counts["added"] = sum(row["task_id"] not in present for row in written)
-            counts["refreshed"] = len(written) - counts["added"]
-            counts["already_present"] = len(candidates) - len(written)
-            if written:
-                # The existing lines, then the new ones last, so a new line supersedes an older row of its task id.
-                temporary = path.with_name(f".{ROWS_FILE}.{os.getpid()}.{time.time_ns()}.tmp")
-                try:
-                    with os.fdopen(_open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as stream:
-                        try:
-                            with os.fdopen(_open(path, os.O_RDONLY), "rb") as existing:
-                                tail = b"\n"
-                                while chunk := existing.read(1 << 20):
-                                    stream.write(chunk)
-                                    tail = chunk[-1:]
-                                if tail != b"\n":
-                                    stream.write(b"\n")
-                        except FileNotFoundError:
-                            pass
-                        for row in written:
-                            stream.write(_line(row))
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(temporary, path)
-                finally:
-                    temporary.unlink(missing_ok=True)
+        latest: dict[str, dict[str, Any]] = {}
+        written: Counter[str] = Counter()
+        with _LedgerLines(rows_path(batch_state_dir)) as ledger:
+            _index_rows(ledger.unread(), latest, Counter())
+            due = [item for item in candidates if _stale(latest.get(item[2]["task_id"]), item[2])]
+            for start in range(0, len(due), _BACKFILL_BATCH):
+                if start:
+                    # Longer than a waiting writer's poll interval, so it gets the lock between two batches.
+                    time.sleep(2 * _LOCK_POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+                with _locked(batch_state_dir) as path:
+                    _index_rows(ledger.unread(locked=True), latest, Counter())
+                    lines = []
+                    for source, record, row in due[start:start + _BACKFILL_BATCH]:
+                        stored = latest.get(row["task_id"])
+                        if _stale(stored, row):
+                            # Role and the payload can both follow the sidecar, including when the unlocked
+                            # payload is null. Re-read under the lock before this row replaces a stored one.
+                            row = summary_row(source, record, row["source_mtime_ns"]) or row
+                        if _stale(stored, row):
+                            lines.append(_line(row))
+                            written["added" if stored is None else "refreshed"] += 1
+                    if lines:
+                        # Appended, never rewritten: a last line supersedes an older row of its task id.
+                        _append_line(path, b"".join(lines))
+        counts["added"], counts["refreshed"] = written["added"], written["refreshed"]
+        counts["already_present"] = len(candidates) - written.total()
     return dict(sorted(counts.items()))
 
 
@@ -2939,17 +2983,8 @@ def record_ruff_attempts(batch_state_dir: Path, receipts: Iterable[Mapping[str, 
     receipts = list(receipts)
     if not all(_ruff_ok(receipt) for receipt in receipts):
         raise ValueError("malformed Ruff attempt receipt")
-    with _locked(batch_state_dir):
-        path = ruff_path(batch_state_dir)
-        present = {_observation(receipt) for receipt in _ruff_lines(path, Counter())}
-        added = 0
-        for receipt in receipts:
-            observed = _observation(receipt)
-            if observed not in present:
-                _append_line(path, _line(receipt))
-                present.add(observed)
-                added += 1
-        return added
+    return _append_absent(batch_state_dir, RUFF_FILE, [(_observation(receipt), _line(receipt)) for receipt in receipts],
+                          _ruff_ok, _observation, None)
 
 
 def _state_path(batch_state_dir: Path) -> Path:
