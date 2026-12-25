@@ -611,6 +611,7 @@ def test_running_work_says_what_it_could_not_read(work_store) -> None:
         work_store.add("writer-" + "x" * 90 + name, 1)
     reported = {row["id"] for row in workers_collect.collect_local_workers_for_reporter(tasks_dir=work_store.tasks)}
     assert len(reported) == 2 and all(name.startswith("writer-xxx") for name in reported)
+    assert workers_collect._build_workers_payload(tasks_dir=work_store.tasks)["counts"]["skipped"] == 2  # the public route's contract
     (work_store.tasks / "damaged.json").write_text('{"task_id": "damaged", "status": "runn', encoding="utf-8")
     for _again in range(2):  # a second look at the same damaged file still says so
         assert workers_collect.running_work(work_store.ctx)["complete"] is False
@@ -619,10 +620,17 @@ def test_running_work_says_what_it_could_not_read(work_store) -> None:
     odd = workers_collect.running_work(work_store.ctx)
     assert (odd["complete"], odd["total"]) == (False, 2)
     work_store.wait("healthy", 3)
-    for wrong in ({"task_id": ["not", "text"]}, {"repo": ["not", "text"]}):
+    for wrong in ({"task_id": ["not", "text"]}, {"repo": ["not", "text"]}, {"limits": [None]}):
         work_store.wait("strange", 4, **wrong)
         odd = workers_collect.running_work(work_store.ctx)
         assert (odd["queue_readable"], odd["waiting"]) == (False, 1)
+    work_store.wait("strange", 4, queued_at=["not", "a time"])
+    assert workers_collect.running_work(work_store.ctx)["waiting"] == 2
+    work_store.wait("strange", 4)
+    (work_store.tasks / "strange.json").write_text("{", encoding="utf-8")
+    odd = workers_collect.running_work(work_store.ctx)
+    assert (odd["queue_readable"], odd["waiting"]) == (False, 1)
+    (work_store.tasks / "strange.json").unlink()
     (work_store.tasks / queue.DIRECTORY / "strange.json").unlink()
     (work_store.tasks / queue.DIRECTORY / "damaged.json").write_text("{", encoding="utf-8")
     assert workers_collect.running_work(work_store.ctx)["queue_readable"] is False

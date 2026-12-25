@@ -1022,14 +1022,15 @@ def test_coordinator_detail_snapshot_serves_canonical_aliases_etag_404_and_refus
 
 
 @pytest.mark.usefixtures("public_registry")
-@pytest.mark.parametrize(("reading_age", "confirmed", "shown"), [
-    (5, {"machinery", "kubedojo-labs"}, True),
-    (5, {"kubedojo-labs"}, False),  # GitHub's next reading no longer calls it public
-    (VISIBILITY_FRESHNESS_BOUND_S + 1, {"machinery", "kubedojo-labs"}, False),  # nobody confirmed it since
-    (5, None, True),  # no newer decision: the brief's own reading still holds
+@pytest.mark.parametrize(("confirmed", "decision_age", "withdrawn", "shown"), [
+    ({"machinery", "kubedojo-labs"}, 5, False, True),
+    ({"kubedojo-labs"}, 5, False, False),  # GitHub's latest reading no longer calls it public
+    ({"machinery", "kubedojo-labs"}, VISIBILITY_FRESHNESS_BOUND_S + 1, False, False),  # nobody confirmed it since
+    ({"machinery", "kubedojo-labs"}, 5, True, False),  # the next reading failed, so the collector took the decision back
+    (None, 0, False, False),  # no decision yet
 ])
 def test_a_stored_brief_serves_a_task_title_only_while_its_repository_is_confirmed_public(
-    tmp_path: Path, reading_age: float, confirmed: set[str] | None, shown: bool,
+    tmp_path: Path, confirmed: set[str] | None, decision_age: float, withdrawn: bool, shown: bool,
 ) -> None:
     """Defect class: a stored brief shows the title of a task after GitHub's confirmation expired or was withdrawn."""
     ctx = fixture_context(tmp_path)
@@ -1039,11 +1040,12 @@ def test_a_stored_brief_serves_a_task_title_only_while_its_repository_is_confirm
     assert registry is not None
     if confirmed is not None:
         pairs = frozenset(pair for pair in registry if pair[0] in confirmed)
-        writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now))
+        writer.publish_visibility(snapshot_store.VisibilityProof(registry, pairs, now - decision_age))
+    if withdrawn:
+        writer.publish_visibility(None)
     item = {"task_id": "job", "title": "Repair the queue", "title_withheld": False, "repository": "machinery"}
     brief = {
         "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None}]},
-        "repo_status": {"observed_at": datetime.fromtimestamp(now - reading_age, UTC).isoformat()},
     }
     writer.write_snapshot(
         key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),

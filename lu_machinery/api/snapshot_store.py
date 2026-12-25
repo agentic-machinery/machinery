@@ -1676,16 +1676,12 @@ def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs, now: float) -> bool:
-    """Drop the task titles of a stored brief that GitHub no longer confirms as public; True when one was dropped.
+def _withhold_unconfirmed_titles(brief: dict[str, Any], confirmed: PublicPairs) -> bool:
+    """Drop the task titles of a stored brief that ``confirmed``, GitHub's latest decision, no longer covers.
 
-    The brief checked them against the pull request reading that ``repo_status`` names, so they last as long as that
-    reading does. ``confirmed`` is the latest decision and may already be narrower.
+    True when one was dropped.
     """
-    status, running = brief.get("repo_status"), brief.get("running")
-    reading = panel_values.parse_iso_datetime(status.get("observed_at")) if isinstance(status, dict) else None
-    current = reading is not None and visibility_epoch_is_current(reading.timestamp(), now)
-    public = {key for key, _slug in confirmed} if current else set()
+    running, public = brief.get("running"), {key for key, _slug in confirmed}
     dropped = False
     for item in (running.get("items") or ()) if isinstance(running, dict) else ():
         if item.get("title") is not None and item.get("repository") not in public:
@@ -1734,7 +1730,7 @@ def _apply_dynamic_aging(
 
     if spec.aging_kind == "monitor_brief":
         data = _load_json_dict(record.body)
-        if data is None or not _withhold_unconfirmed_titles(data, options.get("confirmed_public") or frozenset(), now):
+        if data is None or not _withhold_unconfirmed_titles(data, options.get("confirmed_public") or frozenset()):
             return record.body, record.etag, False
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         return body, compute_etag(body), False
@@ -2082,9 +2078,8 @@ class SnapshotServeMiddleware:
         else:
             extra_options = {**options, "trusted": is_trusted}
             if spec.aging_kind == "monitor_brief":
-                # Without a published decision the registry and the age of the brief's own reading decide.
-                decided = reader.current_visibility()
-                extra_options["confirmed_public"] = decided.confirmed if decided is not None else registry_public_pairs()
+                decided = reader.current_visibility()  # None: GitHub confirms nothing now, so no title is served
+                extra_options["confirmed_public"] = decided.confirmed if decided is not None else frozenset()
             injected_telemetry = False
             if spec.aging_kind == "orient":
                 orient_telemetry = await _resolve_orient_session_telemetry(request)

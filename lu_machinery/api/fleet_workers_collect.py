@@ -298,7 +298,9 @@ def collect_delegate_workers(
     now: datetime | None = None,
     tally: SkipTally | None = None,
     on_error: Callable[[Path, OSError], None] | None = None,
+    shorten_ids: bool = False,
 ) -> list[CollectedWorker]:
+    """The live workers of one task store. An id too long for a row is skipped and counted, or shortened."""
     clock = now or datetime.now(UTC)
     rows: list[CollectedWorker] = []
     batch = collector_task_batch(tasks_dir)
@@ -367,7 +369,8 @@ def collect_delegate_workers(
         mapped = _delegate_state(stored, alive=alive, pid=task.get("pid"))
         if mapped is None:
             continue
-        task_id = _worker_id_token(_short_id(str(task.get("task_id") or entry.stem)), tally=tally)
+        name = str(task.get("task_id") or entry.stem)
+        task_id = _worker_id_token(_short_id(name) if shorten_ids else name, tally=tally)
         agent = _agent_token(task.get("agent"))
         if task_id is None or agent is None:
             continue
@@ -729,7 +732,7 @@ def collect_local_workers_for_reporter(
     clock = now or datetime.now(UTC)
     store = tasks_dir or delegate_router._tasks_dir()
     failures: list[OSError] = []
-    workers = collect_delegate_workers(store, now=clock, on_error=lambda _path, error: failures.append(error))
+    workers = collect_delegate_workers(store, now=clock, on_error=lambda _path, error: failures.append(error), shorten_ids=True)
     if not os.access(store, os.R_OK | os.X_OK) or any(not isinstance(error, FileNotFoundError) for error in failures):
         return None  # reported as unknown: no rows would read as an idle server
     return [worker_row_dict(item.row) for item in workers[:200]]
@@ -813,30 +816,27 @@ def _changed_at(directory: Path) -> float:
 def _queued_starts(tasks_dir: Path) -> tuple[list[dict[str, Any]], set[str], bool]:
     """The starts that wait, those whose task record already speaks for them, and whether every ticket could be read.
 
-    The queue itself skips a damaged ticket.
+    Each ticket is read by itself, so a damaged one, or one with a damaged task record, costs no other its row.
     """
-    seen: set[str] = set()
+    waiting: list[dict[str, Any]] = []
+    answered: set[str] = set()
     readable = True
     try:
-        for name in os.listdir(tasks_dir / queue.DIRECTORY):
-            if not name.endswith(".json"):
-                continue
-            try:
-                task_id = placement._read_json(tasks_dir / queue.DIRECTORY / name).get("task_id")
-            except FileNotFoundError:  # it started or ended meanwhile
-                continue
-            except (OSError, ValueError):
-                task_id = None
-            if isinstance(task_id, str):
-                seen.add(task_id)
+        paths = [tasks_dir / queue.DIRECTORY / name for name in os.listdir(tasks_dir / queue.DIRECTORY) if name.endswith(".json")]
+    except OSError as error:  # without the directory nothing ever waited here
+        return [], set(), isinstance(error, FileNotFoundError)
+    for path in paths:
+        try:
+            ticket = queue._load(path)
+            if ticket is None:
+                readable = readable and not path.exists()  # one that is gone started or ended meanwhile
+            elif queue._answered(queue._own_record(ticket, tasks_dir)):
+                answered.add(ticket["task_id"])
             else:
-                readable = False
-        waiting = queue.rows(tasks_dir)
-        return waiting, seen - {start["task_id"] for start in waiting}, readable
-    except FileNotFoundError:  # nothing ever waited here
-        return [], set(), True
-    except (OSError, ValueError, KeyError, TypeError):
-        return [], set(), False
+                waiting.append({**ticket, "waiter_alive": queue._alive(ticket)})
+        except (OSError, ValueError, KeyError, TypeError):
+            readable = False
+    return waiting, answered, readable
 
 
 def _peer_work(ctx: MonitorContext, now: datetime) -> tuple[list[dict[str, Any]], list[str]]:
@@ -879,7 +879,7 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     scan = delegate_router._active_snapshot_tasks(ctx)
     if pinned_at is not None and (
         _changed_at(tasks_dir / queue.DIRECTORY) >= pinned_at - _CLOCK_SLACK_S
-        or answered - {record.get("task_id") for _path, record in scan["active_records"] or ()}
+        or answered - {str(record.get("task_id")) for _path, record in scan["active_records"] or ()}
     ):
         scan = Context().run(delegate_router._active_snapshot_tasks, ctx)
     active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
@@ -934,16 +934,17 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     for start in queued:
         if start["task_id"] in items:
             continue
+        title = start.get("title")  # an older release wrote none
         try:
-            item = row({**start, "started_at": start["queued_at"]}, title="Review" if start["priority"] == "review" else start["title"],
-                       state="waiting" if start["waiter_alive"] else "waiting_gone")
-        except (TypeError, ValueError, AttributeError):
+            item = row({**start, "started_at": start["queued_at"]}, state="waiting" if start["waiter_alive"] else "waiting_gone",
+                       title="Review" if start["review"] else title if isinstance(title, str) else None)
+            item["limits"] = [limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)]
+            item["server"] = item["server"] if start["server"] else None
+        except (TypeError, ValueError, AttributeError, KeyError):
             queue_readable = False
             continue
         waiting += start["waiter_alive"]
-        item["limits"] = [limit for limit in start["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)]
-        item["server"] = item["server"] if start["server"] else None
-        items[start["task_id"]] = (start["submitter"], item)
+        items[start["task_id"]] = (start.get("submitter"), item)
     return {
         "readable": active is not None, "complete": complete,
         "queue_readable": queue_readable, "unseen_servers": unseen, "total": total,
