@@ -1458,3 +1458,156 @@ def test_r2_f10_and_f11_directory_url_inputs_and_title_regex_edge_cases(tmp_path
     assert inputs_by_path["/a1/lesson-01/"]["exists"] is True
     assert any(err["file"] == "overflow.json" and "invalid_title_regex" in err["error"] for err in snap["workflow_errors"])
     assert any(err["file"] == "badinp.json" and "step_s1_invalid_inputs" in err["error"] for err in snap["workflow_errors"])
+
+
+def _a1_workflow() -> dict[str, Any]:
+    # learn-ukrainian #14576 at c75edcbe, omitting prompts, inputs, rollout and redo metadata.
+    workflow: dict[str, Any] = json.loads((Path(__file__).parents[1] / "fixtures/page_life/a1.json").read_text())
+    return workflow
+
+
+def test_legacy_audio_cannot_credit_sound_or_hide_lesson_and_lives(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    _write_json(repo / "plans/workflow/a1.json", _a1_workflow())
+    lesson = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson.parent.mkdir(parents=True)
+    lesson.write_text("export const lesson = { title: 'Hello!' };")
+    plan = repo / "plans/a1-course/lessons/lesson-01/plan.md"
+    plan.parent.mkdir(parents=True)
+    plan.write_text("# Plan")
+    _write_json(plan.with_name("receipt.json"), {
+        "ukrainian": {"sha256": "a" * 64, "russianisms": []},
+        "sound": {"old.mp3": {"text": "Hello", "heard": "Hello", "listened": True}},
+    })
+    _git_commit_all(repo, "Lesson with the previous sound format")
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert snap["workflow_errors"] == []
+    listing = page_life.project_list_response(snap)
+    assert listing["total_pages"] == 3
+    page = next(p for p in listing["pages"] if p["kind"] == "a1")
+    assert page["published"] and (page["done_count"], page["total_steps"]) == (3, 11)
+    assert [s["id"] for s in page["steps"] if s["status"] == "done"] == ["plan", "write", "auto_checks"]
+    assert page["steps"][3]["status"] == "outdated"
+    assert {"owner_read", "live_check"} <= set(page["missing_steps"])
+
+
+def test_unknown_proof_cannot_remove_other_steps_or_follow_its_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _populate_sample_repo(repo)
+    wf = _sample_bio_workflow()
+    wf["steps"].insert(1, {
+        "id": "future", "title": "Future", "proof": {"kind": "future_check", "paths": 7, "new": True},
+    })
+    _write_json(repo / "plans/workflow/bio.json", wf)
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    listing = page_life.project_list_response(snap, missing="future")
+    assert listing["total_pages"] == 2
+    for page in listing["pages"]:
+        detail = page_life.project_detail_response(snap, kind="bio", slug=page["slug"])
+        assert detail is not None
+        for row in (page, detail["page"]):
+            steps = {s["id"]: s for s in row["steps"]}
+            assert steps["future"]["status"] == "unknown"
+            assert "future_check" in steps["future"]["reason"]
+            assert steps["sources"]["status"] == "done"
+
+
+def test_a1_evidence_is_bound_to_page_time_and_every_recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No later file commit, valid sibling recording or other page can rescue a stale receipt."""
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    _write_json(repo / "plans/workflow/a1.json", _a1_workflow())
+    ctx = fixture_context(tmp_path)
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    tasks = ctx.roots.resolved_tasks_dir
+    review = {
+        "task_id": "read-a1", "run_nonce": "a" * 32, "agent": "codex", "status": "done",
+        "model": "gpt-6.2-sol", "mode": "read-only", "repo": "public", "pr": 14527, "review_profile": "ukrainian",
+    }
+    _write_json(tasks / "read-a1.json", review)
+    events = ctx.roots.batch_state_dir / "telemetry/events/public"
+    events.mkdir(parents=True, exist_ok=True)
+    verdict = telemetry_emit.review_round_event(review, pr=14527, reviewed_sha="c" * 40, review_round=1, verdict="APPROVED", now=now)
+    (events / "2026-12-25.jsonl").write_text(json.dumps(verdict) + "\n")
+
+    def at(hour: int) -> str:
+        return f"2026-12-25T{hour:02}:00:00Z"
+
+    # All files land together. The activities in the receipts happened at different times.
+    monkeypatch.setenv("GIT_AUTHOR_DATE", at(7))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", at(7))
+    teacher = {"page": "a1/lesson-01", "fingerprint": "sha256-b64:" + "A" * 43, "model": "gemini-4-neon",
+               "date": "2026-12-25", "tutor_sha256": "e" * 64, "could_count": 0, "must": [], "recorded_at": at(10),
+               "step_timestamps": {"teacher_repairs": at(11), "teacher_reread": at(11), "publish": at(14)}}
+    owner = {"page": teacher["page"], "fingerprint": "0" * 64, "recorded_at": at(13), "approved_by": "owner", "source": "#123"}
+    live = {"page": teacher["page"], "fingerprint": teacher["fingerprint"], "checked_at": at(15),
+            "url": "https://example.org/a1/lesson-01/"}
+    fact = {"word": "a", "said": "a", "instead": "", "by": 0, "away": 0.1, "vowels": [], "stress": []}
+    receipt = {"ukrainian": {"sha256": "a" * 64}, "recorded_at": at(8), "sound_recorded_at": at(9),
+               "sound": {"one.mp3": fact, "two.mp3": dict(fact)}}
+    folder = repo / "plans/a1-course/lessons/lesson-01"
+    reads = repo / "plans/teacher-reads"
+    _write_json(folder / "receipt.json", receipt)
+    (folder / "plan.md").write_text("# Plan")
+    lesson = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    lesson.parent.mkdir(parents=True)
+    lesson.write_text("export const lesson = { title: 'Hello!' };")
+    _write_json(reads / "a1/lesson-01.json", teacher)
+    _write_json(reads / "owner-reads/a1/lesson-01.json", owner)
+    _write_json(reads / "live-checks/a1/lesson-01.json", live)
+    _git_commit_all(repo, "Lesson and all receipts (#14527)")
+
+    def steps() -> dict[str, Any]:
+        snap = page_life.collect_page_life_snapshot(ctx, repo_root=repo, now=now)
+        assert not snap["workflow_errors"]
+        return {s["id"]: s for s in snap["pages"]["a1/lesson-01"]["steps"]}
+
+    valid = steps()
+    assert {s["id"]: s["reason"] for s in valid.values() if s["status"] != "done"} == {}
+    assert valid["owner_read"]["who"] == ["owner"]
+    assert valid["live_check"]["when"] == at(15)
+    cases: list[tuple[str, Path, dict[str, Any], list[dict[str, Any]]]] = [
+        ("live_check", reads / "live-checks/a1/lesson-01.json", live, [
+            {"url": "http://example.org"}, {"checked_at": at(14)}, {"checked_at": at(13)}, {"page": "a1/lesson-02"},
+            {"fingerprint": "f" * 64}, {"checked_at": "2026-12-25"},
+        ]),
+        ("owner_read", reads / "owner-reads/a1/lesson-01.json", owner, [
+            {"approved_by": "codex"}, {"source": "yes"}, {"recorded_at": at(11)}, {"fingerprint": "f" * 64},
+        ]),
+        ("teacher_read", reads / "a1/lesson-01.json", teacher, [{"recorded_at": at(8)}]),
+        ("sound", folder / "receipt.json", receipt, [
+            {"sound_recorded_at": at(7)}, {"sound": {}},
+            *[{"sound": {"one.mp3": fact, "two.mp3": {**fact, **bad}}}
+              for bad in ({"by": True}, {"said": ""}, {"instead": None}, {"stress": None}, {"listener": "transcript"})],
+        ]),
+    ]
+    for sid, path, original, faults in cases:
+        for fault in faults:
+            _write_json(path, {**original, **fault})
+            changed = steps()
+            assert changed[sid]["status"] == "outdated", (sid, fault)
+            assert changed["live_check"]["status"] != "done"
+        _write_json(path, original)
+    for key in fact:
+        broken = {k: v for k, v in fact.items() if k != key}
+        _write_json(folder / "receipt.json", {**receipt, "sound": {"one.mp3": fact, "two.mp3": broken}})
+        assert steps()["sound"]["status"] == "outdated", key
+
+
+def test_legacy_live_file_is_not_a_post_publication_check(tmp_path: Path) -> None:
+    repo = tmp_path / "content"
+    _init_git_repo(repo)
+    wf = _a1_workflow()
+    live = wf["steps"][-1]
+    live["proof"] = {"kind": "file", "path": "plans/teacher-reads/a1/{slug}.json"}
+    wf["steps"] = [wf["steps"][-2], live]
+    wf["steps"][0]["needs"] = []
+    _write_json(repo / "plans/workflow/a1.json", wf)
+    _write_json(repo / "plans/teacher-reads/a1/lesson-01.json", {"page": "a1/lesson-01"})
+    page = repo / "site/src/data/a1/lessons/lesson-01/lesson.ts"
+    page.parent.mkdir(parents=True)
+    page.write_text("export const lesson = { title: 'Hello!' };")
+    _git_commit_all(repo, "Lesson with an ordinary teacher record")
+    snap = page_life.collect_page_life_snapshot(fixture_context(tmp_path), repo_root=repo)
+    assert [s["status"] for s in snap["pages"]["a1/lesson-01"]["steps"]] == ["done", "missing"]
