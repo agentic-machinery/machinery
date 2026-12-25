@@ -475,6 +475,14 @@ def build_report(day: date, *, deadline: float | None = None) -> dict[str, Any]:
     task_store_error = None
     digest = Digest([])
 
+    def relevant_index(row: Any) -> bool:
+        if row.task_id:
+            digest.task_ids.add(row.task_id)
+        if row.agent:
+            digest.agent_names.add(row.agent)
+        finished = store.parse_utc_timestamp(row.finished_at or None)
+        return row.status not in store.TERMINAL or finished is None or start <= finished < end
+
     def relevant(record: dict) -> bool:
         # Even old identities redact today's journal. Preserve malformed lifecycles for the error count.
         if task_id := _text(record, "task_id"):
@@ -488,7 +496,7 @@ def build_report(day: date, *, deadline: float | None = None) -> dict[str, Any]:
         return status not in store.TERMINAL or finished is None or start <= finished < end
 
     try:
-        records = store.list_tasks(strict=True, match_record=relevant)
+        records = store.list_tasks(strict=True, match_record=relevant, match_index=relevant_index)
     except (OSError, ValueError) as exc:
         digest = Digest([])  # discard partial identities too
         records = []

@@ -1003,10 +1003,14 @@ def _owner_records(
     """
     from lu_machinery.dispatcher import store
     from lu_machinery.fleet.pr_identity import ACTIVE_TASK_STATUSES, RecordRepositoryRefusal, record_repository
+    from lu_machinery.orchestration.task_record_store import TaskIndexRow
 
     branches = {pr["headRefName"] for prs in open_prs.values() for pr in prs if not pr.get("isCrossRepository")}
     named = set(handoffs.values())
     latest: dict[tuple[str, str], tuple[dict[str, Any], bool]] = {}
+
+    def candidate_index(row: TaskIndexRow) -> bool:
+        return row.task_id in named or (bool(row.worktree_branch) and row.worktree_branch in branches)
 
     def candidate(record: dict[str, Any]) -> bool:
         if record.get("status") in ACTIVE_TASK_STATUSES:
@@ -1023,7 +1027,7 @@ def _owner_records(
                 latest[key] = record, keep
         return keep
 
-    candidates = store.list_tasks(strict=True, match_record=candidate)
+    candidates = store.list_tasks(strict=True, match_record=candidate, match_index=candidate_index)
     # max() takes the first equal timestamp, including when an older run ties an active one.
     return [record for record, kept in latest.values() if not kept] + candidates
 
@@ -2354,7 +2358,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _live_candidates(
-    *named: str | None, also_keep: Callable[[dict], bool] | None = None,
+    *named: str | None,
+    also_keep: Callable[[dict], bool] | None = None,
+    also_keep_index: Callable[[Any], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Only active tasks can be live. Preserve last-run wins for each lookup by task id."""
     from lu_machinery.dispatcher import store
@@ -2369,7 +2375,11 @@ def _live_candidates(
             selected.add(record["task_id"])
         return (also_keep is not None and also_keep(record)) or record["task_id"] in selected
 
-    return store.list_tasks(strict=True, match_record=candidate)
+    def candidate_index(row: Any) -> bool:
+        return (also_keep_index is not None and also_keep_index(row)) or row.task_id in selected
+
+    index_filter = None if (also_keep is not None and also_keep_index is None) else candidate_index
+    return store.list_tasks(strict=True, match_record=candidate, match_index=index_filter)
 
 
 def _transfer_records(
@@ -2383,21 +2393,33 @@ def _transfer_records(
     """
     holders = _past_holders(data, [], repo, number, pr) | {to}
     skipped: set[str] = set()
+    head_branch = pr.get("headRefName")
+    head_oid = pr.get("headRefOid")
+
+    def candidate_index(row: Any) -> bool:
+        task_id = row.task_id
+        if (task_id in holders
+                or (row.mode != "read-only" and bool(head_branch)
+                    and head_branch in (row.publish_branch, row.worktree_branch))
+                or (row.pr == number and bool(head_oid) and row.pinned_head == head_oid)):
+            return True
+        skipped.add(task_id)
+        return False
 
     def candidate(record: dict) -> bool:
         task_id = record["task_id"]
         if _wrote_branch(record, repo, pr):
             holders.add(task_id)
         if (task_id in holders
-                or (record.get("pr") == number and record.get("pinned_head") == pr["headRefOid"])):
+                or (record.get("pr") == number and record.get("pinned_head") == head_oid)):
             return True
         skipped.add(task_id)
         return False
 
-    records = _live_candidates(also_keep=candidate)
+    records = _live_candidates(also_keep=candidate, also_keep_index=candidate_index)
     if not skipped.isdisjoint(holders):
         skipped.clear()
-        records = _live_candidates(also_keep=candidate)
+        records = _live_candidates(also_keep=candidate, also_keep_index=candidate_index)
         if not skipped.isdisjoint(holders):
             raise OwnershipError("the PR's past holders changed during the transfer")
     return records
