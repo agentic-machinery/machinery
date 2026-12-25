@@ -89,7 +89,7 @@ refuses a private repository and a task name that is recorded already. It asks n
 
 The Monitor asks no cloud session either. It reads the branches and pull requests of GitHub at most every 15 minutes,
 and the first page tells the last sign of each agent in a group of its own: started and nothing pushed yet, last
-pushed, in review, or no sign since its time limit. It never says that such an agent is running. An agent leaves the
+pushed, in review, or past its time limit without a pull request. It never says that such an agent is running. An agent leaves the
 page when its pull request is merged or closed, or a day after its time limit.
 
 ## When it does not start

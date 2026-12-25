@@ -2126,7 +2126,7 @@ for (const old of [renderBriefEnded(section({...short, state: 'partial'}), {ageH
 
 
 def test_home_page_tells_the_last_sign_of_a_cloud_agent_and_never_that_it_runs():
-    """Defect class: the first page calls a cloud agent running, hides one that is silent past its time, or shows no
+    """Defect class: the first page calls a cloud agent running, hides one that is past its time, or shows no
     group although its records could not be read."""
     _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst FOLD_PANELS = {") + r"""
 const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString();
@@ -2134,7 +2134,7 @@ const row = extra => ({task_id: 'cloud-queue', agent: 'claude', model: 'claude-o
   title: 'Repair the <queue>', private: false, title_withheld: false, started_at: ago(12), seen_at: null, pr: null, state: 'started', ...extra});
 const section = extra => ({source: 'cloud_agents', state: 'fresh', age_s: 5, bound_s: 90, reason: null, branches_age_s: 960, items: [
   row({}), row({state: 'pushed', seen_at: ago(8)}), row({state: 'in_review', pr: 77}), row({state: 'unread'}),
-  row({state: 'silent', started_at: ago(400), seen_at: ago(180)}), row({state: 'of_a_newer_release'}),
+  row({state: 'overdue', started_at: ago(400), seen_at: ago(180)}), row({state: 'of_a_newer_release'}),
 ], ...extra});
 const html = renderBriefCloud(section({}));
 const rows = html.split('<li ').slice(1);
@@ -2145,7 +2145,7 @@ for (const word of ['Started', 'Repair the &lt;queue&gt;', 'Machinery', 'claude-
 assert.match(rows[1], /Pushed[\s\S]*last push 8m ago/);
 assert.match(rows[2], /In review[\s\S]*pull request #77/);
 assert.match(rows[3], /Not known[\s\S]*its branch was not read/);
-assert.match(rows[4], /class="run-state bad">Silent[\s\S]*no sign of life since 3h/);
+assert.match(rows[4], /class="run-state bad">Overdue[\s\S]*past its time limit, last sign 3h/);
 assert.match(rows[5], /Not known[\s\S]*state unknown/);
 assert.equal(renderBriefCloud(section({items: [], branches_age_s: null})), '');
 assert.match(renderBriefCloud(section({state: 'unknown', reason: 'cloud_agents_unreadable', items: []})), /Unknown which agents work in the cloud: cloud agents unreadable/);

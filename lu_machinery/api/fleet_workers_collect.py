@@ -1044,7 +1044,7 @@ def cloud_work(ctx: MonitorContext) -> dict[str, Any]:
 
     No server of ours sees such an agent run, so ``state`` tells only its last sign: ``started`` (its branch has no
     commit since), ``pushed`` (``seen_at`` is its last commit), ``in_review``, ``unread`` (its branch was not read) or
-    ``silent`` (past its time limit). ``branches_age_s`` is the greatest age of a branch reading. Titles are for the
+    ``overdue`` (past its time limit). ``branches_age_s`` is the greatest age of a branch reading. Titles are for the
     local-only brief, like those of :func:`running_work`.
     """
     now = datetime.now(UTC)
@@ -1057,19 +1057,19 @@ def cloud_work(ctx: MonitorContext) -> dict[str, Any]:
     oldest: float | None = None
     for record in records:
         stored = git_hygiene_router.stored_repo_leftovers(ctx, record["repository"])
-        report, age_s = stored if stored is not None and isinstance(stored[0], dict) else ({}, 0.0)
+        report: dict[str, Any] = stored[0] if stored is not None and isinstance(stored[0], dict) else {}
         pulls_read, pull = _pull_request_of(report.get("repository"), record["branch"], record["started_at"])
         branches = report.get("remote_branches") if pulls_read else None
         if pull is not None and pull["state"] != "open":
             continue
         started, seen = record["started_at"], None
         if isinstance(branches, list):
-            oldest = max(oldest or 0.0, age_s + git_hygiene_router.LEFTOVERS_GITHUB_REFRESH_S)
+            oldest = max(oldest or 0.0, (stored[1] if stored is not None else 0.0) + git_hygiene_router.LEFTOVERS_GITHUB_REFRESH_S)
             pushed = next((row["last_commit_at"] for row in branches if row["name"] == record["branch"]), None)
             commit = panel_values.parse_iso_datetime(pushed)
             seen = commit if commit is not None and commit > started else None  # an older one is where the branch began
-        state = "in_review" if pull is not None else "silent" if now > record["until"] else (
-            "unread" if not isinstance(branches, list) else "pushed" if seen is not None else "started")
+        state = "in_review" if pull is not None else "unread" if not isinstance(branches, list) else (
+            "overdue" if now > record["until"] else "pushed" if seen is not None else "started")
         row = shown({"task_id": record["task_id"], "agent": "claude", "model": record["model"], "claude_account": record["account"],
                      "repo": record["repository"], "started_at": started.isoformat()}, review=False)
         # Its record alone says in plain words what it works on; it goes only to public repositories.

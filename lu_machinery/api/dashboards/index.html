@@ -329,7 +329,7 @@ const CLOUD_SIGNS = {
   pushed: item => ["ok", "Pushed", `last push ${relative(item.seen_at)}`],
   in_review: item => ["ok", "In review", `pull request #${item.pr}`],
   unread: item => ["warn", "Not known", `started ${relative(item.started_at)}, its branch was not read`],
-  silent: item => ["bad", "Silent", `no sign of life since ${relative(item.seen_at || item.started_at)}`],
+  overdue: item => ["bad", "Overdue", `past its time limit, last sign ${relative(item.seen_at || item.started_at)}`],
 };
 
 function cloudRow(item) {

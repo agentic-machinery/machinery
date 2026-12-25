@@ -935,7 +935,7 @@ def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_stor
     """Defect class: a cloud agent is called running, or idle although it pushed; the commit that its branch began with
     counts as its work; a merged one whose branch is gone stays on the page as if it had pushed nothing, or an old pull
     request of a branch with the same name takes a working one off the page; an unread
-    branch passes for an empty one; an unconfirmed title is shown."""
+    branch passes for an empty one or for a late agent; an unconfirmed title is shown."""
     from lu_machinery.api import git_hygiene_router
     from lu_machinery.ci import cloud_agents
 
@@ -949,11 +949,11 @@ def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_stor
 
     for number, name in enumerate(("quiet", "begun", "pushed", "review", "merged")):
         begin(name, 2 - number / 10)
-    begin("silent", 7)
+    begin("late", 7)
     begin("unread", 0.5, work_store.unconfirmed)
     pushed = (now - timedelta(minutes=8)).isoformat()
     branches = [{"name": f"claude/cloud-{name}", "last_commit_at": at} for name, at in (
-        ("begun", (now - timedelta(days=1)).isoformat()), ("pushed", pushed), ("review", pushed), ("silent", (now - timedelta(hours=5)).isoformat()))]
+        ("begun", (now - timedelta(days=1)).isoformat()), ("pushed", pushed), ("review", pushed), ("late", (now - timedelta(hours=5)).isoformat()))]
     reports = {work_store.public: ({"repository": "Own/Name", "remote_branches": branches}, 60.0)}
     monkeypatch.setattr(git_hygiene_router, "stored_repo_leftovers", lambda _ctx, key: reports.get(key))
     index = git_hygiene_router._PrIndex(ready=True, rows={
@@ -963,14 +963,14 @@ def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_stor
 
     work = workers_collect.cloud_work(work_store.ctx)
     assert [(row["task_id"], row["state"], row["pr"], row["seen_at"] is not None) for row in work["items"]] == [
-        ("silent", "silent", None, True), ("quiet", "started", None, False), ("begun", "started", None, False),
+        ("late", "overdue", None, True), ("quiet", "started", None, False), ("begun", "started", None, False),
         ("pushed", "pushed", None, True), ("review", "in_review", 2, True), ("unread", "unread", None, False),
     ]
     assert (work["items"][1]["title"], work["items"][1]["claude_account"], work["items"][1]["model"]) == ("Work of quiet", "a", "claude-opus-5-6")
     assert (work["items"][-1]["title"], work["items"][-1]["title_withheld"]) == (None, True)
     assert work["branches_age_s"] == 60.0 + 15 * 60
     index.ready, index.rows = False, {}  # the pull requests are not read yet, so nobody knows whether one was merged
-    assert {row["state"] for row in workers_collect.cloud_work(work_store.ctx)["items"]} == {"silent", "unread"}
+    assert {row["state"] for row in workers_collect.cloud_work(work_store.ctx)["items"]} == {"unread"}
 
 
 @pytest.mark.parametrize("ticket_gone", [True, False])
