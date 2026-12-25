@@ -1,0 +1,352 @@
+"""API, contract, reconciliation, brief, and home-page tests for /api/state/owner-orders/v1 (#3024)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.requests import Request
+
+from lu_machinery.api import (
+    main as api_main,
+)
+from lu_machinery.api import (
+    orient_steering,
+    owner_orders_router,
+    planning,
+    route_contracts,
+    snapshot_store,
+    state_helpers,
+)
+from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.api.product_contribution import EMPTY
+from lu_machinery.config_layer import load_config_data
+from lu_machinery.orchestration.fleet_repos import FleetRepo
+from lu_machinery.signals.registry import load_registry
+
+
+def _make_cli(tmp_path: Path) -> Path:
+    cli = tmp_path / "fake-driver-state"
+    cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+    return cli
+
+
+def _sample_cli_payload(items: list[dict], *, as_of: str = "2026-12-25T11:00:00Z") -> str:
+    return json.dumps({
+        "schema": "owner_orders.v1",
+        "as_of": as_of,
+        "min_age_days": 3.0,
+        "limit": 10,
+        "counts": {
+            "total_active": 12,
+            "by_kind": {"operator_order": 8, "decision": 2, "standing_order": 2},
+            "by_kind_and_age": {
+                k: {"<1d": 0, "1-3d": 0, "3-7d": 1, "7-14d": 1, "14-30d": 0, ">=30d": 0}
+                for k in ("operator_order", "decision", "standing_order")
+            },
+            "dispositions": {
+                "red_standing_steps": sum(1 for i in items if i["category"] == "standing_step"),
+                "proven_standing_steps": 1,
+                "unproven_action_over_3d": sum(1 for i in items if i["category"] != "standing_step"),
+                "recent_under_3d": 1,
+                "proven_pending_close": 1,
+                "standing_rules_apart": 1,
+                "non_actionable_decisions": 1,
+                "joined_duplicates_and_children": 0,
+                "not_entered_owner_messages": sum(1 for i in items if i["category"] == "not_entered"),
+            },
+            "unproven_total": len(items),
+            "groups_total": len(items),
+            "shown": len(items),
+            "overflow": 0,
+        },
+        "reduction_method": "Standing rules apart; duplicates joined; top 10 shown.",
+        "items": items,
+    })
+
+
+def _item(
+    item_id: str,
+    *,
+    kind: str = "operator_order",
+    category: str = "order",
+    issues: list[str] | None = None,
+    summary: str = "Implement deterministic check",
+    red_flags: list[str] | None = None,
+    qualifying_count: int = 0,
+    standing_check: dict | None = None,
+) -> dict:
+    return {
+        "id": item_id,
+        "alias": None,
+        "kind": kind,
+        "category": category,
+        "lane": "cto",
+        "owner": "claude-cto",
+        "status": "open",
+        "created_utc": "2026-12-20T10:00:00Z",
+        "age_days": 5.0,
+        "target_utc": None,
+        "overdue": False,
+        "summary": summary,
+        "summary_withheld": False,
+        "issues": issues or [],
+        "issue_state": "linked" if issues else "missing",
+        "red_flags": red_flags or ["unproven_over_3d"],
+        "missing": "no verification proof",
+        "standing_check": standing_check,
+        "proof": {"evidence_count": qualifying_count, "qualifying_count": qualifying_count, "last_evidence_at": None},
+        "joined_ids": [],
+        "cost_score": 3,
+    }
+
+
+def _repos() -> dict[str, FleetRepo]:
+    return {
+        "machinery": FleetRepo(
+            key="machinery", local_name="machinery", github="agentic-machinery/machinery",
+            role="public-infra", visibility="public", default=False,
+        ),
+        "private-ops": FleetRepo(
+            key="private-ops", local_name="private-ops", github="org/private-ops",
+            role="private-ops", visibility="private", default=False,
+        ),
+    }
+
+
+def test_owner_orders_route_contract_snapshot_and_signals_registered() -> None:
+    """Defect class: /api/state/owner-orders/v1 missing from route contracts, snapshot store, schedule, or signals registry."""
+    contract = route_contracts.contract_for_route("/api/state/owner-orders/v1")
+    assert contract is not None
+    assert contract.match == "exact"
+    assert contract.mutates is False
+    assert contract.locality == "cluster_authoritative"
+    assert contract.response_schema_version == "owner_orders.v1"
+
+    assert "owner-orders:default" in snapshot_store.SNAPSHOT_SPECS_BY_KEY
+    assert "owner-orders:monitor" in snapshot_store.SNAPSHOT_SPECS_BY_KEY
+    schedule_keys = set(load_config_data("monitor_schedule.yaml")["snapshots"])
+    assert {"owner-orders:default", "owner-orders:monitor"} <= schedule_keys
+    req_default = Request({"type": "http", "method": "GET", "path": "/api/state/owner-orders/v1", "query_string": b"", "headers": []})
+    req_monitor = Request({"type": "http", "method": "GET", "path": "/api/state/owner-orders/v1", "query_string": b"view=monitor", "headers": []})
+    assert snapshot_store.resolve_request_snapshot(req_default)[0].key == "owner-orders:default"
+    assert snapshot_store.resolve_request_snapshot(req_monitor)[0].key == "owner-orders:monitor"
+
+    reg = load_registry(check_imports=False, check_runbooks=False)
+    refs = {(s.kind, s.ref) for sig in reg.signals for s in sig.surfaces}
+    assert ("route", "/api/state/owner-orders/v1") in refs
+    assert ("ui_predicate", "index.html:renderBriefOwnerOrders") in refs
+
+
+def test_owner_orders_api_reconciles_issue_state_and_withholds_private_and_owner_quotes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: closed-without-evidence issues missed, private repo refs leaked, or quoted owner speech exposed."""
+    cli = _make_cli(tmp_path)
+    monkeypatch.setenv(owner_orders_router.DRIVER_STATE_CLI_ENV, str(cli))
+    monkeypatch.setattr(owner_orders_router, "load_fleet_repos", _repos)
+
+    ctx = fixture_context(tmp_path)
+    app = api_main.create_app(ctx, product=EMPTY)
+
+    snap = planning.IssueSnapshot(
+        public=frozenset({"agentic-machinery/machinery"}),
+        aliases={"agentic-machinery/machinery": "machinery"},
+        issues={("agentic-machinery/machinery", 3024): planning.Issue(title="Order watch", body="")},
+        dependencies={},
+        unresolved=frozenset(),
+        repositories_read=1,
+        key_by_slug={"agentic-machinery/machinery": "machinery"},
+    )
+    monkeypatch.setattr(planning, "stored_issues", lambda _ctx: (snap, 5.0))
+
+    raw_items = [
+        _item("C-0001", issues=["machinery#3024"], summary="Open linked order"),
+        _item("C-0002", issues=["machinery#9999"], summary="Issue closed without tracker proof"),
+        _item("C-0003", issues=[], summary='Quoted "owner words" leak attempt'),
+        _item("C-0004", issues=["private-ops#42"], summary="Private repo order"),
+        {
+            **_item(
+                "MSG-20261221-1015",
+                kind="owner_message",
+                category="not_entered",
+                issues=[],
+                summary="Owner message of 2026-12-21 10:15Z was not entered in the tracker",
+                red_flags=["not_entered"],
+            ),
+            "status": "not_entered",
+            "summary_withheld": True,
+            "missing": "not entered in the tracker (check private owner-messages/2026-12-21.md at 10:15Z)",
+        },
+    ]
+    payload_str = _sample_cli_payload(raw_items)
+    monkeypatch.setattr(
+        owner_orders_router.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=payload_str, stderr=""),
+    )
+
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    resp = client.get("/api/state/owner-orders/v1")
+    assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-store"
+    body = resp.json()
+    assert body["response_schema_version"] == "owner_orders.v1"
+    assert body["availability"] == "available"
+    assert body["total_unproven"] == 5
+    by_id = {row["id"]: row for row in body["items"]}
+
+    assert by_id["C-0001"]["issue_state"] == "open"
+    assert by_id["C-0001"]["issues"]["public"][0]["url"] == "https://github.com/agentic-machinery/machinery/issues/3024"
+
+    assert by_id["C-0002"]["issue_state"] == "closed_without_evidence"
+    assert "closed_without_evidence" in by_id["C-0002"]["red_flags"]
+
+    assert by_id["C-0003"]["issue_state"] == "missing"
+    assert "missing_issue" in by_id["C-0003"]["red_flags"]
+    assert by_id["C-0003"]["summary_withheld"] is True
+    assert "owner words" not in by_id["C-0003"]["summary"]
+
+    assert by_id["C-0004"]["issues"]["public"] == []
+    assert by_id["C-0004"]["issues"]["private_count"] == 1
+    assert "private-ops" not in json.dumps(by_id["C-0004"])
+
+    assert by_id["MSG-20261221-1015"]["category"] == "not_entered"
+    assert "not_entered" in by_id["MSG-20261221-1015"]["red_flags"]
+
+
+def test_owner_orders_api_guard_errors_and_no_cache_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: non-loopback caller allowed, outage reported as 0 orders, or failed read cached."""
+    cli = _make_cli(tmp_path)
+    monkeypatch.setenv(owner_orders_router.DRIVER_STATE_CLI_ENV, str(cli))
+    monkeypatch.setattr(owner_orders_router, "load_fleet_repos", _repos)
+    ctx = fixture_context(tmp_path)
+    app = api_main.create_app(ctx, product=EMPTY)
+
+    # Non-loopback client refused.
+    remote = TestClient(app, base_url="http://127.0.0.1:8765", client=("192.0.2.5", 50000))
+    refused = remote.get("/api/state/owner-orders/v1")
+    assert refused.status_code == 403
+    assert refused.headers.get("cache-control") == "no-store"
+
+    local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+    assert local.get("/api/state/owner-orders/v1?view=bogus").status_code == 422
+    assert local.get("/api/state/owner-orders/v1?view=monitor&view=monitor").status_code == 422
+
+    # Exit 3 -> db_unavailable with total_unproven=None (never 0).
+    monkeypatch.setattr(
+        owner_orders_router.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=3, stdout="", stderr="db down"),
+    )
+    db_err = local.get("/api/state/owner-orders/v1").json()
+    assert db_err["availability"] == "db_unavailable"
+    assert db_err["total_unproven"] is None
+    assert db_err["items"] == []
+
+    # Invalid JSON -> invalid_payload.
+    monkeypatch.setattr(
+        owner_orders_router.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout='{"schema":"wrong"}', stderr=""),
+    )
+    bad = local.get("/api/state/owner-orders/v1").json()
+    assert bad["availability"] == "invalid_payload"
+    assert bad["total_unproven"] is None
+
+
+def test_owner_orders_in_monitor_brief_and_home_page_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: Monitor brief triggers live CLI read, omits owner_orders, or index.html misrenders count/XSS/unknown."""
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(
+        owner_orders_router,
+        "owner_orders_reading",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("build_brief must never spawn CLI")),
+    )
+    now = datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+    stored_payload = {
+        "response_schema_version": "owner_orders.v1",
+        "availability": "available",
+        "observed_at": "2026-12-25T10:59:50Z",
+        "as_of": "2026-12-25T10:59:50Z",
+        "total_unproven": 3,
+        "groups_total": 2,
+        "overflow": 0,
+        "counts": {"dispositions": {"red_standing_steps": 1}},
+        "reduction_method": "Standing rules apart.",
+        "items": [
+            {
+                **_item(
+                    "C-12563",
+                    kind="decision",
+                    category="standing_step",
+                    summary="Teacher review after each deploy <script>x</script>",
+                    red_flags=["standing_proof_stale"],
+                ),
+                "issues": {"public": [], "private_count": 0},
+                "issue_state": "missing",
+            },
+        ],
+    }
+    cache_key = state_helpers.ctx_scoped_ttl_key(ctx, "owner-orders", "reading")
+    state_helpers.cache_set(cache_key, stored_payload)
+    try:
+        brief = orient_steering.build_brief(ctx, now=now)
+    finally:
+        state_helpers.cache_invalidate(cache_key)
+
+    sec = brief["owner_orders"]
+    assert sec["state"] == "fresh"
+    assert sec["total_unproven"] == 3
+    assert sec["groups_total"] == 2
+    assert len(sec["items"]) == 1
+    assert sec["items"][0]["id"] == "C-12563"
+
+    # Verify index.html renders renderBriefOwnerOrders cleanly with XSS escaping and distinct unknown/zero states.
+    html_text = (Path(__file__).resolve().parents[2] / "lu_machinery" / "api" / "dashboards" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    assert 'id="brief-owner-orders"' in html_text
+    assert "function renderBriefOwnerOrders(" in html_text
+    node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const start = html.indexOf('function renderBriefOwnerOrders(');
+const end = html.indexOf('function renderBriefBlocked(');
+if (start < 0 || end < 0) throw new Error('renderBriefOwnerOrders not found');
+const fnSrc = html.slice(start, end);
+const ctx = {
+  briefSectionState: (sec) => ({state: sec?.state || 'unknown', ageS: sec?.age_s ?? null, boundS: sec?.bound_s ?? 90, reason: sec?.reason || null}),
+  escapeHtml: (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
+  plainReason: (r) => r ? String(r).replaceAll('_', ' ') : '',
+  safeHref: (u) => (typeof u === 'string' && u.startsWith('https://')) ? u : null,
+  sectionMetaFooter: (_sec, _st, more = '') => `<div class="foot">${more}</div>`,
+};
+vm.runInNewContext(fnSrc, ctx);
+const out = ctx.renderBriefOwnerOrders(JSON.parse(process.argv[2]));
+if (!out.includes('C-12563') || !out.includes('>3<') || !out.includes('Overdue check') || out.includes('<script>')) {
+  throw new Error('unexpected render output: ' + out);
+}
+const unk = ctx.renderBriefOwnerOrders({state: 'unknown', reason: 'owner_orders_pending'});
+if (!unk.includes('Could not check your orders') || unk.includes('Every tracked order')) throw new Error('unknown misrendered: ' + unk);
+const zero = ctx.renderBriefOwnerOrders({state: 'fresh', age_s: 5, bound_s: 90, total_unproven: 0, groups_total: 0, overflow: 0, items: []});
+if (!zero.includes('Every tracked order and repeating check is proven')) throw new Error('zero misrendered: ' + zero);
+console.log('OK');
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script, str(Path(__file__).resolve().parents[2] / "lu_machinery" / "api" / "dashboards" / "index.html"), json.dumps(sec)],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "OK"

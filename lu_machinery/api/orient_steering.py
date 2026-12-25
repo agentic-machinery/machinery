@@ -167,6 +167,7 @@ def _readers() -> Any:
         occupancy_sanitize,
         ops_router,
         opsec_sanitize,
+        owner_orders_router,
         planning,
         session_streams_router,
         state_helpers,
@@ -179,7 +180,7 @@ def _readers() -> Any:
     return SimpleNamespace(account_logins=account_logins, ai_accounts=ai_accounts,
                            sanitize=occupancy_sanitize, config=config, delegate=delegate_router, prs=git_hygiene_router,
                            journal=journal_router, milestones=milestones_router, model_stats=model_stats_router,
-                           ops=ops_router, opsec=opsec_sanitize, planning=planning,
+                           ops=ops_router, opsec=opsec_sanitize, owner_orders=owner_orders_router, planning=planning,
                            session_streams=session_streams_router, state_helpers=state_helpers, state=state_router,
                            sub_usage=subscription_usage, subscriptions=subscriptions, telemetry=telemetry_router,
                            workers=fleet_workers_router)
@@ -609,6 +610,38 @@ def _brief_needs_answer(ctx: Any, readers: Any, monitor: Any, confirmed: frozens
     return {**meta, "total": len(items) if known else None, "items": items if known else [], "owner_waits": projected}
 
 
+def _brief_owner_orders(
+    ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[tuple[str, str]], now: datetime,
+) -> dict[str, Any]:
+    payload, bound = readers.owner_orders.stored_owner_orders(ctx), int(OWNER_WAITS_FRESH_S)
+    if payload is None or payload.get("availability") != "available":
+        reason = (
+            "owner_orders_pending"
+            if payload is None
+            else f"owner_orders_{_token(payload.get('availability')) or 'unknown'}"
+        )
+        return {
+            **_brief_src("owner_orders", None, bound, now, reason=reason),
+            "total_unproven": None,
+            "groups_total": None,
+            "overflow": None,
+            "counts": None,
+            "items": [],
+        }
+    projected = readers.owner_orders._monitor_owner_orders(payload, monitor, confirmed)
+    meta = _brief_src("owner_orders", projected.get("as_of"), bound, now)
+    known = meta["state"] != "unknown"
+    items = (projected.get("items") or [])[:10] if known else []
+    return {
+        **meta,
+        "total_unproven": projected.get("total_unproven") if known else None,
+        "groups_total": projected.get("groups_total") if known else None,
+        "overflow": projected.get("overflow") if known else None,
+        "counts": projected.get("counts") if known else None,
+        "items": items,
+    }
+
+
 def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wait_whats: set[str]) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     from starlette.requests import Request  # noqa: PLC0415 - server reader only
 
@@ -1018,6 +1051,9 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
 
     needs = safe("owner_waits", lambda: _brief_needs_answer(ctx, readers, monitor, confirmed, now),
                  {"bound_s": int(OWNER_WAITS_FRESH_S), "total": None, "items": [], "owner_waits": None})
+    owner_orders = safe("owner_orders", lambda: _brief_owner_orders(ctx, readers, monitor, confirmed, now),
+                        {"bound_s": int(OWNER_WAITS_FRESH_S), "total_unproven": None, "groups_total": None,
+                         "overflow": None, "counts": None, "items": []})
     wait_whats = {i["what"] for i in needs.get("items") or [] if isinstance(i, Mapping) and isinstance(i.get("what"), str)}
     wait_refs: set[str] = set()
     for i in needs.get("items") or []:
@@ -1091,7 +1127,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     machinery = {**_combine_brief(mach_sources), "ok": mach_ok, "alerts": alerts, "failures": failures, "disk": disk, "untrusted_readings": untrusted}
     return {"schema_version": BRIEF_SCHEMA, "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
             "lead": _brief_lead(needs, blocked, limits, delivered, machinery), "projects": monitor.catalog(),
-            "running": running, "cloud": cloud, "ended": ended, "needs_answer": needs, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
+            "running": running, "cloud": cloud, "ended": ended, "needs_answer": needs, "owner_orders": owner_orders, "blocked": blocked, "running_out": limits, "pace": pace, "delivered": delivered,
             "machinery": machinery, "repo_status": {**pr_meta, **repo_status}}
 
 

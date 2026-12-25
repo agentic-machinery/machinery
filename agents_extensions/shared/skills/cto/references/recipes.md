@@ -43,6 +43,7 @@ such as one PR's diff or an issue's comments. An `unknown` or `stale` answer, or
 | What blocks the most work, what is ready now, pool burn against reset | `/api/fleet/model-stats/planning` |
 | Open PRs, CI, review and queue state, live workers per project | `/api/git/pull-requests` |
 | Owner waits | `/api/state/owner-waits/v1` |
+| Unproven owner orders, actionable decisions, and overdue standing steps | `/api/state/owner-orders/v1` (CLI: `lu-driver-state owner-orders list --json`, `set-check`, `digest`) |
 | Burn, headroom and projected use at reset per account | `/api/state/pace/v1` |
 | Load, memory and root disk per server | `/api/telemetry/v1/servers` |
 | What fills each server's disk | `/api/ops/v1/disk` |
