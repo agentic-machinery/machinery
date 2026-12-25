@@ -486,3 +486,64 @@ def test_unmapped_file_move_can_settle_the_old_deferral(repo, capsys):
     write(repo, "manual.md", "Run src/p/b.py.")
     commit(repo)
     prepared_check(repo, capsys, 0)
+
+
+def test_paragraph_reflow_cannot_turn_inline_date_change_into_evidence():
+    assert policy.content("As of 1 May 2026 start with the run\ncommand and wait.") == policy.content(
+        "As of 25 December 2026 start with\nthe run command and wait.")
+    assert policy.content("Start then\nstop.") == policy.content("Start\nthen stop.")
+    for line in ("Last tested: 25 December", "Page last verified: Dec 25", "Last verified December",
+                 "Last verified: today", "25-Dec-26"):
+        assert not policy.content(line)
+
+
+def test_date_refresh_preserves_real_deletion_and_instruction_order(repo, capsys):
+    write(repo, "manual.md", "Last verified: 2026-12-01\nRun it.\nUse --fast for speed.")
+    baseline(repo)
+    write(repo, "app.py", "print('second')")
+    write(repo, "manual.md", "Last verified: 2026-12-25\nRun it.")
+    commit(repo)
+    prepared_check(repo, capsys, 0)
+    assert policy.content("- Start\n- Stop") != policy.content("- Stop\n- Start")
+
+
+def test_wrapped_html_instruction_keeps_its_container():
+    flow = {"kind": "guide", "workflow_file": FLOW, "steps": [
+        {"id": "build", "title": "Build the page", "required_for_publish": True,
+         "needs": [], "proof": {"kind": "file", "path": "report.json"}}]}
+    table = policy.table(flow)
+    with pytest.raises(ValueError, match=r"manual\.md"):
+        policy.check_table(f"{table}\n\n<p>The build step\nis optional.</p>", "manual.md", flow)
+    policy.check_table(f"{table}\n\n<ul><li>The export is optional</li><li>Build it</li></ul>", "manual.md", flow)
+
+
+@pytest.mark.parametrize("target", ["tests/read.py", CONFIG])
+def test_exact_mapping_also_covers_tests_and_settings(repo, capsys, target):
+    if target != CONFIG:
+        write(repo, target, "pass")
+    configure(repo, mappings={target: ["manual.md"]})
+    baseline(repo)
+    if target == CONFIG:
+        configure(repo, code_roots=["src/"])
+    else:
+        write(repo, target, "assert True")
+    commit(repo)
+    assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
+
+
+def test_changed_limit_needs_a_reviewable_numbers_only_trailer(repo, capsys):
+    write(repo, "manual.md", "Wait for 14 days.")
+    baseline(repo)
+    write(repo, "manual.md", "Wait for 30 days.")
+    write(repo, "app.py", "print(30)")
+    commit(repo)
+    assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
+    write(repo, "reason.md", "Document the longer interval.")
+    commit(repo, "explain\n\nDoc-Impact: numbers only (longer waiting period)")
+    assert "longer waiting period" in str(prepared_check(repo, capsys, 0)["warnings"])
+
+
+def test_numbers_only_trailer_cannot_waive_unchanged_document(repo, capsys):
+    write(repo, "app.py", "print(30)")
+    commit(repo, "explain\n\nDoc-Impact: numbers only (longer waiting period)")
+    assert "manual.md" in str(check(repo, capsys)["errors"])

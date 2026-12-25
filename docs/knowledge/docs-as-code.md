@@ -46,8 +46,11 @@ Use `kind: standing` for a review date or `kind: technical` for an expiry.
 Existing decisions without a kind keep their date convention.
 
 Change each exactly mapped document with its code. Editing a date alone does
-not count. Put the substantive change on its own line. The checker ignores
-whole calendar lines, including a sentence containing a calendar year.
+not count. The checker compares words in order, ignoring line breaks,
+markup, numbers, punctuation, English month names and verification labels.
+For a genuine numerical change, update the document and give a single commit
+trailer such as `Doc-Impact: numbers only (wait limit increased from 14 to 30 days)`.
+The reviewer checks the values. A date refresh is ineligible.
 If behaviour stayed the same, use a single commit trailer such as
 `Doc-Impact: none (renamed a local variable)`. The reviewer must confirm the
 reason. A directory match warns. On a rename or split, move the mapping to
