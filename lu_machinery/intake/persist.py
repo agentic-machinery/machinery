@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,41 @@ class AlertStateError(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+@dataclass(frozen=True)
+class PriorNewsState:
+    """Stored urgency and human judgment metadata for an already-known news item."""
+
+    urgency: str | None = None
+    judged_by: str | None = None
+    disposition: str | None = None
+
+    @property
+    def dropped(self) -> bool:
+        return self.disposition == "dropped" or self.urgency == "dropped"
+
+    @property
+    def judged(self) -> bool:
+        return bool(self.judged_by) or self.disposition not in (None, "pending")
+
+
+def _record_prior_state(
+    key: str,
+    *,
+    urgency: Any,
+    judged_by: Any,
+    disposition: Any,
+    urgencies: dict[str, str],
+    states: dict[str, PriorNewsState],
+) -> None:
+    clean_urg = urgency if isinstance(urgency, str) and urgency in news_store.NEWS_URGENCIES else None
+    clean_judge = judged_by.strip() if isinstance(judged_by, str) and judged_by.strip() else None
+    clean_disp = disposition.strip() if isinstance(disposition, str) and disposition.strip() else None
+    if clean_urg is not None:
+        urgencies[key] = clean_urg
+    if clean_urg is not None or clean_judge is not None or clean_disp is not None:
+        states[key] = PriorNewsState(urgency=clean_urg, judged_by=clean_judge, disposition=clean_disp)
 
 
 def default_state_dir() -> Path:
@@ -136,6 +172,7 @@ def _fetch_keys_via_postgres(
     *,
     candidate_keys: Sequence[str] | None,
     urgencies: dict[str, str],
+    states: dict[str, PriorNewsState],
     max_pages: int,
 ) -> set[str]:
     found: set[str] = set()
@@ -147,16 +184,30 @@ def _fetch_keys_via_postgres(
             for start in range(0, len(unique_keys), _POSTGRES_KEY_BATCH_SIZE):
                 chunk = unique_keys[start : start + _POSTGRES_KEY_BATCH_SIZE]
                 rows = conn.execute(
-                    "SELECT id, event_key, urgency FROM driver_state.news_items WHERE event_key = ANY(%s)",
+                    "SELECT id, event_key, urgency, judged_by, disposition "
+                    "FROM driver_state.news_items WHERE event_key = ANY(%s)",
                     (chunk,),
                 ).fetchall()
                 for row in rows:
                     key = _extract_row_event_key(row)
                     if key is not None:
                         found.add(key)
-                        urgency = row.get("urgency") if isinstance(row, Mapping) else row[2] if len(row) > 2 else None
-                        if urgency in news_store.NEWS_URGENCIES:
-                            urgencies[key] = urgency
+                        if isinstance(row, Mapping):
+                            urgency = row.get("urgency")
+                            judged_by = row.get("judged_by")
+                            disposition = row.get("disposition")
+                        else:
+                            urgency = row[2] if len(row) > 2 else None
+                            judged_by = row[3] if len(row) > 3 else None
+                            disposition = row[4] if len(row) > 4 else None
+                        _record_prior_state(
+                            key,
+                            urgency=urgency,
+                            judged_by=judged_by,
+                            disposition=disposition,
+                            urgencies=urgencies,
+                            states=states,
+                        )
             return found
 
         last_id = 0
@@ -189,7 +240,14 @@ def _fetch_keys_via_postgres(
         raise NewsLookupError(f"postgres_lookup_failed:{type(exc).__name__}") from exc
 
 
-def _fetch_keys_via_cli(cli: str, *, timeout: float, max_pages: int, urgencies: dict[str, str]) -> set[str]:
+def _fetch_keys_via_cli(
+    cli: str,
+    *,
+    timeout: float,
+    max_pages: int,
+    urgencies: dict[str, str],
+    states: dict[str, PriorNewsState],
+) -> set[str]:
     found: set[str] = set()
     offset = 0
     for _ in range(max_pages):
@@ -224,9 +282,16 @@ def _fetch_keys_via_cli(cli: str, *, timeout: float, max_pages: int, urgencies: 
         entries = payload["entries"]
         for entry in entries:
             if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str) and entry["event_key"]:
-                found.add(entry["event_key"])
-                if isinstance(entry.get("urgency"), str) and entry["urgency"] in news_store.NEWS_URGENCIES:
-                    urgencies[entry["event_key"]] = entry["urgency"]
+                key = entry["event_key"]
+                found.add(key)
+                _record_prior_state(
+                    key,
+                    urgency=entry.get("urgency"),
+                    judged_by=entry.get("judged_by"),
+                    disposition=entry.get("disposition"),
+                    urgencies=urgencies,
+                    states=states,
+                )
 
         if "next_offset" in payload:
             next_off = payload["next_offset"]
@@ -251,7 +316,14 @@ def _fetch_keys_via_cli(cli: str, *, timeout: float, max_pages: int, urgencies: 
     raise NewsLookupError("news_cli_pagination_limit_exceeded")
 
 
-def _fetch_keys_via_http(news_api_url: str, *, timeout: float, max_pages: int, urgencies: dict[str, str]) -> set[str]:
+def _fetch_keys_via_http(
+    news_api_url: str,
+    *,
+    timeout: float,
+    max_pages: int,
+    urgencies: dict[str, str],
+    states: dict[str, PriorNewsState],
+) -> set[str]:
     parsed = urlsplit(news_api_url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "http" or host not in {"127.0.0.1", "localhost", "::1"}:
@@ -290,9 +362,16 @@ def _fetch_keys_via_http(news_api_url: str, *, timeout: float, max_pages: int, u
             raise NewsLookupError("news_api_invalid_entries")
         for entry in entries:
             if isinstance(entry, Mapping) and isinstance(entry.get("event_key"), str) and entry["event_key"]:
-                found.add(entry["event_key"])
-                if isinstance(entry.get("urgency"), str) and entry["urgency"] in news_store.NEWS_URGENCIES:
-                    urgencies[entry["event_key"]] = entry["urgency"]
+                key = entry["event_key"]
+                found.add(key)
+                _record_prior_state(
+                    key,
+                    urgency=entry.get("urgency"),
+                    judged_by=entry.get("judged_by"),
+                    disposition=entry.get("disposition"),
+                    urgencies=urgencies,
+                    states=states,
+                )
 
         next_off = payload.get("next_offset")
         if next_off is None:
@@ -307,6 +386,7 @@ def fetch_existing_event_keys(
     *,
     candidate_keys: Sequence[str] | None = None,
     prior_urgencies: dict[str, str] | None = None,
+    prior_states: dict[str, PriorNewsState] | None = None,
     conn: Any | None = None,
     news_cli: str | None = None,
     news_api_url: str | None = None,
@@ -314,32 +394,37 @@ def fetch_existing_event_keys(
     max_pages: int = DEFAULT_MAX_LOOKUP_PAGES,
 ) -> set[str]:
     """Read existing news_store event_keys completely and fail closed on lookup failure."""
-    # The daily runner also needs the prior urgency for known candidates. Old
+    # The daily runner also needs the prior urgency and judgment for known candidates. Old
     # key-only listings carry no evidence of a change and must not re-alert.
     urgencies = prior_urgencies if prior_urgencies is not None else {}
+    states = prior_states if prior_states is not None else {}
     if max_pages < 1:
         raise NewsLookupError("invalid_max_pages")
 
     if conn is not None:
-        return _fetch_keys_via_postgres(conn, candidate_keys=candidate_keys, max_pages=max_pages, urgencies=urgencies)
+        return _fetch_keys_via_postgres(
+            conn, candidate_keys=candidate_keys, max_pages=max_pages, urgencies=urgencies, states=states,
+        )
 
     explicit_cli_env = os.environ.get(NEWS_STORE_CLI_ENV)
     if news_cli is not None or explicit_cli_env is not None:
         cli = _resolve_news_cli(news_cli)
         if cli is None:
             raise NewsLookupError("news_cli_unavailable")
-        return _fetch_keys_via_cli(cli, timeout=timeout, max_pages=max_pages, urgencies=urgencies)
+        return _fetch_keys_via_cli(cli, timeout=timeout, max_pages=max_pages, urgencies=urgencies, states=states)
 
     api_url = news_api_url if news_api_url is not None else (os.environ.get(NEWS_API_URL_ENV) or "").strip() or None
     if api_url is not None:
-        return _fetch_keys_via_http(api_url, timeout=timeout, max_pages=max_pages, urgencies=urgencies)
+        return _fetch_keys_via_http(api_url, timeout=timeout, max_pages=max_pages, urgencies=urgencies, states=states)
 
     try:
         opened = news_store.connect()
     except Exception as exc:
         raise NewsLookupError(f"news_store_unavailable:{type(exc).__name__}") from exc
     try:
-        return _fetch_keys_via_postgres(opened, candidate_keys=candidate_keys, max_pages=max_pages, urgencies=urgencies)
+        return _fetch_keys_via_postgres(
+            opened, candidate_keys=candidate_keys, max_pages=max_pages, urgencies=urgencies, states=states,
+        )
     finally:
         opened.close()
 
@@ -641,7 +726,7 @@ def load_alert_state(state_dir: Path) -> dict[str, Any]:
         if not isinstance(k, str) or not k or not isinstance(entry, Mapping):
             continue
         pending[k] = {
-            "event_key": k,
+            "event_key": str(entry.get("event_key") or k),
             "collector": str(entry.get("collector") or "intake"),
             "title": str(entry.get("title") or k),
             "link": str(entry.get("link") or ""),
@@ -651,6 +736,8 @@ def load_alert_state(state_dir: Path) -> dict[str, Any]:
             ),
             "queued_at": str(entry.get("queued_at") or ""),
         }
+        if entry.get("in_kev") == "true":
+            pending[k]["in_kev"] = "true"
     return {
         "schema": ALERT_STATE_SCHEMA_VERSION,
         "alerted_keys": alerted,
@@ -700,10 +787,23 @@ def _prune_old_alerted_keys(alerted_keys: Mapping[str, str], *, now: datetime) -
     return kept
 
 
-def _build_pending_entry(item: IntakeItem, verdict: TriageVerdict | None, *, now_iso: str) -> dict[str, str]:
+def _build_pending_entry(
+    item: IntakeItem,
+    verdict: TriageVerdict | None,
+    *,
+    now_iso: str,
+    prior: PriorNewsState | None = None,
+) -> dict[str, str]:
     summary = verdict.one_line_summary if verdict else item.title
+    if item.in_kev and prior is not None and (prior.dropped or prior.judged):
+        who = f" by {prior.judged_by}" if prior.judged_by else ""
+        if prior.dropped:
+            summary = f"New CISA KEV listing (previously judged dropped{who}; entry stays dropped): {summary}"
+        else:
+            prior_label = prior.urgency or prior.disposition or "reviewed"
+            summary = f"New CISA KEV listing (previously judged {prior_label}{who}): {summary}"
     action = verdict.suggested_action if verdict else "Review in news store [proposal - awaiting security review]."
-    return {
+    entry: dict[str, str] = {
         "event_key": item.event_key,
         "collector": item.collector,
         "title": scrub_opsec_text(item.title, field_path="title"),
@@ -712,6 +812,9 @@ def _build_pending_entry(item: IntakeItem, verdict: TriageVerdict | None, *, now
         "suggested_action": scrub_opsec_text(action, field_path="suggested_action"),
         "queued_at": now_iso,
     }
+    if item.in_kev:
+        entry["in_kev"] = "true"
+    return entry
 
 
 def alert_cto_if_high(
@@ -722,6 +825,7 @@ def alert_cto_if_high(
     publisher: CtoPublisher | None = None,
     state_dir: Path | None = None,
     now: datetime | None = None,
+    prior_states: Mapping[str, PriorNewsState] | None = None,
 ) -> dict[str, Any]:
     """Send ONE concise Fleet Comms alert to claude-cto ONLY when unalerted HIGH-impact items exist.
 
@@ -746,15 +850,19 @@ def alert_cto_if_high(
                 pending_entries[key] = dict(entry)
 
     for item, verdict in high_items:
-        if item.event_key in alerted_keys:
+        prior = prior_states.get(item.event_key) if prior_states else None
+        is_kev_reraise = item.in_kev and prior is not None and (prior.dropped or prior.judged)
+        state_key = f"kev:{item.event_key}" if is_kev_reraise else item.event_key
+        if state_key in alerted_keys or (item.in_kev and f"kev:{item.event_key}" in alerted_keys):
             continue
-        pending_entries[item.event_key] = _build_pending_entry(item, verdict, now_iso=now_iso)
+        pending_entries[state_key] = _build_pending_entry(item, verdict, now_iso=now_iso, prior=prior)
 
     if not pending_entries:
         return {"sent": False, "reason": "no_high_impact_items", "high_count": 0}
 
     day_stamp = current_now.strftime("%Y%m%d")
     keys_sorted = sorted(pending_entries.keys())
+    display_keys = [pending_entries[k]["event_key"] for k in keys_sorted]
     digest = hashlib.sha256(",".join(keys_sorted).encode("utf-8")).hexdigest()[:12]
     idempotency_key = f"intake-high-{day_stamp}-{digest}"
 
@@ -776,7 +884,7 @@ def alert_cto_if_high(
             "sent": False,
             "reason": "dry_run",
             "high_count": len(ordered_entries),
-            "event_keys": keys_sorted,
+            "event_keys": display_keys,
             "idempotency_key": idempotency_key,
             "preview": body,
         }
@@ -800,7 +908,7 @@ def alert_cto_if_high(
             "sent": False,
             "reason": f"publish_failed:{type(exc).__name__}",
             "high_count": len(ordered_entries),
-            "event_keys": keys_sorted,
+            "event_keys": display_keys,
             "idempotency_key": idempotency_key,
         }
 
@@ -808,6 +916,8 @@ def alert_cto_if_high(
     if state_dir is not None:
         for key in keys_sorted:
             alerted_keys[key] = now_iso
+            if pending_entries[key].get("in_kev") == "true":
+                alerted_keys[f"kev:{pending_entries[key]['event_key']}"] = now_iso
         pruned_alerted = _prune_old_alerted_keys(alerted_keys, now=current_now)
         save_alert_state_atomic(
             state_dir,
@@ -822,7 +932,7 @@ def alert_cto_if_high(
         "sent": True,
         "recipient": DEFAULT_CTO_RECIPIENT,
         "high_count": len(ordered_entries),
-        "event_keys": keys_sorted,
+        "event_keys": display_keys,
         "idempotency_key": idempotency_key,
         "receipt": receipt,
     }
