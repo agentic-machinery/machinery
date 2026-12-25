@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping
+from datetime import date as _date
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -1783,6 +1784,160 @@ def _validate_job_routing(data: Any, file_path: Path) -> None:
                 _fail(file_path, f"{key}.tiers[{index}]", "each model needs a route")
 
 
+def _require_iso_date(value: Any, file_path: Path, key: str) -> str:
+    text = _require_str(value, file_path, key)
+    if not _REVIEW_PARAM_DATE_RE.fullmatch(text):
+        _fail(file_path, key, f"must be a YYYY-MM-DD date string, got {text!r}")
+    try:
+        _date.fromisoformat(text)
+    except ValueError as exc:
+        _fail(file_path, key, f"invalid calendar date {text!r}: {exc}")
+    return text
+
+
+def _validate_model_prices(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    root_keys = frozenset({
+        "schema_version",
+        "claude_multipliers",
+        "credit_estimates",
+        "cost_report",
+        "models",
+    })
+    _check_keys(root, file_path, "", required=root_keys, allowed=root_keys)
+    if root["schema_version"] != "model-prices.v1":
+        _fail(file_path, "schema_version", "expected model-prices.v1")
+
+    multipliers = _require_dict(root["claude_multipliers"], file_path, "claude_multipliers")
+    mult_keys = frozenset({"speed", "geo"})
+    _check_keys(multipliers, file_path, "claude_multipliers", required=mult_keys, allowed=mult_keys)
+    for section, required_key in (("speed", "standard"), ("geo", "global")):
+        prefix = f"claude_multipliers.{section}"
+        table = _require_dict(multipliers[section], file_path, prefix)
+        if required_key not in table:
+            _fail(file_path, f"{prefix}.{required_key}", "missing required multiplier key")
+        for label, factor in table.items():
+            _require_str(label, file_path, prefix)
+            _require_number(factor, file_path, f"{prefix}.{label}", exclusive_min=0)
+
+    estimates = _require_dict(root["credit_estimates"], file_path, "credit_estimates")
+    est_keys = frozenset({
+        "codex_grant_date",
+        "codex_alert_fraction",
+        "gemini_alert_fraction",
+        "codex_route",
+        "opencode_credit_routes",
+        "credit_pool_accounts",
+    })
+    _check_keys(estimates, file_path, "credit_estimates", required=est_keys, allowed=est_keys)
+    _require_iso_date(estimates["codex_grant_date"], file_path, "credit_estimates.codex_grant_date")
+    for frac_key in ("codex_alert_fraction", "gemini_alert_fraction"):
+        val = _require_number(estimates[frac_key], file_path, f"credit_estimates.{frac_key}", exclusive_min=0)
+        if val >= 1:
+            _fail(file_path, f"credit_estimates.{frac_key}", f"must be < 1, got {val}")
+
+    codex_route = _require_dict(estimates["codex_route"], file_path, "credit_estimates.codex_route")
+    route_keys = frozenset({
+        "agent",
+        "account",
+        "recorded_accounts",
+        "shared_opencode_provider",
+        "shared_openai_account",
+    })
+    _check_keys(codex_route, file_path, "credit_estimates.codex_route", required=route_keys, allowed=route_keys)
+    for field in ("agent", "account", "shared_opencode_provider", "shared_openai_account"):
+        _require_str(codex_route[field], file_path, f"credit_estimates.codex_route.{field}")
+    _require_str_list(codex_route["recorded_accounts"], file_path, "credit_estimates.codex_route.recorded_accounts")
+
+    oc_routes = _require_dict(
+        estimates["opencode_credit_routes"], file_path, "credit_estimates.opencode_credit_routes",
+    )
+    if not oc_routes:
+        _fail(file_path, "credit_estimates.opencode_credit_routes", "must define at least one route")
+    oc_route_keys = frozenset({"agent", "account"})
+    for provider_name, raw_route in oc_routes.items():
+        prefix = f"credit_estimates.opencode_credit_routes.{provider_name}"
+        row = _require_dict(raw_route, file_path, prefix)
+        _check_keys(row, file_path, prefix, required=oc_route_keys, allowed=oc_route_keys)
+        _require_str(row["agent"], file_path, f"{prefix}.agent")
+        _require_str(row["account"], file_path, f"{prefix}.account")
+
+    pool_accounts = _require_dict(
+        estimates["credit_pool_accounts"], file_path, "credit_estimates.credit_pool_accounts",
+    )
+    if not pool_accounts:
+        _fail(file_path, "credit_estimates.credit_pool_accounts", "must define at least one agent")
+    for agent_name, raw_labels in pool_accounts.items():
+        agent_prefix = f"credit_estimates.credit_pool_accounts.{agent_name}"
+        labels = _require_dict(raw_labels, file_path, agent_prefix)
+        if not labels:
+            _fail(file_path, agent_prefix, "must define at least one dispatch label")
+        for label_name, recorded in labels.items():
+            _require_str_list(recorded, file_path, f"{agent_prefix}.{label_name}")
+
+    report_cfg = _require_dict(root["cost_report"], file_path, "cost_report")
+    report_keys = frozenset({"prompt_bloat_threshold_chars"})
+    _check_keys(report_cfg, file_path, "cost_report", required=report_keys, allowed=report_keys)
+    _require_int(
+        report_cfg["prompt_bloat_threshold_chars"],
+        file_path,
+        "cost_report.prompt_bloat_threshold_chars",
+        min_val=1,
+    )
+
+    models = _require_dict(root["models"], file_path, "models")
+    if not models:
+        _fail(file_path, "models", "must define at least one model price")
+    reserved = frozenset({"default", "unknown"})
+    req_model_keys = frozenset({"date", "source", "input", "output"})
+    opt_rate_keys = ("cached_input", "cache_write", "cache_write_5m", "cache_write_1h")
+    opt_flag_keys = ("tiered_context", "advised", "fast_mode")
+    allowed_model_keys = req_model_keys | frozenset(opt_rate_keys) | frozenset(opt_flag_keys) | frozenset({
+        "long_context",
+        "aliases",
+    })
+    lc_required = frozenset({"threshold_input_tokens", "input", "cached_input", "output"})
+    lc_allowed = lc_required | frozenset({"cache_write"})
+    seen_names: dict[str, str] = {}
+    for model_id in models:
+        clean_id = _require_str(model_id, file_path, f"models.{model_id}")
+        if clean_id in reserved:
+            _fail(file_path, f"models.{model_id}", f"reserved name {clean_id!r} cannot be given a price")
+        seen_names[clean_id] = clean_id
+    for model_id, raw_entry in models.items():
+        prefix = f"models.{model_id}"
+        entry = _require_dict(raw_entry, file_path, prefix)
+        _check_keys(entry, file_path, prefix, required=req_model_keys, allowed=allowed_model_keys)
+        _require_iso_date(entry["date"], file_path, f"{prefix}.date")
+        _require_str(entry["source"], file_path, f"{prefix}.source")
+        _require_number(entry["input"], file_path, f"{prefix}.input", min_val=0)
+        _require_number(entry["output"], file_path, f"{prefix}.output", min_val=0)
+        for rate_key in opt_rate_keys:
+            if rate_key in entry:
+                _require_number(entry[rate_key], file_path, f"{prefix}.{rate_key}", min_val=0)
+        for flag_key in opt_flag_keys:
+            if flag_key in entry:
+                _require_bool(entry[flag_key], file_path, f"{prefix}.{flag_key}")
+        if "aliases" in entry:
+            aliases = _require_str_list(entry["aliases"], file_path, f"{prefix}.aliases")
+            for idx, alias in enumerate(aliases):
+                if alias in reserved:
+                    _fail(file_path, f"{prefix}.aliases[{idx}]", f"reserved name {alias!r} cannot be an alias")
+                owner = seen_names.get(alias)
+                if owner is not None:
+                    _fail(file_path, f"{prefix}.aliases[{idx}]", f"alias {alias!r} already belongs to {owner!r}")
+                seen_names[alias] = model_id
+        if "long_context" in entry:
+            lc_prefix = f"{prefix}.long_context"
+            lc = _require_dict(entry["long_context"], file_path, lc_prefix)
+            _check_keys(lc, file_path, lc_prefix, required=lc_required, allowed=lc_allowed)
+            _require_int(lc["threshold_input_tokens"], file_path, f"{lc_prefix}.threshold_input_tokens", min_val=1)
+            for rate_key in ("input", "cached_input", "output"):
+                _require_number(lc[rate_key], file_path, f"{lc_prefix}.{rate_key}", min_val=0)
+            if "cache_write" in lc:
+                _require_number(lc["cache_write"], file_path, f"{lc_prefix}.cache_write", min_val=0)
+
+
 def _validate_monitor_schedule(data: Any, file_path: Path) -> None:
     # Per section: its whole-number keys, then its other keys.
     fields = {
@@ -1928,6 +2083,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "job_routing.yaml": _validate_job_routing,
     "launcher_stream_aliases.tsv": _validate_launcher_stream_aliases,
     "model_catalog.yaml": _validate_model_catalog,
+    "model_prices.yaml": _validate_model_prices,
     "monitor_schedule.yaml": _validate_monitor_schedule,
     "npm-audit-ignore.yaml": _validate_audit_ignore,
     "path_grants.yaml": _validate_path_grants,

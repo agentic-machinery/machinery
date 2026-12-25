@@ -1,0 +1,297 @@
+# Single source of truth for per-token model prices (USD per million tokens) and pricing metadata.
+# Read live through lu_machinery.config_layer so price changes take effect without a release.
+# A model not listed here has no fallback price and is reported as "unknown", never zero.
+#
+# Active catalog models intentionally omitted (not paid per token by use):
+#   - grok-4.7: subscription-only (and currently refused for dispatch, modes: []).
+#   - google-ais/gemma-4-31b-it: open-weight hramatka-only route, no paid per-token rate.
+schema_version: model-prices.v1
+
+# Pricing multipliers for Anthropic Claude API runs (standard vs fast mode; global vs US-only inference).
+claude_multipliers:
+  speed:
+    standard: 1
+    fast: 2
+  geo:
+    global: 1
+    us: 1.1
+
+# Settings for dispatch-token API credit estimates (lu_machinery/fleet/prepaid_status.py).
+credit_estimates:
+  codex_grant_date: "2026-12-02"
+  codex_alert_fraction: 0.8
+  gemini_alert_fraction: 0.8
+  codex_route:
+    agent: codex
+    account: api
+    recorded_accounts:
+      - api
+      - a-api
+    shared_opencode_provider: openai-a
+    shared_openai_account: a
+  opencode_credit_routes:
+    openai-a:
+      agent: codex
+      account: api
+    openai-b:
+      agent: opencode
+      account: b
+  # Metered API-key dispatch labels per agent -> {dispatch_label: [recorded_task_labels]}.
+  credit_pool_accounts:
+    codex:
+      api:
+        - api
+        - a-api
+    claude:
+      kk:
+        - kk
+      szb:
+        - szb
+    opencode:
+      b:
+        - openai-b
+
+# Reporting thresholds for lu_machinery/telemetry/cost_report.py.
+cost_report:
+  prompt_bloat_threshold_chars: 30000
+
+# Model token prices in USD per 1,000,000 tokens.
+# Every entry requires: date (YYYY-MM-DD), source, input, output.
+# Optional fields: cached_input, cache_write, cache_write_5m, cache_write_1h,
+#   long_context ({threshold_input_tokens, input, cached_input, output, cache_write?}),
+#   aliases, tiered_context, advised, fast_mode.
+models:
+  # --- Active OpenAI models ---
+  gpt-6.2-sol:
+    date: "2026-12-02"
+    source: "https://developers.openai.com/api/docs/pricing"
+    aliases:
+      - "openai/gpt-6.2-sol"
+    input: 2
+    cached_input: 0.10
+    cache_write: 2.50
+    output: 10
+    long_context:
+      threshold_input_tokens: 272000
+      input: 4
+      cached_input: 0.20
+      cache_write: 5
+      output: 15
+
+  gpt-6.3-astra:
+    date: "2026-12-11"
+    source: "https://developers.openai.com/api/docs/pricing"
+    input: 8
+    cached_input: 0.40
+    cache_write: 10
+    output: 40
+    long_context:
+      threshold_input_tokens: 272000
+      input: 16
+      cached_input: 0.80
+      cache_write: 20
+      output: 60
+
+  gpt-6.2-astra:
+    date: "2026-12-02"
+    source: "https://developers.openai.com/api/docs/pricing"
+    input: 8
+    cached_input: 0.40
+    output: 40
+
+  gpt-6.1-terra:
+    date: "2026-12-24"
+    source: "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+    input: 1
+    cached_input: 0.05
+    cache_write: 1.25
+    output: 5
+    long_context:
+      threshold_input_tokens: 272000
+      input: 2
+      cached_input: 0.10
+      cache_write: 2.50
+      output: 7.50
+
+  gpt-6-luna:
+    date: "2026-12-02"
+    source: "https://developers.openai.com/api/docs/pricing"
+    input: 0.10
+    cached_input: 0.01
+    output: 0.50
+
+  # --- Active Anthropic models ---
+  claude-opus-5-6:
+    date: "2026-12-24"
+    source: "https://platform.claude.com/docs/en/models/opus-5-6/overview"
+    input: 4
+    cache_write_5m: 5
+    cache_write_1h: 8
+    cached_input: 0.20
+    output: 20
+
+  claude-sonnet-5-6:
+    date: "2026-12-24"
+    source: "https://platform.claude.com/docs/en/models/sonnet-5-6/overview"
+    input: 2
+    cache_write_5m: 2.50
+    cache_write_1h: 4
+    cached_input: 0.10
+    output: 10
+    advised: true
+
+  claude-haiku-5-5:
+    date: "2026-12-10"
+    source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    input: 0.10
+    cache_write_5m: 0.125
+    cache_write_1h: 0.20
+    cached_input: 0.01
+    output: 0.50
+    tiered_context: true
+    advised: true
+
+  claude-fable-5-2:
+    date: "2026-12-10"
+    source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    input: 8
+    cache_write_5m: 10
+    cache_write_1h: 16
+    cached_input: 0.20
+    output: 40
+    fast_mode: true
+
+  claude-fable-5-1:
+    date: "2026-12-10"
+    source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    aliases:
+      - "claude-fable-5-1-thinking-high"
+    input: 10
+    cache_write_5m: 12.50
+    cache_write_1h: 20
+    cached_input: 0.25
+    output: 50
+
+  # --- Active Google Gemini models ---
+  gemini-4-neon:
+    date: "2026-12-10"
+    source: "https://aistudio.google.com/docs/pricing"
+    aliases:
+      - "google/gemini-4-neon"
+      - "gemini-4-neon-high"
+      - "gemini-4-neon-low"
+      - "gemini-4-neon-medium"
+      - "gemini-4-neon-xhigh"
+    input: 3
+    cached_input: 0.15
+    output: 15
+
+  gemini-4-hydrogen:
+    date: "2026-12-24"
+    source: "https://aistudio.google.com/docs/pricing"
+    aliases:
+      - "gemini-4-hydrogen-medium"
+      - "gemini-4-hydrogen-low"
+      - "gemini-4-hydrogen-high"
+      - "gemini-4-hydrogen-xhigh"
+    input: 1.50
+    output: 7.50
+
+  gemini-helium:
+    date: "2026-12-18"
+    source: "https://aistudio.google.com/docs/pricing"
+    aliases:
+      - "gemini-helium-medium"
+      - "gemini-helium-low"
+      - "gemini-helium-high"
+      - "gemini-helium-xhigh"
+    input: 1.50
+    output: 7.50
+
+  # --- Active DeepSeek and SubQ models ---
+  deepseek-v4.1-flash:
+    date: "2026-12-24"
+    source: "https://api-docs.deepseek.com/quick_start/pricing"
+    aliases:
+      - "deepseek/deepseek-flash"
+      - "openrouter/deepseek/deepseek-v4.1-flash"
+    input: 0.15
+    cached_input: 0.003
+    output: 0.60
+
+  subq-savant-1.4:
+    date: "2026-12-24"
+    source: "https://docs.subq.ai/using-the-api/models/"
+    aliases:
+      - "subq/subq-savant-1.4"
+      - "subq-savant-latest"
+    input: 0.05
+    cached_input: 0.005
+    output: 0.25
+
+  # --- Fallback and historical models (for existing task records and dispatch meta logs) ---
+  claude-opus-5-5:
+    date: "2026-12-10"
+    source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    aliases:
+      - "claude-opus-5-5-high"
+    input: 4
+    cache_write_5m: 5
+    cache_write_1h: 8
+    cached_input: 0.20
+    output: 20
+    fast_mode: true
+
+  claude-sonnet-5-5:
+    date: "2026-12-10"
+    source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    aliases:
+      - "claude-sonnet-5-5-high"
+    input: 2
+    cache_write_5m: 2.50
+    cache_write_1h: 4
+    cached_input: 0.10
+    output: 10
+    advised: true
+
+  claude-sonnet-4.6:
+    date: "2026-04-24"
+    source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    input: 3.00
+    output: 15.00
+
+  claude-opus-4.6:
+    date: "2026-04-24"
+    source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    input: 15.00
+    output: 75.00
+
+  gemini-3.1-pro-preview:
+    date: "2026-04-24"
+    source: "https://aistudio.google.com/docs/pricing"
+    input: 1.25
+    output: 10.00
+
+  gemini-2.5-flash:
+    date: "2026-04-24"
+    source: "https://aistudio.google.com/docs/pricing"
+    input: 0.30
+    output: 2.50
+
+  gpt-5.4:
+    date: "2026-04-24"
+    source: "https://developers.openai.com/api/docs/pricing"
+    input: 10.00
+    output: 40.00
+
+  gpt-5.5:
+    date: "2026-04-24"
+    source: "https://developers.openai.com/api/docs/pricing"
+    input: 10.00
+    output: 40.00
+
+  gpt-5.4-mini:
+    date: "2026-04-24"
+    source: "https://developers.openai.com/api/docs/pricing"
+    input: 2.50
+    output: 10.00

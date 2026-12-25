@@ -436,6 +436,7 @@ tests/fleet/test_grok_product_usage.py
 tests/fleet/test_idle_settle.py
 tests/fleet/test_ignored_task_output.py
 tests/fleet/test_pr_owner_check.py
+tests/fleet/test_prepaid_status.py
 tests/fleet/test_quota_history.py
 tests/fleet/test_reaper_regenerable_cap.py
 tests/fleet/test_regenerable_output.py

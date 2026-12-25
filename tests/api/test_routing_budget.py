@@ -351,7 +351,7 @@ def test_b_sub_spend_and_in_flight_stay_off_account_a(monkeypatch, tmp_path: Pat
     monkeypatch.setattr(state_router, "get_provider_usage_data", probes.get)
     dispatch = tmp_path / "a1" / "orchestration" / "probe" / "dispatch"
     dispatch.mkdir(parents=True)
-    for name, account, tokens in (("a-meta.json", "sub", 1000), ("b-meta.json", "b-sub", 4000)):
+    for name, account, tokens in (("a-meta.json", "sub", 10_000), ("b-meta.json", "b-sub", 40_000)):
         (dispatch / name).write_text(
             json.dumps(
                 {

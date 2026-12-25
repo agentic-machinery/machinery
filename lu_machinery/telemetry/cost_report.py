@@ -8,23 +8,21 @@ import json
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from statistics import median
 from typing import Any
 
-import yaml
-
 from lu_machinery import state_paths
 from lu_machinery.agent_runtime.usage import _iter_usage_records
 from lu_machinery.common import json_depth
-from lu_machinery.common.repo_root import machinery_path, product_root, state_root
+from lu_machinery.common.repo_root import product_root, state_root
+from lu_machinery.config_layer.loader import load_config, load_runtime_config
 
-COST_RATES_PATH = machinery_path("telemetry/cost_rates.yaml")
-DEFAULT_DIVISOR = 3.8
-PROMPT_BLOAT_THRESHOLD = 30_000
+MODEL_PRICES_CONFIG = "model_prices.yaml"
+DEFAULT_DIVISOR = 3.8  # not-a-parameter: mixed Cyrillic/Latin tokenizer geometry between 3.5 and 4.0
 
 _CYRILLIC_RE = re.compile("[А-Яа-яЇїІіЄєҐґ]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
@@ -40,8 +38,8 @@ _PHASE_SORT = {
 }
 _WINDOW_SPECS = (
     ("all_time", None),
-    ("last_7_days", 7),
-    ("last_30_days", 30),
+    ("last_7_days", 7),  # not-a-parameter: duration named by the last_7_days window key
+    ("last_30_days", 30),  # not-a-parameter: duration named by the last_30_days window key
 )
 
 
@@ -65,7 +63,7 @@ class CostRecord:
     response_tokens_source: str
     rate_model: str
     used_default_rate: bool
-    cost_usd_est: float
+    cost_usd_est: float | None
     codex_account: str | None = None
 
 
@@ -130,37 +128,58 @@ def _extract_model(agent: str, stored_model: Any) -> tuple[str, str]:
     return "unknown", "missing"
 
 
+def _load_price_document(path: Path | None = None) -> dict[str, Any]:
+    if path is None:
+        data = load_runtime_config(MODEL_PRICES_CONFIG).data
+    else:
+        data = load_config(MODEL_PRICES_CONFIG, base_path=path, env={}).data
+    assert isinstance(data, dict)
+    return data
+
+
 def load_cost_rates(path: Path | None = None) -> dict[str, dict[str, float]]:
-    rates_path = path or COST_RATES_PATH
-    data = yaml.safe_load(rates_path.read_text(encoding="utf-8")) or {}
+    """Load per-model input/output USD-per-1M rates from ``model_prices.yaml``."""
+    data = _load_price_document(path)
     rates: dict[str, dict[str, float]] = {}
-    for model, raw in data.items():
-        if not isinstance(raw, dict):
-            continue
-        rates[str(model)] = {
-            "input": float(raw.get("input", 0.0)),
-            "output": float(raw.get("output", 0.0)),
+    for model_id, raw in data["models"].items():
+        rate = {
+            "input": float(raw["input"]),
+            "output": float(raw["output"]),
         }
-    if "default" not in rates:
-        raise ValueError(f"Missing 'default' rate in {rates_path}")
+        rates[str(model_id)] = rate
+        for alias in raw.get("aliases") or ():
+            rates[str(alias)] = rate
     return rates
 
 
+def _prompt_bloat_threshold(rates_path: Path | None = None) -> int:
+    data = _load_price_document(rates_path)
+    return int(data["cost_report"]["prompt_bloat_threshold_chars"])
+
+
 def _model_rate_keys(model: str) -> list[str]:
-    keys = [model]
-    dotted = re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", model)
-    hyphenated = re.sub(r"-(\d+)\.(\d+)$", r"-\1-\2", model)
-    for candidate in (dotted, hyphenated):
-        if candidate not in keys:
+    keys: list[str] = []
+
+    def add(candidate: str) -> None:
+        if candidate and candidate not in keys:
             keys.append(candidate)
+
+    add(model)
+    stripped = model.split("/", 1)[1] if "/" in model else model
+    add(stripped)
+    base = stripped.split("[", 1)[0]
+    add(base)
+    for stem in (model, stripped, base):
+        add(re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", stem))
+        add(re.sub(r"-(\d+)\.(\d+)$", r"-\1-\2", stem))
     return keys
 
 
-def _resolve_rate_model(model: str, rates: dict[str, dict[str, float]]) -> str:
+def _resolve_rate_model(model: str, rates: Mapping[str, Mapping[str, float]]) -> str | None:
     for candidate in _model_rate_keys(model):
         if candidate in rates:
             return candidate
-    return "default"
+    return None
 
 
 def _iter_dispatch_meta_files(
@@ -178,13 +197,13 @@ def _iter_dispatch_meta_files(
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        data = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=512)
+        data = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=json_depth.MAX_DEPTH_CEILING)
     except (OSError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def _record_from_meta(path: Path, meta: dict[str, Any], rates: dict[str, dict[str, float]]) -> CostRecord:
+def _record_from_meta(path: Path, meta: dict[str, Any], rates: Mapping[str, Mapping[str, float]]) -> CostRecord:
     level = path.parents[3].name
     slug = path.parents[1].name
     agent = str(meta.get("agent") or "")
@@ -214,8 +233,13 @@ def _record_from_meta(path: Path, meta: dict[str, Any], rates: dict[str, dict[st
         response_tokens_source = "missing"
 
     rate_model = _resolve_rate_model(model, rates)
-    rate = rates[rate_model]
-    cost_usd_est = ((prompt_tokens_est * rate["input"]) + (response_tokens_est * rate["output"])) / 1_000_000
+    if rate_model is None:
+        rate_model_label = "unknown"
+        cost_usd_est: float | None = None
+    else:
+        rate = rates[rate_model]
+        rate_model_label = rate_model
+        cost_usd_est = ((prompt_tokens_est * rate["input"]) + (response_tokens_est * rate["output"])) / 1_000_000
 
     return CostRecord(
         path=path,
@@ -234,8 +258,8 @@ def _record_from_meta(path: Path, meta: dict[str, Any], rates: dict[str, dict[st
         response_tokens_est=response_tokens_est,
         prompt_tokens_source=prompt_tokens_source,
         response_tokens_source=response_tokens_source,
-        rate_model=rate_model,
-        used_default_rate=rate_model == "default",
+        rate_model=rate_model_label,
+        used_default_rate=False,
         cost_usd_est=cost_usd_est,
         codex_account=meta.get("codex_account") if isinstance(meta.get("codex_account"), str) else None,
     )
@@ -333,6 +357,7 @@ def _new_bucket() -> dict[str, Any]:
         "prompt_tokens_est": 0,
         "response_tokens_est": 0,
         "cost_usd_est": 0.0,
+        "unpriced_calls": 0,
     }
 
 
@@ -343,10 +368,15 @@ def _add_to_bucket(bucket: dict[str, Any], record: CostRecord) -> None:
     bucket["response_chars"] += record.response_chars
     bucket["prompt_tokens_est"] += record.prompt_tokens_est
     bucket["response_tokens_est"] += record.response_tokens_est
-    bucket["cost_usd_est"] += record.cost_usd_est
+    if record.cost_usd_est is None:
+        bucket["unpriced_calls"] += 1
+    else:
+        bucket["cost_usd_est"] += record.cost_usd_est
 
 
 def _bucket_to_dict(name: str, bucket: dict[str, Any]) -> dict[str, Any]:
+    unpriced = int(bucket["unpriced_calls"])
+    cost: float | str = "unknown" if unpriced > 0 else round(float(bucket["cost_usd_est"]), 6)
     return {
         "name": name,
         "calls": int(bucket["calls"]),
@@ -355,7 +385,8 @@ def _bucket_to_dict(name: str, bucket: dict[str, Any]) -> dict[str, Any]:
         "response_chars": int(bucket["response_chars"]),
         "prompt_tokens_est": int(bucket["prompt_tokens_est"]),
         "response_tokens_est": int(bucket["response_tokens_est"]),
-        "cost_usd_est": round(float(bucket["cost_usd_est"]), 6),
+        "cost_usd_est": cost,
+        "unpriced_calls": unpriced,
     }
 
 
@@ -371,6 +402,7 @@ def build_cost_summary(
     since: datetime | None = None,
 ) -> dict[str, Any]:
     source_records = list(records) if records is not None else load_cost_records(root=root, rates_path=rates_path)
+    bloat_threshold = _prompt_bloat_threshold(rates_path)
     filtered = _filter_records(source_records, track=track, level=level, slug=slug, phase=phase, since=since)
 
     totals = _new_bucket()
@@ -399,7 +431,7 @@ def build_cost_summary(
             counts["missing_response"] += 1
         if record.model_source != "stored":
             counts[f"model_{record.model_source}"] += 1
-        if record.used_default_rate:
+        if record.cost_usd_est is None:
             unknown_models.add(record.model)
 
     warnings: list[str] = []
@@ -419,14 +451,16 @@ def build_cost_summary(
             f"({counts['model_agent']} inferred, {counts['model_missing']} missing)."
         )
     if unknown_models:
-        warnings.append("Unknown model rates fell back to the YAML default for: " + ", ".join(sorted(unknown_models)))
+        warnings.append(
+            "Unknown model prices (cost reported as unknown) for: " + ", ".join(sorted(unknown_models))
+        )
 
     prompt_bloat_watch = []
     for phase_name, values in sorted(
         phase_prompt_sizes.items(), key=lambda item: (_PHASE_SORT.get(item[0], 99), item[0])
     ):
         phase_median = round(median(values))
-        if phase_median > PROMPT_BLOAT_THRESHOLD:
+        if phase_median > bloat_threshold:
             prompt_bloat_watch.append(
                 {
                     "phase": phase_name,
@@ -443,14 +477,14 @@ def build_cost_summary(
         _bucket_to_dict(name, bucket)
         for name, bucket in sorted(
             by_model.items(),
-            key=lambda item: (-float(item[1]["cost_usd_est"]), item[0]),
+            key=lambda item: (1 if item[1]["unpriced_calls"] > 0 else 0, -float(item[1]["cost_usd_est"]), item[0]),
         )
     ]
     top_modules = [
         _bucket_to_dict(name, bucket)
         for name, bucket in sorted(
             by_module.items(),
-            key=lambda item: (-float(item[1]["cost_usd_est"]), item[0]),
+            key=lambda item: (1 if item[1]["unpriced_calls"] > 0 else 0, -float(item[1]["cost_usd_est"]), item[0]),
         )[:10]
     ]
 
@@ -507,6 +541,7 @@ def build_cost_windows(
         since = None if days is None else current_time - timedelta(days=days)
         window = build_cost_summary(
             records=records,
+            rates_path=rates_path,
             track=track,
             level=level,
             slug=slug,
@@ -543,8 +578,11 @@ def _fmt_int(value: int) -> str:
     return f"{value:,}"
 
 
-def _fmt_cost(value: float) -> str:
-    return f"~${value:.2f}"
+def _fmt_cost(value: float | str | None, *, with_unit: bool = False) -> str:
+    if value is None or value == "unknown":
+        return "unknown"
+    formatted = f"~${float(value):.2f}"
+    return f"{formatted} USD" if with_unit else formatted
 
 
 def _ansi(code: str, text: str) -> str:
@@ -568,7 +606,7 @@ def render_terminal(summary: dict[str, Any]) -> str:
         _ansi("1;36", f"Estimated cost report [{summary['scope']['label']}]"),
         f"Calls: {totals['calls']}  Prompt est.: {_fmt_int(totals['prompt_tokens_est'])}  "
         + f"Output est.: {_fmt_int(totals['response_tokens_est'])}  "
-        + f"Cost est.: {_ansi('1;32', _fmt_cost(float(totals['cost_usd_est'])) + ' USD')}",
+        + f"Cost est.: {_ansi('1;32', _fmt_cost(totals['cost_usd_est'], with_unit=True))}",
     ]
     if summary["since"]:
         lines.append(f"Since mtime: {summary['since']}")
@@ -583,7 +621,7 @@ def render_terminal(summary: dict[str, Any]) -> str:
                 str(item["calls"]),
                 _fmt_int(int(item["prompt_tokens_est"])),
                 _fmt_int(int(item["response_tokens_est"])),
-                _fmt_cost(float(item["cost_usd_est"])),
+                _fmt_cost(item["cost_usd_est"]),
             ]
             for item in summary["per_phase"]
         ]
@@ -597,7 +635,7 @@ def render_terminal(summary: dict[str, Any]) -> str:
                 str(item["calls"]),
                 _fmt_int(int(item["prompt_tokens_est"])),
                 _fmt_int(int(item["response_tokens_est"])),
-                _fmt_cost(float(item["cost_usd_est"])),
+                _fmt_cost(item["cost_usd_est"]),
             ]
             for item in summary["per_model"]
         ]
@@ -611,7 +649,7 @@ def render_terminal(summary: dict[str, Any]) -> str:
                 str(item["calls"]),
                 _fmt_int(int(item["prompt_tokens_est"])),
                 _fmt_int(int(item["response_tokens_est"])),
-                _fmt_cost(float(item["cost_usd_est"])),
+                _fmt_cost(item["cost_usd_est"]),
             ]
             for item in summary["top_modules"]
         ]
@@ -636,7 +674,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"- Calls: {totals['calls']}",
         f"- Prompt tokens est.: {_fmt_int(int(totals['prompt_tokens_est']))}",
         f"- Output tokens est.: {_fmt_int(int(totals['response_tokens_est']))}",
-        f"- USD est.: {_fmt_cost(float(totals['cost_usd_est']))} USD",
+        f"- USD est.: {_fmt_cost(totals['cost_usd_est'], with_unit=True)}",
     ]
     if summary["since"]:
         lines.append(f"- Since mtime: {summary['since']}")
@@ -659,7 +697,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
         for row in rows:
             lines.append(
                 f"| {row['name']} | {row['calls']} | {_fmt_int(int(row['prompt_tokens_est']))} | "
-                f"{_fmt_int(int(row['response_tokens_est']))} | {_fmt_cost(float(row['cost_usd_est']))} |"
+                f"{_fmt_int(int(row['response_tokens_est']))} | {_fmt_cost(row['cost_usd_est'])} |"
             )
 
     add_table("Per-Phase", summary["per_phase"])

@@ -77,7 +77,7 @@
    "provider_account": 10
   },
   "lu_machinery/agent_deploy/release.v1.json": {
-   "interval_timeout": 34,
+   "interval_timeout": 26,
    "limit": 2,
    "provider_account": 1
   },
@@ -185,11 +185,10 @@
    "threshold": 1
   },
   "lu_machinery/agent_runtime/attempt_boundary.py": {
-   "interval_timeout": 10,
+   "interval_timeout": 8,
    "limit": 9,
-   "model_id": 1,
    "path": 2,
-   "provider_account": 5,
+   "provider_account": 4,
    "threshold": 1
   },
   "lu_machinery/agent_runtime/attempt_forwarder.py": {
@@ -518,8 +517,8 @@
    "limit": 7
   },
   "lu_machinery/api/fleet_router.py": {
-   "interval_timeout": 9,
-   "limit": 16
+   "interval_timeout": 6,
+   "limit": 11
   },
   "lu_machinery/api/fleet_workers_collect.py": {
    "interval_timeout": 2,
@@ -540,8 +539,7 @@
    "limit": 2
   },
   "lu_machinery/api/issues_router.py": {
-   "interval_timeout": 4,
-   "limit": 2
+   "interval_timeout": 2
   },
   "lu_machinery/api/journal_router.py": {
    "interval_timeout": 14,
@@ -603,7 +601,7 @@
   "lu_machinery/api/ops_router.py": {
    "host_port": 4,
    "interval_timeout": 9,
-   "limit": 6,
+   "limit": 5,
    "provider_account": 2
   },
   "lu_machinery/api/opsec_sanitize.py": {
@@ -694,7 +692,7 @@
    "limit": 1
   },
   "lu_machinery/api/snapshot_store.py": {
-   "limit": 6,
+   "limit": 5,
    "provider_account": 1
   },
   "lu_machinery/api/state_helpers.py": {
@@ -703,7 +701,7 @@
   },
   "lu_machinery/api/state_router.py": {
    "interval_timeout": 22,
-   "limit": 6,
+   "limit": 5,
    "provider_account": 90,
    "threshold": 13
   },
@@ -1020,9 +1018,6 @@
   "lu_machinery/dispatcher/allowance_pacing.py": {
    "interval_timeout": 2
   },
-  "lu_machinery/dispatcher/change_audit.py": {
-   "recipient_channel": 2
-  },
   "lu_machinery/dispatcher/change_capture.py": {
    "interval_timeout": 1,
    "limit": 2,
@@ -1037,7 +1032,7 @@
   "lu_machinery/dispatcher/cli.py": {
    "interval_timeout": 6,
    "limit": 1,
-   "model_id": 11,
+   "model_id": 9,
    "provider_account": 1
   },
   "lu_machinery/dispatcher/environment.py": {
@@ -1075,7 +1070,7 @@
   "lu_machinery/dispatcher/placement.py": {
    "host_port": 3,
    "interval_timeout": 4,
-   "limit": 19,
+   "limit": 18,
    "model_id": 1,
    "provider_account": 1,
    "threshold": 1
@@ -1184,7 +1179,6 @@
   "lu_machinery/docs/find.py": {
    "interval_timeout": 4,
    "limit": 25,
-   "model_id": 1,
    "threshold": 9
   },
   "lu_machinery/docs/store_census.py": {
@@ -1202,8 +1196,8 @@
   },
   "lu_machinery/fleet/account_watch.py": {
    "host_port": 2,
-   "interval_timeout": 3,
-   "provider_account": 31,
+   "interval_timeout": 2,
+   "provider_account": 29,
    "recipient_channel": 13
   },
   "lu_machinery/fleet/agent_success.py": {
@@ -1256,12 +1250,6 @@
   "lu_machinery/fleet/pr_owner_check.py": {
    "interval_timeout": 1,
    "limit": 2
-  },
-  "lu_machinery/fleet/prepaid_status.py": {
-   "limit": 1,
-   "model_id": 15,
-   "provider_account": 16,
-   "threshold": 4
   },
   "lu_machinery/fleet/quota_history.py": {
    "host_port": 1,
@@ -1359,7 +1347,7 @@
    "recipient_channel": 1
   },
   "lu_machinery/fleet_comms/peer_relay.py": {
-   "interval_timeout": 10,
+   "interval_timeout": 9,
    "limit": 13,
    "provider_account": 1,
    "recipient_channel": 1
@@ -1507,7 +1495,7 @@
    "interval_timeout": 1
   },
   "lu_machinery/hygiene/tmp_sweep.py": {
-   "interval_timeout": 8,
+   "interval_timeout": 7,
    "limit": 3,
    "path": 5
   },
@@ -1526,9 +1514,8 @@
    "interval_timeout": 2
   },
   "lu_machinery/intake/cli_watch.py": {
-   "host_port": 2,
-   "interval_timeout": 3,
-   "limit": 4
+   "interval_timeout": 2,
+   "limit": 2
   },
   "lu_machinery/intake/drift.py": {
    "host_port": 4,
@@ -1561,10 +1548,9 @@
   },
   "lu_machinery/intake/triage.py": {
    "interval_timeout": 1,
-   "limit": 5,
+   "limit": 1,
    "model_id": 1,
-   "path": 2,
-   "provider_account": 2
+   "provider_account": 1
   },
   "lu_machinery/launchers/codex.sh": {
    "interval_timeout": 4
@@ -1719,10 +1705,9 @@
    "recipient_channel": 1
   },
   "lu_machinery/ops/verify_pages.py": {
-   "host_port": 12,
+   "host_port": 6,
    "interval_timeout": 5,
-   "limit": 12,
-   "path": 3
+   "limit": 12
   },
   "lu_machinery/ops/verify_run.py": {
    "host_port": 8,
@@ -2408,14 +2393,6 @@
    "limit": 4,
    "provider_account": 2
   },
-  "lu_machinery/telemetry/cost_rates.yaml": {
-   "model_id": 7
-  },
-  "lu_machinery/telemetry/cost_report.py": {
-   "interval_timeout": 2,
-   "limit": 1,
-   "threshold": 2
-  },
   "lu_machinery/telemetry/emit.py": {
    "interval_timeout": 1,
    "limit": 9,
@@ -2431,7 +2408,7 @@
    "limit": 2
   },
   "lu_machinery/telemetry/query.py": {
-   "interval_timeout": 3,
+   "interval_timeout": 2,
    "limit": 7
   },
   "lu_machinery/telemetry/reader.py": {
