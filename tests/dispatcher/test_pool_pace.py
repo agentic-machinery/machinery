@@ -131,7 +131,9 @@ def test_dec25_1739_verdicts_and_36h_rule_agree_across_pool_pace_api_and_pages(m
     assert direct["agy:gemini"]["held_by_line"] is False
     assert direct["agy:claude_gpt"]["verdict"] == "too_fast"
     assert direct["agy:claude_gpt"]["runs_out_at"] is not None
-    assert direct["agy:gemini:b"]["verdict"] == "ok"
+    # agy:gemini:b at 10.5% used / 0.69 pp/h empties ~10.4h before its 140.1h reset -> too_fast (>1h early).
+    assert direct["agy:gemini:b"]["verdict"] == "too_fast"
+    assert direct["agy:gemini:b"]["runs_out_at"] is not None
     assert direct["agy:gemini:b"]["reserved_for_reviews"] is True
     assert direct["agy:claude_gpt:b"]["verdict"] == "used_up"
 
@@ -299,3 +301,141 @@ def test_account_verdict_handles_unknown_stale_and_missing_burn() -> None:
     )
     assert no_burn["verdict"] == "unknown" and no_burn["reason"] == "recent_use_unknown"
     assert no_burn["required_burn_pct_per_hour"] == pytest.approx(60.0 / 40.0)
+
+
+def test_account_verdict_flags_early_runout_beyond_one_hour_as_too_fast() -> None:
+    """Defect class (F2, #3584): an account emptying hours before its reset is misreported as ok with no run-out time."""
+    now = _DEC25_1739
+    for remaining_h, early_h in ((160.0, 12.0), (100.0, 7.0), (50.0, 3.0)):
+        reset = _iso(now + timedelta(hours=remaining_h))
+        used = 50.0
+        burn = (100.0 - used) / (remaining_h - early_h)
+        verdict = pool_pace.account_verdict(
+            {"used_pct": used, "weekly_resets_at": reset, "burn_3h_pct_per_hour": burn, "meter_read_at": _iso(now)},
+            now,
+        )
+        assert verdict["verdict"] == "too_fast", (remaining_h, early_h)
+        assert verdict["runs_out_at"] is not None
+        assert verdict["runs_out_before_reset_s"] == pytest.approx(early_h * 3600, abs=5)
+
+    # Emptying 30 minutes before reset is within the 1-hour tolerance -> ok.
+    within = pool_pace.account_verdict(
+        {
+            "used_pct": 50.0,
+            "weekly_resets_at": _iso(now + timedelta(hours=50.0)),
+            "burn_3h_pct_per_hour": 50.0 / 49.5,
+            "meter_read_at": _iso(now),
+        },
+        now,
+    )
+    assert within["verdict"] == "ok"
+
+
+def test_pool_verdicts_matches_served_pool_view_for_session_near_cap_and_missing_3h_burn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1, #3584): pool_verdicts() reads routing burn_pct_per_hour instead of measured 3h burn,
+    disagreeing with routing-budget/_pool_view on session_used_up near_cap rows and rows without recent 3h burn."""
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: True)
+    config = subscriptions.read_pace_config()
+    snapshot, readings = _dec25_snapshot_and_readings()
+    # Mark Claude b as hitting its 5-hour session cap (routing status=near_cap, routing burn_pct_per_hour=None)
+    # while keeping its 3h weekly burn intact.
+    for provider in snapshot["providers"]:
+        for acct in provider["accounts"]:
+            if acct["account"] == "Claude b":
+                acct["session"] = {
+                    "status": "ok",
+                    "used_pct": 100.0,
+                    "left_pct": 0.0,
+                    "resets_at": _iso(_DEC25_1739 + timedelta(hours=2)),
+                    "reset_passed": False,
+                }
+
+    states = subscriptions.pool_statuses(snapshot, plans={}, now=_DEC25_1739, config=config, readings=readings)
+    served = state_router._pool_view({"subscriptions": snapshot, "pools": states}, {}, now=_DEC25_1739)
+    assert served["claude:b"]["status"] == "near_cap"
+    assert served["claude:b"]["pace_reason"] == "session_used_up"
+    assert served["claude:b"]["burn_pct_per_hour"] is None
+    assert served["claude:b"]["verdict"] == "too_slow"
+    assert served["claude:b"]["burn_3h_pct_per_hour"] == pytest.approx(0.67, abs=0.01)
+
+    # pool_verdicts() on the served routing-budget rows MUST agree with served["verdict"] (not unknown!).
+    watched = pool_pace.pool_verdicts(served, _DEC25_1739)
+    assert watched["claude:b"]["verdict"] == served["claude:b"]["verdict"] == "too_slow"
+    assert watched["claude:b"]["projected_expire_pct"] == pytest.approx(
+        served["claude:b"]["projected_expire_pct"], abs=0.1
+    )
+
+    # Now run with NO recent 3h burn readings: routing burn_pct_per_hour falls back to whole-window average,
+    # while burn_3h_pct_per_hour is None. Both _pool_view and pool_verdicts MUST report unknown (recent_use_unknown).
+    empty_readings = subscriptions.PaceReadings(lambda _pool: [])
+    no_recent_states = subscriptions.pool_statuses(
+        snapshot, plans={}, now=_DEC25_1739, config=config, readings=empty_readings
+    )
+    no_recent_served = state_router._pool_view(
+        {"subscriptions": snapshot, "pools": no_recent_states}, {}, now=_DEC25_1739
+    )
+    no_recent_watched = pool_pace.pool_verdicts(no_recent_served, _DEC25_1739)
+    for pool_id in ("claude:a", "claude:b", "codex:b", "agy:gemini", "agy:gemini:b", "agy:claude_gpt"):
+        assert no_recent_served[pool_id]["verdict"] == "unknown", pool_id
+        assert no_recent_watched[pool_id]["verdict"] == "unknown", pool_id
+        assert no_recent_watched[pool_id]["reason"] == "recent_use_unknown", pool_id
+
+
+def test_cli_choose_account_offers_review_reserved_agy_b_only_to_reviews(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (F3, #3584): cli.choose_account() omits for_review, so unpinned read-only reviews
+    are treated as ordinary work and cannot pick review-reserved agy:gemini:b."""
+    import argparse
+
+    from lu_machinery.agent_runtime import agy_accounts
+    from lu_machinery.dispatcher import admission, cli, pool_selector
+
+    now = datetime.now(UTC)
+    soon = _iso(now + timedelta(hours=40))
+    later = _iso(now + timedelta(hours=90))
+    budget = {
+        "generated_at": _iso(now),
+        "pools": {
+            "agy:gemini": {
+                "route": {"agent": "agy", "account": "a"},
+                "status": "cool",
+                "target_model": "rolling",
+                "used_pct": 30.0,
+                "weekly_resets_at": later,
+                "pace_deficit_pct_per_hour": 0.163,
+                "reserved_for_reviews": False,
+            },
+            "agy:gemini:b": {
+                "route": {"agent": "agy", "account": "b"},
+                "status": "cool",
+                "target_model": "rolling",
+                "used_pct": 10.0,
+                "weekly_resets_at": soon,
+                "pace_deficit_pct_per_hour": 5.405,
+                "reserved_for_reviews": True,
+            },
+        },
+    }
+    monkeypatch.setattr(agy_accounts, "agy_accounts_configured", lambda: True)
+    monkeypatch.setattr(admission, "default_account", lambda _agent: ("a", "builtin"))
+    monkeypatch.setattr(admission, "account_refusal", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pool_selector, "shared_budget", lambda: budget)
+
+    ordinary_args = argparse.Namespace(
+        agy_account=None, claude_account=None, codex_account=None,
+        account_reason=None, model="gemini-4-neon-high", mode="workspace-write",
+        pr=None, review_profile=None, require_review_verdict=False, advisory_role=None,
+    )
+    ordinary = cli.choose_account(ordinary_args, "agy")
+    assert ordinary is not None and ordinary["chosen"] == "a"
+    assert ordinary_args.agy_account == "a"
+
+    review_args = argparse.Namespace(
+        agy_account=None, claude_account=None, codex_account=None,
+        account_reason=None, model="gemini-4-neon-high", mode="read-only",
+        pr=3590, review_profile="infra", require_review_verdict=True, advisory_role=None,
+    )
+    review = cli.choose_account(review_args, "agy")
+    assert review is not None and review["chosen"] == "b"
+    assert review_args.agy_account == "b"

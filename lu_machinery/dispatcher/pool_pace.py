@@ -62,7 +62,7 @@ VERDICT_LABELS: dict[str, str] = {
 }
 
 _POOL_FIELDS = ("status", "pace_reason", "target_model", "target_at", "weekly_resets_at", "resets_at",
-                "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour",
+                "used_pct", "required_burn_pct_per_hour", "burn_pct_per_hour", "burn_3h_pct_per_hour",
                 "pace_deficit_pct_per_hour", "in_flight", "extra_workers",
                 "spend_down", "credit_balance", "headroom_source", "reserved_for_reviews", "has_fallback")
 
@@ -366,6 +366,8 @@ def account_verdict(
     else:
         if stale_row or (age_s is not None and age_s > MAX_BUDGET_AGE_S):
             return build("unknown", "stale_reading")
+        if "meter_read_at" in row and read_dt is None and age_s is None:
+            return build("unknown", str(reading_reason or row.get("pace_reason") or "no_reading"))
         if row.get("status") == "unknown" and _used(row) is None:
             return build("unknown", str(reading_reason or row.get("pace_reason") or "no_reading"))
 
@@ -384,10 +386,16 @@ def account_verdict(
     room = max(0.0, 100.0 - used)
     full_speed = in_full_speed_window(reset, room, now, has_fallback=fallback)
 
-    burn = _number(burn_pct_per_hour) if burn_pct_per_hour is not None else (
-        _number(row.get("burn_3h_pct_per_hour")) if use_row_burn and "burn_3h_pct_per_hour" in row
-        else (_number(row.get("burn_pct_per_hour")) if use_row_burn else None)
-    )
+    if burn_pct_per_hour is not None:
+        burn = _number(burn_pct_per_hour)
+    elif not use_row_burn:
+        burn = None
+    elif "burn_3h_pct_per_hour" in row:
+        burn = _number(row.get("burn_3h_pct_per_hour"))
+    elif isinstance(row.get("unspent_headroom"), Mapping) and "burn_pct_per_hour" in row["unspent_headroom"]:
+        burn = _number(row["unspent_headroom"].get("burn_pct_per_hour"))
+    else:
+        burn = _number(row.get("burn_pct_per_hour"))
     if burn is not None and burn < 0:
         burn = None
 
@@ -428,9 +436,7 @@ def account_verdict(
         eta_s = room * 3600.0 / burn
         if 0.0 <= eta_s <= _MAX_ETA_S:
             runs_out_dt = anchor + timedelta(seconds=eta_s)
-    remaining_s = max(0.0, (end - anchor).total_seconds())
-    runout_tolerance_s = max(EARLY_RUNOUT_TOLERANCE_S, (too_slow_pct / 100.0) * remaining_s)
-    if runs_out_dt is not None and (short_s := (end - runs_out_dt).total_seconds()) > runout_tolerance_s:
+    if runs_out_dt is not None and (short_s := (end - runs_out_dt).total_seconds()) > EARLY_RUNOUT_TOLERANCE_S:
         if used >= EXHAUSTED_USED_PCT:
             return build(
                 "used_up", "weekly_used_up",

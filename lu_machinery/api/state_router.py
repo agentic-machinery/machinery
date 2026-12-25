@@ -1157,6 +1157,7 @@ def _pool_view(
         pool_row.update(
             has_fallback=has_fb,
             reserved_for_reviews=reserved,
+            burn_3h_pct_per_hour=v["burn_pct_per_hour"],
             verdict=v["verdict"],
             verdict_label=v["verdict_label"],
             projected_expire_pct=v["projected_expire_pct"],

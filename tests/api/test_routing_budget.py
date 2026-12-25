@@ -1688,9 +1688,9 @@ def test_token_estimate_reading_requires_a_usd_amount_a_known_route_and_a_midnig
     (40.0, 72, 52 / 72, 0, ("green", 8, "on_pace")),
     (72.0, 24, 1.0, 0, ("green", 4, "on_pace")),
     (98.0, 2, 0.5, 0, ("green", 1, "on_pace")),
-    # An account that lasts within the 8% / 1h run-out tolerance is on pace; earlier is too_fast.
-    (50.0, 50, 50 / 47.0, 0, ("green", 0, "on_pace")),
-    (50.0, 50, 50 / 45.0, 0, ("runs_out", 0, "runs_out_before_reset")),
+    # An account that runs out within an hour of its reset is on pace; earlier is too early.
+    (50.0, 50, 50 / 49.5, 0, ("green", 0, "on_pace")),
+    (50.0, 50, 50 / 48.5, 0, ("runs_out", 0, "runs_out_before_reset")),
     (45.0, 0.1, 1.0, 600, ("unknown", None, "reset_passed")),
     (45.0, None, 1.0, 0, ("unknown", None, "reset_unknown")),
     (45.0, 60, None, 0, ("unknown", None, "recent_use_unknown")),

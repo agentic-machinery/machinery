@@ -13,7 +13,10 @@
 # pace shown before this file existed) and reports no route.
 schema_version: pool-pace.v1
 
-# Dashboard and planning warning for weekly allowance projected to expire unspent.
+# Dashboard and planning warning thresholds.
+# Subscription forecasts use pool_pace.TOO_SLOW_EXPIRE_PCT (8%) with urgent_reset_hours separating
+# red (urgent) from amber; material_leftover_pct applies to credit pools; final_day_hours and
+# final_day_leftover_pct are retained for runtime-overlay compatibility.
 # These thresholds do not control the dispatcher's target-burn comparison below.
 # Invalid thresholds withhold the unspent warning.
 unspent_headroom:

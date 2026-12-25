@@ -535,10 +535,17 @@ function poolVerdictParts(pool) {
   const binding = planBindingNote(pool);
   if (Object.hasOwn(UNIFIED_VERDICT_META, pool.verdict)) {
     const unified = UNIFIED_VERDICT_META[pool.verdict];
-    const base = pool.verdict === "unknown" && pool.pace_reason
-      ? `${unified.label} · ${POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason).replaceAll("_", " ")}`
+    const reasonText = pool.pace_reason
+      ? (POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason).replaceAll("_", " "))
+      : "";
+    const isClosed = pool.status === "near_cap" && pool.verdict !== "used_up" && Boolean(reasonText);
+    const base = (pool.verdict === "unknown" && reasonText) || isClosed
+      ? `${unified.label} · ${reasonText}`
       : unified.label;
-    return {label: binding ? `${base} · ${binding}` : base, cls: binding && pool.status !== "near_cap" ? "warn" : unified.cls};
+    const cls = isClosed
+      ? "bad"
+      : (binding && pool.status !== "near_cap" ? "warn" : unified.cls);
+    return {label: binding ? `${base} · ${binding}` : base, cls};
   }
   const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
   if (binding) {

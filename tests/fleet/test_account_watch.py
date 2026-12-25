@@ -1528,6 +1528,19 @@ def test_verdict_change_sends_one_message_per_transition(tmp_path):
     assert len([n for n in sent if "verdict changed" in n[1]]) == 1
     assert not any(n["kind"] == "waste" for n in r2["notices_sent"])
 
+    # F1 regression: hitting 5-hour session cap sets routing status=near_cap and burn_pct_per_hour=None
+    # while burn_3h_pct_per_hour stays 0.67 — verdict stays too_slow with zero false unknown transitions.
+    session_limited = {
+        **slow,
+        "status": "near_cap",
+        "pace_reason": "session_used_up",
+        "burn_pct_per_hour": None,
+        "burn_3h_pct_per_hour": 0.67,
+    }
+    run(session_limited)
+    run(slow)
+    assert len([n for n in sent if "verdict changed" in n[1]]) == 1
+
     # Transition too_slow -> too_fast: sends one new message.
     fast = _pool_row(now, hours_left=76.35, used_pct=18.0, burn=4.0)
     run(fast)
