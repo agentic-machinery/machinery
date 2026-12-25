@@ -102,3 +102,29 @@ def test_settlement_removes_a_scratch_whose_sockets_no_process_has_bound(monkeyp
     scratch.settle(record, lambda: True)
     assert record["task_scratch_disposition"] == "removed", record
     assert not tree.exists()
+
+
+def test_settlement_keeps_collected_files_until_somebody_moves_them(monkeypatch, tmp_path):
+    """Defect class (#3169): settlement deletes audio or a book that a task collected and stored nowhere else.
+
+    The scratch stays whole with a named reason and is asked again, so moving the files away releases it.
+    """
+    base = tmp_path / "var-tmp"
+    base.mkdir()
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    record = {"task_id": "collected", "status": "done", "task_scratch": scratch.create("collected")}
+    tree = base / "collected"
+    (tree / "src").mkdir()
+    (tree / "src" / "book.pdf").write_bytes(b"p" * 4096)
+    (tree / "log.txt").write_bytes(b"l" * 4096)
+
+    scratch.settle(record, lambda: True)
+    assert record["task_scratch_disposition"] == "retained" and scratch.pending(record), record
+    assert "1 collected audio, PDF or e-book" in record["task_scratch_disposition_reason"]
+    assert (tree / "log.txt").exists()
+
+    (tree / "src" / "book.pdf").rename(tmp_path / "book.pdf")
+    scratch.settle(record, lambda: True)
+    assert record["task_scratch_disposition"] == "removed", record
+    assert not tree.exists()

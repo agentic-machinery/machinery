@@ -16,7 +16,11 @@ instead of deleting it. Each step is recorded in the append-only ledger of
 :mod:`scripts.hygiene.tmp_sweep_ledger`, the first record before the entry
 leaves its path. ``restore <ledger-id>`` puts an entry back; the purge pass
 at the start of a later run deletes it only once the window (7 days by
-default) has passed and the same checks still hold.
+default) has passed and the same checks still hold. The recorded scratch of a
+settled task has no waiting time (#3169, operator decision 2026-12-25): it is
+quarantined whatever its age, unless settlement retained it because its
+provider or a service may still run, and purged by the next run. One that holds
+collected files (``collected_files``) stays where it is, named with its task.
 
 Privileged holder probe (TMPSWEEP-PRIVILEGE-1116): an unprivileged process
 scan cannot read root's or non-dumpable processes, so it is never complete on
@@ -123,6 +127,13 @@ REAPABLE_STATES = frozenset({"done", "failed", "timeout", "cancelled", "crashed"
 HARNESS_NAMES = re.compile(r"^(?:claude|codex|gemini|agy|cursor|kimi|acpx)(?:[-_.]|$)")
 # Never swept: dot-entries, harness/session sockets and systemd private trees.
 EXCLUDED_NAMES = re.compile(r"^(?:\.|claude-|tmux-|ssh-|systemd-)")
+# Files somebody collects: audio, PDFs and e-books. Matched by name only, so a match may keep a folder, never remove one.
+COLLECTED_SUFFIXES = frozenset(
+    {".mp3", ".wav", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".aac", ".pdf", ".epub", ".djvu", ".fb2", ".mobi"}
+)
+# A smaller one is a test's stand-in: the smallest real one of 447 on the host had 3,566 bytes, the largest stand-in 919.
+COLLECTED_MIN_BYTES = 1024
+_PACKAGE_DIRS = frozenset({"site-packages", "node_modules"})
 SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
 # The sweep's own per-run holding directories. The leading dot already keeps
 # them out of candidacy; recovery, not the main scan, reports their entries.
@@ -580,6 +591,7 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool)
     recorded_scratch = _parse_task_scratch(data.get("task_scratch"))
     if recorded_scratch is not None:
         entry_record["task_scratch"] = recorded_scratch
+        entry_record["scratch_retained"] = data.get("task_scratch_disposition") == "retained"
     build.records[stem] = entry_record
     if data.get("status") not in REAPABLE_STATES:
         record_refs = set(_absolute_paths(data))
@@ -1062,6 +1074,22 @@ def tree_facts(
     return allocated, newest, changed, reason
 
 
+def collected_files(path: Path) -> int:
+    """How many collected files (``COLLECTED_SUFFIXES``) the folder holds; a folder that cannot be read raises ``OSError``."""
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    found = 0
+    for parent, folders, files in os.walk(path, onerror=unreadable):
+        folders[:] = [name for name in folders if name not in _PACKAGE_DIRS]
+        found += sum(
+            os.lstat(os.path.join(parent, name)).st_size >= COLLECTED_MIN_BYTES
+            for name in files if os.path.splitext(name)[1].lower() in COLLECTED_SUFFIXES
+        )
+    return found
+
+
 def protected_roots() -> set[Path]:
     """Exclude managed roots and their ancestors, independently of worker TMPDIR."""
     roots = {resolve_scratch_root(), DEFAULT_SCRATCH_ROOT, fallback_scratch_root()}
@@ -1188,7 +1216,10 @@ def classify_path(
             row["decision"] = "would_reap"
     elif records[matches[0]]["status"] not in REAPABLE_STATES:
         reason = "task_not_settled"
-    elif now - newest < min_age_s:
+    elif recorded_scratch and collected_files(path):
+        reason = "collected_files"
+    # Settlement itself still asks every hour about a scratch it retained: a provider or service may run.
+    elif (not recorded_scratch or records[matches[0]].get("scratch_retained")) and now - newest < min_age_s:
         reason = "too_young"
     else:
         try:
@@ -1675,7 +1706,8 @@ def quarantine_entry(
             "reason": row["reason"],
             "task": row["task"],
             **({"expiry": row["expiry"], "task_record": row["task_record"]} if row.get("expiry") else {}),
-            **({"recorded_task_scratch": True} if row.get("recorded_task_scratch") else {}),
+            # Purged by the next run. An entry recorded before that rule has no such key and keeps the window.
+            **({"recorded_task_scratch": True, "purge_next_run": True} if row.get("recorded_task_scratch") else {}),
             "allocated_bytes": row["bytes"],
             **facts,
         }
@@ -1751,6 +1783,12 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
         return "purge_kept_ambiguous"
     if tree_reason:
         return f"purge_{tree_reason}"
+    if recorded_scratch:
+        try:
+            if collected_files(location):
+                return "purge_collected_files"
+        except OSError:
+            return "purge_tree_unknown"
     confirmed = entry.confirmed_at
     if confirmed is None:
         return "purge_recent_write"
@@ -1820,6 +1858,11 @@ def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:
     return None
 
 
+def _purge_after(entry: Entry, quarantine_s: float) -> float:
+    """When the entry's waiting time ends; one recorded with ``purge_next_run`` has none."""
+    return entry.quarantined_at + (0 if entry.intent.get("purge_next_run") is True else quarantine_s)
+
+
 def purge_quarantine(
     entries: dict[str, Entry],
     ledger: Ledger,
@@ -1838,14 +1881,15 @@ def purge_quarantine(
     synced. An interrupted purge whose tree cannot be proven untouched gets
     a ``purge_kept_ambiguous`` record and is never purged automatically; it
     stays in quarantine and counts as an error every run until a person
-    restores or removes it. Entries inside the window get no row.
+    restores or removes it. Entries inside the window get no row; an entry
+    recorded with ``purge_next_run`` has no window.
     """
     rows: list[dict[str, Any]] = []
     errors = 0
     for entry in sorted(entries.values(), key=lambda item: item.quarantined_at):
         if entry.state not in {"quarantined", "purging", "purge_kept_ambiguous"}:
             continue
-        if now < entry.quarantined_at + quarantine_s:
+        if now < _purge_after(entry, quarantine_s):
             continue
         identity = entry.intent["identity"]
         try:
@@ -2142,7 +2186,7 @@ def _sweep_locked(
 
 
 def summarize(report: dict[str, Any]) -> dict[str, Any]:
-    """Counts and byte totals only: no entry names, safe for logs and public reports.
+    """Counts and byte totals, no entry names; ``collected_files`` names the tasks whose folder waits for a decision.
 
     The ledger path is shown relative to the home directory (``~/...``).
     """
@@ -2160,6 +2204,10 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         reason: sum(row["bytes"] or 0 for row in report["rows"] if row["reason"] == reason)
         for reason in summary["by_reason"]
     }
+    summary["collected_files"] = [
+        {"task": row["task"], "bytes": row["bytes"]}
+        for row in report["rows"] if row["reason"] in {"collected_files", "purge_collected_files"}
+    ]
     return summary
 
 
@@ -2264,7 +2312,7 @@ def quarantine_rows(ledger: Ledger, *, now: float, quarantine_s: float) -> list[
                 "quarantine_path": str(entry.location),
                 "quarantined_at": entry.intent["at"],
                 "age_days": round((now - entry.quarantined_at) / 86400, 2),
-                "purge_after": utc_iso(entry.quarantined_at + quarantine_s),
+                "purge_after": utc_iso(_purge_after(entry, quarantine_s)),
                 "allocated_bytes": entry.intent.get("allocated_bytes"),
                 "file_count": entry.intent.get("file_count"),
                 "present": present,
