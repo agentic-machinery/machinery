@@ -286,9 +286,12 @@ service, settlement stops and checks every service the record and the
 scratch's `task-services.txt` name, and a service not proven stopped keeps the
 scratch.
 
-The checks before removal keep the tree whole (`in_use`) when it holds a
-socket or a FIFO (including a `tmux-*` or `ssh-*` directory that holds a
-socket; plain files and directories with those prefixes do not count), or when
+The checks before removal keep the tree whole (`in_use`) when it holds a FIFO
+or a socket that some process may have bound (including one in a `tmux-*` or
+`ssh-*` directory; plain files and directories with those prefixes do not
+count). A dead socket, by the same kernel check as in the hourly pass above,
+keeps nothing: ended browsers and Python workers leave them behind. The tree
+is also kept when
 another process that `/proc` lets the agent user read holds any part of it as
 its working directory, root, executable, open descriptor or mapping. Holders are matched by device and inode through the
 process's view and each of its threads', never by name. A file also linked

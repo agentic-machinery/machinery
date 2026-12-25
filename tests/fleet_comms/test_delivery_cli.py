@@ -853,6 +853,32 @@ def test_batch_limit_is_not_used_up_by_unreadable_or_newly_returned_mail(plane, 
         assert [row["delivery_id"] for row in rows if "error" in row] == [bad]
 
 
+def test_batch_retry_does_not_overclaim_questions_arriving_after_an_unreadable_body(plane, capsys, monkeypatch):
+    """New questions can displace earlier leases on retry and leave excess mail leased to the reader."""
+    bad, first = fill(plane, ("unreadable", "message"), ("first", "message"))
+    with AuthorityService(root=plane) as service:
+        message = service.get_message(service.get_delivery(bad).message_id)
+        service.store.get(message.body_artifact_id).blob_path.unlink()
+
+    questions = []
+    claim = AuthorityService.claim_deliveries
+
+    def claim_then_publish(*args, **kwargs):
+        leases = claim(*args, **kwargs)
+        if not questions:
+            questions.extend(fill(plane, ("next", "question"), ("later", "question"), ("last", "question")))
+        return leases
+
+    monkeypatch.setattr(AuthorityService, "claim_deliveries", claim_then_publish)
+    rows = batch(capsys, *ALL, "--limit", "2", expected=EXIT_ERROR)["deliveries"]
+    assert [row["delivery_id"] for row in rows if "error" in row] == [bad]
+    assert [row["delivery_id"] for row in rows if "body" in row] == [first, questions[0]]
+    with AuthorityService(root=plane) as service:
+        for delivery_id in questions[1:]:
+            waiting = service.get_delivery(delivery_id)
+            assert (waiting.state, waiting.lease_owner, waiting.attempt_count) == ("queued", None, 0)
+
+
 def test_batch_settle_keeps_an_outcome_recorded_by_an_earlier_session(plane, capsys):
     """Defect class: settling replaces the outcome a predecessor recorded, so its proof is lost."""
     (delivery_id,) = fill(plane, ("order", "message"))

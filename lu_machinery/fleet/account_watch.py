@@ -558,6 +558,29 @@ def _prior_start_may_run(prior: dict, now: dt.datetime) -> bool:
     return now < started + dt.timedelta(seconds=duration, minutes=STOP_MINUTES)
 
 
+_ALERT_VERDICTS: dict[str, str] = {
+    "too_fast": "overspend",
+    "too_slow": "waste",
+    "unknown": "stale_reading",
+}
+
+
+def _verdict_transition_message(pool: str, verdict: Mapping[str, Any]) -> str:
+    label = str(verdict.get("verdict_label") or verdict.get("verdict") or "unknown")
+    kind = verdict.get("verdict")
+    details: list[str] = []
+    if kind == "too_slow" and isinstance(verdict.get("projected_expire_pct"), (int, float)):
+        details.append(f"{round(float(verdict['projected_expire_pct']))}% would expire")
+    elif kind == "too_fast" and isinstance(verdict.get("runs_out_at"), str):
+        details.append(f"runs out at {verdict['runs_out_at']}")
+    elif kind == "unknown" and isinstance(verdict.get("reason"), str):
+        details.append(verdict["reason"].replace("_", " "))
+    if isinstance(verdict.get("required_burn_pct_per_hour"), (int, float)):
+        details.append(f"needs {float(verdict['required_burn_pct_per_hour']):.2f} pp/h")
+    suffix = f" ({', '.join(details)})" if details else ""
+    return f"Account watch: {pool} verdict changed to {label}{suffix}."
+
+
 def _reset_order(pool: str, row: object) -> tuple[float, str]:
     """Stable order for forecasts and existing alerts."""
     reset = _moment(row.get("weekly_resets_at") or row.get("resets_at")) if isinstance(row, Mapping) else None
@@ -865,6 +888,8 @@ def tick(
                      "Account watch: pacing ledger unavailable. Check admission before launching more work.")
 
         sub_cfg, last_forecasts = (config or {}).get("subscription_pools") or {}, {}
+        last_verdicts = state.setdefault("last_verdicts", {})
+        verdicts = pool_pace.pool_verdicts(pools_map, now)
         eligible: dict[str, float] = {}
         today = f"{now:%Y-%m-%d}"
         for key in [k for k in state.get("notices", {}) if k.startswith("overspend:") and not k.endswith(today)]:
@@ -873,6 +898,14 @@ def tick(
             if not isinstance(row := pools_map[pool], Mapping):
                 continue
             fc = forecast_pool(pool, row, sub_cfg.get(pool), samples, now=now)
+            v = verdicts.get(pool)
+            if v is not None:
+                fc.update(
+                    verdict=v["verdict"],
+                    verdict_label=v["verdict_label"],
+                    projected_expire_pct=v["projected_expire_pct"],
+                    full_speed=v["full_speed"],
+                )
             if fc["projected_left_pct"] is not None:
                 last_forecasts[pool] = fc["projected_left_pct"]
             if pool in subscriptions.WATCH_ONLY_POOLS:
@@ -883,6 +916,24 @@ def tick(
                          f"Account watch: {name}: {ends}. The reset is at {key}.")
                 report["pools"][pool] = {**fc, "action": "watch_only", "reason": "no_work_runs_here"}
                 continue
+            if v is not None:
+                curr_v = str(v["verdict"])
+                prev_v = last_verdicts.get(pool)
+                if prev_v is None:
+                    if not dry_run:
+                        last_verdicts[pool] = curr_v
+                elif prev_v != curr_v:
+                    if (notice_kind := _ALERT_VERDICTS.get(curr_v)) is not None:
+                        seq = int(state.setdefault("verdict_seq", {}).get(pool, 0)) + 1
+                        body = _verdict_transition_message(pool, v)
+                        key = f"verdict:{pool}:{seq}:{curr_v}"
+                        before = len(report["notices_sent"])
+                        note(state, key, notice_kind, pool, coord_recipients, body, retry_unsent=True)
+                        if not dry_run and len(report["notices_sent"]) > before:
+                            state["verdict_seq"][pool] = seq
+                            last_verdicts[pool] = curr_v
+                    elif not dry_run:
+                        last_verdicts[pool] = curr_v
             if fc["guard_reason"] == "stale_or_unknown":
                 note(state, f"stale:{pool}:{now:%Y-%m-%d}", "stale_reading", pool, ["claude-cto"],
                      f"Account watch: {pool} reading is stale or unknown; automatic starts paused for this pool.")
@@ -956,8 +1007,13 @@ def tick(
         # Rank accounts only *within* an entry. Use the same signed pace and reset tie-breaks as dispatch.
         def rank(pool: str) -> tuple:
             fc = report["pools"][pool]
-            return pool_pace.rank_key(fc["final_day"], _number(pools_map[pool].get("pace_deficit_pct_per_hour")) or 0.0,
-                                      _moment(fc["window_resets_at"]), fc["remaining_pct"])
+            return pool_pace.rank_key(
+                fc["final_day"],
+                _number(pools_map[pool].get("pace_deficit_pct_per_hour")) or 0.0,
+                _moment(fc["window_resets_at"]),
+                fc["remaining_pct"],
+                reserved=pool_pace.is_review_reserved(pool, pools_map[pool]),
+            )
 
         starts = 0
         for raw in queue.copy():

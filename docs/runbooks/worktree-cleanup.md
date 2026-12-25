@@ -3,6 +3,23 @@
 This runbook covers immediate post-merge cleanup and the local Linux systemd and macOS launchd Git
 hygiene backstops for both Learn Ukrainian repositories.
 
+## Which timer cleans which place
+
+Look here first when a disk fills up. Every place has one owner, and each owner
+reports what it kept and why. Read that reason before you remove anything by hand.
+
+| Place | Cleaned by | When it goes | What keeps it |
+| --- | --- | --- | --- |
+| Task worktrees, `.worktrees/dispatch/<agent>/<task>/` of every fleet repository | The dispatcher at settlement, then hourly `learn-ukrainian-worktree-gc.timer` | The task has finished and its work is published, or salvaged by the hourly run | The disposition reasons under [Safety contract](#safety-contract). `opsec_refused` and `retention_hold` are never retried: the owner publishes the work or gives it up. `large_ignored_output` is retried, but ends only when the owner removes the output |
+| Task records and logs, `batch_state/tasks/` | `learn-ukrainian-tmp-sweep.timer`, `lu_machinery.maintenance.task_log_retention` | Past the age floors, when no keep source names the task | `held_by_reason` in its journal line. The full pass can be limited to one hour a day by host configuration |
+| Task scratch, `/var/tmp/<task-id>` | The dispatcher at settlement, retried by hourly `learn-ukrainian-worktree-gc.timer` | At once when the task has finished | A live holder, a bound socket or a FIFO ([Dispatched task scratch](tmp-retention.md#dispatched-task-scratch)) |
+| Task scratch that settlement kept | `learn-ukrainian-tmp-sweep.timer`, `lu_machinery.hygiene.tmp_sweep` | Into quarantine first, deleted 7 days later | `by_reason` in its summary. Quarantined bytes stay on the disk until the purge: `tmp_sweep quarantine` lists them with their dates |
+| Claude session scratch, `/tmp/claude-<uid>/` | `learn-ukrainian-worktree-gc.timer` | Numbered folders after 7 days without a write; named sessions when proven ended | `kept_by_reason` in its summary ([rules](#claude-session-scratch-and-one-off-reporting-8783)) |
+| Managed scratch, `task-scratch/` below the scratch root and the state root, including the work directories of failed release cuts | `learn-ukrainian-worktree-gc.timer`, `lu_machinery.tools.task_scratch recover` | 2 hours after the last change, once the owner process is gone | `preserved_by_reason` ([recovery](#recovery-of-interrupted-runs)). `recover --scratch-root <state root>` shows the release cuts by hand |
+
+Reading a candidate can make it young again: `git status` in a clone rewrites
+its index. Use `git --no-optional-locks` to look without a write.
+
 ## Shared Python environment
 
 The primary checkout's `.venv` is the only project virtual environment.

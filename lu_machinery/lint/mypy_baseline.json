@@ -4713,61 +4713,6 @@
       "message": "Argument 1 to \"get\" of \"dict\" has incompatible type \"Any | None\"; expected \"str\""
     },
     {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"str\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"str\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"str\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"str\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "union-attr",
-      "message": "Item \"str\" of \"None | list[Any] | str\" has no attribute \"append\""
-    },
-    {
-      "path": "lu_machinery/hygiene/remote_branch_cleanup.py",
-      "code": "var-annotated",
-      "message": "Need type annotation for \"report\""
-    },
-    {
       "path": "lu_machinery/hygiene/root_entry_guard.py",
       "code": "arg-type",
       "message": "Argument \"stderr\" to \"CompletedProcess\" has incompatible type \"bytes | str\"; expected \"None | str\""

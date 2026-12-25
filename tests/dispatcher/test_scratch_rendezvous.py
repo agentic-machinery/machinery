@@ -65,3 +65,40 @@ def test_settlement_census_counts_agent_prefix_only_for_top_level_socket_dirs(mo
     record = settle("control-task", identity, "removed")
     assert not scratch.pending(record)
     assert not tree.exists()
+
+
+def test_settlement_removes_a_scratch_whose_sockets_no_process_has_bound(monkeypatch, tmp_path):
+    """Defect class (#3169): a socket file that an ended browser or Python process left behind keeps a finished
+    task's whole scratch as ``in_use``, so gigabytes wait for the temp sweep and its seven-day quarantine.
+
+    Control: while one of the sockets is still bound, listening or not, the scratch stays whole.
+    """
+    base = tmp_path / "var-tmp"
+    base.mkdir()
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    record = {"task_id": "dead-sockets", "status": "done", "task_scratch": scratch.create("dead-sockets")}
+    tree = base / "dead-sockets"
+    profile = tree / "com.google.Chrome.x" / "nested"
+    profile.mkdir(parents=True)
+    (tree / "payload").write_bytes(b"p" * 4096)
+    monkeypatch.chdir(profile)  # bind by relative name: tmp_path can exceed sun_path
+    with (
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+        socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as datagram,
+    ):
+        listener.bind("SingletonSocket")
+        listener.listen(1)
+        datagram.bind("notify")
+        monkeypatch.chdir(tmp_path)
+        scratch.settle(record, lambda: True)
+        assert record["task_scratch_disposition"] == "in_use", record
+        listener.close()
+        scratch.settle(record, lambda: True)
+        assert record["task_scratch_disposition"] == "in_use", record  # the datagram socket is still bound
+        assert (tree / "payload").exists()
+
+    assert (profile / "SingletonSocket").is_socket() and (profile / "notify").is_socket()
+    scratch.settle(record, lambda: True)
+    assert record["task_scratch_disposition"] == "removed", record
+    assert not tree.exists()

@@ -79,19 +79,26 @@ DEFAULT_CODEXBAR_REFRESH_TIMEOUT_S = 25.0
 # CodexBar snapshots are operator-facing capacity, not per-request truth.
 # A row stays fresh only while its age is below the cache TTL. For a Claude
 # account row with no CodexBar updatedAt, age is counted from the probe start
-# (claude_account_usage.probe_account). The account loop starts each probe one
-# interval after the previous probe started, and the next probe replaces the
-# row only when it finishes, so the age at replacement is one interval plus
-# the part of that next probe after its source time. Sleeping the whole
-# interval after the probe would add both probes and expire two cap-length
-# ones (60 + 720 + 60 = 840).
-# Per-account Claude probes run in parallel. The CLI itself is capped at
-# claude_account_usage.PROBE_TIMEOUT_S (60s); sandbox setup and parsing sit
-# outside that cap and after the source time. One healthy full scheduler pass
-# on 2026-11-01 took about 6s. A Claude CLI probe measured 2026-08-04 took
-# about 17s. The TTL is the 12-minute interval plus the 60s cap plus 30s
-# (810), which is above one interval plus one cap-length CLI probe (780). The
-# 30s is the room for the work outside the CLI cap. An explicit
+# (claude_account_usage.probe_account). While reads succeed, the account loop
+# schedules each label independently on a start-to-start cadence of one
+# interval, and the next probe replaces the row only when it finishes, so the
+# age at replacement is one interval plus the part of that next probe after its
+# source time. Sleeping the whole interval after the probe would add both
+# probes and expire two cap-length ones (60 + 720 + 60 = 840).
+# After a non-rate-limited failure, only the failed label retries on a short
+# bounded exponential backoff (10 s, 20 s, ... capped at the interval) so a
+# transient failure recovers before the 810 s TTL expires without probing
+# healthy labels early. After ``rate_limited``, that label waits out the full
+# interval hold and probes as soon as the hold expires (never skipping a second
+# interval). A reading whose measured timestamp arrived late is scheduled early
+# enough to renew before expiry.
+# Per-account Claude probes run in parallel when due together. The CLI itself
+# is capped at claude_account_usage.PROBE_TIMEOUT_S (60s); sandbox setup and
+# parsing sit outside that cap and after the source time. One healthy full
+# scheduler pass on 2026-11-01 took about 6s. A Claude CLI probe measured
+# 2026-08-04 took about 17s. The TTL is the 12-minute interval plus the 60s cap
+# plus 30s (810), which is above one interval plus one cap-length CLI probe
+# (780). The 30s is the room for the work outside the CLI cap. An explicit
 # CODEXBAR_CACHE_TTL_S or CODEXBAR_REFRESH_INTERVAL_S replaces its default
 # exactly; the TTL default does not follow an interval override.
 _CLAUDE_ACCOUNT_PROBE_BUDGET_S = 60.0
@@ -308,11 +315,13 @@ def _codexbar_cache_ttl_s() -> float:
 
 
 def _codexbar_refresh_interval_s() -> float:
-    """Background scheduler period. Defaults to 12 minutes.
+    """Background scheduler period while reads succeed. Defaults to 12 minutes.
 
     The cache TTL default is that same default plus the Claude probe cap and
     30s of slack, so the two are not equal. An explicit CODEXBAR_CACHE_TTL_S
     replaces the TTL default exactly and does not grow with this interval.
+    A failed Claude account probe retries on its own bounded backoff (except
+    ``rate_limited``, which holds that label for one full interval).
     """
     return _env_positive_float("CODEXBAR_REFRESH_INTERVAL_S", DEFAULT_CODEXBAR_REFRESH_INTERVAL_S)
 
@@ -2283,15 +2292,15 @@ def subscription_refresh_keys() -> tuple[str, ...]:
     return (*SUBSCRIPTION_REFRESH_KEYS, "gemini:b") if agy_accounts_configured() else SUBSCRIPTION_REFRESH_KEYS
 
 
-def _refresh_claude_accounts_live() -> None:
+def _refresh_claude_accounts_live(*, labels: Iterable[str] | None = None) -> None:
     """The sole machinery reader for all Claude subscription accounts."""
     # The per-account module reads this module's CodexBar helpers, so a top-level import is a cycle.
-    from lu_machinery.api.claude_account_usage import refresh_claude_account_usage  # noqa: PLC0415, I001  # lazy-ok: import cycle
+    from lu_machinery.api import claude_account_usage  # noqa: PLC0415  # lazy-ok: import cycle
 
-    refresh_claude_account_usage()
+    claude_account_usage.refresh_claude_account_usage(labels=labels)
 
 
-def _run_claude_account_refresh(*, wait: bool = False) -> None:
+def _run_claude_account_refresh(*, wait: bool = False, labels: Iterable[str] | None = None) -> None:
     """Probe Claude accounts once. A non-waiting caller no-ops if one probe is in flight."""
     global _claude_account_probe_started_at
     if not _claude_account_refresh_lock.acquire(blocking=wait):
@@ -2300,7 +2309,10 @@ def _run_claude_account_refresh(*, wait: bool = False) -> None:
     # has not started a probe.
     _claude_account_probe_started_at = time.monotonic()
     try:
-        _refresh_claude_accounts_live()
+        if labels is None:
+            _refresh_claude_accounts_live()
+        else:
+            _refresh_claude_accounts_live(labels=labels)
     finally:
         _claude_account_refresh_lock.release()
 
@@ -2392,28 +2404,112 @@ def _claude_account_startup_wait_s(interval_s: float) -> float | None:
         _claude_account_startup_pending = False
 
 
-def _claude_account_periodic_loop(interval_s: float, run_immediately: bool) -> None:
-    """Keep per-account Claude rows warm on a start-to-start cadence.
+def _claude_account_retry_delay_s(interval_s: float, failures: int) -> float:
+    """Bounded exponential retry delay after a non-rate-limited Claude probe failure.
 
-    The next probe starts one interval after the previous one started. Age at
-    replacement is one interval plus the part of the next probe after its
-    source time. The cache TTL covers that when the CLI stays inside its cap
-    and the remaining work fits in the slack. Sleeping the whole interval
-    after the probe would add both durations. This loop does not share the
-    other lanes' pass.
+    First retry waits at most a third of the TTL slack (10 s at the 30 s default),
+    leaving room for a retry probe to finish before the 810 s TTL expires even
+    after a cap-length 60 s timeout, then doubles on consecutive failures up to
+    ``interval_s``. Scales with ``interval_s`` when overridden smaller.
+    """
+    base_s = min(_CLAUDE_ACCOUNT_TTL_SLACK_S / 3.0, interval_s / 8.0)
+    shift = min(max(0, failures - 1), 30)  # not-a-parameter: cap bit shift to prevent float overflow
+    return min(interval_s, base_s * (1 << shift))
+
+
+def _claude_account_next_probe_at(
+    label: str,
+    *,
+    interval_s: float,
+    ttl_s: float,
+    started_mono: float,
+    finished_mono: float,
+    finished_wall: float,
+    failures: int,
+) -> tuple[float, int]:
+    """Return ``(next_due_monotonic, next_consecutive_failures)`` for ``label`` after a probe pass."""
+    from lu_machinery.api import claude_account_usage  # noqa: PLC0415  # lazy-ok: import cycle
+
+    source_at, failure, not_before = claude_account_usage.probe_outcome(label)
+    if failure == "rate_limited":
+        if not_before is not None and not_before > finished_wall:
+            return finished_mono + (not_before - finished_wall), 0
+        return finished_mono + interval_s, 0
+    if failure is not None:
+        next_failures = failures + 1
+        return finished_mono + _claude_account_retry_delay_s(interval_s, next_failures), next_failures
+
+    scheduled = started_mono + interval_s
+    if source_at is None:
+        return scheduled, 0
+    sample_age_s = max(0.0, finished_wall - source_at)
+    expires_mono = finished_mono + (ttl_s - sample_age_s)
+    if expires_mono <= finished_mono:
+        next_failures = failures + 1
+        return finished_mono + _claude_account_retry_delay_s(interval_s, next_failures), next_failures
+    margin_s = max(0.0, ttl_s - interval_s)
+    probe_guard_s = min(_CLAUDE_ACCOUNT_PROBE_BUDGET_S, margin_s * (2.0 / 3.0))
+    if margin_s > 0.0 and expires_mono - scheduled < probe_guard_s:
+        early = expires_mono - margin_s
+        if early < finished_mono + _claude_account_retry_delay_s(interval_s, 1):
+            next_failures = failures + 1
+            return min(scheduled, finished_mono + _claude_account_retry_delay_s(interval_s, next_failures)), next_failures
+        return min(scheduled, early), 0
+    return scheduled, 0
+
+
+def _claude_account_periodic_loop(interval_s: float, run_immediately: bool) -> None:
+    """Keep per-account Claude rows warm with per-label start-to-start scheduling.
+
+    While reads succeed, each label's next probe starts one interval after its
+    previous probe started (age at replacement is one interval plus the part of
+    the next probe after its source time). After a non-rate-limited failure,
+    only the failed label retries on a short bounded exponential backoff so it
+    recovers before the 810 s TTL expires without probing healthy labels early.
+    After ``rate_limited``, that label waits out its full-interval hold and
+    probes as soon as the hold expires. A reading whose measured timestamp
+    arrived late is scheduled early enough to renew before expiry. This loop
+    does not share the other lanes' pass.
 
     The first probe is skipped when the persisted readings are served again
     (``_claude_account_startup_wait_s``); the loop then waits out the rest of
     that interval first.
     """
+    from lu_machinery.api import claude_account_usage  # noqa: PLC0415  # lazy-ok: import cycle
+
     first_wait_s = _claude_account_startup_wait_s(interval_s) if run_immediately else interval_s
     if first_wait_s is not None and _scheduler_stop.wait(timeout=first_wait_s):
         return
+    next_due: dict[str, float] = {}
+    consecutive_failures: dict[str, int] = {}
     while not _scheduler_stop.is_set():
-        started = time.monotonic()
-        _run_claude_account_refresh(wait=True)
-        remaining = interval_s - (time.monotonic() - started)
-        if remaining > 0 and _scheduler_stop.wait(timeout=remaining):
+        labels = claude_account_usage._probe_labels()
+        if not labels:
+            if _scheduler_stop.wait(timeout=interval_s):
+                return
+            continue
+        now_mono = time.monotonic()
+        for label in labels:
+            next_due.setdefault(label, now_mono)
+        due = tuple(label for label in labels if next_due[label] <= now_mono)
+        if due:
+            started_mono = now_mono
+            _run_claude_account_refresh(wait=True, labels=None if due == labels else due)
+            finished_mono = time.monotonic()
+            finished_wall = time.time()
+            ttl_s = _codexbar_cache_ttl_s()
+            for label in due:
+                next_due[label], consecutive_failures[label] = _claude_account_next_probe_at(
+                    label,
+                    interval_s=interval_s,
+                    ttl_s=ttl_s,
+                    started_mono=started_mono,
+                    finished_mono=finished_mono,
+                    finished_wall=finished_wall,
+                    failures=consecutive_failures.get(label, 0),
+                )
+        wait_s = min(next_due[label] for label in labels) - time.monotonic()
+        if wait_s > 0 and _scheduler_stop.wait(timeout=wait_s):
             return
 
 

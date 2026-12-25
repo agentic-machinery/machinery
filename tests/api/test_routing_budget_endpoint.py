@@ -23,6 +23,7 @@ from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.fleet import prepaid_status, reset_reserve
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.telemetry.cost_report import CostRecord
+from tests.wait_helpers import wait_until
 
 
 @pytest.fixture(autouse=True)
@@ -606,9 +607,14 @@ def test_task_rewrite_serves_warm_snapshot_while_recompute_is_blocked(monkeypatc
                 assert len(calls) == 2
             finally:
                 release.set()
-                async with asyncio.timeout(5):
-                    while state_helpers._refresh_keys:
-                        await asyncio.sleep(0.01)
+
+                def _refresh_settled() -> bool:
+                    with state_helpers._refresh_keys_lock:
+                        return not state_helpers._refresh_keys
+
+                await asyncio.to_thread(
+                    wait_until, _refresh_settled, timeout=5.0, interval=0.01, message="background refresh settled"
+                )
 
     asyncio.run(scenario())
 
@@ -649,9 +655,13 @@ def test_task_directory_aba_during_compute_refreshes_without_marking_source_stal
     app.include_router(state_router.router, prefix="/api/state")
 
     async def settle_refresh():
-        async with asyncio.timeout(5):
-            while state_helpers._refresh_keys:
-                await asyncio.sleep(0.01)
+        def _refresh_settled() -> bool:
+            with state_helpers._refresh_keys_lock:
+                return not state_helpers._refresh_keys
+
+        await asyncio.to_thread(
+            wait_until, _refresh_settled, timeout=5.0, interval=0.01, message="background refresh settled"
+        )
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
