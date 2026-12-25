@@ -18,11 +18,14 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -30,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from lu_machinery import state_paths
 from lu_machinery.ci import junit_results, split_tests
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import product_tree_path
@@ -39,6 +43,7 @@ PROOF_WORKFLOW_PATH = f".github/workflows/{PROOF_WORKFLOW_FILE}"
 RECEIPT_SCHEMA = "release-proof-receipt.v1"
 SHARD_RECEIPT_SCHEMA = "release-proof-shard.v1"
 SHARD_PLAN_SCHEMA = "release-proof-plan.v1"
+PRE_CUT_PROOF_SCHEMA = "release-pre-cut.v1"
 RECEIPT_ARTIFACT = "release-proof-receipt"
 PRODUCT_TESTS_MODES: tuple[str, ...] = ("auto", "github", "local")
 
@@ -46,11 +51,13 @@ DEFAULT_SHARDS = 8  # not-a-parameter: balanced shard count for 84-file release 
 MAX_SHARDS = 12  # not-a-parameter: upper bound keeping a release well inside the 60-runner Team pool
 STARTUP_TIMEOUT_S = 60.0  # not-a-parameter: AC-05 one-minute startup budget before local fallback
 RUN_TIMEOUT_S = 900.0  # not-a-parameter: outer wall-clock ceiling for one sharded GitHub proof run
+DEFAULT_PROOF_MAX_AGE_S = 6 * 3600.0  # not-a-parameter: six-hour freshness bound for reusing pre-cut proofs
 POLL_INTERVAL_S = 5.0  # not-a-parameter: REST polling interval for workflow run state
 _CANCEL_CONFIRM_TIMEOUT_S = 15.0  # not-a-parameter: short bounded window to confirm gh run cancel took effect
 _GH_COMMAND_TIMEOUT_S = 60  # not-a-parameter: single gh CLI call timeout
 _GH_DOWNLOAD_TIMEOUT_S = 120  # not-a-parameter: single artifact download timeout
 _DISPATCH_CLOCK_SKEW_S = 120.0  # not-a-parameter: tolerance for host-vs-GitHub clock skew on run matching
+_PRE_CUT_MAX_BYTES = 64 * 1024  # not-a-parameter: size cap on local pre-cut hint JSON
 _JSON_DEPTH = 64  # not-a-parameter: receipt payloads are flat JSON objects
 
 _HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -104,11 +111,13 @@ class GitHubProofResult:
     run_head_sha: str = ""
     snapshot_sha256: str = ""
     skipped_nodes: tuple[str, ...] = ()
+    reused: bool = False
 
     def summary(self) -> str:
+        origin = "pre-cut reused, " if self.reused else ""
         return (
             f"{len(self.selected_files)} file(s), {self.passed_cases} case(s) passed with the candidate "
-            f"(GitHub run {self.run_id} attempt {self.run_attempt}, {self.shards} shard(s), "
+            f"(GitHub run {self.run_id} attempt {self.run_attempt}, {origin}{self.shards} shard(s), "
             f"{self.wall_seconds:.0f}s wall, {self.runner_minutes} free runner-min)"
         )
 
@@ -539,11 +548,31 @@ def validate_proof_receipt(
     run_workflow_path: str = PROOF_WORKFLOW_PATH,
     run_head_sha: str = "",
     workflow: str = PROOF_WORKFLOW_PATH,
+    run_created_at: dt.datetime | None = None,
+    max_age_s: float | None = None,
+    now: dt.datetime | None = None,
 ) -> tuple[int, int, int]:
     """Independently verify a downloaded GitHub proof receipt against host-side cut facts.
 
     Returns ``(passed_cases, skipped_cases, runner_minutes)`` or raises :class:`GitHubProofFailure`.
     """
+    if max_age_s is not None:
+        if max_age_s <= 0:
+            raise ValueError(f"max_age_s must be positive, got {max_age_s!r}")
+        if run_created_at is None:
+            raise GitHubProofFailure(
+                f"release proof run {run_id} is missing created_at timestamp for freshness check",
+                reason="proof_stale",
+                run_id=run_id,
+            )
+        ref_now = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
+        age_s = (ref_now - run_created_at.astimezone(dt.UTC)).total_seconds()
+        if age_s > max_age_s or age_s < -_DISPATCH_CLOCK_SKEW_S:
+            raise GitHubProofFailure(
+                f"release proof run {run_id} age {age_s:.0f}s is outside freshness bound ({max_age_s:g}s)",
+                reason="proof_stale",
+                run_id=run_id,
+            )
     if run_event != "workflow_dispatch":
         raise GitHubProofFailure(
             f"release proof run {run_id} event was {run_event!r}, expected 'workflow_dispatch'",
@@ -729,6 +758,382 @@ def _cancel_and_confirm_no_shard_started(
         sleep(min(poll_interval_s, max(0.0, deadline - now_m)))
 
 
+def parse_proof_title(title: str, *, expected_commit: str) -> str | None:
+    """Extract the proof nonce from ``Release proof <commit_sha> (<nonce>)``, or ``None`` if foreign."""
+    prefix = f"Release proof {expected_commit} ("
+    if not title.startswith(prefix) or not title.endswith(")"):
+        return None
+    nonce = title[len(prefix):-1]
+    return nonce if _NONCE.fullmatch(nonce) is not None else None
+
+
+def pre_cut_record_path(commit_sha: str, *, state_root: Path) -> Path:
+    """Path for the local pre-cut hint JSON for ``commit_sha`` under ``state_root``."""
+    _require_pattern(commit_sha, _HEX40, "commit_sha")
+    return state_paths.batch_state_path("release-pre-cut", root=state_root) / f"{commit_sha}.json"
+
+
+def write_pre_cut_record(path: Path, payload: Mapping[str, object]) -> Path:
+    """Atomically write a private (0600) local pre-cut hint record. Never trusted as proof alone."""
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    parent_stat = os.lstat(parent)
+    if not stat.S_ISDIR(parent_stat.st_mode) or parent_stat.st_uid != os.geteuid() or (stat.S_IMODE(parent_stat.st_mode) & 0o022):
+        raise OSError(f"unsafe pre-cut state directory ownership or permissions: {parent}")
+    encoded = (json.dumps(dict(payload), indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(encoded) > _PRE_CUT_MAX_BYTES:
+        raise ValueError(f"pre-cut record exceeds {_PRE_CUT_MAX_BYTES} bytes")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+    return path
+
+
+def read_pre_cut_record(
+    commit_sha: str,
+    *,
+    state_root: Path,
+    max_age_s: float = DEFAULT_PROOF_MAX_AGE_S,
+    utc_now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+) -> dict[str, Any] | None:
+    """Read a fresh, private local pre-cut hint for ``commit_sha``; return ``None`` if absent, unsafe, or stale."""
+    try:
+        path = pre_cut_record_path(commit_sha, state_root=state_root)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except (ValueError, OSError):
+        return None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or (stat.S_IMODE(info.st_mode) & 0o077)
+            or info.st_size > _PRE_CUT_MAX_BYTES
+        ):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(_PRE_CUT_MAX_BYTES + 1)
+    except OSError:
+        with suppress(OSError):
+            os.close(fd)
+        return None
+    if len(raw) > _PRE_CUT_MAX_BYTES:
+        return None
+    try:
+        loaded = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_DEPTH)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    if loaded.get("schema") != PRE_CUT_PROOF_SCHEMA or loaded.get("commit_sha") != commit_sha:
+        return None
+    recorded_at = _parse_iso_utc(loaded.get("updated_at") or loaded.get("created_at"))
+    if recorded_at is None:
+        return None
+    age_s = (utc_now().astimezone(dt.UTC) - recorded_at).total_seconds()
+    if age_s > max_age_s or age_s < -_DISPATCH_CLOCK_SKEW_S:
+        return None
+    return loaded
+
+
+def _run_int_id(run: Mapping[str, object]) -> int | None:
+    raw = run.get("id") or run.get("databaseId")
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
+
+
+def _run_attempt(run: Mapping[str, object]) -> int:
+    raw = run.get("run_attempt") or run.get("attempt")
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1 else 1
+
+
+def _build_verified_result(
+    *, receipt: Mapping[str, object], repository: str, run_id: int, run_url: str, run_event: str,
+    run_conclusion: str, run_attempt: int, run_workflow_path: str, run_head_sha: str,
+    run_created_at: dt.datetime | None, expected_commit: str, expected_baseline: str,
+    expected_product_commit: str, expected_wheel_sha256: str, expected_nonce: str,
+    expected_files: Sequence[str], jobs: Sequence[Mapping[str, object]], wall_seconds: float,
+    reused: bool, max_age_s: float | None = None, now: dt.datetime | None = None,
+) -> GitHubProofResult:
+    passed_cases, skipped_cases, receipt_minutes = validate_proof_receipt(
+        receipt, repository=repository, run_id=run_id, run_event=run_event, run_conclusion=run_conclusion,
+        expected_commit=expected_commit, expected_baseline=expected_baseline,
+        expected_product_commit=expected_product_commit, expected_wheel_sha256=expected_wheel_sha256,
+        expected_nonce=expected_nonce, expected_files=expected_files, run_attempt=run_attempt,
+        run_workflow_path=run_workflow_path, run_head_sha=run_head_sha, run_created_at=run_created_at,
+        max_age_s=max_age_s, now=now,
+    )
+    job_minutes = compute_job_runner_minutes(jobs)
+    raw_shards = receipt.get("shard_count")
+    shards = raw_shards if isinstance(raw_shards, int) and not isinstance(raw_shards, bool) else 0
+    raw_skipped = receipt.get("skipped_nodes")
+    return GitHubProofResult(
+        run_id=run_id, run_url=run_url, shards=shards,
+        selected_files=tuple(sorted(expected_files)), passed_cases=passed_cases, skipped_cases=skipped_cases,
+        wall_seconds=round(max(0.0, wall_seconds), 2),
+        runner_minutes=job_minutes if job_minutes > 0 else receipt_minutes,
+        wheel_sha256=expected_wheel_sha256, commit_sha=expected_commit,
+        product_commit=expected_product_commit, baseline_tag=expected_baseline, proof_nonce=expected_nonce,
+        run_attempt=run_attempt, run_head_sha=run_head_sha,
+        snapshot_sha256=str(receipt.get("snapshot_sha256") or ""),
+        skipped_nodes=tuple(n for n in raw_skipped if isinstance(n, str)) if isinstance(raw_skipped, list) else (),
+        reused=reused,
+    )
+
+
+def _gh_json_call(
+    run_gh: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]], argv: Sequence[str],
+) -> object:
+    try:
+        proc = run_gh(argv, _GH_COMMAND_TIMEOUT_S)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return json_depth.loads(proc.stdout, max_depth=_JSON_DEPTH)
+    except ValueError:
+        return None
+
+
+def is_hinted_run_reusable(
+    *, repository: str, run_id: int, commit_sha: str, max_age_s: float = DEFAULT_PROOF_MAX_AGE_S,
+    run_gh: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] | None = None,
+    utc_now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+) -> bool:
+    """True only if ``run_id`` is a fresh attempt-1 main workflow_dispatch run that succeeded or is still running."""
+    run_obj = _gh_json_call(run_gh or _default_run_gh, ["gh", "api", f"repos/{repository}/actions/runs/{run_id}"])
+    if not isinstance(run_obj, dict) or _run_int_id(run_obj) != run_id:
+        return False
+    title = str(run_obj.get("display_title") or run_obj.get("displayTitle") or "")
+    if (
+        str(run_obj.get("event") or "") != "workflow_dispatch"
+        or (run_obj.get("head_branch") or run_obj.get("headBranch")) != "main"
+        or str(run_obj.get("path") or PROOF_WORKFLOW_PATH) != PROOF_WORKFLOW_PATH
+        or parse_proof_title(title, expected_commit=commit_sha) is None
+        or _run_attempt(run_obj) != 1
+    ):
+        return False
+    created_at = _parse_iso_utc(run_obj.get("created_at") or run_obj.get("createdAt"))
+    if created_at is None:
+        return False
+    age_s = (utc_now().astimezone(dt.UTC) - created_at).total_seconds()
+    if age_s > max_age_s or age_s < -_DISPATCH_CLOCK_SKEW_S:
+        return False
+    status = str(run_obj.get("status") or "")
+    return status != "completed" or str(run_obj.get("conclusion") or "") == "success"
+
+
+def find_or_verify_existing_github_proof(
+    *,
+    repository: str,
+    commit_sha: str,
+    baseline_tag: str,
+    product_commit: str,
+    wheel_sha256: str,
+    expected_files: Sequence[str],
+    work_dir: Path,
+    preferred_run_id: int | None = None,
+    require_existing: bool = False,
+    max_age_s: float = DEFAULT_PROOF_MAX_AGE_S,
+    say: Callable[[str], None] | None = None,
+    run_gh: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = _default_run_gh,
+    monotonic: Callable[[], float] = time.monotonic,
+    utc_now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+) -> tuple[GitHubProofResult | None, Mapping[str, object] | None]:
+    """Check GitHub for an existing proof run matching ``(commit_sha, wheel_sha256, product_commit)``.
+
+    Returns ``(verified_result, None)`` when a fresh attempt-1 green proof is verified,
+    ``(None, in_progress_run)`` when a fresh matching run is still in progress or queued,
+    or ``(None, None)`` when no matching run exists yet (and ``require_existing`` is False).
+
+    Raises :class:`GitHubProofFailure` on a red proof for the same target, a wheel SHA-256
+    mismatch on the same commit, a rerun attempt, a foreign or missing-receipt proof, or a
+    missing/stale proof when ``require_existing`` is True.
+    """
+    _require_pattern(repository, _REPO, "repository")
+    _require_pattern(commit_sha, _HEX40, "commit_sha")
+    _require_pattern(baseline_tag, _TAG, "baseline_tag")
+    _require_pattern(product_commit, _HEX40, "product_commit")
+    _require_pattern(wheel_sha256, _HEX64, "wheel_sha256")
+    if max_age_s <= 0:
+        raise ValueError(f"max_age_s must be positive, got {max_age_s!r}")
+    log = say or (lambda _msg: None)
+    started_wall = monotonic()
+    now_utc = utc_now().astimezone(dt.UTC)
+
+    candidates: list[tuple[Mapping[str, object], bool]] = []
+    seen_ids: set[int] = set()
+
+    if preferred_run_id is not None:
+        run_obj = _gh_json_call(run_gh, ["gh", "api", f"repos/{repository}/actions/runs/{preferred_run_id}"])
+        if isinstance(run_obj, dict) and (rid := _run_int_id(run_obj)) is not None:
+            candidates.append((run_obj, True))
+            seen_ids.add(rid)
+        elif require_existing:
+            raise GitHubProofFailure(
+                f"pre-cut GitHub proof run {preferred_run_id} could not be read from GitHub",
+                reason="preferred_run_unreadable", run_id=preferred_run_id,
+            )
+
+    if not (preferred_run_id is not None and require_existing):
+        payload = _gh_json_call(
+            run_gh,
+            ["gh", "api", f"repos/{repository}/actions/workflows/{PROOF_WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=20"],
+        )
+        raw_runs = payload.get("workflow_runs", []) if isinstance(payload, dict) else []
+        if isinstance(raw_runs, list):
+            matching = [
+                r for r in raw_runs
+                if isinstance(r, Mapping) and (rid := _run_int_id(r)) is not None and rid not in seen_ids
+                and parse_proof_title(str(r.get("display_title") or r.get("displayTitle") or ""), expected_commit=commit_sha) is not None
+            ]
+            for run_obj in sorted(matching, key=lambda r: _run_int_id(r) or 0, reverse=True):
+                rid = _run_int_id(run_obj)
+                if rid is not None:
+                    seen_ids.add(rid)
+                    candidates.append((run_obj, False))
+
+    for run_obj, explicit in candidates:
+        run_id = _run_int_id(run_obj)
+        if run_id is None:
+            continue
+        run_event = str(run_obj.get("event") or "")
+        head_branch = run_obj.get("head_branch") or run_obj.get("headBranch")
+        run_workflow_path = str(run_obj.get("path") or PROOF_WORKFLOW_PATH)
+        run_head_sha = str(run_obj.get("head_sha") or run_obj.get("headSha") or "")
+        run_attempt = _run_attempt(run_obj)
+        run_status = str(run_obj.get("status") or "")
+        run_conclusion = str(run_obj.get("conclusion") or "")
+        run_url = str(run_obj.get("html_url") or run_obj.get("url") or "")
+        title = str(run_obj.get("display_title") or run_obj.get("displayTitle") or "")
+        title_nonce = parse_proof_title(title, expected_commit=commit_sha)
+        created_at = _parse_iso_utc(run_obj.get("created_at") or run_obj.get("createdAt"))
+
+        if run_event != "workflow_dispatch" or head_branch != "main" or run_workflow_path != PROOF_WORKFLOW_PATH or title_nonce is None:
+            if explicit:
+                raise GitHubProofFailure(
+                    f"GitHub run {run_id} is foreign to release proof {commit_sha[:12]} "
+                    f"(event={run_event!r}, branch={head_branch!r}, path={run_workflow_path!r})",
+                    reason="foreign_proof", run_id=run_id,
+                )
+            continue
+
+        age_s = None if created_at is None else (now_utc - created_at).total_seconds()
+        stale_reason = (
+            "missing created_at" if age_s is None
+            else f"age {age_s:.0f}s exceeds freshness bound {max_age_s:g}s"
+            if (age_s > max_age_s or age_s < -_DISPATCH_CLOCK_SKEW_S) else None
+        )
+        if stale_reason is not None:
+            if explicit and require_existing:
+                raise GitHubProofFailure(f"pre-cut GitHub proof run {run_id} is stale ({stale_reason})", reason="proof_stale", run_id=run_id)
+            log(f"product tests on GitHub: ignoring stale run {run_id} ({stale_reason})")
+            continue
+
+        if run_status != "completed":
+            if explicit and require_existing:
+                raise GitHubProofFailure(
+                    f"pre-cut GitHub proof run {run_id} is not completed yet (status={run_status!r})",
+                    reason="proof_incomplete", run_id=run_id,
+                )
+            if not explicit:
+                # An unhinted in-flight run's product_commit is unknown until it finishes; dispatch for this checkout.
+                log(f"product tests on GitHub: skipping unhinted in-progress run {run_id} ({run_status})")
+                continue
+            log(f"product tests on GitHub: attaching to in-progress pre-cut run {run_id} ({run_status})")
+            return None, run_obj
+
+        validate_kw: dict[str, Any] = {
+            "repository": repository, "run_id": run_id, "run_event": run_event, "run_conclusion": run_conclusion,
+            "expected_commit": commit_sha, "expected_baseline": baseline_tag,
+            "expected_product_commit": product_commit, "expected_wheel_sha256": wheel_sha256,
+            "expected_nonce": title_nonce, "expected_files": expected_files, "run_attempt": run_attempt,
+            "run_workflow_path": run_workflow_path, "run_head_sha": run_head_sha,
+            "run_created_at": created_at, "max_age_s": max_age_s, "now": now_utc,
+        }
+
+        receipt = _try_download_receipt(repository=repository, run_id=run_id, work_dir=work_dir, run_gh=run_gh)
+        if run_conclusion in _INFRA_CONCLUSIONS:
+            if (receipt is not None and receipt.get("wheel_sha256") == wheel_sha256
+                    and receipt.get("product_commit") == product_commit and receipt.get("baseline_tag") == baseline_tag
+                    and (receipt.get("failed", 0) or receipt.get("errors", 0))):
+                validate_proof_receipt(receipt, **validate_kw)
+            if explicit and require_existing:
+                raise GitHubProofFailure(f"pre-cut GitHub proof run {run_id} ended with {run_conclusion!r}", reason=f"github_{run_conclusion}", run_id=run_id)
+            continue
+
+        if run_attempt != 1:
+            if explicit or (receipt is not None and receipt.get("commit_sha") == commit_sha
+                            and (receipt.get("wheel_sha256") == wheel_sha256 or receipt.get("product_commit") == product_commit)):
+                raise GitHubProofFailure(
+                    f"GitHub proof run {run_id} was attempt {run_attempt}, expected attempt 1 (reruns are not accepted)",
+                    reason="wrong_attempt", run_id=run_id,
+                )
+            continue
+
+        if run_conclusion != "success":
+            if receipt is None:
+                raise GitHubProofFailure(
+                    f"existing GitHub release proof run {run_id} for {commit_sha[:12]} failed ({run_conclusion}) without a receipt; stopping cut",
+                    reason="red_proof_no_receipt", run_id=run_id,
+                )
+            if receipt.get("wheel_sha256") != wheel_sha256:
+                raise GitHubProofFailure(
+                    f"existing GitHub proof run {run_id} wheel_sha256 mismatch: got {receipt.get('wheel_sha256')!r}, expected {wheel_sha256!r}",
+                    reason="wheel_sha256_mismatch", run_id=run_id,
+                )
+            if explicit or (receipt.get("product_commit") == product_commit and receipt.get("baseline_tag") == baseline_tag):
+                validate_proof_receipt(receipt, **validate_kw)
+            continue
+
+        # Completed with conclusion == "success" and run_attempt == 1.
+        if receipt is None:
+            raise GitHubProofFailure(f"GitHub proof run {run_id} succeeded without uploading {RECEIPT_ARTIFACT}", reason="missing_receipt", run_id=run_id)
+        if receipt.get("wheel_sha256") != wheel_sha256:
+            raise GitHubProofFailure(
+                f"GitHub proof run {run_id} wheel_sha256 mismatch for commit {commit_sha[:12]}: got {receipt.get('wheel_sha256')!r}, expected {wheel_sha256!r}",
+                reason="wheel_sha256_mismatch", run_id=run_id,
+            )
+        if not explicit and (receipt.get("product_commit") != product_commit or receipt.get("baseline_tag") != baseline_tag):
+            log(f"product tests on GitHub: skipping run {run_id} for different product/baseline")
+            continue
+
+        view_data = _gh_json_call(run_gh, ["gh", "run", "view", str(run_id), "-R", repository, "--json", "jobs,url"])
+        jobs: list[Mapping[str, object]] = []
+        if isinstance(view_data, dict):
+            run_url = str(view_data.get("url") or run_url)
+            if isinstance(view_data.get("jobs"), list):
+                jobs = [j for j in view_data["jobs"] if isinstance(j, Mapping)]
+
+        result = _build_verified_result(
+            receipt=receipt, repository=repository, run_id=run_id, run_url=run_url, run_event=run_event,
+            run_conclusion=run_conclusion, run_attempt=run_attempt, run_workflow_path=run_workflow_path,
+            run_head_sha=run_head_sha, run_created_at=created_at, expected_commit=commit_sha,
+            expected_baseline=baseline_tag, expected_product_commit=product_commit,
+            expected_wheel_sha256=wheel_sha256, expected_nonce=title_nonce, expected_files=expected_files,
+            jobs=jobs, wall_seconds=monotonic() - started_wall, reused=True, max_age_s=max_age_s, now=now_utc,
+        )
+        log(f"product tests on GitHub: verified existing pre-cut run {run_id} in {result.wall_seconds:.1f}s")
+        return result, None
+
+    if require_existing:
+        raise GitHubProofFailure(
+            f"no valid pre-cut GitHub proof found for commit {commit_sha[:12]} and wheel {wheel_sha256[:12]}",
+            reason="missing_proof",
+        )
+    return None, None
+
+
 def _find_matching_run(
     runs: Sequence[Mapping[str, object]],
     *,
@@ -794,6 +1199,11 @@ def run_github_product_tests(
     startup_timeout_s: float = STARTUP_TIMEOUT_S,
     run_timeout_s: float = RUN_TIMEOUT_S,
     poll_interval_s: float = POLL_INTERVAL_S,
+    reuse_existing: bool = False,
+    require_existing: bool = False,
+    preferred_run_id: int | None = None,
+    max_age_s: float = DEFAULT_PROOF_MAX_AGE_S,
+    on_run_started: Callable[[int, str], None] | None = None,
     say: Callable[[str], None] | None = None,
     run_gh: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] = _default_run_gh,
     monotonic: Callable[[], float] = time.monotonic,
@@ -801,7 +1211,7 @@ def run_github_product_tests(
     utc_now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     nonce_factory: Callable[[], str] = lambda: secrets.token_hex(16),
 ) -> GitHubProofResult:
-    """Dispatch and verify ``release-proof.yml`` for the candidate wheel, or raise fallback/failure."""
+    """Verify an existing GitHub proof or dispatch ``release-proof.yml``, or raise fallback/failure."""
     _require_pattern(repository, _REPO, "repository")
     _require_pattern(commit_sha, _HEX40, "commit_sha")
     _require_pattern(baseline_tag, _TAG, "baseline_tag")
@@ -810,48 +1220,20 @@ def run_github_product_tests(
     if workflow_ref not in ("main", commit_sha):
         raise ValueError(f"workflow_ref must be 'main' or the released commit {commit_sha}, got {workflow_ref!r}")
     effective_shards = max(1, min(int(shards), MAX_SHARDS, max(1, len(expected_files))))
-    proof_nonce = _require_pattern(nonce_factory(), _NONCE, "proof_nonce")
     log = say or (lambda _msg: None)
 
     started_wall = monotonic()
-    dispatched_at = utc_now()
-    dispatch_argv = [
-        "gh", "workflow", "run", PROOF_WORKFLOW_FILE,
-        "-R", repository,
-        "--ref", workflow_ref,
-        "-f", f"commit_sha={commit_sha}",
-        "-f", f"baseline_tag={baseline_tag}",
-        "-f", f"product_commit={product_commit}",
-        "-f", f"wheel_sha256={wheel_sha256}",
-        "-f", f"shards={effective_shards}",
-        "-f", f"proof_nonce={proof_nonce}",
-    ]
-    try:
-        dispatched = run_gh(dispatch_argv, _GH_COMMAND_TIMEOUT_S)
-    except (subprocess.SubprocessError, OSError) as exc:
-        raise GitHubProofFallback(
-            f"could not dispatch {PROOF_WORKFLOW_FILE} on GitHub ({type(exc).__name__}: {exc})",
-            reason="dispatch_error",
-            waited_s=round(max(0.0, monotonic() - started_wall), 1),
-        ) from exc
-    if dispatched.returncode != 0:
-        detail = (dispatched.stderr or dispatched.stdout).strip().splitlines()[-1:] or ["unknown error"]
-        raise GitHubProofFallback(
-            f"GitHub refused workflow_dispatch for {PROOF_WORKFLOW_FILE} (exit {dispatched.returncode}): {detail[0]}",
-            reason="dispatch_refused",
-            waited_s=round(max(0.0, monotonic() - started_wall), 1),
+    attached_run: Mapping[str, object] | None = None
+    if reuse_existing or require_existing or preferred_run_id is not None:
+        existing, attached_run = find_or_verify_existing_github_proof(
+            repository=repository, commit_sha=commit_sha, baseline_tag=baseline_tag,
+            product_commit=product_commit, wheel_sha256=wheel_sha256, expected_files=expected_files,
+            work_dir=work_dir, preferred_run_id=preferred_run_id, require_existing=require_existing,
+            max_age_s=max_age_s, say=say, run_gh=run_gh, monotonic=monotonic, utc_now=utc_now,
         )
-    log(
-        f"product tests on GitHub: dispatched {PROOF_WORKFLOW_FILE} "
-        f"({effective_shards} shard(s), nonce {proof_nonce[:8]}, wheel {wheel_sha256[:12]})"
-    )
+        if existing is not None:
+            return existing
 
-    def _cancel_best_effort(run_id: int) -> None:
-        with suppress(subprocess.SubprocessError, OSError):
-            run_gh(["gh", "run", "cancel", str(run_id), "-R", repository], _GH_COMMAND_TIMEOUT_S)
-
-    # Phase 1: wait up to startup_timeout_s (AC-05: 60s) for the run to appear AND leave queued state.
-    start_deadline = started_wall + float(startup_timeout_s)
     run_id: int | None = None
     run_url = ""
     run_event = "workflow_dispatch"
@@ -860,9 +1242,86 @@ def run_github_product_tests(
     run_attempt = 1
     run_head_sha = ""
     run_workflow_path = PROOF_WORKFLOW_PATH
+    run_created_at: dt.datetime | None = None
+    reused_attached = False
+
+    if attached_run is not None:
+        title = str(attached_run.get("display_title") or attached_run.get("displayTitle") or "")
+        attached_nonce = parse_proof_title(title, expected_commit=commit_sha)
+        attached_id = _run_int_id(attached_run)
+        if attached_nonce is not None and attached_id is not None:
+            proof_nonce = attached_nonce
+            run_id = attached_id
+            run_url = str(attached_run.get("html_url") or attached_run.get("url") or "")
+            run_event = str(attached_run.get("event") or "workflow_dispatch")
+            run_status = str(attached_run.get("status") or "queued")
+            run_conclusion = str(attached_run.get("conclusion") or "")
+            run_attempt = _run_attempt(attached_run)
+            run_head_sha = str(attached_run.get("head_sha") or attached_run.get("headSha") or "")
+            raw_path = attached_run.get("path")
+            if isinstance(raw_path, str) and raw_path:
+                run_workflow_path = raw_path
+            run_created_at = _parse_iso_utc(attached_run.get("created_at") or attached_run.get("createdAt"))
+            dispatched_at = run_created_at or utc_now()
+            reused_attached = True
+        else:
+            attached_run = None
+
+    if attached_run is None:
+        proof_nonce = _require_pattern(nonce_factory(), _NONCE, "proof_nonce")
+        dispatched_at = utc_now()
+        dispatch_argv = [
+            "gh", "workflow", "run", PROOF_WORKFLOW_FILE,
+            "-R", repository,
+            "--ref", workflow_ref,
+            "-f", f"commit_sha={commit_sha}",
+            "-f", f"baseline_tag={baseline_tag}",
+            "-f", f"product_commit={product_commit}",
+            "-f", f"wheel_sha256={wheel_sha256}",
+            "-f", f"shards={effective_shards}",
+            "-f", f"proof_nonce={proof_nonce}",
+        ]
+        try:
+            dispatched = run_gh(dispatch_argv, _GH_COMMAND_TIMEOUT_S)
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise GitHubProofFallback(
+                f"could not dispatch {PROOF_WORKFLOW_FILE} on GitHub ({type(exc).__name__}: {exc})",
+                reason="dispatch_error",
+                waited_s=round(max(0.0, monotonic() - started_wall), 1),
+            ) from exc
+        if dispatched.returncode != 0:
+            detail = (dispatched.stderr or dispatched.stdout).strip().splitlines()[-1:] or ["unknown error"]
+            raise GitHubProofFallback(
+                f"GitHub refused workflow_dispatch for {PROOF_WORKFLOW_FILE} (exit {dispatched.returncode}): {detail[0]}",
+                reason="dispatch_refused",
+                waited_s=round(max(0.0, monotonic() - started_wall), 1),
+            )
+        log(
+            f"product tests on GitHub: dispatched {PROOF_WORKFLOW_FILE} "
+            f"({effective_shards} shard(s), nonce {proof_nonce[:8]}, wheel {wheel_sha256[:12]})"
+        )
+
+    def _cancel_best_effort(target_run_id: int) -> None:
+        with suppress(subprocess.SubprocessError, OSError):
+            run_gh(["gh", "run", "cancel", str(target_run_id), "-R", repository], _GH_COMMAND_TIMEOUT_S)
+
+    notified_run_id = False
+
+    def _notify_started(observed_id: int) -> None:
+        nonlocal notified_run_id
+        if not notified_run_id and on_run_started is not None:
+            notified_run_id = True
+            with suppress(OSError, ValueError):
+                on_run_started(observed_id, proof_nonce)
+
+    if run_id is not None:
+        _notify_started(run_id)
+
+    # Phase 1: wait up to startup_timeout_s (AC-05: 60s) for the run to appear AND leave queued state.
+    start_deadline = started_wall + float(startup_timeout_s)
     last_list_succeeded = False
 
-    while True:
+    while run_id is None or run_status in _QUEUED_STATUSES:
         last_list_succeeded = False
         try:
             listed = run_gh(
@@ -935,6 +1394,7 @@ def run_github_product_tests(
                     raw_path = match.get("path")
                     if isinstance(raw_path, str) and raw_path:
                         run_workflow_path = raw_path
+                    _notify_started(run_id)
                     if run_status not in _QUEUED_STATUSES:
                         log(f"product tests on GitHub: run {run_id} started ({run_status}) in {monotonic() - started_wall:.1f}s")
                         break
@@ -1100,49 +1560,13 @@ def run_github_product_tests(
             run_id=run_id,
         )
 
-    passed_cases, skipped_cases, receipt_minutes = validate_proof_receipt(
-        receipt,
-        repository=repository,
-        run_id=run_id,
-        run_event=run_event,
-        run_conclusion=run_conclusion,
-        expected_commit=commit_sha,
-        expected_baseline=baseline_tag,
-        expected_product_commit=product_commit,
-        expected_wheel_sha256=wheel_sha256,
-        expected_nonce=proof_nonce,
-        expected_files=expected_files,
-        run_attempt=run_attempt,
-        run_workflow_path=run_workflow_path,
-        run_head_sha=run_head_sha,
-    )
-    job_minutes = compute_job_runner_minutes(jobs)
-    runner_minutes = job_minutes if job_minutes > 0 else receipt_minutes
-    wall_seconds = round(max(0.0, monotonic() - started_wall), 2)
-    raw_skipped_nodes = receipt.get("skipped_nodes")
-    skipped_nodes_tuple = (
-        tuple(n for n in raw_skipped_nodes if isinstance(n, str))
-        if isinstance(raw_skipped_nodes, list)
-        else ()
-    )
-    return GitHubProofResult(
-        run_id=run_id,
-        run_url=run_url,
-        shards=int(receipt["shard_count"]),
-        selected_files=tuple(sorted(expected_files)),
-        passed_cases=passed_cases,
-        skipped_cases=skipped_cases,
-        wall_seconds=wall_seconds,
-        runner_minutes=runner_minutes,
-        wheel_sha256=wheel_sha256,
-        commit_sha=commit_sha,
-        product_commit=product_commit,
-        baseline_tag=baseline_tag,
-        proof_nonce=proof_nonce,
-        run_attempt=run_attempt,
-        run_head_sha=run_head_sha,
-        snapshot_sha256=str(receipt.get("snapshot_sha256") or ""),
-        skipped_nodes=skipped_nodes_tuple,
+    return _build_verified_result(
+        receipt=receipt, repository=repository, run_id=run_id, run_url=run_url, run_event=run_event,
+        run_conclusion=run_conclusion, run_attempt=run_attempt, run_workflow_path=run_workflow_path,
+        run_head_sha=run_head_sha, run_created_at=run_created_at, expected_commit=commit_sha,
+        expected_baseline=baseline_tag, expected_product_commit=product_commit,
+        expected_wheel_sha256=wheel_sha256, expected_nonce=proof_nonce, expected_files=expected_files,
+        jobs=jobs, wall_seconds=monotonic() - started_wall, reused=reused_attached,
     )
 
 
