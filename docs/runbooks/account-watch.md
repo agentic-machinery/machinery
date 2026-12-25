@@ -101,3 +101,36 @@ role, model and share.
 
 pp/h is percentage points of the weekly allowance per hour. The thresholds are constants in
 `lu_machinery/fleet/account_watch.py`.
+
+## Codex sign-ins
+
+The provider accepts a Codex renewal key once. If a run uses it and the renewed login is not saved, the account is
+signed out. So dispatched runs cannot renew (`codex_accounts.NO_RENEWAL_ENV`). No machinery process renews a login: a
+person signs in again on that server before the end that the sign-in page shows.
+
+- **Check.** Codex asks the provider for the account's usage with the login. That uses no model and cannot renew.
+  `/api/runtime/logins` and the accounts a peer reports use the same check, one at a time for each login, and keep its
+  answer for five minutes in `.login-proof.json` beside the login. It counts only for exactly that login file.
+- **Placement.** A peer stops reporting an account when its login has ended, is missing, or is rejected (401 or 403). A
+  check without an answer (network, time limit) keeps the provider's last answer for that login, and the page shows
+  "unknown". A new sign-in is reported after its first accepted check.
+- **Alert.** Main's Monitor checks its own logins and asks each placement server for its logins (`codex_logins`) about
+  every ten minutes. It needs no timer on any server. `claude-cto` gets one message per account, server, login and
+  reason: at once for an ended, rejected or missing login, and after 30 minutes when the check gets no answer. A login
+  that breaks again is a new alert. A missing login has no file to tell one loss from the next, so a restart of the
+  Monitor repeats its alert. A server that gives no answer for 30 minutes is an alert of its own. The Monitor's
+  collector starts this check in snapshot mode, the production default. In legacy mode, which is for tests, it starts
+  only when `/api/runtime/logins` is read.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `codex_account_login_expired` | The login ended | Sign in again on that server |
+| `codex_account_login_rejected` | The provider refuses the login | Sign in again on that server |
+| `codex_account_not_logged_in` | There is no login file | Sign in on that server |
+| `codex_account_login_unreadable` | The login file is damaged, or not private | Compare its owner and mode (`0600`), then sign in again |
+| `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing, or the disk is full | Fix the cause. Work still goes there if the provider's last answer accepted the login |
+| `codex_account_unbound` | The server had this account, and its binding is gone | Restore the binding file |
+| `codex_account_server_silent` | Main gets no answer about the logins of that server | Check that the server is up and has the same release as main |
+
+A new sign-in (`codex login`, for account b with `CODEX_HOME` set to its Codex home) is checked at once and clears the
+state.

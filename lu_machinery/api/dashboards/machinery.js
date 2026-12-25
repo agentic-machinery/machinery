@@ -884,7 +884,7 @@
     const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === loginAccount);
     if (!row) return text(`${label}no sign-in reader`, "muted");
     if (row.logged_in === false) return text(`${label}SIGNED OUT`, "bad");
-    if (row.logged_in !== true) return text(`${label}UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}`, "bad");
+    if (row.logged_in !== true) return text(`${label}UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}${toDate(row.expires_at) ? ` · ends ${relative(row.expires_at)}` : ""}`, "bad");
     const expires = toDate(row.expires_at);
     if (!expires) return text(`${label}signed in`, "ok");
     const daysLeft = (expires.getTime() - Date.now()) / 86400000;

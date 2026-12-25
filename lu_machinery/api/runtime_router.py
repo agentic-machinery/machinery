@@ -3057,11 +3057,12 @@ _SUBSCRIPTION_REASONS = frozenset({
 _LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | {
     code.replace("claude_account", "codex_account") for code in CLAUDE_ACCOUNT_REFUSAL_CODES
 } | {
-    "probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found", "codex_cli_not_found",
+    "probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found",
     "agy_cli_not_found", "grok_cli_not_found",
     "codex_account_binding_invalid", "codex_account_unbound", "codex_account_login_unverified",
     "codex_account_not_logged_in", "codex_account_home_not_private", "codex_account_binding_shared",
     "codex_account_home_unavailable",
+    "codex_account_login_expired", "codex_account_login_rejected", "codex_account_login_unreadable",
 }
 _WINDOW_LABELS = frozenset({
     "Weekly", "Session", "Primary", "Secondary", "Tertiary", "primary", "secondary", "tertiary",

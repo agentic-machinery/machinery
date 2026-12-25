@@ -162,6 +162,12 @@ assert.match(loginRows, /Grok\+Cursor(?:(?!<\/tr>).)*Grok · SIGNED OUT/);
 // The closed Grok account is no sign-in anybody has to repair; another account's lost sign-in still counts.
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [
   {account: 'Grok', logged_in: false}, {account: 'Codex a', logged_in: false}]}).signedOut, 1);
+// A check without an answer does not hide when the login ends.
+const unchecked = {account: 'Grok', logged_in: null, reason_code: 'login_unverified', expires_at: '2099-02-03T00:00:00Z'};
+const uncheckedCell = login => subscriptionRows({providers: [{label: 'Grok', accounts: [{...row, account: 'Grok+Cursor'}]}]},
+  null, {state: 'ok', accounts: [login]}).groups;
+assert.match(uncheckedCell(unchecked), /Grok · UNKNOWN \(login unverified\) · ends /);
+assert.doesNotMatch(uncheckedCell({...unchecked, expires_at: null}), / · ends /);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
 assert.doesNotMatch(subscriptionRows({providers: [{accounts: [configured]}]}, null, null).groups, /2099-02-03/);
