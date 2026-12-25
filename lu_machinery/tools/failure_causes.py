@@ -40,13 +40,13 @@ _NON_PREVENTABLE_REVIEW_REASONS = frozenset({
     "review_required_check_unverifiable",
 })
 
-_PLACEMENT_ERROR_MARKERS: tuple[str, ...] = (
-    "placement_import_refused",
-    "placement_landing_refused",
-    "placement_unreachable",
-    "placement_commits_missing",
-    "placement_sources_",
-    "placement_start_unknown",
+_UNNAMED_CRASH_REASONS = frozenset({
+    "unnamed_crash",
+    "provider_exited_unsuccessfully",
+    "supervisor_exited_without_result",
+})
+
+_PLACEMENT_EMBEDDED_MARKERS: tuple[str, ...] = (
     "hands_serve:",
     "dispatch_isolation_failed",
 )
@@ -148,6 +148,26 @@ def _placement_reason(never_started_reason: str, error: str) -> str:
         return "landing_git_timeout"
     if "placement_landing_refused:" in error:
         return "landing_other"
+    if "placement_landing_unknown" in error:
+        return "landing_unknown"
+    if "placement_publish_refused:" in error:
+        return "publish_refused"
+    if "placement_publish_unknown" in error:
+        return "publish_unknown"
+    if "placement_publish_expired" in error:
+        return "publish_expired"
+    if "placement_not_imported" in error:
+        return "not_imported"
+    if "placement_stop_refused" in error:
+        return "placement_stop_refused"
+    if "placement_stop_unproven" in error:
+        return "placement_stop_unproven"
+    if "placement_start_refused:" in error:
+        return "placement_start_refused"
+    if "placement_prepare_refused:" in error:
+        return "placement_prepare_refused"
+    if "placement_supervisor_failed" in error:
+        return "placement_supervisor_failed"
     if "placement_commits_missing" in error:
         return "placement_commits_missing"
     if "placement_import_refused:import_deadline" in error:
@@ -185,9 +205,16 @@ def _crash_reason(record: Mapping[str, Any], error: str) -> str:
         return "dispatch_died_after_admission"
     if error == "supervisor exited without a result":
         return "supervisor_exited_during_settlement" if record.get("settling_at") else "supervisor_exited_without_result"
+    if error == "provider exited unsuccessfully" and not (isinstance(rc_reason, str) and rc_reason.strip()):
+        return "provider_exited_unsuccessfully"
     if (isinstance(rc_reason, str) and rc_reason.strip()) or error.strip():
         return "other_named_crash"
     return "unnamed_crash"
+
+
+def _has_error_prefix(error: str, prefix: str) -> bool:
+    """Whether ``error`` or any semicolon-separated segment (e.g. after ``orphaned_child_tasks: ...; ``) starts with ``prefix``."""
+    return any(part.strip().startswith(prefix) for part in error.split(";"))
 
 
 def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str | None]:
@@ -209,15 +236,20 @@ def classify_failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str |
     if nsr == "review_setup_refusal" or error.startswith("review_setup_refusal:"):
         return "review_refused", _review_refusal_reason(record, error)
     if nsr not in ("admission_capacity", "route_eligibility") and (
-        nsr == "worker_placement" or any(marker in error for marker in _PLACEMENT_ERROR_MARKERS)
+        nsr == "worker_placement"
+        or _has_error_prefix(error, "placement_")
+        or any(marker in error for marker in _PLACEMENT_EMBEDDED_MARKERS)
     ):
         return "placement_transfer_lost", _placement_reason(nsr, error)
     if status == "crashed":
         return "crashed", _crash_reason(record, error)
     if status == "no_deliverable":
+        ndr = str(record.get("no_deliverable_reason") or "")
         if (
-            error.startswith(("outside_owned_paths", "owned_paths_"))
-            or "orchestrator_handoff" in error
+            record.get("mode") == "read-only"
+            or ndr.startswith("missing_final_message")
+            or error.startswith(("outside_owned_paths", "owned_paths_"))
+            or _has_error_prefix(error, "orchestrator_")
         ):
             return None, None
         if error == "no_commits_or_unknown":
@@ -242,12 +274,17 @@ def failure_cause(record: Mapping[str, Any]) -> tuple[str | None, str | None]:
 
 
 def is_work_done_recorded_failed(record: Mapping[str, Any]) -> bool:
-    """Whether a task ended failed/no_deliverable despite proven delivery or PR-scope work (#3167)."""
+    """Whether a task ended failed/no_deliverable despite proven delivery or possible PR-scope work (#3167).
+
+    For ``--pr-scope`` write runs, matches only the ``no_commits_or_unknown`` shape (possible false failure
+    where work may have been pushed to a scoped PR); real failures like ``outside_owned_paths`` or
+    ``worktree_dirty_or_unknown`` return ``False``.
+    """
     status = record.get("status")
     error = str(record.get("error") or "")
     if status == "failed" and (record.get("delivery_merge_sha") or error == "changes_report_missing_or_invalid"):
         return True
-    return status == "no_deliverable" and bool(record.get("pr_scope"))
+    return status == "no_deliverable" and bool(record.get("pr_scope")) and error == "no_commits_or_unknown"
 
 
 def _resolve_day_range(
@@ -264,7 +301,10 @@ def _resolve_day_range(
     if start_date is not None:
         resolved_start = _parse_iso_date(start_date, label="start")
     else:
-        resolved_start = resolved_end - timedelta(days=days - 1)
+        try:
+            resolved_start = resolved_end - timedelta(days=days - 1)
+        except OverflowError as exc:
+            raise ValueError(f"days value {days!r} is out of range for end date {resolved_end.isoformat()}") from exc
     if resolved_start > resolved_end:
         raise ValueError(f"start date {resolved_start.isoformat()} is after end date {resolved_end.isoformat()}")
     span = (resolved_end - resolved_start).days + 1
@@ -347,7 +387,7 @@ def count_failure_causes(
             if cause_key == "review_refused":
                 entry["preventable"] = reason_key not in _NON_PREVENTABLE_REVIEW_REASONS
             elif cause_key == "crashed":
-                entry["named_cause"] = reason_key != "unnamed_crash"
+                entry["named_cause"] = reason_key not in _UNNAMED_CRASH_REASONS
             items.append(entry)
         reasons_payload[cause_key] = items
 
