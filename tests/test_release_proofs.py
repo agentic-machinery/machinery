@@ -660,8 +660,30 @@ def _extract_block(script: str, start_marker: str, end_marker: str) -> str:
     return "\n".join(lines[start_idx : end_idx + 1]) + "\n"
 
 
+def _make_linear_repo(repo: Path, commits: int = 2000) -> dict[str, str]:
+    """Build a synthetic linear Git repo on branch `main` (>64 KB rev-list), independent of checkout depth."""
+    subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(repo)], check=True)
+    stream = "".join(
+        (
+            f"commit refs/heads/main\n"
+            f"mark :{i}\n"
+            f"committer Test <test@example.invalid> {1700000000 + i} +0000\n"
+            f"data 1\nx\n"
+            + ("M 100644 inline README.md\ndata 2\nx\n" if i == 1 else f"from :{i - 1}\n")
+        )
+        for i in range(1, commits + 1)
+    )
+    subprocess.run(["git", "-C", str(repo), "fast-import", "--quiet"], input=stream, text=True, check=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "--quiet", "main"], check=True)
+    return {
+        "head": subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip(),
+        "head_2": subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD~2"], text=True).strip(),
+        "head_5": subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD~5"], text=True).strip(),
+    }
+
+
 def test_workflow_shell_first_parent_and_needs_history_execute_cleanly_under_pipefail(tmp_path: Path) -> None:
-    """Defect class (F1, F2, F6): workflow's actual first-parent shell or needs_history jq fails under pipefail."""
+    """Defect class (F1, F2, F6, F8, F9): workflow shell fails under pipefail, depth-1 CI checkouts, or unshallow."""
     # Extract the actual shell blocks directly from .github/workflows/release-proof.yml (not copies).
     build_run = _extract_workflow_step_run(WORKFLOW, "prepare", "Build deterministic candidate wheel and verify exact SHA-256")
     plan_run = _extract_workflow_step_run(WORKFLOW, "prepare", "Select affected product tests and build shard plan")
@@ -696,16 +718,16 @@ def test_workflow_shell_first_parent_and_needs_history_execute_cleanly_under_pip
     )
     jq_guard = "\n".join(jq_block.splitlines()[:-1]) + "\n"
 
-    # Run build_fp_guard against the real repository checkout (>2,000 commits -> >80 KB rev-list, overflows 64 KB pipe).
-    head_sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
-    third_sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD~2"], text=True).strip()
-    runner_temp = tmp_path / "runner-temp"
-    runner_temp.mkdir()
-    for valid_sha in (head_sha, third_sha):
+    # Synthetic 2,500-commit repo (>100 KB rev-list > 64 KB pipe buffer), independent of outer checkout fetch-depth.
+    synth_repo = tmp_path / "synth-main"
+    shas = _make_linear_repo(synth_repo, commits=2500)
+    build_temp = tmp_path / "rt-build"
+    build_temp.mkdir()
+    for valid_sha in (shas["head"], shas["head_2"]):
         res = subprocess.run(
             ["bash", "-c", "set -euo pipefail\n" + build_fp_guard],
-            cwd=ROOT,
-            env={**os.environ, "RUNNER_TEMP": str(runner_temp), "COMMIT_SHA": valid_sha},
+            cwd=synth_repo,
+            env={**os.environ, "RUNNER_TEMP": str(build_temp), "COMMIT_SHA": valid_sha},
             capture_output=True,
             text=True,
             check=False,
@@ -714,57 +736,67 @@ def test_workflow_shell_first_parent_and_needs_history_execute_cleanly_under_pip
 
     bad_build = subprocess.run(
         ["bash", "-c", "set -euo pipefail\n" + build_fp_guard],
-        cwd=ROOT,
-        env={**os.environ, "RUNNER_TEMP": str(runner_temp), "COMMIT_SHA": "0" * 40},
+        cwd=synth_repo,
+        env={**os.environ, "RUNNER_TEMP": str(build_temp), "COMMIT_SHA": "0" * 40},
         capture_output=True,
         text=True,
         check=False,
     )
     assert bad_build.returncode != 0
 
-    # Run plan_fp_guard and shard_fp_guard against a shallow depth-2 clone of ROOT (so unshallow triggers for HEAD~5)
-    # and against a complete clone (so --unshallow is NOT called on a complete repo).
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    shallow_product = ws / "product"
-    subprocess.run(
-        ["git", "clone", "--quiet", "--depth=2", "--no-tags", f"file://{ROOT}", str(shallow_product)],
-        check=True,
-    )
-    older_sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD~5"], text=True).strip()
-    (runner_temp / "release-proof").mkdir(parents=True, exist_ok=True)
+    # Exercise BOTH plan and shard guards with isolated RUNNER_TEMP per case on:
+    # 1. A complete 2,500-commit clone (>64 KB rev-list: catches SIGPIPE and --unshallow on complete repo).
+    # 2. A fresh depth-2 shallow clone with HEAD~5 (outside shallow depth: actually executes fetch --unshallow).
+    full_ws = tmp_path / "full-ws"
+    full_ws.mkdir()
+    subprocess.run(["git", "clone", "--quiet", "--no-tags", f"file://{synth_repo}", str(full_ws / "product")], check=True)
     for label, guard in (("plan", plan_fp_guard), ("shard", shard_fp_guard)):
-        # Valid tip on shallow clone (must pass without SIGPIPE)
-        r_tip = subprocess.run(
+        rt_full = tmp_path / f"rt-{label}-full"
+        (rt_full / "release-proof").mkdir(parents=True)
+        r_old_full = subprocess.run(
             ["bash", "-c", 'set -euo pipefail\nwork="$RUNNER_TEMP/release-proof"\n' + guard],
-            env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(ws), "PRODUCT_COMMIT": head_sha},
+            env={**os.environ, "RUNNER_TEMP": str(rt_full), "GITHUB_WORKSPACE": str(full_ws), "PRODUCT_COMMIT": shas["head_5"]},
             capture_output=True,
             text=True,
             check=False,
         )
-        assert r_tip.returncode == 0, f"{label} rejected tip commit: {r_tip.stderr}"
+        assert r_old_full.returncode == 0, f"{label} complete clone rejected ancestor: {r_old_full.stderr}"
 
-    # Foreign SHA on a complete clone must fail cleanly (not exit 128 on --unshallow).
-    full_ws = tmp_path / "full-ws"
-    full_ws.mkdir()
-    subprocess.run(["git", "clone", "--quiet", "--no-tags", f"file://{ROOT}", str(full_ws / "product")], check=True)
-    r_old_full = subprocess.run(
-        ["bash", "-c", 'set -euo pipefail\nwork="$RUNNER_TEMP/release-proof"\n' + plan_fp_guard],
-        env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(full_ws), "PRODUCT_COMMIT": older_sha},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert r_old_full.returncode == 0, f"complete clone rejected ancestor: {r_old_full.stderr}"
-    r_foreign = subprocess.run(
-        ["bash", "-c", 'set -euo pipefail\nwork="$RUNNER_TEMP/release-proof"\n' + plan_fp_guard],
-        env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(full_ws), "PRODUCT_COMMIT": "0" * 40},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert r_foreign.returncode == 1
-    assert "not a first-parent commit" in r_foreign.stdout + r_foreign.stderr
+        rt_foreign = tmp_path / f"rt-{label}-foreign"
+        (rt_foreign / "release-proof").mkdir(parents=True)
+        r_foreign = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail\nwork="$RUNNER_TEMP/release-proof"\n' + guard],
+            env={**os.environ, "RUNNER_TEMP": str(rt_foreign), "GITHUB_WORKSPACE": str(full_ws), "PRODUCT_COMMIT": "0" * 40},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_foreign.returncode == 1, f"{label} complete clone foreign SHA rc={r_foreign.returncode}: {r_foreign.stderr}"
+        assert "not a first-parent commit" in r_foreign.stdout + r_foreign.stderr
+
+        shallow_ws = tmp_path / f"shallow-{label}"
+        shallow_ws.mkdir()
+        shallow_product = shallow_ws / "product"
+        subprocess.run(
+            ["git", "clone", "--quiet", "--depth=2", "--no-tags", f"file://{synth_repo}", str(shallow_product)],
+            check=True,
+        )
+        assert subprocess.check_output(
+            ["git", "-C", str(shallow_product), "rev-parse", "--is-shallow-repository"], text=True
+        ).strip() == "true"
+        rt_shallow = tmp_path / f"rt-{label}-shallow"
+        (rt_shallow / "release-proof").mkdir(parents=True)
+        r_unshallow = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail\nwork="$RUNNER_TEMP/release-proof"\n' + guard],
+            env={**os.environ, "RUNNER_TEMP": str(rt_shallow), "GITHUB_WORKSPACE": str(shallow_ws), "PRODUCT_COMMIT": shas["head_5"]},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_unshallow.returncode == 0, f"{label} shallow unshallow rejected HEAD~5: {r_unshallow.stderr}"
+        assert subprocess.check_output(
+            ["git", "-C", str(shallow_product), "rev-parse", "--is-shallow-repository"], text=True
+        ).strip() == "false"
 
     # Execute the exact workflow jq extraction block for both false and true.
     for expected in ("false", "true"):
