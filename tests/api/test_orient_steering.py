@@ -1543,6 +1543,40 @@ def test_monitor_brief_delivered_marks_cached_truncated_or_partial_journal_parti
     assert b_stale["delivered"]["journal_24h_total"] is None
 
 
+def test_a_reading_of_the_brief_is_not_stale_before_the_next_brief_replaces_it(tmp_path, monkeypatch, clean_caches):
+    """Defect class: a source limit of a minute marks alerts, waits and coordinators stale on every page view, because
+    the stored brief itself is up to a minute old; or the longer limit hides a source that was late already."""
+    from fastapi.responses import JSONResponse
+
+    from lu_machinery.api import fleet_workers_router, session_streams_router, snapshot_store
+
+    schedule = snapshot_store.SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"]
+    ctx, age = fixture_context(tmp_path), 15.0
+    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "other_servers": [], "total": 0,
+            "waiting": 0, "items": []}
+    monkeypatch.setattr(fleet_workers_router, "stored_running_work", lambda _ctx: (work, age))
+    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
+        "status": "ok", "observed_at": _z(_NOW - timedelta(seconds=age)), "heartbeat": True, "alerts": []})
+    monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: {
+        "response_schema_version": "owner_waits.v1", "availability": "available", "total": 0, "items": [],
+        "as_of": _z(_NOW - timedelta(seconds=age))})
+    monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: JSONResponse(
+        {"registry_available": True, "reporting_policy_available": True, "coordinators": []}, headers={"X-Snapshot-Age-S": str(age)}))
+
+    def sections():
+        brief = orient_steering.build_brief(ctx, now=_NOW)
+        return {"running": brief["running"], "waits": brief["needs_answer"], "alerts": brief["machinery"]["alerts"],
+                "coordinators": brief["blocked"]["sources"]["coordinators"]}
+
+    # The next brief is due after its interval, and the page asks every 30 seconds.
+    shown_for = schedule.interval_s + 30
+    for name, section in sections().items():
+        assert section["state"] == "fresh" and section["age_s"] + shown_for <= section["bound_s"], name
+    age = 100.0  # past each source's own limit, inside the brief's
+    assert {name: section["state"] for name, section in sections().items()} == dict.fromkeys(
+        ("running", "waits", "alerts", "coordinators"), "stale")
+
+
 def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tmp_path, monkeypatch, clean_caches):
     """Defect class: the brief calls an unread or partly read task store an idle fleet, leaks a host path in a title,
     or shows the title of a repository that GitHub no longer confirms as public."""

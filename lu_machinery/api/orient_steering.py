@@ -487,7 +487,15 @@ def _brief_src(
     source: str, observed_at: object, bound_s: float | None, now: datetime, *,
     reason: str | None = None, state: str | None = None, age_s: float | None = None,
 ) -> dict[str, Any]:
-    stamp, bound = _stamp(observed_at), (int(bound_s) if bound_s and bound_s > 0 else None)
+    """One source of the brief: judged by its own limit now, and by ``bound_s`` for as long as the brief is shown.
+
+    The stored brief is served for a minute and then stays on the page, so ``bound_s`` is never shorter than the
+    brief's own limit. A source limit of a minute would mark every section stale just before each new brief.
+    """
+    from .snapshot_store import SNAPSHOT_SPECS_BY_KEY  # noqa: PLC0415 - server reader only
+
+    stamp, limit = _stamp(observed_at), (int(bound_s) if bound_s and bound_s > 0 else None)
+    bound = None if limit is None else max(limit, int(SNAPSHOT_SPECS_BY_KEY["monitor:brief:v1"].stale_after_s))
     if reason is not None and state is None:
         return {"source": source, "observed_at": stamp, "age_s": None, "bound_s": bound, "state": "unknown", "reason": reason}
     if age_s is not None and age_s >= 0:
@@ -500,7 +508,7 @@ def _brief_src(
         measured = round(max(0.0, raw_age), 1)
     else:
         return {"source": source, "observed_at": None, "age_s": None, "bound_s": bound, "state": "unknown", "reason": reason or "no_observation"}
-    expired = bound is not None and measured > bound
+    expired = limit is not None and measured > limit
     return {"source": source, "observed_at": stamp, "age_s": measured, "bound_s": bound,
             "state": "stale" if expired else (state or "fresh"), "reason": f"{source}_stale" if expired and not reason else reason}
 
