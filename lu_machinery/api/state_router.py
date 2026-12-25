@@ -377,8 +377,11 @@ def _agent_key(raw_agent: str | None) -> str | None:
 
 
 def _record_has_cost(record: CostRecord) -> bool:
+    cost_usd = getattr(record, "cost_usd_est", None)
+    if cost_usd is None:
+        return False
     return (
-        float(getattr(record, "cost_usd_est", 0.0) or 0.0) > 0
+        float(cost_usd) > 0
         or int(getattr(record, "prompt_tokens_est", 0) or 0) > 0
         or int(getattr(record, "response_tokens_est", 0) or 0) > 0
     )
@@ -1601,26 +1604,38 @@ def _compute_dispatch_routing_budget(
     promo_through = _parse_iso_date(interactive_config.get("promo_through"))
     promo_active = bool(promo_through and today <= promo_through)
     claude_cap = float(interactive_config.get("promo_weekly_cap_usd" if promo_active else "weekly_cap_usd") or 0.0)
-    claude_spent, missing = _sum_agent_spend(records, agent="claude", since=window_start)
-    missing_cost_records += missing
-    claude_burn = _burn_pct(claude_spent, claude_cap)
+    claude_spent_sum, claude_missing = _sum_agent_spend(records, agent="claude", since=window_start)
+    missing_cost_records += claude_missing
     claude_has_cap = claude_cap > 0
+    if claude_missing > 0:
+        claude_spent: float | None = None
+        claude_burn: float | None = None
+        claude_status = "unknown"
+    else:
+        claude_spent = claude_spent_sum
+        claude_burn = _burn_pct(claude_spent, claude_cap)
+        claude_status = _status_from_burn(claude_burn, has_cap=claude_has_cap)
 
     starts_on = _parse_iso_date(agentic_config.get("starts_on"))
     agentic_active = bool(starts_on and today >= starts_on)
     agentic_cap = float(agentic_config.get("monthly_cap_usd") or 0.0)
     if agentic_active and starts_on:
         cycle_start = datetime.combine(starts_on, datetime.min.time(), tzinfo=UTC)
-        agentic_spent, missing = _sum_agent_spend(records, agent="claude", since=cycle_start)
-        missing_cost_records += missing
-        agentic_burn = _burn_pct(agentic_spent, agentic_cap)
-        agentic_status = _status_from_burn(agentic_burn, has_cap=(agentic_cap > 0))
+        agentic_spent_sum, agentic_missing = _sum_agent_spend(records, agent="claude", since=cycle_start)
+        missing_cost_records += agentic_missing
+        if agentic_missing > 0:
+            agentic_spent = None
+            agentic_burn = None
+            agentic_status = "unknown"
+        else:
+            agentic_spent = agentic_spent_sum
+            agentic_burn = _burn_pct(agentic_spent, agentic_cap)
+            agentic_status = _status_from_burn(agentic_burn, has_cap=(agentic_cap > 0))
     else:
         agentic_spent = None
         agentic_burn = None
         agentic_status = "pre_launch" if agentic_cap > 0 else "unknown"
 
-    claude_status = _status_from_burn(claude_burn, has_cap=claude_has_cap)
     # empty snapshot special: force unknown (per AC, not cool when records_loaded==0)
     force_unknown = len(records) == 0
     if force_unknown:
@@ -1659,13 +1674,19 @@ def _compute_dispatch_routing_budget(
         agent_config = budgets.get(agent) if isinstance(budgets.get(agent), dict) else {}
         cap = float(agent_config.get("weekly_cap_usd") or 0.0) if agent_config else 0.0
         has_cap = cap > 0
-        spent, missing = _sum_agent_spend(records, agent=agent, since=window_start)
+        spent_sum, missing = _sum_agent_spend(records, agent=agent, since=window_start)
         missing_cost_records += missing
-        burn = _burn_pct(spent, cap) if has_cap else None
-        st = _status_from_burn(burn, has_cap=has_cap)
-        if force_unknown or not has_cap:
+        if missing > 0:
+            spent: float | None = None
+            burn: float | None = None
             st = "unknown"
-            burn = None
+        else:
+            spent = spent_sum
+            burn = _burn_pct(spent, cap) if has_cap else None
+            st = _status_from_burn(burn, has_cap=has_cap)
+            if force_unknown or not has_cap:
+                st = "unknown"
+                burn = None
         agents[agent] = {
             "spent_7d_usd": _round_money(spent),
             "weekly_cap_usd": _round_money(cap) if has_cap else None,
@@ -2534,7 +2555,7 @@ def _codex_account_probe_row(
     probe: dict[str, Any] | None,
     *,
     label: str,
-    spent: float,
+    spent: float | None,
     cap: float,
     resets_at: str,
     current_time: datetime,
@@ -2546,7 +2567,7 @@ def _codex_account_probe_row(
     has_cap = cap > 0
     burn = _burn_pct(spent, cap) if has_cap else None
     status = _status_from_burn(burn, has_cap=has_cap)
-    if not has_cap:
+    if not has_cap or spent is None:
         status = "unknown"
         burn = None
     source = "ledger_burn"
@@ -2625,7 +2646,7 @@ def _codex_subscription_rows(
     b_row = _codex_account_probe_row(
         probe if isinstance(probe, dict) else None,
         label="b-sub",
-        spent=b_spent,
+        spent=None if b_missing > 0 else b_spent,
         cap=_codex_account_cap(budgets, "b-sub"),
         resets_at=resets_at,
         current_time=current_time,

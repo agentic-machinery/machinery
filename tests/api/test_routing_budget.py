@@ -410,6 +410,77 @@ def test_b_sub_spend_and_in_flight_stay_off_account_a(monkeypatch, tmp_path: Pat
     assert public_accounts["codex:b"]["codexbar"]["failure_kind"] == "token_rejected"
 
 
+def test_unpriced_model_marks_ledger_burn_unknown_and_counts_missing(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: unpriced CostRecord.cost_usd_est=None counted as $0.00 / cool instead of unknown and missing_cost_records."""
+    budget_path = _configure_base(monkeypatch, tmp_path)
+    budget_path.write_text(
+        budget_path.read_text(encoding="utf-8") + "gemini:\n  weekly_cap_usd: 500\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(state_router, "load_cost_records", cost_report.load_cost_records)
+    monkeypatch.setattr(
+        state_router,
+        "summarize_fleet_burn",
+        lambda agent, **kwargs: {
+            "source": "agent_runtime_jsonl",
+            "agent": agent,
+            "windows": {"7d": {"counts": {"total": 0}, "hours": 0.0}},
+        },
+    )
+    now = datetime.now(UTC)
+    dispatch = tmp_path / "a1" / "orchestration" / "probe" / "dispatch"
+    dispatch.mkdir(parents=True)
+    fixtures = (
+        ("claude-unpriced-meta.json", {"agent": "claude", "model": "unlisted-claude-x", "ok": True, "prompt_tokens_est": 50_000, "response_tokens_est": 10_000}),
+        ("codex-a-priced-meta.json", {"agent": "codex", "model": CURRENT_SOL, "ok": True, "prompt_tokens_est": 50_000, "response_tokens_est": 10_000, "codex_account": "sub"}),
+        ("codex-a-unpriced-meta.json", {"agent": "codex", "model": "unlisted-codex-a", "ok": True, "prompt_tokens_est": 50_000, "response_tokens_est": 10_000, "codex_account": "sub"}),
+        ("codex-b-unpriced-meta.json", {"agent": "codex", "model": "unlisted-codex-b", "ok": True, "prompt_tokens_est": 50_000, "response_tokens_est": 10_000, "codex_account": "b-sub"}),
+        ("gemini-priced-meta.json", {"agent": "gemini", "model": "gemini-4-neon-high", "ok": True, "prompt_tokens_est": 50_000, "response_tokens_est": 10_000}),
+    )
+    for name, payload in fixtures:
+        (dispatch / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    data = state_router.compute_routing_budget(
+        now,
+        budget_config_path=budget_path,
+        tasks_dir=tmp_path / "tasks",
+        project_root=tmp_path,
+        curriculum_root=tmp_path,
+        batch_state_dir=tmp_path,
+    )
+
+    assert data["diagnostics"]["missing_cost_records"] == 4
+    claude = data["agents"]["claude"]
+    assert claude["spent_7d_usd"] is None
+    assert claude["burn_pct_7d"] is None
+    assert claude["remaining_pct"] is None
+    assert claude["status"] == "unknown"
+    assert claude["interactive"]["spent_7d_usd"] is None
+    assert claude["interactive"]["burn_pct_7d"] is None
+    assert claude["interactive"]["status"] == "unknown"
+    assert claude["agentic_pool"]["spent_cycle_usd"] is None
+    assert claude["agentic_pool"]["burn_pct_cycle"] is None
+    assert claude["agentic_pool"]["status"] == "unknown"
+
+    # Mixed priced + unpriced records for codex:a must still withhold total spend as unknown.
+    codex = data["agents"]["codex"]
+    assert codex["spent_7d_usd"] is None
+    assert codex["burn_pct_7d"] is None
+    assert codex["remaining_pct"] is None
+    assert codex["status"] == "unknown"
+
+    codex_b = data["codex_accounts"]["codex:b"]
+    assert codex_b["spent_7d_usd"] is None
+    assert codex_b["burn_pct_7d"] is None
+    assert codex_b["remaining_pct"] is None
+    assert codex_b["status"] == "unknown"
+
+    # Control: fully priced lane still computes numeric spend and cool status.
+    gemini = data["agents"]["gemini"]
+    assert gemini["spent_7d_usd"] is not None and gemini["spent_7d_usd"] > 0
+    assert gemini["status"] == "cool"
+
+
 def test_in_flight_excludes_zombie_running_tasks(tmp_path: Path, monkeypatch) -> None:
     """Context-scoped in-flight counts must match active_delegate_tasks liveness."""
     tasks = tmp_path / "tasks"
