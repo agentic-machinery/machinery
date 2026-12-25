@@ -892,7 +892,8 @@ def _work_rows(ctx: MonitorContext) -> Callable[[Mapping[str, Any], str | None],
             claimed = catalog()[claimed].local_name
         shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
         private = record_visibility(record, repos=catalog()) != PUBLIC
-        repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"]), None)
+        # Only a public repository has a key here and its own name as the project; any other has a general label.
+        repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"] and repo.authorized_visibility == "public"), None)
         # The registry calls the repository public; its title waits until GitHub's last reading does too.
         withheld = title is not None and not private and repository not in confirmed
         return {

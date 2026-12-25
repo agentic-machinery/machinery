@@ -543,6 +543,7 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
                    agent="codex", claude_account=None)
     work_store.add("secret", 6, "# Rotate the vault\n", repo=work_store.hidden, agent="opencode", provider="openai-b", claude_account=None)
     work_store.add("lost", 7, "# Lost work\n", pid=2**31 - 1)
+    work_store.add("marked", 18, "# Marked as private\n", ticket_source_private=True)
     work_store.add("ended", 8, "# Ended work\n", status="done")
     work_store.wait("queued", 10, submitter=long_id)
     work_store.wait("queued-secret", 11, repo=work_store.hidden)
@@ -562,7 +563,7 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
     assert stored is not None
     work = stored[0]
     assert (work["readable"], work["complete"], work["queue_readable"], work["unseen_servers"]) == (True, True, True, [])
-    assert (work["total"], work["waiting"], work["other_servers"]) == (6, 5, ["host-peer"])
+    assert (work["total"], work["waiting"], work["other_servers"]) == (7, 5, ["host-peer"])
     assert [(row["title"], row["private"], row["state"], row["server"], row["depth"]) for row in work["items"]] == [
         ("Repair the queue", False, "in_review", "main", 0),
         ("Review of pull request #77", False, "working", "host-peer", 1),
@@ -576,11 +577,15 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
         (None, False, "waiting", None, 0),
         (None, False, "waiting", None, 0),
         (None, False, "working", "main", 0),
+        (None, True, "working", "main", 0),
         (None, None, "working", "host-peer", 0),
     ]
     rows = {row["task_id"]: row for row in work["items"]}
     assert rows["queued"]["limits"] == ["host_memory"] and rows["queued"]["project"] is not None
     assert [name for name, row in rows.items() if row["title_withheld"]] == ["unconfirmed"]
+    # The key goes with the name of a public repository, also for private work in it; the name is withdrawn by that key.
+    assert (rows["secret"]["repository"], rows["marked"]["repository"], rows["marked"]["private"]) == (None, work_store.public, True)
+    assert rows["secret"]["project"].startswith("Private ") and not rows["marked"]["project"].startswith("Private ")
     assert (rows["second"]["codex_account"], rows["secret"]["endpoint"]) == (None, "openai-b")
     for title in ("Repair the queue", "Rotate the vault", "Lost work"):
         assert title not in public_text

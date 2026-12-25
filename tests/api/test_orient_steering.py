@@ -1581,19 +1581,20 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     assert (empty["state"], empty["total"], empty["failed"]) == ("unknown", None, None)
 
     row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "project": "Pub", "private": False, "title_withheld": False}
-    private = {**row, "title": None, "project": "Private project", "private": True, "result": "finished", "code": None}
+    private = {**row, "title": None, "private": True, "result": "finished", "code": None}  # private work in a public repository
+    elsewhere = {**private, "repository": None, "project": "Private project"}
     work = {"readable": True, "complete": True, "read_at": _NOW.isoformat(), "window_hours": 12, "other_servers": [], "total": 1, "failed": 1,
-            "items": [{**row, "result": "failed", "code": "crashed"}, {**row, "title": None, "result": "finished", "code": None}, private]}
+            "items": [{**row, "result": "failed", "code": "crashed"}, {**row, "title": None, "result": "finished", "code": None}, private, elsewhere]}
     monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
     held = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     shown = ("title", "title_withheld", "repository", "project")
     assert [[item[name] for name in shown] for item in held["items"]] == [
-        [None, True, None, None], [None, False, None, None], [None, False, None, "Private project"]]
+        [None, True, None, None], [None, False, None, None], [None, False, None, None], [None, False, None, "Private project"]]
     monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
     ended = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (ended["state"], ended["total"], ended["failed"]) == ("fresh", 1, 1)
     assert [[item[name] for name in ("title", "repository", "project", "code")] for item in ended["items"]] == [
-        ["Repair the queue", "pub", "Pub", "crashed"], [None, "pub", "Pub", None], [None, None, "Private project", None]]
+        ["Repair the queue", "pub", "Pub", "crashed"], [None, "pub", "Pub", None], [None, "pub", "Pub", None], [None, None, "Private project", None]]
 
     bound = timedelta(seconds=fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S)
     kept = orient_steering.build_brief(ctx, now=_NOW + bound * 2)["ended"]

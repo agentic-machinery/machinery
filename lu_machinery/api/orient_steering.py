@@ -525,9 +525,9 @@ def _confirmed_title(item: Mapping[str, Any], confirmed: frozenset[tuple[str, st
     """The row as the page gets it. Checked again: an old snapshot may outlive GitHub's last confirmation."""
     public = item["repository"] in {key for key, _slug in confirmed}
     withheld = item["title_withheld"] or (item["title"] is not None and not public)
-    # The store checks a shown repository once more when it serves an older brief. A private row has a general label.
-    return {**item, "repository": item["repository"] if public and not item["private"] else None,
-            "project": item["project"] if public or item["private"] else None,
+    # The store checks a shown repository once more when it serves an older brief. Without a key the label is a general one.
+    return {**item, "repository": item["repository"] if public else None,
+            "project": item["project"] if public or item["repository"] is None else None,
             "title": None if withheld else _clean_text(item["title"], readers), "title_withheld": withheld}
 
 
