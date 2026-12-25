@@ -38,7 +38,7 @@ such as one PR's diff or an issue's comments. An `unknown` or `stale` answer, or
 | Question | Read |
 | --- | --- |
 | All of it, in one screen | `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat cto` (`--seat driver` for a lane) |
-| Today's brief: owner answers, blocked work, limits, deliveries, machinery trouble | `/api/monitor/brief/v1` |
+| Today's brief: running agents, finished and failed tasks, owner answers, blocked work, limits, deliveries, machinery trouble | `/api/monitor/brief/v1` |
 | Milestones and their progress | `/api/milestones` |
 | What blocks the most work, what is ready now, pool burn against reset | `/api/fleet/model-stats/planning` |
 | Open PRs, CI, review and queue state, live workers per project | `/api/git/pull-requests` |
