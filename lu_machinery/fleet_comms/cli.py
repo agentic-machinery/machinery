@@ -1165,7 +1165,7 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
                 payload = _received_delivery(service, lease, args.worker_id, body=with_body)
                 if with_body:
                     sys.stdout.write(_json_dump({
-                        "delivery": payload, "content_included": True,
+                        "delivery": payload, "waiting": lease.waiting, "content_included": True,
                     }))
                     return EXIT_OK
             elif args.deliveries_command == "receive-all":
@@ -1248,7 +1248,9 @@ def _add_deliveries_parser(sub: Any) -> None:
         f"  <project python> -I -m {_PACKAGE} deliveries ack DELIVERY --worker-id seat-1 --fence-token 1\n"
         f"  <project python> -I -m {_PACKAGE} deliveries read DELIVERY --worker-id seat-1 --fence-token 1\n"
         "Outputs: JSON on stdout; message bodies only from read, receive and receive-all.\n"
-        "  Receive-all claims and reads all waiting mail, messages of kind question first:\n"
+        "  Receive returns waiting (remaining letters). Stops come first, then questions.\n"
+        "  Read and ack a stop under the same fence before starting children, recording review or landing.\n"
+        "  Receive-all claims and reads all waiting mail:\n"
         "  {deliveries: [...], count, errors}. Each keeps its own lease and fence. An entry with error could\n"
         "  not be read and has no fence. Mail you do not settle comes back when its lease ends.\n"
         "  Settle acknowledges each DELIVERY:FENCE by itself and answers {settled: [...], count, errors}.\n"
@@ -1326,7 +1328,7 @@ def _add_deliveries_parser(sub: Any) -> None:
     for name, summary in (
         ("claim", "Lease the next eligible delivery for a recipient"),
         ("receive", "Claim and read a reply, recovering your existing lease if present"),
-        ("receive-all", "Claim and read all waiting mail of a recipient, questions first"),
+        ("receive-all", "Claim and read all waiting mail of a recipient, stops then questions first"),
         ("settle", "Acknowledge a list of deliveries, each under its own fence"),
         ("status", "Read one delivery's current metadata"),
         ("read", "Read the body of a delivery you hold a lease on"),
@@ -2224,7 +2226,10 @@ def build_parser() -> argparse.ArgumentParser:
     channel_publish.add_argument("--source", default="operator")
     channel_publish.add_argument("--recipient", action="append", default=[])
     channel_publish.add_argument("--kind", default="message",
-                                 help="Kind the sender gives it (default: message); a question is read before other mail")
+                                 help="Use --kind stop to block the worker's dispatch, review recording and landing "
+                                      "until read and acknowledged. Stops stay readable past the delivery deadline. "
+                                      "Use a PR hold to stop other callers, including the queue keeper. "
+                                      "Stops precede questions and ordinary mail (default: message)")
     channel_publish.add_argument("--conversation-id")
     channel_publish.add_argument("--in-reply-to")
     channel_publish.add_argument("--correlation-id")

@@ -5624,7 +5624,11 @@ def record(
 
     task_root = task_root or tasks_dir()
     lock_root = lock_root or task_root.parent / "locks"
+    from lu_machinery.fleet_comms.authority import stop_refusal
+
     task, reply = _task(task_id, task_root)
+    if reason := stop_refusal(task.get("parent_task_id"), review_parent=True):
+        raise RecordError(reason)
     if not is_pr_review_dispatch(task):
         # The lineage gate skips such a run while it has nothing published (review_lineage._pr_review_runs).
         raise RecordError(
@@ -6009,6 +6013,8 @@ def record(
             if _security_sensitive(task=task, reply=reply, pr=current):
                 comment = _withheld_comment(comment_fields, finding_count)
                 check_texts(destination, [comment], environment={})
+            if reason := stop_refusal(task.get("parent_task_id"), review_parent=True):
+                raise RecordError(reason)
             posted_comment = _post_verdict(github.active, number, comment, login)
             posted = True
             comments = [*comments, posted_comment]
@@ -6387,7 +6393,11 @@ def republish_withheld(
 
     task_root = task_root or tasks_dir()
     lock_root = lock_root or task_root.parent / "locks"
+    from lu_machinery.fleet_comms.authority import stop_refusal
+
     task, reply = _task(task_id, task_root)
+    if reason := stop_refusal(task.get("parent_task_id"), review_parent=True):
+        raise RecordError(reason)
     if not isinstance(task.get("result_sha256"), str):
         raise RecordError("republication requires the review task's sealed reply digest")
     review = _task_verdict(task, reply)
@@ -6521,6 +6531,8 @@ def republish_withheld(
             return {**result, "comment": "existing"}
         if comments[markers[-1][0]] is not own[-1]:
             raise RecordError("a later verdict is recorded on this PR; republishing would reorder the verdicts")
+        if reason := stop_refusal(task.get("parent_task_id"), review_parent=True):
+            raise RecordError(reason)
         comment_id = _post_verdict(github.active, pr_number, comment, login)["id"]
     return {**result, "comment": "posted", "comment_id": comment_id}
 
@@ -6574,6 +6586,7 @@ def main(argv: list[str] | None = None) -> int:
         return capability_failure_main(argv[1:])
     parser = argparse.ArgumentParser(
         description="Publish a completed exact-head verdict; cross-family is the default.\n"
+        "Workers must read and acknowledge any stop order before recording or republishing a verdict.\n"
         "Use after the reviewer exits; same-family needs an explicit prompt-bound red-team review.\n"
         "A security-sensitive review (profile security, a SECURITY_VERDICT or a security finding in the\n"
         "reply, or a security label on the PR or a linked issue) is published with its finding count only.\n"
@@ -6619,7 +6632,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         from lu_machinery.fleet_comms import peer_relay
+        from lu_machinery.fleet_comms.authority import stop_refusal
 
+        if reason := stop_refusal():
+            raise RecordError(reason)
         if peer_relay.placed_coordinator():
             if args.review_mode not in (None, "cross_family") or args.red_team_prompt or args.pr is None:
                 raise RecordError(

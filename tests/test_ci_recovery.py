@@ -990,8 +990,8 @@ def test_branch_rerun_does_not_block_normal_initial_enqueue(setup, action, remov
     assert prior["action"] == "run-rerun"
 
 
-@pytest.mark.parametrize("mode", ["already-ejected", "zero-cancelled-jobs", "pr-merge-ejected", "held"])
-def test_cancelled_merge_group_no_artifact_recovers_via_dequeue_and_enqueue(setup, mode):
+@pytest.mark.parametrize("mode", ["already-ejected", "zero-cancelled-jobs", "pr-merge-ejected", "held", "stopped"])
+def test_cancelled_merge_group_no_artifact_recovers_via_dequeue_and_enqueue(setup, mode, monkeypatch):
     """Defect class: ejected cancelled merge-group run of the configured CI workflow with 0 candidate artifacts and no failing job/step recovers via one-per-head re-enqueue."""
     root, transport = setup
     transport.event = "merge_group"
@@ -1020,6 +1020,20 @@ def test_cancelled_merge_group_no_artifact_recovers_via_dequeue_and_enqueue(setu
             {"id": 456, "status": "completed", "conclusion": "cancelled", "steps": [{"name": "pytest", "conclusion": "cancelled"}, {"name": "cleanup", "conclusion": None}]},
         ]
 
+    if mode == "stopped":
+        # Explicit publisher env must not hide an unread worker stop on the recovery path.
+        from lu_machinery.fleet_comms import authority
+
+        monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-task")
+        monkeypatch.setenv("FLEET_COMMS_ROOT", str(root / "inbox"))
+        monkeypatch.setattr(authority, "_load_roster", lambda: (frozenset({"worker-task"}), True))
+        with authority.AuthorityService(root=root / "inbox") as service:
+            service.publish_message(sender="owner", recipients=("worker-task",), body="Pause", kind="stop")
+        with pytest.raises(gate.PublishBlocked, match="deliveries receive --recipient worker-task"):
+            pub.publish("run-rerun", number=123, repo="unit/public", cwd=root, env={}, runner=transport)
+        assert not transport.writes
+        assert pub.recovery.first_attempt(pub.recovery.ledger_path(root), "github.com/unit/public", 42, HEAD) is None
+        return
     if mode == "held":
         # A later hold must prevent run-rerun from enqueueing or consuming the one recovery.
         transport.title = "[hold] Wait"

@@ -652,6 +652,13 @@ SQUASH_TEXT_QUERY = (
 )
 
 
+def _require_landing_inbox():
+    from lu_machinery.fleet_comms.authority import stop_refusal
+
+    if reason := stop_refusal(landing=True):
+        raise gate.PublishBlocked(reason)
+
+
 def _squash_text(gh_repo, fields, dest, temp, runner, cwd, environment):
     """Check holds and read squash defaults together for every landing, including recovery."""
     owner, name = gh_repo.split("/", 1)
@@ -6806,6 +6813,8 @@ def publish(
         environment["GH_HOST"] = dest.split("/", 1)[0]
     gh_repo = dest.split("/", 1)[1] if dest != "unknown" else ""
     external = _external_target(verb, fields, dest, cwd, environment)
+    if verb in {"pr-merge", "push-branch"}:
+        _require_landing_inbox()
     if verb == "push-branch":
         from lu_machinery.orchestration.dispatch_settle import push_and_maybe_open_pr
 
@@ -7371,6 +7380,9 @@ def publish(
             )
         if verb == "run-force-cancel":
             _require_force_cancel_eligible(dest, gh_repo, fields["number"], readiness_runner, cwd, environment)
+        # A stop can arrive while GitHub checks the head, review or queue. Refuse before spending a recovery.
+        if verb == "pr-merge":
+            _require_landing_inbox()
         if verb == "run-rerun" or (verb == "pr-merge" and "recovery_run_id" in fields and not already_queued):
             reservation = _prepare_recovery(verb, fields, dest, cwd, environment, readiness_runner)
             if reservation:
@@ -7439,6 +7451,7 @@ def publish(
                         raise
                     except Exception:
                         print("queue-jump: priority evidence unreadable; enqueuing without jump", file=sys.stderr)
+                    _require_landing_inbox()
                     recovery.consume(path, dest, number, head, action, evidence)
                     enqueue_payload = temp / "enqueue.json"
                     enqueue_payload.write_bytes(json.dumps({
@@ -7815,6 +7828,7 @@ def _parse_args(argv):
                 f"  .venv/bin/python -m {_PUBLISHER} pr-merge --repo unit/public --number 42 "
                 "--match-head 0123456789abcdef0123456789abcdef01234567 --expect-queue true\n"
                 "Outputs: enqueues or merges the checked head. Confirm MERGED separately.\n"
+                "  Workers need a reachable Fleet inbox. Read and acknowledge any stop before landing.\n"
                 "  Holds include the labels hold, blocked, do-not-merge and needs-operator-go,\n"
                 "  and the title markers [hold] and [needs operator go]. Only the person who\n"
                 "  placed a hold should clear it with pr-edit after resolving it.\n"
@@ -7850,7 +7864,7 @@ def _parse_args(argv):
                 "  spends the allowance once and reruns the failed jobs of all of them, or refuses all if one is unproven.\n"
                 "  A completed cancelled merge_group run of the configured CI workflow with no failing job or step and\n"
                 "  no ci-queue-candidate artifact recovers instead through the same one-per-head allowance by enqueueing\n"
-                "  once at the approved PR head. A hold or unreadable title or labels blocks re-enqueue before\n"
+                "  once at the approved PR head. A hold, unverifiable hold status or unread stop blocks re-enqueue before\n"
                 "  spending the allowance. The merge-readiness gates must pass and the posted evidence must carry\n"
                 "  diagnosis=\"infrastructure\" and undermines_approval=false (when still queued, it refuses with\n"
                 "  RECOVERY_STILL_QUEUED without consuming the allowance so the owner can run pr-dequeue manually).\n"

@@ -425,7 +425,7 @@ function renderBriefOwnerOrders(section, reading = null, now = Date.now()) {
     const ageTxt = typeof item.age_days === "number"
       ? `${item.age_days} day${item.age_days === 1 ? "" : "s"} old` : "age unknown";
     const issueSep = issueHtml ? ` · ${issueHtml}` : "";
-    return `<li class="brief-row">${badge} <strong>${escapeHtml(item.id || "")}</strong>`
+    return `<li class="brief-row" data-detail-key="order-${escapeHtml(item.id)}">${badge} <strong>${escapeHtml(item.id || "")}</strong>`
       + ` <span class="brief-who">(${escapeHtml(ageTxt)} · ${escapeHtml(item.owner || "unassigned")}${escapeHtml(joined)})</span>`
       + ` ${escapeHtml(item.summary || "")}${issueSep}`
       + ` — <span class="muted">missing: ${escapeHtml(item.missing || "proof that it works")}</span></li>`;
@@ -985,10 +985,10 @@ function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = nu
   else if (mach.alerts.firing > 0) problems.push(`<a class="${mach.alerts.critical ? "bad" : "warn"}" href="#alerts">${mach.alerts.firing} alert${mach.alerts.firing === 1 ? "" : "s"} firing</a>`);
   else if (mach.alerts.heartbeat !== true) problems.push('<a class="bad" href="#alerts">Alert heartbeat missing</a>');
 
-  if (fa.state !== "fresh") problems.push(`<a class="warn" href="/telemetry">Work failures ${escapeHtml(fa.state)}</a>`);
-  else if (mach.failures.failed_work > 0) problems.push(`<a class="warn" href="/telemetry">${mach.failures.failed_work} work failure${mach.failures.failed_work === 1 ? "" : "s"} (${mach.failures.window_hours || 24}h)</a>`);
-  if (mach.failures?.reporting_faults > 0) problems.push(`<a class="warn" href="/telemetry">${mach.failures.reporting_faults} reporting fault${mach.failures.reporting_faults === 1 ? "" : "s"}</a>`);
-  if (mach.failures?.log_complete === false) problems.push('<a class="warn" href="/telemetry">telemetry log incomplete</a>');
+  if (fa.state !== "fresh") problems.push(`<a class="warn" href="/telemetry" data-detail-key="work-failures">Work failures ${escapeHtml(fa.state)}</a>`);
+  else if (mach.failures.failed_work > 0) problems.push(`<a class="warn" href="/telemetry" data-detail-key="work-failures">${mach.failures.failed_work} work failure${mach.failures.failed_work === 1 ? "" : "s"} (${mach.failures.window_hours || 24}h)</a>`);
+  if (mach.failures?.reporting_faults > 0) problems.push(`<a class="warn" href="/telemetry" data-detail-key="reporting-faults">${mach.failures.reporting_faults} reporting fault${mach.failures.reporting_faults === 1 ? "" : "s"}</a>`);
+  if (mach.failures?.log_complete === false) problems.push('<a class="warn" href="/telemetry" data-detail-key="log">telemetry log incomplete</a>');
 
   if (dk && (dk.state !== "fresh" || mach.disk.problem)) {
     problems.push(`<a class="warn" href="#disk">Disk: ${escapeHtml(mach.disk.summary || dk.state)}</a>`);
@@ -1023,7 +1023,7 @@ function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = nu
   if (untrusted.length) {
     const first = untrusted.slice(0, 3).map(u => {
       const href = safeHref(u.url) || "#brief-machinery";
-      return `<a href="${escapeHtml(href)}">${escapeHtml(u.label)} (${escapeHtml(u.state)})</a>`;
+      return `<a href="${escapeHtml(href)}" data-detail-key="reading-${escapeHtml(u.label)}">${escapeHtml(u.label)} (${escapeHtml(u.state)})</a>`;
     }).join(", ");
     const extra = untrusted.length > 3 ? ` +${untrusted.length - 3} more` : "";
     problems.push(`<span class="warn">Untrusted readings: ${first}${escapeHtml(extra)}</span>`);
@@ -1133,18 +1133,18 @@ const COORDINATOR_STATE = {running: "Running", waiting: "Waiting", finished: "Fi
 const COORDINATOR_ENDED = {ended: "Ended", succeeded_by: "Ended, a newer one followed", resting: "No run recorded"};
 const COORDINATOR_REPORT = {none: "No report yet", overdue: "Report overdue", not_applicable: "No report required"};
 
-function coordinatorLink(item, kind, fallback) {
+function coordinatorLink(item, kind, fallback, coordinator) {
   if (!item) return escapeHtml(fallback);
   const label = escapeHtml(item.name || fallback);
   const match = typeof item.url === "string" && item.url.match(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/[1-9]\d*$/);
-  return match && match[1] === kind ? `<a href="${escapeHtml(item.url)}">${label}</a>` : label;
+  return match && match[1] === kind ? `<a href="${escapeHtml(item.url)}" data-detail-key="${escapeHtml(coordinator)}">${label}</a>` : label;
 }
 
 function coordinatorRowCells(row) {
   const state = COORDINATOR_STATE[row.state] || "Unknown";
   const report = COORDINATOR_REPORT[row.report_state] || (toDate(row.last_report_at) ? utc(row.last_report_at) : "Unknown");
-  const milestone = coordinatorLink(row.milestone, "issues", "Milestone unknown");
-  const prs = Array.isArray(row.pull_requests) ? row.pull_requests.map(pr => coordinatorLink(pr, "pull", "Pull request")) : null;
+  const milestone = coordinatorLink(row.milestone, "issues", "Milestone unknown", row.name);
+  const prs = Array.isArray(row.pull_requests) ? row.pull_requests.map(pr => coordinatorLink(pr, "pull", "Pull request", row.name)) : null;
   const prText = prs?.length ? prs.join(", ") + (row.pull_requests_complete ? "" : " (some repositories unknown)") : row.pull_requests_complete ? "None" : "Unknown";
   const workers = Array.isArray(row.workers) ? row.workers.map(w => `${displayAgent(w.agent) || "Unknown agent"} (${w.state})`).join(", ") || "None" : "Unknown";
   const ctxPct = typeof row.context_percent === "number" && Number.isFinite(row.context_percent) ? `${row.context_percent.toFixed(1)}%` : "Unknown";

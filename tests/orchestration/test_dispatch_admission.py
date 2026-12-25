@@ -4407,6 +4407,103 @@ def test_concurrent_release_holds_never_replace_each_other(tmp_path, monkeypatch
                                now=now + 121)
 
 
+def _hold_refusal(tasks: Path, at: float, nonce: str | None = None) -> str | None:
+    return adm.release_hold_refusal(tasks, replace(_LIMITS, release_hold_s=600.0), now=at, holder_nonce=nonce)
+
+
+def test_a_release_hold_ends_with_its_owner_process(tmp_path):
+    """Defect class: an aborted release keeps every new start waiting until the hold expires (2026-12-25), or a
+    living release loses its hold."""
+    import subprocess
+    import sys
+
+    tasks = tmp_path / "tasks"
+    now = time.time()
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from lu_machinery.orchestration import dispatch_admission as adm\n"
+        "tasks, nonce, head, now = Path(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4])\n"
+        "adm.write_release_hold(tasks, nonce=nonce, head=head, expires_at=now + 600, window_s=600.0, now=now)\n"
+        "print('held', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(tasks), _HOLD_NONCE, _HOLD_HEAD, repr(now)],
+        cwd=Path(__file__).resolve().parents[2], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as owner:
+        try:
+            assert owner.stdout.readline() == "held\n"
+            assert _hold_refusal(tasks, now + 1).startswith(adm.RELEASE_HOLD_ACTIVE)
+            with pytest.raises(adm.ReleaseHoldBusy):
+                adm.write_release_hold(tasks, nonce=_OTHER_NONCE, head=_HOLD_HEAD, expires_at=now + 601,
+                                       window_s=600.0, now=now + 1)
+        finally:
+            owner.kill()
+    assert adm.release_hold_path(tasks).exists()  # killed: nothing removed the record
+    assert _hold_refusal(tasks, now + 1) is None
+    # The next release is not blocked by the hold that admission ignores.
+    adm.write_release_hold(tasks, nonce=_OTHER_NONCE, head=_HOLD_HEAD, expires_at=now + 601, window_s=600.0, now=now + 1)
+    assert _hold_refusal(tasks, now + 2).startswith(adm.RELEASE_HOLD_ACTIVE)
+
+
+def _hold_with_owner(tasks: Path, now: float, **identity) -> dict:
+    """This process's hold, with its recorded owner identity changed."""
+    adm.write_release_hold(tasks, nonce=_HOLD_NONCE, head=_HOLD_HEAD, expires_at=now + 600, window_s=600.0, now=now)
+    path = adm.release_hold_path(tasks)
+    record = json.loads(path.read_text())
+    record["owner_identity"].update(identity)
+    record["pid"] = record["owner_identity"]["pid"]
+    path.write_text(json.dumps(record))
+    return record
+
+
+def test_a_reused_process_number_does_not_keep_a_dead_releases_hold(tmp_path):
+    """Defect class: another process that received the dead owner's number looks like the living owner."""
+    tasks = tmp_path / "tasks"
+    now = 1_000_000.0
+    record = _hold_with_owner(tasks, now)
+    assert _hold_refusal(tasks, now + 1).startswith(adm.RELEASE_HOLD_ACTIVE)
+    _hold_with_owner(tasks, now, start_time=record["owner_identity"]["start_time"] - 1)
+    assert _hold_refusal(tasks, now + 1) is None
+
+
+@pytest.mark.parametrize("unknown", ["older record", "other namespace", "unreadable process", "impossible number"])
+def test_a_release_hold_whose_owner_cannot_be_judged_lasts_until_its_expiry(tmp_path, monkeypatch, unknown):
+    """Defect class: "I cannot tell whether the owner lives" is taken for "the owner has ended" (or stops admission)."""
+    import subprocess
+    import sys
+
+    from lu_machinery.orchestration import dead_worker_state
+
+    tasks = tmp_path / "tasks"
+    now = 1_000_000.0
+    with subprocess.Popen([sys.executable, "-c", ""]) as gone:
+        pass
+    if unknown == "older record":
+        record = _hold_with_owner(tasks, now, pid=gone.pid)
+        del record["owner_identity"]
+        adm.release_hold_path(tasks).write_text(json.dumps(record))
+    elif unknown == "other namespace":
+        _hold_with_owner(tasks, now, pid=gone.pid, pid_namespace="pid:[1]")
+    elif unknown == "impossible number":
+        _hold_with_owner(tasks, now, pid=10**30)
+    else:
+        # The start time would prove a reused number, but it cannot be read.
+        _hold_with_owner(tasks, now, start_time=1)
+        real = dead_worker_state._process_stat
+
+        def unreadable(process: str) -> tuple[int, int]:
+            if process != "self":
+                raise PermissionError(process)
+            return real(process)
+
+        monkeypatch.setattr(dead_worker_state, "_process_stat", unreadable)
+    assert _hold_refusal(tasks, now + 599).startswith(adm.RELEASE_HOLD_ACTIVE)
+    assert _hold_refusal(tasks, now + 599, _HOLD_NONCE) is None
+    assert _hold_refusal(tasks, now + 600) is None
+
+
 def _seed_class_peaks(
     tasks: Path, pool: Path, agent: str, mode: str, gibs: list[float], now: datetime, *, first: int = 0,
 ) -> None:

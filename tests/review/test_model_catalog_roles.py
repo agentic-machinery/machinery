@@ -1254,21 +1254,25 @@ _ROTATION_VALID_ROW = {
 def test_approval_audit_samples_first_endpoint_approvals_once_per_head(tmp_path, monkeypatch):
     """Defect class (C-10094): Grok approvals not sampled for audit: a Grok approval of record missing from the
     sample, or a re-publication, an earlier, non-approving or other-model review taking a sample slot."""
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
 
     from lu_machinery.review import reviewer_resolver
 
     stats = tmp_path / "model-stats"
     stats.mkdir()
     repo = "agentic-machinery/machinery"
+    now = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+    since_dt = now.replace(hour=0)
+    since_z = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     monkeypatch.setitem(
         reviewer_resolver._SCHEDULER_POLICY["endpoints"]["grok"], "approval_audit",
-        {"sample_size": 2, "since": "2026-12-08T00:00:00Z"},
+        {"sample_size": 2, "since": since_z},
     )
 
-    def publication(task, pr, verdict, at):
+    def publication(task, pr, verdict, offset):
         return {"schema": "review-publication.v1", "task_id": task, "repository": repo, "pr": pr,
-                "head": str(pr) * 40, "verdict": verdict, "published_at": f"2026-12-{at}Z"}
+                "head": str(pr) * 40, "verdict": verdict,
+                "published_at": (since_dt + offset).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
     def row(task, pr, model):
         return {"schema": "model-stats-row.v1", "task_id": task, "role": "review", "model": model,
@@ -1277,28 +1281,29 @@ def test_approval_audit_samples_first_endpoint_approvals_once_per_head(tmp_path,
                 "tokens": {"fresh_input": 100, "cached_input": 50, "output": 25}}
 
     pubs = [
-        publication("t-early", 1, "APPROVED", "07T23:59:59"),
-        publication("t-first", 2, "APPROVED", "08T01:00:00"),
-        publication("t-first", 2, "APPROVED", "08T05:00:00"),
-        publication("t-blocked", 3, "CHANGES_REQUESTED", "08T02:00:00"),
-        publication("t-opus", 4, "APPROVED", "08T02:30:00"),
-        publication("t-second", 5, "APPROVED", "08T03:00:00"),
-        publication("t-third", 6, "APPROVED", "08T04:00:00"),
+        publication("t-early", 1, "APPROVED", timedelta(seconds=-1)),
+        publication("t-first", 2, "APPROVED", timedelta(hours=1)),
+        publication("t-first", 2, "APPROVED", timedelta(hours=5)),
+        publication("t-blocked", 3, "CHANGES_REQUESTED", timedelta(hours=2)),
+        publication("t-opus", 4, "APPROVED", timedelta(hours=2, minutes=30)),
+        publication("t-second", 5, "APPROVED", timedelta(hours=3)),
+        publication("t-third", 6, "APPROVED", timedelta(hours=4)),
     ]
     rows = [row("t-early", 1, "grok-4.7"), row("t-first", 2, "grok-4.7"), row("t-blocked", 3, "grok-4.7"),
             row("t-opus", 4, CURRENT_OPUS), row("t-second", 5, "grok-4.7"), row("t-third", 6, "grok-4.7")]
     (stats / "publications.jsonl").write_text("".join(json.dumps(p) + "\n" for p in pubs), encoding="utf-8")
     (stats / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
-    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
     audit = reviewer_resolver.approval_audit_sample("grok", tmp_path, now=now)
     assert audit["schema"] == "review-approval-audit.v1"
     assert "grok-4.7" in audit["models"]
     assert [(a["task_id"], a["pr"], a["published_at"]) for a in audit["approvals"]] == [
-        ("t-first", 2, "2026-12-08T01:00:00Z"), ("t-second", 5, "2026-12-08T03:00:00Z")]
+        ("t-first", 2, (since_dt + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        ("t-second", 5, (since_dt + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    ]
     assert (audit["sampled"], audit["complete"]) == (2, True)
     monkeypatch.setitem(reviewer_resolver._SCHEDULER_POLICY["endpoints"]["grok"], "approval_audit",
-                        {"sample_size": 20, "since": "2026-12-08T00:00:00Z"})
+                        {"sample_size": 20, "since": since_z})
     assert [a["pr"] for a in reviewer_resolver.approval_audit_sample("grok", tmp_path, now=now)["approvals"]] == [2, 5, 6]
     with pytest.raises(ValueError, match="no approval_audit"):
         reviewer_resolver.approval_audit_sample("codex", tmp_path, now=now)
