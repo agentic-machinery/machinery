@@ -230,14 +230,14 @@ def _pools_section(ctx: Any, readers: Any, payload: Mapping[str, Any], now: date
                 if isinstance(row, Mapping) and _token(row.get("pool"))}
     snapshot = readers.subscriptions.subscriptions_snapshot(now=now)
     config = readers.subscriptions.pace_config_or_none()
-    thresholds = (config or {}).get("unspent_headroom")
+    states = readers.subscriptions.pool_statuses(snapshot, config=config, now=now, readings=readers.subscriptions.READINGS)
     workers = _pool_worker_counts(ctx, readers)
     accounts = {row["account"]: row for provider in snapshot["providers"] for row in provider["accounts"]}
     pools = []
-    for name, pool in readers.subscriptions.active_pool_ids().items():
+    for name, pool in readers.subscriptions.shown_pool_ids().items():
         account = accounts.get(name, {})
         row = capacity.get(pool, {})
-        headroom = readers.subscriptions.unspent_headroom(account, thresholds, now=now)
+        headroom = states[pool]["unspent_headroom"]
         seconds = headroom["resets_in_s"]
         pools.append({"pool": pool, "left_pct": _pct(row.get("remaining_pct")), "reset_at": _stamp(row.get("reset_at")),
                       "burn": _pct(row.get("burn_pct_per_hour")), "sustainable": _pct(row.get("sustainable_pct_per_hour")),
@@ -729,7 +729,7 @@ def _brief_running_out(
     # Cache-only prepaid API snapshots: get_api_accounts_snapshot() can call trigger_api_account_background_refresh().
     api_snaps = {p: readers.sub_usage._api_account_snapshot(p) for p in readers.sub_usage.API_ACCOUNT_PROVIDERS}
     credit_rows.extend(ai._other_credits(api_snaps))
-    limits = ai.build_limits(account_rows=rows, active_pools=subs.active_pool_ids(),
+    limits = ai.build_limits(account_rows=rows, active_pools=subs.shown_pool_ids(),
                              pool_states=pool_states,
                              credit_rows=credit_rows, credit_statuses=credit_statuses, credit_models=credit_models,
                              thresholds=(config or {}).get("unspent_headroom"), now=now)

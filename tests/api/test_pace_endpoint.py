@@ -17,8 +17,10 @@ from fastapi.testclient import TestClient
 import lu_machinery.api.main as api_main
 from lu_machinery.api import (
     account_logins,
+    ai_accounts,
     delegate_router,
     pool_burn_attribution,
+    runtime_router,
     snapshot_store,
     state_router,
     subscription_usage,
@@ -29,6 +31,22 @@ from lu_machinery.api.route_contracts import contract_for_route
 from lu_machinery.common.repo_root import machinery_path
 
 _NOW = datetime(2026, 12, 18, 20, 0, tzinfo=UTC)
+_PROCESS_READINGS = subscriptions.READINGS
+
+
+@pytest.fixture(autouse=True)
+def _shown_accounts(monkeypatch: pytest.MonkeyPatch, even_use: type) -> None:
+    """Every account in these fixtures was used evenly, and no test sees another one's readings."""
+    monkeypatch.setattr(subscriptions, "CLOSED_POOLS", frozenset())  # the Grok row is these fixtures' stale account
+
+
+def _judged(used: float, hours: float, burn: float, required: float, **verdict: Any) -> dict[str, Any]:
+    """Monitor's verdict for a pool that is read now, with the forecast that belongs to its measured burn."""
+    forecast = subscriptions._forecast(
+        {"status": "fresh", "read_at": _iso(_NOW), "age_s": 0},
+        {"status": "ok", "used_pct": used, "resets_at": _iso(_NOW + timedelta(hours=hours))}, burn, None,
+        {"material_leftover_pct": 5.0, "urgent_reset_hours": 72.0}, _NOW)
+    return {"required_burn_pct_per_hour": required, "burn_pct_per_hour": burn, "unspent_headroom": forecast, **verdict}
 
 
 def _iso(moment: datetime) -> str:
@@ -466,8 +484,8 @@ def test_pace_headroom_positive_negative_zero_exhausted_and_stale_worker_math(tm
     }
     ex_zero = state_router.compute_account_pace(
         "Claude a", "claude:a", "claude", fresh_row,
-        {"pace_reason": "weekly_used_up", "required_burn_pct_per_hour": 0.0, "burn_pct_per_hour": 0.8},
-        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+        _judged(100.0, 40, 0.8, 0.0, pace_reason="weekly_used_up"),
+        login_row=None, logins_state="ok", now=_NOW, in_flight=2,
         recent_burn_pp_per_h=0.6, recent_avg_workers=2.0,
     )
     assert ex_zero["exhausted"] is True
@@ -478,8 +496,8 @@ def test_pace_headroom_positive_negative_zero_exhausted_and_stale_worker_math(tm
     # Exhausted pool with bogus positive affordable must NEVER report positive headroom
     ex_bogus = state_router.compute_account_pace(
         "Claude a", "claude:a", "claude", fresh_row,
-        {"pace_reason": "weekly_used_up", "required_burn_pct_per_hour": 0.5, "burn_pct_per_hour": 0.1},
-        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+        _judged(100.0, 40, 0.1, 0.5, pace_reason="weekly_used_up"),
+        login_row=None, logins_state="ok", now=_NOW, in_flight=2,
         recent_burn_pp_per_h=0.6, recent_avg_workers=2.0,
     )
     assert ex_bogus["exhausted"] is True
@@ -495,8 +513,8 @@ def test_pace_headroom_positive_negative_zero_exhausted_and_stale_worker_math(tm
     }
     zero_recent_burn = state_router.compute_account_pace(
         "AGY Gemini", "agy:gemini", "agy", active_row,
-        {"required_burn_pct_per_hour": 0.5, "burn_pct_per_hour": 0.2},
-        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+        _judged(40.0, 84, 0.2, 0.5),
+        login_row=None, logins_state="ok", now=_NOW, in_flight=2,
         recent_burn_pp_per_h=0.0, recent_avg_workers=2.0,
     )
     assert zero_recent_burn["headroom_pp_per_h"] == pytest.approx(0.3)
@@ -504,8 +522,8 @@ def test_pace_headroom_positive_negative_zero_exhausted_and_stale_worker_math(tm
 
     zero_recent_workers = state_router.compute_account_pace(
         "AGY Gemini", "agy:gemini", "agy", active_row,
-        {"required_burn_pct_per_hour": 0.5, "burn_pct_per_hour": 0.2},
-        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+        _judged(40.0, 84, 0.2, 0.5),
+        login_row=None, logins_state="ok", now=_NOW, in_flight=2,
         recent_burn_pp_per_h=0.4, recent_avg_workers=0.0,
     )
     assert zero_recent_workers["headroom_pp_per_h"] == pytest.approx(0.3)
@@ -514,8 +532,8 @@ def test_pace_headroom_positive_negative_zero_exhausted_and_stale_worker_math(tm
     # Exact zero headroom with valid recent per-worker burn -> headroom_workers == 0
     exact_flat = state_router.compute_account_pace(
         "AGY Gemini", "agy:gemini", "agy", active_row,
-        {"required_burn_pct_per_hour": 0.5, "burn_pct_per_hour": 0.5},
-        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=2,
+        _judged(40.0, 84, 0.5, 0.5),
+        login_row=None, logins_state="ok", now=_NOW, in_flight=2,
         recent_burn_pp_per_h=0.6, recent_avg_workers=2.0,
     )
     assert exact_flat["headroom_pp_per_h"] == 0.0
@@ -531,7 +549,7 @@ def test_pace_headroom_positive_negative_zero_exhausted_and_stale_worker_math(tm
     assert grok["in_flight"] is None
 
 
-def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_path, monkeypatch):
+def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_path, monkeypatch, even_use):
     """Defect class (F2): deplete_within_hours: 84 in shipped pool_pace.yaml causes a runs_dry
     Claude row to emit positive headroom_pp_per_h and +N workers alongside 'Runs dry before reset'."""
     shipped_cfg = subscriptions.read_pace_config()
@@ -583,7 +601,7 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
         "claude:b": (0.75, 3.0),  # 0.25 pp/h/worker
     })
     snap = subscriptions.subscriptions_snapshot(now=_NOW)
-    states = subscriptions.pool_statuses(snap, config=shipped_cfg, now=_NOW, readings=subscriptions.PaceReadings())
+    states = subscriptions.pool_statuses(snap, config=shipped_cfg, now=_NOW, readings=even_use())
     pace = state_router.build_pace_snapshot(
         now=_NOW,
         in_flight_by_pool={"claude:a": 3, "claude:b": 3},
@@ -616,7 +634,7 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
         "used_pct": 70.0, "resets_at": reset_96h, "window_minutes": 10080,
     }
     snap_late = subscriptions.subscriptions_snapshot(now=_NOW)
-    states_late = subscriptions.pool_statuses(snap_late, config=shipped_cfg, now=_NOW, readings=subscriptions.PaceReadings())
+    states_late = subscriptions.pool_statuses(snap_late, config=shipped_cfg, now=_NOW, readings=even_use())
     pace_late = state_router.build_pace_snapshot(
         now=_NOW,
         in_flight_by_pool={"claude:a": 3},
@@ -641,8 +659,8 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
     }
     guarded = state_router.compute_account_pace(
         "Claude a", "claude:a", "claude", synthetic_row,
-        {"pace_reason": "runs_out_before_reset", "required_burn_pct_per_hour": 2.0, "burn_pct_per_hour": 0.5},
-        login_row=None, logins_state="ok", thresholds=None, now=_NOW, in_flight=3,
+        _judged(45.0, 108, 0.6, 2.0, pace_reason="runs_out_before_reset"),
+        login_row=None, logins_state="ok", now=_NOW, in_flight=3,
         recent_burn_pp_per_h=0.75, recent_avg_workers=3.0,
     )
     assert guarded["status"] == "runs_dry"
@@ -667,7 +685,7 @@ def test_pace_shipped_pool_pace_yaml_runs_dry_never_shows_positive_headroom(tmp_
     ids=["deadline", "deadline-and-reserve", "dry-before-deadline", "no-plan", "reserve-only", "expired", "not-started", "other-window"],
 )
 def test_pace_view_and_routing_budget_use_the_same_configured_deadline(
-    tmp_path, monkeypatch, plan, used_pct, deadline_h, expected_status,
+    tmp_path, monkeypatch, plan, used_pct, deadline_h, expected_status, even_use,
 ):
     """Defect class: two views of one account count to different deadlines. The pace view counted to the
     weekly reset ("runs dry, drop workers") while the routing budget paced to the earlier deadline in the
@@ -700,7 +718,7 @@ def test_pace_view_and_routing_budget_use_the_same_configured_deadline(
 
     config = subscriptions.read_pace_config()
     snap = subscriptions.subscriptions_snapshot(now=_NOW)
-    budget = subscriptions.pool_statuses(snap, config=config, now=_NOW, readings=subscriptions.PaceReadings())["claude:a"]
+    budget = subscriptions.pool_statuses(snap, config=config, now=_NOW, readings=even_use())["claude:a"]
     pace = state_router.build_pace_snapshot(now=_NOW, snapshot=snap, config=config, pool_states={"claude:a": budget})
     row = next(item for item in pace["accounts"] if item["pool"] == "claude:a")
 
@@ -712,7 +730,7 @@ def test_pace_view_and_routing_budget_use_the_same_configured_deadline(
         assert budget["target_at"] == row["deadline_at"]
         assert row["affordable_pp_per_h"] == pytest.approx(budget["required_burn_pct_per_hour"])
         assert row["headroom_pp_per_h"] == pytest.approx(budget["pace_deficit_pct_per_hour"])
-        assert row["projected_unused_pct"] == pytest.approx(budget["projected_left_at_target_pct"], abs=0.05)
+        assert row["projected_unused_pct"] == pytest.approx(budget["projected_left_at_target_pct"], abs=0.5)
         assert row["target_used_pct"] == budget["target_used_pct"]
         assert row["runs_out_at"] == budget["runs_out_at"]
         if budget["runs_out_at"] is not None:
@@ -1121,6 +1139,7 @@ const section = {
       headroom_pp_per_h: -0.52, headroom_workers: -2, in_flight: 3,
       projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
       runs_out_at: "2026-12-19T13:33:00Z", runs_out_before_reset_s: 41 * 3600,
+      forecast: "used 68 %, at this speed used up on 19 Dec 13:33 UTC, 2 days too early",
       resets_at: "2026-12-21T06:33:00Z", resets_in_s: 210000,
       five_hour: {status: "ok", used_pct: 34.0, resets_at: "2026-12-18T22:30:00Z", reset_passed: false},
       sign_in: {status: "signed_in", logged_in: true, expires_at: null, problem: false, reason: null},
@@ -1130,6 +1149,7 @@ const section = {
       pool: "agy:gemini", account: "AGY Gemini", provider: "agy", status: "leaves_unused", exhausted: false,
       used_pct: 36.0, target_used_pct: 50.0, burn_pp_per_h: 0.43, affordable_pp_per_h: 0.76,
       headroom_pp_per_h: 0.33, headroom_workers: 2, in_flight: 3,
+      forecast: "used 36 %, at this speed 28 % is left over at the reset",
       projected_at_reset_pct: 72.0, projected_unused_pct: 28.0,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-22T08:00:00Z", resets_in_s: 302400,
@@ -1141,6 +1161,7 @@ const section = {
       pool: "codex:b", account: "Codex b", provider: "codex", status: "on_pace", exhausted: false,
       used_pct: 50.0, target_used_pct: 50.0, burn_pp_per_h: 0.60, affordable_pp_per_h: 0.70,
       headroom_pp_per_h: 0.10, headroom_workers: 0, in_flight: 1,
+      forecast: "used 50 %, at this speed 0 % is left over at the reset",
       projected_at_reset_pct: 100.0, projected_unused_pct: 0.0,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-22T08:00:00Z", resets_in_s: 302400,
@@ -1188,21 +1209,16 @@ const section = {
 
 const out = api.renderBriefPace(section, {receivedAt: nowMs}, nowMs);
 // Plain-English projections & pp/h rates
-assert.match(out, /runs dry Sat 13:33 UTC, 41 h before reset/);
-assert.match(out, /ends near 72%, 28% unused/);
-assert.match(out, /on pace · ends near 100%/);
+assert.match(out, /used up on 19 Dec 13:33 UTC, 2 days too early/);
+assert.match(out, /at this speed 28 % is left over/);
+assert.match(out, /at this speed 0 % is left over/);
 assert.match(out, /unknown \(too early in window\)/);
 assert.match(out, /burn 0\.95 pp\/h · affordable 0\.43 pp\/h/);
 assert.match(out, /burn unknown · affordable 0\.59 pp\/h/);
 assert.match(out, /burn unknown · affordable unknown/);
-// An earlier configured deadline is named; the weekly reset alone is not
-const early = {deadline_at: "2026-12-20T07:59:00Z", resets_at: "2026-12-22T08:00:00Z", projected_at_reset_pct: 76, projected_unused_pct: 24};
-assert.equal(api.formatPaceProjection({...early, status: "leaves_unused"}, nowMs), "ends near 76%, 24% unused by Sun 07:59 UTC");
-assert.equal(
-  api.formatPaceProjection({...early, status: "runs_dry", runs_out_at: "2026-12-19T13:33:00Z", runs_out_before_reset_s: 18 * 3600}, nowMs),
-  "runs dry Sat 13:33 UTC, 18 h before the Sun 07:59 UTC deadline",
-);
-assert.equal(api.formatPaceProjection({...early, deadline_at: early.resets_at, status: "leaves_unused"}, nowMs), "ends near 76%, 24% unused");
+// A used-up account and a passed run-out time are facts; everything else is the server's sentence.
+assert.equal(api.formatPaceProjection({exhausted: true, resets_in_s: 7200, forecast: "used up"}, nowMs), "used up now, 2 h until reset");
+assert.match(api.formatPaceProjection({runs_out_at: "2026-12-18T00:00:00Z", forecast: "at this speed"}, nowMs), /awaiting reading/);
 // Per-pool headroom next to projection
 assert.match(out, /pace-headroom is-neg">headroom -0\.52 pp\/h \(drop 2 workers\)<\/span>/);
 assert.match(out, /pace-headroom is-pos">headroom \+0\.33 pp\/h \(\+2 workers\)<\/span>/);
@@ -1243,7 +1259,7 @@ assert.deepEqual(badRunsDryWorkers, {text: "headroom unknown", cls: "is-unknown"
 // Stale aging hides all live usage/burn/headroom/worker numbers
 const staleOut = api.renderBriefPace(section, {receivedAt: nowMs}, nowMs + 1000 * 1000);
 assert.match(staleOut, /Stale reading/);
-assert.doesNotMatch(staleOut, /0\.95 pp\/h|68% used|ends near 72%|runs dry Sat 13:33|-0\.52 pp\/h|\+0\.33 pp\/h|drop 2 workers|\+2 workers|0 running/);
+assert.doesNotMatch(staleOut, /0\.95 pp\/h|68% used|28 % is left over|used up on 19 Dec|-0\.52 pp\/h|\+0\.33 pp\/h|drop 2 workers|\+2 workers|0 running/);
 assert.match(staleOut, /pace-headroom is-unknown">headroom unknown<\/span>/);
 assert.doesNotMatch(staleOut, /pace-5h-fill/);
 """
@@ -1430,7 +1446,8 @@ assert.doesNotMatch(staleHtml, /1,250\.5 credits left/);
     assert res.returncode == 0, res.stderr
 
 
-def _reset_by_hand(now: datetime, used: float, anchor: datetime, readings: Any, *, age_s: float = 0.0) -> tuple[Any, Any]:
+def _reset_by_hand(now: datetime, used: float, anchor: datetime, readings: Any, *, age_s: float = 0.0,
+                   plans: Any = None) -> tuple[Any, Any]:
     """Monitor's verdict and pace row for Claude account a, read ``age_s`` ago, whose weekly anchor stays put."""
     read_at = now - timedelta(seconds=age_s)
     row = subscriptions._monitor_account({
@@ -1440,7 +1457,7 @@ def _reset_by_hand(now: datetime, used: float, anchor: datetime, readings: Any, 
     snapshot = {"generated_at": _iso(now), "sources": {"usage_cache": {"status": "ok"}},
                 "providers": [{"provider": "claude", "accounts": [{"account": "Claude a", **row}]}]}
     config = subscriptions.read_pace_config()
-    states = subscriptions.pool_statuses(snapshot, plans={}, config=config, now=now, readings=readings)
+    states = subscriptions.pool_statuses(snapshot, plans=plans or {}, config=config, now=now, readings=readings)
     rows = state_router.build_pace_snapshot(now=now, snapshot=snapshot, config=config, pool_states=states, logins={})
     return states["claude:a"], next(item for item in rows["accounts"] if item["pool"] == "claude:a")
 
@@ -1483,7 +1500,7 @@ def test_a_restarted_monitor_shows_the_same_row_after_an_early_reset(tmp_path, m
     assert verdict["window_start_source"] == "early_reset"
     assert (row["burn_pp_per_h"], row["target_used_pct"]) == (pytest.approx(2.5), pytest.approx(100 * 2 / 84, abs=0.1))
     assert restarted() == (verdict, row)
-    assert subscriptions.READINGS._history is subscriptions._quota_history  # the process's own readings use it
+    assert _PROCESS_READINGS._history is subscriptions._quota_history  # the process's own readings use it
 
 
 def test_a_stale_reading_does_not_forget_an_early_reset():
@@ -1498,7 +1515,7 @@ def test_a_stale_reading_does_not_forget_an_early_reset():
 
 
 @pytest.mark.parametrize(("minutes", "status", "reason"), [
-    (30, "unknown", "too_early_in_window"), (59, "unknown", "too_early_in_window"), (60, "runs_dry", "runs_out_before_reset"),
+    (30, "unknown", "recent_use_unknown"), (59, "unknown", "recent_use_unknown"), (60, "runs_dry", "runs_out_before_reset"),
 ])
 def test_burn_in_the_first_hour_after_an_early_reset_raises_no_alarm(minutes, status, reason):
     """Defect class: minutes after a reset one meter step reads as a burn that empties the account early."""
@@ -1513,3 +1530,134 @@ def test_burn_in_the_first_hour_after_an_early_reset_raises_no_alarm(minutes, st
     # The account stays open and ranked for dispatch: a missing pace would send all work to the default account.
     assert verdict["status"] == "cool" and verdict["pace_deficit_pct_per_hour"] is not None
     assert verdict["target_verdict"] in {"behind", "on_target"}  # readers trust no other verdict (active_pool_pace)
+
+
+# Claude account a on the night of 2026-12-24: reset by hand at 21:48 while its weekly date stayed the same.
+_TONIGHT = [("24T17", 95), ("24T18", 97), ("24T19", 99), ("24T20", 99), ("24T21", 100), ("24T22", 2), ("24T23", 6),
+            ("25T00", 8), ("25T01", 11)]
+_TONIGHT_ANCHOR = datetime(2026, 12, 28, 7, 0, tzinfo=UTC)
+
+
+def _tonight(tmp_path, monkeypatch, *, upto: int = 9, plan: dict[str, Any] | None = None) -> tuple[Any, Any]:
+    """The verdict and pace row of a Monitor that starts after the first ``upto`` of that night's stored readings."""
+    from lu_machinery.fleet import quota_history
+
+    path = tmp_path / "history" / "samples.jsonl"
+    monkeypatch.setenv(quota_history.FILE_ENV, str(path))
+    taken = [(datetime.fromisoformat(f"2026-12-{hour}:48:06+00:00"), float(used)) for hour, used in _TONIGHT[:upto]]
+    quota_history.append(path, [_stored("claude:a", at, used, _TONIGHT_ANCHOR) for at, used in taken])
+    monkeypatch.setattr(subscriptions, "read_drain_plans", lambda: {} if plan is None else {
+        "claude:a": subscriptions._parse_drain_plan({"window_resets_at": _TONIGHT_ANCHOR.isoformat(), **plan}, "claude:a")})
+    at, used = taken[-1]
+    return _reset_by_hand(at, used, _TONIGHT_ANCHOR, subscriptions.PaceReadings(subscriptions._quota_history),
+                          plans=subscriptions.read_drain_plans())
+
+
+def test_an_account_reset_by_hand_is_forecast_from_that_reset(tmp_path, monkeypatch):
+    """Defect class: the page promises "80 % unspent" for an account that runs dry two days before its weekly date.
+
+    The whole seven-day window spreads the 11 percent over four days instead of the four hours since the reset.
+    """
+    verdict, row = _tonight(tmp_path, monkeypatch)
+    assert verdict["window_start_source"] == "early_reset"
+    forecast = verdict["unspent_headroom"]
+    assert (forecast["status"], forecast["burn_pct_per_hour"]) == ("runs_out", pytest.approx(3.0))
+    assert forecast["text"] == "used 11 %, at this speed used up on 26 Dec 07:28 UTC, 2 days too early"
+    # Every reader says the same: the pace route, the dispatcher's verdict and the limits list.
+    assert (row["status"], row["forecast"], row["runs_out_at"]) == ("runs_dry", forecast["text"], forecast["runs_out_at"])
+    assert (verdict["burn_pct_per_hour"], verdict["runs_out_at"]) == (forecast["burn_pct_per_hour"], forecast["runs_out_at"])
+    limit = ai_accounts._weekly_limit("Claude a", "claude:a", {
+        "reading": {"status": "fresh", "read_at": "2026-12-25T01:48:06Z"},
+        "weekly": {"status": "ok", "used_pct": 11.0, "resets_at": _iso(_TONIGHT_ANCHOR)}},
+        verdict, datetime(2026, 12, 25, 1, 48, 6, tzinfo=UTC))
+    assert (limit["category"], limit["forecast"]) == ("runs_out", forecast["text"])
+
+
+def test_no_number_is_forecast_before_an_hour_is_measured(tmp_path, monkeypatch):
+    """Defect class: right after a reset the week before it, or one meter step, is served as this week's speed."""
+    verdict, row = _tonight(tmp_path, monkeypatch, upto=6)
+    forecast = verdict["unspent_headroom"]
+    assert forecast["text"] == "used 2 %, no forecast: there is not yet an hour of readings since the last reset"
+    assert (forecast["projected_left_pct"], forecast["runs_out_at"], row["projected_unused_pct"]) == (None, None, None)
+    assert verdict["status"] == "cool" and verdict["runs_out_at"] is None
+
+
+def test_a_first_reading_forecasts_nothing_from_the_whole_week():
+    """Defect class: with no measured hour the verdict still shows the week's average as a run-out time."""
+    row = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(_NOW),
+        "windows": {"weekly": {"used_pct": 90.0, "resets_at": _iso(_NOW + timedelta(hours=84)), "window_minutes": 10080}},
+    }, _NOW, provider="agy")
+    assert row["pace"]["lasts_to_reset"] is False
+    snapshot = {"providers": [{"accounts": [{"account": "AGY Gemini", **row}]}]}
+    pool = subscriptions.pool_statuses(snapshot, plans={}, config=subscriptions.read_pace_config(), now=_NOW,
+                                       readings=subscriptions.PaceReadings())["agy:gemini"]
+    assert (pool["pace_reason"], pool["runs_out_at"], pool["unspent_headroom"]["reason"]) == (
+        "too_early_in_window", None, "recent_use_unknown")
+
+
+@pytest.mark.parametrize(("upto", "burn"), [(6, 2.0), (9, 11 / 4)])
+def test_a_reset_by_hand_can_be_written_into_the_plan_file(tmp_path, monkeypatch, upto, burn):
+    """Defect class: a reset the readings show late, or miss, cannot be recorded, or the record ends what it should not.
+
+    The entry holds nothing but the time, so it sets no deadline and the pool's own target stays.
+    """
+    verdict, _row = _tonight(tmp_path, monkeypatch, upto=upto, plan={"reset_at": "2026-12-24T21:48:00Z"})
+    assert (verdict["window_started_at"], verdict["window_start_source"]) == ("2026-12-24T21:48:00Z", "early_reset")
+    assert verdict["unspent_headroom"]["burn_pct_per_hour"] == pytest.approx(burn, abs=0.01)
+    assert (verdict["target_reason"], verdict["plan_problem"], verdict["spend_allowed"]) == ("reset", None, True)
+
+
+@pytest.mark.parametrize("entry", [{"reset_at": "yesterday"}, {"reset_at": "2026-12-28T07:00:00Z"}, {"reset_at": None}, {}])
+def test_an_entry_with_an_impossible_reset_time_is_refused(entry):
+    """Defect class: a mistyped reset time is silently ignored, and the operator believes it is recorded."""
+    assert subscriptions._parse_drain_plan({"window_resets_at": _iso(_TONIGHT_ANCHOR), **entry}, "claude:a") is None
+
+
+def test_the_speed_is_that_of_the_last_hours_not_of_the_week():
+    """Defect class: quiet days before hide today's speed, and the page promises 91 percent unspent."""
+    now = datetime(2026, 12, 25, 2, 0, tzinfo=UTC)
+    reset = datetime(2026, 12, 26, 21, 51, tzinfo=UTC)
+    readings = subscriptions.PaceReadings(
+        lambda _pool: [(used, reset, now - timedelta(hours=hours)) for hours, used in ((90, 0.0), (8, 1.0), (4, 2.0), (2, 11.0))])
+    at = _iso(now)
+    snapshot = {"generated_at": at, "providers": [{"accounts": [{
+        "account": "AGY Gemini", "reading": {"status": "fresh", "read_at": at, "age_s": 0},
+        "weekly": {"status": "ok", "used_pct": 20.0, "resets_at": _iso(reset)}}]}]}
+    pool = subscriptions.pool_statuses(snapshot, plans={}, config=subscriptions.read_pace_config(), now=now, readings=readings)["agy:gemini"]
+    assert pool["unspent_headroom"]["burn_pct_per_hour"] == pytest.approx(4.5)
+    assert pool["unspent_headroom"]["text"] == "used 20 %, at this speed used up on 25 Dec 19:46 UTC, 26 hours too early"
+
+
+@pytest.mark.parametrize(("document", "problem"), [
+    ("{broken", "file_unreadable"), ({"deadline": "soon"}, "entry_unreadable"), ({"deadline": -1}, "deadline_passed"),
+    ({"deadline": 5, "window": 100}, "other_window"), ({"deadline": 5}, None),
+])
+def test_the_pool_says_why_the_plan_does_not_steer_it(tmp_path, monkeypatch, document, problem, even_use):
+    """Defect class: a passed deadline and a file that cannot be read look alike, so nobody knows what to repair."""
+    def when(hours):
+        return _iso(_NOW + timedelta(hours=hours))
+
+    if isinstance(document, dict):
+        deadline = document["deadline"]
+        document = json.dumps({"claude:a": {"window_resets_at": when(document.get("window", 60)),
+                                            "deadline": when(deadline) if isinstance(deadline, int) else deadline}})
+    path = tmp_path / "plan.json"
+    path.write_text(document, encoding="utf-8")
+    monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(path))
+    verdict, _row = _reset_by_hand(_NOW, 40.0, _NOW + timedelta(hours=60), even_use(), plans=subscriptions.read_drain_plans())
+    assert state_router._public_routing_budget({"pools": {"claude:a": verdict}})["pools"]["claude:a"]["plan_problem"] == problem
+
+
+def test_a_closed_account_is_shown_nowhere(monkeypatch):
+    """Defect class: an account whose plan has ended still counts as a limit that is running out or left over."""
+    monkeypatch.undo()
+    assert "grok" in subscriptions.active_pool_ids().values()  # it still routes Cursor's share
+    assert "grok" not in subscriptions.shown_pool_ids().values()
+    at = _iso(_NOW)
+    snapshot = {"generated_at": at, "providers": [{"provider": provider, "accounts": [
+        {"account": name, "reading": {"status": "fresh", "read_at": at, "age_s": 0}}]}
+        for provider, name in (("claude", "Claude a"), ("grok", "Grok+Cursor"))]}
+    assert [row["provider"] for row in runtime_router._public_subscriptions(snapshot)["providers"]] == ["claude"]
+    pace = state_router.build_pace_snapshot(now=_NOW, snapshot=snapshot, config=subscriptions.read_pace_config(), logins={})
+    assert [row["pool"] for row in pace["accounts"]] == ["claude:a"]

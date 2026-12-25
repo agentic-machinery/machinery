@@ -1639,6 +1639,10 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
     if isinstance(payload.get("ranked_by_headroom"), list):
         payload["ranked_by_headroom"] = []
     if isinstance(payload.get("pools"), dict):
+        # Lazy: readers that never serve a budget stay light.
+        from lu_machinery.api import subscriptions  # noqa: PLC0415
+
+        no_forecast = subscriptions._headroom("unknown", "stale")
         payload["pools"] = {
             pool: {
                 **panel_values.mapping(row),
@@ -1650,12 +1654,7 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
                 "required_burn_pct_per_hour": None,
                 "credit_balance": None,
                 "extra_workers": None,
-                "unspent_headroom": {
-                    "status": "unknown",
-                    "reason": "stale",
-                    "projected_left_pct": None,
-                    "resets_in_s": None,
-                },
+                "unspent_headroom": no_forecast,
                 "projected_left_at_target_pct": None,
                 "burn_pct_per_hour": None,
             }
@@ -1746,6 +1745,7 @@ def _apply_dynamic_aging(
                     projected_unused_pct=None,
                     runs_out_at=None,
                     runs_out_before_reset_s=None,
+                    forecast="no forecast: the reading is too old",
                     resets_at=None,
                     resets_in_s=None,
                     target_at=None,

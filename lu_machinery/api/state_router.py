@@ -1087,7 +1087,6 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
 def _pool_view(
     pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int | None] | None,
     *, now: datetime | None = None, codex_accounts: Mapping[str, Any] | None = None,
-    headroom_elapsed_s: float = 0,
 ) -> dict[str, Any]:
     """Every subscription pool's verdict, actual use against target pace, resets and in-flight count.
 
@@ -1102,9 +1101,6 @@ def _pool_view(
     behind, None when the deficit, the burn or the in-flight count is unknown or zero).
     """
     snapshot = panel_values.mapping(pool_pace.get("subscriptions"))
-    headroom_thresholds = subscriptions._headroom_thresholds(
-        panel_values.mapping(snapshot.get("_pace_config")).get("unspent_headroom"),
-    )
     current_time = now or datetime.now(UTC)
     rows = {
         row.get("account"): row
@@ -1128,10 +1124,8 @@ def _pool_view(
                 at=reading.get("read_at"), scheduled=weekly.get("resets_at"), now=current_time,
             )
         pools[pool] = {
+            "unspent_headroom": subscriptions._headroom("unknown", "no_reading"),
             **(panel_values.mapping(verdicts.get(pool)) or {"status": "unknown", "pace_reason": "no_account_row"}),
-            "unspent_headroom": subscriptions.unspent_headroom(
-                row, headroom_thresholds, now=current_time, elapsed_s=headroom_elapsed_s,
-            ),
             "used_pct": weekly.get("used_pct") if fresh and weekly.get("status") == "ok" else None,
             "session": {
                 "used_pct": session.get("used_pct") if fresh and session.get("status") == "ok" else None,
@@ -3085,7 +3079,7 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> float | None:
     flight = {pool: panel_values.mapping(row).get("in_flight") for pool, row in pools.items()}
     served["pools"] = _pool_view(
         {"pools": verdicts, "subscriptions": aged}, flight, now=now or datetime.now(UTC),
-        codex_accounts=panel_values.mapping(served.get("codex_accounts")), headroom_elapsed_s=age_s,
+        codex_accounts=panel_values.mapping(served.get("codex_accounts")),
     )
     for section in ("agents", "codex_accounts"):
         records = served.get(section)
@@ -3472,6 +3466,7 @@ _ROUTING_ENUMS = {
     "pool": set(subscriptions.POOL_IDS.values()),
     "pace_reason": subscriptions.POOL_PACE_REASONS,
     "target_reason": set(subscriptions.POOL_TARGET_REASONS),
+    "plan_problem": set(subscriptions.PLAN_PROBLEMS),
     "target_verdict": set(subscriptions.POOL_TARGET_VERDICTS),
     "target_model": set(subscriptions.RESET_MODELS),
     "window_start_source": set(subscriptions.WINDOW_START_SOURCES),
@@ -3532,11 +3527,7 @@ def _public_routing_budget(
             out[key] = panel_values.number(row[key])
     if "unspent_headroom" in row:
         headroom = panel_values.mapping(row["unspent_headroom"])
-        out["unspent_headroom"] = {
-            **panel_values.scalars(headroom, numbers=("projected_left_pct", "resets_in_s")),
-            "status": panel_values.choice(headroom.get("status"), subscriptions.HEADROOM_STATUSES, "unknown"),
-            "reason": panel_values.choice(headroom.get("reason"), subscriptions.HEADROOM_REASONS),
-        }
+        out["unspent_headroom"] = subscriptions.public_forecast(headroom)
     if "reset_credits" in row:
         reset_credits = panel_values.mapping(row["reset_credits"])
         out["reset_credits"] = {
@@ -4251,14 +4242,13 @@ def compute_account_pace(
     *,
     login_row: Mapping[str, Any] | None,
     logins_state: str,
-    thresholds: Mapping[str, float] | None,
     now: datetime,
     in_flight: int | None = None,
     recent_burn_pp_per_h: float | None = None,
     recent_avg_workers: float | None = None,
     has_credit_pool: bool = False,
 ) -> dict[str, Any]:
-    """Project one active subscription account's weekly pace using routing-budget arithmetic.
+    """One active subscription account's weekly pace, with the pool's own forecast (``unspent_headroom``).
 
     ``deadline_at`` is the end every rate and projection counts to: the weekly reset, or the drain
     plan's earlier deadline (a limit reset that expires first) when the routing budget paces to it.
@@ -4304,6 +4294,7 @@ def compute_account_pace(
     weekly = panel_values.mapping(row.get("weekly"))
     pace = panel_values.mapping(row.get("pace"))
     verdict = panel_values.mapping(pool_state)
+    forecast = subscriptions.public_forecast(verdict.get("unspent_headroom"))
     spend_down = verdict.get("spend_down") is True
     credits_left = _pace_credits_left(
         panel_values.mapping(row.get("credits")),
@@ -4369,9 +4360,7 @@ def compute_account_pace(
             deadline_dt = target_dt if plan_deadline else reset_dt
             deadline_at = subscriptions._iso(deadline_dt) if deadline_dt is not None else None
             deadline_in_s = int((deadline_dt - now).total_seconds()) if deadline_dt is not None else None
-            # Just after an early reset the burn is measured but forecasts nothing: the row says "too early".
-            burn_pp_per_h = (None if verdict.get("pace_reason") == "too_early_in_window"
-                             else panel_values.number(verdict.get("burn_pct_per_hour")))
+            burn_pp_per_h = panel_values.number(forecast.get("burn_pct_per_hour"))
             verdict_required = panel_values.number(verdict.get("required_burn_pct_per_hour"))
             if target_earlier and verdict_required is not None and deadline_dt is not None and deadline_dt > now:
                 affordable_pp_per_h = max(0.0, 100.0 - used_exact) * 3600.0 / (deadline_dt - now).total_seconds()
@@ -4426,59 +4415,21 @@ def compute_account_pace(
                     runs_dry=True,
                     fresh=True,
                 )
-            elif burn_pp_per_h is None or burn_pp_per_h < 0 or read_dt is None or deadline_dt <= read_dt:
+            elif burn_pp_per_h is None or forecast.get("status") == "unknown":
                 status = "unknown"
-                status_reason = str(verdict.get("pace_reason") or pace.get("reason") or "burn_unknown")
+                status_reason = str(forecast.get("reason") or "recent_use_unknown")
             else:
-                left = max(0.0, 100.0 - used_exact)
-                hours_to_deadline = (deadline_dt - read_dt).total_seconds() / 3600.0
-                raw_projected = used_exact + burn_pp_per_h * hours_to_deadline
-                projected_at_reset_pct = round(min(100.0, max(used_exact, raw_projected)), 1)
-                projected_unused_pct = round(max(0.0, 100.0 - projected_at_reset_pct), 1)
-
-                runout_dt: datetime | None = None
-                if burn_pp_per_h > 0 and raw_projected > 100.0:
-                    candidate = subscriptions._moment(verdict.get("runs_out_at") or pace.get("runs_out_at"))
-                    if candidate is not None and candidate < deadline_dt:
-                        runout_dt = candidate
-                    else:
-                        runout_dt = subscriptions._after(read_dt, left * 3600.0 / burn_pp_per_h)
-                before_reset_s = (
-                    round((deadline_dt - runout_dt).total_seconds())
-                    if runout_dt is not None and runout_dt < deadline_dt
-                    else None
-                )
-                is_runs_dry = verdict.get("pace_reason") in {"runs_out_before_reset", "runs_out_before_target"} or (
-                    before_reset_s is not None
-                    and before_reset_s > subscriptions._EARLY_RUNOUT_TOLERANCE_S
-                    and raw_projected > 100.0 + subscriptions.ON_PACE_BAND_PCT
-                )
-                if is_runs_dry:
-                    status = "runs_dry"
-                    status_reason = "runs_out_before_reset"
-                    runs_out_at = subscriptions._iso(runout_dt) if runout_dt is not None else None
-                    runs_out_before_reset_s = before_reset_s
+                projected_unused_pct = panel_values.number(forecast.get("projected_left_pct"))
+                projected_at_reset_pct = None if projected_unused_pct is None else round(100.0 - projected_unused_pct, 1)
+                if forecast["status"] == "runs_out":
+                    status, status_reason = "runs_dry", "runs_out_before_reset"
+                    runs_out_at = panel_values.timestamp(forecast.get("runs_out_at"))
+                    short_s = panel_values.number(forecast.get("short_s"))
+                    runs_out_before_reset_s = None if short_s is None else round(short_s)
+                elif forecast["status"] == "green":
+                    status = status_reason = "on_pace"
                 else:
-                    material_pct = (
-                        float(thresholds["material_leftover_pct"])
-                        if thresholds and "material_leftover_pct" in thresholds
-                        else _DEFAULT_MATERIAL_LEFTOVER_PCT
-                    )
-                    final_h = thresholds.get("final_day_hours") if thresholds else None
-                    final_pct = thresholds.get("final_day_leftover_pct") if thresholds else None
-                    is_leaves_unused = projected_unused_pct >= material_pct or (
-                        final_h is not None
-                        and final_pct is not None
-                        and deadline_in_s is not None
-                        and deadline_in_s <= final_h * 3600
-                        and projected_unused_pct >= final_pct
-                    )
-                    if is_leaves_unused:
-                        status = "leaves_unused"
-                        status_reason = "unspent_headroom"
-                    else:
-                        status = "on_pace"
-                        status_reason = "on_pace"
+                    status, status_reason = "leaves_unused", "unspent_headroom"
                 headroom_pp_per_h, headroom_workers = _compute_pace_headroom(
                     affordable_pp_per_h=affordable_pp_per_h,
                     burn_pp_per_h=burn_pp_per_h,
@@ -4514,6 +4465,7 @@ def compute_account_pace(
         "projected_unused_pct": projected_unused_pct,
         "runs_out_at": runs_out_at,
         "runs_out_before_reset_s": runs_out_before_reset_s,
+        "forecast": forecast["text"],
         "resets_at": resets_at,
         "resets_in_s": resets_in_s,
         "target_at": target_at,
@@ -4550,9 +4502,6 @@ def build_pace_snapshot(
         if pool_states is None
         else pool_states
     )
-    thresholds = subscriptions._headroom_thresholds(
-        panel_values.mapping(pace_cfg).get("unspent_headroom"),
-    )
     public_logins = _cached_public_logins() if logins is None else panel_values.mapping(logins)
     logins_state = str(public_logins.get("state") or "unknown")
     login_by_account = {
@@ -4572,7 +4521,7 @@ def build_pace_snapshot(
     )
     burn_pools = panel_values.mapping(panel_values.mapping(burn_snapshot).get("pools"))
 
-    active_pools = subscriptions.active_pool_ids()
+    active_pools = subscriptions.shown_pool_ids()
     plan_credit_accounts = {
         str(model["account"])
         for model in panel_values.mapping(panel_values.mapping(pace_cfg).get("credit_pools")).values()
@@ -4608,7 +4557,6 @@ def build_pace_snapshot(
                     states.get(pool_id),
                     login_row=login_by_account.get(login_key),
                     logins_state=logins_state,
-                    thresholds=thresholds,
                     now=current_time,
                     in_flight=None if pool_flight is None else pool_flight.get(pool_id, 0),
                     recent_burn_pp_per_h=recent_burn,

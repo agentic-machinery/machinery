@@ -2326,8 +2326,10 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
         {'provider': 'claude', 'accounts': [_home_account('Claude a', banked_resets={
             'status': 'ok', 'source': 'plan_facts', 'count': 9, 'items': [],
         })]},
-    ), 'catalog_models': ['arbitrary-cache-label']}
+    ), 'catalog_models': ['arbitrary-cache-label'], 'generated_at': '2030-01-01T12:00:00Z'}
     monkeypatch.setattr(runtime_router.subscriptions, 'subscriptions_snapshot', lambda: snapshot)
+    monkeypatch.setattr(runtime_router.subscriptions, 'READINGS', runtime_router.subscriptions.PaceReadings(
+        lambda _pool: [(10.0, datetime(2030, 1, 3, tzinfo=UTC), datetime(2030, 1, 1, 7, 59, 30, tzinfo=UTC))]))
     catalog = runtime_router.load_model_catalog()
     monkeypatch.setattr(runtime_router, 'load_model_catalog', Mock(side_effect=[ModelCatalogError('unreadable'), catalog]))
     assert json.loads(runtime_router.runtime_subscriptions().body)['catalog_models'] is None
@@ -2338,7 +2340,7 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
     assert 'Current catalog models.' not in rendered
     row = _home_row(rendered, 'Codex a')
     assert '70%' in row and 'deficit' not in row.lower()
-    assert 'class="warn">runs out 2030-01-02 00:00Z (in 12h 0m)' in row
+    assert 'class="warn">used 30 %, at this speed used up on 2 Jan 01:59 UTC, 22 hours too early' in row
     assert '<strong>in 1d 12h</strong>' in row and '2030-01-03 00:00Z' in row
     assert 'fresh, &lt; 1 min old' in row
     pools = {
@@ -2688,6 +2690,7 @@ def _assert_grok_subscription_row_recovers(monkeypatch, module, healthy):
 
     monitor_reader = subscriptions._monitor_reading
     pools = {}
+    monkeypatch.setattr(subscriptions, "CLOSED_POOLS", frozenset())  # as while the plan ran
     monkeypatch.setattr(subscriptions, "_read_cache", lambda: (pools, {"status": "ok"}))
     monkeypatch.setattr(subscriptions, "_monitor_reading", lambda key: monitor_reader(key) if key == "grok" else None)
     monkeypatch.setattr(subscriptions.account_logins, "plan_facts", lambda _today: {"reason": "not_configured"})

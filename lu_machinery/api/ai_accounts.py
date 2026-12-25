@@ -96,9 +96,15 @@ def _window(window: dict[str, Any], read_at: object, label: str, now: datetime) 
     }
 
 
+def _pool_forecast(pool_state: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The pool verdict's own forecast: this page computes none."""
+    state = panel_values.mapping(pool_state)
+    return subscriptions.public_forecast(state.get("unspent_headroom") or {"reason": "no_reading"})
+
+
 def _subscription_rows(
     account_rows: dict[str, dict[str, Any]], active_pools: dict[str, str], now: datetime,
-    thresholds: dict[str, float] | None, elapsed_s: float,
+    pool_states: Mapping[str, Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     result = []
     for name, pool in active_pools.items():
@@ -116,7 +122,7 @@ def _subscription_rows(
             if label:
                 windows.append(_window(window, read_at, label, now))
         result.append({"id": pool, "account": name, "windows": windows,
-                       "unspent_headroom": subscriptions.unspent_headroom(row, thresholds, now=now, elapsed_s=elapsed_s)})
+                       "unspent_headroom": _pool_forecast(pool_states.get(pool))})
     return result
 
 
@@ -417,7 +423,8 @@ def _pool_routing(pool_state: Mapping[str, Any] | None) -> dict[str, Any]:
     if status == "near_cap":
         return {"state": "held", "reason": str(reason) if isinstance(reason, str) else "near_cap", "source": "pool_status"}
     if status == "cool":
-        plan_note = pool_state.get("target_reason") if pool_state.get("spend_allowed") is not True else None
+        plan_note = ((pool_state.get("plan_problem") or pool_state.get("target_reason"))
+                     if pool_state.get("spend_allowed") is not True else None)
         return {"state": "admitting", "reason": str(plan_note) if isinstance(plan_note, str) else None, "source": "pool_status"}
     return {"state": "unknown", "reason": str(reason) if isinstance(reason, str) else "no_routing_reading", "source": "pool_status"}
 
@@ -448,9 +455,9 @@ def _limit_base(
     return {
         "id": item_id, "pool_id": pool, "account": account, "window": window, "kind_label": kind_label,
         "category": "unknown", "reason": None, "exhausted": False,
-        "runs_out_at": None, "runs_out_in_s": None, "shortfall_s": None, "shortfall_amount": None,
+        "runs_out_at": None, "runs_out_in_s": None, "shortfall_s": None,
         "comes_back_at": None, "comes_back_kind": comes_back_kind, "resets_in_s": None,
-        "left_pct": None, "projected_left_pct": None, "projected_left": None, "balance": None,
+        "forecast": None, "left_pct": None, "projected_left_pct": None, "projected_left": None, "balance": None,
         "unit": unit, "severity": None,
         "reading_at": panel_values.isoformat_z(reading_at) if reading_at is not None else None,
         "reading_age_s": round(age_s, 1) if age_s is not None else None,
@@ -458,19 +465,19 @@ def _limit_base(
     }
 
 
-def _set_runs_out(item: dict[str, Any], dt: datetime, resets_at: datetime | None, now: datetime, *, exhausted: bool = False, shortfall_amount: float | None = None) -> dict[str, Any]:
+def _set_runs_out(item: dict[str, Any], dt: datetime, resets_at: datetime | None, now: datetime, *, exhausted: bool = False) -> dict[str, Any]:
     item.update(
         category="runs_out", exhausted=exhausted, runs_out_at=panel_values.isoformat_z(dt),
         runs_out_in_s=0 if exhausted else round((dt - now).total_seconds()),
         shortfall_s=max(0, round((resets_at - (now if exhausted else dt)).total_seconds())) if resets_at else None,
-        shortfall_amount=shortfall_amount, projected_left=0.0 if item["window"] == "credit" else None, projected_left_pct=0,
+        projected_left=0.0 if item["window"] == "credit" else None, projected_left_pct=0,
     )
     return item
 
 
 def _weekly_limit(
     name: str, pool: str, row: Mapping[str, Any], pool_state: Mapping[str, Any] | None,
-    thresholds: Mapping[str, float] | None, now: datetime,
+    now: datetime,
 ) -> dict[str, Any]:
     reading, weekly = panel_values.mapping(row.get("reading")), panel_values.mapping(row.get("weekly"))
     read_dt = subscriptions._moment(reading.get("read_at"))
@@ -478,7 +485,8 @@ def _weekly_limit(
     item = _limit_base(f"{pool}:weekly", pool, name, "weekly", "Weekly", unit="pct", comes_back_kind="reset",
                        reading_at=read_dt, age_s=age_s, source="provider" if read_dt else "unknown",
                        routing=_pool_routing(pool_state))
-    uh = subscriptions.unspent_headroom(row, thresholds, now=now, elapsed_s=0)
+    uh = _pool_forecast(pool_state)
+    item["forecast"] = uh["text"]
     resets_at = subscriptions._moment(weekly.get("resets_at"))
     fresh_ok = reading.get("status") == "fresh" and weekly.get("status") == "ok"
     used = subscriptions._window_used_pct(weekly) if fresh_ok else None
@@ -486,15 +494,10 @@ def _weekly_limit(
         item["left_pct"] = round(max(0.0, 100.0 - used), 1)
     if fresh_ok and resets_at is not None:
         item["comes_back_at"], item["resets_in_s"] = panel_values.isoformat_z(resets_at), round((resets_at - now).total_seconds())
-    pace = panel_values.mapping(row.get("pace"))
-    if (
-        used is not None and used >= subscriptions._EXHAUSTED_USED_PCT
-        and pace.get("lasts_to_reset") is not True and read_dt is not None
-        and weekly.get("reset_passed") is not True and (resets_at is None or resets_at > now)
-    ):
+    if uh["reason"] == "weekly_used_up" and read_dt is not None:
         return _set_runs_out(item, read_dt, resets_at, now, exhausted=True)
     if uh["status"] == "runs_out":
-        runs_out_dt = subscriptions._moment(pace.get("runs_out_at") or (pool_state or {}).get("runs_out_at"))
+        runs_out_dt = subscriptions._moment(uh["runs_out_at"])
         if runs_out_dt is not None and resets_at is not None and runs_out_dt < resets_at:
             return _set_runs_out(item, runs_out_dt, resets_at, now)
         item["reason"] = "runout_time_unknown"
@@ -550,6 +553,7 @@ def _session_limit(
     if pace.get("will_last_to_reset") is False:
         runs_out_dt = subscriptions._after(read_dt, panel_values.number(pace.get("eta_seconds")))
         if runs_out_dt is not None and runs_out_dt < resets_at:
+            item["forecast"] = subscriptions.speed_text(runs_out_dt, (resets_at - runs_out_dt).total_seconds(), "")
             return _set_runs_out(item, runs_out_dt, resets_at, now)
         item["reason"] = "runout_time_unknown"
         return item
@@ -617,9 +621,12 @@ def _credit_limit(
     burn_amt = burn_pct * balance / 100.0
     delta = balance - burn_amt * hours_rem
     if delta < -1e-9 and burn_amt > 0:
-        return _set_runs_out(item, observed_at + timedelta(hours=balance / burn_amt), expiry_at, now, shortfall_amount=round(-delta, 2))
+        runs_out_at = observed_at + timedelta(hours=balance / burn_amt)
+        item["forecast"] = subscriptions.speed_text(runs_out_at, (expiry_at - runs_out_at).total_seconds(), "")
+        return _set_runs_out(item, runs_out_at, expiry_at, now)
     left = round(max(0.0, delta), 2)
     left_pct = math.floor(max(0.0, min(100.0, left * 100.0 / balance)) + 0.5)
+    item["forecast"] = subscriptions.speed_text(None, None, f"{left:,.0f} {unit}", "at the renewal" if model else "at the expiry")
     if left == 0.0 or (thresholds is not None and left_pct < thresholds["material_leftover_pct"]):
         item.update(category="fine", projected_left=left, projected_left_pct=left_pct)
         return item
@@ -641,7 +648,7 @@ def build_limits(
         if panel_values.mapping(row.get("plan")).get("ended") is True:
             continue
         pstate = pool_states.get(pool)
-        weekly = _weekly_limit(name, pool, row, pstate, thresholds, now)
+        weekly = _weekly_limit(name, pool, row, pstate, now)
         buckets[weekly["category"]].append(weekly)
         session = _session_limit(name, pool, row, pstate, now)
         if session is not None:
@@ -698,8 +705,7 @@ def _read_local(ctx: MonitorContext) -> dict[str, Any]:
     return {
         "observed_at": panel_values.isoformat_z(now),
         "accounts": {row["account"]: row for provider in snapshot["providers"] for row in provider["accounts"]},
-        "active_pools": subscriptions.active_pool_ids(),
-        "unspent_headroom_thresholds": (config or {}).get("unspent_headroom"),
+        "active_pools": subscriptions.shown_pool_ids(),
         "credit_models": config["credit_pools"] if config is not None else {},
         "credits": subscriptions.credit_pool_statuses(
             snapshot, config, now=now, readings=subscriptions.READINGS, tasks=tasks,
@@ -757,7 +763,7 @@ async def ai_accounts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     # so AI Accounts never serves a dormant-cache subscription snapshot that disagrees with Subscriptions.
     fresh_snapshot = subscriptions.subscriptions_snapshot(now=now)
     fresh_config = subscriptions.pace_config_or_none()
-    fresh_active_pools = subscriptions.active_pool_ids()
+    fresh_active_pools = subscriptions.shown_pool_ids()
     fresh_api = get_api_accounts_snapshot()
     rows = {
         row["account"]: row
@@ -808,7 +814,7 @@ async def ai_accounts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
         "generated_at": panel_values.isoformat_z(now),
         "pool_configuration_readable": fresh_config is not None,
         "subscriptions": _subscription_rows(
-            rows, fresh_active_pools, now, thresholds, 0.0,
+            rows, fresh_active_pools, now, pool_states,
         ),
         "credit_pools": credit_rows,
         "limits": limits,

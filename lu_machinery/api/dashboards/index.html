@@ -244,20 +244,18 @@ function formatLimitLine(item, now) {
     const past = !item.exhausted && item.runs_out_at && toDate(item.runs_out_at) <= now;
     const when = item.exhausted ? '<strong class="bad">used up now</strong>'
       : past ? `<strong class="bad">projected out ${escapeHtml(utc(item.runs_out_at))}</strong>`
-      : `<strong class="warn">runs out ${escapeHtml(item.runs_out_at ? relative(item.runs_out_at) : "before reset")}</strong>`;
+      : `<strong class="warn">${escapeHtml(item.forecast || "runs out before reset")}</strong>`;
     const back = item.comes_back_at ? ` · resets ${escapeHtml(relative(item.comes_back_at))}` : "";
     const rt = item.routing?.state === "held" ? " · held" : item.routing?.state === "admitting" ? " · still admitting" : "";
     return `${acct} (${kind}): ${when}${back}<span class="brief-who">${escapeHtml(rt)}</span>`;
   }
   if (item.category === "unspent") {
     const cls = item.severity === "red" ? "bad" : "warn";
-    const amt = item.window === "credit" && typeof item.projected_left === "number"
-      ? `${BRIEF_NUM.format(item.projected_left)} ${item.unit || ""} unspent`
-      : typeof item.projected_left_pct === "number" ? `${item.projected_left_pct}% unspent` : "unspent projected";
+    const amt = item.forecast || "unspent projected";
     const back = item.comes_back_at ? ` · resets ${escapeHtml(relative(item.comes_back_at))}` : "";
     return `${acct} (${kind}): <strong class="${cls}">${escapeHtml(amt)}</strong>${back}`;
   }
-  return `${acct} (${kind}): <span class="brief-who">unknown (${escapeHtml(plainReason(item.reason) || "unmeasured")})</span>`;
+  return `${acct} (${kind}): <span class="brief-who">${escapeHtml(item.forecast || `unknown (${plainReason(item.reason) || "unmeasured"})`)}</span>`;
 }
 
 function renderBriefLimits(section, reading = null, now = Date.now()) {
@@ -311,49 +309,16 @@ function formatPaceLeadTime(seconds) {
   return `${Math.max(1, Math.round(seconds / 60))} min`;
 }
 
+// The server's one forecast sentence; only a used-up account and a passed run-out time say something else.
 function formatPaceProjection(acct, now = Date.now()) {
   if (!acct || typeof acct !== "object") return "unknown";
-  const status = acct.status;
-  const deadline = toDate(acct.deadline_at);
-  const early = deadline && deadline < toDate(acct.resets_at) ? formatPaceWeekdayUtc(acct.deadline_at) : "";
-  const end = early ? `the ${early} deadline` : "reset";
-  const by = early ? ` by ${early}` : "";
-  if (status === "runs_dry") {
-    if (acct.exhausted) {
-      const waitTxt = formatPaceLeadTime(acct.resets_in_s);
-      return waitTxt ? `used up now, ${waitTxt} until reset` : "used up now";
-    }
-    if (acct.runs_out_at) {
-      const runDt = toDate(acct.runs_out_at);
-      const when = formatPaceWeekdayUtc(acct.runs_out_at);
-      if (runDt && runDt.getTime() <= now) {
-        return `projected dry ${when}; awaiting reading`;
-      }
-      const before = formatPaceLeadTime(acct.runs_out_before_reset_s);
-      return before ? `runs dry ${when}, ${before} before ${end}` : `runs dry ${when}`;
-    }
-    return `runs dry before ${end}`;
+  if (acct.exhausted) {
+    const waitTxt = formatPaceLeadTime(acct.resets_in_s);
+    return waitTxt ? `used up now, ${waitTxt} until reset` : "used up now";
   }
-  if (status === "leaves_unused") {
-    if (typeof acct.projected_at_reset_pct === "number" && Number.isFinite(acct.projected_at_reset_pct)) {
-      const endPct = Math.round(acct.projected_at_reset_pct);
-      const unused = typeof acct.projected_unused_pct === "number" && Number.isFinite(acct.projected_unused_pct)
-        ? Math.round(acct.projected_unused_pct)
-        : Math.max(0, 100 - endPct);
-      return `ends near ${endPct}%, ${unused}% unused${by}`;
-    }
-    return "leaves budget unused";
-  }
-  if (status === "on_pace") {
-    if (typeof acct.projected_at_reset_pct === "number" && Number.isFinite(acct.projected_at_reset_pct)) {
-      const endPct = Math.round(acct.projected_at_reset_pct);
-      const unused = typeof acct.projected_unused_pct === "number" && Number.isFinite(acct.projected_unused_pct)
-        ? Math.round(acct.projected_unused_pct)
-        : Math.max(0, 100 - endPct);
-      return unused > 0 ? `on pace · ends near ${endPct}%, ${unused}% unused${by}` : `on pace · ends near ${endPct}%${by}`;
-    }
-    return "on pace";
-  }
+  const runDt = toDate(acct.runs_out_at);
+  if (runDt && runDt.getTime() <= now) return `projected dry ${formatPaceWeekdayUtc(acct.runs_out_at)}; awaiting reading`;
+  if (acct.forecast) return acct.forecast;
   const why = plainReason(acct.status_reason);
   return why ? `unknown (${why})` : "unknown";
 }
@@ -491,6 +456,7 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
         projected_unused_pct: null,
         runs_out_at: null,
         runs_out_before_reset_s: null,
+        forecast: null,
         target_at: null,
         deadline_at: null,
         credits_left: acct?.credits_left && acct.credits_left.status !== "none"

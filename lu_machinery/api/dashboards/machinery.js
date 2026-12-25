@@ -824,22 +824,13 @@
     return (moment.getTime() - now) / 1000;
   }
 
-  function formatHeadroomCell(info, pace, now = Date.now()) {
-    if (!["red", "amber", "green", "runs_out"].includes(info?.status)) return text("unknown", "muted");
-    if (info.status === "runs_out") {
-      const runsOut = toDate(pace?.runs_out_at);
-      const label = !runsOut ? "runs out before reset"
-        : runsOut.getTime() <= now ? `ran out ${utc(pace.runs_out_at)} (${relative(pace.runs_out_at)})`
-        : `runs out ${utc(pace.runs_out_at)} (${relative(pace.runs_out_at)})`;
-      return text(label, "warn");
-    }
-    if (info.status === "red") {
-      return td(`<span class="headroom-pill">RED</span>${escapeHtml(`${info.projected_left_pct}% unspent headroom · resets in ${span(info.resets_in_s)}`)}`, "bad");
-    }
-    if (info.status === "amber") {
-      return td(`<span class="headroom-pill">AMBER</span>${escapeHtml(`${info.projected_left_pct}% unspent headroom · resets in ${span(info.resets_in_s)}`)}`, "warn");
-    }
-    return td(`<span class="headroom-pill">GREEN</span>${escapeHtml(`on pace to spend (${info.projected_left_pct}% unspent headroom)`)}`, "ok");
+  // The server's one forecast for the pool: its own sentence, coloured by its status.
+  function formatHeadroomCell(info) {
+    const sentence = info?.text || "no forecast";
+    if (info?.status === "runs_out") return text(sentence, "warn");
+    const pill = {red: ["RED", "bad"], amber: ["AMBER", "warn"], green: ["GREEN", "ok"]}[info?.status];
+    if (!pill) return text(sentence, "muted");
+    return td(`<span class="headroom-pill">${pill[0]}</span>${escapeHtml(sentence)}`, pill[1]);
   }
 
   function taskAccountPool(task) {
@@ -916,7 +907,8 @@
       else if (headroom.status === "runs_out") runsOut += 1;
       else unknownCount += 1;
     }
-    const signedOut = (Array.isArray(logins?.accounts) ? logins.accounts : []).filter(row => row.logged_in === false).length;
+    const signedOut = (Array.isArray(logins?.accounts) ? logins.accounts : [])
+      .filter(row => row.logged_in === false && row.account !== "Grok").length;  // closed account
     return {total: accounts.length, redCount, amberCount, greenCount, runsOut, unknownCount, signedOut};
   }
 

@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from contextlib import nullcontext
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -548,6 +548,11 @@ def test_pool_running_out_before_reset_stays_spendable_and_shows_its_run_out(usa
         return record
 
     monkeypatch.setattr(subscriptions, "_monitor_reading", monitor_reading)
+    weekly = cache["pools"]["Codex b"]["usage"]["usage"]["secondary"]
+    an_hour_ago = weekly["usedPercent"] - (100 - weekly["usedPercent"]) / 2  # at this speed two more hours are left
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(lambda pool: [
+        (an_hour_ago, datetime.fromisoformat(weekly["resetsAt"]), datetime.fromisoformat("2030-01-01T10:59:00+00:00")),
+    ] if pool == "codex:b" else []))
     pool_pace = _pool_pace_at_fixture_time()
     assert pool_pace["source"] == "ok"
     codex_b = pool_pace["pools"]["codex:b"]
