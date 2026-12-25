@@ -79,6 +79,12 @@ assert.match(line, /Our files say that the page is public, but nobody has record
 assert.doesNotMatch(line, /The page is public|but not public/);
 assert.equal(matches(marked, {...none, state: 'open'}), false);
 assert.equal(isPublic({...marked, places: undefined}), false);
+// "stale" also means a look at the wrong time, so no newer version may be claimed.
+const stale = {...marked, places: site('stale', true, true)};
+for (const html of [renderRow(stale), renderPage({page: stale})]) {
+  assert.match(visible(html), /not confirmed for the version in our files/);
+  assert.doesNotMatch(visible(html), /newer version/i);
+}
 assert.match(visible(renderRow({...marked, places: site('public', true)})), /The page is public, but the plan does not name it/);
 """)
 
@@ -103,9 +109,22 @@ const version = status => visible(differenceText(step('write', 'done', {plan_ver
 assert.match(version('current'), /^None\./);
 for (const unknown of ['not_recorded', null]) assert.match(version(unknown), /not known whether the plan has changed/);
 const steps = [step('write', 'done'), step('sound', 'accepted_without_step')];
+const waits = {steps: [...steps, step('publish', 'next')], next_action: act({step_id: 'publish'})};
+assert.doesNotMatch(visible(renderRow(page('lesson-01', waits))), /every step/i);
 const row = renderRow(page('lesson-01', {steps, next_action: null}));
 assert.match(row, /aria-label="1 of 2 steps are done, 1 accepted without being done"/);
 assert.match(visible(row), /Every step is done or was accepted without being done\./);
+""")
+
+
+def test_a_reason_with_several_causes_does_not_name_one_of_them(tmp_path: Path) -> None:
+    """Defect class: a reason code that the collector uses for several causes is told as one certain cause."""
+    _run(tmp_path, r"""
+const says = reason => differenceText(step('live_check', 'outdated', {reason}));
+assert.doesNotMatch(says('outdated'), /changed after/);
+assert.match(says('outdated'), /does not fit today's page or the order of the steps/);
+assert.doesNotMatch(says('invalid_proof_path'), /record/);
+assert.match(says('invalid_time'), /There is a record, but it has a mistake/);
 """)
 
 

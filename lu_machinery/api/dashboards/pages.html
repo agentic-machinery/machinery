@@ -122,7 +122,7 @@ const STATUSES = {
 
 const REASONS = {
   too_early: "It was done before an earlier step was finished, so it does not count.",
-  outdated: "The page changed after this step was done.",
+  outdated: "It was done, but the record does not fit today's page or the order of the steps.",
   checked_with_older_check: "It was done with an older check. Today's check asks for more.",
   older_plan: "It was done under an older plan. The plan has changed, so it has to be done again.",
   waiting_in_before_check: "There is no record of this step. The page was public before the step became a rule.",
@@ -146,7 +146,8 @@ const COUNTED_REASONS = [
   [/^open_(?:faults|must_items|language_faults):(\d+)$/, n => `${count(n, "point is", "points are")} still open.`],
   [/^russianisms:(\d+)$/, n => `${count(n, "word looks", "words look")} Russian and ${n === "1" ? "is" : "are"} not settled.`],
   [/^needs_(\d+)_checkers_have_(\d+)$/, (need, have) => `${have} of ${need} independent checks are recorded.`],
-  [/^invalid_/, () => "The record exists, but it cannot be read."],
+  [/^invalid_proof_/, () => "The plan does not say correctly where the proof is."],
+  [/^invalid_/, () => "There is a record, but it has a mistake, so it does not count."],
   [/^field_/, () => "The record does not have the value that the plan asks for."],
   [/^unsupported_proof_kind/, () => "The Monitor does not know this kind of proof."],
 ];
@@ -243,7 +244,7 @@ function differenceText(step, steps = []) {
     return version === "older_plan_valid" ? "Done under an older plan. The plan has changed since, but this step still counts."
       : "It was done, and there is a proof. The record does not name the version of the plan, so it is not known whether the plan has changed since.";
   }
-  if (status === "next") return "Not done yet. Every step before it is done.";
+  if (status === "next") return "Not done yet. No step that it needs is open.";
   if (status === "not yet") {
     const open = list(step.needs).map(id => steps.find(other => other.id === id)).filter(other => other && !settled(other));
     return open.length ? `Not done yet. It waits for: ${open.map(other => lower(stepName(other))).join(", ")}.`
@@ -311,7 +312,7 @@ const STATES = [
 ];
 
 const MERGED = {
-  stale: "Newer version merged, not confirmed as public", not_public: "Merged, but not public", not_confirmed: "Merged, but nobody has recorded that it is public",
+  stale: "Public, but not confirmed for the version in our files", not_public: "Merged, but not public", not_confirmed: "Merged, but nobody has recorded that it is public",
 };
 
 // The tags name what the group heading does not already say.
@@ -397,7 +398,7 @@ const PLACE_WORDS = {
     draft_only: "Only a first version, not the page itself", absent: "No, nothing where the plan expects it",
   },
   public_site: {
-    public: "Yes", stale: "Yes, but our files hold a newer version",
+    public: "Yes", stale: "Yes, but not confirmed for the version in our files",
     not_confirmed: "Not known: nobody has recorded a look at the public page", not_public: "No",
   },
 };
@@ -608,7 +609,7 @@ function noticeHtml(data, reading, failure = null) {
   if (failure) out.push(`${failure} You see the last answer, from ${clockUtc(reading.receivedAt)}.`);
   const fresh = panelFreshness(reading);
   if (data.availability !== "ok") out.push(`Not known: ${sentenceReason(data.reason)}.`);
-  else if (data.stale === true || fresh.state === "stale") out.push(`These records are old${fresh.age === null ? "" : ` (${plainAge(fresh.age)})`}. Newer changes are missing here.`);
+  else if (data.stale === true || fresh.state === "stale") out.push(`These records are old${fresh.age === null ? "" : ` (${plainAge(fresh.age)})`}. Newer changes can be missing here.`);
   else if (fresh.state === "unknown") out.push("It is not known how old these records are.");
   if (data.availability === "ok" && data.git_available === false) out.push("The history of the files could not be read, so dates, links and authors can be missing.");
   const errors = list(data.workflow_errors).filter(object);
