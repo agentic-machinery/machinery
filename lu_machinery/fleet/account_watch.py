@@ -788,6 +788,7 @@ def tick(
             events = report.setdefault("reconciled", []) if recovered else report["dispatches"]
             events.append({"pool": pool, "task_id": task, "item_id": attempt["item_id"]})
 
+        cto = ["claude-cto"]
         holds = []
         busy_pools = set()
         refused = set()
@@ -828,7 +829,7 @@ def tick(
                               if row.get("item_id") == prior["item_id"] and row.get("issue_ref") == prior["issue_ref"]
                               and row.get("mode", "read-only") == "read-only"
                               and (created := _moment(row.get("created_at"))) and created <= attempted), None)
-            note(state, f"overdue:{task}", "dispatch_failed", pool, ["claude-cto", owner or "claude-cto"],
+            note(state, f"overdue:{task}", "dispatch_failed", pool, [*cto, owner] if owner else cto,
                  f"Account watch: start of {task} (item {prior['item_id']}, {prior['issue_ref']}) on {pool} "
                  "is unconfirmed. Check account-watch status and the dispatcher record for this task and run nonce. "
                  "Do not resubmit the job while its start is uncertain.", retry_unsent=True)
@@ -863,7 +864,6 @@ def tick(
                 note(state, f"ledger:{now:%Y-%m-%d}", "ledger_fault", "snapshot", ["claude-cto"],
                      "Account watch: pacing ledger unavailable. Check admission before launching more work.")
 
-        cto = ["claude-cto"]
         sub_cfg, last_forecasts = (config or {}).get("subscription_pools") or {}, {}
         eligible: dict[str, float] = {}
         today = f"{now:%Y-%m-%d}"
