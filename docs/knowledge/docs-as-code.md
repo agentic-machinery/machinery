@@ -46,7 +46,9 @@ Use `kind: standing` for a review date or `kind: technical` for an expiry.
 Existing decisions without a kind keep their date convention.
 
 Change each exactly mapped document with its code. Editing a date alone does
-not count. If behaviour stayed the same, use a single commit trailer such as
+not count. Put the substantive change on its own line. The checker ignores
+whole calendar lines, including a sentence containing a calendar year.
+If behaviour stayed the same, use a single commit trailer such as
 `Doc-Impact: none (renamed a local variable)`. The reviewer must confirm the
 reason. A directory match warns. On a rename or split, move the mapping to
 the new files in the same change and update the document. Deleting a path

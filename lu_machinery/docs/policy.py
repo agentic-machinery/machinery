@@ -265,7 +265,8 @@ def check_table(text: str, doc: str, flow: dict) -> None:
     for index, token in enumerate(tokens):
         if token.type not in ("inline", "fence", "code_block", "html_block"):
             continue
-        raw = re.sub(r"<[^<>\n]+>", " ", token.content).replace("*", "").replace("_", " ").replace("`", "")
+        body = re.sub(r"(?i)</(?:li|tr|p|div)>", "\n", token.content)
+        raw = re.sub(r"<[^<>\n]+>", " ", body).replace("*", "").replace("_", " ").replace("`", "")
         line = " ".join(raw.split()).lower()
         negative = re.search(r"\b(?:not part of (?:the )?work|optional|skipped|out of scope)\b", line)
         previous = tokens[index - 1]
@@ -275,7 +276,10 @@ def check_table(text: str, doc: str, flow: dict) -> None:
                 section = level if negative else 0
         if token.level <= 2:
             negative_list = bool(negative and line.endswith(":"))
-        for sentence in re.split(r"(?<=[.!?])\s+|\n(?=\s*\|)", raw.lower()):
+        raw = re.sub(r"(?i)[.!?]\s+this step ", " ", raw)
+        raw = re.sub(r"(?i)the following step is optional[.:]\s+", "skip ", raw)
+        boundary = r"(?<=[.!?])\s+|\n(?=\s*\|)" if token.type == "inline" else r"\n|(?<=[.!?])\s+"
+        for sentence in re.split(boundary, raw.lower()):
             phrase = " ".join(sentence.split())
             conflict = re.search(r"\b(?:(?:is|are) (?:optional|not required)|not part of (?:the )?work|can be skipped|"
                                  r"(?:^|may |can )skip)\b", phrase)
@@ -288,16 +292,17 @@ def check_table(text: str, doc: str, flow: dict) -> None:
 
 
 def content(text: str) -> str:
-    # Ignore calendar dates, date metadata and whitespace, including a newly added verification line.
-    month = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]{0,6}\.?"
-    number = r"\d{1,2}(?:st|nd|rd|th)?"
-    words = rf"(?:{number} (?:of )?{month}|{month} {number}),? \d{{4}}"
-    numeric = r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
-    stamp = r"(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[-+]\d{2}:?\d{2})?)?"
-    text = re.sub(rf"(?i)(?<!\d)(?:{words}|{numeric}){stamp}(?!\d)(?: \(?UTC\)?)?", "", text)
-    lines = (line.strip(" -:.*_`'\"") for line in text.splitlines())
-    metadata = r"(?:date|(?:last[_ -])?(?:verified|updated|modified|reviewed)|review_by)(?: on| at| \(UTC\))?"
-    return " ".join(" ".join(line for line in lines if not re.fullmatch(metadata, line, re.I)).split())
+    # A timestamp's container and label must not count as prose. Require independent
+    # evidence outside calendar lines, even in comments, tables and quoted YAML.
+    calendar = re.compile(r"(?<!\d)(?:19|20)\d\d(?:\d{4})?(?!\d)|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}")
+    metadata = re.compile(r"(?i)^(?:(?:last|next) )?(?:date|verified|updated|modified|reviewed|checked|review by)\b")
+    lines = []
+    for line in text.splitlines():
+        label = re.sub(r"[\W_]+", " ", line).strip()
+        if not label or calendar.search(line) or metadata.fullmatch(label) or (metadata.match(label) and any(c.isdigit() for c in label)):
+            continue
+        lines.append(" ".join(line.split()))
+    return "\n".join(lines)
 
 
 def part(path: str, roots: set[str]) -> str:
@@ -340,8 +345,11 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
 
     def updated(doc: str) -> bool:
         prior_text = document(base, doc) if doc in base.files else ""
-        current = content(document(head, doc))
-        return bool(current) and current != content(prior_text)
+        text = document(head, doc)
+        current, previous = set(content(text).splitlines()), set(content(prior_text).splitlines())
+        # A pure deletion of obsolete prose also counts. Adding a dateline to
+        # a prose line must not make its disappearance count as a deletion.
+        return bool(current - previous) or bool(current and previous - current and set(text.splitlines()) < set(prior_text.splitlines()))
 
     for kind, docs in after["tables"].items():
         require(kind in flows, f"Restore {WORKFLOWS}/{kind}.json for the step tables in {SETTINGS}.")
@@ -369,8 +377,13 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
     waived = bool(re.fullmatch(r"none \([^\r\n()]*\w[^\r\n()]*\)", reason))
     allowed = deferred(before, after, today, warnings)
     for path in before["deferrals"].keys() - after["deferrals"].keys():
-        docs = [doc for k, paths in mappings.items() if matches(path, k) for doc in paths]
-        owed = before["mappings"].get(path) or mappings.get(path) or docs
+        targets = [path]
+        if path not in head.files:
+            targets = [p for p in changed if p not in base.files and head.files.get(p) == base.files.get(path)]
+            if not targets and waived:
+                continue
+        docs = [doc for k, paths in mappings.items() if any(matches(p, k) for p in targets) for doc in paths]
+        owed = [d for d in before["mappings"].get(path, []) if d in head.files] or mappings.get(path) or docs
         require(owed and all(updated(doc) for doc in owed),
                 f"Update the document for {path} before clearing its deferral in {SETTINGS}.")
     if waived:
@@ -388,7 +401,8 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
             added = additions.setdefault(unit, set())
             added.update(doc for doc in direct or nearby if doc not in base.files)
             require(len(added) <= 1, f"Keep one new document for {unit} in {SETTINGS}.")
-            if unit in old and not direct and not waived and path not in allowed and not any(updated(doc) for doc in nearby):
+            moved = path not in head.files and any(head.files.get(p) == base.files[path] for p in mappings if p not in base.files)
+            if unit in old and not moved and not direct and not waived and path not in allowed and not any(updated(doc) for doc in nearby):
                 errors.append(f"Update the document for {unit} and map it in {SETTINGS}.")
         if not direct and nearby:
             warnings.append(f"Check {', '.join(nearby)} because only its directory matches {path}.")

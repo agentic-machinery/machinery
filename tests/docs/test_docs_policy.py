@@ -457,3 +457,32 @@ def test_nested_prose_contradiction_is_scoped_to_its_own_sentence():
         with pytest.raises(ValueError, match=r"manual\.md"):
             policy.check_table(table + "\n\n" + wrapper.format("Write the page is optional."), "manual.md", flow)
     policy.check_table(table + "\n\nThe screenshot is optional.\nWrite the page first.", "manual.md", flow)
+
+
+def test_date_lines_are_not_evidence_in_any_markdown_container():
+    for line in ("Date: `2026-12-21` (UTC).", "Last updated: December 2026", "| date | 2026-07-19 |",
+                 "> Last verified: 2026-12-25", "<!-- last verified: 2026-12-25 -->", "Last checked: 2026-12-25"):
+        assert policy.content("Run this.\n" + line) == policy.content("Run this.")
+
+
+def test_optional_instruction_cannot_waive_the_preceding_required_step():
+    flow = {"kind": "guide", "workflow_file": FLOW, "steps": [
+        {"id": "build", "title": "Build the page", "required_for_publish": True,
+         "needs": [], "proof": {"kind": "file", "path": "report.json"}}]}
+    table = policy.table(flow)
+    for text in ("Build the page. This step is optional.", "The following step is optional. Build the page."):
+        with pytest.raises(ValueError, match=r"manual\.md"):
+            policy.check_table(f"{table}\n\n{text}", "manual.md", flow)
+    policy.check_table(f"{table}\n\n```sh\nexport CI=1 # the export is optional\nmake build\n```", "manual.md", flow)
+
+
+def test_unmapped_file_move_can_settle_the_old_deferral(repo, capsys):
+    write(repo, "src/p/a.py", "pass")
+    configure(repo, code_roots=["src/"], deferrable=["src/p/a.py"],
+              deferrals={"src/p/a.py": {"due": "2000-01-01", "owner": "ops", "reason": "urgent"}})
+    baseline(repo)
+    (repo / "src/p/a.py").rename(repo / "src/p/b.py")
+    configure(repo, mappings={"app.py": ["manual.md"], "src/p/b.py": ["manual.md"]}, deferrals={}, deferrable=[])
+    write(repo, "manual.md", "Run src/p/b.py.")
+    commit(repo)
+    prepared_check(repo, capsys, 0)
