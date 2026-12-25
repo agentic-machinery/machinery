@@ -2,16 +2,15 @@
 
 import dataclasses
 import json
+from urllib.parse import urlsplit
+
 import pytest
+
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
 from lu_machinery.dispatcher import admission, cli, store, worker
 from lu_machinery.dispatcher.environment import child_env
 from lu_machinery.dispatcher.types import TaskSpec
 from tests.helpers.product_tree import configured_roots  # noqa: F401
-
-
-
-
 
 
 def test_label_selection_and_ambient_conflict(tmp_path, monkeypatch):
@@ -60,6 +59,24 @@ def test_label_selection_and_ambient_conflict(tmp_path, monkeypatch):
         admission.codex_account("codex", "API")
     with pytest.raises(CodexAccountRefused, match="codex_account_seat_unsupported"):
         admission.codex_account("claude", "api")
+
+
+def test_dispatched_codex_worker_cannot_spend_the_login_renewal(tmp_path, monkeypatch):
+    """Defect class: a worker renews the login where the result is lost, and the account is signed out (#2942).
+
+    The read-only boundary binds the login as one file, which Codex cannot replace, and any run can be killed between
+    the provider's answer and the save. The provider ends a renewal key at its first use.
+    """
+    for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://provider.invalid/oauth/token")
+    for mode in ("read-only", "workspace-write"):
+        spec = TaskSpec("renewal", "codex", "gpt-6-luna", "high", mode, tmp_path, tmp_path / "prompt", tmp_path / "result")
+        address = urlsplit(child_env(spec)["CODEX_REFRESH_TOKEN_URL_OVERRIDE"])
+        # Any http address, a closed local port too, would hand the renewal key to a configured HTTP proxy.
+        assert address.scheme not in ("", "http", "https") and address.hostname is None
+    claude = dataclasses.replace(spec, agent="claude", model="claude-opus-5-6")
+    assert "CODEX_REFRESH_TOKEN_URL_OVERRIDE" not in child_env(claude)
 
 
 def test_unknown_or_unbound_codex_account_never_falls_back(tmp_path, monkeypatch):

@@ -385,6 +385,12 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         env["SESSION_HANDOFF_AGENT"] = identity.slot
         env["SESSION_EPIC"] = identity.session_epic
     env = sanitize_dispatcher_env(env, agent=spec.agent, provider=spec.provider)
+    if spec.agent == "codex":
+        from lu_machinery.agent_runtime.codex_accounts import NO_RENEWAL_ENV
+
+        # A sandbox that cannot save a renewal, or a killed run, would sign the account out (#2942). Set after the
+        # filter above, which drops every name with TOKEN in it.
+        env.update(NO_RENEWAL_ENV)
     if spec.mode == "workspace-write":
         # Dispatch v2 launches providers with this env, outside the legacy runner's identity setup.
         env.update(git_identity_env(spec.agent, getattr(spec, "model", None)))

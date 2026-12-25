@@ -237,8 +237,12 @@ One bubblewrap invocation per launch, built in full by the launcher:
   `~/.local/share/cursor-agent`, `~/.local/share/uv/python`, `~/.local/share/uv/tools`, every `PATH`
   directory under HOME), the launcher's own interpreter, virtual environment and package, and the
   public checkouts below. The selected Claude `.credentials.json`, Codex `auth.json`, or AGY token
-  is a writable bind so a token refresh persists. The launcher binds the selected OpenCode
-  `auth.json` read-only when present, except for a Gemini API run, which gets no credential at all. The selected Claude login, wherever it lives, is a private
+  is a writable bind so a token refresh persists. Codex is the exception: it saves a refresh by a rename,
+  which the bind refuses, and its refresh token works once. So no dispatched Codex run and no review on a
+  login copy can refresh: `CODEX_REFRESH_TOKEN_URL_OVERRIDE` holds an address that Codex refuses before it
+  opens a connection (`codex_accounts.NO_RENEWAL_ENV`), and the run keeps the access token it has. The launcher
+  binds the selected OpenCode `auth.json` read-only when present, except for a Gemini API run, which gets no
+  credential at all. The selected Claude login, wherever it lives, is a private
   directory of the run's scratch bound at its
   resolved path. It holds copies of the state its launch guard binds (#10619), which the CLI may
   rewrite there: `settings.json`, the legacy `.config.json`, the policy caches, and `.claude.json`

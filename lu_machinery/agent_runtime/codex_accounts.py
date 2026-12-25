@@ -32,6 +32,10 @@ CODEX_ACCOUNT_ALIASES = {"a-sub": "sub", "a-api": "api", "b": "b-sub"}
 _LOGIN_PROBED_ACCOUNTS = ("b-sub", "b-api")
 _LOGIN_STATUS_TIMEOUT_S = 30
 _AUTH_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
+# The address Codex sends a renewal to. This one is no web address: Codex refuses it before it opens a connection, so
+# neither the provider nor an HTTP proxy ever gets the login's single-use renewal key. A run that holds this setting
+# keeps using the access token it has.
+NO_RENEWAL_ENV = {"CODEX_REFRESH_TOKEN_URL_OVERRIDE": "disabled:no-renewal"}
 
 
 class CodexAccountRefused(ValueError):
