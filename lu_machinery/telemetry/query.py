@@ -422,7 +422,7 @@ def _unknown_reason(event: Mapping[str, Any]) -> str | None:
     return None
 
 
-_ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "ticket", "pinned_head", "reviewed_sha",
+_ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "ticket", "page", "pinned_head", "reviewed_sha",
                  "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
                  "delivery_prs", "opened_prs", "pr_source", "review_author_span_id",

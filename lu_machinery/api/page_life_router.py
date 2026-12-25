@@ -1,0 +1,183 @@
+"""Monitor API routes for content page workflow life and missing steps (#2805).
+
+Serves ``GET /api/state/pages/v1`` and ``GET /api/state/page/v1/{kind}/{slug}``
+from a stored snapshot collected out of band (no git or GitHub reads on the HTTP
+request path). Both routes are guarded by the shared local Monitor access guard so
+prompts remain readable only inside the Monitor.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
+
+from lu_machinery.api import page_life, panel_values
+from lu_machinery.api.monitor_context import MonitorContext, get_ctx
+from lu_machinery.api.runtime_router import local_body_read_refusal_response
+from lu_machinery.api.state_helpers import (
+    cache_get_or_compute,
+    cache_get_stored,
+    cache_set,
+    ctx_scoped_ttl_key,
+    schedule_cache_refresh,
+)
+
+router = APIRouter(tags=["state"])
+
+REFRESH_SECONDS = page_life.REFRESH_SECONDS
+STALE_AFTER_SECONDS = page_life.DEFAULT_STALE_AFTER_S
+_RETRY_AFTER_HEADER = str(page_life._RETRY_AFTER_S)
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def snapshot_cache_key(ctx: MonitorContext) -> str:
+    return ctx_scoped_ttl_key(ctx, "page-life", "snapshot", ctx.roots)
+
+
+def stored_snapshot(
+    ctx: MonitorContext,
+    *,
+    schedule_refresh: bool = True,
+) -> tuple[dict[str, Any], float] | None:
+    """Return ``(snapshot, age_s)`` from the context TTL cache, scheduling refresh when stale."""
+    key = snapshot_cache_key(ctx)
+    entry = cache_get_stored(key)
+    if entry is None:
+        if schedule_refresh:
+            schedule_cache_refresh(key, REFRESH_SECONDS, lambda: page_life.collect_page_life_snapshot(ctx))
+        return None
+    payload, age_s = entry
+    if schedule_refresh and age_s >= REFRESH_SECONDS:
+        schedule_cache_refresh(key, REFRESH_SECONDS, lambda: page_life.collect_page_life_snapshot(ctx))
+    return (payload, age_s) if isinstance(payload, dict) else None
+
+
+def warm_page_life(ctx: MonitorContext, *, force: bool = False) -> dict[str, Any]:
+    """Collect and store the page-life snapshot for ``ctx`` (used by the collector and tests)."""
+    key = snapshot_cache_key(ctx)
+    if force:
+        fresh = page_life.collect_page_life_snapshot(ctx)
+        cache_set(key, fresh)
+        return fresh
+    result = cache_get_or_compute(key, REFRESH_SECONDS, lambda: page_life.collect_page_life_snapshot(ctx))
+    if not isinstance(result, dict):
+        raise TypeError("page_life snapshot must be a dict")
+    return result
+
+
+@router.get("/pages/v1")
+async def get_pages_v1(
+    request: Request,
+    kind: str | None = Query(None, description="Filter by workflow kind slug, e.g. bio, hist, a1."),
+    missing: str | None = Query(None, description="Filter to pages missing a step id, or 'any'."),
+    view: str | None = Query(None, description="Internal collector view ('snapshot')."),
+    ctx: MonitorContext = Depends(get_ctx),
+) -> JSONResponse:
+    """List content pages across workflow kinds, with missing steps first, from the stored snapshot."""
+    refusal = local_body_read_refusal_response(request)
+    if refusal is not None:
+        return refusal
+
+    if view == "snapshot":
+        if kind is not None or missing is not None:
+            return JSONResponse(status_code=400, content={"detail": "view=snapshot takes no filters"}, headers=_NO_STORE)
+        snapshot = await asyncio.to_thread(warm_page_life, ctx, force=True)
+        unavailable = snapshot.get("availability") != "ok"
+        headers = {
+            **_NO_STORE,
+            **panel_values.snapshot_headers(None if unavailable else 0.0, STALE_AFTER_SECONDS, unavailable=unavailable),
+        }
+        return JSONResponse(content=snapshot, headers=headers)
+
+    if view is not None:
+        return JSONResponse(status_code=400, content={"detail": f"unknown view: {view!r}"}, headers=_NO_STORE)
+
+    if kind is not None and page_life.valid_kind(kind) is None:
+        return JSONResponse(status_code=400, content={"detail": "invalid kind"}, headers=_NO_STORE)
+    if missing is not None and missing not in {"any", "true", "1"} and page_life.valid_step_id(missing) is None:
+        return JSONResponse(status_code=400, content={"detail": "invalid missing step filter"}, headers=_NO_STORE)
+
+    stored = stored_snapshot(ctx, schedule_refresh=True)
+    if stored is None:
+        headers = {**_NO_STORE, **panel_values.snapshot_headers(None, STALE_AFTER_SECONDS, unavailable=True)}
+        return JSONResponse(content=page_life.warming_list_response(kind=kind, missing=missing), headers=headers)
+
+    snapshot, age_s = stored
+    unavailable = snapshot.get("availability") != "ok"
+    stale = not unavailable and age_s > STALE_AFTER_SECONDS
+    payload = page_life.project_list_response(
+        snapshot,
+        kind=kind,
+        missing=missing,
+        age_s=None if unavailable else age_s,
+        stale=stale,
+        stale_after_s=STALE_AFTER_SECONDS,
+    )
+    headers = {
+        **_NO_STORE,
+        **panel_values.snapshot_headers(
+            None if unavailable else age_s, STALE_AFTER_SECONDS, unavailable=unavailable, stale=stale,
+        ),
+    }
+    return JSONResponse(content=payload, headers=headers)
+
+
+@router.get("/page/v1/{kind}/{slug}")
+async def get_page_v1(
+    kind: str,
+    slug: str,
+    request: Request,
+    ctx: MonitorContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Return one content page's ordered workflow steps, proofs, points, tasks, and Monitor-only prompts."""
+    refusal = local_body_read_refusal_response(request)
+    if refusal is not None:
+        return refusal
+
+    if page_life.valid_kind(kind) is None or page_life.valid_slug(slug) is None:
+        return JSONResponse(status_code=400, content={"detail": "invalid kind or slug"}, headers=_NO_STORE)
+
+    stored = stored_snapshot(ctx, schedule_refresh=True)
+    if stored is None:
+        headers = {
+            **_NO_STORE,
+            "Retry-After": _RETRY_AFTER_HEADER,
+            **panel_values.snapshot_headers(None, STALE_AFTER_SECONDS, unavailable=True),
+        }
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "page life snapshot warming", "availability": "warming", "reason": "snapshot_not_ready"},
+            headers=headers,
+        )
+
+    snapshot, age_s = stored
+    unavailable = snapshot.get("availability") != "ok"
+    stale = not unavailable and age_s > STALE_AFTER_SECONDS
+    payload = page_life.project_detail_response(
+        snapshot,
+        kind=kind,
+        slug=slug,
+        age_s=None if unavailable else age_s,
+        stale=stale,
+        stale_after_s=STALE_AFTER_SECONDS,
+        include_prompts=True,
+    )
+    if payload is None:
+        headers = {
+            **_NO_STORE,
+            **panel_values.snapshot_headers(
+                None if unavailable else age_s, STALE_AFTER_SECONDS, unavailable=unavailable, stale=stale,
+            ),
+        }
+        return JSONResponse(status_code=404, content={"detail": f"page not found: {kind}/{slug}"}, headers=headers)
+
+    headers = {
+        **_NO_STORE,
+        **panel_values.snapshot_headers(
+            None if unavailable else age_s, STALE_AFTER_SECONDS, unavailable=unavailable, stale=stale,
+        ),
+    }
+    return JSONResponse(content=payload, headers=headers)

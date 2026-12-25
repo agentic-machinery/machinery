@@ -326,6 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
         "line records the ticket without a dependency check.",
     )
     dispatch.add_argument(
+        "--page", metavar="KIND/SLUG", default=None,
+        help="Optional content page label, e.g. 'bio/oleksa-dovbush', 'hist/baturyn-1708', 'a1/lesson-01'. "
+        "With no flag, a single 'Page: kind/slug' header line in the brief records it.",
+    )
+    dispatch.add_argument(
         "--allow-open-dependency", action="append", default=[], metavar="REF",
         help="Admit this open, unreadable or unparseable --task-card dependency, e.g. '#575' or the exact line; "
         "recorded in the task record (repeatable; default: none)",
@@ -760,6 +765,20 @@ def _parent_linkage(task_id: str, queued_by: str | None = None) -> dict:
                 "public": emit.record_visibility(record) == emit.PUBLIC,
             }
     return fields
+
+
+def _dispatch_page(explicit: str | None, brief: str) -> str | None:
+    from lu_machinery.telemetry.emit import page_reference
+
+    if explicit is not None:
+        normalized = page_reference(explicit.strip())
+        if normalized is None:
+            raise ValueError(f"invalid --page {explicit!r}; expected '<kind>/<slug>' (e.g. 'bio/oleksa-dovbush')")
+        return normalized
+    references = re.findall(r"^[ \t]*Page:[ \t]*([^ \t\r\n]+)", brief, re.MULTILINE)
+    if len(references) == 1:
+        return page_reference(references[0])
+    return None
 
 
 def _dispatch_ticket(card: str | None, brief: str, repository: str) -> str | None:
@@ -1491,6 +1510,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    if (page_label := _dispatch_page(getattr(args, "page", None), brief)) is not None:
+        gate_fields["page"] = page_label
     if pace_override is not None:
         gate_fields["pace_override"] = pace_override
     if (model_reason := selectors.get("model_reason")) is not None:
