@@ -1445,34 +1445,28 @@ def _gemini_api_refusal(provider: str, inputs: ResolverInputs) -> str | None:
     return credit_floor_refusal(provider, row if isinstance(row, Mapping) else {}, GEMINI_DISPATCH_FLOOR_USD)
 
 
-def _pool_spent(candidate: ReviewerCandidate, label: str, inputs: ResolverInputs) -> bool:
-    """Whether AGY account ``label``'s subscription is at its limit or ahead of its pace now, or its plan holds it.
+def _pool_spent(candidate: ReviewerCandidate, inputs: ResolverInputs) -> bool:
+    """Whether ``candidate``'s AGY pool is used up or ahead of its even line now, or its plan holds it.
 
-    Only a fresh reading of the running week counts, as :func:`~lu_machinery.agent_runtime.model_pause.
-    routing_budget_used_pct` reads it. An expired reading, one from before a reset, a dollar estimate, a recent rate
-    limit and an unhealthy route say nothing about the allowance left.
+    Monitor's ``pools`` row is the one source for each account, and :func:`~lu_machinery.dispatcher.pool_pace.line` the
+    one measure, as for work that waits on an account: a plan's deadline moves the line, and nothing holds a pool in its
+    last day. An unknown or old reading and a week that has reset have no line, so they never count as spent.
     """
-    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT
-    from lu_machinery.agent_runtime.model_pause import AGY_B_GEMINI_LANE, routing_budget_used_pct
+    from lu_machinery.dispatcher import pool_pace
 
     snapshot = inputs.routing_snapshot
-    if not isinstance(snapshot, Mapping):
+    pools = snapshot.get("pools") if isinstance(snapshot, Mapping) else None
+    row = pools.get(_candidate_pool(candidate)) if isinstance(pools, Mapping) else None
+    if snapshot is None or not isinstance(row, Mapping):
         return False
-    record, pools = _route_record(candidate, snapshot, prefer_route=True), snapshot.get("pools")
-    verdict = pools.get(_candidate_pool(candidate)) if isinstance(pools, Mapping) else None
-    if credit_lane.plan_closed(record) or credit_lane.plan_closed({"pool_pace": verdict}):
+    if credit_lane.plan_closed({"pool_pace": row}):
         return True
-    diagnostics = snapshot.get("diagnostics")
-    if credit_lane.snapshot_freshness(diagnostics if isinstance(diagnostics, Mapping) else None)[0] != credit_lane.FRESH:
+    now, diagnostics = datetime.now(UTC), snapshot.get("diagnostics")
+    fresh, _ = credit_lane.snapshot_freshness(diagnostics if isinstance(diagnostics, Mapping) else None)
+    if fresh != credit_lane.FRESH or row.get("stale") is not False or not pool_pace.is_current(snapshot, now):
         return False
-    used = routing_budget_used_pct(
-        "gemini" if label == DEFAULT_AGY_ACCOUNT else AGY_B_GEMINI_LANE, account=inputs.claude_account, view=snapshot)
-    if used is None:
-        return False
-    probe = record.get("codexbar")
-    delta = probe.get("weekly_pace_delta_pct") if isinstance(probe, Mapping) else None
-    ahead = isinstance(delta, (int, float)) and not isinstance(delta, bool) and delta > 0
-    return used >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT or (ahead and not credit_lane.active_pool_pace(record))
+    line = pool_pace.line(row, now)
+    return line["starts_at"] is not None or line.get("used_pct", 0.0) >= credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT
 
 
 def _agy_pools_spent(candidates: Iterable[ReviewerCandidate], inputs: ResolverInputs) -> bool:
@@ -1496,7 +1490,7 @@ def _agy_pools_spent(candidates: Iterable[ReviewerCandidate], inputs: ResolverIn
                 agy_account_env(label, os.environ)
                 pools[label] = candidate if named else replace(
                     candidate, invocation=f"{candidate.invocation} --agy-account {label}")
-    return bool(pools) and all(_pool_spent(pool, label, inputs) for label, pool in pools.items())
+    return bool(pools) and all(_pool_spent(pool, inputs) for pool in pools.values())
 
 
 def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs) -> str | None:

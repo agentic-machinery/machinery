@@ -64,10 +64,11 @@ run without an end and is counted apart (`interrupted`).
 
 The reviewer resolver offers `gemini-4-neon-high-api-a`, then `-b`, in its automatic choice only, and only when:
 
-- a fresh reading of the running week shows every AGY pool the review could use as spent (at least 99% used, or
-  ahead of its pace), or the pool's plan holds it. That covers every account this host is signed in to. An unhealthy
-  or rate-limited AGY route, an unknown or expired reading, one from before a reset and a dollar estimate are not a
-  spent pool;
+- Monitor's current `pools` row shows every AGY pool the review could use as spent: at least 99% used, or ahead of
+  its even line, the measure by which other new work waits (a plan's deadline moves the line, and in the last day
+  before a reset nothing is ahead). A pool that its plan holds counts too. That covers every account this host is
+  signed in to. An unhealthy or rate-limited AGY route, an unknown or old reading, a week that has reset and a
+  dollar estimate are not a spent pool;
 - the account's credit estimate is known and at least USD 5;
 - the change's repository is public, and the change does not touch this route's own code.
 

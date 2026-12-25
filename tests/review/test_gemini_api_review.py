@@ -3,10 +3,12 @@
 import hashlib
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from lu_machinery.agent_runtime import agy_accounts
+from lu_machinery.api import subscriptions
 from lu_machinery.dispatcher import gemini_api_relay
 from lu_machinery.orchestration import integration_sweep
 from lu_machinery.review import contract_canary, record_cf_verdict, reviewer_resolver
@@ -25,20 +27,38 @@ HEAD = "a" * 40
 API_A, API_B = "gemini-4-neon-high-api-a", "gemini-4-neon-high-api-b"
 AGY = {"gemini-4-neon-high", "gemini-4-neon-high-b"}
 FRESH = {"freshness": "fresh", "age_s": 60.0, "stale": False}
+WEEK = timedelta(days=7)
 
 
-def _meter(used, status="cool", ahead=-5.0, **probe):
-    """One AGY account's row as Monitor serves it: the subscription probe's own numbers are in ``codexbar``."""
-    return {"status": status, "remaining_pct": 100.0 - used, **FRESH, "codexbar": {
-        "weekly_used_pct": used, "weekly_remaining_pct": 100.0 - used, "weekly_pace_delta_pct": ahead,
-        "weekly_resets_at": "2999-01-01T00:00:00Z", **FRESH, **probe}}
+def _iso(moment):
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _pool(used, elapsed=50.0, deadline_in=None):
+    """Monitor's own verdict on an AGY pool with ``used`` percent spent after ``elapsed`` percent of its week."""
+    now = datetime.now(UTC)
+    reset = now + WEEK * (1 - elapsed / 100.0)
+    weekly = {"status": "ok", "used_pct": used, "window_minutes": 10080, "resets_at": _iso(reset)}
+    row = {"reading": {"status": "fresh", "read_at": _iso(now)}, "weekly": weekly,
+           "pace": subscriptions._computed_pace(weekly, now, now)}
+    plans = {} if deadline_in is None else {"agy:gemini:b": {
+        "window_resets_at": _iso(reset), "deadline": _iso(now + deadline_in), "after": None, "conserve": False,
+        "cto_reserve_pct": None}}
+    model = {"reset_model": "rolling", "window_hours": 168, "route": {"agent": "agy", "account": "b"}}
+    return subscriptions.pool_status(row, pool="agy:gemini:b", plans=plans, now=now, model=model) | {"used_pct": used}
+
+
+def _meter(used, status="cool", pool=None):
+    """One AGY account as Monitor serves it: its lane row, and apart from it the pool's verdict (``_snapshot``)."""
+    return {"status": status, "status_source": "weekly_pace", "remaining_pct": 100.0 - used, **FRESH, "codexbar": {
+        "weekly_used_pct": used, "weekly_remaining_pct": 100.0 - used, "weekly_pace_delta_pct": used - 50.0,
+        "weekly_resets_at": "2999-01-01T00:00:00Z", **FRESH}, "pool": _pool(used) if pool is None else pool}
 
 
 ROOM = _meter(10.0)
 USED_UP = _meter(100.0, "near_cap")
-AHEAD = _meter(60.0, "hot", 12.0)
-PACE_ONLY = _meter(10.0, ahead=12.0)  # the meter has no status of its own for it
-PASSED = "2026-12-01T00:00:00Z"
+AHEAD = _meter(62.0, "hot")
+STILL_COOL = _meter(62.0)  # ahead of its line, but the lane's own status does not say so
 # Neon goes first among equal seats, so that the choice shows its route.
 OTHERS_BUSY = {"gpt-6.2-sol": 9, "claude-opus-5-6": 9}
 
@@ -55,10 +75,13 @@ def _credit(usd):
 
 
 def _snapshot(a, b, *, credit=(90.0, 90.0), **extra):
+    lane_a, lane_b = ({key: value for key, value in row.items() if key != "pool"} for row in (a, b))
     return {
+        "generated_at": _iso(datetime.now(UTC)),
         "diagnostics": {"stale": False},
-        "agents": {"agy": a, "gemini": a, "opencode": {"status": "unhealthy"}, "google": {"status": "unhealthy"}},
-        "agy_accounts": {"agy:gemini:b": {**b, "agy_account": "b"}},
+        "agents": {"agy": lane_a, "gemini": lane_a, "opencode": {"status": "unhealthy"}, "google": {"status": "unhealthy"}},
+        "agy_accounts": {"agy:gemini:b": {**lane_b, "agy_account": "b"}},
+        "pools": {pool: row["pool"] for pool, row in (("agy:gemini", a), ("agy:gemini:b", b)) if "pool" in row},
         "gemini_api_credit": dict(zip("ab", map(_credit, credit), strict=True)),
         **extra,
     }
@@ -75,15 +98,18 @@ def _resolve(snapshot, **changes):
     return resolve_reviewer(_inputs(snapshot, **changes), recent_review_counts=OTHERS_BUSY)
 
 
-@pytest.mark.parametrize(("a", "b", "extra"), [
-    (USED_UP, USED_UP, {}), (AHEAD, AHEAD, {}), (USED_UP, AHEAD, {}), (PACE_ONLY, PACE_ONLY, {}),
-    (ROOM, ROOM, {"pools": {"agy:gemini": {"conserve": True}, "agy:gemini:b": {"conserve": True}}}),
+@pytest.mark.parametrize(("a", "b"), [
+    (USED_UP, USED_UP), (AHEAD, AHEAD), (USED_UP, AHEAD), (STILL_COOL, STILL_COOL),
+    # Used up on the last day, when no pool is ahead of its line any more.
+    (_meter(99.2, "near_cap", _pool(99.2, elapsed=99.5)),) * 2,
+    # A plan that holds the pool keeps it closed, whatever is left.
+    ({**ROOM, "pool": {**ROOM["pool"], "conserve": True}},) * 2,
 ])
 @pytest.mark.parametrize("profile", ["code", "infra", "ukrainian"])
-def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, extra, profile):
+def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, profile):
     """Defect class: both subscription pools are used up, ahead of pace or held, and Neon's review still goes to
     them or to nobody; or the choice does not say which route and account pay."""
-    resolution = _resolve(_snapshot(a, b, **extra), review_profile=profile,
+    resolution = _resolve(_snapshot(a, b), review_profile=profile,
                           risk="high" if profile == "ukrainian" else "critical")  # Ukrainian has no critical tier
     assert resolution.selected.name == API_A, [(row.name, row.status, row.reason) for row in resolution.trace]
     assert "--agent opencode --provider gemini-a --model gemini-4-neon-high" in resolution.selected.invocation
@@ -94,17 +120,20 @@ def test_neon_reviews_on_the_api_credit_once_both_agy_pools_are_spent(a, b, extr
 @pytest.mark.parametrize(("a", "b"), [
     (ROOM, USED_UP), (USED_UP, ROOM), (ROOM, AHEAD), ({}, USED_UP), (USED_UP, {}),
     ({"status": "unhealthy"}, {"status": "unhealthy"}),
-    # Monitor keeps the old numbers of an expired reading, and calls a merely rate-limited lane hot.
-    (USED_UP, {**AHEAD, "status": "unknown", "eligible": False, "freshness": "stale_last_good"}),
-    (USED_UP, _meter(100.0, "near_cap", freshness="stale_last_good", stale=True)),
+    # The lane reads as ahead of the week, but a plan spends the pool by its deadline and it is behind that line.
+    (USED_UP, _meter(77.0, "hot", _pool(77.0, elapsed=57.0, deadline_in=timedelta(hours=12)))),
+    # On its last day a pool with room takes work, however fast it was spent.
+    (USED_UP, _meter(94.0, "hot", _pool(94.0, elapsed=90.0))),
+    # Monitor calls a merely rate-limited lane hot, and a used-up five-hour window near_cap.
     (USED_UP, {**ROOM, "status": "hot", "runtime": {"headroom_blocked": True}}),
-    (USED_UP, {"status": "hot", "runtime": {"headroom_blocked": True}, "freshness": "unavailable"}),
-    # The week of the reading has ended, or a saved snapshot has aged since: "fresh" only says how it was taken.
-    (USED_UP, _meter(100.0, "near_cap", weekly_resets_at=PASSED)), (_meter(60.0, "hot", 12.0, weekly_resets_at=PASSED), AHEAD),
-    (USED_UP, _meter(100.0, "near_cap", fetched_at=PASSED)),
+    (USED_UP, {**ROOM, "status": "near_cap", "pool": {**ROOM["pool"], "status": "near_cap", "pace_reason": "session_used_up"}}),
+    # An expired reading keeps its numbers, and the week of a reading may have ended since.
+    (USED_UP, {**USED_UP, "pool": {**USED_UP["pool"], "stale": True}}),
+    (USED_UP, {**AHEAD, "pool": {**AHEAD["pool"], "status": "unknown"}}),
+    (USED_UP, {**USED_UP, "pool": {**USED_UP["pool"], "weekly_resets_at": "2026-12-01T00:00:00Z"}}),
     # The probe failed, and Monitor keeps its dollar estimate.
-    (USED_UP, {"status": "near_cap", "status_source": "ledger_burn", "remaining_pct": 0.0, "codexbar": {
-        "status": "unavailable", "stale": False, "freshness": "unavailable", "weekly_used_pct": None}}),
+    (USED_UP, {"status": "near_cap", "status_source": "ledger_burn", "remaining_pct": 0.0,
+               "pool": {"status": "unknown", "pace_reason": "no_reading", "stale": False, "used_pct": None}}),
 ])
 def test_the_api_credit_is_not_offered_while_a_pool_may_have_room(a, b):
     """Defect class: paid credit is spent although one subscription pool has room, reads unknown or expired, or is
@@ -145,9 +174,10 @@ def test_a_review_pair_names_the_paying_account():
     assert "bills the Gemini API credit of gemini-a" in resolution.substitution_note
 
 
-def test_a_stale_snapshot_offers_no_api_credit():
-    """Defect class: a snapshot that Monitor itself calls stale decides that paid credit is spent."""
-    resolution = _resolve({**_snapshot(USED_UP, USED_UP), "diagnostics": {"stale": True}})
+@pytest.mark.parametrize("old", [{"diagnostics": {"stale": True}}, {"generated_at": "2026-12-01T00:00:00Z"}])
+def test_an_old_snapshot_offers_no_api_credit(old):
+    """Defect class: a snapshot that Monitor itself calls stale, or a saved one, decides that paid credit is spent."""
+    resolution = _resolve({**_snapshot(USED_UP, USED_UP), **old})
     assert not [row.name for row in resolution.trace if row.route == "opencode"]
 
 
@@ -176,7 +206,7 @@ def test_only_the_automatic_choice_offers_the_api_credit():
 def test_an_account_without_known_credit_is_not_offered(credit, chosen):
     """Defect class: a review is offered on an account whose credit is used up or unknown, where the same key bills
     the paid balance; or Neon is lost although its nearly spent subscription seat can still run."""
-    nearly = _meter(80.0, "hot", 12.0)
+    nearly = _meter(80.0, "hot")
     resolution = _resolve(_snapshot(nearly, nearly, credit=credit))
     if chosen:
         assert resolution.selected.name == chosen
