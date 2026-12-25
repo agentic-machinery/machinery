@@ -2552,11 +2552,11 @@ def _window_ports(root: Path, monkeypatch: pytest.MonkeyPatch, answers: list[tup
     return ports
 
 
-def _advance_at(ports: ReplayPorts, root: Path, hour: int, minute: int) -> release_advance.AdvanceReport:
+def _advance_at(ports: ReplayPorts, root: Path, hour: int, minute: int, **config: Any) -> release_advance.AdvanceReport:
     import datetime as dt
 
     cfg = root / "release_advance.json"
-    cfg.write_text(json.dumps({"scheduled_cut": True, "x_agent": "claude/claude-opus-5-6"}), encoding="utf-8")
+    cfg.write_text(json.dumps({"scheduled_cut": True, "x_agent": "claude/claude-opus-5-6", **config}), encoding="utf-8")
     return release_advance.advance_release(
         ports, state_dir=root / "state", environ={release_advance.CONFIG_ENV: str(cfg)},
         now=dt.datetime(2026, 12, 25, hour, minute, tzinfo=dt.UTC),
@@ -2601,24 +2601,45 @@ def test_second_driver_run_during_a_repeated_try_starts_no_second_cut(
     assert overlapping == ["busy"] and len(ports.events) == 2
 
 
-@pytest.mark.parametrize("released_by_hand", [False, True])
-def test_window_that_closes_while_waiting_sends_one_notice_unless_the_version_was_released(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released_by_hand: bool,
-) -> None:
-    """Defect class (#3191): a release that was never admitted ends in silence, or a released one is reported as stopped."""
+def test_window_that_closes_while_waiting_sends_one_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class (#3191): a release that was never admitted ends in silence, or with a notice on every run."""
     ports = _window_ports(tmp_path, monkeypatch, [(release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL)] * 2)
     assert [_advance_at(ports, tmp_path, 17, minute).status for minute in (22, 27)] == ["waiting", "waiting"]
-    if released_by_hand:
-        ports.release = _make_release("0.1.135", commit="e" * 40, wheel="a" * 64, sdist="b" * 64, sums="c" * 64)
-        ports.installed = "0.1.135"
-    reports = [_advance_at(ports, tmp_path, 17, minute) for minute in (32, 37)]
+    for minute in (32, 37):
+        _advance_at(ports, tmp_path, 17, minute)
     assert sum(kind == "cut" for kind, _ in ports.events) == 2
-    if released_by_hand:
-        assert ports.messages == [] and _window_record(tmp_path)["status"] == "cut_skipped"
-        return
-    assert (reports[0].status, reports[0].notified, _window_record(tmp_path)["status"]) == ("stopped", True, "stopped")
-    assert len(ports.messages) == 1
+    assert (_window_record(tmp_path)["status"], len(ports.messages)) == ("stopped", 1)
     assert "2 refused tries" in ports.messages[0][1] and "load 1.63187 per CPU" in ports.messages[0][1]
+
+
+@pytest.mark.parametrize("minute", [12, 32])
+def test_waiting_window_whose_version_was_released_by_hand_cuts_nothing_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, minute: int,
+) -> None:
+    """Defect class (#3191): the window cuts a second release after a cut by hand, or reports the released one as stopped."""
+    ports = _window_ports(tmp_path, monkeypatch, [(release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL), (0, "")])
+    assert _advance_at(ports, tmp_path, 17, 3).status == "waiting"
+    ports.release = _make_release("0.1.135", commit="e" * 40, wheel="a" * 64, sdist="b" * 64, sums="c" * 64)
+    ports.installed = "0.1.135"
+    ports.candidate = dataclasses.replace(
+        ports.candidate, head="f" * 40, last_tag="v0.1.135", baseline="v0.1.135", tags=("v0.1.134", "v0.1.135"),
+        versions=dict.fromkeys(ports.candidate.versions, "0.1.136"),
+        runs=({**ports.candidate.runs[0], "headSha": "f" * 40},),
+    )
+    _advance_at(ports, tmp_path, 17, minute)
+    assert sum(kind == "cut" for kind, _ in ports.events) == 1
+    assert (_window_record(tmp_path)["status"], ports.messages) == ("cut_skipped", [])
+
+
+def test_new_window_is_tried_in_the_run_that_closes_a_waiting_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3191): the stop of an old window uses up the only run inside the next one."""
+    ports = _window_ports(tmp_path, monkeypatch, [(release_cut.EXIT_NOT_ADMITTED, _LOAD_REFUSAL), (0, "")])
+    windows = {"windows_utc": ["17:00", "17:05"], "window_grace_minutes": 5}
+    assert _advance_at(ports, tmp_path, 17, 3, **windows).status == "waiting"
+    assert _advance_at(ports, tmp_path, 17, 8, **windows).status == "advanced"
+    assert (_window_record(tmp_path)["status"], len(ports.messages)) == ("stopped", 1)
 
 
 @pytest.mark.parametrize("code", [1, 2, os.EX_TEMPFAIL, -9, 99])

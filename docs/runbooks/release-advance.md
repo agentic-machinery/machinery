@@ -44,7 +44,8 @@ canary now (load above the limit, high memory pressure, no room in the shared po
 release's hold), the cut exits 4: nothing is built, no version is used and its work directory is removed.
 `advance` records the slot as `waiting` with the reason and the number of tries, sends nothing, and tries
 again on every run until the window closes. Then the window stops with one alert that names both. If that
-version was released by hand meanwhile, the slot becomes `cut_skipped` and nothing is sent.
+version is released by hand meanwhile, the slot becomes `cut_skipped` and nothing is sent. A work
+directory that cannot be removed ends the window at once.
 
 Any other cut that fails, or is stopped at its one-hour limit, halts the window at once and alerts
 `claude-cto` once (`step: scheduled_cut_start`); the state and the alert keep the cut's exit code,

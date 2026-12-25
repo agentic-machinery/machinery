@@ -1406,11 +1406,12 @@ def test_preflight_refuses_when_canary_routes_cannot_be_admitted(tmp_path, monke
 @pytest.mark.parametrize(("cause", "code"), [
     ("load", release_cut.EXIT_NOT_ADMITTED), ("pool", release_cut.EXIT_NOT_ADMITTED),
     ("memory pressure", release_cut.EXIT_NOT_ADMITTED), ("hold", release_cut.EXIT_NOT_ADMITTED),
-    ("unreadable load", 1), ("unreadable hold", 1), ("pause", 1), ("allowance", 1),
+    ("unreadable load", 1), ("unreadable hold", 1), ("pause", 1), ("allowance", 1), ("load, cleanup fails", 1),
 ])
-def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_path, monkeypatch, cause, code):
+def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_path, monkeypatch, capsys, cause, code):
     """Defect class (#3191): a refusal that passes by itself reads as a failure, one that needs a person as a wait,
-    or a refused try leaves its work directory, a hold or a tag behind."""
+    or a refused try leaves its work directory, a hold or a tag behind and still asks for another try."""
+    from lu_machinery import release_advance
     from lu_machinery.common import task_store_paths
     from lu_machinery.orchestration import dispatch_admission as admission
 
@@ -1421,8 +1422,8 @@ def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_pat
     tasks.mkdir()
     monkeypatch.setattr(task_store_paths, "tasks_dir", lambda: tasks)
     hold = admission.release_hold_path(tasks)
-    if cause in {"load", "unreadable load"}:
-        load = 13.05 if cause == "load" else None
+    if "load" in cause:
+        load = None if cause == "unreadable load" else 13.05
         monkeypatch.setattr(admission, "probe_host", lambda: admission.HostProbe(
             mem_available_bytes=64 * 1024**3, load1=load, cpu_count=8, proc_available=True))
     elif cause == "memory pressure":
@@ -1444,12 +1445,18 @@ def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_pat
     held_before = hold.read_bytes() if hold.exists() else None
     scratch = task_scratch.allocate("lu-release-cut", root=tmp_path / "state")
     cut.work = scratch.payload_dir
+    if cause == "load, cleanup fails":
+        monkeypatch.setattr(scratch, "remove", lambda: (_ for _ in ()).throw(task_scratch.TaskScratchError("mounts unread")))
 
     assert release_cut._finish_cut(cut, "cut", scratch) == code
     scratch.preserve()
+    if cause == "load, cleanup fails":  # the driver names what a person has to repair
+        stopped = subprocess.CompletedProcess([], code, capsys.readouterr().out, "")
+        assert "mounts unread" in release_advance._cut_failure(stopped)
     assert scratch.path.exists() is (code == 1)  # a failure keeps its evidence
     assert (hold.read_bytes() if hold.exists() else None) == held_before
-    tags = subprocess.run(["git", "-C", cut.machinery_remote, "tag", "--list"], check=True, capture_output=True, text=True)
+    tags = subprocess.run(["git", "-C", cut.machinery_remote, "tag", "--list"], check=True, capture_output=True, text=True,
+                          timeout=30)
     assert not cut.tag_pushed and tags.stdout.split() == ["v0.1.21"]
 
 

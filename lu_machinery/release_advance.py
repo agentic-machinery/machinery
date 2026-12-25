@@ -343,10 +343,10 @@ _KEPT_WINDOWS = 60  # not-a-parameter: a month of window records, far below _STA
 
 
 def _cut_failure(proc: subprocess.CompletedProcess[str]) -> str:
-    """What stopped a cut, on one line: its own stop record, or else the end of its output."""
-    record = _CUT_STOP_RECORD_RE.search(proc.stdout or "")
-    if record:
-        return _single_line(record.group(1), _FAILURE_OUTPUT_CHARS)
+    """What stopped a cut, on one line: its own last stop record, or else the end of its output."""
+    records = _CUT_STOP_RECORD_RE.findall(proc.stdout or "")
+    if records:
+        return _single_line(records[-1], _FAILURE_OUTPUT_CHARS)
     return " ".join(f"{proc.stdout or ''}\n{proc.stderr or ''}".split())[-_FAILURE_OUTPUT_CHARS:]
 
 
@@ -1212,7 +1212,7 @@ def _retry_stranded_window_alerts(
         _save_state(state_dir, state)
 
 
-def _close_waiting_window(
+def _settle_waiting_windows(
     ports: AdvancePorts,
     state_dir: Path,
     state: dict[str, Any],
@@ -1220,21 +1220,26 @@ def _close_waiting_window(
     release: ReleaseInfo | None,
     *,
     now: dt.datetime,
-) -> AdvanceReport | None:
-    """Stop, with one notice, a window that closed while its cut was still waiting for admission."""
+) -> None:
+    """Stop, with one notice, each window that closed while its cut was still waiting for admission.
+
+    A window whose version was released by hand meanwhile is settled without a notice, also while it is open.
+    """
     windows_state = state.get("windows")
     if not isinstance(windows_state, dict):
-        return None
+        return
     active = _active_window(settings, now)
     for slot, record in sorted(windows_state.items()):
-        if slot == active or not isinstance(record, dict) or record.get("status") != "waiting":
+        if not isinstance(record, dict) or record.get("status") != "waiting":
             continue
         version = str(record.get("version") or "")
-        if release is not None and release.version == version:  # someone cut it by hand meanwhile
+        if release is not None and release.version == version:
             record["status"] = "cut_skipped"
             _save_state(state_dir, state)
             continue
-        return _halt_window_and_notify(
+        if slot == active:
+            continue
+        _halt_window_and_notify(
             ports,
             state_dir,
             state,
@@ -1244,7 +1249,6 @@ def _close_waiting_window(
             step=str(record.get("step") or "scheduled_cut_start"),
             reason=f"window {slot} closed after {record.get('tries')} refused tries; the last one: {record.get('reason')}",
         )
-    return None
 
 
 def _maybe_trigger_scheduled_cut(
@@ -2015,9 +2019,7 @@ def advance_release(
         state = _load_state(resolved_state_dir)
         _retry_stranded_window_alerts(ports, resolved_state_dir, state, settings, now=effective_now)
         release = ports.latest_release(ports.machinery_repo)
-        closed = _close_waiting_window(ports, resolved_state_dir, state, settings, release, now=effective_now)
-        if closed is not None:
-            return closed
+        _settle_waiting_windows(ports, resolved_state_dir, state, settings, release, now=effective_now)
         if release is None:
             scheduled_report = _maybe_trigger_scheduled_cut(
                 ports, resolved_state_dir, state, settings, now=effective_now, x_agent=x_agent,

@@ -5915,7 +5915,8 @@ def _finish_cut(cut: Cut, command: str, scratch: task_scratch.TaskScratch | None
             try:
                 scratch.remove()
             except (OSError, task_scratch.TaskScratchError) as cleanup_exc:
-                print(f"work cleanup failed: {cleanup_exc}; work directory: {work}", file=sys.stderr)
+                cut.say(f"FAILED at work cleanup of a refused cut: {cleanup_exc}; work directory: {work}")
+                return 1  # another try would leave another directory
         return EXIT_NOT_ADMITTED
     except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         failed_step = cut.step
