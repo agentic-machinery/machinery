@@ -358,3 +358,67 @@ def test_date_alone_cannot_document_a_previously_unmapped_part(repo, capsys):
     write(repo, "lib.md", "Last verified: 2026-01-02")
     commit(repo)
     assert "src/lib/" in str(prepared_check(repo, capsys)["errors"])
+
+
+def test_deletion_or_directory_mapping_cannot_hide_a_touched_old_package(repo, capsys):
+    configure(repo, code_roots=["src/"])
+    write(repo, "src/old/a.py", "pass")
+    write(repo, "src/old/b.py", "pass")
+    baseline(repo)
+    (repo / "src/old/a.py").unlink()
+    commit(repo)
+    assert "src/old/" in str(prepared_check(repo, capsys)["errors"])
+    write(repo, "src/old/a.py", "pass")
+    write(repo, "src/old/c.py", "pass")
+    configure(repo, mappings={"app.py": ["manual.md"], "src/old/": ["manual.md"]})
+    commit(repo)
+    assert "src/old/" in str(prepared_check(repo, capsys)["errors"])
+
+
+def test_date_formatting_or_timestamps_never_substitute_for_content():
+    for line in ("**Last verified:** 1 January 2026", "Verified on January 1, 2026.",
+                 "- Last updated: 2026-02-02", "**Date (UTC):** `2026-12-11T23:52:06Z`"):
+        assert policy.content(f"Run it.\n{line}") == policy.content("Run it.")
+    assert policy.content("Run it on January 1, 2026.") == policy.content("Run it on 2 February 2026.")
+
+
+def test_directory_mapping_moves_with_renamed_code(repo, capsys):
+    write(repo, "old/core.py", "pass")
+    configure(repo, mappings={"old/": ["manual.md"]})
+    baseline(repo)
+    (repo / "old").rename(repo / "new")
+    configure(repo, mappings={"new/": ["manual.md"]})
+    write(repo, "manual.md", "Run new/core.py.")
+    commit(repo)
+    prepared_check(repo, capsys, 0)
+
+
+def test_deferrals_cannot_cover_publication_or_clear_without_a_document(repo, capsys):
+    configure(repo, deferrable=["app.py"], deferrals={"app.py": {"due": "2000-01-01", "owner": "ops", "reason": "urgent"}})
+    baseline(repo)
+    configure(repo, deferrals={})
+    commit(repo)
+    assert "app.py" in str(prepared_check(repo, capsys)["errors"])
+    configure(repo, deferrable=[".github/workflows/release.yml"])
+    commit(repo)
+    assert ".github/workflows/release.yml" in str(prepared_check(repo, capsys)["errors"])
+
+
+def test_markdown_wrapping_cannot_hide_a_contradiction():
+    flow = {"kind": "guide", "workflow_file": FLOW, "steps": [
+        {"id": "language_review", "title": "Language review", "required_for_publish": True,
+         "needs": [], "proof": {"kind": "file", "path": "report.json"}}]}
+    table = policy.table(flow)
+    for text in ("## Out of scope\n### Reviews\nLanguage review", "Not part of the work:\n- Language review",
+                 "The language review\nis **optional**.", "Skip the language review.", "Language review is not required."):
+        with pytest.raises(ValueError, match=r"manual\.md"):
+            policy.check_table(f"{table}\n\n{text}", "manual.md", flow)
+    policy.check_table(f"{table}\n\nLanguage review is never optional.", "manual.md", flow)
+
+
+def test_followup_commit_does_not_discard_a_valid_trailer(repo, capsys):
+    write(repo, "app.py", "print( 'first' )")
+    commit(repo, "refactor\n\nDoc-Impact: none (spacing only)")
+    write(repo, "test.txt", "pass")
+    commit(repo)
+    assert "spacing only" in str(check(repo, capsys, 0)["warnings"])
