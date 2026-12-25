@@ -1407,7 +1407,7 @@ def test_preflight_refuses_when_canary_routes_cannot_be_admitted(tmp_path, monke
     ("load", release_cut.EXIT_NOT_ADMITTED), ("pool", release_cut.EXIT_NOT_ADMITTED),
     ("memory pressure", release_cut.EXIT_NOT_ADMITTED), ("hold", release_cut.EXIT_NOT_ADMITTED),
     ("unreadable load", 1), ("unreadable hold", 1), ("pause", 1), ("allowance", 1), ("load, cleanup fails", 1),
-    ("pool too small", 1),
+    ("pool too small", 1), ("pool of the exact size", release_cut.EXIT_NOT_ADMITTED),
 ])
 def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_path, monkeypatch, capsys, cause, code):
     """Defect class (#3191): a refusal that passes by itself reads as a failure, one that needs a person as a wait,
@@ -1431,7 +1431,9 @@ def test_only_a_passing_refusal_exits_for_another_try_and_leaves_nothing(tmp_pat
         calm = admission.probe_memory_pressure()
         monkeypatch.setattr(admission, "probe_memory_pressure", lambda: replace(calm, avg10=99.0, avg60=99.0))
     elif cause.startswith("pool"):
-        used, high = (24, 24) if cause == "pool" else (0, 0.25)
+        # The canary's 1.1 GiB is booked in whole bytes, a fraction below 1.1 * 1024**3.
+        monkeypatch.setenv(admission.ENV_WORKER_MEM_RESERVE_MATRIX_GIB, '{"cursor:read-only": 1.1}')
+        used, high = {"pool": (24, 24), "pool too small": (0, 0.25), "pool of the exact size": (0.5, 1.1)}[cause]
         pool = tmp_path / "lu.slice"
         pool.mkdir()
         for name, gib in (("memory.current", used), ("memory.high", high), ("memory.max", 26)):
