@@ -187,3 +187,174 @@ def test_invalid_prerequisite_cannot_emit_a_second_diagnostic_line(repo, capsys)
     commit(repo)
     assert policy.main(["--repo", str(repo), "--base", "base"]) == 1
     assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+def configure(repo, **fields):
+    config = json.loads((repo / CONFIG).read_text())
+    write(repo, CONFIG, config | fields)
+
+
+def baseline(repo):
+    commit(repo)
+    git(repo, "tag", "prepared")
+
+
+def prepared_check(repo, capsys, status=1):
+    rc = policy.main(["--repo", str(repo), "--base", "prepared", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == status, data
+    return data
+
+
+@pytest.mark.parametrize("doc", ["Run the command.", "last_verified: 2026-01-02\nRun the command."])
+def test_changed_exact_match_needs_more_than_a_new_date(repo, capsys, doc):
+    write(repo, "manual.md", doc)
+    write(repo, "app.py", "print('second')")
+    commit(repo)
+    assert "manual.md" in str(check(repo, capsys)["errors"])
+
+
+def test_real_document_change_satisfies_exact_mapping(repo, capsys):
+    write(repo, "manual.md", "Run the command with --verbose.")
+    write(repo, "app.py", "print('verbose')")
+    commit(repo)
+    assert not check(repo, capsys, 0)["errors"]
+
+
+@pytest.mark.parametrize(("trailer", "status"), [
+    ("Doc-Impact: none (internal variable rename)", 0),
+    ("Doc-Impact: none (   )", 1),
+    ("Doc-Impact: none (first\nsecond)", 1),
+])
+def test_only_single_line_reason_reaches_reviewer(repo, capsys, trailer, status):
+    write(repo, "app.py", "print( 'first' )")
+    commit(repo, f"refactor\n\n{trailer}")
+    result = check(repo, capsys, status)
+    assert ("internal variable rename" in str(result["warnings"])) == (status == 0)
+
+
+def test_directory_match_warns_and_lookup_reports_distinct_decision(repo, capsys):
+    from lu_machinery.docs import find
+
+    write(repo, "lib/core.py", "pass")
+    configure(repo, mappings={"app.py": ["manual.md"], "lib/": ["manual.md"]})
+    commit(repo)
+    assert "lib/core.py" in str(check(repo, capsys, 0)["warnings"])
+    for path, match in (("app.py", "exact"), ("lib/core.py", "directory")):
+        assert find.main(["--repo", str(repo), "--file", path, "--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["documents"] == [{"path": "manual.md", "match": match}]
+        assert [row["id"] for row in data["decisions"]] == (["dec-1"] if match == "exact" else [])
+
+
+@pytest.mark.parametrize("target", ["app.py", "manual.md"])
+def test_removed_described_path_or_document_is_not_waivable(repo, capsys, target):
+    (repo / target).unlink()
+    commit(repo, "cleanup\n\nDoc-Impact: none (unused)")
+    assert target in str(check(repo, capsys)["errors"])
+
+
+def test_mapping_follows_a_split_in_the_same_change(repo, capsys):
+    (repo / "app.py").unlink()
+    for path in ("read.py", "write.py"):
+        write(repo, path, "pass")
+    configure(repo, mappings={"read.py": ["manual.md"], "write.py": ["manual.md"]})
+    write(repo, "manual.md", "Run read.py then write.py.")
+    commit(repo)
+    check(repo, capsys, 0)
+
+
+def test_new_undocumented_package_is_not_hidden_by_balanced_count_or_waiver(repo, capsys):
+    configure(repo, code_roots=["src/"])
+    write(repo, "src/old/file.py", "pass")
+    baseline(repo)
+    (repo / "src/old/file.py").unlink()
+    write(repo, "src/new/file.py", "pass")
+    commit(repo, "change\n\nDoc-Impact: none (refactor)")
+    result = prepared_check(repo, capsys)
+    assert result["undocumented"] == {"base": 1, "head": 1}
+    assert "src/new/" in str(result["errors"])
+
+
+def test_only_touched_legacy_package_needs_a_document(repo, capsys):
+    configure(repo, code_roots=["src/"])
+    for package in ("old", "other"):
+        write(repo, f"src/{package}/file.py", "pass")
+    baseline(repo)
+    write(repo, "src/old/file.py", "print(1)")
+    commit(repo)
+    errors = str(prepared_check(repo, capsys)["errors"])
+    assert "src/old/" in errors and "src/other/" not in errors
+    configure(repo, mappings={"app.py": ["manual.md"], "src/old/": ["old.md"]})
+    write(repo, "old.md", "Print a number.")
+    commit(repo)
+    assert prepared_check(repo, capsys, 0)["undocumented"] == {"base": 2, "head": 1}
+
+
+def test_generated_table_separates_post_publication_and_rejects_drift(repo, capsys):
+    flow = json.loads((repo / FLOW).read_text())
+    flow["steps"].append({"id": "live", "title": "Check the live page", "required_for_publish": False,
+                          "needs": ["review"], "proof": {"kind": "file", "path": "evidence/{slug}.json"}})
+    write(repo, FLOW, flow)
+    configure(repo, tables={"guide": ["manual.md"]})
+    baseline(repo)
+    assert policy.main(["--repo", str(repo), "--table", "guide"]) == 0
+    table = capsys.readouterr().out
+    assert "After publication" in next(line for line in table.splitlines() if "Check the live page" in line)
+    write(repo, "manual.md", table)
+    commit(repo)
+    prepared_check(repo, capsys, 0)
+    write(repo, "manual.md", table.replace("json_field", "file"))
+    commit(repo)
+    assert "manual.md" in str(prepared_check(repo, capsys)["errors"])
+
+
+@pytest.mark.parametrize(("allow", "days", "status"), [(True, 7, 0), (True, 8, 1), (False, 1, 1)])
+def test_urgent_deferral_requires_prior_eligibility_and_a_bounded_deadline(repo, capsys, allow, days, status):
+    from datetime import UTC, datetime, timedelta
+
+    if allow:
+        configure(repo, deferrable=["app.py"])
+    else:
+        write(repo, "note", "ordinary")
+    baseline(repo)
+    due = (datetime.now(UTC).date() + timedelta(days=days)).isoformat()
+    configure(repo, deferrals={"app.py": {"due": due, "owner": "docs", "reason": "urgent typo repair"}})
+    write(repo, "app.py", "print('second')")
+    commit(repo)
+    data = prepared_check(repo, capsys, status)
+    if status == 0:
+        assert due in str(data["warnings"])
+
+
+def test_standing_kind_cannot_use_technical_expiry(repo, capsys):
+    data = json.loads((repo / REGISTER).read_text())
+    data["decisions"].append({"id": "third", "kind": "standing", "title": "Check proof",
+                              "status": "active", "date": "2000-01-01", "expires": "2020-01-01"})
+    write(repo, REGISTER, data)
+    commit(repo)
+    assert "third" in str(check(repo, capsys)["errors"])
+
+
+def test_distinct_standalone_parts_can_each_add_one_document(repo, capsys):
+    configure(repo, code_roots=["src/"])
+    baseline(repo)
+    docs = {"app.py": ["manual.md"]}
+    for name in ("open", "close"):
+        write(repo, f"src/{name}.py", "pass")
+        write(repo, f"{name}.md", f"How to {name} the file.")
+        docs[f"src/{name}.py"] = [f"{name}.md"]
+    configure(repo, mappings=docs)
+    commit(repo)
+    prepared_check(repo, capsys, 0)
+
+
+def test_date_alone_cannot_document_a_previously_unmapped_part(repo, capsys):
+    configure(repo, code_roots=["src/"])
+    write(repo, "src/lib/foo.py", "pass")
+    baseline(repo)
+    configure(repo, mappings={"app.py": ["manual.md"], "src/lib/": ["lib.md"]})
+    write(repo, "src/lib/foo.py", "print(1)")
+    write(repo, "lib.md", "Last verified: 2026-01-02")
+    commit(repo)
+    assert "src/lib/" in str(prepared_check(repo, capsys)["errors"])

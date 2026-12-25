@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from functools import cached_property, lru_cache
 from pathlib import Path, PurePosixPath
 
 from lu_machinery.api import page_life
@@ -50,13 +52,17 @@ class Tree:
         return cls(repo, sha)
 
     def entries(self, *paths: str) -> dict[str, tuple[str, str]]:
-        rows = git(self.repo, "ls-tree", "-z", self.sha, "--", *paths)
+        rows = git(self.repo, "ls-tree", "-z" if paths else "-rz", self.sha, "--", *paths)
         result = {}
         for row in rows.split(b"\0")[:-1]:
             meta, name = row.decode().split("\t", 1)
             mode, _, oid = meta.split()
             result[name] = (mode, oid)
         return result
+
+    @cached_property
+    def files(self) -> dict[str, str]:
+        return {name: oid for name, (mode, oid) in self.entries().items() if mode in ("100644", "100755")}
 
     def read(self, path: str) -> bytes:
         mode, oid = self.entries(path).get(path, ("", ""))
@@ -99,7 +105,7 @@ def strings(values: object, source: str) -> list[str]:
 def settings(tree: Tree) -> dict:
     data = tree.yaml(SETTINGS)
     require(type(data.get("version")) is int and data["version"] == 1
-            and not data.keys() - {"version", "mappings", "tables", "exclusions"},
+            and not data.keys() - {"version", "mappings", "tables", "exclusions", "code_roots", "deferrable", "deferrals"},
             f"Use version 1 and supported fields in {SETTINGS}.")
     for section in ("mappings", "tables"):
         rows = data.setdefault(section, {})
@@ -112,8 +118,12 @@ def settings(tree: Tree) -> dict:
             require(strings(docs, SETTINGS), f"Name the document for {key} in {SETTINGS}.")
             for doc in docs:
                 path_name(doc)
-    for path in strings(data.setdefault("exclusions", []), SETTINGS):
-        path_name(path, directory=True)
+    for field in ("exclusions", "code_roots", "deferrable"):
+        for path in strings(data.setdefault(field, []), SETTINGS):
+            path_name(path, directory=field != "deferrable")
+            if field == "code_roots":
+                require(path.endswith("/"), f"End code root {path} with a slash in {SETTINGS}.")
+    require(isinstance(data.setdefault("deferrals", {}), dict), f"Supply a deferrals mapping in {SETTINGS}.")
     return data
 
 
@@ -142,14 +152,19 @@ def decisions(tree: Tree) -> dict[str, dict]:
         require(isinstance(row.get("title"), str) and row["title"].strip(), f"Give {key} a title in {REGISTER}.")
         for path in strings(row.get("applies_to", []), REGISTER):
             path_name(path, directory=True)
-        if "authority" in row or "replaces" in row or "review_by" in row:
+        kind = row.get("kind")
+        require(kind in (None, "technical", "standing"), f"Set the decision kind for {key} in {REGISTER}.")
+        standing = kind == "standing" or row.get("authority") == "owner" or "review_by" in row
+        if standing:
+            require(kind != "technical", f"Use the standing kind for {key} in {REGISTER}.")
             require("expires" not in row and day(row, "review_by") >= day(row, "date"),
                     f"Give {key} a review date instead of an expiry in {REGISTER}.")
+        else:
+            day(row, "expires")
+        if standing or "replaces" in row:
             require(isinstance(row.get("link"), str) and re.fullmatch(r"(?:https://[^/\s]+/\S+|#[1-9]\d*)", row["link"]),
                     f"Link {key} to its source in {REGISTER}.")
             strings(row.get("replaces", []), REGISTER)
-        else:
-            day(row, "expires")
     return result
 
 
@@ -161,6 +176,8 @@ def obligations(config: dict, flows: dict) -> dict[str, object]:
                 items[f"{section}:{key}:{doc}"] = True
     for path in config["exclusions"]:
         items[f"exclusion:{path}"] = True
+    for path in config["code_roots"]:
+        items[f"root:{path}"] = True
     for kind, flow in flows.items():
         items[f"workflow:{kind}"] = (flow["pages"], flow["url_template"], [s["id"] for s in flow["steps"]])
         for step in flow["steps"]:
@@ -192,7 +209,159 @@ def preserved(key: str, before, after) -> bool:
             and all(same(before[k], after[k]) for k in ("title", "required_for_publish", "required_since", "proof", "redo")))
 
 
-def check(base: Tree, head: Tree) -> tuple[list[str], list[str]]:
+def matches(path: str, target: str) -> bool:
+    return path.startswith(target) if target.endswith("/") else path == target
+
+
+def lookup(tree: Tree, path: str) -> dict:
+    path_name(path)
+    config = settings(tree)
+    rows = decisions(tree) if tree.entries(REGISTER) else {}
+    mapped = config["mappings"]
+    documents = [{"path": doc, "match": "exact" if key == path else "directory"}
+                 for key, docs in mapped.items() if matches(path, key) for doc in docs
+                 if key == path or doc not in mapped.get(path, [])]
+    for kind, docs in config["tables"].items():
+        if path == f"{WORKFLOWS}/{kind}.json":
+            documents.extend({"path": doc, "match": "table"} for doc in docs)
+    rules = [{"id": key, "title": row["title"]} for key, row in rows.items()
+             if row["status"] == "active" and any(matches(path, p) for p in row.get("applies_to", []))]
+    return {"file": path, "documents": documents, "decisions": rules}
+
+
+def table(flow: dict) -> str:
+    kind = flow["kind"]
+    lines = [f"<!-- steps:{kind} -->", "| Step | Title | Phase | Needs | Proof |", "|---|---|---|---|---|"]
+    for step in flow["steps"]:
+        proof = step["proof"]
+        phase = "Before publication" if step["required_for_publish"] else "After publication"
+        detail = json.dumps(proof, sort_keys=True, ensure_ascii=False)
+        fields = [step["id"], step["title"], phase, ", ".join(step["needs"]) or "—", detail]
+        lines.append("| " + " | ".join(catalogue._cell(html.escape(s)) for s in fields) + " |")
+    return "\n".join([*lines, f"<!-- /steps:{kind} -->"])
+
+
+def check_table(text: str, doc: str, flow: dict) -> None:
+    expected = table(flow)
+    first, last = expected.splitlines()[0], expected.splitlines()[-1]
+    require(text.count(first) == text.count(last) == 1 and f"\n{expected}\n" in f"\n{text}\n",
+            f"Regenerate the step table in {doc} from {flow['workflow_file']}.")
+    negative = False
+    for line in text.splitlines():
+        heading = re.match(r"^ {0,3}#{1,6}\s+(.+)", line)
+        if heading:
+            negative = bool(re.search(r"not part of (?:the )?work|optional|skipped|out of scope", line, re.I))
+        for step in flow["steps"]:
+            terms = (step["id"], step["id"].replace("_", " "), step["title"])
+            if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", line, re.I) for term in terms):
+                require(not negative and not re.search(r"not part of (?:the )?work|is optional|can be skipped", line, re.I),
+                        f"Remove the contradiction about required step {step['id']} in {doc}.")
+
+
+def content(text: str) -> str:
+    # Ignore calendar dates, date metadata and whitespace, including a newly added verification line.
+    text = re.sub(r"(?im)^[ \t]*(?:date|last[_ -](?:verified|updated|reviewed)|review_by|updated)\s*:.*$", "", text)
+    text = re.sub(r"(?m)^---[ \t]*$", "", text)
+    return " ".join(re.sub(r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b", "", text).split())
+
+
+def part(path: str, roots: set[str]) -> str:
+    parent = path.rpartition("/")[0] + "/"
+    return path if parent in roots else parent
+
+
+def missing(tree: Tree, config: dict, roots: set[str]) -> dict[str, str]:
+    result = {}
+    covered = (*config["mappings"], *config["exclusions"])
+    for path in tree.files:
+        if path.startswith(tuple(roots)) and not any(matches(path, key) for key in covered):
+            result[path] = part(path, roots)
+    return result
+
+
+def deferred(before: dict, after: dict, today: date, warnings: list[str]) -> set[str]:
+    allowed = set()
+    for path, row in after["deferrals"].items():
+        require(path in before["deferrable"] and isinstance(row, dict)
+                and all(isinstance(row.get(k), str) and row[k].strip() for k in ("owner", "reason")),
+                f"Remove the unauthorized or incomplete deferral for {path} in {SETTINGS}.")
+        try:
+            due = date.fromisoformat(str(row.get("due")))
+        except ValueError:
+            raise ValueError(f"Give the deferral for {path} a due date in {SETTINGS}.") from None
+        require((due - today).days <= 7 and before["deferrals"].get(path, row) == row,  # not-a-parameter: v1 permits at most one calendar week
+                f"Keep the original deadline within seven days for {path} in {SETTINGS}.")
+        if due >= today:
+            allowed.add(path)
+        warnings.append(f"{row['owner']} owes the document for {path} by {due} in {SETTINGS}.")
+    return allowed
+
+
+def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
+           errors: list[str], warnings: list[str], today: date) -> dict:
+    @lru_cache(maxsize=128)
+    def document(tree: Tree, path: str) -> str:
+        return tree.read(path).decode()
+
+    def updated(doc: str) -> bool:
+        prior_text = document(base, doc) if doc in base.files else ""
+        current = content(document(head, doc))
+        return bool(current) and current != content(prior_text)
+
+    for kind, docs in after["tables"].items():
+        require(kind in flows, f"Restore {WORKFLOWS}/{kind}.json for the step tables in {SETTINGS}.")
+        for doc in docs:
+            check_table(document(head, doc), doc, flows[kind])
+
+    roots = set(before["code_roots"]) | set(after["code_roots"])
+    prior = missing(base, before, roots)
+    old = set(prior.values())
+    gaps = missing(head, after, roots)
+    new = set(gaps.values())
+    for unit in sorted(new - old):
+        errors.append(f"Map the new undocumented part {unit} to its document in {SETTINGS}.")
+
+    mappings = after["mappings"]
+    for key, docs in mappings.items():
+        require(any(matches(p, key) for p in head.files), f"Restore {key} or move its mapping in {SETTINGS}.")
+        for doc in docs:
+            require(doc in head.files and doc != key and doc not in (SETTINGS, REGISTER),
+                    f"Restore {doc} as a separate document for {key} in {SETTINGS}.")
+
+    changed = {p for p, oid in head.files.items() if base.files.get(p) != oid}
+    reason = git(head.repo, "log", "-1", "--no-merges", "--format=%(trailers:key=Doc-Impact,valueonly)",
+                 f"{base.sha}..{head.sha}").decode().strip()
+    waived = bool(re.fullmatch(r"none \([^\r\n()]*\w[^\r\n()]*\)", reason))
+    allowed = deferred(before, after, today, warnings)
+    if waived:
+        warnings.append(f"Reviewer must confirm Doc-Impact: {reason}.")
+    additions: dict[str, set[str]] = {}
+    for path in sorted(changed):
+        if path in gaps:
+            if not waived and path not in allowed and gaps[path] in old:
+                errors.append(f"Document the changed part {gaps[path]} in {SETTINGS} or explain Doc-Impact for {path}.")
+            continue
+        direct = mappings.get(path, [])
+        nearby = [doc for k, docs in mappings.items() if k.endswith("/") and matches(path, k) for doc in docs]
+        if path in prior or (path.startswith(tuple(roots)) and path not in base.files):
+            unit = part(path, roots)
+            added = additions.setdefault(unit, set())
+            added.update(doc for doc in direct or nearby if doc not in base.files)
+            require(len(added) <= 1, f"Keep one new document for {unit} in {SETTINGS}.")
+            if path in prior and not direct and not waived and not any(updated(doc) for doc in nearby):
+                errors.append(f"Update the document for {unit} and map it in {SETTINGS}.")
+        if not direct and nearby:
+            warnings.append(f"Check {', '.join(nearby)} because only its directory matches {path}.")
+        for doc in direct:
+            if updated(doc):
+                continue
+            if (waived or path in allowed) and path in base.files:
+                continue
+            errors.append(f"Update {doc} for {path} or supply a reviewed Doc-Impact reason.")
+    return {"base": len(old), "head": len(new)}
+
+
+def check(base: Tree, head: Tree) -> tuple[list[str], list[str], dict]:
     registered = bool(base.entries(REGISTER))
     old = decisions(base) if registered else {}
     new = decisions(head) if registered or head.entries(REGISTER) else {}
@@ -224,15 +393,27 @@ def check(base: Tree, head: Tree) -> tuple[list[str], list[str]]:
             errors.append(f"Restore {key} or link its superseding decision in {REGISTER}.")
 
     prior = obligations(before, base.workflows())
-    candidate = obligations(after, head.workflows())
+    flows = head.workflows()
+    candidate = obligations(after, flows)
     for path in sorted(set(after["exclusions"]) - set(before["exclusions"])):
         if f"exclusion:{path}" not in replacements:
             errors.append(f"Remove exclusion:{path} from {SETTINGS} or link its decision in {REGISTER}.")
+    for path in sorted(set(after["deferrable"]) - set(before["deferrable"])):
+        if f"deferrable:{path}" not in replacements:
+            errors.append(f"Link a decision for deferrable:{path} in {REGISTER}.")
     for key, value in prior.items():
+        if key.startswith("mappings:") and key not in candidate:
+            _, previous, doc = key.split(":")
+            if previous in base.files and previous not in head.files and any(
+                path in head.files and path not in base.files and doc in docs
+                for path, docs in after["mappings"].items()
+            ):
+                continue
         if key not in replacements and not preserved(key, value, candidate.get(key)):
             source = f"{WORKFLOWS}/{key.split(':')[1]}.json" if key.startswith(("step:", "workflow:")) else SETTINGS
             errors.append(f"Restore {key} in {source} or link its replacement in {REGISTER}.")
-    return errors, warnings
+    counts = impact(base, head, before, after, flows, errors, warnings, today)
+    return errors, warnings, counts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -242,24 +423,35 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Example:
   .venv/bin/python -m lu_machinery.docs.policy --base origin/main --json
+  .venv/bin/python -m lu_machinery.docs.policy --table guide
 Outputs: errors and warnings on stdout, no repository writes.
 Exit codes: 0 pass, 1 policy violation, 2 invalid arguments, 3 unreadable Git input.
 Related: docs/knowledge/docs-as-code.md and docs/decisions/decisions.yaml.""",
     )
-    parser.add_argument("--base", required=True, help="Trusted base commit, e.g. origin/main or its pinned SHA.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--base", help="Trusted base commit, e.g. origin/main or its pinned SHA.")
+    mode.add_argument("--table", help="Print the generated Markdown for a workflow kind, e.g. guide.")
     parser.add_argument("--head", default="HEAD", help="Candidate commit, e.g. a merge SHA (default HEAD).")
     parser.add_argument("--repo", type=Path, default=Path("."), help="Git root, e.g. . (default current directory).")
     parser.add_argument("--json", action="store_true", help="Emit errors and warnings as JSON (default plain text).")
     args = parser.parse_args(argv)
+    counts = None
     try:
-        errors, warnings = check(Tree.resolve(args.repo, args.base), Tree.resolve(args.repo, args.head))
+        head = Tree.resolve(args.repo, args.head)
+        if args.table is not None:
+            flows = head.workflows()
+            require(args.table in flows, f"Supply a workflow in {WORKFLOWS} for the requested kind.")
+            markdown = table(flows[args.table])
+            print(json.dumps({"markdown": markdown}) if args.json else markdown)
+            return 0
+        errors, warnings, counts = check(Tree.resolve(args.repo, args.base), head)
         status = int(bool(errors))
     except ValueError as exc:
         errors, warnings, status = [str(exc)], [], 1
     except (OSError, subprocess.SubprocessError):
         errors, warnings, status = ["Make both commits and their files available locally."], [], 3
     if args.json:
-        print(json.dumps({"errors": errors, "warnings": warnings}))
+        print(json.dumps({"errors": errors, "warnings": warnings, "undocumented": counts}))
     else:
         for message in warnings:
             print("Warning:", catalogue.shown(message))

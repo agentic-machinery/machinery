@@ -37,3 +37,44 @@ Reordering existing steps requires a `workflow:<kind>` decision.
 A link covers only the named obligations in the change that introduces it.
 Reviewers verify the source and rationale. Changing a proof requires that
 review even when the new proof appears stronger.
+
+## Finding and updating a document
+
+Run `.venv/bin/python -m lu_machinery.docs.find --file src/main.py --json`
+from a checkout to see the file's documents and active decisions at HEAD.
+Use `kind: standing` for a review date or `kind: technical` for an expiry.
+Existing decisions without a kind keep their date convention.
+
+Change each exactly mapped document with its code. Editing a date alone does
+not count. If behaviour stayed the same, use a single commit trailer such as
+`Doc-Impact: none (renamed a local variable)`. The reviewer must confirm the
+reason. A directory match warns. On a rename or split, move the mapping to
+the new files in the same change and update the document. Deleting a path
+while leaving its mapping behind fails.
+
+List source directories with trailing slashes under `code_roots`. Each
+unmapped file directly under a root counts as one part. Deeper files count
+once per immediate directory. The checker computes both counts from Git.
+A new undocumented part always fails. For changes to older undocumented
+parts, update the document for just the affected part, adding at most one
+new document per part, and map it in the settings.
+
+Only ordinary code listed under `deferrable` in the trusted base is eligible
+for an urgent deferral. Never list safety or publication code. Eligibility
+needs a linked decision naming `deferrable:<path>`. Under `deferrals`, map
+the eligible path to `owner`, `reason` and `due` (an ISO date within seven
+days). Remove the entry when the document lands.
+
+## Generating a step table
+
+For a workflow named guide, map `guide` to a list of Markdown documents
+under `tables`. Run the following command and paste its complete output,
+including the markers, into each listed document.
+
+```sh
+.venv/bin/python -m lu_machinery.docs.policy --table guide
+```
+
+The phase column separates proof before publication from the later check
+of the live page. A changed or missing table fails. Keep required steps out
+of sections that describe optional or skipped work.
