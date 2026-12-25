@@ -15,13 +15,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib
 import json
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,65 +33,149 @@ if TYPE_CHECKING:
     from lu_machinery.review.scope_baseline import ScopeBaseline
     from lu_machinery.review.target_resolution import ReviewTarget
 
-_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
-    "json_depth": ("lu_machinery.common.json_depth", None),
-    "sanitized_git_env": ("lu_machinery.common.git_context", "sanitized_git_env"),
-    "MachineryConfigError": ("lu_machinery.common.repo_root", "MachineryConfigError"),
-    "kernel_follows_write_path": ("lu_machinery.common.task_store_paths", "kernel_follows_write_path"),
-    "require_not_direct_task_store_path": ("lu_machinery.common.task_store_paths", "require_not_direct_task_store_path"),
-    "tasks_dir": ("lu_machinery.common.task_store_paths", "tasks_dir"),
-    "write_path_argument": ("lu_machinery.common.task_store_paths", "write_path_argument"),
-    "claude_account_lane": ("lu_machinery.fleet.claude_account_lane", None),
-    "credit_lane": ("lu_machinery.fleet.credit_lane", None),
-    "UNKNOWN_AUTHOR_FAMILY": ("lu_machinery.identity", "UNKNOWN_AUTHOR_FAMILY"),
-    "resolve_author_family": ("lu_machinery.identity", "resolve_author_family"),
-    "compute_target_input_fingerprint": ("lu_machinery.review.evidence", "compute_target_input_fingerprint"),
-    "FindingEvent": ("lu_machinery.review.findings", "FindingEvent"),
-    "FindingsLedger": ("lu_machinery.review.findings", "FindingsLedger"),
-    "FindingsLedgerError": ("lu_machinery.review.findings", "FindingsLedgerError"),
-    "REVIEW_SELECTION_PROFILES": ("lu_machinery.review.model_catalog", "REVIEW_SELECTION_PROFILES"),
-    "VALID_REVIEW_PROFILES": ("lu_machinery.review.model_catalog", "VALID_REVIEW_PROFILES"),
-    "VALID_RISKS": ("lu_machinery.review.model_catalog", "VALID_RISKS"),
-    "invocation_model": ("lu_machinery.review.model_catalog", "invocation_model"),
-    "BranchFactsError": ("lu_machinery.review.record_cf_verdict", "BranchFactsError"),
-    "authorship_exclude_sha": ("lu_machinery.review.record_cf_verdict", "authorship_exclude_sha"),
-    "collect_branch_review_facts": ("lu_machinery.review.record_cf_verdict", "collect_branch_review_facts"),
-    "refuse_excluded_only_range": ("lu_machinery.review.record_cf_verdict", "refuse_excluded_only_range"),
-    "REVIEW_CANDIDATES": ("lu_machinery.review.reviewer_resolver", "REVIEW_CANDIDATES"),
-    "RedTeamResolution": ("lu_machinery.review.reviewer_resolver", "RedTeamResolution"),
-    "ResolverInputs": ("lu_machinery.review.reviewer_resolver", "ResolverInputs"),
-    "resolve_reviewer": ("lu_machinery.review.reviewer_resolver", "resolve_reviewer"),
-    "ScopeBaseline": ("lu_machinery.review.scope_baseline", "ScopeBaseline"),
-    "check_cycle_convergence_breaker": ("lu_machinery.review.scope_baseline", "check_cycle_convergence_breaker"),
-    "check_expansion_breaker": ("lu_machinery.review.scope_baseline", "check_expansion_breaker"),
-    "git_changed_paths": ("lu_machinery.review.security_paths", "git_changed_paths"),
-    "ReviewTarget": ("lu_machinery.review.target_resolution", "ReviewTarget"),
-    "TargetResolutionError": ("lu_machinery.review.target_resolution", "TargetResolutionError"),
-    "_origin_github_repo": ("lu_machinery.review.target_resolution", "_origin_github_repo"),
-    "diff_against_base": ("lu_machinery.review.target_resolution", "diff_against_base"),
-    "repository_target_error": ("lu_machinery.review.target_resolution", "repository_target_error"),
-    "resolve_branch_target": ("lu_machinery.review.target_resolution", "resolve_branch_target"),
-    "resolve_local_target": ("lu_machinery.review.target_resolution", "resolve_local_target"),
-    "resolve_review_repository": ("lu_machinery.review.target_resolution", "resolve_review_repository"),
-    "resolve_review_target": ("lu_machinery.review.target_resolution", "resolve_review_target"),
-    "rev_parse": ("lu_machinery.review.target_resolution", "rev_parse"),
+
+def _load_common(name: str) -> Any:
+    if name == "json_depth":
+        from lu_machinery.common import json_depth
+
+        return json_depth
+    if name == "sanitized_git_env":
+        from lu_machinery.common.git_context import sanitized_git_env
+
+        return sanitized_git_env
+    if name == "MachineryConfigError":
+        from lu_machinery.common.repo_root import MachineryConfigError
+
+        return MachineryConfigError
+    from lu_machinery.common import task_store_paths
+
+    return getattr(task_store_paths, name)
+
+
+def _load_fleet_or_identity(name: str) -> Any:
+    if name == "claude_account_lane":
+        from lu_machinery.fleet import claude_account_lane
+
+        return claude_account_lane
+    if name == "credit_lane":
+        from lu_machinery.fleet import credit_lane
+
+        return credit_lane
+    from lu_machinery import identity
+
+    return getattr(identity, name)
+
+
+def _load_review_symbol(name: str) -> Any:
+    if name == "compute_target_input_fingerprint":
+        from lu_machinery.review.evidence import compute_target_input_fingerprint
+
+        return compute_target_input_fingerprint
+    if name in {"FindingEvent", "FindingsLedger", "FindingsLedgerError"}:
+        from lu_machinery.review import findings
+
+        return getattr(findings, name)
+    if name in {"REVIEW_SELECTION_PROFILES", "VALID_REVIEW_PROFILES", "VALID_RISKS", "invocation_model"}:
+        from lu_machinery.review import model_catalog
+
+        return getattr(model_catalog, name)
+    if name in {
+        "BranchFactsError",
+        "authorship_exclude_sha",
+        "collect_branch_review_facts",
+        "refuse_excluded_only_range",
+    }:
+        from lu_machinery.review import record_cf_verdict
+
+        return getattr(record_cf_verdict, name)
+    if name in {"REVIEW_CANDIDATES", "RedTeamResolution", "ResolverInputs", "resolve_reviewer"}:
+        from lu_machinery.review import reviewer_resolver
+
+        return getattr(reviewer_resolver, name)
+    if name in {"ScopeBaseline", "check_cycle_convergence_breaker", "check_expansion_breaker"}:
+        from lu_machinery.review import scope_baseline
+
+        return getattr(scope_baseline, name)
+    if name == "git_changed_paths":
+        from lu_machinery.review.security_paths import git_changed_paths
+
+        return git_changed_paths
+    from lu_machinery.review import target_resolution
+
+    return getattr(target_resolution, name)
+
+
+_LAZY_LOADERS: dict[str, Callable[[str], Any]] = {
+    **dict.fromkeys(
+        (
+            "json_depth",
+            "sanitized_git_env",
+            "MachineryConfigError",
+            "kernel_follows_write_path",
+            "require_not_direct_task_store_path",
+            "tasks_dir",
+            "write_path_argument",
+        ),
+        _load_common,
+    ),
+    **dict.fromkeys(
+        ("claude_account_lane", "credit_lane", "UNKNOWN_AUTHOR_FAMILY", "resolve_author_family"),
+        _load_fleet_or_identity,
+    ),
+    **dict.fromkeys(
+        (
+            "compute_target_input_fingerprint",
+            "FindingEvent",
+            "FindingsLedger",
+            "FindingsLedgerError",
+            "REVIEW_SELECTION_PROFILES",
+            "VALID_REVIEW_PROFILES",
+            "VALID_RISKS",
+            "invocation_model",
+            "BranchFactsError",
+            "authorship_exclude_sha",
+            "collect_branch_review_facts",
+            "refuse_excluded_only_range",
+            "REVIEW_CANDIDATES",
+            "RedTeamResolution",
+            "ResolverInputs",
+            "resolve_reviewer",
+            "ScopeBaseline",
+            "check_cycle_convergence_breaker",
+            "check_expansion_breaker",
+            "git_changed_paths",
+            "ReviewTarget",
+            "TargetResolutionError",
+            "_origin_github_repo",
+            "diff_against_base",
+            "repository_target_error",
+            "resolve_branch_target",
+            "resolve_local_target",
+            "resolve_review_repository",
+            "resolve_review_target",
+            "rev_parse",
+        ),
+        _load_review_symbol,
+    ),
 }
+_LAZY_CACHE: dict[str, Any] = {}
 
 
 def __getattr__(name: str) -> Any:
-    target = _LAZY_EXPORTS.get(name)
-    if target is None:
+    if name in _LAZY_CACHE:
+        return _LAZY_CACHE[name]
+    loader = _LAZY_LOADERS.get(name)
+    if loader is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module_name, attr_name = target
-    mod = importlib.import_module(module_name)
-    value = mod if attr_name is None else getattr(mod, attr_name)
-    globals()[name] = value
+    value = loader(name)
+    _LAZY_CACHE[name] = value
     return value
 
 
 def _lazy(name: str) -> Any:
-    if name in globals():
-        return globals()[name]
+    mod = sys.modules[__name__]
+    if name in mod.__dict__:
+        return mod.__dict__[name]
     return __getattr__(name)
 
 

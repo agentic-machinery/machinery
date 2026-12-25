@@ -45,7 +45,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 
 from lu_machinery.agent_runtime.agent_identity import resolve_retired_agent_alias
 from lu_machinery.common import json_depth
@@ -127,7 +127,7 @@ def _finite_float(token: str) -> float:
     return value
 
 
-_REVERSE_LEDGER_CHUNK_BYTES = 64 * 1024
+_REVERSE_LEDGER_CHUNK_BYTES = 64 * 1024  # not-a-parameter: fixed reverse-scan I/O read buffer size
 _STATS_ROWS_DIR = "model-stats"
 _STATS_PUBLICATIONS_FILE = "publications.jsonl"
 _STATS_ROWS_FILE = "rows.jsonl"
@@ -1012,8 +1012,19 @@ REVIEW_LADDERS: dict[str, tuple[tuple[ReviewerCandidate, ...], ...]] = _LiveCata
 _SCHEDULER_POLICY: dict[str, Any] = _LiveCatalogDict(_live_scheduler_policy)
 
 
+if TYPE_CHECKING:
+    FORMAL_CURSOR_REVIEW_MODELS: frozenset[str]
+    OPENAI_FRONTIER: ReviewerCandidate
+    DEFAULT_CODE_LADDER: tuple[tuple[ReviewerCandidate, ...], ...]
+    CRITICAL_CODE_LADDER: tuple[tuple[ReviewerCandidate, ...], ...]
+
+_LAZY_CONSTANTS: dict[str, Any] = {}
+
+
 def __getattr__(name: str) -> Any:
     """Resolve legacy catalog-derived module constants lazily so importing the module parses no YAML."""
+    if name in _LAZY_CONSTANTS:
+        return _LAZY_CONSTANTS[name]
     if name == "FORMAL_CURSOR_REVIEW_MODELS":
         value: Any = formal_cursor_review_models()
     elif name == "OPENAI_FRONTIER":
@@ -1024,7 +1035,7 @@ def __getattr__(name: str) -> Any:
         value = REVIEW_LADDERS["critical"]
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    globals()[name] = value
+    _LAZY_CONSTANTS[name] = value
     return value
 
 _HEALTH_RANK: dict[str, int] = {"healthy": 0, "degraded": 1, "near_cap": 2, "degraded_telemetry": 3, "unhealthy": 4}
