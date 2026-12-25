@@ -1706,7 +1706,7 @@ class ArtifactStore:
                 if time.monotonic() - started >= max_seconds:
                     n["stopped_at_limit"] = True
                     break
-                time.sleep(RETENTION_PAUSE_SECONDS)
+                time.sleep(RETENTION_PAUSE_SECONDS)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
             batch = pending[done : done + size]
             done += len(batch)
             outcomes, held = self._expire_batch(
@@ -1937,12 +1937,12 @@ class ArtifactStore:
             locked_at = time.monotonic()
             rows = self._candidate_rows(batch_sql, params, ids, cited, held_sha)
             for artifact_id in ids:
-                row = rows.get(artifact_id)
-                outcome = self._grace_outcome(row, mtime_floor)
-                if outcome is not None:
-                    outcomes[artifact_id] = outcome
+                current = rows.get(artifact_id)
+                outcome = self._grace_outcome(current, mtime_floor)
+                if current is None or outcome is not None:
+                    outcomes[artifact_id] = outcome or "changed"
                     continue
-                klass = str(row["retention_class"])
+                klass = str(current["retention_class"])
                 if not klass.startswith(RETENTION_EXPIRED_PREFIX):
                     self._conn.execute(
                         "UPDATE artifacts SET retention_class = ? WHERE artifact_id = ?",
@@ -1952,22 +1952,22 @@ class ArtifactStore:
         marked = [artifact_id for artifact_id in ids if artifact_id not in outcomes]
         if not marked:
             return outcomes, held
-        time.sleep(RETENTION_PAUSE_SECONDS)
+        time.sleep(RETENTION_PAUSE_SECONDS)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         with self._transaction():
             locked_at = time.monotonic()
             rows = self._candidate_rows(batch_sql, params, marked, cited, held_sha)
             for artifact_id in marked:
-                row = rows.get(artifact_id)
-                outcome = self._grace_outcome(row, mtime_floor)
-                if outcome is None:
-                    path = self.blob_path_for(str(row["sha256"]))
+                current = rows.get(artifact_id)
+                outcome = self._grace_outcome(current, mtime_floor)
+                if current is not None and outcome is None:
+                    path = self.blob_path_for(str(current["sha256"]))
                     uncopied = backup_dir is not None and artifact_id not in copied and path.is_file()
-                    if uncopied or not str(row["retention_class"]).startswith(RETENTION_EXPIRED_PREFIX):
+                    if uncopied or not str(current["retention_class"]).startswith(RETENTION_EXPIRED_PREFIX):
                         outcome = "changed"
+                    else:
+                        path.unlink(missing_ok=True)
                 if outcome is not None:
                     self._restore_if_present(artifact_id)
-                else:
-                    path.unlink(missing_ok=True)
                 outcomes[artifact_id] = outcome or "removed"
         return outcomes, max(held, time.monotonic() - locked_at)
 
