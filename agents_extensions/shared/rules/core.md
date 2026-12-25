@@ -59,7 +59,7 @@ Policy here and in `model-assignment.md`, whose approval a change needs; facts i
 - AGY never via OpenRouter. Gemma is live for hramatka only, through OpenCode; not a review, consultation or Ukrainian-language seat. <!-- p2-glm: M08 -->
 - DeepSeek: latest V4.1 Flash only, for coding through opencode on the direct API or OpenRouter (US provider allow-list); never with private-repository content or secrets. Review-of-record and Ukrainian work need measured evidence first. <!-- p2-others: M18 -->
 - Cursor Auto runs only a well-defined write implementation dispatch with owned paths and a green DoR card. Run `cursor-agent` only on the designated primary host. Cursor pins no formal reviewer. <!-- p2-cursor: M23 -->
-- Grok is closed for the fleet: never dispatch it, in any role. Haiku takes only typed work; dispatch refuses the rest (#2643). Resolve `routine_mechanical` for lockfile, pointer and smoke work (no advisory seat), `mechanical_classification` for CI and issue/DoR triage, `readonly_recon` for search. <!-- p2-retired: M05 -->
+- Grok: only 4.8 or newer, after its test here; 4.7 and older are refused. It never writes or judges Ukrainian. Haiku takes only typed work; dispatch refuses the rest (#2643). Resolve `routine_mechanical` for lockfile, pointer and smoke work (no advisory seat), `mechanical_classification` for CI and issue/DoR triage, `readonly_recon` for search. <!-- p2-retired: M05 -->
 - At a limit use an eligible `agent_fallback_substitutions.yaml` route, else the same model on another harness or an equivalent lane; record model/family/harness/reason. Never drop work silently or exceed caps. <!-- p2-capacity: O17 -->
 
 ## P3 — Definition of Ready and Definition of Done
