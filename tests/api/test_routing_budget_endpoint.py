@@ -445,7 +445,7 @@ def test_unavailable_reset_source_does_not_read_as_empty(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(("tolerance", "reason"), [(None, "plan"), ("3600", "plan_invalid")])
-def test_routing_budget_reports_drain_plan_reset_jitter(monkeypatch, tmp_path, tolerance, reason):
+def test_routing_budget_reports_drain_plan_reset_jitter(monkeypatch, tmp_path, tolerance, reason, even_use):
     """Defect class: one-second provider jitter silently unbinds a drain plan."""
     _configure(monkeypatch, tmp_path, [])
     now = datetime.now(UTC).replace(microsecond=0)
@@ -492,7 +492,8 @@ def test_routing_budget_reports_drain_plan_reset_jitter(monkeypatch, tmp_path, t
         assert row["spend_allowed"] is False
         assert row["cto_reserve_pct"] == 15
         assert row["unspent_headroom"]["status"] == "red"
-        assert row["unspent_headroom"]["projected_left_pct"] == 30
+        # The forecast ends at the plan's deadline while the plan is bound, else at the reset.
+        assert row["unspent_headroom"]["projected_left_pct"] == (50 if reason == "plan" else 30)
     served_accounts = payload["subscriptions"]["providers"][0]["accounts"]
     assert [row["unspent_headroom"] for row in served_accounts] == [
         pools["claude:a"]["unspent_headroom"], pools["claude:b"]["unspent_headroom"],

@@ -505,7 +505,7 @@ def test_per_account_in_flight_is_never_reported_as_the_lane_aggregate(tmp_path:
     }
 
 
-def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monkeypatch, tmp_path) -> None:
+def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monkeypatch, tmp_path, even_use) -> None:
     """Defect class: one meter masks an independent pool's pace or exhaustion.
 
     AGY answers 429 for Claude/GPT models while that quota's five-hour window is used
@@ -649,7 +649,7 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
     ],
 )
 def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
-    monkeypatch, tmp_path, case, target_reason, status, target_verdict, spend_allowed,
+    monkeypatch, tmp_path, case, target_reason, status, target_verdict, spend_allowed, even_use,
 ):
     """Defect class: an invalid or active drain hides early exhaustion or near-cap evidence.
 
@@ -919,6 +919,8 @@ def test_hot_pool_with_headroom_is_never_refused_spend(monkeypatch, tmp_path) ->
 
     now = datetime(2026, 12, 2, 13, 21, tzinfo=UTC)
     rows = [{"account": "Grok+Cursor", **_deficit_row(now, 50.0)}, {"account": "AGY Gemini", **_deficit_row(now, 50.0)}]
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(
+        lambda _pool: [(40.0, now + timedelta(hours=72), now - timedelta(hours=4.8))]))
     snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "x", "accounts": rows}]}
     monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
     monkeypatch.delenv(subscriptions.DRAIN_PLAN_ENV, raising=False)
@@ -1678,55 +1680,56 @@ def test_token_estimate_reading_requires_a_usd_amount_a_known_route_and_a_midnig
             subscriptions._credit_model("codex:a:api_credit", {**good, **bad})
 
 
-@pytest.mark.parametrize(("used", "seconds", "lasts", "elapsed", "expected"), [
-    (47.6, 72 * 3600, True, 0, ("red", 5, "unspent_urgent")),
-    (47.6, 72 * 3600 + 1, True, 0, ("amber", 5, "unspent_headroom")),
-    (47.6, 72 * 3600 + 1, True, 1, ("red", 5, "unspent_urgent")),
-    (47.8, 72 * 3600, True, 0, ("green", 4, "on_pace")),
-    # Final-day (<= 24h) threshold catches 2%-4% unspent headroom that was previously shown green.
-    (48.2, 24 * 3600, True, 0, ("red", 4, "unspent_urgent")),
-    (49.0, 3600, True, 0, ("red", 2, "unspent_urgent")),
-    (49.6, 3600, True, 0, ("green", 1, "on_pace")),
-    (55, 60, False, 0, ("runs_out", 0, "runs_out_before_reset")),
-    (45, 59, True, 60, ("unknown", None, "reset_passed")),
-    (45, None, True, 0, ("unknown", 10, "reset_unknown")),
-    (45, 60, None, 0, ("unknown", None, "no_pace")),
-    (None, 60, True, 0, ("unknown", None, "leftover_unknown")),
+@pytest.mark.parametrize(("used", "hours", "burn", "elapsed_s", "expected"), [
+    (40.0, 72, 55 / 72, 0, ("red", 5, "unspent_urgent")),
+    (40.0, 73, 55 / 73, 0, ("amber", 5, "unspent_headroom")),
+    (40.0, 72.1, 55 / 72.1, 600, ("red", 5, "unspent_urgent")),
+    (40.0, 72, 55.6 / 72, 0, ("green", 4, "on_pace")),
+    # Two to four percent left matter only in the last day.
+    (72.0, 24, 1.0, 0, ("red", 4, "unspent_urgent")),
+    (97.0, 2, 0.5, 0, ("red", 2, "unspent_urgent")),
+    (98.0, 2, 0.5, 0, ("green", 1, "on_pace")),
+    # An account that runs out within an hour of its reset is on pace; earlier is too early.
+    (50.0, 50, 50 / 49.5, 0, ("green", 0, "on_pace")),
+    (50.0, 50, 50 / 48.5, 0, ("runs_out", 0, "runs_out_before_reset")),
+    (45.0, 0.1, 1.0, 600, ("unknown", None, "reset_passed")),
+    (45.0, None, 1.0, 0, ("unknown", None, "reset_unknown")),
+    (45.0, 60, None, 0, ("unknown", None, "recent_use_unknown")),
+    (None, 60, 1.0, 0, ("unknown", None, "no_weekly")),
+    (100.0, 60, None, 0, ("runs_out", 0, "weekly_used_up")),
 ])
-def test_unspent_headroom_uses_display_rounding_and_current_reset(used, seconds, lasts, elapsed, expected):
-    """Defect class: warning drift at the rounding or urgency boundary, final-day 2-4% leftover hidden
-    as green, or a stale reset shown as green."""
-    now = datetime.now(UTC)
-    row = {
-        "reading": {"status": "fresh", "age_s": 0, "read_at": now.isoformat()},
-        "weekly": {"status": "ok", "used_pct": used, "resets_in_s": seconds},
-        "pace": {"status": "ok", "expected_used_pct": 50, "lasts_to_reset": lasts},
-    }
-    thresholds = subscriptions.read_pace_config()["unspent_headroom"]
-    warning = subscriptions.unspent_headroom(row, thresholds, now=now + timedelta(seconds=elapsed), elapsed_s=elapsed)
-    assert (warning["status"], warning["projected_left_pct"], warning["reason"]) == expected
+def test_the_forecast_changes_colour_at_its_limits(used, hours, burn, elapsed_s, expected):
+    """Defect class: the forecast drifts at a rounding or urgency limit, or invents a number it cannot know."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    weekly = {"status": "ok", "used_pct": used, "resets_at": None if hours is None else (now + timedelta(hours=hours)).isoformat()}
+    forecast = subscriptions._forecast(
+        {"status": "fresh", "age_s": 0, "read_at": now.isoformat()}, weekly, burn, None,
+        subscriptions.read_pace_config()["unspent_headroom"], now + timedelta(seconds=elapsed_s))
+    assert (forecast["status"], forecast["projected_left_pct"], forecast["reason"]) == expected
 
 
-def test_unspent_headroom_withdraws_stale_and_unconfigured_warnings(tmp_path):
-    """Defect class: stale allowance or invalid warning thresholds publish actionable colors or alter dispatch targets."""
-    now = datetime.now(UTC)
-    row = {
-        "reading": {"status": "fresh", "age_s": 900, "read_at": (now - timedelta(seconds=900)).isoformat()},
-        "weekly": {"status": "ok", "used_pct": 49.6, "resets_in_s": 3600},
-        "pace": {"status": "ok", "expected_used_pct": 50, "lasts_to_reset": True},
-    }
+def test_a_forecast_is_withdrawn_without_a_current_reading_or_limits(tmp_path):
+    """Defect class: a stale allowance or invalid warning limits still publish a colour, or alter dispatch targets."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    reading = {"status": "fresh", "age_s": 900, "read_at": (now - timedelta(seconds=900)).isoformat()}
+    weekly = {"status": "ok", "used_pct": 40.0, "resets_at": (now + timedelta(hours=60)).isoformat()}
     config = subscriptions.read_pace_config()
-    thresholds = config["unspent_headroom"]
-    assert subscriptions.unspent_headroom(row, thresholds, now=now)["status"] == "green"
-    assert subscriptions.unspent_headroom(row, thresholds, now=now + timedelta(seconds=1))["reason"] == "stale"
-    assert subscriptions.unspent_headroom({**row, "reading": {}}, thresholds, now=now)["reason"] == "no_reading"
-    assert subscriptions.unspent_headroom({**row, "weekly": {}}, thresholds, now=now)["reason"] == "no_weekly"
+    limits = config["unspent_headroom"]
+
+    def judged(reading=reading, weekly=weekly, limits=limits, now=now):
+        return subscriptions._forecast(reading, weekly, 1.0, None, limits, now)
+
+    assert judged()["status"] == "green"
+    assert judged(now=now + timedelta(seconds=1))["reason"] == "stale"
+    assert judged(reading={"status": "stale", "age_s": 10, "read_at": now.isoformat()})["reason"] == "stale"
+    assert judged(reading={})["reason"] == "no_reading"
+    assert judged(weekly={})["reason"] == "no_weekly"
     path = tmp_path / "pool_pace.yaml"
     path.write_text(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8").replace(
         "material_leftover_pct: 5", "material_leftover_pct: false"), encoding="utf-8")
     invalid_warning = subscriptions.read_pace_config(path)
     assert invalid_warning == {**config, "unspent_headroom": None}
-    assert subscriptions.unspent_headroom(row, None, now=now)["reason"] == "headroom_config_unavailable"
+    assert judged(limits=None)["reason"] == "headroom_config_unavailable"
     with pytest.raises(ConfigOverrideError, match=r"unspent_headroom\.material_leftover_pct"):
         validate_config(path.name, yaml.safe_load(path.read_text(encoding="utf-8")), path)
     # Unknown keys in unspent_headroom are still refused by schema validation.

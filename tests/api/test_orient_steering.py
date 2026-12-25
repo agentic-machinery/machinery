@@ -166,19 +166,18 @@ def test_steering_freshness_coverage_and_ready_now_gaps(tmp_path, monkeypatch, c
     assert planning._workers(ctx, {}) is None
 
 
-def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_path, monkeypatch):
+def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_path, monkeypatch, even_use):
     """Defect class: warnings are buried in catalog order or live work is counted against the wrong account."""
     ctx = fixture_context(tmp_path)
     reset = 3 * 86400
 
     def account(name, used, seconds, *, status="fresh"):
         return {
-            "account": name, "reading": {"status": status, "age_s": 0},
-            "weekly": {"status": "ok", "used_pct": used, "resets_in_s": seconds},
-            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 50},
+            "account": name, "reading": {"status": status, "age_s": 0, "read_at": _NOW.isoformat()},
+            "weekly": {"status": "ok", "used_pct": used, "resets_at": (_NOW + timedelta(seconds=seconds)).isoformat()},
         }
 
-    accounts = [account("Claude a", 40, reset + 3600), account("Claude b", 49, reset - 3600),
+    accounts = [account("Claude a", 40, reset + 3600), account("Claude b", 57, reset - 3600),
                 account("Codex a", 35, reset - 3600), account("Codex b", 35, reset, status="stale"),
                 account("AGY Gemini", 35, reset - 3601)]
     monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_: {"providers": [{"accounts": accounts}]})
@@ -194,15 +193,29 @@ def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_
     packet = orient_steering.build_packet(ctx, now=_NOW)
     rows = packet["sections"]["pools"]["pools"]
     assert [row["pool"] for row in rows][:3] == ["agy:gemini", "codex:a", "claude:a"]
-    assert set(row["pool"] for row in rows) == set(subscriptions.active_pool_ids().values())
+    assert set(row["pool"] for row in rows) == set(subscriptions.active_pool_ids().values()) - {"grok"}
     assert [(row["unspent_headroom"]["status"], row["live_workers"]) for row in rows[:3]] == [
         ("red", 1), ("red", 1), ("amber", 1),
     ]
     assert next(row for row in rows if row["pool"] == "codex:b")["unspent_headroom"]["status"] == "unknown"
     text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
     pools = text.splitlines()[2]
-    assert "codex:a=red(30% projected, 71h to reset, workers=1)" in pools
+    assert "codex:a=red(39% projected, 71h to reset, workers=1)" in pools
     assert pools.index("codex:a=red") < pools.index("claude:a=amber")
+    assert "codex:b=unknown(no forecast: " in pools
+
+    # Defect class: the text says "0% projected" and drops the time when the account runs dry.
+    rows[0]["unspent_headroom"] = subscriptions._headroom(
+        "runs_out", "runs_out_before_reset", 0, 3600.0, used_pct=20.0, burn_pct_per_hour=4.5,
+        runs_out_at="2026-12-25T18:00:00Z", short_s=7200.0, ends_with="reset")
+    text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
+    assert f"{rows[0]['pool']}=runs_out(used up 2026-12-25T18:00Z, " in text
+    # Defect class: an account at its cap reads as a projection, and the short text gives no reason for "unknown".
+    rows[0]["unspent_headroom"] = subscriptions._headroom("runs_out", "weekly_used_up", 0, 3600.0, used_pct=100.0)
+    text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
+    assert f"{rows[0]['pool']}=runs_out(used up, " in text
+    short = "\n".join(orient_steering._lines(packet, detail=0, profile="cto"))
+    assert f"{rows[0]['pool']}=runs_out(used up/" in short and "codex:b=unknown(? " in short
 
     active["live_by_server"] = None
     packet = orient_steering.build_packet(ctx, now=_NOW)

@@ -57,6 +57,11 @@ Use account a up before its reset and close account b:
   `weekly_resets_at` stays), its `deadline` ends and the pool's own target applies again
   (`target_reason: reset`). To set a deadline for the new allowance, also set `after` to the time of
   that reset or later. `conserve` and `cto_reserve_pct` stay until you remove them or the window ends.
+- **Reset by hand**: Monitor finds it in its readings. If it missed one, or saw it late, write the time
+  into the account's entry: `"reset_at": "<time of the reset>"`. An entry may hold only that and
+  `window_resets_at`. The even line, the target and the forecast then start at that time. Such an entry closes
+  nothing: once its week is over it is ignored, and `plan_problem` reads `other_window` until you remove it. A Monitor older
+  than this field reads the entry as `plan_invalid`, so write it only after the release.
 - **Close**: `conserve: true` makes the pool's verdict `near_cap` with `pace_reason`
   `conserve` until its window resets. No automatic Claude work goes to it: the resolver
   excludes its Claude seats ("pool closed by its bound plan (conserve)"), the pick skips it,
@@ -65,6 +70,10 @@ Use account a up before its reset and close account b:
   Leave the deadline out, because a deadline in the past invalidates the entry and reopens the pool.
 - **Reopen**: remove `conserve` from the entry. A closure also ends when the window it is
   bound to resets (the entry reads `plan_stale`).
+- **Forecast**: `unspent_headroom` is the only forecast of a pool, and `text` says it in one sentence:
+  the use of the last six hours at most, never from before the last reset, continued to the weekly
+  reset or the plan's coming deadline. With less than an hour of readings it says so and has no number.
+  The pages, the pace route and the limits list show this one.
 - **Expired or invalid entry**: a deadline in the past, a malformed entry or a bad tolerance
   setting reads `target_reason: plan_invalid` (`spend_allowed` false). The pool keeps its
   own reset target; an invalid entry closes nothing. Refresh the file before its deadlines pass.
@@ -82,7 +91,9 @@ Use account a up before its reset and close account b:
 `GET /api/state/routing-budget`:
 
 - `pools.<pool>`: `status`, `pace_reason` (`conserve`, `cto_reserve`, `behind_target`, ...),
-  `target_reason` (`plan`, `plan_stale`, `plan_invalid`, `reset`) and `conserve`.
+  `target_reason` (`plan`, `plan_stale`, `plan_invalid`, `reset`) and `conserve`. `plan_problem`
+  says why a plan does not steer the pool: `file_unreadable`, `entry_unreadable`, `deadline_passed`,
+  `other_window` or `setting_invalid`.
   `plan_window_resets_at` is the window a readable plan entry is bound to (null without
   one); beside `weekly_resets_at` it shows a stale binding. The Subscriptions page's pool
   verdict names both for a `plan_stale` or `plan_invalid` entry.
