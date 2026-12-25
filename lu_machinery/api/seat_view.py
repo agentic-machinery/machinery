@@ -650,7 +650,7 @@ def _stored_work_sources(
             running_tuple = (
                 {
                     "readable": r_state != "unknown",
-                    "complete": r_state == "fresh",
+                    "complete": r_state == "fresh" and isinstance(running_raw.get("items"), list),
                     "queue_readable": running_raw.get("waiting") is not None,
                     "items": running_raw.get("items") if isinstance(running_raw.get("items"), list) else [],
                 },
@@ -677,11 +677,21 @@ def _stored_work_sources(
             )
         return running_tuple, ended_tuple, (max(bounds) if bounds else default_bound)
 
-    return (
-        fleet_workers_router.stored_work(ctx, fleet_workers_router.RUNNING_WORK),
-        fleet_workers_router.stored_work(ctx, fleet_workers_router.ENDED_WORK),
-        default_bound,
-    )
+    # The worker reading may be older than GitHub's last word on a repository, so its rows are checked again here.
+    confirmed = git_hygiene_router.confirmed_public_by_key(ctx)
+
+    def stored(which: tuple[str]) -> tuple[dict[str, Any], float] | None:
+        reading = fleet_workers_router.stored_work(ctx, which)
+        if reading is None:
+            return None
+        work = {**reading[0], "items": [dict(item) for item in reading[0].get("items") or () if isinstance(item, Mapping)]}
+        snapshot_store._withhold_unconfirmed_titles({"running": work}, confirmed)
+        # ``complete`` speaks of this server's own store. A server that did not report, or not in full, is a gap too.
+        reports_whole = all(report.get("complete") is True for report in work.get("server_reports") or ())
+        work["complete"] = work.get("complete") is True and not work.get("unseen_servers") and reports_whole
+        return work, reading[1]
+
+    return stored(fleet_workers_router.RUNNING_WORK), stored(fleet_workers_router.ENDED_WORK), default_bound
 
 
 def _tasks_section(ctx: MonitorContext, seat: str, now: datetime) -> tuple[dict[str, Any], set[str]]:
@@ -1152,50 +1162,21 @@ def _cached_server_health(ctx: MonitorContext, now: datetime) -> tuple[dict[str,
 
 
 def _live_workers_by_server(ctx: MonitorContext, now: datetime) -> dict[str, int] | None:
-    if snapshot_store.is_snapshot_serve_mode(ctx):
-        brief = _read_snapshot_json(ctx, "monitor:brief:v1", now)
-        if brief is None:
-            return None
-        payload, brief_age, record = brief
-        running = payload.get("running")
-        if not isinstance(running, Mapping) or running.get("state") == "unknown":
-            return None
-        r_bound = (
-            float(running["bound_s"])
-            if isinstance(running.get("bound_s"), (int, float)) and running["bound_s"] > 0
-            else (record.stale_after_s if record.stale_after_s > 0 else float(fleet_workers_router.WORKERS_SNAPSHOT_STALE_AFTER_S))
-        )
-        r_age = (
-            float(running["age_s"]) + brief_age
-            if isinstance(running.get("age_s"), (int, float))
-            else brief_age
-        )
-        if r_age > r_bound:
-            return None
-        counts_map: dict[str, int] = {}
-        items = running.get("items")
-        if not isinstance(items, list):
-            return None
-        for item in items:
-            if not isinstance(item, Mapping):
-                continue
-            if item.get("state") in ("waiting", "waiting_gone", "gone"):
-                continue
-            srv = item.get("server")
-            key = srv if isinstance(srv, str) and srv else ""
-            counts_map[key] = counts_map.get(key, 0) + 1
-        return counts_map
-
-    reading = delegate_router.active_snapshot(ctx).read_stored(wake=False)
-    if reading is None:
+    """Working and starting tasks by server, or None unless every server's list is complete and recent."""
+    running, _ended, bound = _stored_work_sources(ctx, now)
+    if running is None:
         return None
-    legacy_payload, age = reading
-    if age > git_hygiene_router.LIVE_WORKERS_MAX_AGE_S or not isinstance(legacy_payload, Mapping):
+    work, age = running
+    if age > bound or not work.get("readable") or not work.get("complete"):
         return None
-    counts = legacy_payload.get("live_by_server")
-    if not isinstance(counts, Mapping):
-        return None
-    return {str(k): int(v) for k, v in counts.items() if isinstance(k, str) and type(v) is int}
+    counts: dict[str, int] = {}
+    for item in work["items"]:
+        if not isinstance(item, Mapping) or item.get("state") in ("waiting", "waiting_gone", "gone"):
+            continue
+        server = item.get("server")
+        key = server if isinstance(server, str) else ""
+        counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def _disk_census_by_server(ctx: MonitorContext, now: datetime) -> dict[str, Mapping[str, Any]]:

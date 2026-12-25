@@ -8,6 +8,7 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ from lu_machinery.api import (
     fleet_workers_router,
     git_hygiene_router,
     journal_router,
+    orient_steering,
     page_life_router,
     seat_view,
     snapshot_store,
@@ -183,7 +185,6 @@ def _seed_all_sources(ctx: MonitorContext, tmp_path: Path, monkeypatch: pytest.M
                         {"task_id": "cto-central1", "agent": "agy", "parent_task_id": "claude-cto"},
                         {"task_id": "codex-infra-1", "agent": "codex", "parent_task_id": "codex-infra"},
                     ],
-                    "live_by_server": {"main": 1, "host-peer": 1},
                 },
                 3.0,
             )
@@ -835,7 +836,11 @@ def test_seat_view_reports_partial_on_unattributed_tasks_missing_accounts_and_un
         fleet_workers_router,
         "stored_work",
         lambda _ctx, which: (
-            {"readable": True, "complete": True, "queue_readable": True, "items": []},
+            # F6: two workers without a recorded server -> the second server (0 assigned) gets None.
+            {"readable": True, "complete": True, "queue_readable": True, "items": [
+                {"task_id": f"codex-infra-{n}", "state": "working", "server": server}
+                for n, server in enumerate(("main", None, None))
+            ]},
             2.0,
         )
         if which == fleet_workers_router.RUNNING_WORK
@@ -850,14 +855,6 @@ def test_seat_view_reports_partial_on_unattributed_tasks_missing_accounts_and_un
         ),
     )
 
-    # F6: active snapshot has an unattributed worker under empty server key -> second server (0 assigned) gets None.
-    class _UnattributedActive:
-        def read_stored(self, *, wake: bool = False) -> tuple[dict[str, Any], float]:
-            del wake
-            return ({"tasks": [], "live_by_server": {"main": 1, "": 2}}, 2.0)
-
-    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _ctx: _UnattributedActive())
-
     # F5: drop burn readings on one account -> accounts section reports partial (some_pool_readings_missing).
     monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(lambda _pool: []))
 
@@ -871,3 +868,69 @@ def test_seat_view_reports_partial_on_unattributed_tasks_missing_accounts_and_un
     assert data["servers"]["unattributed_workers"] == 2
     assert srvs["main"]["live_workers"] == 1
     assert srvs["second"]["live_workers"] is None
+
+
+def test_legacy_seat_view_withholds_a_title_whose_public_confirmation_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (#3584): a stored worker reading outlives GitHub's word that a repository is public,
+    and the seat view still gives the task's title and repository away."""
+    ctx = fixture_context(tmp_path)
+    _seed_all_sources(ctx, tmp_path, monkeypatch)
+    confirmed = frozenset({("machinery", "agentic-machinery/machinery")})
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: confirmed)
+
+    def shown() -> set[tuple[str | None, str | None]]:
+        tasks = seat_view.build_seat_view(ctx, seat="claude-cto", now=_NOW)["tasks"]
+        return {(row["repository"], row["title"]) for name in ("running", "queued", "just_ended") for row in tasks[name]}
+
+    assert ("machinery", "Seat view") in shown() and ("machinery", "Ended failure") in shown()
+    confirmed = frozenset()
+    assert shown() == {(None, None)}
+    confirmed = frozenset({("machinery", "agentic-machinery/machinery")})
+    assert ("machinery", "Seat view") in shown(), "the check must not change the stored reading"
+
+
+@pytest.mark.parametrize("gap", [
+    {"unseen_servers": ["host-peer"]},
+    {"server_reports": [{"server": "host-peer", "age_s": 5.0, "complete": False}]},
+])
+@pytest.mark.parametrize("mode", ["legacy", "snapshot"])
+def test_seat_view_counts_no_workers_while_a_server_has_not_reported_its_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: dict[str, Any], mode: str,
+) -> None:
+    """Defect class (#3584): a server whose worker report is missing or incomplete, while its load is still
+    measured, is shown with a fresh count of zero workers, so a coordinator starts work on a full server."""
+    ctx = fixture_context(tmp_path)
+    _seed_all_sources(ctx, tmp_path, monkeypatch)
+    work = {
+        "readable": True, "complete": True, "queue_readable": True, "total": 0, "waiting": 0,
+        "unseen_servers": [], "server_reports": [], "items": [],
+    }
+    reading = {**work, **gap}
+    monkeypatch.setattr(
+        fleet_workers_router, "stored_work",
+        lambda _ctx, which: (reading, 2.0) if which == fleet_workers_router.RUNNING_WORK else None,
+    )
+    if mode == "snapshot":
+        health = seat_view._cached_server_health(ctx, _NOW)
+        monkeypatch.setattr(seat_view, "_cached_server_health", lambda _ctx, _now: health)
+        monkeypatch.setattr(snapshot_store, "is_snapshot_serve_mode", lambda _ctx: True)
+
+        def brief(_ctx: MonitorContext, key: str, _now: datetime) -> tuple[dict[str, Any], float, Any] | None:
+            if key != "monitor:brief:v1":
+                return None
+            running = orient_steering._brief_running(ctx, orient_steering._readers(), frozenset(), _NOW)
+            return {"running": running}, 0.0, SimpleNamespace(stale_after_s=180.0)
+
+        monkeypatch.setattr(seat_view, "_read_snapshot_json", brief)
+        monkeypatch.setattr(snapshot_store, "get_snapshot_reader", lambda _ctx: SimpleNamespace(current_visibility=lambda: None))
+
+    servers = seat_view._servers_section(ctx, _NOW)
+    assert (servers["state"], servers["reason"]) == ("partial", "live_workers_unavailable")
+    assert [row["live_workers"] for row in servers["items"]] == [None, None]
+
+    reading = work
+    servers = seat_view._servers_section(ctx, _NOW)
+    assert servers["state"] == "fresh"
+    assert [row["live_workers"] for row in servers["items"]] == [0, 0]
