@@ -162,6 +162,21 @@ assert.match(loginRows, /Grok\+Cursor(?:(?!<\/tr>).)*Grok · SIGNED OUT/);
 // The closed Grok account is no sign-in anybody has to repair; another account's lost sign-in still counts.
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [
   {account: 'Grok', logged_in: false}, {account: 'Codex a', logged_in: false}]}).signedOut, 1);
+// A check without an answer does not hide when the login ends.
+const unchecked = {account: 'Grok', logged_in: null, reason_code: 'login_unverified', expires_at: '2099-02-03T00:00:00Z'};
+const uncheckedCell = login => subscriptionRows({providers: [{label: 'Grok', accounts: [{...row, account: 'Grok+Cursor'}]}]},
+  null, {state: 'ok', accounts: [login]}).groups;
+assert.match(uncheckedCell(unchecked), /Grok · UNKNOWN \(login unverified\) · ends /);
+assert.doesNotMatch(uncheckedCell({...unchecked, expires_at: null}), / · ends /);
+// A login that ended after the snapshot was taken is not shown as signed in.
+const endedLogin = {account: 'Grok', logged_in: true, expires_at: new Date(Date.now() - 60000).toISOString()};
+assert.match(uncheckedCell(endedLogin), /Grok · SIGNED OUT · ended /);
+assert.match(uncheckedCell({...endedLogin, expires_at: '2099-02-03T00:00:00Z'}), /Grok · signed in · ends /);
+// The next snapshot, which calls it signed out, still says when it ended. A refused login has an end that means nothing.
+assert.match(uncheckedCell({...endedLogin, logged_in: false}), /Grok · SIGNED OUT · ended /);
+assert.doesNotMatch(uncheckedCell({...endedLogin, logged_in: false, expires_at: '2099-02-03T00:00:00Z'}), /SIGNED OUT · /);
+assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [{...endedLogin, account: 'Codex a'},
+  {account: 'Codex b', logged_in: true, expires_at: null}]}).signedOut, 1);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
 assert.doesNotMatch(subscriptionRows({providers: [{accounts: [configured]}]}, null, null).groups, /2099-02-03/);

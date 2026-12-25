@@ -876,6 +876,9 @@
     ["Grok+Cursor", "Grok"],
   ]);
 
+  // A login can end after the snapshot was taken.
+  const signInEnded = row => (toDate(row.expires_at)?.getTime() ?? Infinity) <= Date.now();
+
   function signInCell(account, logins) {
     const loginAccount = SIGN_IN_ACCOUNTS.get(account) ?? account;
     const label = account === "Grok+Cursor" ? "Grok · " : "";
@@ -883,8 +886,9 @@
     if (logins.state === "pending") return text(`${label}checking…`, "muted");
     const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === loginAccount);
     if (!row) return text(`${label}no sign-in reader`, "muted");
+    if (signInEnded(row)) return text(`${label}SIGNED OUT · ended ${relative(row.expires_at)}`, "bad");
     if (row.logged_in === false) return text(`${label}SIGNED OUT`, "bad");
-    if (row.logged_in !== true) return text(`${label}UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}`, "bad");
+    if (row.logged_in !== true) return text(`${label}UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}${toDate(row.expires_at) ? ` · ends ${relative(row.expires_at)}` : ""}`, "bad");
     const expires = toDate(row.expires_at);
     if (!expires) return text(`${label}signed in`, "ok");
     const daysLeft = (expires.getTime() - Date.now()) / 86400000;
@@ -908,7 +912,7 @@
       else unknownCount += 1;
     }
     const signedOut = (Array.isArray(logins?.accounts) ? logins.accounts : [])
-      .filter(row => row.logged_in === false && row.account !== "Grok").length;  // closed account
+      .filter(row => (row.logged_in === false || signInEnded(row)) && row.account !== "Grok").length;  // closed account
     return {total: accounts.length, redCount, amberCount, greenCount, runsOut, unknownCount, signedOut};
   }
 

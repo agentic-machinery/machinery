@@ -101,3 +101,29 @@ role, model and share.
 
 pp/h is percentage points of the weekly allowance per hour. The thresholds are constants in
 `lu_machinery/fleet/account_watch.py`.
+
+## Codex sign-ins
+
+The provider accepts a Codex renewal key once. If a run uses it and the renewed login is not saved, the account is
+signed out. So dispatched runs cannot renew (`codex_accounts.NO_RENEWAL_ENV`). No machinery process renews a login: a
+person signs in again before the end that the sign-in page shows.
+
+- **Check.** Codex asks the provider for the account's usage with the login. That uses no model and cannot renew. Main's
+  Monitor does it about every ten minutes for main's own logins, one check at a time for each login. The answer is kept
+  in `.login-proof.json` beside the login and counts only for exactly that file. Codex runs on a copy of the login in a
+  new private folder `.login-check-*`, also there, without the settings of that home. The folder is removed right after
+  the check. A check that is killed leaves its folder: nothing removes it, and it can be deleted by hand.
+- **Page.** A login is signed in only when the provider accepted it. An ended one, a missing one and one that the
+  provider refused (401 or 403) are signed out. A check without an answer (network, time limit) is "unknown". Every
+  login shows the end that it names itself, also after that end.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `codex_account_login_expired` | The login ended | Sign in again |
+| `codex_account_login_rejected` | The provider refuses the login | Sign in again |
+| `codex_account_not_logged_in` | There is no login file | Sign in |
+| `codex_account_login_unreadable` | The login file is damaged, or not private | Compare its owner and mode (`0600`), then sign in again |
+| `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing, or the disk is full | Fix the cause |
+
+A new sign-in (`codex login`, for account b with `CODEX_HOME` set to its Codex home) clears the state with the next
+check.
