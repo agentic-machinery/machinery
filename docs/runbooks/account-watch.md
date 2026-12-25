@@ -196,7 +196,8 @@ nothing, and a stop timeout of at least eight minutes.
   minutes when a check or a whole server gives no answer. No answer does not end a problem: only an answer about that
   login does. A login that breaks again is a new message, and a message that could not be sent is sent later. When
   nothing tells since when (a missing login, a silent server, a full disk), a restart of the Monitor repeats the message.
-  In legacy mode, which is for tests, the Monitor asks only when `/api/runtime/logins` is read.
+  Only the collector of the installed Monitor sends messages: a test, or a Monitor that runs from a checkout or in legacy
+  mode, sends none. In legacy mode, which is for tests, the Monitor asks only when `/api/runtime/logins` is read.
 - **Before the end.** `claude-cto` also gets one message when a known end is 24 hours away and one at 2 hours, for each
   account and server. A renewal in between names another end, so then nothing more comes. A login that the timer renews
   gets there only when the renewal did not happen. The eight-hour access of Claude is announced only at 2 hours, only
