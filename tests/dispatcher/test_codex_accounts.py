@@ -2,7 +2,6 @@
 
 import dataclasses
 import json
-import socket
 from urllib.parse import urlsplit
 
 import pytest
@@ -74,9 +73,8 @@ def test_dispatched_codex_worker_cannot_spend_the_login_renewal(tmp_path, monkey
     for mode in ("read-only", "workspace-write"):
         spec = TaskSpec("renewal", "codex", "gpt-6-luna", "high", mode, tmp_path, tmp_path / "prompt", tmp_path / "result")
         address = urlsplit(child_env(spec)["CODEX_REFRESH_TOKEN_URL_OVERRIDE"])
-        assert address.hostname == "127.0.0.1"
-        with pytest.raises(ConnectionRefusedError):
-            socket.create_connection((address.hostname, address.port), timeout=5)
+        # Any http address, a closed local port too, would hand the renewal key to a configured HTTP proxy.
+        assert address.scheme not in ("", "http", "https") and address.hostname is None
     claude = dataclasses.replace(spec, agent="claude", model="claude-opus-5-6")
     assert "CODEX_REFRESH_TOKEN_URL_OVERRIDE" not in child_env(claude)
 

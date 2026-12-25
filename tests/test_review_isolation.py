@@ -1691,7 +1691,8 @@ def test_a_review_on_a_login_copy_cannot_renew_it(tmp_path: Path, monkeypatch) -
     env = stage_engine_auth("codex", write_home=tmp_path / "review", source_env={
         "CODEX_HOME": str(login), "CODEX_REFRESH_TOKEN_URL_OVERRIDE": provider})
 
-    assert urlsplit(env["CODEX_REFRESH_TOKEN_URL_OVERRIDE"]).hostname == "127.0.0.1"
+    address = urlsplit(env["CODEX_REFRESH_TOKEN_URL_OVERRIDE"])
+    assert address.scheme not in ("", "http", "https") and address.hostname is None
 
 
 class TestExecRootAcceptsSentinel:
