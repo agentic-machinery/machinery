@@ -32,7 +32,7 @@
 #   commit in product-consumer.pin. It runs release_cut consumer-collection and
 #   the pin's key consumer tests. PRs also run product tests selected by
 #   the release cut's affected-test rule.
-#   pytest calls tests.yml for the full suite on merge_group (sixteen shards),
+#   pytest calls tests.yml for the full suite on merge_group (24 shards),
 #   unmatched push and workflow_dispatch (six shards). pull_request calls that workflow
 #   as pr-affected and does not run the full suite.
 # - The mypy job imports lu_machinery from the checkout: it runs the ratchet

@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import time
+import venv
 from hashlib import sha256
 from pathlib import Path
 
@@ -76,6 +77,31 @@ def test_start_publishes_marker_atomically(tmp_path: Path) -> None:
     assert "::group::bogus setup (exit 2)" in result.stdout
     assert "unknown task: bogus" in result.stdout
     assert not (tmp_path / "test-env" / "bogus.rc.tmp").exists()
+
+
+def test_bytecode_task_compiles_packages_and_survives_a_broken_module(tmp_path: Path) -> None:
+    """Defect class: tests recompile every import, or one uncompilable module of a dependency fails the shard."""
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(tmp_path / "test-venv")
+    python = tmp_path / "test-venv/bin/python"
+    wrapper = python.with_name("real-python")
+    python.rename(wrapper)
+    # The real interpreter, except that the standard library it names is a small one.
+    stdlib = tmp_path / "stdlib"
+    packages = tmp_path / "packages"
+    for root in (stdlib, packages):
+        root.mkdir()
+        (root / "good.py").write_text("VALUE = 1\n")
+    (packages / "broken.py").write_text("def broken(:\n")
+    python.write_text(
+        f'#!/bin/sh\nif [ "$2" = -c ]; then printf "%s\\n" "{stdlib}" "{packages}"; else exec "{wrapper}" "$@"; fi\n')
+    python.chmod(0o755)
+    subprocess.run(["bash", str(SCRIPT), "start", "bytecode"], env={**os.environ, "RUNNER_TEMP": str(tmp_path)},
+                   timeout=60, check=True)
+    result = _wait(tmp_path, "50")
+    assert result.returncode == 0, result.stdout
+    assert "some modules have no bytecode" in result.stdout
+    compiled = sorted(path.name.split(".")[0] for root in (stdlib, packages) for path in root.rglob("*.pyc"))
+    assert compiled == ["good", "good"]
 
 
 def test_marker_is_never_visible_while_its_write_is_in_flight(tmp_path: Path) -> None:

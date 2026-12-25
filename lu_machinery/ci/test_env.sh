@@ -12,6 +12,8 @@
 #   postgres  start_postgres.sh (pinned bubblewrap, image PostgreSQL 18, DSN check)
 #   npm       npm ci --ignore-scripts from the setup-node cache, with bounded
 #             retries (needs setup-node first)
+#   bytecode  compile the standard library and the packages of $RUNNER_TEMP/test-venv
+#             (needs every package installed first)
 set -euo pipefail
 
 : "${RUNNER_TEMP:?RUNNER_TEMP must be set}"
@@ -82,8 +84,20 @@ npm_install() {
   return 1
 }
 
+# uv installs neither CPython nor the locked wheels with bytecode, and the test
+# session forbids writing any (common/pytest_scratch.py). Without this, every
+# process a test starts compiles the modules it imports again. A module without
+# bytecode only costs time, so a file that does not compile is no failure.
+compile_bytecode() {
+  local python="$RUNNER_TEMP/test-venv/bin/python" roots
+  roots="$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"), sysconfig.get_path("purelib"), sep="\n")')" || return 1
+  mapfile -t roots <<< "$roots"
+  "$python" -I -m compileall -q -j 0 "${roots[@]}" || echo "some modules have no bytecode; tests that import them run slower"
+}
+
 run_task() {
   case "$1" in
+    bytecode) compile_bytecode ;;
     postgres) bash -- "$(dirname -- "${BASH_SOURCE[0]}")/start_postgres.sh" ;;
     npm) npm_install ;;
     *)
