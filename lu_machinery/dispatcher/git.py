@@ -339,7 +339,7 @@ def sparse_excludes(includes=(), owned_paths=()) -> list[str]:
 def _git(path: Path, *args: str, isolate: bool = False, strip: bool = True, env: dict | None = None,
          raw: bool = False) -> str:
     """Git's output as text. ``raw`` keeps every byte of file names: text mode folds CR and CRLF into LF."""
-    output = subprocess.run(
+    output: str | bytes = subprocess.run(
         ["git", "-C", str(path), *args],
         capture_output=True,
         text=not raw,
@@ -348,7 +348,7 @@ def _git(path: Path, *args: str, isolate: bool = False, strip: bool = True, env:
         env={**(sanitized_git_env(strip_config_injection=True) if isolate else os.environ), "GIT_TERMINAL_PROMPT": "0",
              **(env or {})},
     ).stdout
-    if raw:
+    if isinstance(output, bytes):
         return os.fsdecode(output)
     return output.strip() if strip else output
 
