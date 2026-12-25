@@ -75,7 +75,9 @@ _ATTEMPT_FILE = ".login-renewal.json"  # the last key that was sent, and where i
 # The provider or the login itself says that nobody can work with it; any other code means "not proven".
 SIGNED_OUT_CODES = frozenset({
     "codex_account_not_logged_in", "codex_account_login_expired", "codex_account_login_rejected"})
-_NOT_HERE_CODES = frozenset({"codex_account_unbound", "codex_account_binding_missing"})  # this server has no such account
+# What only a new sign-in repairs.
+SIGN_IN_CODES = SIGNED_OUT_CODES | {"codex_account_renewal_unknown", "codex_account_renewal_refused"}
+NOT_HERE_CODES = frozenset({"codex_account_unbound", "codex_account_binding_missing"})  # this server has no such account
 _TRY_AGAIN_CODES = frozenset({"codex_account_login_unverified", "codex_account_login_changed", "codex_account_renewal_busy"})
 
 
@@ -384,29 +386,56 @@ def _login(home: Path) -> bytes:
     return login
 
 
-def _login_state(home: Path) -> tuple[float | None, list[str]]:
-    """When the login in use ends, as it names that itself, and what is wrong with it, the graver first.
+def _login_state(home: Path) -> tuple[float | None, dict[str, float | None]]:
+    """When the login in use ends, as it names that itself, and what is wrong with it, the graver first, since when.
 
-    Both are about one login file: a login that is replaced meanwhile is looked at again.
+    All of it is about one login file: a login that is replaced meanwhile is looked at again.
     """
     started, version = time.time(), _login_version(home)
     for _ in range(3):
         end: float | None = None
-        problems = ["codex_account_login_unverified"]
+        problems: dict[str, float | None] = {"codex_account_login_unverified": None}
         try:
-            end = _login_end(_login(home))
+            login = _login(home)
+            end = _login_end(login)
             answer = _checked_answer(home, version, started - LOGIN_PROOF_MAX_AGE_S) if end > time.time() else None
             if end <= time.time():  # also when it ended while the provider was asked
                 raise CodexAccountRefused("codex_account_login_expired")
             if answer is not None:
                 problems = _answer_problems(answer)
+                if answer["accepted"] is not False:  # else a new sign-in replaces login and renewal
+                    problems |= _renewal_problems(home, login, end)
         except CodexAccountRefused as exc:
-            problems = [exc.code]
+            problems = {exc.code: end or _changed_at(home / "auth.json")}
         found = _login_version(home)
         if found == version:
             return end, problems
         version = found
-    return None, ["codex_account_login_unverified"]
+    return None, {"codex_account_login_unverified": None}
+
+
+def require_usable_codex_login(label: object, environ: Mapping[str, str] | None = None) -> None:
+    """Refuse unless work may be placed on ``label``'s login: it has not ended, and the provider accepted it when it last
+    answered.
+
+    A placement waits for this, so it reads what the last check kept and asks nobody. An outage of the check says nothing
+    about a login, but one that the provider never accepted is not offered.
+    """
+    home = codex_account_home(label, environ).resolve()
+    if _login_end(_login(home)) <= time.time():
+        raise CodexAccountRefused("codex_account_login_expired")
+    answer = _kept_proof(home, _login_version(home))  # read after the login, so it is about that one or a newer one
+    if answer is None or not answer["accepted"]:
+        raise CodexAccountRefused("codex_account_login_unverified" if answer is None or answer["accepted"] is None
+                                  else "codex_account_login_rejected")
+
+
+def _changed_at(path: Path) -> float | None:
+    """When ``path`` or its rights last changed, or ``None`` when that cannot be told."""
+    try:
+        return path.lstat().st_ctime
+    except OSError:
+        return None
 
 
 def _provider_refusal(answer: dict[str, Any] | None) -> str | None:
@@ -448,7 +477,7 @@ def _checked_answer(home: Path, version: list[int], not_before: float) -> dict[s
         with _login_lock(home) as lock:
             return _locked_answer(lock, home, version, not_before)
     except OSError:  # nobody can ask, which changes nothing about what the provider last said
-        return {"accepted": None, "since": 0.0, **(_kept_proof(home, version) or {}), "silent_since": time.time()}
+        return {"accepted": None, "since": 0.0, **(_kept_proof(home, version) or {}), "silent_since": time.time(), "kept": False}
 
 
 def _locked_answer(lock: int, home: Path, version: list[int], not_before: float) -> dict[str, Any] | None:
@@ -485,17 +514,50 @@ def _keep_answer(lock: int, version: list[int], code: str | None, last: Mapping[
         proof.update(accepted=last["accepted"], since=last["since"], silent_since=last["silent_since"] or now)
     elif last is not None and proof["accepted"] == last["accepted"]:
         proof.update(since=last["since"])
-    with contextlib.suppress(OSError):
+    try:
         if last is not None and proof["accepted"] != last["accepted"]:
             os.unlink(_PROOF_FILE, dir_fd=lock)
         _replace_below(lock, _PROOF_FILE, json.dumps(proof).encode())
+    except OSError:
+        # Without a kept acceptance no work goes to this login, so it must not look healthy either.
+        unproven = proof["accepted"] and not (last is not None and last["accepted"])
+        return {**proof, "silent_since": now if unproven else proof["silent_since"], "kept": False}
     return proof
 
 
-def _answer_problems(answer: Mapping[str, Any]) -> list[str]:
-    """What is wrong according to an answer, the graver first."""
-    return [code for code, wrong in (("codex_account_login_rejected", answer["accepted"] is False),
-                                     ("codex_account_login_unverified", answer["silent_since"] is not None)) if wrong]
+def _answer_problems(answer: Mapping[str, Any]) -> dict[str, float | None]:
+    """What is wrong according to an answer, the graver first, and since when. An answer that could not be kept has no
+    such time: the next one would name another."""
+    kept, problems = answer.get("kept", True), {}
+    if answer["accepted"] is False:
+        problems["codex_account_login_rejected"] = answer["since"] if kept else None
+    if answer["silent_since"] is not None:
+        problems["codex_account_login_unverified"] = answer["silent_since"] if kept else None
+    return problems
+
+
+def _renewal_problems(home: Path, login: bytes, end: float) -> dict[str, float | None]:
+    """What is wrong with the renewal of ``login``, as its record and its end show it, and since when. It still works.
+
+    A renewal is tried again and again, and each try writes a new record. So its outcome counts from when the renewal was
+    due, which stays the same as long as the login does. Only a damaged record, which stops the tries, has its own time.
+    No lock is needed: a renewal that is saved meanwhile replaces the login, and ``_login_state`` looks again.
+    """
+    left, due = end - time.time(), end - RENEW_BEFORE_S
+    if left > RENEW_BEFORE_S:
+        return {}
+    try:
+        last = _last_attempt(home)
+        if last is not None and last["key"] == _key_digest(login):
+            renewed = _left_login(home, last)
+            if renewed is None:
+                return {"codex_account_renewal_unknown": due}
+            if not _is_renewal(login, renewed):
+                return {"codex_account_renewal_refused": due}
+    except CodexAccountRefused as exc:
+        if exc.code != "codex_account_renewal_busy":
+            return {exc.code: _changed_at(home / _ATTEMPT_FILE)}
+    return {"codex_account_renewal_late": due + _RENEWAL_LATE_S} if time.time() > due + _RENEWAL_LATE_S else {}
 
 
 def _kept_proof(home: Path, version: list[int]) -> dict[str, Any] | None:
@@ -516,7 +578,8 @@ def _kept_proof(home: Path, version: list[int]) -> dict[str, Any] | None:
 
 def login_report(label: str) -> list[dict[str, Any]]:
     """One account's login on this server, never a credential or a path: a row for each thing that is wrong, the graver
-    first, or one row without a code. ``ends_at`` is the end that the login itself names.
+    first, or one row without a code. ``ends_at`` is the end that the login itself names. ``since`` tells one incident of a
+    problem from the next; it is ``None`` when nothing on this server can tell that.
 
     The proof is Codex's own usage request with the login's access token: no model call and no renewal. Its outcome is
     kept beside the login for ``LOGIN_PROOF_MAX_AGE_S`` and counts only for that exact login file, so a new sign-in is
@@ -524,12 +587,16 @@ def login_report(label: str) -> list[dict[str, Any]]:
     """
     end = None
     try:
-        end, problems = _login_state(codex_account_home(label).resolve())
+        home = codex_account_home(label).resolve()
+        if not home.is_dir() and _codex_program()[0] is None:
+            raise CodexAccountRefused("codex_account_unbound")  # no Codex here, so no login is missing
+        end, problems = _login_state(home)
     except CodexAccountRefused as exc:
-        problems = [exc.code]
+        problems = {exc.code: None}
     ends_at = None if end is None else datetime.fromtimestamp(end, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    codes: list[str | None] = [*problems] or [None]
-    return [{"account": label, "ends_at": ends_at, "code": code} for code in codes]
+    found: list[tuple[str | None, float | None]] = [*problems.items()] or [(None, None)]
+    return [{"account": label, "ends_at": ends_at, "code": code, "since": None if since is None else int(since)}
+            for code, since in found]
 
 
 def _key_digest(login: bytes) -> str:
@@ -584,6 +651,8 @@ def _left_login(home: Path, attempt: Mapping[str, Any]) -> bytes | None:
     """
     from lu_machinery.dispatcher.write_boundary import _read_login
 
+    if not os.path.lexists(home / attempt["directory"]):
+        return None  # that Codex could not save anything any more
     try:
         os.killpg(attempt["group"], 0)
     except (ProcessLookupError, PermissionError):
@@ -694,21 +763,17 @@ def _renew_locked(lock: int, home: Path) -> bool:
 
 
 def _renewal_round(label: str) -> tuple[dict[str, Any], bool]:
-    """Renew ``label``'s login if it is due: what is known about it afterwards, and whether somebody must look at it.
-
-    An outage passes by itself, so it counts only once the renewal is a day late.
+    """Renew ``label``'s login if it is due: what is known about it afterwards, and whether the renewal had a fault that
+    ``login_report`` does not name. What that names, main's Monitor finds and tells within minutes.
     """
     renewed, problem = False, None
     try:
         renewed = renew_codex_login(label)
     except CodexAccountRefused as exc:
         problem = exc.code
-    row = {**login_report(label)[0], "renewed": renewed, "renewal": problem}
-    if problem in _NOT_HERE_CODES:
-        return row, False
-    late = row["ends_at"] is None or (
-        datetime.fromisoformat(row["ends_at"]).timestamp() - time.time() < RENEW_BEFORE_S - _RENEWAL_LATE_S)
-    return row, late or not {row["code"], problem} <= {None, *_TRY_AGAIN_CODES}
+    report = login_report(label)
+    named = {None, *_TRY_AGAIN_CODES, *(row["code"] for row in report)}
+    return {**report[0], "renewed": renewed, "renewal": problem}, problem not in named
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -718,7 +783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "For a timer, as the user who owns the logins. Never try it on a login whose owner did not agree.",
         epilog="Example: .venv/bin/python -m lu_machinery.agent_runtime.codex_accounts renew\n"
                "Outputs: one JSON object with a row per account, never a credential. It may replace a login by its renewal.\n"
-               "Exit codes: 0 all is well, or it is tried again soon; 1 a renewal failed or is late, or a login does not work.\n"
+               "Exit codes: 0 all is well, or main's Monitor finds and tells what is wrong; 1 a renewal could not start.\n"
                "Related: docs/runbooks/account-watch.md, section Codex sign-ins.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("renew", help="renew each login that ends within seven days; run it every ten minutes")

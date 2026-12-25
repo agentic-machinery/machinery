@@ -177,6 +177,17 @@ assert.match(uncheckedCell({...endedLogin, logged_in: false}), /Grok · SIGNED O
 assert.doesNotMatch(uncheckedCell({...endedLogin, logged_in: false, expires_at: '2099-02-03T00:00:00Z'}), /SIGNED OUT · /);
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [{...endedLogin, account: 'Codex a'},
   {account: 'Codex b', logged_in: true, expires_at: null}]}).signedOut, 1);
+// Each server's login stands in the cell of its account, with its own state and end.
+const codexCell = logins => subscriptionRows({providers: [{label: 'Codex', accounts: [{...row, account: 'Codex a'}]}]},
+  null, {state: 'ok', ...logins}).groups;
+const onMain = {account: 'Codex a', logged_in: true, expires_at: '2099-02-03T00:00:00Z'};
+const everywhere = {accounts: [onMain], servers: [{...onMain, server: 'peer-w', logged_in: false},
+  {...onMain, server: 'peer-v', reason_code: 'codex_account_renewal_late'}, {...onMain, server: 'peer-x', account: 'Codex b'}]};
+assert.match(codexCell(everywhere), /class="ok">main · signed in · ends [^<]*<\/div><div class="bad">peer-w · SIGNED OUT<\/div>/);
+assert.match(codexCell(everywhere), /peer-v · signed in \(codex account renewal late\) · ends /);
+assert.doesNotMatch(codexCell(everywhere), /peer-x/);
+assert.doesNotMatch(codexCell({accounts: [onMain]}), /main · /);
+assert.equal(Machinery.summarizeSubscriptions({providers: []}, everywhere).signedOut, 1);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
 assert.doesNotMatch(subscriptionRows({providers: [{accounts: [configured]}]}, null, null).groups, /2099-02-03/);

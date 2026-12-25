@@ -155,6 +155,7 @@ def ready_now_state(issues: Mapping[str, Any]) -> dict[str, Any]:
 def _readers() -> Any:
     """The Monitor's reader modules, imported only on the server so the command line stays stdlib-only."""
     from . import (  # noqa: PLC0415 - the CLI must start without FastAPI inside SessionStart's budget
+        account_logins,
         ai_accounts,
         config,
         delegate_router,
@@ -163,6 +164,7 @@ def _readers() -> Any:
         journal_router,
         milestones_router,
         model_stats_router,
+        occupancy_sanitize,
         ops_router,
         opsec_sanitize,
         planning,
@@ -174,7 +176,8 @@ def _readers() -> Any:
         telemetry_router,
     )
 
-    return SimpleNamespace(ai_accounts=ai_accounts, config=config, delegate=delegate_router, prs=git_hygiene_router,
+    return SimpleNamespace(account_logins=account_logins, ai_accounts=ai_accounts,
+                           sanitize=occupancy_sanitize, config=config, delegate=delegate_router, prs=git_hygiene_router,
                            journal=journal_router, milestones=milestones_router, model_stats=model_stats_router,
                            ops=ops_router, opsec=opsec_sanitize, planning=planning,
                            session_streams=session_streams_router, state_helpers=state_helpers, state=state_router,
@@ -627,6 +630,23 @@ def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wai
     return meta, items, bool(items) or meta["state"] != "fresh"
 
 
+def _brief_sign_ins(readers: Any, now: datetime) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Codex logins that only a person can repair, from the Monitor's last round over all servers."""
+    bound, stored = int(readers.account_logins.TTL_S * 2), readers.account_logins.needed_sign_ins()
+    if stored is None:
+        return _brief_src("sign_ins", None, bound, now, reason="sign_ins_not_checked_yet"), []
+    asked_at, rows = stored
+    items = []
+    for row in rows:
+        server = row["server"] if row["server"] == "main" or readers.sanitize.opaque_host_id(row["server"]) else "another server"
+        end = row["expires_at"]
+        ended = not row["logged_in"] or end is None or datetime.fromisoformat(end) <= now
+        items.append({"_tier": 0, "kind": "sign_in", "source": "sign_ins", "title": f"{row['account']} on {server}", "who": "Owner",
+                      "detail": "sign in again" + (", it does not work now" if ended else f" before {end[:10]}, it works until then"),
+                      "url": "/subscriptions", "project_name": None, "since": None})
+    return _brief_src("sign_ins", None, bound, now, age_s=max(0.0, (now - asked_at).total_seconds())), items
+
+
 def _is_auto_dep_pr(pr: Mapping[str, Any]) -> bool:
     title = str(pr.get("title") or "")
     head = str(pr.get("head") or pr.get("head_ref") or "")
@@ -946,11 +966,14 @@ def _brief_disk(ctx: Any, readers: Any, now: datetime) -> dict[str, Any]:
 
 
 def _brief_lead(needs: Mapping[str, Any], blocked: Mapping[str, Any], limits: Mapping[str, Any], delivered: Mapping[str, Any], machinery: Mapping[str, Any]) -> dict[str, Any]:
+    fresh_blk = {k for k, s in _map(blocked.get("sources")).items() if s.get("state") == "fresh"}
+    login = next((i for i in blocked.get("items") or [] if i.get("kind") == "sign_in"), None)
+    if login is not None and login["source"] in fresh_blk:
+        return {"kind": "sign_in", "headline": f"{login['title']}: {login['detail']}.", "reason": None, "target": login["url"]}
     if needs["state"] != "fresh":
         return {"kind": "unknown", "headline": "Owner waits could not be verified.", "reason": needs.get("reason"), "target": "#owner-waits"}
     if needs["total"]:
         return {"kind": "owner_wait", "headline": needs["items"][0]["what"], "reason": None, "target": "#owner-waits-list"}
-    fresh_blk = {k for k, s in _map(blocked.get("sources")).items() if s.get("state") == "fresh"}
     if (blk := next((i for i in blocked.get("items") or [] if i.get("source") in fresh_blk), None)) is not None:
         return {"kind": "blocked", "headline": f"Blocked: {blk['title']} ({blk['detail']})", "reason": None, "target": blk.get("url") or "/projects"}
     if limits["state"] in {"fresh", "partial"} and (first := next((i for i in limits.get("items") or [] if i.get("category") == "runs_out"), None)) is not None:
@@ -997,8 +1020,9 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     coord_meta, coord_items, coord_prob = safe("coordinators", lambda: _brief_coordinators(ctx, readers, now, request, wait_whats), lambda r: (_brief_src("coordinators", None, 60, now, reason=r), [], True))
     pr_meta, pr_items, pr_priv, repo_status, pr_unread = safe("pull_requests", lambda: _brief_prs_and_repos(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("pull_requests", None, 210, now, reason=r), [], 0, {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}, []))
     plan_meta, plan_items, plan_priv = safe("planning", lambda: _brief_planning_blockers(ctx, readers, monitor, now, wait_refs), lambda r: (_brief_src("planning", None, 420, now, reason=r), [], 0))
-    blk_sources = {"coordinators": {**coord_meta, "problem": coord_prob}, "pull_requests": pr_meta, "planning": plan_meta}
-    raw_blk = [*coord_items, *plan_items, *pr_items]
+    login_meta, login_items = safe("sign_ins", lambda: _brief_sign_ins(readers, now), lambda r: (_brief_src("sign_ins", None, 1200, now, reason=r), []))
+    blk_sources = {"coordinators": {**coord_meta, "problem": coord_prob}, "pull_requests": pr_meta, "planning": plan_meta, "sign_ins": login_meta}
+    raw_blk = [*login_items, *coord_items, *plan_items, *pr_items]
     raw_blk.sort(key=lambda i: (i.get("_tier", 9), i.get("_weight", 0), i.get("_direct", 0), 1 if i.get("_draft") else 0, i.get("since") or ""))
     blk_items = [{k: v for k, v in item.items() if not k.startswith("_")} for item in raw_blk]
     blk_priv = pr_priv + plan_priv
@@ -1036,7 +1060,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
     failures = safe("telemetry", lambda: _brief_failures(ctx, readers, now), {"bound_s": int(TELEMETRY_FRESH_S), "failed_work": None, "refused_starts": None, "reporting_faults": None, "window_hours": 24, "log_complete": None, "url": "/telemetry"})
     disk = safe("disk", lambda: _brief_disk(ctx, readers, now), {"bound_s": 120, "problem": None, "summary": None, "url": "/machinery#disk"})
     untrusted = [{"label": lbl, "source": src.get("source"), "state": src.get("state"), "reason": src.get("reason"), "url": url}
-                 for lbl, src, url in (("Running agents", running, "#brief-running"), ("Owner waits", needs, "#owner-waits"), ("Coordinators", coord_meta, "/machinery#coordinators"),
+                 for lbl, src, url in (("Running agents", running, "#brief-running"), ("Owner waits", needs, "#owner-waits"), ("Coordinators", coord_meta, "/machinery#coordinators"), ("Sign-ins", login_meta, "/subscriptions"),
                                        ("Pull requests", pr_meta, "/pull-requests"), ("Planning", plan_meta, "/projects"), ("Limits", limits, "/subscriptions"),
                                        ("Delivered history", _map(delivered.get("sources")).get("milestones_history") or delivered, "/projects"),
                                        ("Journal", _map(delivered.get("sources")).get("journal") or delivered, "/journal"),

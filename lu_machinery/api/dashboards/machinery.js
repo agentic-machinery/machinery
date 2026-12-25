@@ -886,13 +886,19 @@
     if (logins.state === "pending") return text(`${label}checking…`, "muted");
     const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === loginAccount);
     if (!row) return text(`${label}no sign-in reader`, "muted");
-    if (signInEnded(row)) return text(`${label}SIGNED OUT · ended ${relative(row.expires_at)}`, "bad");
-    if (row.logged_in === false) return text(`${label}SIGNED OUT`, "bad");
-    if (row.logged_in !== true) return text(`${label}UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}${toDate(row.expires_at) ? ` · ends ${relative(row.expires_at)}` : ""}`, "bad");
-    const expires = toDate(row.expires_at);
-    if (!expires) return text(`${label}signed in`, "ok");
-    const daysLeft = (expires.getTime() - Date.now()) / 86400000;
-    return text(`${label}signed in · ends ${relative(row.expires_at)}`, daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok");
+    const line = (login, start) => {
+      const why = login.reason_code ? ` (${String(login.reason_code).replaceAll("_", " ")})` : "";
+      if (signInEnded(login)) return [`${start}SIGNED OUT · ended ${relative(login.expires_at)}`, "bad"];
+      if (login.logged_in === false) return [`${start}SIGNED OUT`, "bad"];
+      const expires = toDate(login.expires_at), ends = expires ? ` · ends ${relative(login.expires_at)}` : "";
+      if (login.logged_in !== true) return [`${start}UNKNOWN${why}${ends}`, "bad"];
+      const daysLeft = expires ? (expires.getTime() - Date.now()) / 86400000 : Infinity;
+      return [`${start}signed in${why}${ends}`, daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok"];
+    };
+    const others = (Array.isArray(logins.servers) ? logins.servers : []).filter(item => item.account === loginAccount);
+    if (!others.length) return text(...line(row, label));
+    return td([line(row, "main · "), ...others.map(item => line(item, `${item.server} · `))]
+      .map(([value, cls]) => `<div class="${cls}">${escapeHtml(value)}</div>`).join(""));
   }
 
   function liveAccounts(subs) {
@@ -911,7 +917,7 @@
       else if (headroom.status === "runs_out") runsOut += 1;
       else unknownCount += 1;
     }
-    const signedOut = (Array.isArray(logins?.accounts) ? logins.accounts : [])
+    const signedOut = [logins?.accounts, logins?.servers].flatMap(rows => Array.isArray(rows) ? rows : [])
       .filter(row => (row.logged_in === false || signInEnded(row)) && row.account !== "Grok").length;  // closed account
     return {total: accounts.length, redCount, amberCount, greenCount, runsOut, unknownCount, signedOut};
   }

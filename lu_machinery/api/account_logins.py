@@ -6,6 +6,9 @@ labelled launch). A Codex subscription label is signed in only when the
 provider accepted its login (``codex_accounts.login_report``): ``codex login
 status`` says "Logged in" for any login file, an ended one too. An ended, rejected
 or missing login is signed out; one that could not be checked is unknown.
+After the probes, each refresh asks every placement server for its Codex logins
+(``codex_logins``). These answers and main's own feed the page (``servers``), the
+Monitor's first line (``needed_sign_ins``) and the alarms (``_raise_alarms``).
 AGY reads the account quota response from ``agy usage --json``. Grok reads the
 login message from ``grok models``. Both use the CLI's explicit signed-out
 response. A row carries the account label, provider and sign-in state, with
@@ -48,18 +51,21 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import hashlib
 import os
 import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from lu_machinery.agent_runtime.attempt_boundary import (
     CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
@@ -71,13 +77,20 @@ from lu_machinery.agent_runtime.attempt_boundary import (
 from lu_machinery.agent_runtime.codex_accounts import (
     CODEX_SUBSCRIPTION_ACCOUNTS,
     DEFAULT_CODEX_ACCOUNT,
+    NOT_HERE_CODES,
+    SIGN_IN_CODES,
     SIGNED_OUT_CODES,
     login_report,
 )
 from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.scratch import ensure_scratch_root
+from lu_machinery.config_layer import load_config_data
+from lu_machinery.dispatcher import placement
 
 from .claude_account_usage import _await_exit, _ProbeFailed, account_binding, child_env
+
+if TYPE_CHECKING:
+    from lu_machinery.dispatcher.hands_ssh import SshHands
 
 TTL_S = 600.0
 _PROBE_TIMEOUT_S = 30
@@ -91,11 +104,32 @@ _MAX_BANKED_COUNT = 999
 _CLAUDE_NAMES = {DEFAULT_CLAUDE_ACCOUNT: "Claude a", "b": "Claude b"}
 _CODEX_NAMES = {DEFAULT_CODEX_ACCOUNT: "Codex a", "b-sub": "Codex b"}
 _CLAUDE_TEXT_FIELDS = ("authMethod", "subscriptionType")
+_SERVER_TIMEOUT_S = 60.0  # not-a-parameter: a server checks two logins, about a second each
+_PUBLISH_TIMEOUT_S = 60.0  # not-a-parameter: one local command
+_SERVER_SILENT = "codex_account_server_silent"
+_NOT_CHECKED = "codex_account_login_unverified"
+# One unanswered question can be a short outage: this is how long it must last before it is an alarm.
+_SILENCE_S = 1800.0  # not-a-parameter: three refreshes in a row
 
 _lock = threading.Lock()
 _snapshot: dict[str, Any] | None = None
 _snapshot_at = 0.0
 _refreshing = False
+
+
+@dataclass
+class _Problem:
+    """One problem of one login from the first refresh that finds it to the first that does not."""
+
+    since: int | None  # as its server tells it
+    started: int  # what the message says; main's own time when the server cannot tell
+    told: bool = False
+
+
+# Only the refresh thread uses these, and only one runs at a time.
+_problems: dict[tuple[str, str | None, str], _Problem] = {}  # by server, account and code
+_had: set[tuple[str, str]] = set()  # each server's accounts, since this process started
+_unsent: list[str] = []  # messages that Fleet Comms did not take yet, also when all is well again
 
 
 def _cli(name: str) -> str | None:
@@ -240,11 +274,12 @@ def _claude_row(label: str) -> dict[str, Any]:
     return row
 
 
-def _codex_row(label: str) -> dict[str, Any]:
-    login = login_report(label)[0]  # the gravest thing about it
+def _codex_row(login: Mapping[str, Any]) -> dict[str, Any]:
+    """A ``login_report`` row as the page shows it. A login whose renewal has a problem still works."""
     code = login["code"]
-    return {"account": _CODEX_NAMES.get(label, f"Codex {label}"), "provider": "codex",
-            "logged_in": True if code is None else False if code in SIGNED_OUT_CODES else None, "error": code,
+    works = code is None or code.startswith("codex_account_renewal_")
+    return {"account": _CODEX_NAMES.get(login["account"], f"Codex {login['account']}"), "provider": "codex",
+            "logged_in": True if works else False if code in SIGNED_OUT_CODES else None, "error": code,
             "expires_at": login["ends_at"], "expiry_reported": login["ends_at"] is not None}
 
 
@@ -310,10 +345,15 @@ def _native_row(
     return {**row, "logged_in": logged_in}
 
 
-def _probe_all() -> list[dict[str, Any]]:
+def _probe_all(logins: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """A row per account; ``logins`` gets what each ``login_report`` said, so that nobody asks the provider again."""
+    def codex(label: str) -> dict[str, Any]:
+        logins[label] = login_report(label)
+        return _codex_row(logins[label][0])  # the gravest thing about it
+
     probes: list[Callable[[], dict[str, Any]]] = [
         *(lambda label=label: _claude_row(label) for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS),
-        *(lambda label=label: _codex_row(label) for label in CODEX_SUBSCRIPTION_ACCOUNTS),
+        *(lambda label=label: codex(label) for label in CODEX_SUBSCRIPTION_ACCOUNTS),
         lambda: _native_row("AGY", ("agy", "usage", "--json"), "AGY_APP_DATA_DIR", _agy_login),
         lambda: _native_row("Grok", ("grok", "models"), "GROK_HOME", _grok_login),
     ]
@@ -333,15 +373,108 @@ def _probe_all() -> list[dict[str, Any]]:
     return [row or {"account": None, "logged_in": None, "error": "probe_timeout"} for row in rows]
 
 
+def _login_problem(account: str | None, code: str) -> dict[str, Any]:
+    return {"account": account, "ends_at": None, "code": code, "since": None}
+
+
+def _server_answers() -> dict[str, list[dict[str, Any]]]:
+    """Each placement server's ``login_report`` rows, or one row that it gave no answer. Main asks, because a server has
+    no way to send a message outside a running task."""
+    try:
+        config = placement.PlacementConfiguration.load()
+    except placement.PlacementError:
+        return {}  # no placement server is configured
+    answers = {}
+    for server in config.servers:
+        try:
+            answers[server] = cast("SshHands", config.hands(server)).codex_logins(timeout=_SERVER_TIMEOUT_S)
+        except (placement.PlacementError, placement.HandsUnreachable, placement.HandsReplyLost, placement.HandsRefused,
+                OSError, ValueError):  # one broken server must not silence the others
+            answers[server] = [_login_problem(None, _SERVER_SILENT)]
+    return answers
+
+
+def _expected(server: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``rows`` without the accounts that ``server`` never had. One that it had and no longer has is a problem."""
+    _had.update((server, row["account"]) for row in rows if row["account"] and row["code"] not in NOT_HERE_CODES)
+    return [row for row in rows if row["code"] not in NOT_HERE_CODES or (server, row["account"]) in _had]
+
+
+def _server_rows(server: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the page shows for ``server``: each account with the gravest thing about it."""
+    if rows and rows[0]["account"] is None:  # the server is silent
+        rows = [{**rows[0], "account": label} for label in CODEX_SUBSCRIPTION_ACCOUNTS]
+    gravest = {row["account"]: row for row in reversed(rows)}
+    return [{"server": server, **_codex_row(gravest[label])} for label in CODEX_SUBSCRIPTION_ACCOUNTS if label in gravest]
+
+
+def _publish(message: str) -> bool:
+    """Send ``message`` to the owner of health findings. Fleet Comms takes the same text only once."""
+    key = hashlib.sha256(message.encode()).hexdigest()
+    try:
+        return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [sys.executable, "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish", "cto", "-",
+             "--sender", "codex-logins", "--source", "codex-logins",
+             "--recipient", load_config_data("health_round.yaml")["default_owner"], "--idempotency-key", f"codex-login:{key}"],
+            input=message, capture_output=True, text=True, timeout=_PUBLISH_TIMEOUT_S, check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
+    """One message for each problem that ``answers`` name, per server, account and time it began."""
+    now = int(time.time())
+    for server, rows in answers.items():
+        named = {(server, row["account"], row["code"]): row for row in rows if row["code"] is not None}
+        if (server, None, _SERVER_SILENT) not in named:  # else nothing is known about its logins
+            for over in [key for key in _problems if key[0] == server and key not in named]:
+                del _problems[over]
+        for key, row in named.items():
+            problem, since = _problems.get(key), row["since"]
+            if problem is None or (None not in (since, problem.since) and since != problem.since):
+                problem = _problems[key] = _Problem(since, since or now)  # another time is another incident
+            problem.since = since or problem.since
+            if problem.told or (row["code"] in (_NOT_CHECKED, _SERVER_SILENT) and now - problem.started < _SILENCE_S):
+                continue
+            problem.told = True
+            name = _CODEX_NAMES.get(row["account"], "Every Codex login")
+            began = datetime.fromtimestamp(problem.started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ends = f" The login ends at {row['ends_at']}." if row["ends_at"] else ""
+            _unsent.append(f"{name} on server {server}: the sign-in needs attention ({row['code']}, since {began}).{ends} "
+                           "See docs/runbooks/account-watch.md, section Codex sign-ins.\n")
+    _unsent[:] = [message for message in _unsent if not _publish(message)]
+
+
+def needed_sign_ins() -> tuple[datetime, list[dict[str, Any]]] | None:
+    """From the last refresh that asked every server: its time, and each login that only a person repairs."""
+    with _lock:
+        snapshot = _snapshot
+    if snapshot is None or snapshot.get("servers_read_at") is None:
+        return None
+    return datetime.fromisoformat(snapshot["servers_read_at"]), snapshot["sign_ins"]
+
+
 def _refresh() -> None:
     global _snapshot, _snapshot_at, _refreshing
     try:
         read_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         started = time.monotonic()
-        rows = _probe_all()
-        with _lock:
-            _snapshot = {"accounts": rows, "read_at": read_at}
+        logins: dict[str, list[dict[str, Any]]] = {}
+        rows = _probe_all(logins)
+        own = {placement.MAIN: _expected(placement.MAIN, [
+            row for label in CODEX_SUBSCRIPTION_ACCOUNTS for row in logins.get(label) or [_login_problem(label, _NOT_CHECKED)]])}
+        with _lock:  # a server that is slow to answer does not hold up main's own rows
+            before = _snapshot or {"servers": [], "servers_read_at": None}
+            _snapshot = {**before, "accounts": rows, "read_at": read_at}
             _snapshot_at = started
+        others = {server: _expected(server, found) for server, found in _server_answers().items()}
+        servers = [row for server, found in others.items() for row in _server_rows(server, found)]
+        # From every problem, like the alarms: the page shows only the gravest one of a login.
+        sign_ins = [{"server": server, **_codex_row(row)}
+                    for server, found in {**own, **others}.items() for row in found if row["code"] in SIGN_IN_CODES]
+        with _lock:
+            _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}
+        _raise_alarms({**own, **others})
     finally:
         with _lock:
             _refreshing = False
@@ -359,7 +492,7 @@ def logins_snapshot() -> dict[str, Any]:
     if start:
         threading.Thread(target=_refresh, name="account-logins-refresh", daemon=True).start()
     if snapshot is None:
-        return {"state": "pending", "accounts": [], "read_at": None}
+        return {"state": "pending", "accounts": [], "servers": [], "read_at": None}
     return {"state": "ok", **snapshot}
 
 

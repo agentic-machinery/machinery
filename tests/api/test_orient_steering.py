@@ -1644,3 +1644,35 @@ def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title
     work["readable"] = False
     unread = orient_steering.build_brief(ctx, now=_NOW)["ended"]
     assert (unread["state"], unread["reason"], unread["failed"]) == ("unknown", "task_store_unreadable", None)
+
+
+def test_monitor_brief_leads_with_a_codex_login_that_needs_a_person(tmp_path, monkeypatch, clean_caches):
+    """Defect class: a login that nobody can renew any more hides below other work, an old or missing check counts as
+    a current one, or an unsafe server name reaches the page."""
+    from lu_machinery.api import account_logins
+
+    ctx, asked = fixture_context(tmp_path), _NOW - timedelta(minutes=1)
+    row = {"account": "Codex b", "server": "peer-w", "logged_in": True, "expires_at": _z(_NOW + timedelta(days=5))}
+
+    def brief(stored):
+        monkeypatch.setattr(account_logins, "needed_sign_ins", lambda: stored)
+        return orient_steering.build_brief(ctx, now=_NOW)
+
+    monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: {
+        "response_schema_version": "owner_waits.v1", "availability": "available", "observed_at": _z(_NOW), "as_of": _z(_NOW),
+        "total": 1, "items": [{"id": "C-1", "lane": "cto", "what": "Another decision", "since": _z(_NOW), "resolved_at": None,
+                               "blocks": {"items": [], "public": [], "private_count": 0}}]})
+    works = brief((asked, [row]))
+    assert (works["lead"]["kind"], works["lead"]["target"]) == ("sign_in", "/subscriptions")
+    assert all(part in works["lead"]["headline"] for part in ("Codex b", "peer-w", row["expires_at"][:10]))
+    assert works["blocked"]["items"][0]["kind"] == "sign_in"  # the page shows this list also below an owner wait
+
+    for change in ({"expires_at": _z(_NOW - timedelta(days=1))}, {"logged_in": False}, {"logged_in": False, "expires_at": None}):
+        ended = brief((asked, [{**row, "server": "10.0.0.7", **change}]))
+        assert "10.0.0.7" not in json.dumps(ended) and ended["lead"]["kind"] == "sign_in"
+        assert "does not work now" in ended["lead"]["headline"] and _z(_NOW)[:4] not in ended["lead"]["headline"]
+
+    for stored, state in (((asked, []), "fresh"), (None, "unknown"), ((asked - timedelta(days=1), [row]), "stale")):
+        other = brief(stored)
+        assert (other["lead"]["kind"], other["blocked"]["sources"]["sign_ins"]["state"]) == ("owner_wait", state)
+        assert ("Sign-ins" in [r["label"] for r in other["machinery"]["untrusted_readings"]]) is (state != "fresh")

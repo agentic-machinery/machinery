@@ -20,7 +20,8 @@ import pytest
 
 from lu_machinery.agent_runtime import codex_accounts
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
-from lu_machinery.dispatcher import admission, cli, store, worker, write_boundary
+from lu_machinery.api import account_logins
+from lu_machinery.dispatcher import admission, cli, hands_serve, placement, store, worker, write_boundary
 from lu_machinery.dispatcher.environment import child_env
 from lu_machinery.dispatcher.types import TaskSpec
 from tests.helpers.product_tree import configured_roots  # noqa: F401
@@ -452,7 +453,7 @@ def killed_renewal(codex_provider):
     """What a run leaves that was killed after Codex saved the renewal of key-1 and ended."""
     done = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
     done.wait(timeout=30)
-    codex_provider.write(_login("key-1", days=6))
+    codex_provider.write(_login("key-1", days=6.5))
     codex_provider.state(used=["key-1"])
     left = codex_provider.auth.with_name(codex_accounts._RENEWAL_DIR + "fixture")
     left.mkdir(mode=0o700)
@@ -558,7 +559,7 @@ def test_a_renewal_of_another_shape_is_refused_and_kept(codex_provider, change):
 
 def test_the_renewals_own_check_counts(codex_provider):
     """Defect class: the provider rejects a login in the renewal's own check, and that answer is thrown away."""
-    codex_provider.write(_login("key-1", days=6))
+    codex_provider.write(_login("key-1", days=6.5))
     assert _code() is None
     codex_provider.state(usage="401 Unauthorized")
     assert _renew() == "codex_account_renewal_unknown"
@@ -600,20 +601,165 @@ def test_a_renewal_removes_nothing_that_it_did_not_make(codex_provider):
     assert codex_provider.made() == [kept[1]]
 
 
-def test_the_timer_command_fails_when_somebody_must_look(codex_provider, capsys):
-    """Defect class: a failed or late renewal or a refused login ends the timer's run without an error, so the alert for
-    failed units stays silent; a short outage rings it; or the output holds a secret."""
-    for days, usage, renewed, failed in (
-            (9, "200", None, 0), (9, "401 x", None, 1), (-1, "200", None, 1), (6.5, "503 x", None, 0), (5.5, "503 x", None, 1),
-            (6.5, "200", None, 1), (6, "200", _login("key-next", days=10), 0)):
-        codex_provider.write(_login(f"key-{days}-{usage}-{failed}", days=days))
+def test_the_timer_command_fails_only_for_what_the_monitor_cannot_see(codex_provider, monkeypatch, capsys):
+    """Defect class: a renewal that cannot start ends the timer's run without an error, so nobody hears of it; one fault
+    rings twice, as a failed unit and as the Monitor's alarm; or the output holds a secret."""
+    for days, usage, renewed, code, renewal in (
+            (9, "200", None, None, None), (9, "401 x", None, "codex_account_login_rejected", None),
+            (6.5, "503 x", None, "codex_account_login_unverified", "codex_account_login_unverified"),
+            (6.5, "200", None, "codex_account_renewal_unknown", "codex_account_renewal_unknown"),
+            (6, "200", _login("key-next", days=10), None, None)):
+        codex_provider.write(_login(f"key-{days}-{usage}", days=days))
         codex_provider.state(usage=usage, next=renewed)
-        assert codex_accounts.main(["renew"]) == failed, (days, usage)
-    codex_provider.write([])  # damaged
+        assert codex_accounts.main(["renew"]) == 0, (days, usage)
+        row = json.loads(capsys.readouterr().out)["accounts"][0]
+        assert (row["code"], row["renewal"], row["renewed"]) == (code, renewal, renewed is not None)
+        assert "key-" not in str(row) and "acct-" not in str(row) and str(codex_provider.auth.parent) not in str(row)
+    codex_provider.write(_login("key-1", days=6.5))
+    replace = write_boundary._replace_below
+    monkeypatch.setattr(write_boundary, "_replace_below", lambda lock, name, data: (
+        os.open("/nonexistent/record", os.O_RDONLY) if name == codex_accounts._ATTEMPT_FILE else replace(lock, name, data)))
     assert codex_accounts.main(["renew"]) == 1
-    printed = capsys.readouterr().out
-    assert "key-" not in printed and "acct-" not in printed and str(codex_provider.auth.parent) not in printed
-    assert json.loads(printed.splitlines()[-2])["accounts"][0]["renewed"] is True
+
+
+def test_every_problem_of_a_renewal_is_in_the_report(codex_provider, killed_renewal):
+    """Defect class: a renewal that needs a person, or that is a day late, looks like a healthy login; or one that is
+    under way or waits to be saved is an alarm."""
+    codes = lambda: [row["code"] for row in codex_accounts.login_report("sub")]  # noqa: E731
+    record, left = killed_renewal.record, killed_renewal.login
+    assert codes() == [None]  # the next run saves what the killed one left
+    left.write_text(json.dumps({**_login("key-2", days=10), "new_field": 1}))
+    assert codes() == ["codex_account_renewal_refused"]
+    left.unlink()
+    [row] = codex_accounts.login_report("sub")
+    assert row["code"] == "codex_account_renewal_unknown" and abs(row["since"] - time.time() + DAY / 2) < 60  # when it was due
+    kept, busy = record.read_text(), subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        attempt = codex_accounts._attempt(json.loads(kept)["key"], busy.pid, json.loads(kept)["directory"])
+        record.write_text(json.dumps(attempt))
+        assert codes() == [None] and codex_accounts.main(["renew"]) == 0
+        left.parent.rename(left.parent.with_name("gone"))
+        assert codes() == ["codex_account_renewal_unknown"]  # its number names another process by now
+    finally:
+        busy.kill()
+        busy.wait()
+    record.write_text(kept[:-9])
+    [row] = codex_accounts.login_report("sub")
+    assert (row["code"], row["since"]) == ("codex_account_renewal_failed", int(record.lstat().st_ctime))
+    codex_provider.write(_login("key-3", days=9))  # a new sign-in ends all of that
+    assert codes() == [None]
+    record.unlink()
+    codex_provider.write(_login("key-4", days=5.5))
+    [row] = codex_accounts.login_report("sub")
+    assert row["code"] == "codex_account_renewal_late" and abs(row["since"] - time.time() + DAY / 2) < 60
+    codex_provider.write(_login("key-5", days=5.5))
+    codex_provider.state(usage="401 x")
+    assert codes() == ["codex_account_login_rejected"]  # one sign-in repairs both
+
+
+def _offered():
+    return "codex:sub" in hands_serve.runnable_accounts()
+
+
+def test_server_offers_a_codex_account_only_with_a_proven_login(codex_provider, always_ask, monkeypatch):
+    """Defect class: a server keeps offering an account whose login broke, and every placed run fails there; an outage of
+    the check takes a good one out; or the answer to main waits for a silent provider, and main drops the server."""
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", "")
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+    codex_accounts._load_bindings(None)["api"].codex_home.mkdir(mode=0o700)  # an API key has no login that could end
+    assert not _offered() and "codex:api" in hands_serve.runnable_accounts()
+    codex_provider.write(_login("key-1", days=9))
+    assert not _offered()  # nobody has asked yet
+    for usage, offered in (("503 x", False), ("200", True), ("503 x", True), ("401 x", False), ("503 x", False), ("200", True)):
+        codex_provider.state(usage=usage)
+        _report()
+        asked = codex_provider.state()["asked"]
+        assert _offered() is offered and codex_provider.state()["asked"] == asked, usage
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + 9 * DAY))  # it ends unseen
+    offered = hands_serve.runnable_accounts()
+    assert "codex:sub" not in offered and {"agy:a", "claude:a"} <= set(offered)
+
+
+def test_a_login_that_is_not_offered_never_looks_healthy(codex_provider, always_ask, monkeypatch):
+    """Defect class: the disk is full, the server stops offering a good login, and its report says all is well; or an
+    answer that could not be kept is a new incident at every check."""
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", "")
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+    rows = lambda: [(row["code"], row["since"]) for row in codex_accounts.login_report("sub")]  # noqa: E731
+    codex_provider.write(_login("key-1", days=9))
+    with monkeypatch.context() as disk:
+        disk.setattr(write_boundary, "_replace_below", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+        for usage, code in (("200", "codex_account_login_unverified"), ("503 x", "codex_account_login_unverified"),
+                            ("401 x", "codex_account_login_rejected")):
+            codex_provider.state(usage=usage)
+            assert rows() == [(code, None)] and not _offered()
+    codex_provider.state(usage="200")
+    assert rows() == [(None, None)] and _offered()
+    monkeypatch.setattr(write_boundary, "_replace_below", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    assert rows() == [(None, None)] and _offered()  # the acceptance on disk still counts
+
+
+def test_each_break_of_a_login_has_its_own_time(codex_provider, always_ask, monkeypatch):
+    """Defect class: a login that broke, worked and broke again between two rounds of main looks like one break."""
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    codex_provider.write(_login("key-1", days=9))
+    seen = []
+    for usage in ("401 x", "401 x", "200", "401 x"):
+        codex_provider.state(usage=usage)
+        seen.append(codex_accounts.login_report("sub")[0]["since"])
+        ahead[0] += 600.0
+    assert seen[0] == seen[1] and seen[2] is None and seen[3] - seen[0] in (1799, 1800, 1801)
+    codex_provider.auth.chmod(0o644)
+    assert codex_accounts.login_report("sub")[0]["since"] == int(codex_provider.auth.lstat().st_ctime)
+
+
+@pytest.mark.parametrize(("days", "usage", "codes"), [
+    (0.5, "200", ["codex_account_renewal_unknown"]), (6.5, "200", ["codex_account_renewal_unknown"]),
+    (0.5, "401 x", ["codex_account_login_rejected"]), (-1, "200", ["codex_account_login_expired"]),
+    (5.5, "503 x", ["codex_account_login_unverified", "codex_account_renewal_late"])])
+def test_a_problem_that_lasts_has_one_beginning(codex_provider, monkeypatch, days, usage, codes):
+    """Defect class: each run of the timer tries again and moves the time of the problem, so every round of main tells the
+    same problem as a new one."""
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    # In milliseconds, because these rounds follow each other within a second.
+    monkeypatch.setattr(codex_accounts, "_changed_at", lambda path: float(path.lstat().st_ctime_ns // 10**6))
+    codex_provider.write(_login("key-1", days=days))
+    codex_provider.state(usage=usage)
+    seen = []
+    for _ in range(3):
+        codex_accounts.main(["renew"])
+        seen.append([(row["code"], row["since"]) for row in codex_accounts.login_report("sub")])
+        ahead[0] += 600.0
+    assert seen[0] == seen[1] == seen[2] and [code for code, _ in seen[0]] == codes
+
+
+def test_a_server_without_codex_misses_no_login(codex_provider, monkeypatch):
+    """Defect class: a server that has no Codex at all raises an alarm for a missing login."""
+    codex_provider.auth.parent.rmdir()
+    assert _code() == "codex_account_not_logged_in"
+    monkeypatch.setenv("PATH", "/nonexistent")
+    assert _code() == "codex_account_unbound"
+
+
+def test_one_refresh_asks_the_provider_once_and_everyone_hears_the_same(codex_provider, always_ask, monkeypatch):
+    """Defect class: page and alarm each ask, so one refresh shows a refused login on the page and raises no alarm."""
+    codex_provider.write(_login("key-1", days=9))
+    codex_provider.state(usage="401 x")
+    sent = []
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"account": label})
+    monkeypatch.setattr(account_logins, "_native_row", lambda name, *_: {"account": name})
+    monkeypatch.setattr(account_logins, "_publish", lambda message: sent.append(message) or True)
+    monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(servers={}))
+    for name, empty in (("_snapshot", None), ("_snapshot_at", 0.0), ("_problems", {}), ("_had", set()), ("_unsent", [])):
+        monkeypatch.setattr(account_logins, name, empty)
+    account_logins._refresh()
+    assert codex_provider.state()["asked"] == 1
+    [message], (_, needed) = sent, account_logins.needed_sign_ins()
+    [shown] = [row for row in account_logins._snapshot["accounts"] if row["account"] == "Codex a"]
+    assert "Codex a on server main" in message and "codex_account_login_rejected" in message
+    assert shown["logged_in"] is False and [row["account"] for row in needed] == ["Codex a"]
 
 
 def test_only_a_login_the_provider_accepts_is_proven(codex_provider, monkeypatch):
@@ -740,7 +886,7 @@ def test_a_login_that_ends_while_the_provider_is_asked_is_expired(codex_provider
     ahead = [0.0]
     monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
     codex_provider.write(_login("key-1", days=0.5))
-    assert _code() is None
+    assert _code() == "codex_account_renewal_late"  # it works
     ask = codex_accounts._codex_answer
 
     def slow(*args):
