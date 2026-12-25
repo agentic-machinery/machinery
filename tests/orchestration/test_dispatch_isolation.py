@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.orchestration import dispatch_isolation as iso
+from tests.wait_helpers import wait_for_pid_line, wait_until
 
 # These tests exercise the real probe; tests/conftest.py stubs it everywhere else.
 pytestmark = pytest.mark.host_dispatch_probe
@@ -305,24 +306,14 @@ from pathlib import Path
 time.sleep(float(os.environ.get("FAKE_START_DELAY", "0")))
 if os.fork() == 0:
     # Written by the grandchild itself, after fork; stdout stays inherited.
-    Path(os.environ["FAKE_GRANDCHILD_PID"]).write_text(str(os.getpid()), encoding="ascii")
+    Path(os.environ["FAKE_GRANDCHILD_PID"]).write_text(f"{os.getpid()}\\n", encoding="ascii")
 time.sleep(30)
 """
 
 
 def _wait_for_child_ready(pidfile: Path, deadline_s: float) -> int:
     """Wait for the controlled grandchild's acknowledgement, without inspecting processes."""
-    deadline = time.monotonic() + deadline_s
-    while True:
-        try:
-            text = pidfile.read_text(encoding="ascii").strip()
-        except OSError:
-            text = ""
-        if text.isdigit():
-            return int(text)
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"grandchild was not ready within {deadline_s:.1f}s")
-        time.sleep(0.01)
+    return wait_for_pid_line(pidfile, timeout=deadline_s)
 
 
 def _reap_owned_probe_children() -> list[dict[str, int]]:
@@ -712,11 +703,12 @@ def test_worker_image_at_timeout_is_kept(tmp_path: Path):
         return _Unused()
 
     try:
-        deadline = time.monotonic() + 60
-        while not Path(f"/proc/{worker.pid}/cmdline").exists():
-            if time.monotonic() > deadline:
-                raise AssertionError("worker cmdline did not appear")
-            time.sleep(0.01)
+        wait_until(
+            lambda: Path(f"/proc/{worker.pid}/cmdline").exists(),
+            timeout=60,
+            interval=0.01,
+            message="worker cmdline did not appear",
+        )
         proc, launch = iso.spawn_detached_worker(
             [_PY, "-c", "import time; time.sleep(30)"],
             task_id="already-worker",
@@ -1207,7 +1199,9 @@ def _require_user_manager(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _scope_is_gone(unit: str) -> None:
     last = ""
-    for _attempt in range(5):
+
+    def _gone() -> bool:
+        nonlocal last
         gone = subprocess.run(
             ["systemctl", "--user", "status", f"{unit}.scope"],
             capture_output=True,
@@ -1216,10 +1210,12 @@ def _scope_is_gone(unit: str) -> None:
             check=False,
         )
         last = f"{gone.stdout}{gone.stderr}"
-        if gone.returncode != 0 and "could not be found" in last:
-            return
-        time.sleep(0.1)
-    raise AssertionError(last)
+        return gone.returncode != 0 and "could not be found" in last
+
+    try:
+        wait_until(_gone, timeout=5.0, interval=0.1, message=f"{unit}.scope to disappear")
+    except AssertionError as exc:
+        raise AssertionError(last or str(exc)) from None
 
 
 def _show_dispatch_slice() -> str:

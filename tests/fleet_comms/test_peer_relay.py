@@ -92,8 +92,9 @@ def ssh(monkeypatch, tmp_path):
 
 def test_placed_worker_publishes_receives_and_acks_on_mains_authority(plane, tasks, ssh, capsys, monkeypatch):
     """Defect class: a placed worker's Fleet publish and receive reach the peer's own empty store
-    (channel_not_found), so its messages never reach claude-cto and replies never reach it."""
-    tasks(TASK)
+    (channel_not_found), so its messages never reach claude-cto and replies never reach it; or a message sent from
+    there loses the page of its task."""
+    tasks(TASK, page="bio/oleksa-dovbush")
     with AuthorityService(root=plane) as service:
         service.create_channel("cto")
     monkeypatch.setattr("sys.stdin", io.StringIO("final report"))
@@ -104,6 +105,7 @@ def test_placed_worker_publishes_receives_and_acks_on_mains_authority(plane, tas
     with AuthorityService(root=plane) as service:
         lease = service.claim_next_delivery("claude-cto", "cto-session")
         assert lease is not None and lease.delivery.message_id == published["message_id"]
+        assert service.get_message(published["message_id"]).provenance["Page"] == "bio/oleksa-dovbush"
         assert service.read_delivery_body(lease.delivery.delivery_id, worker_id="cto-session",
                                           fence_token=lease.fence_token) == "final report"
         service.publish_message(sender="claude-cto", body="grant: docs/", channel="cto", recipients=(TASK,),
@@ -138,7 +140,7 @@ def test_read_only_question_reaches_coordinator_before_final_delivery(plane, tas
 
     from lu_machinery.dispatcher import write_boundary as wb
 
-    tasks(TASK, mode="read-only")
+    tasks(TASK, mode="read-only", page="bio/oleksa-dovbush")
     with AuthorityService(root=plane) as service:
         service.create_channel("cto")
     broker = wb._Broker.__new__(wb._Broker)
@@ -170,7 +172,8 @@ def test_read_only_question_reaches_coordinator_before_final_delivery(plane, tas
         lease = service.claim_next_delivery("claude-cto", "cto-session")
         assert service.read_delivery_body(lease.delivery.delivery_id, worker_id="cto-session",
                                           fence_token=lease.fence_token) == question["body"]
-        assert service.get_message(lease.delivery.message_id).kind == "question"
+        asked = service.get_message(lease.delivery.message_id)
+        assert (asked.kind, asked.provenance["Page"]) == ("question", "bio/oleksa-dovbush")
         service.publish_message(sender="claude-cto", body="answer", channel="cto", recipients=(TASK,),
                                 idempotency_key="reply-1")
     reply = broker._fleet_deliveries({"verb": "receive", "task": TASK})
@@ -1899,3 +1902,15 @@ def test_placed_worker_cannot_order_review_before_receiving_main_stop(plane, tas
     assert main(["deliveries", "ack", letter["delivery_id"], "--worker-id", TASK,
                  "--fence-token", str(letter["fence_token"])]) == EXIT_OK
     assert dispatcher.main(args) == 0
+
+
+@pytest.mark.parametrize("broker", [False, True])
+def test_a_page_a_worker_names_itself_is_refused_where_it_cannot_be_sent(plane, tasks, ssh, capsys, monkeypatch, broker):
+    """Defect class: a placed or read-only worker's --page is dropped without a word, so its message lands elsewhere."""
+    tasks(TASK)
+    if broker:
+        monkeypatch.setenv("LU_WRITE_BOUNDARY_BROKER", "inside")
+    assert main(["channel", "publish", "cto", "text", "--sender", TASK, "--recipient", "claude-cto",
+                 "--idempotency-key", "k", "--page", "bio/oleksa-dovbush"]) == EXIT_ERROR
+    refused = capsys.readouterr()
+    assert ssh == [] and refused.out == "" and f"a {'read-only worker may send' if broker else 'placed worker'}" in refused.err

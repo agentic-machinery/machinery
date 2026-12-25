@@ -1,0 +1,760 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How each page was made — Machinery</title>
+<link rel="icon" href="data:,">
+<script src="/machinery.js"></script>
+<link rel="stylesheet" href="/machinery.css">
+<style>
+  .pl-views { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 8px; }
+  .pl-views a { display: inline-flex; align-items: center; min-height: 32px; }
+  .pl-views a[aria-current] { color: var(--fg); font-weight: 600; text-decoration: none; }
+  .pl-search { font: inherit; font-size: 13px; width: 100%; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
+  .pl-search, .filters select { min-height: 32px; }
+  #pages-filters[hidden] { display: none; }
+  .pl-rows, .pl-steps, .pl-key { list-style: none; margin: 0; padding: 0; }
+  .pl-rows li { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  .pl-rows p { margin: 2px 0 0; max-width: 80ch; }
+  .pl-rows a { font-weight: 600; }
+  .pl-group { font-size: 14px; color: var(--fg); margin: 18px 0 2px; }
+  .pl-cells { display: flex; flex-wrap: wrap; gap: 3px; margin: 4px 0; }
+  .pl-mark { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; height: 20px; border: 1px solid; border-radius: 4px; font-size: 12px; font-weight: 700; line-height: 1; }
+  .pl-mark.done { color: var(--ok); background: var(--ok-fill); }
+  .pl-mark.open { color: var(--warn); background: var(--warn-fill); }
+  .pl-mark.unknown { color: var(--unknown); background: var(--unknown-fill); border-style: dashed; }
+  .pl-mark.next { color: var(--pace-unused); background: var(--pace-unused-fill); }
+  .pl-mark.wait { color: var(--muted); }
+  .pl-key { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+  .pl-key li { display: flex; gap: 6px; align-items: center; }
+  .pl-tag { display: inline-block; border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; font-size: 12px; color: var(--muted); }
+  .pl-title { font-size: 20px; margin: 4px 0; color: var(--fg); overflow-wrap: anywhere; }
+  .pl-next { border: 1px solid var(--link); border-radius: 8px; padding: 8px 12px; margin: 10px 0; max-width: 80ch; }
+  .pl-next h3 { margin: 0; color: var(--fg); }
+  .pl-steps > li { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 0 10px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .pl-steps h4 { margin: 0 0 4px; font-size: 14px; }
+  .pl-facts { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: 4px 10px; margin: 0; overflow-wrap: anywhere; max-width: 90ch; }
+  .pl-facts dt { color: var(--muted); }
+  .pl-facts dd { margin: 0; }
+  .pl-steps summary, #pages-content summary { min-height: 28px; color: var(--link); }
+  .pl-points li { margin: 6px 0; overflow-wrap: anywhere; }
+  .pl-order { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 24rem; overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+  #pages-content td { overflow-wrap: anywhere; }
+  @media (max-width: 640px) {
+    .pl-facts { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .pl-facts dd { margin-bottom: 6px; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header class="machinery-topbar" data-machinery-topbar>
+  <div class="header-top">
+    <div class="title">
+      <h1>How each page was made</h1>
+      <p class="purpose">Every lesson and life: what is planned, what really happened, and what comes next.</p>
+    </div>
+    <div class="header-utils">
+      <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
+      <div id="theme-toggle"></div>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
+      </div>
+    </div>
+  </div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <section class="wide" id="pages" data-repository="__CONTENT_REPOSITORY__">
+    <h2><span id="pages-heading">All pages</span> <span class="age" id="pages-age">Loading…</span></h2>
+    <p id="pages-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <nav class="pl-views" id="pages-views" aria-label="Views of this page"></nav>
+    <form class="filters" id="pages-filters" role="search" hidden>
+      <label>Kind <select id="filter-kind"><option value="">All kinds</option></select></label>
+      <label>Show <select id="filter-state"></select></label>
+      <label>Find a title <input class="pl-search" id="filter-text" type="search" autocomplete="off"></label>
+    </form>
+    <p id="pages-count" class="muted" role="status" hidden></p>
+    <div id="pages-content" class="stacked">Loading…</div>
+  </section>
+</main>
+<script>
+"use strict";
+const {
+  escapeHtml, safeHttpUrl, toDate, table, td, text, clockUtc, plainAge,
+  panelFreshness, panelAgeSeconds, panelBoundSeconds, createPanelRunner, replaceHtmlPreservingFocus,
+} = Machinery;
+
+const LIST_URL = "/api/state/pages/v1";
+const DETAIL_URL = "/api/state/page/v1";
+// Where the content lives: its files and pull requests, and the public site. The server fills in the repository's name.
+const content = {files: null, site: null};
+const ROWS_PER_GROUP = 8;
+
+// ---- Plain words ----
+
+// Short names of the steps. A step that is not here shows the title from its own plan.
+const STEP_NAMES = {
+  sources: "Sources", plan: "Plan", scenes: "Scenes", draft: "First text", first_draft: "First text", write: "Text and page",
+  edit: "Edit of the English", second_edit: "Second edit", page_built: "Page", auto_checks: "Automatic checks", sound: "Sound",
+  source_check: "Source check", language_check: "Word check", teacher_read: "Teacher reading", ukrainian_check: "Check of the Ukrainian",
+  ukrainian_review: "Ukrainian review", teacher_repairs: "Repairs", teacher_reread: "Second reading", review: "Final review",
+  review_of_record: "Final review", final_read: "Final reading", owner_read: "The owner reads it", publish: "Going public",
+  published: "Going public", live_check: "Look at the public page",
+};
+
+const STATUSES = {
+  done: ["✓", "Done, with proof", "done"],
+  accepted_without_step: ["✓", "Accepted without this step", "unknown"],
+  "done under an older plan": ["↻", "Done under an older plan", "open"],
+  missing: ["!", "Missing", "open"],
+  "does not count": ["×", "Does not count", "open"],
+  outdated: ["×", "Out of date", "open"],
+  next: ["→", "Next", "next"],
+  "not yet": ["·", "Not yet", "wait"],
+  unknown: ["?", "Not known", "unknown"],
+};
+
+const REASONS = {
+  too_early: "It was done before an earlier step was finished, so it does not count.",
+  outdated: "It was done, but the record does not fit today's page or the order of the steps.",
+  checked_with_older_check: "It was done with an older check. Today's check asks for more.",
+  older_plan: "It was done under an older plan. The plan has changed, so it has to be done again.",
+  waiting_in_before_check: "There is no record of this step. The page was public before the step became a rule.",
+  proof_file_missing: "There is no record that this was done.",
+  missing_live_receipt: "There is no record that somebody looked at the public page.",
+  no_recorded_approval: "There is no record of an approval.",
+  needs_owner_approval: "There is no record that the owner said yes.",
+  no_completed_check: "A check was started, but no complete check is recorded.",
+  wrong_review_profile: "There is an approval, but not from the kind of review the plan asks for.",
+  verdict_without_page_file: "There is an approval, but it was for other files, not for this page.",
+  incomplete_teacher_read_record: "The record of the reading is not complete.",
+  missing_ukrainian_sha256: "The record does not say which text was checked.",
+  fingerprint_unverifiable: "It cannot be shown that the record belongs to the page as it is today.",
+  invalid_fingerprint: "It cannot be shown that the record belongs to the page as it is today.",
+  git_unavailable: "The history of the files could not be read.",
+  a1_unit_unknown: "The plan does not say which unit this lesson belongs to, so its files cannot be found.",
+  proof_file_unreadable: "The record exists, but it cannot be read.",
+};
+
+const COUNTED_REASONS = [
+  [/^open_(?:faults|must_items|language_faults):(\d+)$/, n => `${count(n, "point is", "points are")} still open.`],
+  [/^russianisms:(\d+)$/, n => `${count(n, "word looks", "words look")} Russian and ${n === "1" ? "is" : "are"} not settled.`],
+  [/^needs_(\d+)_checkers_have_(\d+)$/, (need, have) => `${have} of ${need} independent checks are recorded.`],
+  [/^invalid_proof_/, () => "The plan does not say correctly where the proof is."],
+  [/^invalid_/, () => "There is a record, but it has a mistake, so it does not count."],
+  [/^field_/, () => "The record does not have the value that the plan asks for."],
+  [/^unsupported_proof_kind/, () => "The Monitor does not know this kind of proof."],
+];
+
+const CALL_REASONS = {
+  workflow_dir_missing: "the content files do not hold a list of steps yet",
+  workflow_dir_unreadable: "the list of steps cannot be read",
+  no_valid_workflows: "no list of steps can be read",
+  snapshot_not_ready: "the records are being collected",
+};
+
+const DECISIONS = {
+  owner_approval: "The owner has to read it and say yes.",
+  publication: "Somebody has to decide that it goes public.",
+  unknown_step: "This step cannot be checked, so somebody has to look at it.",
+  workflow_decision_required: "The plan asks for a decision here.",
+  unplanned_public_page: "Somebody has to decide: add the page to the plan, or take it offline.",
+  merged_not_public: "Somebody has to decide: make the page public, or look at the public page and record it.",
+};
+
+function useRepository(slug) {
+  const match = /^[A-Za-z0-9-]+\/([A-Za-z0-9._-]+)$/.exec(slug || "");
+  content.files = match ? `https://github.com/${match[0]}` : null;
+  content.site = match && match[1].endsWith(".github.io") ? `https://${match[1]}` : null;
+}
+
+const list = value => (Array.isArray(value) ? value : []);
+const object = value => (value && typeof value === "object" && !Array.isArray(value) ? value : null);
+const words = value => String(value ?? "").replaceAll("_", " ").trim();
+const roleName = value => words(value).replaceAll("-", " ");
+const count = (n, one, many) => `${n} ${Number(n) === 1 ? one : many}`;
+const lower = value => (/^[A-Z][a-z]/.test(value) ? value.charAt(0).toLowerCase() + value.slice(1) : value);
+
+function reasonText(reason) {
+  const code = String(reason || "");
+  if (Object.hasOwn(REASONS, code)) return REASONS[code];
+  for (const [pattern, say] of COUNTED_REASONS) {
+    const match = pattern.exec(code);
+    if (match) return say(...match.slice(1));
+  }
+  return null;
+}
+
+function stepName(step) {
+  if (Object.hasOwn(STEP_NAMES, step?.id ?? "")) return STEP_NAMES[step.id];
+  return step?.title || words(step?.id) || "A step without a name";
+}
+
+function statusOf(step) {
+  return Object.hasOwn(STATUSES, step?.status ?? "") ? step.status : "unknown";
+}
+
+const settled = step => step?.status === "done" || step?.status === "accepted_without_step";
+
+// "claude-opus-5-6" reads "Claude Opus 5.6"; the exact name stays in the details.
+function modelName(value) {
+  const parts = String(value || "").split("-").filter(part => !/^(high|medium|low|xhigh|max)$/.test(part));
+  const out = [];
+  for (const part of parts) {
+    const last = out[out.length - 1];
+    if (/^\d+$/.test(part) && /^\d+$/.test(last ?? "")) out[out.length - 1] = `${last}.${part}`;
+    else out.push(part === "gpt" ? "GPT" : part.charAt(0).toUpperCase() + part.slice(1));
+  }
+  return out.join(" ");
+}
+
+function day(value) {
+  const moment = toDate(value);
+  if (!moment) return null;
+  const date = moment.toLocaleDateString("en-GB", {day: "numeric", month: "short", year: "numeric", timeZone: "UTC"});
+  return /T\d/.test(String(value)) ? `${date}, ${moment.toISOString().slice(11, 16)} UTC` : date;
+}
+
+const names = values => values.length < 2 ? values.join("") : `${values.slice(0, -1).join(", ")} and ${values[values.length - 1]}`;
+const titleHtml = title => (/[\u0400-\u04ff]/.test(title) ? `<span lang="uk">${escapeHtml(title)}</span>` : escapeHtml(title));
+const pageTitle = page => page.title || page.slug || "A page without a title";
+
+// ---- What one page or step says ----
+
+function acceptedException(step) {
+  const exception = object(object(step.planned)?.exception);
+  if (!exception) return "Accepted without this step. Who accepted it is not known here.";
+  return `Accepted without this step by ${exception.name || "somebody whose name is not recorded"} on `
+    + `${day(exception.date) || "a day that is not recorded"}. Reason: ${exception.reason || "not recorded"}`;
+}
+
+// One plain sentence: planned against actual. An unknown reason shows the words of the record itself.
+function differenceText(step, steps = []) {
+  const status = statusOf(step);
+  if (status === "accepted_without_step") return acceptedException(step);
+  if (status === "done") {
+    const version = object(step.plan_version)?.status;
+    if (version === "current") return "None. It was done under today's plan, and there is a proof.";
+    return version === "older_plan_valid" ? "Done under an older plan. The plan has changed since, but this step still counts."
+      : "It was done, and there is a proof. The record does not name the version of the plan, so it is not known whether the plan has changed since.";
+  }
+  if (status === "next") return "Not done yet. No step that it needs is open.";
+  if (status === "not yet") {
+    const open = list(step.needs).map(id => steps.find(other => other.id === id)).filter(other => other && !settled(other));
+    return open.length ? `Not done yet. It waits for: ${open.map(other => lower(stepName(other))).join(", ")}.`
+      : "Not done yet. It waits for an earlier step.";
+  }
+  const known = reasonText(step.reason);
+  if (known) return known;
+  return words(step.explanation || step.difference || step.reason) || "The records give no reason.";
+}
+
+const publicSite = page => object(object(page.places)?.public_site);
+// Only a recorded look at the site makes a page public. "Published" in our files is an intention.
+const isPublic = page => publicSite(page)?.public === true;
+const placeState = (page, place) => object(object(page.places)?.[place])?.state ?? null;
+const mergedNotPublic = page => object(page.places)?.merged_not_public === true;
+const openSteps = page => list(page.steps).filter(step => !settled(step));
+const isComplete = page => list(page.steps).length > 0 && !openSteps(page).length && !page.next_action;
+const isAccepted = step => step?.status === "accepted_without_step";
+const completeText = page => (list(page.steps).some(isAccepted) ? "Every step is done or was accepted without being done." : "Every step is done.");
+const isWorking = page => object(page.next_action)?.in_progress === true;
+
+function startText(action) {
+  const working = action.in_progress === true ? "Somebody is working on this page now, so nothing new starts." : "";
+  if (action.needs_decision === true) {
+    return `It needs a decision. ${DECISIONS[action.decision_reason] || "The records do not say which one."}${working && ` ${working}`}`;
+  }
+  if (working) return working;
+  return action.starts_by_itself === true ? "It starts by itself." : "It is not known whether it starts by itself.";
+}
+
+function nextText(page) {
+  const action = object(page.next_action);
+  if (!action) {
+    return isComplete(page) ? `Nothing. ${completeText(page)}`
+      : "Not known. The records do not name a next step.";
+  }
+  const step = list(page.steps).find(item => item.id === action.step_id);
+  const what = step ? `${stepName(step)}. ${differenceText(step, page.steps)}` : "";
+  return [what, startText(action)].filter(Boolean).join(" ");
+}
+
+const GROUPS = [
+  ["decision", "Waiting for a decision", page => object(page.next_action)?.needs_decision === true],
+  ["public", "Public, but not every step is done", page => isPublic(page) && !isComplete(page)],
+  ["hidden", "Ready in our files, but not confirmed as public", page => mergedNotPublic(page)],
+  ["complete", "Complete", isComplete],
+  ["planned", "Planned, no files yet", page => page.plan_status === "planned_without_files"],
+  ["making", "Being made", () => true],
+];
+const GROUP_ORDER = ["decision", "public", "hidden", "making", "planned", "complete"];
+const groupOf = page => GROUPS.find(([, , test]) => test(page))[0];
+
+const STATES = [
+  ["", "All pages", () => true],
+  ["decision", "Waiting for a decision", GROUPS[0][2]],
+  ["open", "Public, but not every step is done", GROUPS[1][2]],
+  ["hidden", "Merged, but not confirmed as public", mergedNotPublic],
+  ["unplanned", "Public or meant to be, but not in the plan", page => page.plan_status === "unplanned_public"],
+  ["making", "Being made", page => groupOf(page) === "making"],
+  ["planned", "Planned, no files yet", page => page.plan_status === "planned_without_files"],
+  ["older", "Done under an older plan", page => list(page.older_plan_steps).length > 0],
+  ["accepted", "Accepted without a step", page => list(page.accepted_exception_steps).length > 0],
+  ["working", "Work is going on now", isWorking],
+  ["complete", "Complete", isComplete],
+];
+
+const MERGED = {
+  stale: "Public, but not confirmed for the version in our files", not_public: "Merged, but not public", not_confirmed: "Merged, but nobody has recorded that it is public",
+};
+
+// The tags name what the group heading does not already say.
+function tags(page) {
+  const out = [];
+  if (isWorking(page)) out.push("Work is going on now");
+  if (page.plan_status === "unplanned_public") out.push("Not in the plan");
+  if (page.plan_status === "planned_without_files") out.push("No files yet");
+  if (mergedNotPublic(page)) out.push(MERGED[placeState(page, "public_site")] || "Merged, but not known whether it is public");
+  if (list(page.older_plan_steps).length) out.push("Done under an older plan");
+  if (list(page.accepted_exception_steps).length) out.push("Accepted without a step");
+  return out.map(tag => ` <span class="pl-tag">${escapeHtml(tag)}</span>`).join("");
+}
+
+function mark(step) {
+  const [sign, label, cls] = STATUSES[statusOf(step)];
+  return `<span class="pl-mark ${cls}" title="${escapeHtml(`${stepName(step)}: ${label}`)}" aria-hidden="true">${sign}</span>`;
+}
+
+const pageAddress = page => `/pages?page=${encodeURIComponent(page.kind)}/${encodeURIComponent(page.slug)}`;
+
+// ---- All pages ----
+
+function reasonLine(page) {
+  if (page.plan_status === "unplanned_public") {
+    const decide = page.next_action?.decision_reason === "unplanned_public_page";
+    const where = isPublic(page) ? "The page is public" : "Our files say that the page is public, but nobody has recorded a look at it";
+    return `${where}${isPublic(page) ? ", but" : ". Also,"} the plan does not name it. ${decide ? DECISIONS.unplanned_public_page : `Next: ${nextText(page)}`}`;
+  }
+  if (page.plan_status === "planned_without_files") return `The plan names it, but it has no files yet. First: ${nextText(page)}`;
+  return isComplete(page) ? completeText(page) : `Next: ${nextText(page)}`;
+}
+
+function renderRow(page) {
+  const steps = list(page.steps);
+  const accepted = steps.filter(isAccepted).length, done = steps.filter(settled).length - accepted;
+  const label = `${done} of ${steps.length} steps are done${accepted ? `, ${accepted} accepted without being done` : ""}`;
+  const cells = done + accepted
+    ? `<div class="pl-cells" role="img" aria-label="${label}">${steps.map(mark).join("")}</div>` : "";
+  return `<li data-detail-key="page:${escapeHtml(`${page.kind}/${page.slug}`)}"><a href="${escapeHtml(pageAddress(page))}">${titleHtml(pageTitle(page))}</a>`
+    + ` <span class="muted">${escapeHtml(page.kind_title || page.kind)}${page.slug && page.slug !== page.title ? ` · ${escapeHtml(page.slug)}` : ""}</span>${tags(page)}`
+    + `${cells}<p>${escapeHtml(reasonLine(page))}</p></li>`;
+}
+
+function matches(page, filter) {
+  const state = STATES.find(([id]) => id === filter.state) || STATES[0];
+  const wanted = filter.text.trim().toLocaleLowerCase("uk");
+  return (!filter.kind || page.kind === filter.kind) && state[2](page)
+    && (!wanted || `${page.title} ${page.slug}`.toLocaleLowerCase("uk").includes(wanted));
+}
+
+const byNeed = (a, b) => Number(isWorking(b)) - Number(isWorking(a))
+  || list(b.attention_steps).length - list(a.attention_steps).length
+  || String(a.kind).localeCompare(String(b.kind))
+  || String(a.slug).localeCompare(String(b.slug), "en", {numeric: true});
+
+const KEY = `<details data-detail-key="signs"><summary>What the signs mean</summary><ul class="pl-key">${
+  Object.values(STATUSES).map(([sign, label, cls]) => `<li><span class="pl-mark ${cls}" aria-hidden="true">${sign}</span> ${label}</li>`).join("")}</ul></details>`;
+
+function renderList(data, filter, opened = new Set()) {
+  const shown = list(data.pages).filter(page => object(page) && matches(page, filter)).sort(byNeed);
+  if (!shown.length) return "<p>No page fits this choice.</p>";
+  const groups = new Map(GROUP_ORDER.map(id => [id, []]));
+  for (const page of shown) groups.get(groupOf(page)).push(page);
+  return KEY + GROUP_ORDER.filter(id => groups.get(id).length).map(id => {
+    const pages = groups.get(id);
+    const label = GROUPS.find(([group]) => group === id)[1];
+    const all = opened.has(id) || pages.length <= ROWS_PER_GROUP;
+    const button = pages.length <= ROWS_PER_GROUP ? ""
+      : `<p><button type="button" class="retry" id="group-${id}" data-group="${id}" aria-expanded="${all}">${all ? `Show the first ${ROWS_PER_GROUP}` : `Show all ${pages.length}`}</button></p>`;
+    // Without a button the heading has its id, so a refresh that takes the button away moves the focus here.
+    const heading = button ? "" : ` id="group-${id}" tabindex="-1"`;
+    return `<h3 class="pl-group"${heading}>${label} (${pages.length})</h3><ul class="pl-rows">${pages.slice(0, all ? undefined : ROWS_PER_GROUP).map(renderRow).join("")}</ul>${button}`;
+  }).join("");
+}
+
+// ---- One page ----
+
+const PLACE_WORDS = {
+  plan: {planned: "Yes", not_in_plan: "No", unknown: "Not known: there is no list of planned pages of this kind"},
+  repository: {
+    merged_published: "Yes, finished and marked as public", merged_hidden: "Yes, finished, but still hidden",
+    draft_only: "Only a first version, not the page itself", absent: "No, nothing where the plan expects it",
+  },
+  public_site: {
+    public: "Yes", stale: "Yes, but not confirmed for the version in our files",
+    not_confirmed: "Not known: nobody has recorded a look at the public page", not_public: "No",
+  },
+};
+
+function renderPlaces(page) {
+  const places = object(page.places);
+  if (!places) return "<p>Not known: the records do not compare the plan, our files and the public site for this page.</p>";
+  const row = (label, key, dateKey, dateWord) => {
+    const place = object(places[key]);
+    const state = Object.hasOwn(PLACE_WORDS[key], place?.state ?? "") ? PLACE_WORDS[key][place.state] : "Not known";
+    const when = day(place?.[dateKey]);
+    return `<dt>${label}</dt><dd>${escapeHtml(state + (when ? ` (${dateWord} ${when})` : ""))}</dd>`;
+  };
+  return `<dl class="pl-facts">${row("In the plan", "plan")}${row("In our files", "repository", "commit_date", "last change")}`
+    + `${row("On the public site", "public_site", "checked_at", "recorded")}</dl>`;
+}
+
+function pullRequest(number) {
+  if (!Number.isSafeInteger(number) || number <= 0) return "";
+  return content.files ? `<a href="${content.files}/pull/${number}">pull request ${number}</a>` : `pull request ${number}`;
+}
+
+function proofLinks(proof) {
+  if (!object(proof)) return "";
+  const links = [];
+  const url = safeHttpUrl(proof.url);
+  if (url) links.push(`<a href="${escapeHtml(url)}">the public page</a>`);
+  if (content.files && typeof proof.path === "string" && /^[0-9a-f]{7,64}$/.test(proof.commit ?? "")) {
+    links.push(`<a href="${content.files}/blob/${proof.commit}/${escapeHtml(proof.path.split("/").map(encodeURIComponent).join("/"))}">the file</a>`);
+  }
+  const pull = pullRequest(proof.pr_number ?? proof.pr);
+  if (pull) links.push(pull);
+  return links.length ? links.join(" · ") : "recorded, but the record has no link";
+}
+
+function actualHtml(step) {
+  const status = statusOf(step);
+  if (!step.when && !step.proof && !list(step.who).length) {
+    return status === "accepted_without_step" ? "Not done." : status === "unknown" ? "Not known." : "No record.";
+  }
+  const who = list(step.who).map(modelName);
+  return `${escapeHtml(day(step.when) || "The date is not recorded")}. `
+    + `${who.length ? `By ${escapeHtml(names(who))}` : "Who did it is not recorded"}. `
+    + (step.proof ? `Proof: ${proofLinks(step.proof)}.` : "There is no proof.");
+}
+
+const DISPOSITIONS = {
+  open: "still open", corrected: "corrected", kept: "kept, with a reason", repaired: "repaired", declined: "not changed, with proof",
+  accepted: "accepted", in_ulif: "found in the dictionary ULIF", from_place: "from a place name", recorded: "noted",
+};
+
+function renderPoints(step) {
+  const points = list(step.points).filter(object);
+  if (!points.length) return "";
+  const summary = object(step.points_summary);
+  const total = Number.isSafeInteger(summary?.total) ? summary.total : points.length;
+  const open = Number.isSafeInteger(summary?.open) ? `, ${summary.open} still open` : "";
+  const rows = points.map(point => {
+    const said = point.said || point.issue || point.summary || point.word || "";
+    const more = [point.place, point.why, point.reason ? `Reason: ${point.reason}` : "", point.proof ? `Proof: ${point.proof}` : ""].filter(Boolean);
+    const settledAs = Object.hasOwn(DISPOSITIONS, point.disposition ?? "") ? DISPOSITIONS[point.disposition] : words(point.disposition) || "not known";
+    return `<li>${titleHtml(String(said))} <b>(${escapeHtml(settledAs)})</b>${more.map(line => `<br><span class="muted">${titleHtml(String(line))}</span>`).join("")}</li>`;
+  });
+  return `<details><summary>${count(total, "point", "points")} found${open}${total > points.length ? `; the first ${points.length}` : ""}</summary><ul class="pl-points">${rows.join("")}</ul></details>`;
+}
+
+const PLAN_VERSIONS = {
+  current: "Done under today's plan",
+  older_plan_valid: "Done under an older plan, still counts",
+  older_plan_invalid: "Done under an older plan, does not count any more",
+  not_recorded: "Not known: the record does not name the version of the plan",
+};
+const CHANGED = {workflow: "the list of steps", workflow_version: "the list of steps", prompt: "the order to the agent", inputs: "the files it starts from"};
+
+function planVersionText(version) {
+  if (!object(version)) return null;
+  const label = PLAN_VERSIONS[version.status] || words(version.label) || "Not known";
+  const changed = list(version.changed_fields).map(field => CHANGED[field] || words(field));
+  return changed.length ? `${label}. Changed since: ${[...new Set(changed)].join(", ")}` : label;
+}
+
+function orderHtml(prompt) {
+  if (!object(prompt)) return "";
+  if (prompt.private) return `<p>The order to the agent is private. Only its name is shown: ${escapeHtml(prompt.name || "not recorded")}.</p>`;
+  const name = `The order to the agent: ${escapeHtml(prompt.name || prompt.path || "without a name")}`;
+  return prompt.text ? `<details><summary>${name}</summary><div class="pl-order" tabindex="0">${escapeHtml(prompt.text)}</div></details>` : `<p>${name}. Its text cannot be shown.</p>`;
+}
+
+function stepDetails(step) {
+  const proof = object(step.proof) || {};
+  const planned = object(step.planned) || {};
+  const facts = [
+    ["Step", step.id], ["Planned for", roleName(planned.who)],
+    ["Needed to go public", step.required_for_publish === true ? "yes" : step.required_for_publish === false ? "no" : "not known"],
+    ["Plan", planVersionText(step.plan_version)], ["Record says", step.explanation || step.difference], ["Reason code", step.reason],
+    ["Models", list(step.who).join(", ")], ["File", proof.path], ["Version", proof.commit], ["Task", proof.task_id],
+    ["Starts from", list(step.inputs).filter(object).map(input => `${input.path}${input.exists === false ? " (missing)" : ""}`).join(", ")],
+  ].filter(([, value]) => value);
+  return `<details><summary>Details</summary><dl class="pl-facts">${facts.map(([name, value]) =>
+    `<dt>${name}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl>${orderHtml(step.prompt)}</details>`;
+}
+
+function renderStep(step, page) {
+  const [, label] = STATUSES[statusOf(step)];
+  const older = step.plan_version?.status === "older_plan_valid" ? ' <span class="pl-tag">Done under an older plan</span>' : "";
+  const action = object(step.next_action);
+  const same = action && object(page.next_action)?.id === action.id;
+  const next = action ? `<dt>Next</dt><dd>${escapeHtml(`${same ? "This is the next step of the page. " : ""}${startText(action)}`)}</dd>` : "";
+  return `<li data-detail-key="step:${escapeHtml(step.id)}">${mark(step)}<div><h4>${escapeHtml(stepName(step))}: ${escapeHtml(label.toLowerCase())}${older}</h4>`
+    + `<dl class="pl-facts"><dt>Planned</dt><dd>${escapeHtml(object(step.planned)?.title || step.title || "Not known")}</dd>`
+    + `<dt>Actual</dt><dd>${actualHtml(step)}</dd><dt>Difference</dt><dd>${escapeHtml(differenceText(step, list(page.steps)))}</dd>${next}</dl>`
+    + `${renderPoints(step)}${stepDetails(step)}</div></li>`;
+}
+
+function fold(key, label, html) {
+  return `<details data-detail-key="${key}"><summary>${label}</summary>${html}</details>`;
+}
+
+function renderBackground(page) {
+  const tasks = list(page.tasks).filter(object), files = list(page.sources).filter(object);
+  const sounds = list(page.recordings).filter(object), pulls = list(page.pull_requests).filter(object);
+  const out = [];
+  if (tasks.length) out.push(fold("tasks", `${count(tasks.length, "agent run", "agent runs")} found for this page`,
+    "<p>Most are found by the files they changed, so work that this page shares with others can be here.</p>"
+    + table(["Who", "What", "Started", "Result", "Task"], tasks.map(task => [
+      text(modelName(task.model) || "not recorded"), text(task.mode === "read-only" ? "checked" : "wrote"),
+      text(day(task.started_at) || "not recorded"), text(words(task.status) || "not known"), text(task.task_id),
+    ]), true)));
+  if (pulls.length) out.push(fold("pulls", count(pulls.length, "change", "changes") + " to its files",
+    `<ul>${pulls.map(pull => `<li>${pullRequest(pull.number) || "without a number"}</li>`).join("")}</ul>`));
+  if (files.length) out.push(fold("files", "What it was made from",
+    `<ul>${files.map(file => `<li>${escapeHtml(file.path)}${file.exists === false ? " <b>(missing)</b>" : ""}</li>`).join("")}</ul>`));
+  if (sounds.length) out.push(fold("sounds", count(sounds.length, "recording", "recordings"),
+    table(["Word or sentence", "What the check heard", "Length"], sounds.map(sound => [
+      td(titleHtml(sound.text || "not recorded")), td(titleHtml(sound.heard || "not recorded")),
+      text(Number.isFinite(sound.seconds) ? `${sound.seconds} s` : "not known"),
+    ]), true)));
+  return out.length ? `<h3>Behind it</h3>${out.join("")}` : "";
+}
+
+function renderPage(data) {
+  const page = object(data.page);
+  if (!page) return "<p>Not known: the answer holds no page.</p>";
+  const steps = list(page.steps).filter(object);
+  const done = steps.filter(step => step.status === "done").length;
+  const accepted = steps.length - done - openSteps(page).length;
+  const site = publicSite(page);
+  const address = safeHttpUrl(site?.url)
+    || (content.site && typeof page.url === "string" && /^\/(?!\/)/.test(page.url) ? content.site + page.url : null);
+  const link = isPublic(page) && address ? ` · <a data-detail-key="public" href="${escapeHtml(address)}">Open the public page</a>` : "";
+  const summary = steps.length
+    ? `${count(steps.length, "step is", "steps are")} planned. ${done} ${done === 1 ? "is" : "are"} done, with proof.`
+      + (accepted ? ` ${accepted} ${accepted === 1 ? "was" : "were"} accepted without being done.` : "")
+      + (isPublic(page) && openSteps(page).length ? ` The page is public, but ${count(openSteps(page).length, "step has", "steps have")} no valid proof.` : "")
+    : "Not known: the records name no steps for this page.";
+  return `<h3 class="pl-title">${titleHtml(pageTitle(page))}</h3>`
+    + `<p><span class="muted">${escapeHtml(page.kind_title || page.kind || "")}${page.slug ? ` · ${escapeHtml(page.slug)}` : ""}</span>${link}${tags(page)}</p>`
+    + `<p>${escapeHtml(summary)}</p>`
+    + `<div class="pl-next"><h3>What happens next</h3><p>${escapeHtml(nextText(page))}</p></div>`
+    + `<h3>Where it is</h3>${renderPlaces(page)}<h3>The steps</h3>${KEY}<ol class="pl-steps">${steps.map(step => renderStep(step, page)).join("")}</ol>`
+    + renderBackground(page);
+}
+
+// ---- The steps and the plan ----
+
+function renderSteps(data) {
+  const kinds = list(data.kinds).filter(object);
+  if (!kinds.length) return "<p>Not known: no list of steps can be read.</p>";
+  return kinds.map(kind => `<h3 class="pl-group">${escapeHtml(kind.title || kind.kind)}</h3>` + table(
+    ["Step", "What is planned", "Who", "Needed to go public", "Pages without valid proof"],
+    list(kind.steps).filter(object).map((step, index) => [
+      text(`${index + 1}. ${stepName(step)}`), text(step.title), text(roleName(step.who) || "not recorded"),
+      text(step.required_for_publish === true ? "yes" : step.required_for_publish === false ? "no" : "not known"),
+      text(object(kind.missing_by_step)?.[step.id] ?? "not known"),
+    ]), true)).join("");
+}
+
+function renderPlan(data) {
+  const kinds = list(data.kinds).filter(object);
+  if (!kinds.length) return "<p>Not known: no plan can be read.</p>";
+  const link = (kind, state, value) => (Number.isSafeInteger(value) && value > 0
+    ? td(`<a href="/pages?kind=${encodeURIComponent(kind.kind)}&amp;state=${state}">${value}</a>`) : text(value ?? "not known"));
+  return "<p>The plan, our files and the public site can differ. This table counts where they do.</p>"
+    + table(["Kind", "Pages in the plan", "No files yet", "Public or meant to be, but not in the plan", "Merged, but not confirmed as public"], kinds.map(kind => {
+      const plan = object(kind.plan_comparison) || {};
+      const known = plan.plan_list_available === true;
+      return [
+        text(kind.title || kind.kind),
+        text(known ? plan.planned_total : "not known: there is no list of planned pages"),
+        known ? link(kind, "planned", plan.planned_without_files) : text("not known"),
+        known ? link(kind, "unplanned", plan.unplanned_public_count) : text("not known"),
+        link(kind, "hidden", plan.merged_not_public_count),
+      ];
+    }), true)
+    + "<h3>How to read it</h3><ul><li>What happened is always worked out from proofs. Nobody types it in.</li>"
+    + "<li>If the plan changes, a step that was done before shows “done under an older plan”.</li>"
+    + "<li>“Merged” means that the page is finished in our files. It is public only when the site shows it.</li>"
+    + "<li>For old pages many steps have no record. The page then says so and does not guess.</li></ul>";
+}
+
+// ---- State of the answer ----
+
+const sentenceReason = reason => CALL_REASONS[reason] || words(reason) || "the call gives no reason";
+
+// Said before everything else: an answer that is old, partial or empty never looks like a full one.
+function noticeHtml(data, reading, failure = null) {
+  const out = [];
+  if (failure) out.push(`${failure} You see the last answer, from ${clockUtc(reading.receivedAt)}.`);
+  const fresh = panelFreshness(reading);
+  if (data.availability !== "ok") out.push(`Not known: ${sentenceReason(data.reason)}.`);
+  else if (data.stale === true || fresh.state === "stale") out.push(`These records are old${fresh.age === null ? "" : ` (${plainAge(fresh.age)})`}. Newer changes can be missing here.`);
+  else if (fresh.state === "unknown") out.push("It is not known how old these records are.");
+  if (data.availability === "ok" && data.git_available === false) out.push("The history of the files could not be read, so dates, links and authors can be missing.");
+  const errors = list(data.workflow_errors).filter(object);
+  const notes = errors.length ? `<details data-detail-key="errors"><summary>${count(errors.length, "part", "parts")} of the plan could not be read</summary><ul>${
+    errors.map(error => `<li>${escapeHtml(`${error.file}: ${words(error.error)}`)}</li>`).join("")}</ul></details>` : "";
+  return out.map(line => `<p class="warn">${escapeHtml(line)}</p>`).join("") + notes;
+}
+
+function failureText(error, isPage) {
+  const message = String(error?.message || error);
+  const status = Number(/HTTP (\d{3})/.exec(message)?.[1] || 0);
+  if (status === 404) {
+    return isPage ? "The Monitor has no record of this page. The address may be wrong, or the records cannot be read at the moment."
+      : "This Monitor does not have the list of pages yet.";
+  }
+  if (status === 400) return "This address is not written correctly.";
+  if (status === 503) return "The records are being collected. This page tries again every 30 seconds.";
+  if (status) return `The Monitor could not answer (error ${status}).`;
+  return /abort|timed? ?out/i.test(message) ? "The Monitor did not answer in time." : "The Monitor could not be reached, or its answer could not be read.";
+}
+
+// ---- The address holds the view, the page and the filters, so it can be sent to somebody ----
+
+function parseAddress(search) {
+  const query = new URLSearchParams(search);
+  const page = query.get("page");
+  const view = page !== null ? "page" : ["steps", "plan"].includes(query.get("view")) ? query.get("view") : "all";
+  const state = query.get("state") || "";
+  return {
+    view, page,
+    filter: {kind: query.get("kind") || "", state: STATES.some(([id]) => id === state) ? state : "", text: query.get("find") || ""},
+  };
+}
+
+function filterAddress(filter) {
+  const query = new URLSearchParams();
+  if (filter.kind) query.set("kind", filter.kind);
+  if (filter.state) query.set("state", filter.state);
+  if (filter.text.trim()) query.set("find", filter.text.trim());
+  const search = query.toString();
+  return search ? `/pages?${search}` : "/pages";
+}
+
+function sourceUrl(address) {
+  if (address.view !== "page") return LIST_URL;
+  const [kind, ...slug] = address.page.split("/");
+  return `${DETAIL_URL}/${encodeURIComponent(kind)}/${encodeURIComponent(slug.join("/"))}`;
+}
+
+function render(address, data, reading, opened, failure = null) {
+  const notice = noticeHtml(data, reading, failure);
+  if (data.availability !== "ok") return notice;
+  const body = address.view === "page" ? renderPage(data) : address.view === "steps" ? renderSteps(data)
+    : address.view === "plan" ? renderPlan(data) : renderList(data, address.filter, opened);
+  return notice + body;
+}
+
+function boot() {
+  const address = parseAddress(location.search);
+  const isPage = address.view === "page";
+  const opened = new Set();
+  const element = id => document.getElementById(id);
+  useRepository(element("pages").dataset.repository);
+  let last = null;   // the last good answer; it stays on the page when a later call fails
+  let failure = null;   // why the newest call gave nothing; it stays until a call succeeds
+  let held = null;   // the list is large and collected every few minutes: a young answer is used again without a call
+
+  element("pages-heading").textContent = {all: "All pages", page: "One page", steps: "The steps", plan: "The plan"}[address.view];
+  element("pages-views").innerHTML = [["all", "/pages", isPage ? "← All pages" : "All pages"], ["steps", "/pages?view=steps", "The steps"], ["plan", "/pages?view=plan", "The plan"]]
+    .map(([view, href, label]) => `<a href="${href}"${view === address.view ? ' aria-current="page"' : ""}>${label}</a>`).join("");
+
+  function paintFilters(data) {
+    if (address.view !== "all" || data.availability !== "ok") return;
+    const {filter} = address, pages = list(data.pages).filter(object);
+    const inKind = pages.filter(page => !filter.kind || page.kind === filter.kind);
+    const kinds = list(data.kinds).filter(object).map(kind => [kind.kind, `${kind.title || kind.kind} (${pages.filter(page => page.kind === kind.kind).length})`]);
+    if (filter.kind && !kinds.some(([id]) => id === filter.kind)) kinds.push([filter.kind, `${filter.kind} (0)`]);
+    const options = (select, entries, value) => {
+      const html = entries.map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`).join("");
+      if (select.dataset.html !== html) { select.innerHTML = html; select.dataset.html = html; }
+      select.value = value;
+    };
+    options(element("filter-kind"), [["", `All kinds (${pages.length})`], ...kinds], filter.kind);
+    options(element("filter-state"), STATES.map(([id, label, test]) => [id, `${label} (${inKind.filter(test).length})`]), filter.state);
+    element("pages-filters").hidden = false;
+    const shown = pages.filter(page => matches(page, filter)).length;
+    element("pages-count").textContent = `${shown} of ${count(pages.length, "page", "pages")}`;
+    element("pages-count").hidden = false;
+  }
+
+  function repaint() {
+    if (!last) return;
+    paintFilters(last.data);
+    replaceHtmlPreservingFocus(element("pages-content"), render(address, last.data, last, opened, failure));
+  }
+
+  const runner = createPanelRunner({
+    singleAsOf: true,
+    fetchJson: async url => {
+      if (held && panelFreshness(held).state === "fresh" && panelAgeSeconds(held) < panelBoundSeconds(held) / 2) return held;
+      held = null;
+      const reading = await Machinery.fetchJson(url);
+      if (reading.data.availability === "ok") held = reading;
+      return reading;
+    },
+    panels: [{
+      id: "pages",
+      label: "The page history",
+      urls: [sourceUrl(address)],
+      withReadings: true,
+      render: (data, readings) => {
+        failure = data.availability === "ok" ? null : `The Monitor has no newer records: ${sentenceReason(data.reason)}.`;
+        if (!failure) last = readings[0];
+        else if (last) return render(address, last.data, last, opened, failure);
+        if (isPage && object(data.page)) document.title = `${pageTitle(data.page)} — How each page was made — Machinery`;
+        paintFilters(data);
+        return render(address, data, readings[0], opened);
+      },
+      renderError: error => {
+        failure = failureText(error, isPage);
+        if (last) return render(address, last.data, last, opened, failure);
+        return `<p class="warn">${escapeHtml(failure)}</p>${isPage ? '<p><a href="/pages">Look for it in all pages</a></p>' : ""}`;
+      },
+      retry: data => data.availability === "warming",
+    }],
+  });
+
+  function onFilter() {
+    address.filter = {kind: element("filter-kind").value, state: element("filter-state").value, text: element("filter-text").value};
+    history.replaceState(null, "", filterAddress(address.filter));
+    repaint();
+  }
+  element("filter-text").value = address.filter.text;
+  element("pages-filters").addEventListener("input", onFilter);
+  element("pages-filters").addEventListener("submit", event => event.preventDefault());
+  element("pages-content").addEventListener("click", event => {
+    const group = event.target.closest("button[data-group]")?.dataset.group;
+    if (!group) return;
+    if (!opened.delete(group)) opened.add(group);
+    repaint();
+  });
+  runner.start();
+}
+
+if (typeof document === "object" && document?.getElementById("pages-content")) boot();
+</script>
+</body>
+</html>

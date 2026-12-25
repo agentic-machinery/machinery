@@ -238,10 +238,13 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
             file_path,
             prefix,
             required=frozenset({"route", "reset_model", "window_hours"}),
-            allowed=frozenset({"route", "reset_model", "window_hours", "deplete_within_hours", "owner_reserve_pct", "spend_down"}),
+            allowed=frozenset({"route", "reset_model", "window_hours", "deplete_within_hours",
+                               "owner_reserve_pct", "spend_down", "reserved_for_reviews"}),
         )
         if "spend_down" in row:
             _require_bool(row["spend_down"], file_path, f"{prefix}.spend_down")
+        if "reserved_for_reviews" in row:
+            _require_bool(row["reserved_for_reviews"], file_path, f"{prefix}.reserved_for_reviews")
         route = _require_dict(row["route"], file_path, f"{prefix}.route")
         _check_keys(
             route,
@@ -1701,7 +1704,8 @@ def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
     cat_path = packaged_config_path("model_catalog.yaml")
     if not cat_path.is_file():
         return None
-    raw = yaml.safe_load(cat_path.read_text(encoding="utf-8"))
+    text = cat_path.read_text(encoding="utf-8")
+    raw = yaml.load(text, Loader=yaml.CSafeLoader) if getattr(yaml, "CSafeLoader", None) is not None else yaml.safe_load(text)
     if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict):
         return None
     return {

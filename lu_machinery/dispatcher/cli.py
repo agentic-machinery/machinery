@@ -795,7 +795,8 @@ def _dispatch_ticket(card: str | None, brief: str, repository: str) -> str | Non
     return None
 
 
-def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, object]:
+def _review_labels(author_task_id: str | None, repo_key: str, own_page: object = None) -> dict[str, object]:
+    """The ticket and content page a review takes from the task whose change it reads; its own page stays."""
     from lu_machinery.dispatcher import store
     from lu_machinery.telemetry import emit
 
@@ -807,10 +808,10 @@ def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, objec
         return {}  # absent telemetry must not change admission
     if not author or author.get("task_id") != author_task_id or author.get("repo") != repo_key:
         return {}
-    ticket = emit.ticket_reference(author.get("ticket"))
-    if ticket is None:
-        return {}
-    return {"ticket": ticket, "ticket_source_private": emit.record_visibility(author) != emit.PUBLIC}
+    named = {"ticket": emit.ticket_reference(author.get("ticket")),
+             "page": None if own_page else emit.page_reference(author.get("page"))}
+    labels: dict[str, object] = {name: value for name, value in named.items() if value is not None}
+    return labels and {**labels, "ticket_source_private": emit.record_visibility(author) != emit.PUBLIC}
 
 
 def choose_account(args, agent: str, requested_mode: str | None = None) -> dict | None:
@@ -864,8 +865,11 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
     except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
         budget = None
     gated = vars(args) if requested_mode is None else {**vars(args), "mode": requested_mode}
+    from lu_machinery.orchestration.dispatch_admission import is_read_only_review
+
     record = pool_pace.choose(
-        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, gated))
+        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, gated),
+        for_review=is_read_only_review(gated))
     record["default_source"] = default_source
     if record["source"] == "pace":
         if agent == "claude":
@@ -1277,6 +1281,10 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     for output in generated:
         print(f"dispatcher: owned paths include {output}; a commit gate regenerates it from the owned paths",
               file=sys.stderr)
+    from lu_machinery.docs import order_docs
+
+    raw_prompt = prompt
+    prompt = order_docs.deliver(repo, args.mode, args.owned_path, prompt, orchestrator=orchestrator is not None)
     excluded = git.sparse_excludes(args.sparse_include, [*args.owned_path, *args.research_owned_path])
     if args.print_advisory_binding:
         print(checks.advisory_binding(args, prompt)[2])
@@ -1350,7 +1358,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
             branch=args.branch,
             expected_head=expected_head,
             prompt_file=args.prompt_file,
-            prompt_bytes=prompt,
+            prompt_bytes=raw_prompt,
             cwd=args.cwd,
             pinned_head=args.pinned_head,
             repo_key=info.get("key"),
@@ -1864,7 +1872,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 args, repo, info, sha, args.model, low_tier,
                 manifest_bytes, binding["manifest_sha256"] if binding else None,
             )
-            gate_fields.update(_review_ticket(author_task_id, info["key"]))
+            gate_fields.update(_review_labels(author_task_id, info["key"], gate_fields.get("page")))
     review = any((args.review_profile, args.language_lane, args.review_author_model, args.risk,
                   args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
                   args.subject_family))

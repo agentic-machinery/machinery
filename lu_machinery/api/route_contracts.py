@@ -1218,6 +1218,22 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         nav_group="projects",
     ),
     PageContract(
+        "pages.html",
+        "/pages",
+        "How each page was made: every lesson, life and history lesson with its planned steps beside what really happened, "
+        "the difference, the proof and what comes next. Pages that wait for something come first; ?page={kind}/{slug} is "
+        "the address of one page, ?view=steps lists the steps and ?view=plan compares the plan, the files and the public site.",
+        "GET /api/state/pages/v1 and GET /api/state/page/v1/{kind}/{slug}.",
+        "Asks again when the answer is older than the 180-second collection (420-second stale bound); a failed call keeps "
+        "the last answer and says so, and an unknown value shows its reason.",
+        ("humans", "operators"),
+        "Reads the same records as the page-life calls; it starts and changes nothing.",
+        "low; read-only display with escaped text",
+        "keep",
+        label="Page history",
+        nav_group="projects",
+    ),
+    PageContract(
         "routing.html",
         "/routing",
         "Routing: a flow picture of the four routing stages (who picks the model, which account pays, admission, what "

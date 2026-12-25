@@ -486,7 +486,15 @@ def _weekly_limit(
                        reading_at=read_dt, age_s=age_s, source="provider" if read_dt else "unknown",
                        routing=_pool_routing(pool_state))
     uh = _pool_forecast(pool_state)
+    pstate = panel_values.mapping(pool_state)
     item["forecast"] = uh["text"]
+    if isinstance(pstate.get("verdict"), str):
+        item["verdict"] = pstate["verdict"]
+        item["verdict_label"] = pstate.get("verdict_label")
+        item["projected_expire_pct"] = pstate.get("projected_expire_pct")
+        item["required_burn_pct_per_hour"] = pstate.get("required_burn_weekly_pct_per_hour")
+        item["held_by_line"] = pstate.get("held_by_line")
+        item["full_speed"] = pstate.get("full_speed")
     resets_at = subscriptions._moment(weekly.get("resets_at"))
     fresh_ok = reading.get("status") == "fresh" and weekly.get("status") == "ok"
     used = subscriptions._window_used_pct(weekly) if fresh_ok else None

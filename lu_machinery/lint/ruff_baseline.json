@@ -10962,23 +10962,9 @@
     },
     {
       "path": "tests/api/test_delegate_api.py",
-      "code": "ASYNC109",
-      "scope": "test_periodic_snapshot_refreshes_only_while_read.until",
-      "line_fingerprint": "c508e02239f3d673137c6707e6070f759dc98baa0034d5af9d4b71d510e033f0",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_delegate_api.py",
       "code": "PT011",
       "scope": "test_snapshot_age_includes_collection_and_failed_refresh",
       "line_fingerprint": "c62c0e62660af62d8fcab93601dcfc3552f67434dd5874dabe452f878dac6aac",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_delegate_api.py",
-      "code": "PT017",
-      "scope": "_snapshot_client",
-      "line_fingerprint": "0a5534964ac356ecbc216b4199e79245d7d357fd76b1a1cfe8ddaa0cd52a984c",
       "occurrence": 0
     },
     {
@@ -11301,20 +11287,6 @@
       "code": "S608",
       "scope": "test_rollover_schema_has_both_unique_indexes_and_raw_digest_constraint",
       "line_fingerprint": "3b56f6d70a528e21c1641697ba3348f01bb06c96bcde0223dcfe9fb9a409bce5",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_routing_budget_endpoint.py",
-      "code": "ASYNC110",
-      "scope": "test_task_directory_aba_during_compute_refreshes_without_marking_source_stale.settle_refresh",
-      "line_fingerprint": "475c43f9f983bb820aeefef8042869a124cac560f3e427fbe605125675cb692f",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_routing_budget_endpoint.py",
-      "code": "ASYNC110",
-      "scope": "test_task_rewrite_serves_warm_snapshot_while_recompute_is_blocked.scenario",
-      "line_fingerprint": "475c43f9f983bb820aeefef8042869a124cac560f3e427fbe605125675cb692f",
       "occurrence": 0
     },
     {

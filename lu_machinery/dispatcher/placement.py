@@ -1426,13 +1426,16 @@ class Publisher(Protocol):
 
 class FleetPublisher:
     def publish(self, key: str, channel: str, sender: str, recipient: str, body: str) -> str:
+        from lu_machinery.dispatcher import store
         from lu_machinery.fleet_comms.authority import AuthorityRecipientRefused, open_authority_service
 
+        page = store.task_page(sender)
         try:
             with open_authority_service() as service:
                 message = service.publish_message(
                     sender=sender, body=body, channel=channel, recipients=[recipient], idempotency_key=key,
-                    provenance={"Source": "read-only-worker", "Agent": sender, "Via": "fleet-comms"},
+                    provenance={"Source": "read-only-worker", "Agent": sender, "Via": "fleet-comms",
+                                **({"Page": page} if page else {})},
                 )
         except AuthorityRecipientRefused as exc:
             raise PublishRefused(exc.cause) from exc

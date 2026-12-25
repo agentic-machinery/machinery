@@ -1034,25 +1034,26 @@ def _receive_all(service: Any, args: argparse.Namespace) -> int:
     from lu_machinery.fleet_comms.authority import AuthorityServiceError
 
     rows: dict[str, dict[str, Any]] = {}
-    errors, limit = 0, args.limit
+    errors = 0
+    remaining = args.limit
     while True:
-        for lease in service.claim_deliveries(
-            args.recipient, args.worker_id, limit=limit,
+        leases = service.claim_deliveries(
+            args.recipient, args.worker_id, limit=remaining, exclude_ids=rows,
             lease_seconds=args.lease_seconds, max_attempts=args.max_attempts,
-        ):
+        )
+        for lease in leases:
             delivery_id = lease.delivery.delivery_id
-            if delivery_id in rows:
-                continue
             try:
                 rows[delivery_id] = _received_delivery(service, lease, args.worker_id, body=True)
+                if remaining is not None:
+                    remaining -= 1
             except (AuthorityServiceError, ArtifactStoreError, OSError) as exc:
                 # No fence token: a message nobody could read must not reach a settle list.
                 errors += 1
                 reason = str(exc) if isinstance(exc, AuthorityServiceError) else "delivery_body_unavailable"
                 rows[delivery_id] = {"delivery_id": delivery_id, "error": reason}
-        if limit is None or limit == args.limit + errors:
+        if remaining is None or not remaining or not leases:
             break
-        limit = args.limit + errors
     sys.stdout.write(_json_dump({
         "deliveries": list(rows.values()), "count": len(rows), "errors": errors, "content_included": bool(rows),
     }))
@@ -1356,7 +1357,8 @@ def _add_deliveries_parser(sub: Any) -> None:
             operation.add_argument("--lease-seconds", type=int, default=300, help="Positive lease duration in seconds (default: 300)")
             operation.add_argument("--max-attempts", type=int, default=3, help="Positive delivery attempt limit (default: 3)")
             if name == "receive-all":
-                operation.add_argument("--limit", type=int, default=None, help="Most readable deliveries to return (default: all)")
+                operation.add_argument("--limit", type=int, default=None,
+                                       help="Maximum readable deliveries. Errors are reported separately (default: all)")
         elif name == "settle":
             operation.add_argument("items", nargs="+", type=_settle_item, metavar="DELIVERY:FENCE",
                                    help="delivery_id and fence_token of one received delivery, joined by a colon")
@@ -1487,6 +1489,18 @@ def cmd_channel_context(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _message_page(args: argparse.Namespace) -> str | None:
+    """The page a message belongs to: ``--page``, else the sending task's own (its environment, then its record)."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.telemetry.emit import page_reference
+
+    if args.page is not None:
+        if (page := page_reference(args.page)) is None:
+            raise FleetCommsCliError("page_invalid: use <kind>/<slug>, e.g. bio/oleksa-dovbush")
+        return page
+    return page_reference(os.environ.get(store.PAGE_ENV)) or store.task_page(args.sender)
+
+
 def cmd_channel_publish(args: argparse.Namespace) -> int:
     """Append one immutable message and atomically create its fan-out deliveries."""
     from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
@@ -1497,6 +1511,7 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
         if (args.kind not in {"message", "question"} or len(args.recipient) != 1
                 or any(value is not None for value in (
                     args.conversation_id, args.in_reply_to, args.correlation_id, args.deadline_at, args.root,
+                    args.page,
                 ))):
             raise FleetCommsCliError("a read-only worker may send its dispatcher one question and one final result")
         # Both spellings use the same one-question allowance and a plain message on the authority.
@@ -1508,6 +1523,8 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
     if (alias := _peer_relay(args)) is not None:
         if args.deadline_at is not None:
             raise FleetCommsCliError("a placed worker's relayed message takes no --deadline-at")
+        if args.page is not None:
+            raise FleetCommsCliError("a placed worker's message takes no --page: it gets the page of its task")
         request = {"verb": "publish", "task": args.sender, "channel": args.name, "recipients": args.recipient,
                    "idempotency_key": args.idempotency_key, "source": args.source, "kind": args.kind}
         if args.kind == "status":
@@ -1521,6 +1538,7 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
                         if (value := getattr(args, name)) is not None})
         return peer_relay.forward(alias, request, body)
 
+    page = _message_page(args)
     try:
         with AuthorityService(root=_authority_root(args)) as service:
             message = service.publish_message(
@@ -1532,7 +1550,8 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
                 conversation_id=args.conversation_id,
                 in_reply_to=args.in_reply_to,
                 correlation_id=args.correlation_id,
-                provenance={"Source": args.source, "Agent": args.sender, "Via": "fleet-comms"},
+                provenance={"Source": args.source, "Agent": args.sender, "Via": "fleet-comms",
+                            **({"Page": page} if page else {})},
                 deadline_at=args.deadline_at,
                 idempotency_key=args.idempotency_key,
             )
@@ -2234,6 +2253,10 @@ def build_parser() -> argparse.ArgumentParser:
     channel_publish.add_argument("--in-reply-to")
     channel_publish.add_argument("--correlation-id")
     channel_publish.add_argument("--deadline-at")
+    channel_publish.add_argument(
+        "--page", help="Content page the message belongs to, <kind>/<slug>, e.g. bio/oleksa-dovbush "
+                       "(default: the page of the sending task; a placed or read-only worker cannot set it)",
+    )
     channel_publish.add_argument(
         "--idempotency-key", required=True,
         help="Retry key: resending the same message under it returns the original receipt, even after the "
