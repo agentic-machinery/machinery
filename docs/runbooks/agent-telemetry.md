@@ -79,7 +79,7 @@ How to read the answers:
   | Event | Fields |
   | --- | --- |
   | `task.settled` | `repo` and integer `pr` identify the PR when known; `pr_source` says where it came from: `dispatched` (the PR the task was dispatched for), `merged_delivery` (its verified merged delivery) or `opened` (either an open `--pr-scope` delivery with no `delivery_merge_sha`, or the one PR the task opened from its branch in any state, so an author run joins its PR while it is open, closed or merged by a successor). `opened_prs` lists the PRs the task opened from its own branch since it started (empty when none); it is null when the settlement could not read them (`opened_prs_lookup` in the task record) and on runs settled before it was recorded. `requested_task_id` is the ID supplied to a refused dispatch. `delegated_children` holds the known live child IDs when visible to the caller. `settle_cause` holds the typed cause, including `orchestrator_orphaned_children`. For a run that started and did not deliver it is the dispatcher's own code from the record's error, for example `changes_report_missing_or_invalid`, if that code is in the closed list `_ERROR_CODES` in `telemetry/emit.py`; any other error text gives null. |
-  | `ci.result` | `repo`, integer `pr`, and `head_sha` identify the PR and its head. `ticket` names the issue when resolvable, `page` the content page (`<kind>/<slug>`) when the owning tasks name one. `binding` is `exact` when the run ran this head and its `pull_requests[]` names this PR alone. It is `by_head_sha` when the run ran this head but the list is unreadable (missing, not a list, or with any malformed row) or names this PR with others. Otherwise it is `unbound` with a `binding_reason`. The keeper writes no event for a readable list that excludes this PR, including an empty one. |
+  | `ci.result` | `repo`, integer `pr`, and `head_sha` identify the PR and its head. `ticket` names the issue when resolvable, `page` the content page (`<kind>/<slug>`) when the tasks named by the head commit agree on one. `binding` is `exact` when the run ran this head and its `pull_requests[]` names this PR alone. It is `by_head_sha` when the run ran this head but the list is unreadable (missing, not a list, or with any malformed row) or names this PR with others. Otherwise it is `unbound` with a `binding_reason`. The keeper writes no event for a readable list that excludes this PR, including an empty one. |
   | `merge_group.result` | `pr` is a list of PR numbers for the candidate's observed queue ref. `head_sha`, `ticket`, `page`, `binding`, and `binding_reason` describe that association. `receipts` names candidate membership, and `blamed_pr` identifies a PR when the evidence attributes a failure to it. |
 
   `records` groups everything the task wrote by its `task_id`, in four kinds: `events`, `metrics`, `logs` and
@@ -226,7 +226,9 @@ Missing or null fields provide no evidence of a charge. Older snapshots remain r
 The spans of a task, a review verdict, a CI result and a merge-group run carry `lu.page` (`<kind>/<slug>`) when the
 task belongs to a content page, so one search for `lu.page` finds them all. A task gets its page from `--page` or the
 `Page:` line of its brief, a review also from the task whose change it reads, and a CI or merge-group result from the
-tasks that own the tested head. A message sent through `fleet_comms channel publish` carries the page of the sending
+public tasks that the tested head commit names. A review, CI or merge-group span whose task's trace may not be named
+stands in a trace of its own. A merge that went through is on the task's span (`lu.merge_sha`): the keeper records
+only failed merge-group runs. A message sent through `fleet_comms channel publish` carries the page of the sending
 task as `Page` in its provenance.
 
 ## Test runs in task spans

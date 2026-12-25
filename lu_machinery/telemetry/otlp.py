@@ -373,7 +373,11 @@ def _owners(event: Mapping[str, Any]) -> list[tuple[str, str]]:
 
 
 def event_spans(event: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The spans of one ``review.round``, ``ci.result`` or ``merge_group.result`` event, in each owner's trace."""
+    """The spans of one ``review.round``, ``ci.result`` or ``merge_group.result`` event, in each owner's trace.
+
+    An event of a content page that may name no trace still gets its span, in a trace of its own, so that the page
+    finds it: a public event withholds the trace a task inherited, and the keeper holds no proof of membership.
+    """
     kind = event.get("event_type")
     when = _ns(event.get("ts"))
     if when is None or kind not in {"review.round", "ci.result", "merge_group.result"}:
@@ -399,6 +403,9 @@ def event_spans(event: Mapping[str, Any]) -> list[dict[str, Any]]:
                       "lu.page": event.get("page")}
         error = f"conclusion={event.get('conclusion')}" if event.get("conclusion") in _FAILED_CONCLUSIONS else None
     owners = _owners(event)
+    if not owners and event.get("page"):
+        own = hashlib.sha256(":".join(map(str, (name, event.get("repo"), *identity))).encode()).hexdigest()[:32]
+        return [_span(own, _child_id(own, name), name, when, when, attributes=attributes, error=error)]
     links = [{"trace_id": trace, "span_id": span} for trace, span in owners]
     spans = []
     for trace_id, owner_span in owners[:MAX_SPANS]:

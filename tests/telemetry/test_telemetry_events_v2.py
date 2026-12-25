@@ -741,12 +741,14 @@ def test_ci_event_binds_by_head_sha_or_records_unbound_reason() -> None:
     assert emit_mod.validate_event({**unbound, "binding_reason": None}) == "bad_binding_reason"
 
 
-def test_ci_and_merge_events_name_the_page_only_when_their_owners_agree() -> None:
-    """Defect class: a merge cannot be found by its page, or a head two pages share is filed under one of them."""
+def test_ci_and_merge_events_name_the_page_of_the_tasks_that_wrote_the_head() -> None:
+    """Defect class: a worker's own new PR has no page while the worker still runs, or a head is filed under the page
+    of a private task, of another PR's task, or of one of two pages that share it."""
     head = "a" * 40
     run = {"id": 7, "run_attempt": 1, "head_sha": head, "status": "completed", "conclusion": "success"}
-    owner = {"task_id": "author-1", "repo": "pub", "pr": 5, "head_sha": head, "trace_id": "c" * 32,
-             "span_id": "d" * 16, "page": "bio/oleksa-dovbush"}
+    # A dispatched writer that runs: no PR and no head on its record, and a trace it inherited.
+    writer = {"task_id": "author-1", "repo": "pub", "trace_id": "c" * 32, "span_id": "d" * 16,
+              "parent_task_id": "coordinator", "page": "bio/oleksa-dovbush"}
 
     def pages(*owners: dict) -> set[str | None]:
         common = {"repo": "pub", "visibility": "public", "owners": owners, "now": NOW, "repos": REPOS, "jobs": None,
@@ -754,8 +756,14 @@ def test_ci_and_merge_events_name_the_page_only_when_their_owners_agree() -> Non
         events = [emit_mod.ci_result_event(pr=5, pr_head_sha=head, runs=[run], tested_sha=None, **common),
                   emit_mod.merge_group_event(run=run, receipt=None, pr=5, head_sha=head, **common)]
         assert [emit_mod.validate_event(event) for event in events] == [None, None]
+        assert "coordinator" not in str(events) and "c" * 32 not in str(events)
         return {event["page"] for event in events}
 
-    assert pages(owner) == pages(owner, {**owner, "page": None}) == {"bio/oleksa-dovbush"}
-    assert pages(owner, {**owner, "page": "hist/kyiv"}) == pages(owner | {"pr": 6}) == {None}
-    assert pages(owner | {"data_class": "private"}) == {None}
+    settled = {**writer, "opened_prs": ["example-org/pub#4", "example-org/pub#5"], "head_sha": "b" * 40}
+    for owners in ([writer], [settled], [{**writer, "pr": 5}], [writer, {**writer, "page": None}]):
+        assert pages(*owners) == {"bio/oleksa-dovbush"}
+    for owners in ([{**writer, "pr": 6}], [{**writer, "opened_prs": ["example-org/pub#6"]}],
+                   [{**writer, "opened_prs": ["example-org/priv#5"]}], [{**writer, "data_class": "private"}],
+                   [writer, {**writer, "page": "hist/kyiv"}]):
+        assert pages(*owners) == {None}
+

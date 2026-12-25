@@ -1062,8 +1062,8 @@ def read(task_id: str, nonce: str | None = None, *, missing_ok=False, tasks_root
 def task_page(task_id: str) -> str | None:
     """The content page (``<kind>/<slug>``) the task's record names, or ``None``.
 
-    ``None`` also for a name no task can have (a message's sender may be a seat) and for a record that cannot be
-    read: a missing label never stops a launch or a message, so that is only logged.
+    ``None`` also for a name no task can have (a message's sender may be a seat), for another task's record under
+    this name and for one that cannot be read: a missing label never stops a launch or a message, so that is only logged.
     """
     from lu_machinery.telemetry.emit import page_reference
 
@@ -1076,7 +1076,7 @@ def task_page(task_id: str) -> str | None:
     except (OSError, ValueError) as exc:
         logging.getLogger(__name__).warning("the page of a task is unknown: %s", type(exc).__name__)
         return None
-    return page_reference(record.get("page")) if record else None
+    return page_reference(record.get("page")) if record and record.get("task_id") == task_id else None
 
 
 def _read_path(path: Path) -> dict:

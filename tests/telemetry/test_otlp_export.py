@@ -583,11 +583,23 @@ def test_duplicate_ci_event_is_not_exported_again(batch_state: Path, receiver: _
 
 
 def test_task_review_and_merge_spans_can_be_found_by_their_page(tmp_path: Path) -> None:
-    """Defect class: a search for a page finds its task's trace but not the review or the merge, or none of them."""
-    page = "bio/oleksa-dovbush"
-    event = {"ts": NOW.isoformat(), "repo": "pub", "trace_id": TRACE, "span_id": SPAN, "page": page}
-    spans = [otlp.task_spans(_record(tmp_path, page=page))[0],
-             *(otlp.event_spans({**event, "event_type": kind})[0]
-               for kind in ("review.round", "ci.result", "merge_group.result"))]
-    assert [(span["name"], _attrs(span)["lu.page"]) for span in spans] == [
+    """Defect class: a page finds its task but not the review or the merge, because a public event withholds the trace
+    a dispatched task inherited and the keeper proves no membership, so neither gets a span; or the span names that
+    trace after all."""
+    page, head = "bio/oleksa-dovbush", "d" * 40
+    task = _record(tmp_path, page=page, parent_task_id="coordinator")
+    run = {"id": 99, "run_attempt": 1, "head_sha": head, "status": "completed", "conclusion": "failure"}
+    keeper = {"repo": "pub", "visibility": "public", "jobs": [], "jobs_attempt": 1, "owners": [task], "repos": REPOS,
+              "now": NOW, "pr": 7}
+    events = [
+        emit_mod.review_round_event(task, pr=7, reviewed_sha=head, review_round=1, verdict="APPROVED", now=NOW, repos=REPOS),
+        emit_mod.ci_result_event(pr_head_sha=head, runs=[run], tested_sha="e" * 40, **keeper),
+        emit_mod.merge_group_event(run=run, receipt=None, head_sha=head, **keeper),
+    ]
+    spans = [span for event in events for span in otlp.event_spans(event)]
+    assert [(span["name"], _attrs(span)["lu.page"]) for span in [otlp.task_spans(task)[0], *spans]] == [
         ("task", page), ("review.verdict", page), ("ci.result", page), ("merge_group.result", page)]
+    assert len({span["traceId"] for span in spans} | {TRACE}) == 4 and not any("parentSpanId" in span for span in spans)
+    assert spans == [span for event in events for span in otlp.event_spans(event)]  # a re-export is the same span
+    assert otlp.event_spans({**events[2], "page": None}) == []
+
