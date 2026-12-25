@@ -167,6 +167,7 @@ signals:
       - {kind: watcher, ref: "lu_machinery.signals.detectors.alerts:cli_signed_out"}
       - {kind: ui_predicate, ref: "machinery.js:signInCell"}
       - {kind: ui_predicate, ref: "index.html:renderPaceSignInFlag"}
+      - {kind: ui_predicate, ref: "index.html:renderBriefSignins"}
 
   # Stall alarms. The ladder sends them, so `mode: observe` runs no handler. `escalate_after_s` is the clock.
   - id: worker-question-unanswered

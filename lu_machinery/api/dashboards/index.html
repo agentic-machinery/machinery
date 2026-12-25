@@ -32,6 +32,10 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
+  <section class="brief-section wide" id="brief-signins" aria-labelledby="brief-signins-title" hidden>
+    <h2 id="brief-signins-title">Sign-in <a class="more" href="/subscriptions">Subscriptions →</a></h2>
+    <div id="brief-signins-content" aria-live="polite"></div>
+  </section>
   <section class="brief-section wide" id="brief-running" aria-labelledby="brief-running-title">
     <h2 id="brief-running-title">Working now <span class="age" id="brief-running-age"></span> <a class="more" href="/fleet">Fleet →</a></h2>
     <p id="brief-running-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -497,6 +501,22 @@ function renderPaceSignInFlag(signIn) {
     return `<span class="pace-signin-flag is-warn" role="status">⚠ Sign-in unknown${why ? ` (${escapeHtml(why)})` : ""}</span>`;
   }
   return "";
+}
+
+// Above everything else, and only while a sign-in is broken or could not be checked. An unread source is no "all well".
+function renderBriefSignins(section, reading = null, now = Date.now()) {
+  const st = briefSectionState(section, reading, now);
+  if (st.state === "unknown") return '<p class="warn">Unknown whether the accounts are signed in.</p>';
+  const lines = {bad: new Set(), warn: new Set()};  // two quota rows can share one sign-in
+  for (const row of section.accounts ?? []) {
+    const {status, problem, reason} = row.sign_in ?? {};
+    const name = String(poolDisplayLabel(row.account) ?? "An account").replace(/ \([^)]*\)$/, "");
+    if (name.startsWith("Grok")) continue;  // closed account
+    if (status === "signed_out" || status === "expired") lines.bad.add(`<strong>${escapeHtml(name)} is signed out</strong>: no task can start on it until somebody signs in.`);
+    else if (status === "unknown" && problem === true) lines.warn.add(`${escapeHtml(name)}: the sign-in could not be checked${reason ? ` (${escapeHtml(plainReason(reason))})` : ""}.`);
+  }
+  const old = st.state === "stale" ? " Old reading." : "";
+  return ["bad", "warn"].flatMap(cls => [...lines[cls]].map(line => `<p class="${cls}">${line}${old}</p>`)).join("");
 }
 
 function renderPaceFiveHour(fh, withheld = false) {
@@ -1340,6 +1360,10 @@ function paintBrief(now = Date.now(), forceRender = false) {
       }
     }
   }
+  const signins = renderBriefSignins(brief.pace, briefReading, now);
+  setHtmlStable("brief-signins-content", signins);
+  const signinsEl = document.getElementById("brief-signins");
+  if (signinsEl) signinsEl.hidden = !signins;
   const elapsed = briefElapsedSeconds(briefReading, now);
   const machSig = [
     sourceFreshness(brief.machinery?.alerts, elapsed).state,

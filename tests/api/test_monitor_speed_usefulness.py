@@ -870,6 +870,17 @@ globalThis.fetch = async (url) => {
     assert.match(document.getElementById('brief-blocked-content').innerHTML, /Nothing blocked/);
     assert.match(document.getElementById('brief-machinery-content').innerHTML, /healthy — 0 alerts/);
 
+    // The sign-in section shows while something is wrong or unread, and is gone when every sign-in works.
+    assert.equal(document.getElementById('brief-signins').hidden, false);
+    const signIn = status => [{account: 'Codex b', sign_in: {status, problem: status !== 'signed_in', reason: null}}];
+    briefPayload.pace = {source: 'pace', state: 'fresh', age_s: 5, bound_s: 600, accounts: signIn('signed_in')};
+    await refreshBrief();
+    assert.equal(document.getElementById('brief-signins').hidden, true);
+    briefPayload.pace.accounts = signIn('signed_out');
+    await refreshBrief();
+    assert.equal(document.getElementById('brief-signins').hidden, false);
+    assert.match(document.getElementById('brief-signins-content').innerHTML, /Codex b is signed out/);
+
     // Without reloading, advancing wall/monotonic clock past 60s turns blocked and alerts stale.
     briefReading = {...briefReading, receivedAt: fixedNow, receivedMono: undefined, _heldElapsedS: 0};
     paintBrief(fixedNow + 70000);
@@ -2002,3 +2013,32 @@ assert.match(renderChips({running: section({})}), /4[\s\S]*working/);
 assert.doesNotMatch(renderChips({running: section({state: 'stale'})}), /working/);
 assert.match(renderBriefRunning(section({total: 0, waiting: 0, items: []})), /<strong>0<\/strong> agents running/);
 """)
+
+
+def test_home_puts_a_broken_sign_in_first_and_never_hides_an_unread_one():
+    """Defect class: an account that is signed out is only a flag far down the page, one that could not be checked
+    reads as fine, one sign-in with two quota rows is told twice, or a closed account raises an alarm."""
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst FOLD_PANELS = {") + r"""
+const row = (account, status, extra) => ({account, sign_in: {status, problem: status !== 'signed_in', reason: null, ...extra}});
+const section = (accounts, extra) => ({source: 'pace', state: 'fresh', age_s: 5, bound_s: 600, reason: null, accounts, ...extra});
+const html = renderBriefSignins(section([
+  row('Claude a', 'unknown', {reason: 'probe_failed'}), row('Claude <b>', 'signed_in'), row('Codex <b>', 'signed_out'), row('Codex a', 'expired'),
+  row('Gemini account a (Gemini)', 'signed_out'), row('Gemini account a (Claude/GPT)', 'signed_out'), row('Grok', 'signed_out'), row('Grok+Cursor', 'signed_out'),
+  row('Claude c', 'unknown', {problem: false}), row('Claude d', 'expiring_soon'),
+]));
+const lines = html.split('<p ').slice(1);
+assert.deepEqual(lines.map(line => line.slice(0, 11)), ['class="bad"', 'class="bad"', 'class="bad"', 'class="warn']);
+assert.match(lines[0], /Codex &lt;b&gt; is signed out/);
+assert.match(lines[1], /Codex a is signed out/);
+assert.match(lines[2], /Gemini account a is signed out/);
+assert.match(lines[3], /Claude a: the sign-in could not be checked \(probe failed\)/);
+assert.equal(renderBriefSignins(section([row('Claude a', 'signed_in')])), '');
+assert.match(renderBriefSignins(section([row('Claude a', 'signed_out')], {age_s: 900})), /signed out[\s\S]*Old reading/);
+for (const unread of [undefined, section([], {state: 'unknown'})]) assert.match(renderBriefSignins(unread), /Unknown whether/);
+""")
+
+
+def test_home_opens_with_the_sign_in_section():
+    """Defect class: a broken sign-in stands below the other sections."""
+    page = machinery_path("api/dashboards/index.html").read_text(encoding="utf-8")
+    assert 'id="brief-signins"' in page[page.index("<main"):].split("</section>", 1)[0]
