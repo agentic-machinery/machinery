@@ -1554,7 +1554,7 @@ def test_a_reading_of_the_brief_is_not_stale_before_the_next_brief_replaces_it(t
     ctx, age = fixture_context(tmp_path), 15.0
     work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "other_servers": [], "total": 0,
             "waiting": 0, "items": []}
-    monkeypatch.setattr(fleet_workers_router, "stored_running_work", lambda _ctx: (work, age))
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, age) if which == fleet_workers_router.RUNNING_WORK else None)
     monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
         "status": "ok", "observed_at": _z(_NOW - timedelta(seconds=age)), "heartbeat": True, "alerts": []})
     monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: {
