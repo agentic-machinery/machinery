@@ -1,13 +1,24 @@
 """Operator-approved account selection and meter arithmetic checks."""
 
+import base64
 import dataclasses
+import errno
 import json
+import math
+import os
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from datetime import datetime
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
 
+from lu_machinery.agent_runtime import codex_accounts
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
-from lu_machinery.dispatcher import admission, cli, store, worker
+from lu_machinery.dispatcher import admission, cli, store, worker, write_boundary
 from lu_machinery.dispatcher.environment import child_env
 from lu_machinery.dispatcher.types import TaskSpec
 from tests.helpers.product_tree import configured_roots  # noqa: F401
@@ -215,3 +226,330 @@ def test_least_ahead_codex_account_is_chosen_only_while_eligible(b_row, refused,
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
+
+
+DAY = 86400.0
+# A stand-in for ``codex app-server``: it answers a usage request with the status the provider has, and counts a run
+# that could have renewed the login. ``provider`` holds that state.
+FAKE_CODEX = '''#!{python} -I
+import json, os, sys
+from pathlib import Path
+provider = Path({provider!r})
+for line in sys.stdin:
+    request = json.loads(line)
+    if request.get("id") != 2:
+        continue
+    state = json.loads(provider.read_text())
+    answer = {{"error": {{"code": -32603, "message": "routing discovery failed"}}}}
+    state["could_renew"] += "CODEX_REFRESH_TOKEN_URL_OVERRIDE" not in os.environ
+    if request["method"] == "account/rateLimits/read":
+        state["asked"] += 1
+        own = Path(os.environ["CODEX_HOME"])
+        state["found"] = [oct(own.stat().st_mode & 0o777), os.listdir(own)]
+        (own / "logs.sqlite").write_text("acct-fixture")
+        key = json.loads((own / "auth.json").read_text())["tokens"]["refresh_token"]
+        usage = state.get("answers", {{}}).get(key) or [state["usage"]]
+        usage = usage.pop(0)
+        provider.write_text(json.dumps(state))
+        text = "failed to fetch codex rate limits: GET usage failed: %s ; body=" % usage
+        answer = {{"result": {{"rateLimits": {{}}}}}} if usage == "200" else {{"error": {{"message": text}}}}
+    print(json.dumps({{"id": 2, **answer}}), flush=True)
+'''
+
+
+def _login(key, days):
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time() + days * DAY)}).encode()).decode().rstrip("=")
+    return {"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "last_refresh": "2026-12-14T00:00:00Z", "tokens": {
+        "id_token": f"h.{claims}.s", "access_token": f"h.{claims}.s", "refresh_token": key, "account_id": "acct-fixture"}}
+
+
+@pytest.fixture
+def codex_provider(tmp_path, monkeypatch):
+    """Account a's home and the stand-in provider: ``write(login)`` signs in, ``state(**change)`` reads or sets it."""
+    home = tmp_path / "home"
+    auth = home / ".codex" / "auth.json"
+    auth.parent.mkdir(parents=True)
+    provider = tmp_path / "provider.json"
+    provider.write_text(json.dumps({"usage": "200", "could_renew": 0, "asked": 0}))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "codex").write_text(FAKE_CODEX.format(python=sys.executable, provider=str(provider)))
+    (bin_dir / "codex").chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    binding = tmp_path / "codex_accounts.json"  # this server has account a only
+    binding.write_text(json.dumps({"schema_version": 1, "accounts": {
+        "api": {"codex_home": str(tmp_path / "api"), "budget_usd": 200}}}))
+    binding.chmod(0o600)
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(binding))
+
+    def write(login):
+        fresh = auth.with_name("fresh")
+        fresh.write_text(json.dumps(login))
+        fresh.chmod(0o600)
+        fresh.replace(auth)
+
+    def state(**change):
+        current = json.loads(provider.read_text())
+        if change:
+            provider.write_text(json.dumps({**current, **change}))
+        return {**current, **change}
+
+    return SimpleNamespace(auth=auth, write=write, state=state)
+
+
+def _report():
+    """What the page is told about account a: its first problem, or ``None``, and its end."""
+    row = codex_accounts.login_report("sub")[0]
+    return row["code"], row["ends_at"] and datetime.fromisoformat(row["ends_at"]).timestamp()
+
+
+def _code():
+    return _report()[0]
+
+
+@pytest.fixture
+def always_ask(monkeypatch):
+    """No kept answer is young enough to count, so every report asks the provider."""
+    monkeypatch.setattr(codex_accounts, "LOGIN_PROOF_MAX_AGE_S", 0.0)
+
+
+def test_only_a_login_the_provider_accepts_is_proven(codex_provider, monkeypatch):
+    """Defect class: a login file is taken for a login (``codex login status``), a check spends the renewal key, or the
+    end of a login that has ended is lost."""
+    assert _report() == ("codex_account_not_logged_in", None)
+    codex_provider.write(_login("key-1", days=-1))
+    code, end = _report()
+    assert code == "codex_account_login_expired" and abs(end - time.time() + DAY) < 60
+    codex_provider.write(_login("key-2", days=5))
+    codex_provider.state(usage="503 Service Unavailable")
+    assert _code() == "codex_account_login_unverified"
+    codex_provider.state(usage="401 Unauthorized")
+    assert _code() == "codex_account_login_unverified"  # the kept answer
+    with monkeypatch.context() as patch:
+        patch.setattr(codex_accounts, "LOGIN_PROOF_MAX_AGE_S", 0.0)
+        assert _code() == "codex_account_login_rejected"
+    codex_provider.state(usage="200")
+    codex_provider.write(_login("key-3", days=9))  # a new sign-in is checked at once
+    code, end = _report()
+    assert code is None and abs(end - time.time() - 9 * DAY) < 60
+    assert codex_provider.state()["asked"] == 3 and codex_provider.state()["could_renew"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    lambda auth: auth.chmod(0o640), lambda auth: auth.chmod(0o602), lambda auth: auth.write_text("[]"),
+    lambda auth: auth.write_text("x" * 70000), lambda auth: (auth.rename(auth.with_name("o")), auth.symlink_to("o"))])
+def test_a_login_that_is_not_private_or_not_a_login_is_refused_unasked(codex_provider, change):
+    """Defect class: a login that others can read or change, or a broken file, is used and shown as a good one."""
+    codex_provider.write(_login("key-1", days=9))
+    assert _code() is None
+    change(codex_provider.auth)
+    assert _code() == "codex_account_login_unreadable" and codex_provider.state()["asked"] == 1
+
+
+def test_an_unanswered_check_keeps_the_last_answer(codex_provider, always_ask):
+    """Defect class: an outage of the check forgets that the provider refused the login, or reads as an acceptance."""
+    codex_provider.write(_login("key-1", days=9))
+    for usage, codes in (("503 x", ["codex_account_login_unverified"]), ("200", [None]),
+                         ("503 x", ["codex_account_login_unverified"]), ("401 x", ["codex_account_login_rejected"]),
+                         ("503 x", ["codex_account_login_rejected", "codex_account_login_unverified"]), ("200", [None])):
+        codex_provider.state(usage=usage)
+        for _ in range(2):
+            assert [row["code"] for row in codex_accounts.login_report("sub")] == codes
+
+
+@pytest.mark.parametrize("full_disk", [False, True])
+def test_checks_of_one_login_never_overlap(codex_provider, always_ask, monkeypatch, full_disk):
+    """Defect class: a check that was accepted before a rejection ends after it and hides the rejection."""
+    codex_provider.write(_login("key-1", days=9))
+    ask, replace, asked, go = codex_accounts._codex_answer, write_boundary._replace_below, threading.Event(), threading.Event()
+
+    def accepted_and_slow(*args, **options):
+        answer = ask(*args, **options)
+        asked.set()
+        assert go.wait(20)
+        return answer
+
+    def refused_later(*args, **options):
+        codex_provider.state(usage="401 Unauthorized")
+        if full_disk:
+            monkeypatch.setattr(write_boundary, "_replace_below", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+        return ask(*args, **options)
+
+    with ThreadPoolExecutor(2) as pool:
+        monkeypatch.setattr(codex_accounts, "_codex_answer", accepted_and_slow)
+        first = pool.submit(_code)
+        assert asked.wait(20)
+        monkeypatch.setattr(codex_accounts, "_codex_answer", refused_later)
+        second = pool.submit(_code)
+        assert not wait([second], timeout=0.3).done  # it waits for the first
+        go.set()
+        assert first.result(20) is None
+        assert second.result(20) == "codex_account_login_rejected"
+    monkeypatch.setattr(write_boundary, "_replace_below", replace)
+    monkeypatch.setattr(codex_accounts, "_codex_answer", ask)
+    codex_provider.state(usage="503 Service Unavailable")
+    assert _code() == ("codex_account_login_unverified" if full_disk else "codex_account_login_rejected")
+
+
+def test_who_waited_for_a_check_takes_its_answer(codex_provider):
+    """Defect class: several readers each start a Codex of their own for the same question."""
+    codex_provider.write(_login("key-1", days=9))
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(lambda _: _code(), range(4))) == [None] * 4
+    assert codex_provider.state()["asked"] == 1
+
+
+def test_a_report_is_about_one_login_only(codex_provider, monkeypatch):
+    """Defect class: a person signs in during a report, which then gives the end of one login with the fault of the other."""
+    codex_provider.write(_login("key-1", days=5))
+    codex_provider.state(usage="401 Unauthorized")
+    ask = codex_accounts._codex_answer
+
+    def replaced_meanwhile(*args):
+        monkeypatch.setattr(codex_accounts, "_codex_answer", ask)
+        codex_provider.write(_login("key-2", days=9))
+        codex_provider.state(usage="200")
+        return ask(*args)
+
+    monkeypatch.setattr(codex_accounts, "_codex_answer", replaced_meanwhile)
+    code, end = _report()
+    assert code is None and abs(end - time.time() - 9 * DAY) < 60
+
+
+def test_a_check_that_waited_keeps_the_answer_for_a_newer_login(codex_provider, monkeypatch):
+    """Defect class: a check that began before a sign-in asks about the new login and notes the answer for the old one."""
+    codex_provider.write(_login("key-1", days=6))
+    checked = codex_accounts._checked_answer
+
+    def signed_in_meanwhile(*args):
+        monkeypatch.setattr(codex_accounts, "_checked_answer", checked)
+        codex_provider.write(_login("key-2", days=9))
+        assert _code() is None
+        codex_provider.state(usage="503 Service Unavailable")
+        return checked(*args)
+
+    monkeypatch.setattr(codex_accounts, "_checked_answer", signed_in_meanwhile)
+    assert _code() is None and codex_provider.state()["asked"] == 1
+
+
+def test_a_login_that_ends_while_the_provider_is_asked_is_expired(codex_provider, always_ask, monkeypatch):
+    """Defect class: the end is compared only before a slow check, so a login that has ended reads as signed in."""
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    codex_provider.write(_login("key-1", days=0.5))
+    assert _code() is None
+    ask = codex_accounts._codex_answer
+
+    def slow(*args):
+        answer = ask(*args)
+        ahead[0] = DAY
+        return answer
+
+    monkeypatch.setattr(codex_accounts, "_codex_answer", slow)
+    assert _code() == "codex_account_login_expired"
+
+
+@pytest.mark.parametrize(("usage", "code"), [("200", None), ("401 Unauthorized", "codex_account_login_rejected")])
+def test_an_answer_never_counts_for_a_login_that_came_later(codex_provider, monkeypatch, usage, code):
+    """Defect class: a person signs in during a check, and the answer for the old login admits or refuses the new one."""
+    codex_provider.write(_login("key-1", days=9))
+    codex_provider.state(usage="401 Unauthorized" if code is None else "200")
+    ask = codex_accounts._codex_answer
+
+    def replaced_meanwhile(*args, **options):
+        answer = ask(*args, **options)
+        monkeypatch.setattr(codex_accounts, "_codex_answer", ask)
+        codex_provider.write(_login("key-person", days=8))
+        codex_provider.state(usage=usage)
+        return answer
+
+    monkeypatch.setattr(codex_accounts, "_codex_answer", replaced_meanwhile)
+    assert _code() == code
+    assert codex_provider.state()["asked"] == 2
+
+
+def test_a_full_disk_never_leaves_an_older_answer_in_force(codex_provider, always_ask, monkeypatch):
+    """Defect class: a rejection that cannot be written leaves the acceptance on disk, and the next outage shows it."""
+    codex_provider.write(_login("key-1", days=9))
+    assert _code() is None
+    monkeypatch.setattr(write_boundary, "_replace_below", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    codex_provider.state(usage="401 Unauthorized")
+    assert _code() == "codex_account_login_rejected"
+    codex_provider.state(usage="503 Service Unavailable")
+    assert _code() == "codex_account_login_unverified"
+    assert not codex_provider.auth.with_name(codex_accounts._PROOF_FILE).exists()
+
+
+def test_a_check_has_a_codex_home_of_its_own_that_does_not_stay(codex_provider):
+    """Defect class: a setting in the account's home sends the login to another address, whose answer then counts, or
+    Codex's own log keeps the account id after a check."""
+    codex_provider.write(_login("key-1", days=9))
+    codex_provider.auth.with_name("config.toml").write_text('chatgpt_base_url = "http://127.0.0.1:9/"\n')
+    usual = os.umask(0o022)
+    try:
+        assert _code() is None
+    finally:
+        os.umask(usual)
+    assert codex_provider.state()["found"] == ["0o700", ["auth.json"]]
+    assert sorted(os.listdir(codex_provider.auth.parent)) == [codex_accounts._PROOF_FILE, "auth.json", "config.toml"]
+
+
+@pytest.mark.parametrize("answer", ["200", "none"])
+def test_a_check_removes_nothing_that_it_did_not_make(codex_provider, always_ask, monkeypatch, answer):
+    """Defect class: a check clears a directory by its name, which the binding file gives to another account's login."""
+    codex_provider.write(_login("key-1", days=9))
+    kept = [codex_provider.auth.with_name(name) for name in (".login-check", codex_accounts._CHECK_DIR + "b")]
+    for home in kept:
+        home.mkdir(mode=0o700)
+        (home / "auth.json").write_text("another account's login")
+    if answer == "none":
+        monkeypatch.setattr(codex_accounts, "_codex_answer", lambda *_: (_ for _ in ()).throw(OSError(errno.EIO, "broken")))
+    for _ in range(2):
+        assert _code() == (None if answer == "200" else "codex_account_login_unverified")
+    assert [(home / "auth.json").read_text() for home in kept] == ["another account's login"] * 2
+    assert len(list(codex_provider.auth.parent.glob(".login-check*"))) == 2
+
+
+@pytest.mark.parametrize("step", ["_ask_provider", "_codex_answer"])
+def test_a_sign_in_before_codex_opens_the_login_keeps_its_own_answer(codex_provider, monkeypatch, step):
+    """Defect class: Codex checks the login that a person just put there, the acceptance is noted for the old one, and
+    the good new login reads as unknown."""
+    codex_provider.write(_login("key-1", days=6))
+    codex_provider.state(usage="503 x", answers={"key-2": ["200"]})
+    ask = getattr(codex_accounts, step)
+
+    def signed_in_first(*args):
+        monkeypatch.setattr(codex_accounts, step, ask)
+        codex_provider.write(_login("key-2", days=9))
+        return ask(*args)
+
+    monkeypatch.setattr(codex_accounts, step, signed_in_first)
+    assert _code() is None
+
+
+def test_an_outage_that_quotes_a_refusal_is_no_refusal(codex_provider, always_ask):
+    """Defect class: the text of a server error mentions 401, and a good account reads as signed out."""
+    codex_provider.write(_login("key-1", days=9))
+    codex_provider.state(usage='503 Service Unavailable; content-type=text/plain; body=upstream failed: 401 Unauthorized')
+    assert _code() == "codex_account_login_unverified"
+
+
+def _set(**fields):
+    return lambda proof: proof.write_text(json.dumps({**json.loads(proof.read_text()), **fields}))
+
+
+@pytest.mark.parametrize("damage", [
+    _set(checked_at=math.nan), _set(since=math.inf), _set(silent_since="x"), _set(accepted=None), _set(accepted=1),
+    lambda proof: proof.write_text(""), lambda proof: proof.write_text("null"), lambda proof: proof.write_text("[" * 1000),
+    lambda proof: proof.write_text(proof.read_text()[:-1]), lambda proof: proof.write_bytes(b"\xff"),
+    lambda proof: proof.write_text(" " * 5000), lambda proof: proof.chmod(0), lambda proof: proof.chmod(0o644),
+    lambda proof: (proof.unlink(), proof.symlink_to(proof.with_name("auth.json")))])
+def test_a_damaged_kept_answer_means_a_new_check(codex_provider, damage):
+    """Defect class: a damaged proof file raises outside the typed refusals, or counts as a proof."""
+    codex_provider.write(_login("key-1", days=9))
+    assert _code() is None
+    damage(codex_provider.auth.with_name(codex_accounts._PROOF_FILE))
+    for _ in range(2):  # the new answer replaces it
+        assert _code() is None
+    assert codex_provider.state()["asked"] == 2
