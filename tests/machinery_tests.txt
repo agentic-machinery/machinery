@@ -502,6 +502,7 @@ tests/hygiene/test_path_safety.py
 tests/hygiene/test_preserved_retention.py
 tests/hygiene/test_preserved_retention_timer.py
 tests/hygiene/test_pytest_retention.py
+tests/hygiene/test_remote_branch_cleanup.py
 tests/hygiene/test_retention_engine.py
 tests/hygiene/test_retention_engine_cli_help.py
 tests/hygiene/test_root_entry_guard.py

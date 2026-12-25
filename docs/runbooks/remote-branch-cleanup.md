@@ -1,31 +1,51 @@
 # Remote branch cleanup
 
-The public repository runs `stale-branch-cleanup.yml` daily at 04:43 UTC and
-through **Run workflow**. Both events run the same standard-library helper.
+Fleet repositories (`learn-ukrainian/learn-ukrainian.github.io`,
+`agentic-machinery/machinery`, `agentic-machinery/machinery-infra` and
+`kube-dojo/kube-dojo.github.io`) run `stale-branch-cleanup.yml` daily and
+through **Run workflow**. Both events run the same standard-library helper
+(`python -m lu_machinery.hygiene.remote_branch_cleanup`).
 HTTP reads use `lu_machinery.common.github_client` with fresh, uncached responses
-and the helper's redirect refusal policy. The sparse checkout includes that
-shared client, and the workflow invokes the helper as a Python module.
+and the helper's redirect refusal policy. In `agentic-machinery/machinery`, the
+workflow runs the checked-out `lu_machinery` package directly; the other
+repositories install the hash-pinned `lu-machinery` release wheel (in an
+isolated temporary venv on self-hosted runners).
 Select the default branch for manual runs. Branch and tag selections elsewhere
 are refused. There is no local apply mode, host timer or local worktree purge.
-The separate private-repository unit remains owned by codex-infra.
 
 The job grants only `contents: write` and `pull-requests: read`. Checkout pins
-the event SHA and does not persist credentials. The helper verifies the public
+the event SHA and does not persist credentials. The helper verifies the
 repository identity, canonical GitHub origin URL and current default-branch
-HEAD before deleting anything. A queued run whose source is no longer the
-current default head fails closed. The keep file is read through the API at the
-verified default commit and its Git blob digest is checked. Keep entries are
-exact names, one per line; empty lines and lines starting with `#` are ignored.
-An inaccessible or malformed file stops deletion.
+HEAD before deleting anything. Private repositories are refused by default and
+require `--allow-private` in their workflow; private workflows also follow
+`PRIVATE_CI_RUNNER` (self-hosted when configured) and keep `LU_GITHUB_CACHE_DIR`
+and Python virtual environments inside `RUNNER_TEMP`. A queued run whose source
+is no longer the current default head fails closed. The keep file is read
+through the API at the verified default commit and its Git blob digest is
+checked. Keep entries are exact names, one per line; empty lines and lines
+starting with `#` are ignored. Use the keep file for exact branch names that
+must be retained outside the built-in rules, including `codex/` or `claude/`
+branches named in open issues and explicit holds such as the head of
+`agentic-machinery/machinery-infra#2393`. An inaccessible or malformed file
+stops deletion.
 
 A branch qualifies only when its verified HEAD commit's **committer date** is
-at least 48 hours old against the run's explicit UTC clock. The helper retains
-`main`, the default branch, protected branches, keep entries and all open PR
-heads belonging to this repository, including draft and reopened PRs. Fork
-heads are repository-qualified, so an unrelated fork/name collision does not
-exclude a local branch. Unknown PR repository identity fails closed.
+at least 48 hours old against the run's explicit UTC clock. The helper always
+retains `main`, the default branch, protected branches, keep entries,
+`salvage/` branches, `claude/cto-opus56-seat*` branches, and all open PR heads
+(and bases) belonging to this repository, including draft and reopened PRs.
+With `--require-closed-pr`, a branch also qualifies only when at least one
+closed pull request in the same repository has `head.ref` equal to the branch
+name and `head.sha` equal to the branch's current HEAD SHA, so branches without
+any pull request and branches with commits pushed after their pull request
+closed are retained and every deleted branch stays restorable on GitHub.
+Fork heads are repository-qualified, so an unrelated fork/name collision does
+not exclude a local branch. Unknown PR repository identity fails closed.
 Future or malformed timestamps never qualify. Listings follow complete
-pagination and reject malformed or incomplete pagination evidence.
+pagination and reject malformed or incomplete pagination evidence. Same-page
+duplicate branch or PR records fail closed immediately; cross-page duplicates
+caused by a concurrent PR open or branch push during multi-page listing trigger
+a bounded retry and still fail closed if the listing does not stabilize.
 
 Immediately before each deletion the helper rereads open PR heads, the trusted
 keep file, default/protection state and the candidate's head commit. Any
