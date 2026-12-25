@@ -103,6 +103,26 @@ def test_one_account_fleet_is_unchanged(one_account, tmp_path, monkeypatch, conf
     assert statuses["agy:gemini"]["route"] is None and statuses["agy:gemini"]["target_model"] is None
 
 
+def test_a_missing_login_is_told_apart_from_an_account_that_is_not_here(account_b, monkeypatch):
+    """Defect class (#2942): a server that never ran AGY reports a lost login, or a lost login reads as no account."""
+    def code(label):
+        with pytest.raises(AgyAccountRefused) as refused:
+            agy_accounts.agy_login_home(label)
+        assert refused.value.code in agy_accounts.AGY_LOGIN_CODES
+        return refused.value.code
+
+    assert code("a") == "agy_account_unbound" and agy_accounts.agy_login_home("b") == account_b
+    login = Path(os.environ["HOME"]).joinpath(*agy_accounts.LOGIN_PARTS)
+    login.parent.mkdir(parents=True)
+    account_b.joinpath(*agy_accounts.LOGIN_PARTS).unlink()
+    assert (code("a"), code("b")) == ("agy_account_not_logged_in", "agy_account_not_logged_in")
+    login.write_bytes(b"fixture-login-a")
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+    assert agy_accounts.agy_login_home("a") == Path(os.environ["HOME"]) and code("b") == "agy_account_binding_missing"
+    monkeypatch.setattr(agy_accounts, "default_state_projected", lambda environ=None: True)
+    assert code("a") == "agy_account_projected_state"  # here a's path shows b's login
+
+
 def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, tmp_path, monkeypatch,
                                                                        configured_roots):  # noqa: F811
     """AC-01: a dispatch names either account; the record and the sandbox use that account's login."""

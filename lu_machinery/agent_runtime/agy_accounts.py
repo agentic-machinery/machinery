@@ -49,6 +49,14 @@ ACCOUNTS_FILE_NAME = "agy_accounts.json"
 # The login AGY keeps below a home, as path components (no component may be a symbolic link).
 LOGIN_PARTS = (".gemini", "antigravity-cli", "antigravity-oauth-token")
 _MAX_LOGIN_BYTES = 64 * 1024
+# What a check of a login can answer (:func:`agy_login_home`, and AGY itself: ``agy_account_login_rejected``).
+AGY_NOT_HERE_CODES = frozenset({"agy_account_unbound", "agy_account_binding_missing"})  # no such account on this server
+AGY_SIGNED_OUT_CODES = frozenset({"agy_account_not_logged_in", "agy_account_login_rejected"})
+AGY_LOGIN_CODES = AGY_NOT_HERE_CODES | AGY_SIGNED_OUT_CODES | {
+    "agy_account_binding_relative", "agy_account_binding_invalid", "agy_account_binding_unavailable",
+    "agy_account_binding_not_private", "agy_account_binding_oversized", "agy_account_home_not_private",
+    "agy_account_binding_is_default", "agy_account_home_outside_home", "agy_account_home_unavailable",
+    "agy_account_login_not_private", "agy_account_projected_state"}
 # Credentials AGY could take from the environment instead of the bound home's login.
 AMBIENT_AUTH_ENV = ("AGY_API_KEY", "AGY_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY")
 # App-data overrides that must not point a bound run back at another home's state.
@@ -304,6 +312,27 @@ def require_agy_account_login(label: object, environ: Mapping[str, str] | None =
     """Refuse a bound label whose home holds no private login; the login's content is never read."""
     if resolve_agy_account_label(label) != DEFAULT_AGY_ACCOUNT:
         os.close(open_agy_account_login(label, environ))
+
+
+def agy_login_home(label: object, environ: Mapping[str, str] | None = None) -> Path:
+    """The home on which AGY can be asked about ``label``'s login; the login's content is never read.
+
+    Refuses with the reason when there is nothing to ask about. ``agy_account_unbound`` and
+    ``agy_account_binding_missing`` say that this server has no such account, ``agy_account_not_logged_in`` that it
+    has one without a login: for ``a``, that AGY has kept its state in ``$HOME`` and no login is there.
+    """
+    label = resolve_agy_account_label(label)
+    if label != DEFAULT_AGY_ACCOUNT:
+        home = agy_account_home(label, environ)
+        require_agy_account_login(label, environ)
+        return home
+    if default_state_projected(environ):
+        raise AgyAccountRefused("agy_account_projected_state")
+    home = default_agy_home(environ)
+    login = home.joinpath(*LOGIN_PARTS)
+    if user_config.absent(login):
+        raise AgyAccountRefused("agy_account_unbound" if user_config.absent(login.parent) else "agy_account_not_logged_in")
+    return home
 
 
 def bound_login_files(environ: Mapping[str, str] | None = None) -> list[Path]:
