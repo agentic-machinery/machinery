@@ -373,3 +373,50 @@ def test_overflow_days_exits_one_with_error_and_generic_crashes_mark_named_cause
     crash_reasons = {item["reason"]: item for item in report["reasons"]["crashed"]}
     assert crash_reasons["provider_exited_unsuccessfully"]["named_cause"] is False
     assert crash_reasons["supervisor_exited_without_result"]["named_cause"] is False
+
+
+def test_orphaned_child_tasks_prefix_stripped_before_exact_comparisons(tmp_path: Path) -> None:
+    """Defect class (#3513 F6): leading 'orphaned_child_tasks: ...; ' hides pr_scope false failures, generic crashes, and outside_owned_paths."""
+    scoped_prefixed = {
+        "status": "no_deliverable",
+        "pr_scope": ["1"],
+        "error": "orphaned_child_tasks: c1; no_commits_or_unknown",
+    }
+    assert failure_causes.is_work_done_recorded_failed(scoped_prefixed) is True
+    assert failure_causes.classify_failure_cause(scoped_prefixed) == (
+        "nothing_pushed",
+        "no_commits_or_unknown_pr_scope",
+    )
+
+    outside_prefixed = {
+        "status": "no_deliverable",
+        "error": "orphaned_child_tasks: c1; outside_owned_paths: a",
+    }
+    assert failure_causes.classify_failure_cause(outside_prefixed) == (None, None)
+
+    report_prefixed = {
+        "status": "failed",
+        "error": "orphaned_child_tasks: c1, c2; changes_report_missing_or_invalid",
+    }
+    assert failure_causes.classify_failure_cause(report_prefixed) == (
+        "report_form_wrong",
+        "changes_report_missing_or_invalid",
+    )
+    assert failure_causes.is_work_done_recorded_failed(report_prefixed) is True
+
+    _write_record(
+        tmp_path,
+        "t-crash-prefixed-provider",
+        status="crashed",
+        error="orphaned_child_tasks: c1; provider exited unsuccessfully",
+        finished_at="2026-12-24T10:00:00+00:00",
+    )
+    report = failure_causes.count_failure_causes(
+        start_date="2026-12-24",
+        end_date="2026-12-24",
+        tasks_root=tmp_path,
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+    )
+    crash_reasons = {item["reason"]: item for item in report["reasons"]["crashed"]}
+    assert crash_reasons["provider_exited_unsuccessfully"]["total"] == 1
+    assert crash_reasons["provider_exited_unsuccessfully"]["named_cause"] is False
