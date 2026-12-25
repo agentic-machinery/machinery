@@ -1795,7 +1795,11 @@ _AWK_TOKEN = re.compile(
 )
 # Empty previous token at statement starts and after a control header.
 _AWK_BEFORE_OPERAND = {
-    "", *"~,(=!&|?:<>*%^[$+-", "&&", "||", "print", "printf", "return", "else", "do", "exit",
+    "", *"~,(=!&|?:<>*%^[$+-/", "&&", "||", "print", "printf", "return", "else", "do", "exit",
+}
+# Operators whose right operand may follow a newline in gawk or BusyBox awk.
+_AWK_LINE_CONTINUATIONS = {
+    ",", "&&", "||", "?", ":", "+", "-", "*", "/", "%", "^", "=", "~", "<", ">", "in",
 }
 
 
@@ -1811,7 +1815,8 @@ def _scan_awk(program: str, *, gawk_case: bool) -> tuple[list[str], bool, bool]:
             # Only an operand can start a typed regexp. An @ inside /a@/ is data.
             regexp = _AWK_REGEXP.match(program, pos + int(program.startswith("@/", pos)))
             if regexp:
-                pos, previous = regexp.end(), "/"
+                # Distinct from division "/" so a regexp value cannot open another regexp or skip a newline.
+                pos, previous = regexp.end(), "//"
                 continue
 
         token = _AWK_TOKEN.match(program, pos)
@@ -1820,7 +1825,7 @@ def _scan_awk(program: str, *, gawk_case: bool) -> tuple[list[str], bool, bool]:
         text = token.group()
         if text[0] in " \t#":
             continue
-        if text == "\n" and previous in {",", "&&", "||"}:
+        if text == "\n" and previous in _AWK_LINE_CONTINUATIONS:
             continue
         if token.lastgroup == "print":
             printing = True
