@@ -32,7 +32,7 @@ CLOUD_WORK = ("cloud_work",)
 
 
 def _collect_snapshots(ctx: MonitorContext) -> dict[Any, dict[str, Any]]:
-    payloads: dict[str | None, dict[str, Any]] = {}
+    payloads: dict[Any, dict[str, Any]] = {}
     workers_collect._build_workers_payload(
         tasks_dir=delegate_router._tasks_dir(ctx),
         session_db=ctx.roots.session_streams_db_path,
@@ -51,8 +51,14 @@ def _collect_snapshots(ctx: MonitorContext) -> dict[Any, dict[str, Any]]:
                 host["freshness"] = snapshot.freshness
                 host["age_s"] = snapshot.age_s
         workers_collect.reconcile_worker_counts(payload)
-    return {**payloads, RUNNING_WORK: workers_collect.running_work(ctx), ENDED_WORK: workers_collect.ended_work(ctx),
-            CLOUD_WORK: workers_collect.cloud_work(ctx)}
+    payloads[RUNNING_WORK] = workers_collect.running_work(ctx)
+    payloads[CLOUD_WORK] = workers_collect.cloud_work(ctx)
+    try:
+        payloads[ENDED_WORK] = workers_collect.ended_work(ctx)
+    except BlockingIOError:  # keep the last one, which has its own time
+        if (last := stored_work(ctx, ENDED_WORK)) is not None:
+            payloads[ENDED_WORK] = last[0]
+    return payloads
 
 
 def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[Any, dict[str, Any]]]:
@@ -66,7 +72,7 @@ def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[Any, dict[str
 def stored_work(ctx: MonitorContext, which: tuple[str]) -> tuple[dict[str, Any], float] | None:
     """The last reading under one of these three keys and its age, for the local-only brief; starts nothing."""
     stored = workers_snapshot(ctx).read_stored(wake=False)
-    return None if stored is None else (stored[0][which], stored[1])
+    return None if stored is None or which not in stored[0] else (stored[0][which], stored[1])
 
 
 @asynccontextmanager

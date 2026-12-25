@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import fcntl
 import hashlib
 import heapq
 import json
@@ -787,25 +789,40 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Call
 def records_since(tasks_dir: Path, since: float, *, archive: bool = False) -> tuple[list[tuple[Path, dict[str, Any], float]] | None, bool]:
     """The task records that changed after ``since``, or None without a listing, and whether all could be read.
 
-    The collector's inventory is used where there is one. Archiving keeps the time of a record's last change.
+    The collector's inventory is used where there is one. Archiving keeps the time of a record's last change. With
+    ``archive``, a record on its way there can have neither name: that raises ``BlockingIOError``, and nothing waits.
     """
     found: list[tuple[Path, Any, float]] = []
     failures: list[Path] = []
+    moving = False
     if (batch := collector_task_batch(tasks_dir)) is not None:
         for directory in (tasks_dir, tasks_dir / TASK_ARCHIVE_DIR_NAME) if archive else (tasks_dir,):
             listing = batch.directories()[directory]
+            moving |= listing.moving
             failures.extend(listing.failures)
             found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items())
     else:
-        for path, listed in iter_task_record_stats(tasks_dir, include_archive=archive, on_error=lambda path, _e: failures.append(path)):
+        try:
+            anchor = os.open(tasks_dir, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            return None, False
+        try:
+            if archive:  # ``task_archive_lock``, only never waited for, and held for the listing alone
+                fcntl.flock(anchor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            entries = list(iter_task_record_stats(tasks_dir, include_archive=archive, on_error=lambda path, _e: failures.append(path)))
+        finally:
+            os.close(anchor)
+        for path, listed in entries:
             try:
                 changed = (listed or path.stat()).st_mtime
                 if changed >= since:
                     found.append((path, _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), changed))
             except FileNotFoundError:
-                continue
+                moving = True
             except (OSError, ValueError):
                 failures.append(path)
+    if archive and moving:
+        raise BlockingIOError(errno.EAGAIN, "a task record is being moved")
     if tasks_dir in failures or not os.access(tasks_dir, os.R_OK | os.X_OK):
         return None, False
     recent = [(path, data, changed) for path, data, changed in found if changed >= since and data is not None]

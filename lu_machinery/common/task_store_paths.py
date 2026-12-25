@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import os
 import stat
 import threading
@@ -11,7 +12,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,6 +64,7 @@ class _Directory:
     files: dict[Path, _Version] = field(default_factory=dict)
     failures: dict[Path, OSError] = field(default_factory=dict)
     paths: dict[str, Path] = field(default_factory=dict)  # file name to its key in ``files``
+    moving: bool = False  # a record may be missing here: one was on its way into or out of the archive
 
 
 class CollectorTaskIndex:
@@ -94,14 +96,17 @@ class CollectorTaskIndex:
             return _Version(info, str(exc))  # never retain the document or exception traceback
         return _Version(info, self._project(record) if record is not None else None)
 
-    def _scan(self, directory: Path, fd: int) -> _Directory:
+    @staticmethod
+    def _names(fd: int) -> list[str]:
         from lu_machinery.orchestration.task_record_store import _DISPATCHER_SIDECAR_SUFFIXES
 
+        with os.scandir(fd) as entries:
+            return sorted(e.name for e in entries if e.name.endswith(".json")
+                          and not e.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES))
+
+    def _scan(self, directory: Path, fd: int, names: list[str]) -> _Directory:
         previous = self._previous.get(directory, _Directory())
         result = _Directory()
-        with os.scandir(fd) as entries:
-            names = sorted(e.name for e in entries if e.name.endswith(".json")
-                           and not e.name.endswith(_DISPATCHER_SIDECAR_SUFFIXES))
         for name in names:
             # A Path caches its string and hash. Building a new one for every unchanged
             # file costs more than the stat that proves the file unchanged.
@@ -117,7 +122,7 @@ class CollectorTaskIndex:
                     result.files[path] = self._read_version(fd, path, info)
                 result.paths[name] = path
             except FileNotFoundError:
-                continue
+                result.moving = True
             except OSError as exc:
                 result.failures[path] = exc.with_traceback(None)
         return result
@@ -134,21 +139,30 @@ class CollectorTaskIndex:
             result = {self.root: _Directory(), archive: _Directory()}
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             try:
-                root_fd = os.open(self.root, flags)
-                try:
-                    result[self.root] = self._scan(self.root, root_fd)
+                with ExitStack() as opened:
+                    root_fd = os.open(self.root, flags)
+                    opened.callback(os.close, root_fd)
+                    # In the middle of a move a record has neither name. This is ``task_archive_lock``, only never
+                    # waited for, and held for the two lists of names alone.
+                    try:
+                        fcntl.flock(root_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        moving = False
+                    except OSError:
+                        moving = True
+                    names, archived = self._names(root_fd), None
                     try:
                         archive_fd = os.open(ARCHIVE_DIR_NAME, flags, dir_fd=root_fd)
-                        try:
-                            result[archive] = self._scan(archive, archive_fd)
-                        finally:
-                            os.close(archive_fd)
+                        opened.callback(os.close, archive_fd)
+                        archived = self._names(archive_fd)
                     except FileNotFoundError:
                         pass
                     except OSError as exc:
                         result[archive].failures[archive] = exc.with_traceback(None)
-                finally:
-                    os.close(root_fd)
+                    fcntl.flock(root_fd, fcntl.LOCK_UN)
+                    result[self.root] = self._scan(self.root, root_fd, names)
+                    if archived is not None:
+                        result[archive] = self._scan(archive, archive_fd, archived)
+                    result[archive].moving |= moving
             except OSError as exc:
                 result[self.root].failures[self.root] = exc.with_traceback(None)
             self._previous = result
