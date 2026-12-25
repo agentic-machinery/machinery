@@ -1162,7 +1162,7 @@ class _OrderFakeConn:
                 self.items[ident]["status"] = status
                 return _OrderFakeCursor(rowcount=1)
             return _OrderFakeCursor(rowcount=0)
-        if "FROM driver_state.item WHERE created_utc >= %s AND kind IN ('operator_order', 'decision', 'standing_order', 'goal', 'owner_wait')" in q:
+        if "SELECT id, lane, kind, created_utc, statement, done_when FROM driver_state.item WHERE created_utc >= %s" in q:
             cutoff = params[0]
             rows = [
                 row for row in self.items.values()
@@ -1292,16 +1292,22 @@ def test_order_close_requires_qualifying_proof_and_fresh_standing_proof(monkeypa
     assert tracker.main(["status", "C-0001", "done", "--reason", "Manual check"]) == 2
     assert tracker.ORDER_PROOF_REQUIRED_ERROR in capsys.readouterr().err
 
-    # Closing with a merged PR SHA alone is REFUSED: only observed working proof counts.
-    assert tracker.main([
-        "evidence", "C-0001",
-        "--claim", "PR merged on main",
-        "--command", "gh pr view 3550 --json state,mergeCommit",
-        "--excerpt", "MERGED 19654b62215b04d08fd867806abdf9f28c81d5cd",
-    ]) == 0
-    capsys.readouterr()
-    assert tracker.main(["status", "C-0001", "done", "--reason", "PR merged"]) == 2
-    assert tracker.ORDER_PROOF_REQUIRED_ERROR in capsys.readouterr().err
+    # Closing with merged PR SHA alone (in any common command spelling) is REFUSED: only observed working proof counts.
+    merge_only_cases = (
+        ("PR merged on main", "gh pr view 3550 --json state,mergeCommit", "MERGED 19654b62215b04d08fd867806abdf9f28c81d5cd"),
+        ("PR 3550 merged at abc1234", "gh -R agentic-machinery/machinery pr view 3550", "MERGED abc1234"),
+        ("PR merged", "gh api repos/agentic-machinery/machinery/pulls/3550 --jq .merged", "true"),
+        ("PR merged", "gh pr list --state merged", "#3550 merged"),
+        ("PR merged", "git -C /repo log -1", "19654b62215b04d08fd867806abdf9f28c81d5cd"),
+        ("PR merged", "cd /repo && GH_TOKEN=x /usr/bin/gh pr view 3550", "MERGED"),
+    )
+    for claim, cmd, excerpt in merge_only_cases:
+        assert tracker.main([
+            "evidence", "C-0001", "--claim", claim, "--command", cmd, "--excerpt", excerpt,
+        ]) == 0
+        capsys.readouterr()
+        assert tracker.main(["status", "C-0001", "done", "--reason", "PR merged"]) == 2
+        assert tracker.ORDER_PROOF_REQUIRED_ERROR in capsys.readouterr().err
 
     # Closing with observed working proof (live check command + output excerpt + SHA-256 digest) succeeds.
     assert tracker.main([
@@ -1455,9 +1461,15 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
         }
 
     published: list[tuple[list[str], str]] = []
+    seen_keys: dict[str, str] = {}
 
     def fake_run(cmd, *, input=b"", **_kwargs):
-        published.append((list(cmd), input.decode("utf-8")))
+        body_text = input.decode("utf-8")
+        key = cmd[cmd.index("--idempotency-key") + 1]
+        if key in seen_keys and seen_keys[key] != body_text:
+            return MagicMock(returncode=3, stdout=b"", stderr=b"idempotency_key_reused_with_different_payload")
+        seen_keys[key] = body_text
+        published.append((list(cmd), body_text))
         return MagicMock(returncode=0, stdout=b'{"message_id":"msg-1"}', stderr=b"")
 
     monkeypatch.setattr(tracker.subprocess, "run", fake_run)
@@ -1477,9 +1489,18 @@ def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(mon
     assert conn.journal[0]["type"] == "escalation"
     assert conn.journal[0]["source_key"] == "owner-orders-digest:2026-12-25:morning"
 
+    # Retrying in the same slot 60s later (different as_of) must succeed idempotently without duplicating journal/Fleet.
+    conn.now = now + timedelta(seconds=60)
+    retry_res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
+    assert retry_res["published"] is True
+    assert retry_res["already_published"] is True
+    assert retry_res["journal_id"] == 1
+    assert len(conn.journal) == 1
+    assert len(published) == 1
+
 
 def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_evening(tmp_path, monkeypatch):
-    """Defect class: standing step done once on Dec 21 fails to turn red by Dec 22 evening, or unentered owner message stays invisible."""
+    """Defect class: standing step done once on Dec 21 fails to turn red by Dec 22 evening, unrelated routing card hides unentered message, or UTC midnight split drops a match."""
     conn = _OrderFakeConn(now=datetime(2026, 12, 21, 8, 36, tzinfo=UTC))
     monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
 
@@ -1489,7 +1510,8 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
     secret_phrase = "PRIVATE_OWNER_WORDS_MUST_NEVER_LEAK"
     (msg_dir / "2026-12-21.md").write_text(
         "08:36Z Teacher reading is now a fixed workflow step after each content deploy on every changed live page.\n\n"
-        f"10:15Z Make sure we always run the audio smoke check on every lesson before shipping ({secret_phrase}).\n",
+        f"10:15Z Make sure we always run the audio smoke check on every lesson before shipping ({secret_phrase}).\n\n"
+        "23:50Z Always verify the mobile layout before shipping the new home page banner.\n",
         encoding="utf-8",
     )
 
@@ -1501,6 +1523,24 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
         "done_when": "first run after next deploy", "status": "open",
         "created_utc": datetime(2026, 12, 21, 8, 36, tzinfo=UTC),
         "updated_utc": datetime(2026, 12, 21, 8, 36, tzinfo=UTC),
+    }
+    # Unrelated bio ROUTING_CARD_V1 created 30 min after 10:15Z must NOT hide the unentered 10:15Z message!
+    conn.items["C-12570"] = {
+        "id": "C-12570", "alias": None, "lane": "bio", "kind": "decision", "parent_id": None,
+        "statement": "ROUTING_CARD_V1 for unrelated bio worker",
+        "source_ref": None, "owner": "bio", "target_utc": None,
+        "done_when": "Recorded", "status": "open",
+        "created_utc": datetime(2026, 12, 21, 10, 45, tzinfo=UTC),
+        "updated_utc": datetime(2026, 12, 21, 10, 45, tzinfo=UTC),
+    }
+    # Cross-midnight cto order entered at 2026-12-22 00:02Z matches the 2026-12-21 23:50Z message!
+    conn.items["C-12599"] = {
+        "id": "C-12599", "alias": None, "lane": "cto", "kind": "operator_order", "parent_id": None,
+        "statement": "Verify mobile layout before shipping home page banner",
+        "source_ref": None, "owner": "claude-cto", "target_utc": None,
+        "done_when": "Screenshot verified at 390px", "status": "open",
+        "created_utc": datetime(2026, 12, 22, 0, 2, tzinfo=UTC),
+        "updated_utc": datetime(2026, 12, 22, 0, 2, tzinfo=UTC),
     }
     # Done ONCE at 2026-12-21 14:00Z.
     conn.evidence.append({
@@ -1534,7 +1574,8 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
     assert "C-12563" not in [i["id"] for i in results[datetime(2026, 12, 22, 6, 30, tzinfo=UTC)]["items"]]
 
     # By evening of 22 December (18:30Z = 28.5h after 14:00Z Dec 21) and every slot through Dec 25,
-    # C-12563 MUST be red (standing_proof_stale) and MSG-20261221-1015 MUST be visible as not_entered without owner words!
+    # C-12563 MUST be red, MSG-20261221-1015 MUST be visible as not_entered (despite bio routing card),
+    # and MSG-20261221-2350 MUST be matched across UTC midnight by C-12599!
     for slot in slots[3:]:
         rep = results[slot]
         by_id = {item["id"]: item for item in rep["items"]}
@@ -1543,6 +1584,7 @@ def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_e
         assert "MSG-20261221-1015" in by_id, f"unentered message missing at {slot}"
         assert by_id["MSG-20261221-1015"]["category"] == "not_entered"
         assert "not_entered" in by_id["MSG-20261221-1015"]["red_flags"]
+        assert "MSG-20261221-2350" not in by_id, f"cross-midnight message falsely unentered at {slot}"
         assert secret_phrase not in json.dumps(rep)
 
 

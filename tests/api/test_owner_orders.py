@@ -25,6 +25,7 @@ from lu_machinery.api import (
 )
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import EMPTY
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer import load_config_data
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 from lu_machinery.signals.registry import load_registry
@@ -163,6 +164,7 @@ def test_owner_orders_api_reconciles_issue_state_and_withholds_private_and_owner
         unresolved=frozenset(),
         repositories_read=1,
         key_by_slug={"agentic-machinery/machinery": "machinery"},
+        complete_repos=frozenset({"agentic-machinery/machinery"}),
     )
     monkeypatch.setattr(planning, "stored_issues", lambda _ctx: (snap, 5.0))
 
@@ -170,7 +172,7 @@ def test_owner_orders_api_reconciles_issue_state_and_withholds_private_and_owner
         _item("C-0001", issues=["machinery#3024"], summary="Open linked order"),
         _item("C-0002", issues=["machinery#9999"], summary="Issue closed without tracker proof"),
         _item("C-0003", issues=[], summary='Quoted "owner words" leak attempt'),
-        _item("C-0004", issues=["private-ops#42"], summary="Private repo order"),
+        _item("C-0004", issues=["private-ops#42"], summary="Rotate backup job tracked at private-ops#42"),
         {
             **_item(
                 "MSG-20261221-1015",
@@ -215,10 +217,30 @@ def test_owner_orders_api_reconciles_issue_state_and_withholds_private_and_owner
 
     assert by_id["C-0004"]["issues"]["public"] == []
     assert by_id["C-0004"]["issues"]["private_count"] == 1
+    assert by_id["C-0004"]["summary_withheld"] is True
     assert "private-ops" not in json.dumps(by_id["C-0004"])
+    assert "#42" not in json.dumps(by_id["C-0004"])
 
     assert by_id["MSG-20261221-1015"]["category"] == "not_entered"
     assert "not_entered" in by_id["MSG-20261221-1015"]["red_flags"]
+
+    # Incomplete issue snapshot (complete_repos empty) must NEVER mark an absent issue as closed_without_evidence.
+    incomplete_snap = planning.IssueSnapshot(
+        public=frozenset({"agentic-machinery/machinery"}),
+        aliases={"agentic-machinery/machinery": "machinery"},
+        issues={},
+        dependencies={},
+        unresolved=frozenset(),
+        repositories_read=1,
+        key_by_slug={"agentic-machinery/machinery": "machinery"},
+        complete_repos=frozenset(),
+    )
+    monkeypatch.setattr(planning, "stored_issues", lambda _ctx: (incomplete_snap, 5.0))
+    resp_inc = client.get("/api/state/owner-orders/v1")
+    assert resp_inc.status_code == 200
+    by_id_inc = {row["id"]: row for row in resp_inc.json()["items"]}
+    assert by_id_inc["C-0002"]["issue_state"] == "unverified"
+    assert "closed_without_evidence" not in by_id_inc["C-0002"]["red_flags"]
 
 
 def test_owner_orders_api_guard_errors_and_no_cache_on_failure(
@@ -313,9 +335,8 @@ def test_owner_orders_in_monitor_brief_and_home_page_render(
     assert sec["items"][0]["id"] == "C-12563"
 
     # Verify index.html renders renderBriefOwnerOrders cleanly with XSS escaping and distinct unknown/zero states.
-    html_text = (Path(__file__).resolve().parents[2] / "lu_machinery" / "api" / "dashboards" / "index.html").read_text(
-        encoding="utf-8"
-    )
+    index_html_path = machinery_path("api/dashboards/index.html")
+    html_text = index_html_path.read_text(encoding="utf-8")
     assert 'id="brief-owner-orders"' in html_text
     assert "function renderBriefOwnerOrders(" in html_text
     node_script = r"""
@@ -345,7 +366,7 @@ if (!zero.includes('Every tracked order and repeating check is proven')) throw n
 console.log('OK');
 """
     proc = subprocess.run(
-        ["node", "-e", node_script, str(Path(__file__).resolve().parents[2] / "lu_machinery" / "api" / "dashboards" / "index.html"), json.dumps(sec)],
+        ["node", "-e", node_script, str(index_html_path), json.dumps(sec)],
         capture_output=True, text=True, check=False, timeout=15,
     )
     assert proc.returncode == 0, proc.stderr

@@ -195,10 +195,13 @@ def _reconcile_issue_state(
             for ref in public_refs
             if ref["slug"].lower() in issue_snap.public
         ]
+        complete_refs = [ref for ref in covered_refs if ref[0] in issue_snap.complete_repos]
         if not covered_refs:
             issue_state = "unverified"
         elif any(ref in issue_snap.issues for ref in covered_refs):
             issue_state = "open"
+        elif not complete_refs:
+            issue_state = "unverified"
         elif item["proof"]["qualifying_count"] == 0:
             issue_state = "closed_without_evidence"
             if "closed_without_evidence" not in red_flags:
@@ -391,10 +394,17 @@ def _parse_cli_payload(
             alias_text, alias_withheld = _safe_public_text(raw_alias, maximum=80, fallback="")  # not-a-parameter: identifier display width
             safe_alias = None if alias_withheld else alias_text
         fallback_summary = f"Order {safe_alias or item_id} (details withheld — run lu-driver-state show {item_id})"
-        summary, summary_withheld = _safe_public_text(
-            raw.get("summary"), maximum=_SUMMARY_MAX, fallback=fallback_summary
+        has_non_public_in_summary = any(
+            (repo := (repos or {}).get(m.group(1))) is None or _is_private_repo(repo)
+            for m in _REPO_REF_RE.finditer(str(raw.get("summary") or ""))
         )
-        summary_withheld = bool(summary_withheld or raw.get("summary_withheld"))
+        if issues["private_count"] > 0 or has_non_public_in_summary:
+            summary, summary_withheld = fallback_summary, True
+        else:
+            summary, summary_withheld = _safe_public_text(
+                raw.get("summary"), maximum=_SUMMARY_MAX, fallback=fallback_summary
+            )
+            summary_withheld = bool(summary_withheld or raw.get("summary_withheld"))
         missing, _ = _safe_public_text(
             raw.get("missing"), maximum=_MISSING_MAX, fallback="verification proof missing"
         )

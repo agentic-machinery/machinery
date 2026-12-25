@@ -89,7 +89,15 @@ _MERGE_ONLY_COMMAND_RE = re.compile(
     r"(?i)^(?:gh\s+pr\s+(?:view|merge|checks|status)\b|git\s+(?:merge|log|show|rev-parse|push)\b"
     r"|(?:[^\s]*python[^\s]*\s+(?:-[A-Za-z]+\s+)*-m\s+)?lu_machinery\.(?:publish\s+pr-merge|hygiene\.merge_closeout)\b)"
 )
-_MERGE_ONLY_CLAIM_RE = re.compile(r"(?i)^(?:pr\s*#?\d+\s+)?merged(?:\s+on\s+main|\s+pr\b|\s+sha\b|\s+[0-9a-f]{7,40})?\.?$")
+_MERGE_ONLY_CLAIM_RE = re.compile(
+    r"(?i)^(?:pr\s*#?\d+\s+)?merged(?:\s+(?:on\s+main|pr\b(?:\s*#?\d+)?|sha\b|at\b|as\b)\s*[0-9a-f]{0,40}|\s+[0-9a-f]{7,40})?\.?$"
+)
+_GH_GLOBAL_VALUE_FLAGS = frozenset({"-R", "--repo", "--hostname"})
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+_GH_MERGE_SUBCOMMANDS = frozenset({"view", "merge", "checks", "status", "list", "diff"})
+_GIT_MERGE_SUBCOMMANDS = frozenset({"merge", "log", "show", "rev-parse", "push", "status", "branch", "fetch"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;)\s*")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _OWNER_MSG_LINE_RE = re.compile(r"^([0-9]{2}:[0-9]{2})Z\s+(.*)$")
 _OWNER_MSG_FILE_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})\.md$")
@@ -447,7 +455,7 @@ def add(conn: psycopg.Connection[DictRow], **values: Any) -> str:
         reason = f"Superseded by handoff note {ident}"
         for old in prior:
             record_evidence(conn, old["id"], reason, "add --kind handoff_note", ident)
-            change_status(conn, old["id"], "done", reason)
+            change_status(conn, old["id"], "done", reason, check_order_proof=False)
     for task_id in dict.fromkeys(task_ids):
         conn.execute(
             "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,'task',%s)",
@@ -516,7 +524,7 @@ def settle_inflight(conn: psycopg.Connection[DictRow], lane: str | None, tasks_d
                     "check task records",
                     json.dumps(settled, sort_keys=True),
                 )
-                change_status(conn, row["id"], "done", reason)
+                change_status(conn, row["id"], "done", reason, check_order_proof=False)
 
 
 def record_event(
@@ -547,10 +555,17 @@ def record_evidence(
     record_event(conn, ident, "evidence", "", claim)
 
 
-def change_status(conn: psycopg.Connection[DictRow], ident: str, status: str, reason: str) -> None:
+def change_status(
+    conn: psycopg.Connection[DictRow],
+    ident: str,
+    status: str,
+    reason: str,
+    *,
+    check_order_proof: bool = True,
+) -> None:
     if status == "dropped" and not re.search(r"\boperator\b.*\S|\bOO-\d+\b", reason, re.IGNORECASE):
         raise ValueError("dropping requires an operator reference in --reason")
-    if status == "done":
+    if status == "done" and check_order_proof:
         _require_order_close_proof(conn, ident)
     conn.execute("SELECT set_config('driver_state.reason', %s, true)", (reason,))
     if status in {"done", "dropped"}:
@@ -1606,6 +1621,62 @@ def _requires_order_issue_link(kind: Any, statement: str, done_when: str) -> boo
     return kind == "decision" and decision_requires_action(statement, done_when)
 
 
+def _is_merge_only_segment(segment: str) -> bool | None:
+    """Return True if segment is PR/git merge metadata only, None if shell boilerplate (cd/export/echo), else False."""
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    idx = 0
+    while idx < len(tokens) and (_ENV_ASSIGN_RE.match(tokens[idx]) or tokens[idx] == "env"):
+        idx += 1
+    if idx >= len(tokens):
+        return None
+    exe = Path(tokens[idx]).name.lower()
+    args = tokens[idx + 1 :]
+    if exe in {"cd", "export", "true", "set", "unset"}:
+        return None
+    if exe == "gh":
+        pos = 0
+        while pos < len(args) and args[pos].startswith("-"):
+            flag = args[pos]
+            pos += 2 if flag in _GH_GLOBAL_VALUE_FLAGS else 1
+        if pos >= len(args):
+            return True
+        sub = args[pos].lower()
+        if sub == "pr" and pos + 1 < len(args) and args[pos + 1].lower() in _GH_MERGE_SUBCOMMANDS:
+            return True
+        return sub == "api" and any("/pulls/" in tok.lower() or "/commits/" in tok.lower() for tok in args[pos + 1 :])
+    if exe == "git":
+        pos = 0
+        while pos < len(args) and args[pos].startswith("-"):
+            flag = args[pos]
+            pos += 2 if flag in _GIT_GLOBAL_VALUE_FLAGS else 1
+        if pos >= len(args):
+            return True
+        return args[pos].lower() in _GIT_MERGE_SUBCOMMANDS
+    if exe.startswith("python"):
+        for pos, tok in enumerate(args):
+            if tok == "-m" and pos + 1 < len(args):
+                mod = args[pos + 1]
+                rest = args[pos + 2 :]
+                if mod == "lu_machinery.hygiene.merge_closeout":
+                    return True
+                if mod == "lu_machinery.publish" and rest and rest[0] in {"pr-merge", "pr-view", "read"}:
+                    return True
+                break
+        return False
+    return False
+
+
+def _is_merge_only_command(command: str) -> bool:
+    if _MERGE_ONLY_COMMAND_RE.match(command):
+        return True
+    segments = [seg.strip() for seg in _SHELL_SEGMENT_SPLIT_RE.split(command) if seg.strip()]
+    verdicts = [v for seg in segments if (v := _is_merge_only_segment(seg)) is not None]
+    return bool(verdicts) and all(verdicts)
+
+
 def qualifying_order_evidence(row: Mapping[str, Any]) -> bool:
     """Return True only when an evidence row records observed working proof (not a merged PR alone)."""
     command = " ".join(str(row.get("command") or "").strip().split())
@@ -1619,7 +1690,7 @@ def qualifying_order_evidence(row: Mapping[str, Any]) -> bool:
     if not _SHA256_RE.fullmatch(digest):
         return False
     # A merged PR or commit SHA alone does not prove the order works in production/live behavior.
-    if _MERGE_ONLY_COMMAND_RE.match(command) or _MERGE_ONLY_CLAIM_RE.match(claim):
+    if _is_merge_only_command(command) or _MERGE_ONLY_CLAIM_RE.match(claim):
         return False
     return bool(re.search(r"[A-Za-z0-9_./:-]{3,}", command))
 
@@ -1715,10 +1786,40 @@ def _extract_qualified_issues(raw_text: str, repo_maps: tuple[set[str], dict[str
     return found
 
 
+def _public_repo_keys() -> set[str] | None:
+    """Return the set of explicitly public fleet repository keys, or None if unavailable."""
+    try:
+        from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
+
+        repos = load_fleet_repos()
+    except (FleetRepoError, OSError, ValueError):
+        return None
+    return {
+        key
+        for key, repo in repos.items()
+        if (repo.visibility == "public" if repo.visibility is not None else repo.role.startswith("public-"))
+    }
+
+
+def _contains_non_public_repo_ref(raw_text: str, public_keys: set[str] | None) -> bool:
+    if not raw_text:
+        return False
+    keys, slug_to_key = _fleet_repo_maps()
+    for match in _REPO_KEY_ISSUE_RE.finditer(raw_text):
+        key = match.group(1)
+        if key in keys and (public_keys is None or key not in public_keys):
+            return True
+    for match in _REPO_SLUG_ISSUE_RE.finditer(raw_text):
+        key = slug_to_key.get(match.group(1).lower())
+        if key is not None and (public_keys is None or key not in public_keys):
+            return True
+    return False
+
+
 def sanitize_public_order_summary(
-    statement: str, *, item_id: str, alias: str | None = None
+    statement: str, *, item_id: str, alias: str | None = None, public_keys: set[str] | None = None,
 ) -> tuple[str, bool]:
-    """Produce a public-safe one-line order summary with zero owner words or host details."""
+    """Produce a public-safe one-line order summary with zero owner words, host details, or private refs."""
     from lu_machinery.api.opsec_scan import scan_text
 
     raw = " ".join(str(statement or "").splitlines()).strip()
@@ -1728,8 +1829,11 @@ def sanitize_public_order_summary(
         else None
     )
     fallback = f"Order {safe_alias or item_id} (details withheld — run lu-driver-state show {item_id})"
-    # Never echo statements that carry quoted speech or verbatim operator chat.
+    # Never echo statements that carry quoted speech, verbatim operator chat, or private repo refs.
     if _QUOTE_MARKS.intersection(raw) or _QUOTED_SPAN_RE.search(raw) or _VERBATIM_OWNER_RE.search(raw):
+        return fallback, True
+    resolved_public = _public_repo_keys() if public_keys is None else public_keys
+    if _contains_non_public_repo_ref(raw, resolved_public):
         return fallback, True
     cleaned = _strip_leading_attribution(raw)
     cleaned = _OWNER_PAREN_SCRUB_RE.sub("", cleaned)
@@ -1824,18 +1928,31 @@ def _scan_unentered_owner_messages(
     if messages_dir is None:
         return [], 0
     cutoff_start = now - timedelta(days=OWNER_ORDERS_MESSAGES_LOOKBACK_DAYS)
-    items_by_day: dict[str, list[dict[str, Any]]] = {}
+    lead_lane, lead_recipient = _lead_lane_and_recipient()
+    # Keep only items eligible to account for an owner directive (lead lane or explicitly owner-attributed,
+    # excluding routing cards and passive non-actionable decision logs).
+    eligible_items: list[dict[str, Any]] = []
     for item in tracked_items:
         created = item.get("created_utc")
-        if isinstance(created, datetime) and created <= now:
-            items_by_day.setdefault(created.astimezone(UTC).strftime("%Y-%m-%d"), []).append(item)
+        if not isinstance(created, datetime) or created > now + timedelta(minutes=90):  # not-a-parameter: post-message entry window
+            continue
+        stmt = item.get("statement") or ""
+        dw = item.get("done_when") or ""
+        if _ROUTING_CARD_RE.match(stmt.strip()):
+            continue
+        if item.get("kind") == "decision" and not decision_requires_action(stmt, dw):
+            continue
+        if item.get("lane") != lead_lane and not re.search(r"(?i)\b(?:owner|operator)\b", stmt):
+            continue
+        eligible_items.append(item)
+    eligible_items.sort(key=lambda r: (r["created_utc"], r.get("id", "")))
 
     try:
         files = sorted(messages_dir.iterdir(), key=lambda p: p.name)
     except OSError:
         return [], 0
 
-    raw_unmatched: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
     files_scanned = 0
     for path in files:
         match = _OWNER_MSG_FILE_RE.fullmatch(path.name)
@@ -1869,7 +1986,6 @@ def _scan_unentered_owner_messages(
         if cur_hm is not None:
             entries.append((cur_hm, " ".join(cur_buf)))
 
-        day_items = items_by_day.get(day, [])
         for hm, body in entries:
             try:
                 msg_dt = datetime.fromisoformat(f"{day}T{hm}:00+00:00")
@@ -1886,14 +2002,7 @@ def _scan_unentered_owner_messages(
                 continue
             if not _OWNER_MSG_DIRECTIVE_RE.search(body):
                 continue
-            is_tracked = any(
-                (-5.0 <= (it["created_utc"] - msg_dt).total_seconds() / 60.0 <= 90.0)  # not-a-parameter: message-to-entry correlation window
-                or (hm in (it.get("statement") or ""))
-                for it in day_items
-            )
-            if is_tracked:
-                continue
-            raw_unmatched.append({
+            candidates.append({
                 "day": day,
                 "hm": hm,
                 "dt": msg_dt,
@@ -1902,8 +2011,34 @@ def _scan_unentered_owner_messages(
                 "id": f"MSG-{day.replace('-', '')}-{hm.replace(':', '')}",
             })
 
+    # One-to-one correlation across UTC midnight: each eligible tracker item accounts for at most one
+    # owner directive (nearest timestamp within [-5m, +90m] or explicit HH:MM mention within 24h).
+    used_item_ids: set[str] = set()
+    raw_unmatched: list[dict[str, Any]] = []
+    for entry in sorted(candidates, key=lambda r: (r["dt"], r["id"])):
+        msg_dt = entry["dt"]
+        hm = entry["hm"]
+        best_id: str | None = None
+        best_key: tuple[int, float, str] | None = None
+        for it in eligible_items:
+            it_id = str(it.get("id") or "")
+            if it_id in used_item_ids:
+                continue
+            delta_m = (it["created_utc"] - msg_dt).total_seconds() / 60.0
+            exact_hm = (hm in (it.get("statement") or "")) and (-60.0 <= delta_m <= 1440.0)  # not-a-parameter: 24h timestamp mention window
+            in_window = -5.0 <= delta_m <= 90.0  # not-a-parameter: message-to-entry correlation window
+            if not (exact_hm or in_window):
+                continue
+            rank = (0 if exact_hm else 1, abs(delta_m), it_id)
+            if best_key is None or rank < best_key:
+                best_key = rank
+                best_id = it_id
+        if best_id is not None:
+            used_item_ids.add(best_id)
+            continue
+        raw_unmatched.append(entry)
+
     # Collapse consecutive unmatched messages within 30 minutes into one burst entry.
-    lead_lane, lead_recipient = _lead_lane_and_recipient()
     grouped: list[dict[str, Any]] = []
     for entry in sorted(raw_unmatched, key=lambda r: (r["dt"], r["id"])):
         if grouped and (entry["dt"] - grouped[-1]["_last_dt"]).total_seconds() <= 1800:  # not-a-parameter: burst grouping window (30 min)
@@ -2058,13 +2193,14 @@ def owner_orders_list(
         if msg_dir is not None:
             cutoff_msg = now - timedelta(days=OWNER_ORDERS_MESSAGES_LOOKBACK_DAYS + 1)
             recent_tracked = conn.execute(
-                "SELECT id, created_utc, statement FROM driver_state.item "
+                "SELECT id, lane, kind, created_utc, statement, done_when FROM driver_state.item "
                 "WHERE created_utc >= %s AND kind IN ('operator_order', 'decision', 'standing_order', 'goal', 'owner_wait')",
                 (cutoff_msg,),
             ).fetchall()
             not_entered_entries, owner_messages_files = _scan_unentered_owner_messages(msg_dir, recent_tracked, now)
 
     repo_maps = _fleet_repo_maps()
+    public_keys = _public_repo_keys()
     age_buckets = ("<1d", "1-3d", "3-7d", "7-14d", "14-30d", ">=30d")
     by_kind: dict[str, int] = {"operator_order": 0, "decision": 0, "standing_order": 0}
     by_kind_and_age: dict[str, dict[str, int]] = {
@@ -2177,7 +2313,9 @@ def owner_orders_list(
             category = "decision" if kind == "decision" else "order"
             tier = 2 if (overdue_target or row["status"] == "blocked") else 3
 
-        summary, withheld = sanitize_public_order_summary(stmt, item_id=ident, alias=row.get("alias"))
+        summary, withheld = sanitize_public_order_summary(
+            stmt, item_id=ident, alias=row.get("alias"), public_keys=public_keys
+        )
         safe_alias = row.get("alias") if not withheld and row.get("alias") else None
         if safe_alias is not None:
             from lu_machinery.api.opsec_scan import scan_text
@@ -2361,12 +2499,23 @@ def format_owner_orders_digest(report: Mapping[str, Any], *, slot: str | None = 
         f"under_3d={disp.get('recent_under_3d', 0)}, "
         f"joined={disp.get('joined_duplicates_and_children', 0)}"
     )
+    public_keys = _public_repo_keys()
     item_lines: list[str] = []
     for idx, item in enumerate(items, start=1):
         joined = item.get("joined_ids") or []
         join_suffix = f" (+{len(joined)} joined)" if joined else ""
         issues = item.get("issues") or []
-        issue_tag = f" {issues[0]}" if issues else " no-issue"
+        public_issues = [
+            ref for ref in issues
+            if isinstance(ref, str) and "#" in ref and public_keys is not None and ref.split("#", 1)[0] in public_keys
+        ]
+        private_issues = len(issues) - len(public_issues)
+        if public_issues:
+            issue_tag = f" {public_issues[0]}" + (f" (+{private_issues} private)" if private_issues else "")
+        elif private_issues:
+            issue_tag = f" {private_issues} private"
+        else:
+            issue_tag = " no-issue"
         line = (
             f"{idx}. {item['id']} [{item['category']}, {item['age_days']}d, "
             f"{item['lane']}/{item['owner']}{issue_tag}{join_suffix}] "
@@ -2424,6 +2573,22 @@ def owner_orders_digest(
     if not publish:
         return result
 
+    # Write the idempotent journal entry FIRST so a Fleet Comms retry conflict never leaves the journal missing.
+    journal_args = argparse.Namespace(
+        occurred_at=None,
+        project="fleet",
+        type=digest["journal_type"],
+        headline=digest["headline"],
+        body=digest["journal_body"],
+        link=[],
+        author_seat=resolved_sender,
+        source_key=digest["source_key"],
+        source_item=None,
+        corrects=None,
+    )
+    with connect() as write_conn:
+        journal_id = add_journal(write_conn, journal_args)
+
     lead_lane, lead_recipient = _lead_lane_and_recipient()
     cmd = [
         sys.executable,
@@ -2450,23 +2615,15 @@ def owner_orders_digest(
         check=False,
     )
     if completed.returncode != 0:
-        raise ValueError(f"fleet_comms publish failed with exit code {completed.returncode}")
+        diag = (
+            (completed.stderr or b"").decode("utf-8", errors="ignore")
+            + (completed.stdout or b"").decode("utf-8", errors="ignore")
+        )
+        if completed.returncode == 3 and "idempotency_key_reused_with_different_payload" in diag:
+            result["already_published"] = True
+        else:
+            raise ValueError(f"fleet_comms publish failed with exit code {completed.returncode}")
 
-    # Write the journal entry in a writable connection (owner_orders_list set conn.read_only = True).
-    journal_args = argparse.Namespace(
-        occurred_at=None,
-        project="fleet",
-        type=digest["journal_type"],
-        headline=digest["headline"],
-        body=digest["journal_body"],
-        link=[],
-        author_seat=resolved_sender,
-        source_key=digest["source_key"],
-        source_item=None,
-        corrects=None,
-    )
-    with connect() as write_conn:
-        journal_id = add_journal(write_conn, journal_args)
     result["published"] = True
     result["journal_id"] = journal_id
     return result
