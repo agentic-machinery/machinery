@@ -1004,9 +1004,12 @@ def _run_claude_renewal(claude: str, home: Path, key: str, scopes: str, lock: in
     env = {name: os.environ[name] for name in _CLAUDE_RENEWAL_ENV_NAMES if os.environ.get(name)}
     env.update(dict.fromkeys(_CLAUDE_RENEWAL_HOME_ENV, str(home)))
     env.update(CLAUDE_CONFIG_DIR=str(home), CLAUDE_CODE_OAUTH_REFRESH_TOKEN=key, CLAUDE_CODE_OAUTH_SCOPES=scopes)
+    # Resolve before changing cwd. A relative PATH entry must never select a binary in the recovery folder.
+    if not os.path.isabs(claude):
+        return False
     try:
         proc = subprocess.Popen(
-            [claude, "--setting-sources", "project,local", "auth", "login"],
+            ["claude", "--setting-sources", "project,local", "auth", "login"], executable=claude,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env=env, cwd=home, pass_fds=(lock,), start_new_session=True,
         )
