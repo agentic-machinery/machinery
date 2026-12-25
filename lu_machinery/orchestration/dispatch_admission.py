@@ -619,6 +619,7 @@ class MeterDefer(StrEnum):
     CREDITS_UNREADABLE = "credits_unreadable"
     CTO_RESERVE = "cto_reserve"
     CONSERVE = "conserve"
+    AHEAD_OF_LINE = "ahead_of_line"
 
 
 @dataclass(frozen=True)
@@ -630,6 +631,7 @@ class MeterCheck:
     defer: MeterDefer | None
     retry_in_s: float = 0.0
     telemetry: str = "unavailable:no_budget"
+    line: Mapping[str, Any] | None = None  # the account beside its even line; None for a start the line does not hold
 
     def clause(self) -> str:
         clause = (
@@ -644,6 +646,11 @@ class MeterCheck:
             clause += (
                 f" (pool {meter_pool(self.meter)} is closed by its bound drain plan until its window resets; to reopen it,"
                 " remove conserve from its entry in the drain plan file)"
+            )
+        if self.defer == MeterDefer.AHEAD_OF_LINE and self.line is not None:
+            clause += (
+                f" ({self.line['used_pct']:g}% used, even line at {self.line['line_pct']:g}%; ordinary work starts again"
+                f" at {self.line['starts_at']} if nothing more is spent; --pace-override REASON starts now)"
             )
         return clause
 
@@ -1094,6 +1101,7 @@ class AdmissionDecision:
             "meter_unknown_cap": limits.max_live_write_workers_per_meter_unknown if limits else None,
             "meter_telemetry": self.meter_telemetry,
             "meter_defer": str(self.meter.defer) if self.meter and self.meter.defer is not None else None,
+            "meter_line": dict(self.meter.line) if self.meter is not None and self.meter.line is not None else None,
             "meter_refused": self.meter_refused,
             "swept_crashed": list(self.swept_task_ids),
             "memory_pressure_refused": self.memory_pressure_refused,
@@ -5287,6 +5295,7 @@ def evaluate(
     agent: str | None = None,
     model: str | None = None,
     placed: bool = False,
+    keeps_line: bool = False,
     update_write_limit: bool = False,
 ) -> AdmissionDecision:
     """Decide whether a ``mode`` dispatch may start a worker on this host now.
@@ -5308,7 +5317,8 @@ def evaluate(
     and meter budget, rate-limit and cadence check still does (DRIVERS-1122).
     A local non-write mode (read-only) also needs a measurable load within the CPU
     limit (#2771), shared pool headroom (#2107) and, on a ``READ_ONLY_CONSERVE_METERS``
-    meter, an open drain plan (#2439). Every mode is held by an
+    meter, an open drain plan (#2439). ``keeps_line=True`` marks ordinary new work: in any mode it waits while
+    its account is ahead of its even line (``pool_pace.line``). Every mode is held by an
     active release hold (:func:`release_hold_refusal`, #2132) unless its process names the
     hold's nonce in ``LU_RELEASE_HOLD_NONCE``.
     ``update_write_limit=True`` samples the configured scaler for local write workers.
@@ -5373,6 +5383,7 @@ def evaluate(
     if placed:
         meter_check = _worker_meter_check(
             meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent, model=model,
+            keeps_line=keeps_line,
         )
         if meter_check is not None and meter_check.defer is not None:
             failures.append(LimitFailure("subscription", meter_check.clause()))
@@ -5421,9 +5432,9 @@ def evaluate(
             failures.append(LimitFailure("host_reading" if memory_pressure_reason == MEMORY_PRESSURE_UNKNOWN else "memory_pressure",
                                          memory_pressure_failure))
         meter_check = _read_only_meter_check(
-            meter, meter_budget, meter_budget_error, clock, limits, scan, agent=agent,
+            meter, meter_budget, meter_budget_error, clock, limits, scan, agent=agent, keeps_line=keeps_line,
         )
-        if meter_check is not None:
+        if meter_check is not None and meter_check.defer is not None:
             failures.append(LimitFailure("subscription", meter_check.clause()))
         outcome = _pool_check(
             pool_limits,
@@ -5487,6 +5498,7 @@ def evaluate(
                                          memory_pressure_failure))
     meter_check = _worker_meter_check(
         meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent, model=model,
+        keeps_line=keeps_line,
     )
     if meter_check is not None and meter_check.defer is not None:
         failures.append(LimitFailure("subscription", meter_check.clause()))
@@ -5589,13 +5601,25 @@ def evaluate(
     )
 
 
+def _meter_line(meter: str, budget: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
+    """``pool_pace.line`` of the meter's pool. Without a current budget it names that and holds nothing."""
+    from lu_machinery.dispatcher import pool_pace
+
+    if not isinstance(budget, Mapping):
+        return {"unknown": "budget_unreadable", "starts_at": None}
+    if not pool_pace.is_current(budget, now):
+        return {"unknown": "budget_stale", "starts_at": None}
+    return pool_pace.line(_pool_verdict(meter, budget), now)
+
+
 def _worker_meter_check(
     meter: str | None, budget: Mapping[str, Any] | None, budget_error: str | None, clock: datetime,
     limits: Thresholds, scan: WorkerScan, orchestrator: bool,
-    *, agent: str | None = None, model: str | None = None,
+    *, agent: str | None = None, model: str | None = None, keeps_line: bool = False,
 ) -> MeterCheck | None:
     if meter is None:
         return None
+    line = _meter_line(meter, budget, clock) if keeps_line else None
     telemetry, monitor_defer = _meter_defer(
         meter, budget, clock, budget_error=budget_error, agent=agent, model=model,
     )
@@ -5609,31 +5633,39 @@ def _worker_meter_check(
         defer = MeterDefer.RATE_LIMITED if scan.meter_recently_rate_limited else monitor_defer
     interval = limits.min_meter_launch_interval_s
     retry_in = 0.0
+    # With a cap of zero no wait helps a writer: the cap refuses it, whatever the line says.
+    if defer is None and cap > 0 and line is not None and line["starts_at"] is not None:
+        defer = MeterDefer.AHEAD_OF_LINE
     if defer is None and not orchestrator and scan.live_on_meter >= cap:
         defer = MeterDefer.CAP
     if defer is None and scan.last_meter_launch_age_s is not None:
         defer = MeterDefer.CADENCE
         retry_in = interval - scan.last_meter_launch_age_s
-    return MeterCheck(meter, scan.live_on_meter, cap, interval, defer, retry_in, telemetry)
+    return MeterCheck(meter, scan.live_on_meter, cap, interval, defer, retry_in, telemetry, line)
 
 
 def _read_only_meter_check(
     meter: str | None, budget: Mapping[str, Any] | None, budget_error: str | None, clock: datetime,
-    limits: Thresholds, scan: WorkerScan, *, agent: str | None = None,
+    limits: Thresholds, scan: WorkerScan, *, agent: str | None = None, keeps_line: bool = False,
 ) -> MeterCheck | None:
-    """The meter hold of a read-only dispatch, or None.
+    """The meter check of a read-only dispatch, or None.
 
-    A read-only dispatch takes no write slot, so only a plan closure of a ``READ_ONLY_CONSERVE_METERS`` meter holds it.
+    A read-only dispatch takes no write slot, so only two things hold it: a plan closure of a
+    ``READ_ONLY_CONSERVE_METERS`` meter, and for ordinary work an account ahead of its even line.
     """
-    if meter not in READ_ONLY_CONSERVE_METERS:
+    if meter is None or not (keeps_line or meter in READ_ONLY_CONSERVE_METERS):
         return None
     telemetry, defer = _meter_defer(meter, budget, clock, budget_error=budget_error, agent=agent)
-    if defer is not MeterDefer.CONSERVE:
-        return None
+    line = _meter_line(meter, budget, clock) if keeps_line else None
+    if defer is not MeterDefer.CONSERVE or meter not in READ_ONLY_CONSERVE_METERS:
+        if line is None:
+            return None
+        defer = MeterDefer.AHEAD_OF_LINE if line["starts_at"] is not None else None
     cap = limits.max_live_write_workers_per_meter
     if telemetry != "fresh":
         cap = min(cap, limits.max_live_write_workers_per_meter_unknown)
-    return MeterCheck(meter, scan.live_on_meter, cap, limits.min_meter_launch_interval_s, defer, telemetry=telemetry)
+    return MeterCheck(meter, scan.live_on_meter, cap, limits.min_meter_launch_interval_s, defer,
+                      telemetry=telemetry, line=line)
 
 
 def read_only_routes_admission(

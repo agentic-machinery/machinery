@@ -3030,7 +3030,7 @@ def _age_codexbar_sources(
 
 # Why ``preferred_claude_account`` names an account or none (#2216): the unpinned dispatch pick's reason.
 PREFERRED_CLAUDE_REASONS = frozenset({
-    "largest_deficit", "none_behind_pace", "pace_unknown", "no_paced_route",
+    "largest_deficit", "default_ahead_of_line", "none_behind_pace", "pace_unknown", "no_paced_route",
     "budget_stale", "budget_malformed", "budget_unreadable", "default_account_refused",
 })
 
@@ -3393,7 +3393,7 @@ _ROUTING_NUMBERS = frozenset({
     "limit", "limit_remaining", "limit_usd", "usage_usd", "granted_balance", "topped_up_balance", "credit_balance", "reset_credits", "monthly_used_usd",
     "primary_used_pct", "primary_remaining_pct", "secondary_used_pct", "secondary_remaining_pct",
     "tertiary_used_pct", "tertiary_remaining_pct", "weekly_used_pct", "weekly_remaining_pct",
-    "weekly_pace_delta_pct", "weekly_expected_pct", "headroom_pct", "used_pct", "left_pct",
+    "weekly_pace_delta_pct", "weekly_expected_pct", "headroom_pct", "used_pct", "used_pct_exact", "left_pct",
     "remaining_usd", "window_minutes", "window_s", "ok", "error", "rate_limited", "timeout", "other", "total",
     "count", "cooldown_s", "leftover_pct", "pace_delta_pct", "available_count", "remaining_resets",
     "plan_remaining_pct", "near_cap_remaining_pct", "rate_limited_count", "rate_limit_window_s",
@@ -3416,7 +3416,7 @@ _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
-    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at", "valid_until", "meter_read_at",
+    "target_at", "drain_deadline_at", "price_table_date", "window_started_at", "plan_window_resets_at", "valid_until", "meter_read_at",
 })
 _ROUTING_CONTAINERS = frozenset({
     "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "gemini_api_credit", "in_flight",

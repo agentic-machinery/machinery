@@ -409,6 +409,7 @@ def test_starts_waiting_for_capacity_are_listed_for_local_reads_only(tmp_path, m
         "brief_sha256": "0" * 64,
         "queued_at": (datetime.now(UTC) - timedelta(seconds=300)).isoformat(), "tries": 2, "write": True, "cancelling": False,
         "review": False, "host_full": True, "limits": ["write_workers", "load", "/private/path"], "pid": 0, "process_start": None,
+        "line": {"meter": "codex:b", "used_pct": 40.0, "line_pct": 31.0, "starts_at": "2026-12-26T04:00:00Z", "unknown": "/private/x"},
     }
     (tasks / "admission-queue" / "a.json").write_text(json.dumps(ticket), encoding="utf-8")
     (elsewhere / "admission-queue").mkdir(parents=True)
@@ -430,6 +431,7 @@ def test_starts_waiting_for_capacity_are_listed_for_local_reads_only(tmp_path, m
     assert row == {
         "task_id": "private-waiting", "agent": "codex", "model": "gpt-6.2-sol", "priority": "ordinary", "position": 1,
         "tries": 2, "waiter_alive": False, "cancelling": False, "limits": ["write_workers", "load"],
+        "line": {"meter": "codex:b", "used_pct": 40.0, "line_pct": 31.0, "starts_at": "2026-12-26T04:00:00Z"},
     }
     assert "queued" not in local.get("/api/delegate/active?view=monitor").json()
     public = TestClient(target, base_url=_LISTENER_ORIGIN, client=("203.0.113.7", 50000)).get("/api/delegate/active")

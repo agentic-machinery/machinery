@@ -1559,6 +1559,15 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
     return result
 
 
+def _panel_line(line: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The account beside its even line at the start's last full check, or why that line is unknown."""
+    if not isinstance(line, dict):
+        return None
+    codes = {key: line[key] for key in ("meter", "unknown")
+             if isinstance(line.get(key), str) and re.fullmatch(r"[a-z0-9_:+]{1,64}", line[key])}  # never free text
+    return {**codes, **panel_values.scalars(line, numbers=("used_pct", "line_pct"), times=("starts_at",))}
+
+
 def _panel_queue(ctx: MonitorContext) -> list[dict[str, Any]]:
     """The starts that wait for host capacity, first in line first."""
     return [{
@@ -1569,6 +1578,7 @@ def _panel_queue(ctx: MonitorContext) -> list[dict[str, Any]]:
         **panel_values.scalars(row, numbers=("position", "tries"), flags=("waiter_alive", "cancelling"), times=("queued_at",)),
         "age_s": panel_values.observation_age_s(row["queued_at"]),
         "limits": [limit for limit in row["limits"] if re.fullmatch(r"[a-z_]{1,64}", limit)],  # codes, never free text
+        "line": _panel_line(row["line"]),
     } for row in queue.rows(_tasks_dir(ctx))]
 
 
