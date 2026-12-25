@@ -433,7 +433,10 @@ def _last_used_agent_models(
                     if unreadable is not None:
                         for k, v in cached[2].items():
                             unreadable[k] = unreadable.get(k, 0) + v
-                    return _newest_models(cached[1], _dispatched_models(days, ctx))
+                else:
+                    cached = None
+            if cached is not None:  # the task records are read outside the lock
+                return _newest_models(cached[1], _dispatched_models(days, ctx))
 
     local_unreadable = {"files": 0, "lines": 0, "records": 0}
     latest_by_agent: dict[str, tuple[datetime, str]] = {}
@@ -461,27 +464,29 @@ def _last_used_agent_models(
     return _newest_models(latest_by_agent, _dispatched_models(days, ctx))
 
 
-def _dispatched_models(days: int, ctx: MonitorContext | None) -> dict[str, tuple[datetime, str]]:
-    """When and with which model each agent's newest dispatched task started."""
-    latest: dict[str, tuple[datetime, str]] = {}
-    since = (datetime.now(UTC) - timedelta(days=days)).timestamp()
-    records, _complete = delegate_api.records_since(delegate_api._tasks_dir(ctx), since)
+def _dispatched_models(days: int, ctx: MonitorContext | None) -> dict[str, tuple[datetime, str | None]]:
+    """When and with which model each agent's newest dispatched task started; a model that nobody knows is None."""
+    latest: dict[str, tuple[datetime, str | None]] = {}
+    since = datetime.now(UTC) - timedelta(days=days)
+    records, _complete = delegate_api.records_since(delegate_api._tasks_dir(ctx), since.timestamp())
     for _path, record, _changed in records or ():
         agent, started = record.get("agent"), _parse_iso_datetime(record.get("started_at"))
-        model = panel_values.model(record.get("observed_model") or record.get("resolved_model") or record.get("model"))
-        if not isinstance(agent, str) or started is None or model is None or record.get("never_started_reason") is not None:
+        # An old record changes again when it is settled or archived, so its own start counts.
+        if not isinstance(agent, str) or started is None or started < since or record.get("never_started_reason") is not None:
             continue
         if agent not in latest or started > latest[agent][0]:
-            latest[agent] = (started, model)
+            names = (record.get(name) for name in ("observed_model", "resolved_model", "model"))
+            # The dispatcher writes "unknown" where the provider named no model; the one asked for is then the best answer.
+            latest[agent] = (started, panel_values.model(next((name for name in names if name and name != "unknown"), None)))
     return latest
 
 
-def _newest_models(*readings: Mapping[str, tuple[datetime, str]]) -> dict[str, str]:
-    newest: dict[str, tuple[datetime, str]] = {}
+def _newest_models(*readings: Mapping[str, tuple[datetime, str | None]]) -> dict[str, str]:
+    newest: dict[str, tuple[datetime, str | None]] = {}
     for reading in readings:
         for agent, used in reading.items():
-            newest[agent] = max(newest.get(agent, used), used)
-    return {agent: model for agent, (_, model) in newest.items()}
+            newest[agent] = max(newest.get(agent, used), used, key=lambda reading: reading[0])
+    return {agent: model for agent, (_, model) in newest.items() if model is not None}
 
 
 def _closed_agent(defaults: object) -> bool:
