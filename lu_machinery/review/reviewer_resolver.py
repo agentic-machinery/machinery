@@ -2259,9 +2259,9 @@ def _preferred_note(seats: Iterable[CandidateResult], preferred: frozenset[str])
 
 def _billing_note(seats: Iterable[CandidateResult]) -> str | None:
     """Name the account that pays for each chosen seat on the Gemini API credit (#3162)."""
+    why = "every AGY pool this review could draw is at its limit or ahead of its pace"
     notes = [
-        f"selected {seat.name}: every AGY pool this review could draw is at its limit or ahead of its "
-        f"pace, so it bills the Gemini API credit of {provider} (#3162)"
+        f"selected {seat.name}: {why}, so it bills the Gemini API credit of {provider} (#3162)"
         for seat in seats if (provider := gemini_api_provider(seat)) is not None
     ]
     return "; ".join(notes) or None
