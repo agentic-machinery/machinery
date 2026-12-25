@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,22 +63,28 @@ def test_messages_are_sent_and_read_while_the_cleaning_runs(tmp_path: Path, monk
         assert store.expire_message_blobs(apply=True).removed == 1
         for index in range(120):
             _old_body(store, f"old-{index}")
-        locked, finished, work = threading.Event(), threading.Event(), threading.Event()
+        ready, locked, work = threading.Event(), threading.Event(), threading.Event()
+        exchanged = threading.Semaphore(0)
+        pauses: list[float] = []
 
         def hold(_count: int) -> None:
             locked.set()
             # One check of a store of the real size takes this long under the lock.
             work.wait(0.05)
 
-        monkeypatch.setattr(store, "_conn", _Locks(store._conn, after=hold))
+        def pause(seconds: float) -> None:
+            """The first two pauses last until the seat had its turn."""
+            pauses.append(seconds)
+            if len(pauses) <= 2:
+                assert exchanged.acquire(timeout=30)
 
-        def seat() -> list[bool]:
-            """Exchange two messages, each begun while the cleaning holds the lock."""
-            in_time = []
+        def seat() -> None:
+            """Exchange two messages, each begun when the cleaning takes the lock."""
             with AuthorityService(root=root) as service:
+                ready.set()
                 for text in ("one", "two"):
-                    locked.clear()
                     assert locked.wait(30)
+                    locked.clear()
                     sent = service.publish_message(sender="codex", body=text, recipients=("claude-cto",))
                     lease = service.claim_next_delivery("claude-cto", "worker")
                     assert lease is not None and lease.delivery.message_id == sent.message_id
@@ -84,17 +92,22 @@ def test_messages_are_sent_and_read_while_the_cleaning_runs(tmp_path: Path, monk
                     service.acknowledge_delivery(
                         lease.delivery.delivery_id, worker_id="worker", fence_token=lease.fence_token
                     )
-                    in_time.append(not finished.is_set())
-            return in_time
+                    exchanged.release()
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             other_seat = pool.submit(seat)
+            assert ready.wait(30)
+            monkeypatch.setattr(store, "_conn", _Locks(store._conn, after=hold))
+            monkeypatch.setattr(artifacts_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=pause))
             report = store.expire_message_blobs(apply=True)
-            finished.set()
             # Raises what the seat met, for example "database is locked".
-            assert other_seat.result(timeout=60) == [True, True]
+            other_seat.result(timeout=60)
 
     assert report.removed == 120
+    # A waiting SQLite writer looks for the lock every 0.1 seconds, so only a
+    # longer pause after each of the 12 locks is sure to give it a turn.
+    assert len(pauses) >= 11
+    assert min(pauses) > 0.1
 
 
 # What must keep a body, and how it comes about: ``:m`` is the body's message, ``:a`` its artifact.
