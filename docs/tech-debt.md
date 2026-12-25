@@ -5,7 +5,7 @@
 | Day, 20:00 UTC | Tickets | Findings | Number | Finished with proof | Moved into another ticket | New since the start |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Start | 229 | 187 | **416** | 0 | 0 | 0 |
-| 25 December, so far | 207 | 116 | **323** | 13 | 9 | 0 |
+| 25 December, so far | 206 | 111 | **317** | 13 | 10 | 0 |
 
 - **What counts:** something we have that is wrong, half finished, doubled or unused. New lessons, pages and functions are planned work and do not count. On the start day 379 tickets were open in four repositories; 150 of them are planned work, stream roots or this card.
 - **The number can only go down.** The tickets and findings of the start day are fixed. Debt found later gets a line and is counted under "New since the start".
@@ -22,8 +22,8 @@
 | ---: | --- | --- | --- | --- | --- | --- |
 | 1 | Finished work is recorded as failed, or its result is not taken over | [M3494](https://github.com/agentic-machinery/machinery/issues/3494) [M3325](https://github.com/agentic-machinery/machinery/issues/3325) [M3167](https://github.com/agentic-machinery/machinery/issues/3167) [M3362](https://github.com/agentic-machinery/machinery/issues/3362) [M2936](https://github.com/agentic-machinery/machinery/issues/2936) [M2948](https://github.com/agentic-machinery/machinery/issues/2948) | 122 results in 4 days, 11 on 25 Dec; 46 of 263 coordinator turns in 7 days recorded without a result; files of 9 of 91 placed runs not copied in 3 days | M, high | `lu_machinery/dispatcher/placement.py`, `lu_machinery/orchestration/orchestrator_control.py` | cto-debtfiles ([M3362](https://github.com/agentic-machinery/machinery/issues/3362)); rest free |
 | 2 | A finished review or pull request cannot be taken over by the next worker | [M3414](https://github.com/agentic-machinery/machinery/issues/3414) [M2465](https://github.com/agentic-machinery/machinery/issues/2465) | one lost evening for four workers on 23 Dec | M, high | `lu_machinery/orchestration/pr_ownership.py`, `lu_machinery/fleet_comms/peer_relay.py` | free |
-| 3 | A release that is installed stops the pushes of running workers | [M3370](https://github.com/agentic-machinery/machinery/issues/3370) [M3481](https://github.com/agentic-machinery/machinery/issues/3481) | 5 of 14 running workers on 24 Dec; 8 releases in 4 days | S, high | `.githooks/pre_push_gate.py` | free |
-| 4 | Owner orders: two findings open before the next release | [M3024](https://github.com/agentic-machinery/machinery/issues/3024) | 599 of 790 open orders name no ticket | S, high | `lu_machinery/fleet_comms` | cto-debtorders |
+| 3 | A release that is installed stops the pushes of running workers | [M3370](https://github.com/agentic-machinery/machinery/issues/3370) [M3481](https://github.com/agentic-machinery/machinery/issues/3481) | 5 of 14 running workers on 24 Dec; 8 releases in 4 days | S, high | `.githooks/pre_push_gate.py` of Learn Ukrainian | cto-debtpush2 |
+| 4 | Owner orders: the report twice a day has no timer yet, old orders name no ticket | [M3024](https://github.com/agentic-machinery/machinery/issues/3024) | 599 of 790 open orders name no ticket | S, high | private repository | `cto-debtdigest` |
 | 6 | The public dictionary and the practice deck are older than `main` | [L11361](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/11361) | 340 articles missing; deck from 28 Oct | M, mid | Atlas release | the new dictionary, [L14568](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14568) |
 | 7 | History of AI, chapters 50 to 52 and 73: claims without support | [K4101](https://github.com/kube-dojo/kube-dojo.github.io/issues/4101) [K4102](https://github.com/kube-dojo/kube-dojo.github.io/issues/4102) | 3 confirmed errors, 15 unsettled claims public | M, low | chapter pages | free |
 | 8 | Accepted pages are still changed by review rounds | [L14216](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14216) [L14150](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/14150) | five rework requests in one week before the rule | S, low | biography procedure | the page workflow ([M2805](https://github.com/agentic-machinery/machinery/issues/2805)) |
@@ -35,7 +35,7 @@
 | No. | Debt | Tickets | Cost today | Size, risk | Place | Who |
 | ---: | --- | --- | --- | --- | --- | --- |
 | 11 | Reviews are ordered too early or with a missing answer | [M1966](https://github.com/agentic-machinery/machinery/issues/1966) [M1667](https://github.com/agentic-machinery/machinery/issues/1667) [M2772](https://github.com/agentic-machinery/machinery/issues/2772) | 247 refused in 4 days, 18 on 25 Dec; causes: an answer to the last findings is missing, or a check is red that also runs locally; 2.06 rounds per pull request, 49.6% pass the first | M, mid | `lu_machinery/dispatcher/checks.py`, `lu_machinery/dispatcher/review_attempt.py`, worker brief | free |
-| 12 | A browser test throws approved pull requests out of the queue | [M2044](https://github.com/agentic-machinery/machinery/issues/2044) [M3485](https://github.com/agentic-machinery/machinery/issues/3485) | 4 of the last 60 queue runs failed; 7.8% enter the queue twice | S, mid | `tests/ops/test_page_browser.py` | cto-debtbrowser |
+| 12 | A browser test throws approved pull requests out of the queue | [M2044](https://github.com/agentic-machinery/machinery/issues/2044) [M3485](https://github.com/agentic-machinery/machinery/issues/3485) | 4 of the last 60 queue runs failed; 7.8% enter the queue twice | S, mid | `tests/ops/test_page_browser.py` | repaired 25 Dec, watched until 28 Dec |
 | 13 | Workers wait for paths that their order should have named | [M3322](https://github.com/agentic-machinery/machinery/issues/3322) | 391 grants by hand in 4 days, 0 by the rule; only 9 would fit it, so the orders name too few paths | S, mid | start of an order, `lu_machinery/config/path_grants.yaml` | claude-cto |
 | 14 | Alerts and incidents stay open without an owner | [M3424](https://github.com/agentic-machinery/machinery/issues/3424) [M2897](https://github.com/agentic-machinery/machinery/issues/2897) [M3229](https://github.com/agentic-machinery/machinery/issues/3229) | open rows whose cause is over; incidents without an owner | M, mid | `lu_machinery/ops`, alert rules | free |
 | 15 | The watch for new tool versions stores nothing | [M3019](https://github.com/agentic-machinery/machinery/issues/3019) | 0 entries in 7 days | S, low | `lu_machinery/intake` | free |
@@ -50,7 +50,7 @@
 | 19 | Second server: parts still run only on the first | [M3193](https://github.com/agentic-machinery/machinery/issues/3193) [M3162](https://github.com/agentic-machinery/machinery/issues/3162) [M2950](https://github.com/agentic-machinery/machinery/issues/2950) | 17 runs lost the second server on 24 Dec | M, high | placement, account routes | free |
 | 20 | Settings are written into the code; a change needs a release | [M3196](https://github.com/agentic-machinery/machinery/issues/3196) [M2798](https://github.com/agentic-machinery/machinery/issues/2798) | 5,294 fixed values in the baseline, 19 of 22 slices open | L, mid | `docs/refactor/slices.md` | free, one slice each |
 | 21 | Progress of all projects on one simple page | [M3197](https://github.com/agentic-machinery/machinery/issues/3197) [M2949](https://github.com/agentic-machinery/machinery/issues/2949) [K4958](https://github.com/kube-dojo/kube-dojo.github.io/issues/4958) [M3388](https://github.com/agentic-machinery/machinery/issues/3388) | two KubeDojo pages with different numbers | M, low | Monitor pages | free, after the page workflow ([M2805](https://github.com/agentic-machinery/machinery/issues/2805)) |
-| 22 | Coordinator idles, reads its mail late or hands over late | [M3195](https://github.com/agentic-machinery/machinery/issues/3195) [M3179](https://github.com/agentic-machinery/machinery/issues/3179) [M3194](https://github.com/agentic-machinery/machinery/issues/3194) [M3166](https://github.com/agentic-machinery/machinery/issues/3166) [M2952](https://github.com/agentic-machinery/machinery/issues/2952) | wake-up and hand-off drills not recorded | M, mid | CTO keeper, inbox | cto-debtstop ([M3166](https://github.com/agentic-machinery/machinery/issues/3166)); rest free |
+| 22 | Coordinator idles, reads its mail late or hands over late | [M3195](https://github.com/agentic-machinery/machinery/issues/3195) [M3179](https://github.com/agentic-machinery/machinery/issues/3179) [M3194](https://github.com/agentic-machinery/machinery/issues/3194) [M3166](https://github.com/agentic-machinery/machinery/issues/3166) [M2952](https://github.com/agentic-machinery/machinery/issues/2952) | wake-up and hand-off drills not recorded | M, mid | CTO keeper, inbox | [M3166](https://github.com/agentic-machinery/machinery/issues/3166) waits in pull request 3543; rest free |
 | 23 | Retired models still stand in the catalog | [M2888](https://github.com/agentic-machinery/machinery/issues/2888) [M3082](https://github.com/agentic-machinery/machinery/issues/3082) | one retired route is still offered | S, mid | model catalog | Grok: pull request [M3534](https://github.com/agentic-machinery/machinery/issues/3534); Fable: owner |
 | 24 | Helper programs, recipes and old orders only in private notes | [M3539](https://github.com/agentic-machinery/machinery/issues/3539) | 14 programs, 599 orders | M, low | private repository | claude-cto |
 | 25 | Open pull requests and old branches without an owner | [M3409](https://github.com/agentic-machinery/machinery/issues/3409) [M3164](https://github.com/agentic-machinery/machinery/issues/3164) | 28 open pull requests, 25 in Learn Ukrainian; 424 branches in the three public repositories | S, mid | branch sweep | free |
@@ -87,8 +87,8 @@ Reviews of 11 to 25 December marked these "carried, ticket pending", and no tick
 
 | Repository | Findings | Where most of them are |
 | --- | ---: | --- |
-| M | 44 | Monitor pages, failure counts, review and release tools, runbooks |
-| I | 36 | described there |
+| M | 42 | Monitor pages, failure counts, review and release tools, runbooks |
+| I | 33 | described there |
 | L | 24 | page checks, source filters, reading state |
 | K | 12 | lab texts, page checks |
 
@@ -105,6 +105,6 @@ Reviews of 11 to 25 December marked these "carried, ticket pending", and no tick
 | Part | Tickets |
 | --- | --- |
 | A | I971 I973 I974 I975 I951 I1182 I695 I1649 I1650 I1660 I2141 I2189 I2278 I1637 I2217 I1790 I1800 I1937 I1725 I1558 I1559 I416 I778 |
-| B | I2344 I2275 I1763 I1960 I2069 I2148 I2149 I1562 I1563 I1564 I2138 I2139 I2046 I1866 |
+| B | I2344 I2275 I1763 I1960 I2069 I2148 I2149 I1562 I1563 I1564 I2138 I2139 I2046 I1866 I2035 |
 | C | I2306 I2357 I2157 I1652 I2292 I2354 I2293 I2194 I1930 I1858 I720 I2143 I2364 |
-| finished | I2392 I2386 I2313 I2277 I2266 I2060 I2035 I1639 |
+| finished | I2392 I2386 I2313 I2277 I2266 I1639 |
