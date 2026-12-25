@@ -80,6 +80,7 @@ from lu_machinery.agent_runtime.codex_accounts import (
     NOT_HERE_CODES,
     SIGN_IN_CODES,
     SIGNED_OUT_CODES,
+    claude_login_report,
     login_report,
 )
 from lu_machinery.common import json_depth, user_config
@@ -367,7 +368,14 @@ def _native_row(
 def _probe_all(logins: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """A row per account; ``logins`` gets what each ``login_report`` said, so that nobody asks the provider again."""
     def claude(label: str) -> dict[str, Any]:
+        # A working CLI can mask a lost exchange until expiry. Inspect the same evidence as a peer first.
+        report = claude_login_report(label)[0]
+        if report["code"]:
+            logins[label] = [report]
+            return _login_row(report)
         row = _claude_row(label)
+        if not row.get("expires_at"):
+            row["expires_at"] = report["ends_at"]
         code = row.get("error")
         if row.get("logged_in") is False and not code:
             code = "claude_account_credentials_missing"
@@ -460,6 +468,9 @@ def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
                 del _problems[over]
         for key, row in named.items():
             problem, since = _problems.get(key), row["since"]
+            # Older peers date a failed check by the login file, not by the first missed response.
+            if row["code"] == "claude_account_identity_unavailable":
+                since = None
             if problem is None or (None not in (since, problem.since) and since != problem.since):
                 problem = _problems[key] = _Problem(since, since or now)  # another time is another incident
             problem.since = since or problem.since

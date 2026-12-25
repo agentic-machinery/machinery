@@ -841,8 +841,6 @@ def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, cur
     last = _last_attempt(home)
     if last and last["key"] == digest:
         own = home / last["directory"]
-        if not renew:
-            raise ClaudeAccountRefused("claude_account_renewal_unknown")
     else:
         if not renew:
             if current["expiresAt"] / 1000 - time.time() < _CLAUDE_RENEW_BEFORE_S - 1800:
@@ -873,7 +871,15 @@ def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, cur
             or not isinstance(replacement.get("scopes"), list) or not all(isinstance(s, str) for s in replacement["scopes"])
             or set(replacement["scopes"]) != set(scopes)):
         raise ClaudeAccountRefused("claude_account_renewal_refused")
-    _prove_claude_login(replacement, account)
+    try:
+        _prove_claude_login(replacement, account)
+    except ClaudeAccountRefused as exc:
+        if exc.code == "claude_account_identity_unavailable":
+            raise
+        raise ClaudeAccountRefused("claude_account_renewal_refused") from None
+    if not renew:
+        # A valid pending result can be recovered only by the next timer tick.
+        raise ClaudeAccountRefused("claude_account_renewal_unknown")
     if _claude_owner(label, lock) != account:
         raise ClaudeAccountRefused("claude_account_renewal_refused")
     data = _read_private_json(Path(_CLAUDE_FILE), dir_fd=lock, limit=claude._CLAUDE_PRIVATE_RECORD_MAX_BYTES,
@@ -926,7 +932,7 @@ def _claude_round(label: str, *, renew: bool) -> tuple[dict[str, Any], bool]:
         except (ValueError, OSError, OverflowError):
             code = "claude_account_credentials_invalid"
     return {"account": label, "ends_at": ends_at, "code": code,
-            "since": int(since) if since and code else None}, renewed
+            "since": int(since) if since and code and code != "claude_account_identity_unavailable" else None}, renewed
 
 
 def claude_login_report(label: str) -> list[dict[str, Any]]:

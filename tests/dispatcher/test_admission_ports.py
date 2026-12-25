@@ -1119,3 +1119,24 @@ def test_worker_login_cannot_override_a_child_account_or_refuse_a_label(accounts
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-override")
     with pytest.raises(ValueError, match="claude_account_ambient_conflict"):
         admission.claude_account("claude", "b")
+
+
+def test_expired_login_deadline_during_fresh_admission_never_crashes_a_writer(headroom_box, monkeypatch):
+    """Defect class: the retry spends the deadline before settlement locals have been assigned."""
+    import time
+
+    admissions = []
+    clock = SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=time.sleep)
+    monkeypatch.setattr(worker, "time", clock)
+
+    def admit(spec, invocation, **kwargs):
+        admissions.append(spec.claude_account)
+        if len(admissions) == 2:
+            clock.monotonic = lambda: time.monotonic() + 60
+        script = f"import sys; print({_failed_stream()!r}); sys.exit(1)"
+        return Invocation([sys.executable, "-c", script], None, invocation.env, None)
+
+    monkeypatch.setattr(admission, "claude_launch", admit)
+    record = headroom_box.supervise("b", mode="workspace-write")
+    assert admissions == ["b", "b"]
+    assert record["status"] == "timeout" and _EXPIRED in record["error"]

@@ -141,6 +141,8 @@ def fleet(monkeypatch):
         return len(state.sent)
 
     monkeypatch.setattr(account_logins, "login_report", lambda label: state.logins[label])
+    state.logins.update({label: [_login(account=label)] for label in ("a", "b")})
+    monkeypatch.setattr(account_logins, "claude_login_report", lambda label: state.logins[label])
     monkeypatch.setattr(account_logins, "_claude_row", lambda label: {"account": f"Claude {label}"})
     monkeypatch.setattr(account_logins, "_native_row", lambda name, *_: {"account": name})
     monkeypatch.setattr(placement.PlacementConfiguration, "load", lambda: SimpleNamespace(
@@ -1025,3 +1027,26 @@ def test_dead_claude_logins_on_either_server_alarm_once_and_clear(fleet, monkeyp
     fleet.servers["peer-x"] = [_login(account="a"), _login(account="b")]
     assert fleet.run() == 2
     assert [row["account"] for row in account_logins.needed_sign_ins()[1]] == ["Claude b"]
+
+
+@pytest.mark.parametrize("reason", ["renewal_unknown", "renewal_refused", "renewal_late", "login_rejected"])
+def test_main_checks_the_same_renewal_evidence_as_the_peer_before_expiry(fleet, monkeypatch, reason):
+    """Defect class: the main server's still-valid status hides an already failed renewal or a rejection."""
+    code = f"claude_account_{reason}"
+    fleet.logins["b"] = [_login(code, 8, "b")]
+    monkeypatch.setattr(account_logins, "_claude_row", lambda label: {
+        "account": f"Claude {label}", "provider": "claude", "logged_in": True, "expires_at": END})
+    fleet.servers["peer-x"] = fleet.logins["b"]
+    assert [fleet.run(), fleet.run()] == [2, 2]
+    assert all(any(f"Claude b on server {name}" in message and code in message for _, message in fleet.sent)
+               for name in ("main", "peer-x"))
+    if reason != "renewal_late":
+        assert {row["server"] for row in account_logins.needed_sign_ins()[1]} == {"main", "peer-x"}
+
+
+def test_provider_silence_starts_with_the_first_observation_not_the_age_of_the_login(fleet):
+    """Defect class: an old credential timestamp turns a momentary outage into an immediate alarm."""
+    fleet.servers["peer-x"] = [_login("claude_account_identity_unavailable", 8, "b")]
+    assert fleet.run() == 0
+    assert fleet.run(29) == 0
+    assert fleet.run(1) == 1

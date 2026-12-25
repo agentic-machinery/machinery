@@ -1900,3 +1900,13 @@ def test_rejected_claude_login_cannot_look_signed_in(timed_logins, monkeypatch):
     Provider.status = 503
     assert timed_logins.timer.claude_login_report("b")[0]["code"] == "claude_account_identity_unavailable"
     assert not timed_logins.calls.exists()
+
+
+def test_rejected_replacement_stays_refused_on_the_read_only_probe(timed_logins, accounts):
+    """Defect class: the observer reports a rejected replacement as merely lost or installs it itself."""
+    accounts.binary.write_text(accounts.binary.read_text().replace('subscriptionType="max"', 'subscriptionType="pro"'))
+    login = timed_logins.homes["b"] / ".credentials.json"
+    before = login.read_bytes()
+    assert timed_logins.timer._claude_round("b", renew=True)[0]["code"] == "claude_account_renewal_refused"
+    assert timed_logins.timer.claude_login_report("b")[0]["code"] == "claude_account_renewal_refused"
+    assert login.read_bytes() == before and timed_logins.calls.read_text().split() == ["b"]

@@ -4594,6 +4594,9 @@ def _supervise(path: Path, record: dict, options: dict | None, hard_timeout: flo
             if (pending_conversation or correcting or login_retry) and hard_timeout > 0:
                 launch_hard = max(0.0, hard_timeout - (time.monotonic() - started))
                 if launch_hard <= 0 and parsed is not None:
+                    if login_retry:
+                        status, error = "timeout", parsed.error or "Claude login retry deadline exceeded"
+                        return
                     if pending_conversation:
                         parsed = _agy_unfinished(parsed)
                     text = parsed.text
