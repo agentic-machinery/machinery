@@ -330,7 +330,7 @@ def crash_budget(monkeypatch, tmp_path):
     comments = [recorded_verdict(H1, "CHANGES_REQUESTED", task_id="round-1"),
                 recorded_verdict(H2, "CHANGES_REQUESTED", task_id="round-2")]
     pr = {"number": 42, "headRefOid": NEXT, "headRefName": BRANCH, "state": "OPEN",
-          "createdAt": "2026-09-23T09:00:00Z"}
+          "createdAt": "2026-09-23T09:00:00Z", "statusCheckRollup": []}
     monkeypatch.setattr(recorder, "GitHubAdapter", lambda _: SimpleNamespace(
         identity=lambda: "fleet", comments=lambda *_: comments,
     ))
