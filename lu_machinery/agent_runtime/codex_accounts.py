@@ -787,10 +787,12 @@ _CLAUDE_FILE = ".credentials.json"
 
 
 def _access_name(owner: str) -> str:
+    from lu_machinery.agent_runtime.env_sanitize import claude_credential_fingerprint
+
     if not isinstance(owner, str) or not claude._CLAUDE_ACCOUNT_UUID_RE.fullmatch(owner):
         raise ClaudeAccountRefused("claude_account_unverified")
     # A new owner of the same label must never update a previous owner's running tasks.
-    return ".worker-access-" + hashlib.sha256(owner.encode()).hexdigest()
+    return ".worker-access-" + claude_credential_fingerprint(owner)
 
 
 @contextlib.contextmanager
@@ -799,11 +801,11 @@ def _access_directory(lock: int, owner: str, *, create: bool = True) -> Iterator
     name = _access_name(owner)
     if create:
         with contextlib.suppress(FileExistsError):
-            os.mkdir(name, 0o700, dir_fd=lock)
+            os.mkdir(name, stat.S_IRWXU, dir_fd=lock)
     directory = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=lock)
     try:
         info = os.fstat(directory)
-        if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
+        if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != stat.S_IRWXU
                 or set(os.listdir(directory)) - {_CLAUDE_FILE}):
             raise ClaudeAccountRefused("claude_account_config_dir_not_private")
         yield directory
@@ -934,7 +936,9 @@ def _prove_claude_login(record: dict, account: dict) -> None:
     claude._refuse_non_consumer_plan(organization, record, account)
 
 
-def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, current: dict, *, renew: bool) -> dict:
+def _exchange_claude_login(
+    home: Path, lock: int, label: str, account: dict, current: dict, *, renewal: contextlib.ExitStack | None,
+) -> dict:
     """Use the same lock, journal and private recovery folder as Codex. Never send an uncertain key again."""
     from lu_machinery.agent_runtime.adapters.claude import _default_claude_bin
     from lu_machinery.dispatcher.write_boundary import _replace_below
@@ -948,11 +952,12 @@ def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, cur
 
     # Only the single-use key identifies a spent exchange, even when other fields change.
     digest = claude_credential_fingerprint(key)
+    publish = None
     last = _last_attempt(home)
     if last and last["key"] == digest:
         own = home / last["directory"]
     else:
-        if not renew:
+        if renewal is None:
             if current["expiresAt"] / 1000 - time.time() < _CLAUDE_RENEW_BEFORE_S - 1800:
                 raise ClaudeAccountRefused("claude_account_renewal_late")
             return current
@@ -962,9 +967,19 @@ def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, cur
         if not program:
             raise ClaudeAccountRefused("claude_account_renewal_failed")
         own = Path(tempfile.mkdtemp(prefix=_RENEWAL_DIR, dir=home))
-        _record_attempt(lock, _attempt(digest, os.getpid(), own.name))
+        # No reader should lose access on a failed preflight or a recovery-only tick.
+        # Hold reads only when this tick can actually revoke the current login.
+        publish = renewal.enter_context(_renewing_access(lock, account["accountUuid"]))
+        try:
+            _record_attempt(lock, _attempt(digest, os.getpid(), own.name))
+        except OSError:
+            if current["expiresAt"] > time.time() * 1000:
+                publish(current)
+            raise
         if not claude._run_claude_renewal(program, own, key, " ".join(scopes), lock):
             # Popen could not start the program. There is no exchange to recover.
+            if current["expiresAt"] > time.time() * 1000:
+                publish(current)
             os.unlink(_ATTEMPT_FILE, dir_fd=lock)
             shutil.rmtree(own, ignore_errors=True)
             raise ClaudeAccountRefused("claude_account_renewal_failed")
@@ -987,7 +1002,7 @@ def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, cur
         if exc.code == "claude_account_identity_unavailable":
             raise
         raise ClaudeAccountRefused("claude_account_renewal_refused") from None
-    if not renew:
+    if renewal is None:
         # A valid pending result can be recovered only by the next timer tick.
         raise ClaudeAccountRefused("claude_account_renewal_unknown")
     if _claude_owner(label, lock) != account:
@@ -1002,6 +1017,10 @@ def _exchange_claude_login(home: Path, lock: int, label: str, account: dict, cur
         raise ClaudeAccountRefused("claude_account_renewal_refused")
     _replace_below(lock, _CLAUDE_FILE, encoded)
     os.fsync(lock)
+    if publish is None:
+        claude_worker_access(home, lock, account["accountUuid"], replacement)
+    else:
+        publish(replacement)
     shutil.rmtree(own, ignore_errors=True)
     return replacement
 
@@ -1026,14 +1045,10 @@ def _claude_round(label: str, *, renew: bool) -> tuple[dict[str, Any], bool]:
             if not renew or end - time.time() > _CLAUDE_RENEW_BEFORE_S:
                 _prove_claude_login(current, account)
             if end - time.time() <= _CLAUDE_RENEW_BEFORE_S:
-                if renew:
-                    with _renewing_access(lock, account["accountUuid"]) as publish:
-                        new = _exchange_claude_login(home, lock, label, account, current, renew=True)
-                        publish(new)
-                    renewed = True
-                    end = new["expiresAt"] / 1000
-                else:
-                    _exchange_claude_login(home, lock, label, account, current, renew=False)
+                with contextlib.ExitStack() as stack:
+                    new = _exchange_claude_login(home, lock, label, account, current, renewal=stack if renew else None)
+                renewed = new is not current
+                end = new["expiresAt"] / 1000
             elif renew:
                 # Repair an interruption between durable login and access publication.
                 claude_worker_access(home, lock, account["accountUuid"], current)

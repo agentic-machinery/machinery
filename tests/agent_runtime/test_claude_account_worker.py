@@ -188,8 +188,14 @@ _FAKE_CLAUDE = textwrap.dedent(
     if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") and not os.environ.get("CLAUDE_CODE_SUBSCRIPTION_TYPE"):
         with open(os.path.join(config_dir, "remote-settings.json"), "w") as cache:
             cache.write("{}")
+    account = load(os.path.join(config_dir, ".claude.json")).get("oauthAccount") or {}
+    access = os.path.join(config_dir, ".credentials.json")
+    record = load(access).get("claudeAiOauth") or {}
     with open(log, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"kind": "run", "argv": argv, "env": dict(os.environ)}) + "\\n")
+        handle.write(json.dumps({"kind": "run", "argv": argv, "env": dict(os.environ),
+                                 "owner": account.get("accountUuid"),
+                                 "live_access_only": os.path.islink(access) and bool(record.get("accessToken"))
+                                 and "refreshToken" not in record}) + "\\n")
     session = "00000000-0000-4000-8000-000000010619"
     print(json.dumps({"type": "system", "subtype": "init", "session_id": session}))
     if os.environ.get("LU_FAKE_CLAUDE_FAIL_RUN"):

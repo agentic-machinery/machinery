@@ -1121,6 +1121,40 @@ def test_writer_refuses_policy_link_appearing_after_admission(accounts, monkeypa
     assert not _calls(accounts, "run")
 
 
+@pytest.mark.parametrize("label", ["a", "b"])
+@pytest.mark.parametrize("failure", ["identity", "spawn", "recovery"])
+def test_unsent_exchange_keeps_verified_access_for_running_tasks(
+    timed_logins, accounts, monkeypatch, label, failure,  # noqa: F811
+):
+    """Defect class: a timer tick that sends nothing logs out an already admitted task."""
+    timer = timed_logins.timer
+    if failure == "recovery":
+        timed_logins.lost.touch()
+        assert timer._claude_round(label, renew=True)[0]["code"] == "claude_account_renewal_unknown"
+    admitted = worker._admit_invocation(*_labelled(accounts, monkeypatch, label=label), {})
+    view = Path(admitted.env["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+    before = view.read_bytes()
+
+    def unavailable(*args, **kwargs):
+        raise timer.ClaudeAccountRefused("claude_account_identity_unavailable")
+
+    if failure == "identity":
+        monkeypatch.setattr(timer.claude, "_claude_selected_identity", unavailable)
+        expected = "claude_account_identity_unavailable"
+    elif failure == "spawn":
+        monkeypatch.setattr(timer.claude, "_run_claude_renewal", lambda *_: False)
+        expected = "claude_account_renewal_failed"
+    else:
+        expected = "claude_account_renewal_unknown"
+    report, renewed = timer._claude_round(label, renew=True)
+    assert not renewed and report["code"] == expected
+    assert view.exists() and view.read_bytes() == before
+    if failure == "recovery":
+        assert timed_logins.calls.read_text().split() == [label]
+    else:
+        assert not timed_logins.calls.exists()
+
+
 def test_rejected_rotation_leaves_no_access_for_a_running_task(timed_logins, accounts, monkeypatch):  # noqa: F811
     """Defect class: a running task can read a rejected replacement or fall back to a revoked login."""
     admitted = worker._admit_invocation(*_labelled(accounts, monkeypatch), {})
