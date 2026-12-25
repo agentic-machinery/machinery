@@ -615,7 +615,7 @@ def test_a_known_end_is_told_a_day_and_two_hours_before(fleet, server, account, 
         hours_left -= 0.5
         if len(fleet.sent) > before:
             told[hours_left] = fleet.sent[-1][1]
-    assert list(told) == [24.0, 2.0]
+    assert list(told) == [24.0, 2.0] and all("the sign-in ends at" in text for text in told.values())
     assert all(f"{name} on server {server}" in text and end in text for text in told.values())
     account_logins._told_ends.clear()  # the Monitor starts again
     fleet.run(1)
@@ -638,6 +638,25 @@ def test_a_renewed_sign_in_is_not_announced_any_more(fleet):
     assert fleet.run() == 2
 
 
+def test_a_slow_delivery_does_not_make_a_message_due(fleet, monkeypatch):
+    """Defect class (PR 3615 round 1): the alarms before it take a while to send, so an end that was further away when the
+    login was read is announced, although the login was renewed meanwhile."""
+    raise_alarms = account_logins._raise_alarms
+
+    def slow(answers):
+        raise_alarms(answers)
+        fleet.now += 35
+
+    monkeypatch.setattr(account_logins, "_raise_alarms", slow)
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 3))]
+    assert fleet.run(0) == 1 and "in less than 24 hours" in fleet.sent[0][1]
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 2 + 10 / 3600))]
+    account_logins._told_ends.add(("main", "b-sub", _end_in(fleet, 2 + 10 / 3600), 24))
+    assert fleet.run(0) == 1
+    fleet.logins["b-sub"] = [_login(ends_at=_end_in(fleet, 240))]
+    assert fleet.run() == 1
+
+
 def test_claudes_eight_hours_are_told_only_when_the_timer_did_not_renew_them(fleet, monkeypatch):
     """Defect class: every Claude access, which a timer renews within its eight hours, is announced as an ending sign-in,
     or nobody hears that its renewal failed and it ends soon."""
@@ -648,6 +667,7 @@ def test_claudes_eight_hours_are_told_only_when_the_timer_did_not_renew_them(fle
     fleet.logins["b"] = [late]
     assert [fleet.run(), fleet.run()] == [1, 1] and "claude_account_renewal_late" in fleet.sent[0][1]
     assert fleet.run(3 * 60) == 2 and "in less than 2 hours" in fleet.sent[1][1]
+    assert "eight-hour access ends" in fleet.sent[1][1] and "sign-in ends" not in fleet.sent[1][1]  # nobody has to sign in
     fleet.logins["b"] = [_login("claude_account_policy_cache_present", None, "b", _end_in(fleet, 1.5))]
     assert [fleet.run(), fleet.run()] == [3, 3]  # another fault: the alarm is enough, the access may well be renewed
 

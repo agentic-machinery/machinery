@@ -569,8 +569,8 @@ def _raise_alarms(answers: Mapping[str, list[dict[str, Any]]]) -> None:
     _unsent[:] = [message for message in _unsent if not _publish(message)]
 
 
-def _warn_of_ends(answers: Mapping[str, list[dict[str, Any]]]) -> None:
-    """One message when a known end is 24 hours away and one at 2 hours, per server, account and end.
+def _warn_of_ends(answers: Mapping[str, list[dict[str, Any]]], asked_at: float) -> None:
+    """One message when a known end was 24 hours away at ``asked_at`` and one at 2 hours, per server, account and end.
 
     A renewed login names another end, so nothing more comes about the old one. That is why a message that Fleet Comms
     did not take is not kept for later but made again while it is still true. Its text is the same after a restart of
@@ -578,8 +578,7 @@ def _warn_of_ends(answers: Mapping[str, list[dict[str, Any]]]) -> None:
     Codex starts seven days before the end. For Claude a row with a code names the end of the eight-hour access, which
     is always less than 24 hours away, so only the later message is due.
     """
-    now = time.time()
-    _told_ends.intersection_update({key for key in _told_ends if datetime.fromisoformat(key[2]).timestamp() > now})
+    _told_ends.intersection_update({key for key in _told_ends if datetime.fromisoformat(key[2]).timestamp() > asked_at})
     for server, rows in answers.items():
         for row in _gravest(rows):
             if row["ends_at"] is None:
@@ -587,14 +586,14 @@ def _warn_of_ends(answers: Mapping[str, list[dict[str, Any]]]) -> None:
             works, claude = _login_row(row)["logged_in"], row["account"] in _CLAUDE_NAMES
             if works is False or (claude and works is None):
                 continue  # the login is broken already and the alarm says so
-            left = datetime.fromisoformat(row["ends_at"]).timestamp() - now
-            hours = next((hours for hours in _EARLY_HOURS if 0 < left <= hours * 3600), None)
-            if hours is None or (hours == _EARLY_HOURS[-1] and claude and row["code"] is not None):
+            end, access = datetime.fromisoformat(row["ends_at"]).timestamp(), claude and row["code"] is not None
+            hours = next((hours for hours in _EARLY_HOURS if end - asked_at <= hours * 3600), None)
+            if hours is None or end <= time.time() or (hours == _EARLY_HOURS[-1] and access):
                 continue
             key = (server, row["account"], row["ends_at"], hours)
-            section = "Claude" if claude else "Codex"
+            section, what = "Claude" if claude else "Codex", "eight-hour access" if access else "sign-in"
             if key not in _told_ends and _publish(
-                    f"{_LOGIN_NAMES[row['account']]} on server {server}: the sign-in ends at {row['ends_at']}, in less than "
+                    f"{_LOGIN_NAMES[row['account']]} on server {server}: the {what} ends at {row['ends_at']}, in less than "
                     f"{hours} hours, and was not renewed. See docs/runbooks/account-watch.md, section {section} sign-ins.\n"):
                 _told_ends.add(key)
 
@@ -620,6 +619,7 @@ def _refresh() -> None:
             _snapshot = {**before, "accounts": rows, "read_at": read_at}
             _snapshot_at = started
         others = {server: _expected(server, found) for server, found in _server_answers().items()}
+        asked_at = time.time()  # what is sent below can take minutes, in which a login is renewed
         servers = [row for server, found in others.items() for row in _server_rows(server, found)]
         # From every problem, like the alarms: the page shows only the gravest one of a login.
         sign_ins = [{"server": server, **_login_row(row)}
@@ -627,7 +627,7 @@ def _refresh() -> None:
         with _lock:
             _snapshot = {**_snapshot, "servers": servers, "sign_ins": sign_ins, "servers_read_at": read_at}
         _raise_alarms({**own, **others})
-        _warn_of_ends({**own, **others})
+        _warn_of_ends({**own, **others}, asked_at)
     finally:
         with _lock:
             _refreshing = False
