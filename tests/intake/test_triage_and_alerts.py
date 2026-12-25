@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -93,6 +94,27 @@ def test_triage_asks_only_haiku_and_falls_back_to_the_rules() -> None:
     assert stats["errors"] == [f"{item.event_key}:haiku:claude_exit_1"]
 
 
+def test_keyword_urgency_cannot_override_triage_or_suppress_confirmed_exposure() -> None:
+    signal = replace(_sample_item(key="kubedojo:exam"), active_exposure=False, collector="kubedojo")
+    release = replace(signal, event_key="cli:tool:2", collector="cli")
+    drift = replace(signal, event_key="drift:signal", collector="drift")
+    kev = replace(signal, event_key="advisory:kev", collector="advisories", in_kev=True, urgency="daily")
+    exposed = replace(_sample_item(), urgency="daily")
+    high = replace(release, event_key="cli:tool:3", urgency="daily")
+    items = [signal, release, drift, kev, exposed, high]
+    verdicts = {
+        i.event_key: replace(triage.deterministic_triage(i), impact="LOW", affects_us="no")
+        for i in items
+    }
+    verdicts[release.event_key] = replace(verdicts[release.event_key], impact="MEDIUM", affects_us="maybe")
+    verdicts[high.event_key] = replace(verdicts[high.event_key], impact="HIGH")
+    rows = persist.persist_items(items, verdicts, dry_run=True)["items"]
+    assert [row["urgency"] for row in rows] == ["daily"] * 3 + ["urgent"] * 3
+    alert = persist.alert_cto_if_high(items, verdicts, dry_run=True)
+    assert set(alert["event_keys"]) == {kev.event_key, exposed.event_key, high.event_key}
+    assert persist.persist_items([signal], {}, dry_run=True)["items"][0]["urgency"] == "urgent"
+
+
 def test_cto_alert_fires_once_for_high_impact_and_stays_silent_otherwise() -> None:
     """Defect class: CTO Fleet Comms alerted when no HIGH items exist, or multiple spam alerts sent for one run."""
     low_item = _sample_item(key="cli:codex:0.50.0", urgency="daily", severity="low")
@@ -170,7 +192,9 @@ def test_run_intake_end_to_end_skips_llm_on_already_seen_items_and_cli_exit_code
     assert report["unseen_total"] == 1
     assert len(llm_calls) == 1
     assert report["persistence"]["created"] == 1
-    assert report["persistence"]["updated"] == 1
+    # A second add can promote a reviewed item back to the collector's keyword urgency.
+    assert report["persistence"]["updated"] == 0
+    assert store[seen_item.event_key]["id"] == 1
     assert report["cto_alert"]["sent"] is True
     assert len(alerts) == 1
 

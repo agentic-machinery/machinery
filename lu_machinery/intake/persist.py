@@ -87,13 +87,11 @@ def _normalize_valid_projects(projects: Sequence[str]) -> list[str]:
 
 
 def _urgency_from_verdict(item: IntakeItem, verdict: TriageVerdict | None) -> str:
+    if item.in_kev or item.active_exposure:
+        return "urgent"
     if verdict is None:
         return item.urgency if item.urgency in news_store.NEWS_URGENCIES else "daily"
-    if verdict.impact == "HIGH":
-        return "urgent"
-    if item.urgency == "urgent":
-        return "urgent"
-    return "daily"
+    return "urgent" if verdict.impact == "HIGH" else "daily"
 
 
 def _summary_with_verdict(item: IntakeItem, verdict: TriageVerdict | None) -> str:
@@ -402,7 +400,7 @@ def persist_items(
 
     opened_conn: Any | None = None
     active_conn = conn
-    if not dry_run and active_conn is None and resolved_cli is None and direct_add_fn is None:
+    if items and not dry_run and active_conn is None and resolved_cli is None and direct_add_fn is None:
         try:
             opened_conn = news_store.connect()
             active_conn = opened_conn
@@ -594,13 +592,9 @@ def select_high_impact_items(
     high: list[tuple[IntakeItem, TriageVerdict | None]] = []
     for item in items:
         verdict = verdicts.get(item.event_key)
-        is_high = (
-            (verdict is not None and verdict.impact == "HIGH")
-            or item.active_exposure
-            or item.in_kev
-            or (item.collector == "drift" and item.urgency == "urgent")
-        )
-        if is_high:
+        if _urgency_from_verdict(item, verdict) == "urgent" and (
+            verdict is not None or item.in_kev or item.active_exposure or item.collector == "drift"
+        ):
             high.append((item, verdict))
     return high
 

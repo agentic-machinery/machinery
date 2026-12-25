@@ -235,8 +235,10 @@ def run_intake(
         llm_runner=llm_runner,
     )
 
+    # news_store merges the higher urgency on conflict. Re-adding a known item
+    # without its original verdict would undo a LOW or MEDIUM classification.
     persistence = persist_items(
-        all_items,
+        unseen_items,
         verdicts,
         dry_run=dry_run,
         conn=news_conn,
