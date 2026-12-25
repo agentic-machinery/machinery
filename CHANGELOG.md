@@ -9,6 +9,46 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.151"></a>
+## [0.1.151] - 2026-12-25
+
+### Added
+
+- A Codex login counts only when the provider accepts it ([#3510](https://github.com/agentic-machinery/machinery/pull/3510))
+- What finished and what failed in the past hours ([#3509](https://github.com/agentic-machinery/machinery/pull/3509))
+- One command per server renews its Codex logins ahead of time ([#3514](https://github.com/agentic-machinery/machinery/pull/3514))
+- The first page shows what finished and what failed ([#3506](https://github.com/agentic-machinery/machinery/pull/3506))
+- One command records a cloud agent when it starts ([#3523](https://github.com/agentic-machinery/machinery/pull/3523))
+- One message and the page name a broken Codex login on any server ([#3521](https://github.com/agentic-machinery/machinery/pull/3521))
+- A second server's own tasks have their title, model, account and starter ([#3524](https://github.com/agentic-machinery/machinery/pull/3524))
+- The first page tells the last sign of each cloud agent ([#3528](https://github.com/agentic-machinery/machinery/pull/3528))
+
+### Changed
+
+- The CodeQL scan reads only changed Python files, 40 % faster ([#3487](https://github.com/agentic-machinery/machinery/pull/3487))
+- The installed-wheel check runs in three parts, 46 % faster ([#3486](https://github.com/agentic-machinery/machinery/pull/3486))
+- The merge queue tests run in 24 even parts, 26 % faster ([#3491](https://github.com/agentic-machinery/machinery/pull/3491))
+
+### Fixed
+
+- Settle merged placed PRs, open pr-scope work, and invalid read-only artifacts (#3494, #3167) ([#3505](https://github.com/agentic-machinery/machinery/pull/3505))
+- A coordinator that ended is over, not missing ([#3507](https://github.com/agentic-machinery/machinery/pull/3507))
+- Keep AGY native transcript occupancy fresh across coordinator waits (#3494) ([#3511](https://github.com/agentic-machinery/machinery/pull/3511))
+- A coordinator whose record cannot be read is unknown, not ended ([#3512](https://github.com/agentic-machinery/machinery/pull/3512))
+- Address #3501 F1-F5 failure-cause classification and CLI bounds (#3494) ([#3513](https://github.com/agentic-machinery/machinery/pull/3513))
+- Do not enforce formal review independence on plain branch readings (#3494) ([#3515](https://github.com/agentic-machinery/machinery/pull/3515))
+- An account read all night has its forecast (#2886) ([#3517](https://github.com/agentic-machinery/machinery/pull/3517))
+- The subscriptions route gives the numbers that the pages show (#2886) ([#3518](https://github.com/agentic-machinery/machinery/pull/3518))
+- Resolve #3505 carried delivery and telemetry faults (F3, F8, F9) (#3494) ([#3519](https://github.com/agentic-machinery/machinery/pull/3519))
+- A minute-old reading on the first page is not stale (#2886) ([#3516](https://github.com/agentic-machinery/machinery/pull/3516))
+- The agents list names the model really used last, without closed agents (#2886) ([#3520](https://github.com/agentic-machinery/machinery/pull/3520))
+- A task is called by its ticket's title or its own name ([#3522](https://github.com/agentic-machinery/machinery/pull/3522))
+- Validate bounded driver brief against post-gate prompt text (#3494) ([#3525](https://github.com/agentic-machinery/machinery/pull/3525))
+- Strip orphaned_child_tasks prefix in failure_causes and update #3519 telemetry docs (#3494) ([#3526](https://github.com/agentic-machinery/machinery/pull/3526))
+- Repair remote branch cleanup pagination and add machinery workflow ([#3527](https://github.com/agentic-machinery/machinery/pull/3527))
+- Include runnable finding-outcome commands in blocking verdict receipt and notice (#3494) ([#3529](https://github.com/agentic-machinery/machinery/pull/3529))
+- Treat spawning/queued children as live on handoff and explain missing Successor-of (#3494) ([#3530](https://github.com/agentic-machinery/machinery/pull/3530))
+
 <a id="v0.1.150"></a>
 ## [0.1.150] - 2026-12-25
 
@@ -3682,7 +3722,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.150...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.151...HEAD
+[0.1.151]: https://github.com/agentic-machinery/machinery/compare/v0.1.150...v0.1.151
 [0.1.150]: https://github.com/agentic-machinery/machinery/compare/v0.1.149...v0.1.150
 [0.1.149]: https://github.com/agentic-machinery/machinery/compare/v0.1.148...v0.1.149
 [0.1.148]: https://github.com/agentic-machinery/machinery/compare/v0.1.147...v0.1.148
