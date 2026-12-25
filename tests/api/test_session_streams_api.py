@@ -86,11 +86,11 @@ def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_ov
     assert response.headers["x-snapshot-state"] == "fresh"
     assert "private-nonce" not in response.text and "new-worker" not in response.text
     rows = response.json()["coordinators"]
-    assert [row["name"] for row in rows] == ["CTO", "Expected", "Present", "Complete", "Unassigned"]
+    assert [row["name"] for row in rows] == ["CTO", "Present", "Complete", "Expected", "Unassigned"]
     assert [(row["state"], row["attention"]) for row in rows] == [
-        ("missing", True), ("missing", True), ("waiting", True), ("finished", False), ("missing", False),
+        ("missing", True), ("waiting", True), ("finished", False), ("missing", False), ("missing", False),
     ]
-    present = rows[2]
+    present = rows[1]
     assert present["model"] == "gpt-6.2-sol"
     assert present["task"] == "Waiting on CI."
     assert present["report_state"] == "overdue"
@@ -123,26 +123,31 @@ def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_ov
 
 @pytest.mark.parametrize(("status", "lease_state", "fresh", "report_at", "state", "attention"), [
     ("done", "released", True, None, "finished", False),
-    ("done", "released", False, None, "finished", True),
-    ("done", "released", False, "unknown", "finished", True),
-    ("failed", "released", True, None, "missing", True),
-    ("timeout", "active", True, None, "missing", True),
-    ("crashed", "released", True, None, "missing", True),
-    ("cancelled", "released", True, None, "missing", True),
-    ("rate_limited", "released", True, None, "missing", True),
-    ("no_deliverable", "released", True, None, "missing", True),
-    ("dry_run", "released", True, None, "missing", True),
+    ("done", "released", False, None, "finished", False),
+    ("done", "released", False, "unknown", "finished", False),
+    ("failed", "released", True, None, "missing", False),
+    ("timeout", "active", True, None, "missing", False),
+    ("crashed", "released", True, None, "missing", False),
+    ("cancelled", "released", True, None, "missing", False),
+    ("rate_limited", "released", True, None, "missing", False),
+    ("no_deliverable", "released", True, None, "missing", False),
+    ("dry_run", "released", True, None, "missing", False),
     ("running", "released", True, None, "missing", True),
     ("running", "expired", False, None, "missing", True),
     ("running", "active", True, None, "running", True),
     ("running", "active", True, "unknown", "running", False),
     ("running", "active", False, None, "missing", True),
     (None, "active", True, None, "unknown", False),
+    (None, "active", False, None, "unknown", False),
+    (None, "released", False, None, "missing", False),
 ])
-def test_expected_coordinator_surfaces_unsuccessful_released_and_silent_turns(
-    monkeypatch, tmp_path, status, lease_state, fresh, report_at, state, attention,
+@pytest.mark.parametrize("policy", [True, False])
+def test_expected_coordinator_needs_attention_only_while_its_turn_should_run(
+    monkeypatch, tmp_path, status, lease_state, fresh, report_at, state, attention, policy,
 ):
-    """Defect class: terminal, expired, or silent expected turns disappear among healthy rows."""
+    """Defect class: a turn that ended is called missing or late, or a silent turn, or one whose lease is gone while its
+    record says that it runs, disappears among healthy rows, also on a stream without a reporting policy, or a lease
+    that is still held without a readable turn passes for a seat at rest."""
     now = datetime.now(UTC)
     current_time = now + (timedelta(minutes=20) if fresh else -timedelta(hours=2))
     turn = {"task_id": "turn", "run_nonce": "nonce", "status": status,
@@ -152,7 +157,8 @@ def test_expected_coordinator_surfaces_unsuccessful_released_and_silent_turns(
              "holder_harness": "dispatch-turn", "holder_task_id": "turn"}
     legacy = {"stream_id": "epic:2", "state": "active", "expires_at": (now + timedelta(minutes=20)).isoformat(),
               "holder_harness": "native", "holder_agent": "claude"}
-    roster = {"epic:1": {"name": "Expected", "stream_ids": ["epic:1"], "silence_minutes": 60},
+    attention = attention and (policy or state == "missing")  # only a policy makes a report late
+    roster = {"epic:1": {"name": "Expected", "stream_ids": ["epic:1"], **({"silence_minutes": 60} if policy else {})},
               "epic:2": {"name": "Legacy", "stream_ids": ["epic:2"], "silence_minutes": 60}}
     monkeypatch.setattr(coordinators, "_coordinator_roster", lambda: roster)
     monkeypatch.setattr(coordinators, "_expected_coordinators", lambda _: True)
@@ -171,6 +177,7 @@ def test_expected_coordinator_surfaces_unsuccessful_released_and_silent_turns(
     assert [row["name"] for row in rows] == (["Expected", "CTO", "Legacy"] if attention else ["CTO", "Expected", "Legacy"])
     by_name = {row["name"]: row for row in rows}
     assert (by_name["Expected"]["state"], by_name["Expected"]["attention"]) == (state, attention)
+    assert (by_name["Expected"]["roster_state"] == "unreadable") == (state == "unknown")
     assert by_name["CTO"]["state"] == by_name["Legacy"]["state"] == "running"
     assert by_name["Legacy"]["task"] is None and by_name["Legacy"]["report_state"] == "unknown"
 
@@ -226,6 +233,26 @@ def test_coordinator_pr_coverage_keeps_public_links_but_reports_partial_reads(mo
     _, links, complete = coordinators._coordinator_links(fixture_context(tmp_path))
     assert complete is (other_read == "ok")
     assert [link["url"] for _, link in links] == ["https://github.com/example/primary/pull/7"]
+
+
+def test_a_turn_that_just_ended_is_not_told_as_lost_from_an_older_reading(monkeypatch, tmp_path):
+    """Defect class: the stored reading still says running after the turn wrote its end, with its lease given back or not."""
+    now = datetime.now(UTC)
+    old = {"task_id": "turn", "run_nonce": "nonce", "status": "running"}
+    record = {**old, "status": "done"}
+    lease = {"state": "released", "expires_at": (now + timedelta(minutes=5)).isoformat(), "holder_task_id": "turn", "holder_instance_id": "nonce"}
+    ctx = fixture_context(tmp_path)
+    monkeypatch.setattr(coordinators, "_stored_task_lookup", lambda *_args: old)
+    monkeypatch.setattr(coordinators, "orchestrator_stream", lambda _turn: "epic:1")
+    monkeypatch.setattr(coordinators.task_store, "read", lambda *_args, **_kwargs: record)
+    assert coordinators._turn_for_lease(ctx, "epic:1", lease) == record
+    assert coordinators._turn_for_lease(ctx, "epic:1", {**lease, "state": "active"}) == record  # its lease can outlive it
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(coordinators.task_store, "read", unreadable)
+    assert coordinators._turn_for_lease(ctx, "epic:1", lease) == old  # still told, not dropped
 
 
 def test_coordinator_report_uses_latest_valid_status_for_same_turn(monkeypatch, tmp_path):

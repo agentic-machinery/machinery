@@ -1292,7 +1292,7 @@ const markup = render({registry_available: true, coordinators: [
   {name: 'Missing stream', state: 'missing', attention: true, report_state: 'none'},
 ]});
 assert.ok(markup.indexOf('Missing stream') < markup.indexOf('Active stream'));
-assert.match(markup, /class="bad".*Missing/);
+assert.match(markup, /class="bad".*Not running/);
 assert.match(markup, /Finished/);
 assert.match(markup, /No report yet/);
 assert.match(markup, /&lt;img src=x&gt;/);

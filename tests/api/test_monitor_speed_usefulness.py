@@ -1200,20 +1200,35 @@ const partialEmpty = renderBriefBlocked({
 assert.match(partialEmpty, /No blocked work in readable sources\./);
 assert.doesNotMatch(partialEmpty, /Nothing blocked\./);
 
-// Folded Coordinators shows only rows needing attention by default and hides the rest behind "and N others".
+// Folded Coordinators shows those that run, need attention or cannot be read; the ended ones and their last work stay folded.
+const realNow = Date.now, frozenNow = realNow();
+Date.now = () => frozenNow;
 const coordHtml = renderCoordinators({
   registry_available: true, reporting_policy_available: true,
   coordinators: [
     {name: 'Machinery', coordinator: 'codex', model: 'gpt-6.2-sol', state: 'missing', attention: true, report_state: 'ok'},
-    {name: 'Core', coordinator: 'claude', model: 'Unknown', state: 'missing', attention: false, report_state: 'none'},
-    {name: 'Devops', coordinator: 'claude', model: 'Unknown', state: 'missing', attention: false, report_state: 'none'},
+    {name: 'Atlas', coordinator: 'claude', state: 'running', roster_state: 'assigned', attention: false, report_state: 'none', task: 'Reads the plan'},
+    {name: 'Corpus', state: 'unknown', roster_state: 'unreadable', attention: false},
+    {name: 'Core', coordinator: 'claude', state: 'missing', roster_state: 'ended', attention: false, report_state: 'reported',
+     last_report_at: new Date(Date.now() - 7200e3).toISOString(), task: 'Old <work>', blocker: 'Old blocker'},
+    {name: 'Devops', state: 'missing', roster_state: 'resting', attention: false, report_state: 'none'},
   ],
 });
 const [coordVisible, coordHidden] = coordHtml.split('<details class="brief-subfold"');
-assert.match(coordVisible, /Machinery/);
-assert.doesNotMatch(coordVisible, /Core|Devops/);
-assert.match(coordHidden, /and 2 others/);
-assert.match(coordHidden, /Core[\s\S]*Devops/);
+assert.match(coordVisible, /Machinery[\s\S]*Atlas[\s\S]*Reads the plan[\s\S]*Corpus[\s\S]*Unknown/);
+assert.doesNotMatch(coordVisible, /Core|Devops|Old/);
+assert.match(coordHidden, /2 not running: last work/);
+assert.match(coordHidden, /Core[\s\S]*Ended[\s\S]*2h 0m ago[\s\S]*Old &lt;work&gt;[\s\S]*Devops[\s\S]*No run recorded/);
+assert.doesNotMatch(coordHidden, /Old blocker|Missing/);
+// The turn ended but another source could not be read: the row stays in the list, and its old work is not told as current.
+const endedUnread = renderCoordinators({registry_available: true, reporting_policy_available: true, coordinators: [
+  {name: 'Core', state: 'finished', roster_state: 'unreadable', attention: false, task: 'Old work', blocker: 'Old blocker'},
+  {name: 'Atlas', state: 'missing', roster_state: 'unreadable', attention: false, task: 'Failed work', blocker: 'Old blocker'},
+  {name: 'Corpus', state: 'missing', roster_state: 'ended', attention: true, task: 'Lost work', blocker: 'Its blocker'}]});
+assert.match(endedUnread, /None\. Last work: Old work[\s\S]*None\. Last work: Failed work/);
+assert.match(endedUnread, /<br>Lost work<br>Blocker: Its blocker/);
+assert.doesNotMatch(endedUnread, /Old blocker/);
+Date.now = realNow;
 """)
 
 

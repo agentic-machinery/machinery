@@ -943,7 +943,8 @@ function renderAlerts(alerts) {
     + (info.length ? `<h3>Recent information</h3>${table(INFO_HEAD, info.map(alertRow), true)}` : "") + beat;
 }
 
-const COORDINATOR_STATE = {running: "Running", waiting: "Waiting", finished: "Finished", missing: "Missing"};
+const COORDINATOR_STATE = {running: "Running", waiting: "Waiting", finished: "Finished", missing: "Not running"};
+const COORDINATOR_ENDED = {ended: "Ended", succeeded_by: "Ended, a newer one followed", resting: "No run recorded"};
 const COORDINATOR_REPORT = {none: "No report yet", overdue: "Report overdue", not_applicable: "No report required"};
 
 function coordinatorLink(item, kind, fallback) {
@@ -965,22 +966,28 @@ function coordinatorRowCells(row) {
   return [
     td(`<strong>${escapeHtml(row.name || "Unknown")}</strong><br>${escapeHtml(row.coordinator || "Unknown")} · ${escapeHtml(row.model || "Unknown")}`),
     td(`<strong>${escapeHtml(state)}</strong><br>${escapeHtml(report + reportTime)}`, row.attention === true ? "bad" : ""),
-    td(`${milestone}<br>${escapeHtml(row.task || "Task unknown")}<br>Blocker: ${escapeHtml(row.blocker ?? "Unknown")}`
+    td(row.state === "finished" || (row.state === "missing" && row.attention !== true) ? `${milestone}<br>None. Last work: ${escapeHtml(row.landed || row.task || "Unknown")}`
+      : `${milestone}<br>${escapeHtml(row.task || "Task unknown")}<br>Blocker: ${escapeHtml(row.blocker ?? "Unknown")}`
       + (row.landed ? `<br>Landed: ${escapeHtml(row.landed)}` : "") + (row.need ? `<br>Needs: ${escapeHtml(row.need)}` : "")),
     td(`Workers: ${escapeHtml(workers)}<br>Context: ${escapeHtml(ctxPct)}<br>Open PRs: ${prText}`),
   ];
 }
 
+function endedCoordinatorCells(row) {
+  return [text(row.name), text(COORDINATOR_ENDED[row.roster_state]), text(relative(row.last_report_at)), text(row.landed || row.task)];
+}
+
 function renderCoordinators(view) {
   if (!Array.isArray(view?.coordinators)) return unknown("coordinator data unavailable");
   const cols = ["Coordinator", "Status and last report", "Current work", "Workers and links"];
-  const attention = view.coordinators.filter(r => r.attention === true).map(coordinatorRowCells);
-  const others = view.coordinators.filter(r => r.attention !== true).map(coordinatorRowCells);
+  const over = r => r.attention !== true && Object.hasOwn(COORDINATOR_ENDED, r.roster_state);
+  const current = view.coordinators.filter(r => !over(r)).sort((a, b) => (b.attention === true) - (a.attention === true)).map(coordinatorRowCells);
+  const others = view.coordinators.filter(over);
   const notice = view.registry_available !== true ? '<p class="warn">Coordinator roster unavailable.</p>'
     : view.reporting_policy_available !== true ? '<p class="warn">Reporting policy unavailable.</p>' : "";
-  const primary = attention.length ? table(cols, attention, true) : '<p class="ok">No coordinators need attention.</p>';
+  const primary = current.length ? table(cols, current, true) : '<p class="muted">No coordinator is running.</p>';
   const restBlock = others.length
-    ? `<details class="brief-subfold" data-subfold-key="coordinators-others"${subfoldOpenAttr("coordinators-others")}><summary>and ${others.length} other${others.length === 1 ? "" : "s"}</summary>${table(cols, others, true)}</details>` : "";
+    ? `<details class="brief-subfold" data-subfold-key="coordinators-others"${subfoldOpenAttr("coordinators-others")}><summary>${others.length} not running: last work</summary>${table(["Coordinator", "Status", "Last report", "Last work"], others.map(endedCoordinatorCells), true)}</details>` : "";
   return notice + primary + restBlock;
 }
 
