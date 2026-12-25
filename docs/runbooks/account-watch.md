@@ -112,12 +112,15 @@ A timer runs it every ten minutes as the user who owns the logins, on every serv
 .venv/bin/python -m lu_machinery.agent_runtime.codex_accounts renew
 ```
 
-The unit needs access to the provider and to the account's Codex home. Give it a stop timeout of at least three
-minutes: a renewal that is cut off can lose the login.
+The unit needs access to the provider and to the account's Codex home. A renewal that is cut off can lose the login.
+So a stop must wait for it: set `KillSignal=SIGCONT`, which ends nothing, and a stop timeout of at least four minutes.
 
-- **Renewal.** A login lasts ten days and is renewed when seven are left, which leaves about 1000 tries. Codex renews
-  a copy in `.login-renewal` below the account's Codex home, and the result replaces `auth.json` only when it is the same
-  login with newer tokens. A renewal that an interrupted run left there is saved by the next one.
+- **Renewal.** A login lasts ten days and is renewed when seven are left. Codex renews a copy in `.login-renewal` below
+  the account's Codex home, and the result replaces `auth.json` only when it is the same login with newer tokens. The
+  key is sent only right after the provider answered a check, so an outage just means another try in ten minutes. A
+  renewal that a killed run left there is saved by the next run.
+- **Unknown outcome.** If the key was sent and no new login came back, the key may be spent. It is not sent again until
+  the last day of the login, because a second use could end the login that still works. The alert comes at once.
 - **Check.** Each run asks the provider for the account's usage with the login. That uses no model and cannot renew.
   `/api/runtime/logins` and the accounts a peer reports use the same check and keep its answer for five minutes.
 - **Placement.** A peer stops reporting an account when its login has ended, is missing, or is rejected (401 or 403). A
@@ -125,8 +128,9 @@ minutes: a renewal that is cut off can lose the login.
   "unknown". A new sign-in is reported after its first accepted check.
 - **Alert.** Main's Monitor checks its own logins and asks each placement server for its logins (`codex_logins`) about
   every ten minutes. It needs no timer on any server. `claude-cto` gets one message per account, server, login and
-  reason: at once for an ended, rejected or missing login, after 30 minutes when the check gets no answer, and when a
-  renewal is a day late, which leaves six days. A server that gives no answer for 30 minutes is an alert of its own.
+  reason: at once for an ended, rejected or missing login and for an unknown outcome, after 30 minutes when the check
+  gets no answer, and when a renewal is a day late, which leaves six days. A login that breaks again is a new alert. A
+  server that gives no answer for 30 minutes is an alert of its own.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
@@ -134,9 +138,18 @@ minutes: a renewal that is cut off can lose the login.
 | `codex_account_login_rejected` | The provider refuses the login | Sign in again on that server |
 | `codex_account_not_logged_in` | There is no login file | Sign in on that server |
 | `codex_account_login_unverified` | No answer: Codex, its Node or the network is missing | Fix the cause. Work still goes there if the provider's last answer accepted the login |
-| `codex_account_renewal_failed` | No renewal was saved, though one is due | Check the timer and run the command once. The login still works until it ends. Sign in again before that |
+| `codex_account_renewal_failed` | A renewal is a day late, or could not start | Check the timer and the disk, and run the command once. The login still works until it ends |
+| `codex_account_renewal_unknown` | The key was sent and no new login came back | Sign in again before the login ends. Until then it still works |
+| `codex_account_unbound` | The server had this account, and its binding is gone | Restore the binding file |
 | `codex_account_renewal_refused` | The new login does not have the shape of the old one | It stays in `.login-renewal/auth.json`. Compare the field names, then sign in again |
 | `codex_account_server_silent` | Main gets no answer about the logins of that server | Check that the server is up and has the same release as main |
 | `codex_account_login_changed` | Someone signed in during the renewal | Nothing: the new sign-in is used |
 
-A new sign-in is checked at once and clears the state.
+A new sign-in is checked at once and clears the state. Sign in under the renewal's lock, so that the two cannot overlap.
+For account a:
+
+```bash
+mkdir -p -m 700 ~/.codex/.login-renewal && flock ~/.codex/.login-renewal codex login
+```
+
+For account b, put its Codex home in place of `~/.codex` and set `CODEX_HOME` to it.

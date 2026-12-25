@@ -13,6 +13,7 @@ import base64
 import contextlib
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -23,7 +24,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -70,12 +71,16 @@ _ALERT_TIMEOUT_S = 60.0  # not-a-parameter: one local command
 _LOGIN_DEPTH = 64  # not-a-parameter: far above the three levels of a login or of an answer
 _RENEWAL_TIMEOUT_S = 120.0  # not-a-parameter: a renewal that is cut off can lose the login, so far longer than needed
 _RENEWAL_DIR = ".login-renewal"
+_ATTEMPT_FILE = "attempt"
 _PROOF_FILE = ".login-proof.json"
+# A key whose renewal has an unknown outcome is sent again only when this little of the login is left to lose.
+_LAST_TRIES_S = 86400.0  # not-a-parameter: one of the login's ten days
 # The provider or the login itself says that nobody can work with it; any other code means "not proven".
 SIGNED_OUT_CODES = frozenset({
     "codex_account_not_logged_in", "codex_account_login_expired", "codex_account_login_rejected"})
 _alerted: set[tuple[str, str | None, int, str]] = set()  # saves the process a message that Fleet Comms already has
 _silent_since: dict[str, float] = {}  # placement servers that did not answer the last question for their logins
+_seen: set[tuple[str, str]] = set()  # accounts that a server had since this process started
 
 
 class CodexAccountRefused(ValueError):
@@ -270,25 +275,32 @@ def codex_account_env(label: object, environ: Mapping[str, str]) -> dict[str, st
     return env
 
 
-def _codex_answer(home: Path, method: str, params: dict[str, Any], *, renew: bool) -> dict[str, Any] | None:
-    """The reply of Codex's own app server on ``home`` to one request, or ``None`` when it gave none in time.
-
-    Only ``renew`` may reach the provider's renewal address. The reply of a refused request quotes the provider, so
-    callers never pass its text on.
-    """
+def _codex_program() -> tuple[str | None, str]:
+    """The Codex CLI and the PATH it runs with: a service's or an ssh command's own names neither it nor its Node."""
     from lu_machinery.dispatcher import site_deps
 
-    # The PATH of a service or an ssh command names neither the CLI's directory nor the Node its entry point needs.
     search = [os.environ.get("PATH") or os.defpath, str(Path.home() / ".local" / "bin")]
     if shutil.which("node") is None:
         for template in site_deps._configured_toolchain_templates():
             search += sorted(glob.glob(template.replace("{major}", "[0-9]*")), reverse=True)
-    env = {name: os.environ[name] for name in ("LANG", "LC_ALL") if os.environ.get(name)}
-    env.update(PATH=os.pathsep.join(search), HOME=str(Path.home()),
-               CODEX_HOME=str(home), **({} if renew else NO_RENEWAL_ENV))
-    codex = shutil.which("codex", path=env["PATH"])
+    path = os.pathsep.join(search)
+    return shutil.which("codex", path=path), path
+
+
+def _codex_answer(home: Path, method: str, params: dict[str, Any], *,
+                  before_renewal: Callable[[int], None] | None = None) -> dict[str, Any] | None:
+    """The reply of Codex's own app server on ``home`` to one request, or ``None`` when it gave none in time.
+
+    Codex reaches the provider's renewal address only with ``before_renewal``, which gets its process group before the
+    request goes out; an ``OSError`` there stops the request. The reply of a refused request quotes the provider, so
+    callers never pass its text on.
+    """
+    renew = before_renewal is not None
+    codex, path = _codex_program()
     if codex is None:
         return None
+    env = {name: os.environ[name] for name in ("LANG", "LC_ALL") if os.environ.get(name)}
+    env.update(PATH=path, HOME=str(Path.home()), CODEX_HOME=str(home), **({} if renew else NO_RENEWAL_ENV))
     requests = ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "machinery", "version": "1"}}},
                 {"method": "initialized"}, {"id": 2, "method": method, "params": params})
     try:
@@ -308,6 +320,8 @@ def _codex_answer(home: Path, method: str, params: dict[str, Any], *, renew: boo
     try:
         if proc.stdin is None or proc.stdout is None:  # never with PIPE; tells the type checker
             return None
+        if before_renewal is not None:
+            before_renewal(proc.pid)
         proc.stdin.write(b"".join(json.dumps(request).encode() + b"\n" for request in requests))
         proc.stdin.flush()
         while line := proc.stdout.readline(1024 * 1024):
@@ -362,8 +376,8 @@ def _is_renewal(before: bytes, after: bytes) -> bool:
 
 
 @contextlib.contextmanager
-def _renewal_directory(home: Path) -> Iterator[Path]:
-    """The private directory a renewal runs in, locked: one renewal per account and server."""
+def _renewal_directory(home: Path) -> Iterator[tuple[Path, int]]:
+    """The private directory a renewal runs in and its lock: one renewal per account and server."""
     staging = home / _RENEWAL_DIR
     try:
         staging.mkdir(mode=0o700, exist_ok=True)
@@ -375,7 +389,7 @@ def _renewal_directory(home: Path) -> Iterator[Path]:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise CodexAccountRefused("codex_account_renewal_busy") from None
-        yield staging
+        yield staging, descriptor
     finally:
         os.close(descriptor)
 
@@ -390,54 +404,102 @@ def _empty(staging: Path) -> None:
                 entry.unlink()
 
 
-def renew_codex_login(label: object, environ: Mapping[str, str] | None = None, *, now: float | None = None) -> bool:
+def _left_renewal(staging: Path, current: bytes) -> tuple[bool, bytes | None]:
+    """Whether ``current``'s key was sent from here before, and the other login that this try left, if any.
+
+    Refuses while the Codex of that try still runs. It outlives a killed owner and does not inherit the lock.
+    """
+    from lu_machinery.dispatcher.write_boundary import _read_login
+
+    try:
+        digest, group = (staging / _ATTEMPT_FILE).read_text(encoding="ascii").split()
+        with contextlib.suppress(ProcessLookupError, PermissionError):  # it ended; another user may have its number
+            os.killpg(int(group), 0)
+            raise CodexAccountRefused("codex_account_renewal_busy")
+        if digest != hashlib.sha256(current).hexdigest():
+            return False, None
+    except CodexAccountRefused:
+        raise
+    except (OSError, ValueError):
+        return False, None
+    try:
+        left = _read_login(staging)
+    except ValueError:
+        return True, None
+    return True, None if left == current else left
+
+
+def _renewal_outcome_unknown(home: Path) -> bool:
+    """Whether the login's key was sent, no new login came back, and nobody is waiting for one now."""
+    if not (home / _RENEWAL_DIR).is_dir():
+        return False
+    try:
+        with _renewal_directory(home) as (staging, _):
+            return _left_renewal(staging, _login(home)) == (True, None)
+    except CodexAccountRefused:
+        return False
+
+
+def renew_codex_login(label: object, environ: Mapping[str, str] | None = None) -> bool:
     """Renew ``label``'s login when it ends within ``RENEW_BEFORE_S``; whether a new login was saved.
 
     Codex renews a copy in ``_RENEWAL_DIR``. The result replaces ``auth.json`` by rename, and only when it is the same
-    login with newer tokens and nobody changed ``auth.json`` meanwhile. A renewal that an interrupted run left there
-    is saved first: the provider has already ended the login it replaces. One that may not be saved stays there for a
-    person, and is never overwritten while it is newer than the login in use.
+    login with newer tokens and nobody changed ``auth.json`` meanwhile. Before the key is sent, ``_ATTEMPT_FILE`` names
+    the login it belongs to and the Codex that gets it. So the next run saves what an interrupted one left for that login, and drops what was
+    left for another. A key that was sent without a new login coming back may be spent, and a second use could end the
+    login that still works: it is sent again only in the last day. The provider must have answered a check just before,
+    so an outage does not put the key at risk.
     """
-    from lu_machinery.dispatcher.write_boundary import _read_login, _replace_below
+    from lu_machinery.dispatcher.write_boundary import _replace_below
 
     home = codex_account_home(label, environ).resolve()
-    with _renewal_directory(home) as staging:
+    with _renewal_directory(home) as (staging, lock):
         current = _login(home)  # under the lock: a run that has just ended may have replaced it
-        renewed = None
-        if os.path.lexists(staging / "auth.json"):
-            with contextlib.suppress(ValueError):  # a login without an end is not a renewal
-                left = _read_login(staging)
-                renewed = left if _login_end(left) > _login_end(current) else None
+        sent, renewed = _left_renewal(staging, current)
+        if not sent:
+            _empty(staging)  # nothing, or what was left for a login that is no longer in use
         try:
             if renewed is None:
-                if _login_end(current) - (time.time() if now is None else now) > RENEW_BEFORE_S:
+                left = _login_end(current) - time.time()
+                if left > RENEW_BEFORE_S:
                     return False
-                parent = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                try:
-                    _replace_below(parent, "auth.json", current)
-                finally:
-                    os.close(parent)
+                if left > _LAST_TRIES_S:
+                    if sent:
+                        raise CodexAccountRefused("codex_account_renewal_unknown")
+                    answer = _codex_answer(home, "account/rateLimits/read", {})
+                    if _provider_refusal(answer) == "codex_account_login_unverified":
+                        raise CodexAccountRefused("codex_account_login_unverified")
+                _empty(staging)
+                _replace_below(lock, "auth.json", current)
+
+                def record(group: int) -> None:
+                    _replace_below(lock, _ATTEMPT_FILE, f"{hashlib.sha256(current).hexdigest()} {group}".encode())
+                    os.fsync(lock)
+
                 # Codex saves the renewal before it answers, and can still answer with an unrelated error.
-                _codex_answer(staging, "account/read", {"refreshToken": True}, renew=True)
-                renewed = _login(staging)
-                if renewed == current:
-                    _empty(staging)  # a copy left here would pass for a renewal later
+                _codex_answer(staging, "account/read", {"refreshToken": True}, before_renewal=record)
+                sent, renewed = _left_renewal(staging, current)
+                if not sent:
                     raise CodexAccountRefused("codex_account_renewal_failed")
+                if renewed is None:
+                    raise CodexAccountRefused("codex_account_renewal_unknown")
             if not _is_renewal(current, renewed):
                 raise CodexAccountRefused("codex_account_renewal_refused")
-            if _login(home) != current:
-                raise CodexAccountRefused("codex_account_login_changed")
+            with (staging / "auth.json").open("rb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                os.fsync(handle.fileno())
             parent = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
-                _replace_below(parent, "auth.json", renewed)
+                if _login(home) != current:  # all else is done, so nothing slow lies between this and the rename
+                    raise CodexAccountRefused("codex_account_login_changed")
+                os.rename("auth.json", "auth.json", src_dir_fd=lock, dst_dir_fd=parent)
                 os.fsync(parent)
             finally:
                 os.close(parent)
-            # The provider issued this login just now, so it stays usable even if the next check gets no answer.
-            _keep_proof(home, {"login": _login_version(home), "checked_at": 0.0, "since": time.time(),
-                               "code": "codex_account_login_unverified", "accepted": True})
         except OSError:
             raise CodexAccountRefused("codex_account_renewal_failed") from None
+        # The provider issued this login just now, so it stays usable even if the next check gets no answer.
+        _record_answer(home, _login_version(home), None, checked_at=0.0)
         _empty(staging)
     return True
 
@@ -451,21 +513,15 @@ def codex_login_end(label: object, environ: Mapping[str, str] | None = None, *,
     once.
     """
     home = codex_account_home(label, environ).resolve()
-    login = _login(home)
-    end = _login_end(login)
+    if not os.path.lexists(home / "auth.json"):
+        raise CodexAccountRefused("codex_account_not_logged_in")
+    version = _login_version(home)  # before the content: an answer never counts for a later login
+    end = _login_end(_login(home))
     if end <= time.time():
         raise CodexAccountRefused("codex_account_login_expired")
-    version = _login_version(home)
     kept = _kept_proof(home, version)
     if kept is None or not 0 <= time.time() - kept["checked_at"] < max_age_s:
-        code = _provider_refusal(_codex_answer(home, "account/rateLimits/read", {}, renew=False))
-        now = time.time()
-        since = kept["since"] if kept is not None and kept["code"] == code else now
-        # No answer changes nothing: ``accepted`` stays what the provider last said about this login.
-        accepted = kept is not None and kept["accepted"] if code == "codex_account_login_unverified" else code is None
-        kept = {"login": version, "checked_at": now, "since": since, "code": code, "accepted": accepted}
-        with contextlib.suppress(OSError):
-            _keep_proof(home, kept)
+        kept = _record_answer(home, version, _provider_refusal(_codex_answer(home, "account/rateLimits/read", {})))
     if kept["code"] is not None:
         raise CodexAccountRefused(kept["code"])
     return datetime.fromtimestamp(end, UTC)
@@ -505,14 +561,35 @@ def _login_version(home: Path) -> list[int]:
     return [info.st_ino, info.st_mtime_ns, info.st_size]
 
 
-def _keep_proof(home: Path, proof: dict[str, Any]) -> None:
+def _record_answer(home: Path, version: list[int], code: str | None, *, checked_at: float | None = None) -> dict[str, Any]:
+    """Keep the answer to one check, and return what now counts for this login.
+
+    Several processes check the same login at once. Under the home's lock, an answer is joined to the latest one kept,
+    not to the one its process read before it asked: no answer (``login_unverified``) never changes what the provider
+    last said. ``since`` is when the present state began.
+    """
     from lu_machinery.dispatcher.write_boundary import _replace_below
 
-    parent = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        _replace_below(parent, _PROOF_FILE, json.dumps(proof).encode())
-    finally:
-        os.close(parent)
+    now = time.time()
+    proof = {"login": version, "checked_at": now if checked_at is None else checked_at, "since": now, "code": code,
+             "accepted": code is None}
+    with contextlib.suppress(OSError):
+        parent = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fcntl.flock(parent, fcntl.LOCK_EX)
+            last = _kept_proof(home, version)
+            if last is not None:
+                if code == "codex_account_login_unverified":
+                    proof["accepted"] = last["accepted"]
+                    if last["code"] == "codex_account_login_rejected":
+                        proof["code"] = last["code"]
+                if last["code"] == proof["code"]:
+                    proof["since"] = last["since"]
+            if _login_version(home) == version:
+                _replace_below(parent, _PROOF_FILE, json.dumps(proof).encode())
+        finally:
+            os.close(parent)
+    return proof
 
 
 def _kept_proof(home: Path, version: list[int]) -> dict[str, Any] | None:
@@ -535,7 +612,8 @@ def _alert(server: str, row: Mapping[str, Any]) -> bool:
     from lu_machinery.config_layer import load_config_data
 
     name, code = {"sub": "Codex a", "b-sub": "Codex b"}.get(row["account"], "Every Codex login"), row["code"]
-    body = (f"{name} on server {server}: the sign-in needs attention ({code}). Work goes there only while the "
+    ends = f" The login ends at {row['ends_at']}." if row["ends_at"] else ""
+    body = (f"{name} on server {server}: the sign-in needs attention ({code}).{ends} Work goes there only while the "
             "login has not ended and the provider's last answer accepted it. "
             "See docs/runbooks/account-watch.md, section Codex sign-ins.\n")
     try:
@@ -550,28 +628,33 @@ def _alert(server: str, row: Mapping[str, Any]) -> bool:
 
 
 def _login_report(label: str, *, renew: bool) -> dict[str, Any]:
-    """One account's state here: its end once proven, else the reason, and whether that reason is due for an alert.
+    """One account's state here: the end its login names, what is wrong with it, and whether that is due for an alert.
 
     A renewal that is a day late is reported even while the login works, whoever should have made it.
     """
     row: dict[str, Any] = {"account": label, "ends_at": None, "code": None, "alert": False, "version": 0}
     try:
         home = codex_account_home(label).resolve()
-        if not home.is_dir():
-            raise CodexAccountRefused("codex_account_unbound")  # this server does not have the account
+        if not home.is_dir() and _codex_program()[0] is None:
+            raise CodexAccountRefused("codex_account_unbound")  # no Codex here, so no login is missing
     except CodexAccountRefused as exc:
-        return {**row, "code": exc.code, "alert": exc.code != "codex_account_unbound"}
+        # A server that binds no account but its default one needs no binding file.
+        code = "codex_account_unbound" if exc.code == "codex_account_binding_missing" else exc.code
+        return {**row, "code": code, "alert": code != "codex_account_unbound"}
     codes = []
     if renew:
         try:
             renew_codex_login(label)
         except CodexAccountRefused as exc:
-            if exc.code != "codex_account_renewal_busy":
+            if exc.code not in ("codex_account_renewal_busy", "codex_account_login_unverified"):
                 codes.append(exc.code)
+    elif _renewal_outcome_unknown(home):
+        codes.append("codex_account_renewal_unknown")
     left = 0.0
     try:
-        end = codex_login_end(label, max_age_s=0.0 if renew else LOGIN_PROOF_MAX_AGE_S)
-        row["ends_at"], left = end.strftime("%Y-%m-%dT%H:%M:%SZ"), end.timestamp() - time.time()
+        end = _login_end(_login(home))
+        row["ends_at"], left = datetime.fromtimestamp(end, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), end - time.time()
+        codex_login_end(label, max_age_s=0.0 if renew else LOGIN_PROOF_MAX_AGE_S)
         if left < RENEW_BEFORE_S - _RENEWAL_ALERT_AFTER_S:
             codes.append("codex_account_renewal_failed")
     except CodexAccountRefused as exc:
@@ -583,8 +666,10 @@ def _login_report(label: str, *, renew: bool) -> dict[str, Any]:
         found = _login_version(home)
         row["version"] = found[1]
         kept = _kept_proof(home, found)
-        if row["code"] == "codex_account_login_unverified" and kept is not None:
-            row["alert"] = time.time() - kept["since"] >= _UNVERIFIED_ALERT_AFTER_S
+        if kept is not None and row["code"] == kept["code"]:
+            row["version"] = int(kept["since"])  # one alert for each time it breaks, not one for each login
+            row["alert"] = (row["code"] != "codex_account_login_unverified"
+                            or time.time() - kept["since"] >= _UNVERIFIED_ALERT_AFTER_S)
         elif row["code"] == "codex_account_renewal_failed":
             row["alert"] = left < RENEW_BEFORE_S - _RENEWAL_ALERT_AFTER_S
     return row
@@ -619,8 +704,12 @@ def alert_broken_logins() -> None:
                                 "alert": time.time() - since >= _UNVERIFIED_ALERT_AFTER_S, "version": int(since)}]
     for server, rows in reports.items():
         for row in rows:
-            key = (server, row["account"], row["version"], row["code"])
-            if row["alert"] and key not in _alerted and _alert(server, row):
+            account = (server, row["account"])
+            if row["code"] != "codex_account_unbound":
+                _seen.add(account)
+            due = row["alert"] or (row["code"] == "codex_account_unbound" and account in _seen)  # its binding is gone
+            key = (*account, row["version"], row["code"])
+            if due and key not in _alerted and _alert(server, row):
                 _alerted.add(key)
 
 
