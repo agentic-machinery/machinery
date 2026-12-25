@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +20,12 @@ from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
 from lu_machinery.lib import rules_core
 from tests.agent_runtime.attempt_boundary_support import CLAUDE_AMBIENT_AUTH, _private_json
 from tests.agent_runtime.product_roots import agent_runtime_roots, configured_roots  # noqa: F401
-from tests.agent_runtime.test_claude_account_worker import _calls, _run, accounts  # noqa: F401  (fixture)
+from tests.agent_runtime.test_claude_account_worker import (  # noqa: F401  (fixtures)
+    _calls,
+    _run,
+    accounts,
+    timed_logins,
+)
 from tests.helpers import current_sol
 
 CURRENT_SOL = current_sol()
@@ -105,7 +111,7 @@ def _labelled(accounts, monkeypatch, label="b", mode="workspace-write"):  # noqa
         claude_account=label,
     )
     # The fixture CLI logs its calls through a variable the v2 environment does not pass on.
-    env = {**child_env(spec), "LU_FAKE_CLAUDE_DUMP": str(accounts.dump)}
+    env = {**child_env(spec), "LU_FAKE_CLAUDE_DUMP": str(accounts.dump), "LU_TASK_SCRATCH": str(accounts.workdir)}
     return spec, providers.load("claude").build(spec, env)
 
 
@@ -1042,7 +1048,9 @@ def test_confined_login_has_no_renewal_key_and_guard_still_binds_access(accounts
     admitted = worker._admit_invocation(spec, invocation, {})
     args = SimpleNamespace(claude_login=str(accounts.config_dir), worktree=spec.worktree, scratch=tmp_path, mode=spec.mode)
     boundary = write_boundary._Boundary(args, {})
-    projection, _ = boundary._claude_login(accounts.home, spec.worktree)
+    projection, reads = boundary._claude_login(accounts.home, spec.worktree)
+    (access,) = reads
+    assert set(access.iterdir()) == {access / ".credentials.json"}
     file = projection[0] / ".credentials.json"
     assert file.exists()
     credential = json.loads(file.read_text())
@@ -1051,10 +1059,15 @@ def test_confined_login_has_no_renewal_key_and_guard_still_binds_access(accounts
     assert "--credential" not in write_boundary.launcher(spec, admitted, tmp_path / "task.json")
     accounts.config_dir.rename(tmp_path / "original")
     projection[0].rename(accounts.config_dir)
+    # Model the read-only directory mount above the private configuration.
+    (tmp_path / "original" / access.name).rename(access)
     command = dict(cwd=spec.worktree, env=admitted.env, input=admitted.stdin, capture_output=True, timeout=30)
     assert subprocess.run(admitted.argv, check=False, **command).returncode == 0
     # Swap in the other account's actual projection. Only the access token should differ.
     args.claude_login = str(accounts.home / ".claude")
+    default, other_invocation = _labelled(accounts, monkeypatch, label="a", mode="read-only")
+    other_invocation.env[write_boundary.BROKER_ENV] = write_boundary._BROKER_INSIDE
+    worker._admit_invocation(default, other_invocation, {})
     other, _ = boundary._claude_login(accounts.home, spec.worktree)
     replacement = other[0] / ".credentials.json"
     assert json.loads(replacement.read_text())["claudeAiOauth"] == {
@@ -1070,9 +1083,113 @@ def test_writer_uses_only_selected_access_for_cli_auth(accounts, monkeypatch, la
     spec, invocation = _labelled(accounts, monkeypatch, label=label)
     admitted = worker._admit_invocation(spec, invocation, {})
     expected = accounts.default_token if label == "a" else accounts.bound_token
-    assert admitted.env.get("CLAUDE_CODE_OAUTH_TOKEN") == expected
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in admitted.env
+    assert expected not in admitted.env.values()
+    view = Path(admitted.env["CLAUDE_CONFIG_DIR"])
+    record = json.loads((view / ".credentials.json").read_text())["claudeAiOauth"]
+    assert record["accessToken"] == expected and record["subscriptionType"] == "max"
+    assert "refreshToken" not in record
     assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in admitted.env
     assert expected not in repr(admitted.argv)
+
+
+def test_second_writer_starts_without_policy_pollution_but_foreign_cache_still_refuses(accounts, monkeypatch):  # noqa: F811
+    """Defect class: hiding the plan triggers a policy fetch that prevents the next start."""
+    for _ in range(2):
+        spec, invocation = _labelled(accounts, monkeypatch)
+        admitted = worker._admit_invocation(spec, invocation, {})
+        subprocess.run(admitted.argv, env=admitted.env, cwd=spec.worktree, input=admitted.stdin,
+                       capture_output=True, timeout=30, check=True)
+    assert len(_calls(accounts, "run")) == 2
+    _private_json(accounts.config_dir / "remote-settings.json", {})
+    with pytest.raises(ValueError, match="claude_account_policy_cache_present"):
+        worker._admit_invocation(*_labelled(accounts, monkeypatch), {})
+
+
+@pytest.mark.parametrize("target", ["account", "worker"])
+def test_writer_refuses_policy_link_appearing_after_admission(accounts, monkeypatch, target):  # noqa: F811
+    """Defect class: a policy entry added to either input after verification evades the launch guard."""
+    from lu_machinery.agent_runtime import env_sanitize
+
+    spec, invocation = _labelled(accounts, monkeypatch)
+    admitted = worker._admit_invocation(spec, invocation, {})
+    root = accounts.config_dir if target == "account" else Path(admitted.env["CLAUDE_CONFIG_DIR"])
+    (root / "remote-settings.json").symlink_to(root / "absent")
+    result = subprocess.run(admitted.argv, env=admitted.env, cwd=spec.worktree, input=admitted.stdin,
+                            capture_output=True, timeout=30, check=False)
+    assert result.returncode == env_sanitize.CLAUDE_LAUNCH_GUARD_EXIT
+    assert not _calls(accounts, "run")
+
+
+def test_rejected_rotation_leaves_no_access_for_a_running_task(timed_logins, accounts, monkeypatch):  # noqa: F811
+    """Defect class: a running task can read a rejected replacement or fall back to a revoked login."""
+    admitted = worker._admit_invocation(*_labelled(accounts, monkeypatch), {})
+    view = Path(admitted.env["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+    assert view.exists()
+    cli = timed_logins.renew_cli
+    cli.write_text(cli.read_text().replace('subscriptionType="max"', 'subscriptionType="pro"'))
+    assert timed_logins.timer._claude_round("b", renew=True)[0]["code"] == "claude_account_renewal_refused"
+    assert not view.exists()
+    assert timed_logins.calls.read_text().split() == ["b"]
+
+
+@pytest.mark.parametrize("label", ["a", "b"])
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_running_task_sees_verified_rotation_without_receiving_renewal(
+    timed_logins, accounts, monkeypatch, tmp_path, label, mode,  # noqa: F811
+):
+    """Defect class: the same open task keeps the revoked access, or reads unverified access during renewal."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from lu_machinery.dispatcher import write_boundary
+
+    spec, invocation = _labelled(accounts, monkeypatch, label=label, mode=mode)
+    if mode == "read-only":
+        invocation.env[write_boundary.BROKER_ENV] = write_boundary._BROKER_INSIDE
+    admitted = worker._admit_invocation(spec, invocation, {})
+    if mode == "read-only":
+        args = SimpleNamespace(claude_login=str(timed_logins.homes[label]), worktree=spec.worktree, scratch=tmp_path, mode=mode)
+        projection, _ = write_boundary._Boundary(args, {})._claude_login(accounts.home, spec.worktree)
+        view = projection[0]
+    else:
+        view = Path(admitted.env.get("CLAUDE_CONFIG_DIR") or timed_logins.homes[label])
+    access = view / ".credentials.json"
+    timer = timed_logins.timer
+    prove = timer._prove_claude_login
+    verifying, finish, reading = Event(), Event(), Event()
+
+    def pause(record, account):
+        if timed_logins.calls.exists():
+            verifying.set()
+            assert finish.wait(10)
+        prove(record, account)
+
+    def read():
+        reading.set()
+        return json.loads(access.read_text())["claudeAiOauth"]
+
+    before = read()
+    reading.clear()
+    monkeypatch.setattr(timer, "_prove_claude_login", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        renewed = pool.submit(timer._claude_round, label, renew=True)
+        try:
+            assert verifying.wait(10)
+            # A non-blocking open proves the kernel is holding readers until verification.
+            with pytest.raises(BlockingIOError):
+                os.close(os.open(access, os.O_RDONLY | os.O_NONBLOCK))
+            waiting = pool.submit(read)
+            assert reading.wait(10)
+        finally:
+            finish.set()
+        assert renewed.result()[1]
+        during = waiting.result()
+    assert during == read()
+    assert during["accessToken"] != before["accessToken"]
+    assert all("refreshToken" not in item for item in (before, during))
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in admitted.env
+    assert timed_logins.calls.read_text().split() == [label]
 
 
 def test_placed_expiry_relaunches_once_on_the_same_peer(tmp_path, monkeypatch):

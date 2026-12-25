@@ -781,9 +781,119 @@ def _renewal_round(label: str) -> tuple[dict[str, Any], bool]:
     return {**report[0], "renewed": renewed, "renewal": problem}, problem not in named
 
 
-# An eight-hour login should cover a six-hour dispatch even just before the next ten-minute tick.
-_CLAUDE_RENEW_BEFORE_S = 6.5 * 3600  # not-a-parameter: six hours plus three timer ticks
+# Active tasks read the new access record without needing admission again.
+_CLAUDE_RENEW_BEFORE_S = 3600  # not-a-parameter: six ten-minute ticks, including three for late renewal
 _CLAUDE_FILE = ".credentials.json"
+
+
+def _access_name(owner: str) -> str:
+    if not isinstance(owner, str) or not claude._CLAUDE_ACCOUNT_UUID_RE.fullmatch(owner):
+        raise ClaudeAccountRefused("claude_account_unverified")
+    # A new owner of the same label must never update a previous owner's running tasks.
+    return ".worker-access-" + hashlib.sha256(owner.encode()).hexdigest()
+
+
+@contextlib.contextmanager
+def _access_directory(lock: int, owner: str, *, create: bool = True) -> Iterator[int]:
+    """Only this directory, mounted read-only, may be shared with a confined reader."""
+    name = _access_name(owner)
+    if create:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, 0o700, dir_fd=lock)
+    directory = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=lock)
+    try:
+        info = os.fstat(directory)
+        if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
+                or set(os.listdir(directory)) - {_CLAUDE_FILE}):
+            raise ClaudeAccountRefused("claude_account_config_dir_not_private")
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _access_bytes(record: dict) -> bytes:
+    from lu_machinery.agent_runtime.env_sanitize import claude_access_record
+
+    return json.dumps({"claudeAiOauth": claude_access_record(record)}, allow_nan=False).encode()
+
+
+def _publish_access(lock: int, directory: int, data: bytes) -> None:
+    """Stage outside the mounted directory. A crash must never expose an extra file."""
+    from lu_machinery.dispatcher.write_boundary import _replace_below
+
+    name = f".access-ready-{os.urandom(16).hex()}"
+    _replace_below(lock, name, data)
+    try:
+        os.replace(name, _CLAUDE_FILE, src_dir_fd=lock, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=lock)
+
+
+def claude_worker_access(home: Path, lock: int, owner: str, record: dict) -> Path:
+    """Seed or repair the shared access-only view under the same lock as renewal."""
+    with _access_directory(lock, owner) as directory:
+        _publish_access(lock, directory, _access_bytes(record))
+    return home / _access_name(owner)
+
+
+def checked_claude_access(login: Path, home: Path) -> Path:
+    """Only mount a private directory containing exactly the selected access-only record."""
+    with _login_lock(login) as lock:
+        config = home if login == home / ".claude" else login
+        owner = claude._claude_config_account_uuid(config / ".claude.json")
+        selected = claude._claude_oauth_record(Path(_CLAUDE_FILE), dir_fd=lock)
+        if not owner or not selected:
+            raise ClaudeAccountRefused("claude_account_credentials_missing")
+        with _access_directory(lock, owner, create=False) as directory:
+            projected = claude._read_private_bytes(
+                Path(_CLAUDE_FILE), dir_fd=directory, limit=claude._CLAUDE_PRIVATE_RECORD_MAX_BYTES,
+                code="claude_account_credentials",
+            )
+            path = login / _access_name(owner)
+            if (not os.path.samestat(path.stat(follow_symlinks=False), os.fstat(directory))
+                    or projected != _access_bytes(selected[1])):
+                raise ClaudeAccountRefused("claude_account_settings_changed")
+            return path
+
+
+@contextlib.contextmanager
+def _renewing_access(lock: int, owner: str) -> Iterator[Callable[[dict], None]]:
+    """A CLI retry can arrive after revocation but before the replacement is verified.
+
+    Publish a leased, empty inode before the exchange. Opens wait in the kernel.
+    On success, atomic rename serves new opens, and the leased inode serves those
+    already waiting. Failure or process death releases waiters without a credential.
+    """
+    with _access_directory(lock, owner) as directory:
+        # Stage outside the directory exposed to readers, on the same filesystem.
+        name = f".access-pending-{os.urandom(16).hex()}"
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600, dir_fd=lock)
+        try:
+            if signal.getsignal(signal.SIGURG) not in (signal.SIG_DFL, signal.SIG_IGN):
+                raise ClaudeAccountRefused("claude_account_renewal_failed")
+            # Like storage.generations, avoid the default terminating SIGIO notification.
+            fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            os.replace(name, _CLAUDE_FILE, src_dir_fd=lock, dst_dir_fd=directory)
+
+            def publish(record: dict) -> None:
+                data = _access_bytes(record)
+                _publish_access(lock, directory, data)
+                with os.fdopen(fd, "wb", closefd=False) as waiting:
+                    waiting.write(data)
+
+            try:
+                yield publish
+            finally:
+                # A failed exchange leaves neither a stale nor a partial record.
+                if os.path.samestat(os.fstat(fd), os.stat(_CLAUDE_FILE, dir_fd=directory, follow_symlinks=False)):
+                    os.unlink(_CLAUDE_FILE, dir_fd=directory)
+        finally:
+            os.close(fd)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=lock)
 
 
 def _claude_record(directory: int) -> dict:
@@ -916,9 +1026,17 @@ def _claude_round(label: str, *, renew: bool) -> tuple[dict[str, Any], bool]:
             if not renew or end - time.time() > _CLAUDE_RENEW_BEFORE_S:
                 _prove_claude_login(current, account)
             if end - time.time() <= _CLAUDE_RENEW_BEFORE_S:
-                new = _exchange_claude_login(home, lock, label, account, current, renew=renew)
-                renewed = new is not current
-                end = new["expiresAt"] / 1000
+                if renew:
+                    with _renewing_access(lock, account["accountUuid"]) as publish:
+                        new = _exchange_claude_login(home, lock, label, account, current, renew=True)
+                        publish(new)
+                    renewed = True
+                    end = new["expiresAt"] / 1000
+                else:
+                    _exchange_claude_login(home, lock, label, account, current, renew=False)
+            elif renew:
+                # Repair an interruption between durable login and access publication.
+                claude_worker_access(home, lock, account["accountUuid"], current)
     except ClaudeAccountRefused as exc:
         code = exc.code
     except (CodexAccountRefused, OSError, ValueError, OverflowError, RecursionError):

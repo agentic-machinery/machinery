@@ -125,10 +125,19 @@ server needs the Claude CLI in the timer's search path, write access to its own 
 and enough time to finish the exchanges. Allow at least eight minutes for a stop. Never run a manual
 renewal or test against an owner's login. Use the synthetic timer and worker fixtures.
 
-- A new login lasts eight hours. Renewal starts with six and a half hours left so that even a six-hour
-  run starting just before the next tick has time to finish. A missed window or a longer task can still
-  exhaust its access. A failed start with an unambiguous expired session gets one fresh admission on
-  the same account and server. An attempt that has done work is never replayed automatically.
+- A new login lasts eight hours. Renewal starts with one hour left, allowing six scheduled ticks.
+  A failed start with an unambiguous expired session gets one fresh admission on the same account
+  and server. An attempt that has done work is never replayed automatically.
+- Reading and writing tasks see only the current access record and its plan. The timer alone renews
+  the login. It takes a Linux write lease on a new, empty file before the exchange, so a CLI retry
+  waits for verification. A rejected exchange leaves no usable replacement. A missing or unreadable
+  view needs investigation. Check filesystem lease support and account directory permissions.
+  Never populate the view by hand.
+- When upgrading from fixed access, drain old tasks before resuming the timer. If a consumer account
+  is blocked by policy files, keep it idle. Verify the owner, organisation, subscription and incident
+  inventory first. Privately quarantine only the five confirmed incident cache files for account b.
+  Stop on unexpected entries or a managed plan. Leave the login, settings, journal and recovery
+  state intact. Confirm two consecutive writes and a read, checking for new policy state after each.
 - The timer locks the account directory, checks the account and plan, and uses Claude Code's
   [noninteractive login exchange](https://code.claude.com/docs/en/env-vars) in a private recovery
   directory. It saves only a newer login with the same owner, plan and scopes. A later tick can finish
