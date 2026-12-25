@@ -14,7 +14,8 @@ requires the adopted product ``uv.lock`` to pin that wheel.
 Every gate calls the existing machinery implementation rather than copying gate logic.
 Any ambiguity, moved head, rejected or unreadable review, red check, or queue ejection stops
 advancement for that release version and sends one message. A review start that admission defers, or a
-review checkout that cannot be read, is tried again on the next runs first, up to a limit.
+review checkout that cannot be read, is tried again on the next runs first, up to a limit. A window cut that
+admission refuses for now (``release_cut.EXIT_NOT_ADMITTED``) is tried again until its window closes.
 """
 
 from __future__ import annotations
@@ -1168,6 +1169,14 @@ def run_canary_rollout(
     )
 
 
+def _active_window(settings: AdvanceSettings, now: dt.datetime) -> str | None:
+    if not settings.scheduled_cut:
+        return None
+    return release_cut.active_release_window(
+        now, windows=settings.windows_utc, grace_minutes=settings.window_grace_minutes,
+    )
+
+
 def _retry_stranded_window_alerts(
     ports: AdvancePorts,
     state_dir: Path,
@@ -1184,11 +1193,7 @@ def _retry_stranded_window_alerts(
     windows_state = state.get("windows")
     if not isinstance(windows_state, dict):
         return
-    active = (
-        release_cut.active_release_window(now, windows=settings.windows_utc, grace_minutes=settings.window_grace_minutes)
-        if settings.scheduled_cut
-        else None
-    )
+    active = _active_window(settings, now)
     for slot, record in sorted(windows_state.items()):
         if (
             slot == active
@@ -1207,6 +1212,41 @@ def _retry_stranded_window_alerts(
         _save_state(state_dir, state)
 
 
+def _close_waiting_window(
+    ports: AdvancePorts,
+    state_dir: Path,
+    state: dict[str, Any],
+    settings: AdvanceSettings,
+    release: ReleaseInfo | None,
+    *,
+    now: dt.datetime,
+) -> AdvanceReport | None:
+    """Stop, with one notice, a window that closed while its cut was still waiting for admission."""
+    windows_state = state.get("windows")
+    if not isinstance(windows_state, dict):
+        return None
+    active = _active_window(settings, now)
+    for slot, record in sorted(windows_state.items()):
+        if slot == active or not isinstance(record, dict) or record.get("status") != "waiting":
+            continue
+        version = str(record.get("version") or "")
+        if release is not None and release.version == version:  # someone cut it by hand meanwhile
+            record["status"] = "cut_skipped"
+            _save_state(state_dir, state)
+            continue
+        return _halt_window_and_notify(
+            ports,
+            state_dir,
+            state,
+            windows_state,
+            window_slot=slot,
+            version=version,
+            step=str(record.get("step") or "scheduled_cut_start"),
+            reason=f"window {slot} closed after {record.get('tries')} refused tries; the last one: {record.get('reason')}",
+        )
+    return None
+
+
 def _maybe_trigger_scheduled_cut(
     ports: AdvancePorts,
     state_dir: Path,
@@ -1217,11 +1257,7 @@ def _maybe_trigger_scheduled_cut(
     x_agent: str | None,
 ) -> AdvanceReport | None:
     """Evaluate a scheduled 04:00/17:00 UTC cut window when idle and ``scheduled_cut`` is enabled."""
-    if not settings.scheduled_cut:
-        return None
-    window_slot = release_cut.active_release_window(
-        now, windows=settings.windows_utc, grace_minutes=settings.window_grace_minutes,
-    )
+    window_slot = _active_window(settings, now)
     if window_slot is None:
         return None
 
@@ -1248,12 +1284,13 @@ def _maybe_trigger_scheduled_cut(
                 version=str(prior.get("version")) if prior.get("version") else None,
                 notified=notified,
             )
-        return AdvanceReport(
-            status="idle",
-            step="window_already_handled",
-            detail=f"scheduled window {window_slot} already handled ({prior_status})",
-            version=str(prior.get("version")) if prior.get("version") else None,
-        )
+        if prior_status != "waiting":
+            return AdvanceReport(
+                status="idle",
+                step="window_already_handled",
+                detail=f"scheduled window {window_slot} already handled ({prior_status})",
+                version=str(prior.get("version")) if prior.get("version") else None,
+            )
 
     if not (hasattr(ports, "scheduled_cut_candidate") and hasattr(ports, "start_scheduled_cut")):
         raise AdvanceConfigError("scheduled_cut enabled but ports do not implement scheduled cut hooks")
@@ -1324,6 +1361,23 @@ def _maybe_trigger_scheduled_cut(
         )
     try:
         cut_skip_reason = cut_ports.start_scheduled_cut(resolved_x_agent, window_slot=window_slot)
+    except AdvanceRetryError as exc:
+        tries = 1 + (int(prior.get("tries") or 0) if isinstance(prior, dict) else 0)
+        windows_state[window_slot] = {
+            "status": "waiting",
+            "version": decision.version,
+            "head": candidate.head,
+            "step": exc.step,
+            "reason": _single_line(exc.reason, _STOP_REASON_CHARS),
+            "tries": tries,
+        }
+        _save_state(state_dir, state)
+        return AdvanceReport(
+            status="waiting",
+            step=exc.step,
+            detail=f"window {window_slot}: trying again on the next run (tries so far: {tries}): {_single_line(exc.reason)}",
+            version=decision.version,
+        )
     except AdvanceStopError as exc:
         return _halt_window_and_notify(
             ports,
@@ -1961,6 +2015,9 @@ def advance_release(
         state = _load_state(resolved_state_dir)
         _retry_stranded_window_alerts(ports, resolved_state_dir, state, settings, now=effective_now)
         release = ports.latest_release(ports.machinery_repo)
+        closed = _close_waiting_window(ports, resolved_state_dir, state, settings, release, now=effective_now)
+        if closed is not None:
+            return closed
         if release is None:
             scheduled_report = _maybe_trigger_scheduled_cut(
                 ports, resolved_state_dir, state, settings, now=effective_now, x_agent=x_agent,
@@ -2935,10 +2992,10 @@ class LiveAdvancePorts:
         )
         proc = self._run(argv, cwd=self.primary, env=env, timeout=3600)
         if proc.returncode != 0:
-            raise AdvanceStopError(
-                "scheduled_cut_start",
-                f"release_cut cut --scheduled exited {proc.returncode} in window {window_slot}: {_cut_failure(proc)}",
-            )
+            reason = f"release_cut cut --scheduled exited {proc.returncode} in window {window_slot}: {_cut_failure(proc)}"
+            if proc.returncode == release_cut.EXIT_NOT_ADMITTED:
+                raise AdvanceRetryError("scheduled_cut_start", reason, cause="admission")
+            raise AdvanceStopError("scheduled_cut_start", reason)
         skipped = _CUT_SKIP_LINE_RE.search(proc.stdout or "")
         return skipped.group(1) if skipped else None
 
