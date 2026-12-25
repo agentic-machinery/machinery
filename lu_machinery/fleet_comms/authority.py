@@ -2457,7 +2457,8 @@ class AuthorityService:
             "thread_id": thread_id or "",
             "in_reply_to": in_reply_to or "",
             "correlation_id": correlation_id or "",
-            "provenance": provenance_data,
+            # The page is a label the store adds, not part of what was sent: a retry may read another one, or none.
+            "provenance": {name: value for name, value in provenance_data.items() if name != "Page"},
             "deadline_at": deadline or "",
             "imported_source": imported_source or "",
         }
