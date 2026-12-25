@@ -1967,10 +1967,11 @@ const section = extra => ({source: 'task_store', state: 'fresh', age_s: 5, bound
   row({task_id: 'job-4', title: null, state: 'waiting', server: null, limits: ['write_workers', 'new_code'], age_s: 120}),
   row({task_id: 'job-5', title: 'Review', state: 'waiting_gone', server: null, limits: ['load'], age_s: 60}),
   row({task_id: 'job-6', title: null, title_withheld: true, agent: 'opencode', endpoint: 'openai-b', state: 'gone'}),
+  row({task_id: 'job-7', agent: 'codex', claude_account: null, codex_account: 'b-sub'}),
 ], ...extra});
 const html = renderBriefRunning(section({}));
 const rows = html.split('<li ').slice(1);
-assert.equal(rows.length, 6);
+assert.equal(rows.length, 7);
 assert.match(html, /count"><strong>4<\/strong> agents running: 3 on main, 1 on unknown server · <strong>1<\/strong> waiting to start/);
 assert.match(rows[4], /Start gone[\s\S]*Review[\s\S]*waits 1m/);
 assert.match(rows[5], /Process gone[\s\S]*Title withheld[\s\S]*job-6[\s\S]*OpenAI API b/);
@@ -1986,6 +1987,7 @@ assert.match(renderBriefRunning(undefined), /Unknown who is working/);
 assert.match(renderBriefRunning(section({state: 'partial', reason: 'some_task_records_unreadable'})), /Not complete: some task records unreadable[\s\S]*At least <strong>4/);
 assert.match(renderBriefRunning(section({state: 'partial', reason: 'other_servers_own_tasks_unknown', unseen_servers: ['host-peer']})),
   /Not complete: tasks that host-peer started itself are not known/);
+assert.match(renderBriefRunning(section({other_servers: ['host-peer']})), /host-peer reports no more than the name[\s\S]*none that still waits there/);
 assert.match(renderBriefRunning(section({waiting: null})), /queue unknown/);
 assert.match(renderBriefRunning(section({age_s: 200})), /Unknown who is working now. Last seen:<\/span> <strong>4/);
 assert.match(renderChips({running: section({})}), /4[\s\S]*working/);

@@ -19,7 +19,7 @@ from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
-from lu_machinery.api import config, delegate_router, panel_values
+from lu_machinery.api import config, delegate_router, git_hygiene_router, panel_values
 from lu_machinery.api.delegate_router import _derived_task_status
 from lu_machinery.api.fleet_workers_models import (
     _AGENT_RE,
@@ -716,9 +716,13 @@ def collect_local_workers_for_reporter(
     *,
     tasks_dir: Path | None = None,
     now: datetime | None = None,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     clock = now or datetime.now(UTC)
-    workers = collect_delegate_workers(tasks_dir or delegate_router._tasks_dir(), now=clock)
+    store = tasks_dir or delegate_router._tasks_dir()
+    failures: list[OSError] = []
+    workers = collect_delegate_workers(store, now=clock, on_error=lambda _path, error: failures.append(error))
+    if not os.access(store, os.R_OK | os.X_OK) or any(not isinstance(error, FileNotFoundError) for error in failures):
+        return None  # reported as unknown: no rows would read as an idle server
     return [worker_row_dict(item.row) for item in workers[:200]]
 
 
@@ -797,20 +801,25 @@ def _changed_at(directory: Path) -> float:
         return 0.0
 
 
-def _queued_starts(tasks_dir: Path) -> tuple[list[dict[str, Any]], bool]:
-    """The starts that wait, and whether every ticket could be read; the queue itself skips a damaged one."""
+def _queued_starts(tasks_dir: Path) -> tuple[list[dict[str, Any]], set[str], bool]:
+    """The starts that wait, those whose task record already speaks for them, and whether every ticket could be read.
+
+    The queue itself skips a damaged ticket.
+    """
+    seen: set[str] = set()
     try:
         for name in os.listdir(tasks_dir / queue.DIRECTORY):
             try:
                 if name.endswith(".json"):
-                    placement._read_json(tasks_dir / queue.DIRECTORY / name)
+                    seen.add(placement._read_json(tasks_dir / queue.DIRECTORY / name)["task_id"])
             except FileNotFoundError:  # it started or ended meanwhile
                 continue
-        return queue.rows(tasks_dir), True
+        waiting = queue.rows(tasks_dir)
+        return waiting, seen - {start["task_id"] for start in waiting}, True
     except FileNotFoundError:  # nothing ever waited here
-        return [], True
+        return [], set(), True
     except (OSError, ValueError, KeyError):
-        return [], False
+        return [], set(), False
 
 
 def _peer_work(ctx: MonitorContext, now: datetime) -> tuple[list[dict[str, Any]], list[str]]:
@@ -840,36 +849,45 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
 
     Titles are the briefs' own words, ``private`` marks work that no registered public repository covers and
     ``repository`` is the registry key, so this view is for the local-only brief: the workers route is open to public
-    readers and never serves it. ``total`` counts running and starting tasks, ``waiting`` the starts that still wait.
+    readers and never serves it. ``total`` counts running and starting tasks, ``waiting`` the starts that still wait;
+    a row whose process is gone is in neither.
     """
     tasks_dir = delegate_router._tasks_dir(ctx)
     # The queue first, then the records: a start that leaves the queue in between is then in the records, never in
     # neither. The collector's inventory is older than this read when another job pinned it, so a queue that changed
-    # since then needs the records as they are now, read outside that inventory.
-    queued, queue_readable = _queued_starts(tasks_dir)
+    # since then, or a start whose record it lacks, needs the records as they are now, read outside that inventory.
+    queued, answered, queue_readable = _queued_starts(tasks_dir)
     batch = collector_task_batch(tasks_dir)
     pinned_at = batch.started_at if batch is not None else None
-    if pinned_at is not None and _changed_at(tasks_dir / queue.DIRECTORY) >= pinned_at - _CLOCK_SLACK_S:
+    scan = delegate_router._active_snapshot_tasks(ctx)
+    if pinned_at is not None and (
+        _changed_at(tasks_dir / queue.DIRECTORY) >= pinned_at - _CLOCK_SLACK_S
+        or answered - {record.get("task_id") for _path, record in scan["active_records"] or ()}
+    ):
         scan = Context().run(delegate_router._active_snapshot_tasks, ctx)
-    else:
-        scan = delegate_router._active_snapshot_tasks(ctx)
     active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
     peers, unseen = _peer_work(ctx, datetime.now(UTC))
     catalog = cache(delegate_router._fleet_catalog)
     projects = config.monitor_projects()
+    confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
 
     def row(record: Mapping[str, Any], *, title: str | None, state: str) -> dict[str, Any]:
         claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
+        if claimed in catalog():  # a queue ticket holds the registry key alone
+            claimed = catalog()[claimed].local_name
         shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
         private = record_visibility(record, repos=catalog()) != PUBLIC
+        repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"]), None)
+        # The registry calls the repository public; its title waits until GitHub's last reading does too.
+        withheld = title is not None and not private and repository not in confirmed
         return {
             **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
                                              "claude_account", "agy_account")},
             # The panel names the default account where the record names none.
             "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
             "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
-            "repository": next((key for key, repo in catalog().items() if repo.local_name == shown["repo"]), None),
-            "title": None if private else title, "private": private, "state": state, "limits": [], "depth": 0,
+            "repository": repository, "title": None if private or withheld else title, "title_withheld": withheld,
+            "private": private, "state": state, "limits": [], "depth": 0,
             "server": _work_server(record), "started_at": panel_values.timestamp(record.get("started_at")),
         }
 
@@ -888,8 +906,8 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     for peer in peers:  # a placed run is in both stores; one that main has settled may still be in the last report
         if peer["task_id"] not in items and not (tasks_dir / f"{peer['task_id']}.json").exists():
             unknown = row({"agent": peer["agent"]}, title=None, state=peer["state"])
-            items[peer["task_id"]] = (None, {**unknown, "private": False, **peer})
-    total, waiting = len(items), 0
+            items[peer["task_id"]] = (None, {**unknown, "private": None, **peer})
+    total, waiting = sum(item["state"] != "gone" for _parent, item in items.values()), 0
     for start in queued:
         if start["task_id"] in items:
             continue
@@ -901,8 +919,9 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         items[start["task_id"]] = (start["submitter"], item)
     return {
         "readable": active is not None, "complete": not scan["coordinator_incomplete"],
-        "queue_readable": queue_readable, "unseen_servers": unseen, "total": total, "waiting": waiting,
-        "items": _below_their_starter(items),
+        "queue_readable": queue_readable, "unseen_servers": unseen, "total": total,
+        "other_servers": [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()],
+        "waiting": waiting, "items": _below_their_starter(items),
     }
 
 

@@ -1534,8 +1534,8 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     assert orient_steering.build_brief(ctx, now=_NOW)["running"]["state"] == "unknown"
 
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
-            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub"}
-    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "total": 1, "waiting": 0, "items": [item]}
+            "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "title_withheld": False}
+    work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "other_servers": [], "total": 1, "waiting": 0, "items": [item]}
     monkeypatch.setattr(fleet_workers_router, "stored_running_work", lambda _ctx: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
     assert (unconfirmed["title"], unconfirmed["title_withheld"]) == (None, True)

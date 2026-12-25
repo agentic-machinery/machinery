@@ -160,6 +160,8 @@ def _load(path: Path, run_nonce: str | None = None) -> Ticket | None:
         ticket = placement._read_json(path)
     except (FileNotFoundError, ValueError):  # writes are atomic: a damaged file is no ticket and must stop nobody
         return None
+    if not isinstance(ticket.get("title"), str):  # an older release wrote none
+        ticket["title"] = None
     return ticket if run_nonce in (None, ticket["run_nonce"]) else None
 
 
@@ -245,13 +247,17 @@ def view(ticket: Ticket, tasks: Path | None = None) -> dict[str, Any]:
         "status": "queued", "waiter_alive": _alive(ticket), "priority": "review" if ticket["review"] else "ordinary",
         "position": (len(_ahead(ticket, ticket["servers"], tasks))
                      + len(_ahead_on_meter(ticket, ticket.get("meter"), tasks)) + 1),
-        "writer_run": ticket.get("writer_run"), "title": ticket.get("title"),  # a ticket of an older release has none
+        "writer_run": ticket.get("writer_run"),
     }
 
 
 def rows(tasks: Path) -> list[dict[str, Any]]:
-    """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false."""
-    return [view(ticket, tasks) for ticket in tickets(tasks) if not _answered(_own_record(ticket, tasks))]
+    """The starts that still wait, first in line first, for the Monitor. Reads only; a dead one has ``waiter_alive`` false.
+
+    ``title`` is for a reader that checks the repository against GitHub first, so ``status`` and ``wait`` do not show it.
+    """
+    return [{**view(ticket, tasks), "title": ticket["title"]}
+            for ticket in tickets(tasks) if not _answered(_own_record(ticket, tasks))]
 
 
 def _settle(ticket: Ticket, error: str) -> bool:
