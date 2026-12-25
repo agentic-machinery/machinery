@@ -115,6 +115,25 @@ def test_keyword_urgency_cannot_override_triage_or_suppress_confirmed_exposure()
     assert persist.persist_items([signal], {}, dry_run=True)["items"][0]["urgency"] == "urgent"
 
 
+def test_known_advisory_later_in_kev_is_promoted_and_alerted_once(tmp_path: Path) -> None:
+    item = replace(_sample_item(urgency="daily"), collector="advisories", in_kev=True)
+    alerts: list[str] = []
+
+    def publish(body: str, _key: str) -> dict[str, Any]:
+        alerts.append(body)
+        return {"ok": True}
+
+    for _ in range(2):
+        run = runner.run_intake(
+            collectors=("advisories",), existing_keys={item.event_key}, state_dir=tmp_path,
+            collector_overrides={"advisories": lambda: CollectorResult("advisories", "ok", (item,))},
+            direct_add_fn=lambda *_a, **_kw: {"created": False}, cto_publisher=publish,
+        )
+        assert run["persistence"]["items"][0]["urgency"] == "urgent"
+        assert run["unseen_total"] == 0
+    assert len(alerts) == 1 and item.event_key in alerts[0]
+
+
 def test_cto_alert_fires_once_for_high_impact_and_stays_silent_otherwise() -> None:
     """Defect class: CTO Fleet Comms alerted when no HIGH items exist, or multiple spam alerts sent for one run."""
     low_item = _sample_item(key="cli:codex:0.50.0", urgency="daily", severity="low")

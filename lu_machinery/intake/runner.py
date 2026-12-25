@@ -237,8 +237,10 @@ def run_intake(
 
     # news_store merges the higher urgency on conflict. Re-adding a known item
     # without its original verdict would undo a LOW or MEDIUM classification.
+    # Confirmed exposure can change after first sight, e.g. a later KEV listing.
+    actionable = [i for i in all_items if i.event_key not in known_keys or i.in_kev or i.active_exposure]
     persistence = persist_items(
-        unseen_items,
+        actionable,
         verdicts,
         dry_run=dry_run,
         conn=news_conn,
@@ -246,11 +248,11 @@ def run_intake(
         direct_add_fn=direct_add_fn,
     )
 
-    # Alert CTO on newly unseen HIGH-impact items plus any previously queued pending_high items
-    # whose prior publish failed, marking keys alerted only AFTER publish succeeds.
+    # The daily command supplies durable state to suppress repeats and retry pending alerts.
+    # Stateless callers have only the news keys for deduplication.
     try:
         alert = alert_cto_if_high(
-            unseen_items,
+            actionable if state_dir is not None else unseen_items,
             verdicts,
             dry_run=dry_run,
             publisher=cto_publisher,
