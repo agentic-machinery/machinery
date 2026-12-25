@@ -738,9 +738,9 @@ def alert_broken_logins() -> None:
             if row["code"] != "codex_account_unbound":
                 _seen.add(account)
             due = row["alert"] or (row["code"] == "codex_account_unbound" and account in _seen)  # its binding is gone
-            if row["version"] or row["code"] is None:
-                _broken_since.pop(account, None)
-            elif due:  # there is no file that could tell this time from the last one
+            if row["account"] is not None and (row["version"] or row["code"] is None):
+                _broken_since.pop(account, None)  # its login file is there again
+            elif due and not row["version"]:  # there is no file that could tell this time from the last one
                 row["version"] = int(_broken_since.setdefault(account, time.time()))
             key = (*account, row["version"], row["code"])
             if due and key not in _alerted and _alert(server, row):

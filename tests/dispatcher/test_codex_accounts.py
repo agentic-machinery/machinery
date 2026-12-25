@@ -676,6 +676,22 @@ def test_each_outage_raises_its_own_alert(codex_provider, alerts, monkeypatch):
         assert len(alerts.sent) == alerted
 
 
+def test_each_long_silence_of_a_peer_is_one_alert(codex_provider, alerts, monkeypatch):
+    """Defect class: the clock of a silence starts again at every question, so a server that is gone stays unnoticed."""
+    ahead = [0.0]
+    monkeypatch.setattr(codex_accounts, "time", SimpleNamespace(time=lambda: time.time() + ahead[0]))
+    codex_provider.write(_login("key-1", days=9))
+    for alerted in (1, 2):
+        alerts.peers["peer-w"] = None
+        for minutes, sent in ((0, alerted - 1), (20, alerted - 1), (20, alerted), (20, alerted)):
+            ahead[0] += minutes * 60.0
+            alerts.round()
+            assert len(alerts.sent) == sent
+        alerts.peers["peer-w"] = []
+        ahead[0] += 60.0
+        alerts.round()
+
+
 def test_a_missing_account_is_an_alert_only_where_it_was_expected(codex_provider, alerts, monkeypatch, tmp_path):
     """Defect class: a server that never had an account raises an alert for it, or one that lost its account none."""
     codes = lambda: [row["code"] for row in codex_accounts.login_reports()]  # noqa: E731
