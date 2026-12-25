@@ -518,8 +518,8 @@ def read_task_record_bytes_with_stat(
 
 _TASK_INDEX_HEADER = "# task-index-v1"
 _TASK_INDEX_DIR_NAME = "dispatcher-cache"
-_TASK_INDEX_SETTLE_S = 2.0
-_TASK_INDEX_MIN_FILES = 64
+_TASK_INDEX_SETTLE_S = 2.0  # not-a-parameter: filesystem timestamp settle guard matching dispatch_admission
+_TASK_INDEX_MIN_FILES = 64  # not-a-parameter: internal directory-size threshold for maintaining the index file
 _TASK_INDEX_BAD_CHARS = ("\t", "\n", "\r", "\x00")
 _TASK_INDEX_ACTIVE = frozenset({"spawning", "running"})
 _TASK_INDEX_OPTIONAL_STR_FIELDS = (
