@@ -462,6 +462,7 @@ def _resolve_role(
     family: str | None = None,
     context: dict[str, Any] | None = None,
     health: dict[str, Any] | None = None,
+    _compute_digest: bool = True,
 ) -> RoleResolution:
     """The shared resolver implementation, also used while validating authored references.
 
@@ -691,9 +692,13 @@ def _resolve_role(
                 candidates.extend(fb_rows)
                 cur_rows = fb_rows
                 fb_name = catalog["seats"][fb_name].get("fallback_seat")
-    digest = hashlib.sha256(
-        json.dumps(catalog, sort_keys=True, separators=(",", ":"), default=str).encode()
-    ).hexdigest()
+    digest = (
+        hashlib.sha256(
+            json.dumps(catalog, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        if _compute_digest
+        else ""
+    )
     return RoleResolution("role-resolution.v1", role, purpose, digest, tuple(candidates))
 
 
@@ -705,7 +710,12 @@ def _role_health_rank(observed: str | None) -> int:
     return _health_rank(observed)
 
 
-def resolve_routing_reference(reference: dict[str, Any], catalog: dict[str, Any]) -> Any:
+def resolve_routing_reference(
+    reference: dict[str, Any],
+    catalog: dict[str, Any],
+    *,
+    _role_cache: dict[tuple[str, str | None], RoleResolution] | None = None,
+) -> Any:
     """Resolve an authored catalog reference with the shared role implementation.
 
     Seat/route filters distinguish alternate transports without creating moving
@@ -714,7 +724,18 @@ def resolve_routing_reference(reference: dict[str, Any], catalog: dict[str, Any]
     if set(reference) - {"role", "seat", "route_name", "transport", "field"}:
         raise ModelCatalogError("routing reference contains unsupported fields")
     role = reference.get("role")
-    result = _resolve_role(role, catalog=catalog, purpose="inspect", transport=reference.get("transport"))
+    transport = reference.get("transport")
+    cache_key = (
+        (role, transport)
+        if _role_cache is not None and isinstance(role, str) and (transport is None or isinstance(transport, str))
+        else None
+    )
+    if cache_key is not None and _role_cache is not None and cache_key in _role_cache:
+        result = _role_cache[cache_key]
+    else:
+        result = _resolve_role(role, catalog=catalog, purpose="inspect", transport=transport, _compute_digest=False)
+        if cache_key is not None and _role_cache is not None:
+            _role_cache[cache_key] = result
     candidates = [
         c
         for c in result.candidates
@@ -754,11 +775,12 @@ def expand_routing_references(catalog: dict[str, Any]) -> dict[str, Any]:
         "formal_cf_defaults",
         "budget_substitution_models",
     )
+    role_cache: dict[tuple[str, str | None], RoleResolution] = {}
 
     def expand(value):
         if isinstance(value, dict):
             if "role" in value and set(value) <= {"role", "seat", "route_name", "transport", "field"}:
-                return resolve_routing_reference(value, catalog)
+                return resolve_routing_reference(value, catalog, _role_cache=role_cache)
             return {key: expand(item) for key, item in value.items()}
         if isinstance(value, list):
             return [expand(item) for item in value]

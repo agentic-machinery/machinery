@@ -865,3 +865,248 @@ def test_bound_week_cannot_bypass_headroom_or_short_window_limits(tmp_path, caps
         assert code == 1 and result["selected"] is None
         if case in ("bad_session", "stale", "reset_passed", "missing_week", "bad_week", "wrong_account", "no_account"):
             assert "MODEL_HEADROOM_USAGE_UNKNOWN" in opus["reason"]
+
+
+def test_recent_review_counts_reads_only_tail_needed_for_published_tasks(tmp_path, monkeypatch) -> None:
+    """Defect class: _published_review_rows scans all historical rows in rows.jsonl instead of
+    stopping once every published task in the active window is resolved."""
+    from lu_machinery.review import reviewer_resolver
+
+    stats = tmp_path / "model-stats"
+    stats.mkdir()
+    now = datetime.now(UTC).replace(microsecond=0)
+    repo = "agentic-machinery/machinery"
+
+    def _row(task_id: str, role: str, model: str, sha: str, pr: int) -> dict[str, object]:
+        return {
+            "schema": "model-stats-row.v1",
+            "task_id": task_id,
+            "harness": "codex" if model == CURRENT_SOL else "claude",
+            "model": model,
+            "effort": "high",
+            "role": role,
+            "class": "code/high" if role == "review" else "code",
+            "status": "done",
+            "repo": "machinery",
+            "repository": repo,
+            "tokens": {"fresh_input": 100, "cached_input": 50, "output": 25},
+            "pr": pr,
+            "pinned_head": sha,
+        }
+
+    with (stats / "rows.jsonl").open("w", encoding="utf-8") as handle:
+        for idx in range(2000):
+            handle.write(json.dumps(_row(f"old-write-{idx:04d}", "write", CURRENT_SOL, f"{idx:040x}", idx + 1)) + "\n")
+        pubs = []
+        for idx in range(5):
+            tid = f"recent-rev-{idx}"
+            sha = f"{idx + 1:040x}"
+            model = CURRENT_SOL if idx % 2 == 0 else CURRENT_OPUS
+            handle.write(json.dumps(_row(tid, "review", model, sha, 5000 + idx)) + "\n")
+            pubs.append({
+                "schema": "review-publication.v1",
+                "task_id": tid,
+                "repository": repo,
+                "pr": 5000 + idx,
+                "head": sha,
+                "verdict": "APPROVED",
+                "published_at": (now - timedelta(hours=idx + 1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            })
+    (stats / "publications.jsonl").write_text("".join(json.dumps(p) + "\n" for p in pubs), encoding="utf-8")
+
+    lines_read = 0
+    orig_reverse = reviewer_resolver._bounded_reverse_ledger_lines
+
+    def _counting_reverse(stream):
+        nonlocal lines_read
+        for line in orig_reverse(stream):
+            lines_read += 1
+            yield line
+
+    monkeypatch.setattr(reviewer_resolver, "_bounded_reverse_ledger_lines", _counting_reverse)
+    counts = reviewer_resolver.read_recent_review_counts(tmp_path, window_days=7, now=now)
+    assert counts == {CURRENT_SOL: 3, CURRENT_OPUS: 2}
+    assert lines_read == 5
+
+
+def test_recent_review_counts_handles_missing_truncated_damaged_and_unicode_escaped_ledgers(tmp_path) -> None:
+    """Defect class (AC-04): reverse ledger scan mishandles missing, empty, truncated, corrupted,
+    oversized, superseded, or Unicode-escaped JSON ledger lines."""
+    from lu_machinery.review import reviewer_resolver
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    # Missing directory and empty files fail closed to {}.
+    assert reviewer_resolver.read_recent_review_counts(tmp_path / "missing", window_days=7, now=now) == {}
+    stats = tmp_path / "model-stats"
+    stats.mkdir()
+    (stats / "publications.jsonl").write_bytes(b"")
+    (stats / "rows.jsonl").write_bytes(b"")
+    assert reviewer_resolver.read_recent_review_counts(tmp_path, window_days=7, now=now) == {}
+
+    repo = "agentic-machinery/machinery"
+    sha_ok = "a" * 40
+    sha_esc = "b" * 40
+    sha_sup = "c" * 40
+    pubs = [
+        {"schema": "review-publication.v1", "task_id": "t-ok", "repository": repo, "pr": 1, "head": sha_ok,
+         "verdict": "APPROVED", "published_at": (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+        {"schema": "review-publication.v1", "task_id": "t-esc", "repository": repo, "pr": 2, "head": sha_esc,
+         "verdict": "APPROVED", "published_at": (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+        {"schema": "review-publication.v1", "task_id": "t-sup", "repository": repo, "pr": 3, "head": sha_sup,
+         "verdict": "APPROVED", "published_at": (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+    ]
+    # Include a truncated trailing line in publications.jsonl (no newline, partial JSON).
+    (stats / "publications.jsonl").write_bytes(
+        b"".join(json.dumps(p).encode("utf-8") + b"\n" for p in pubs) + b'{"schema": "review-publication.v1", "task_id": "cut'
+    )
+
+    valid_ok = {
+        "schema": "model-stats-row.v1", "task_id": "t-ok", "harness": "codex", "model": CURRENT_SOL,
+        "effort": "high", "role": "review", "class": "code/high", "status": "done",
+        "repo": "machinery", "repository": repo,
+        "tokens": {"fresh_input": 10, "cached_input": 0, "output": 5}, "pr": 1, "pinned_head": sha_ok,
+    }
+    valid_esc = {**valid_ok, "task_id": "t-esc", "harness": "claude", "model": CURRENT_OPUS, "pr": 2, "pinned_head": sha_esc}
+    # Escape 'r' in "review" and 't' in "t-esc" via \uXXXX to prove the byte filter never drops Unicode-escaped JSON.
+    esc_line = json.dumps(valid_esc).replace('"review"', '"\\u0072eview"').replace('"t-esc"', '"\\u0074-esc"').encode("utf-8")
+    sup_early = {**valid_ok, "task_id": "t-sup", "pr": 3, "pinned_head": sha_sup}
+    sup_later_other_head = {**sup_early, "pinned_head": "d" * 40}
+    damaged_later_ok = {**valid_ok, "status": "running"}
+    oversized = b'{"schema":"model-stats-row.v1","pad":"' + b"x" * (reviewer_resolver._RECENT_REVIEW_MAX_LINE_BYTES + 16) + b'"}'
+
+    (stats / "rows.jsonl").write_bytes(
+        oversized + b"\n"
+        + json.dumps(valid_ok).encode("utf-8") + b"\n"
+        + b"\xff\xfe not-utf8\n"
+        + json.dumps(damaged_later_ok).encode("utf-8") + b"\n"
+        + esc_line + b"\n"
+        + json.dumps(sup_early).encode("utf-8") + b"\n"
+        + json.dumps(sup_later_other_head).encode("utf-8") + b"\n"
+        + oversized + b"\n"
+        + b'{"schema": "model-stats-row.v1", "task_id": "truncated-tail'
+    )
+
+    counts = reviewer_resolver.read_recent_review_counts(tmp_path, window_days=7, now=now)
+    assert counts == {CURRENT_SOL: 1, CURRENT_OPUS: 1}
+
+
+def test_resolver_24_question_matrix_and_catalog_expansion_parity(tmp_path) -> None:
+    """Defect class (AC-03/AC-05): cached catalog expansion or reverse ledger reading changes
+    resolved reviewers, trace reasons, or full catalog role expansion."""
+    from lu_machinery.config_layer.loader import load_config
+    from lu_machinery.review import model_catalog, reviewer_resolver, role_resolution
+
+    raw_catalog = load_config("model_catalog.yaml", env={}).data
+    cached_expanded = role_resolution.expand_routing_references(raw_catalog)
+
+    # Compare against an uncached reference walk with no shared role_cache.
+    def _uncached_expand(value):
+        if isinstance(value, dict):
+            if "role" in value and set(value) <= {"role", "seat", "route_name", "transport", "field"}:
+                return role_resolution.resolve_routing_reference(value, raw_catalog, _role_cache=None)
+            return {k: _uncached_expand(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_uncached_expand(item) for item in value]
+        return value
+
+    for section in (
+        "execution_routing", "review_candidates", "review_ladders", "review_scheduler",
+        "orchestrator_seats", "formal_cf_defaults", "budget_substitution_models",
+    ):
+        if section in raw_catalog:
+            assert cached_expanded[section] == _uncached_expand(raw_catalog[section]), section
+
+    validated = model_catalog.load_model_catalog()
+    for role in sorted(validated["roles"]):
+        for purpose in ("inspect", "launch"):
+            resolved_role = role_resolution.resolve_role(role, catalog=validated, purpose=purpose)
+            assert resolved_role.catalog_digest and len(resolved_role.catalog_digest) == 64
+
+    # Fixed 24-question matrix across authors, risks, and profiles with a shared ledger.
+    stats = tmp_path / "model-stats"
+    stats.mkdir()
+    now = datetime.now(UTC).replace(microsecond=0)
+    repo = "agentic-machinery/machinery"
+    entries = [
+        ("t1", CURRENT_SOL, "codex", "1" * 40, 1),
+        ("t2", CURRENT_SOL, "codex", "2" * 40, 2),
+        ("t3", CURRENT_OPUS, "claude", "3" * 40, 3),
+        ("t4", "gemini-4-neon", "agy", "4" * 40, 4),
+    ]
+    (stats / "publications.jsonl").write_text(
+        "".join(
+            json.dumps({
+                "schema": "review-publication.v1", "task_id": tid, "repository": repo,
+                "pr": pr, "head": sha, "verdict": "APPROVED",
+                "published_at": (now - timedelta(hours=pr)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }) + "\n"
+            for tid, _m, _h, sha, pr in entries
+        ),
+        encoding="utf-8",
+    )
+    (stats / "rows.jsonl").write_text(
+        "".join(
+            json.dumps({
+                "schema": "model-stats-row.v1", "task_id": tid, "harness": harness, "model": model,
+                "effort": "high", "role": "review", "class": "code/high", "status": "done",
+                "repo": "machinery", "repository": repo,
+                "tokens": {"fresh_input": 100, "cached_input": 50, "output": 25},
+                "pr": pr, "pinned_head": sha,
+            }) + "\n"
+            for tid, model, harness, sha, pr in entries
+        ),
+        encoding="utf-8",
+    )
+    counts = reviewer_resolver.read_recent_review_counts(tmp_path, window_days=7, now=now)
+    assert counts == {CURRENT_SOL: 2, CURRENT_OPUS: 1, "gemini-4-neon": 1}
+
+    snap = {
+        "diagnostics": {"stale": False, "records_loaded": 5},
+        "agents": {
+            "codex": {"status": "healthy", "health": {"healthy": True}},
+            "claude": {"status": "healthy", "health": {"healthy": True}},
+            "agy": {"status": "healthy", "health": {"healthy": True}},
+            "gemini": {"status": "healthy", "health": {"healthy": True}},
+        },
+    }
+    questions = [
+        (CURRENT_OPUS, "low", "code"),
+        (CURRENT_OPUS, "medium", "code"),
+        (CURRENT_OPUS, "high", "code"),
+        (CURRENT_OPUS, "critical", "code"),
+        (CURRENT_OPUS, "medium", "infra"),
+        (CURRENT_OPUS, "critical", "infra"),
+        (CURRENT_OPUS, "high", "ukrainian"),
+        (CURRENT_SOL, "low", "code"),
+        (CURRENT_SOL, "medium", "code"),
+        (CURRENT_SOL, "high", "code"),
+        (CURRENT_SOL, "critical", "code"),
+        (CURRENT_SOL, "medium", "infra"),
+        (CURRENT_SOL, "high", "infra"),
+        (CURRENT_SOL, "critical", "infra"),
+        (CURRENT_SOL, "high", "ukrainian"),
+        ("gemini-4-neon-high", "low", "code"),
+        ("gemini-4-neon-high", "medium", "code"),
+        ("gemini-4-neon-high", "high", "code"),
+        ("gemini-4-neon-high", "critical", "code"),
+        ("gemini-4-neon-high", "high", "infra"),
+        ("gemini-4-neon-high", "critical", "infra"),
+        ("gemini-4-neon-high", "high", "ukrainian"),
+        (f"cursor:{CURRENT_OPUS}", "high", "code"),
+        ("codex:gpt-6.3-astra", "critical", "infra"),
+    ]
+    assert len(questions) >= 20
+    for author, risk, profile in questions:
+        inp = ResolverInputs(
+            author_model=author, review_profile=profile, risk=risk, domain=profile,
+            owned_paths=("ordinary.py",) if profile != "ukrainian" else (),
+            routing_snapshot=snap, claude_account=HOST_ACCOUNT,
+        )
+        res = resolve_reviewer(inp, recent_review_counts=counts)
+        assert res.selected is not None, (author, risk, profile, res.fail_closed_reason)
+        author_family = reviewer_resolver.resolve_author_family(author)
+        assert res.selected.family != author_family
+        # Re-evaluating each traced candidate directly must agree on status and reason.
+        same = resolve_reviewer(inp, recent_review_counts=counts)
+        assert same.selected == res.selected
+        assert [(t.name, t.status, t.reason) for t in same.trace] == [(t.name, t.status, t.reason) for t in res.trace]
