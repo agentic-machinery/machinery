@@ -7,8 +7,9 @@ directory, whatever the task's terminal status, once the caller has proven the p
 and records ``task_scratch_disposition``, ``task_scratch_disposition_reason`` and ``task_scratch_bytes``.
 :func:`pending` tells the scheduled sweep which finished tasks to retry.
 
-A tree that holds a socket or a FIFO (including a ``tmux-*`` or ``ssh-*`` directory holding a socket), or any part
-of which a live process holds, is kept whole and retried. A removal that fails partway records ``failed``, and the
+A tree that holds a FIFO or a socket some process may have bound (including one in a ``tmux-*`` or ``ssh-*``
+directory), or any part of which a live process holds, is kept whole and retried. A socket file its process left
+behind keeps nothing. A removal that fails partway records ``failed``, and the
 next pass judges what remains.
 """
 
@@ -207,10 +208,10 @@ class _Census:
     # (device, inode) -> [allocated bytes, link count, names seen in the tree, is a directory]
     _links: dict[tuple[int, int], list[int]] = field(default_factory=dict)
 
-    def add(self, info: os.stat_result) -> None:
+    def add(self, info: os.stat_result, *, dead_socket: bool = False) -> None:
         """Count one entry's rendezvous status, inode link count and allocated bytes."""
         key = (info.st_dev, info.st_ino)
-        if stat.S_ISSOCK(info.st_mode) or stat.S_ISFIFO(info.st_mode):
+        if (stat.S_ISSOCK(info.st_mode) and not dead_socket) or stat.S_ISFIFO(info.st_mode):
             self.rendezvous += 1
         entry = self._links.setdefault(key, [info.st_blocks * 512, info.st_nlink, 0, stat.S_ISDIR(info.st_mode)])
         entry[2] += 1
@@ -291,11 +292,21 @@ def _open_proven(dir_fd: int, name: str, info: os.stat_result, *, device: int, m
     return fd
 
 
+def _dead_socket(dir_fd: int, name: str) -> bool:
+    """Whether no process has the socket ``name`` bound, by the temp sweep's own check; unknown is ``False``.
+
+    The answer holds until removal: ``bind`` refuses an existing name, so a dead socket file never comes back.
+    """
+    from lu_machinery.hygiene.tmp_sweep import socket_unbound  # loaded only for a scratch that holds a socket
+
+    return socket_unbound(Path(f"/proc/self/fd/{dir_fd}/{name}"))
+
+
 def _walk(dir_fd: int, found: _Census, *, device: int, mount_id: int) -> None:
     with os.scandir(dir_fd) as it:
         entries = [(entry.name, entry.stat(follow_symlinks=False)) for entry in it]
     for name, info in entries:
-        found.add(info)
+        found.add(info, dead_socket=stat.S_ISSOCK(info.st_mode) and _dead_socket(dir_fd, name))
         if stat.S_ISDIR(info.st_mode):
             child = _open_proven(dir_fd, name, info, device=device, mount_id=mount_id)
             try:
