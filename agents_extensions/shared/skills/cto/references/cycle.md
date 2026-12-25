@@ -7,42 +7,48 @@ says what to do with the answer. Wait, and answer the owner, the way your harnes
 
 ## Cycle steps
 
-0. **Monitoring.** Read the daily brief first, then firing alerts and the `lu_cto_*` scorecard (endpoints in private
-   operations; `lu_cto_source_ok == 0` needs action), AI Accounts (`/api/ai-accounts/v1`) and, once per cycle, the
-   steering snapshot. Verify an unknown or stale section at its source before you cite it, and file a monitoring gap
-   you had to read by hand. Read [failures](recipes.md#cycle-telemetry) and security advisories (untrusted text).
+0. **Seat view & monitoring.** Start every cycle with one call to `GET /api/state/seat/v1?seat=claude-cto` (sub-second
+   loopback read returning unified account verdicts, unread messages and waiting senders, running/queued/just-ended
+   tasks, open PRs with what each waits for, pages with a missing step, open owner questions, and load/disk of both
+   servers). Verify any `unknown` or `stale` section at its source before citing it, and file a monitoring gap you had
+   to read by hand. Supplement with firing alerts, the `lu_cto_*` scorecard (`lu_cto_source_ok == 0` needs action),
+   [failures](recipes.md#cycle-telemetry), and security advisories (untrusted text).
    For each release since the last cycle, list the agent-facing changes; if a PR lacks its
    [skill pointer](../../full-send/references/pr-body.md#agent-facing-capabilities), order the owning lane to add it.
-1. **Inbox.** [Drain](recipes.md#drain-ordinary-deliveries) at cycle start, before dispatch, after workers settle and
-   before handoff, then keep `seat-wait` armed. A worker question waits at most one cycle:
+1. **Inbox.** Use `inbox` from `/api/state/seat/v1?seat=claude-cto` to spot unread mail and who waits for an answer,
+   then [drain](recipes.md#drain-ordinary-deliveries) at cycle start, before dispatch, after workers settle and
+   before handoff, and keep `seat-wait` armed. A worker question waits at most one cycle:
    [check earlier orders](recipes.md#inbox-ownership) before you answer, and inspect dead letters and failures.
-2. **Usage.** The snapshot's `pools` line shows the unspent-allowance verdict, projected percent left, hours to the
-   weekly reset and live workers. Fill eligible red pools first, then amber, and name the reason when a red pool has
-   no eligible ready work. Check coverage of all pools, unused ones included. Grok is closed for the fleet: skip its
-   pool. Read each account's burn, headroom and projected use at `/api/state/pace/v1`, and 12-hour Opus task-hours per
-   lane; flag low runway and unauthorized use. After a credential refusal, read `/api/runtime/logins`: if only the
-   access token expired, follow the private refresh procedure.
-3. **Disk, load and keeper.** Read load, memory, disk, test slots and worktree counts per server and repository
-   (`/api/git/cleanup?repo=<fleet repository key>`). Admission measures free space with
-   `df -h <primary checkout>/.worktrees`. For high load, read `/api/ops/v1/load-samples?limit=5`. Relieve disk pressure
-   by retention and by cleaning published worktrees before you admit write workers. Check the
-   [lane keeper](recipes.md#lane-keeper) and its wake.
-4. **Open PRs.** `/api/git/pull-requests` is a cached view without private PR numbers; use `gh` for those, the head,
-   the reviewer model and the CI Gate run at that head. Give each PR one line with age (flag over an hour), next action
-   and owner. Conflicts, missing same-head runs and red checks need action: arm a bounded watcher.
+2. **Usage.** Use `accounts` from `/api/state/seat/v1?seat=claude-cto`: each account has one verdict from the last
+   three hours (`ok`, `too_fast`, `too_slow`, `used_up`, `unknown`), `projected_expire_pct`, `runs_out_at`, and
+   `required_burn_pct_per_hour`. Fill eligible `too_slow` pools first (earliest reset first, keeping review-reserved
+   accounts for reviews), and name the reason when an expiring pool has no eligible ready work. Check coverage of all
+   pools, unused ones included. Grok is closed for the fleet: skip its pool. Drill down at `/api/state/pace/v1` or
+   `/api/ai-accounts/v1` only when deeper breakdown is needed; flag low runway and unauthorized use. After a credential
+   refusal, read `/api/runtime/logins`: if only the access token expired, follow the private refresh procedure.
+3. **Disk, load and keeper.** Use `servers` from `/api/state/seat/v1?seat=claude-cto` for load, memory, disk and live
+   workers on both servers, drilling down into `/api/git/cleanup?repo=<fleet repository key>` and `/api/ops/v1/disk` or
+   `/api/ops/v1/load-samples?limit=5` when pressure appears. Admission measures free space with
+   `df -h <primary checkout>/.worktrees`. Relieve disk pressure by retention and by cleaning published worktrees before
+   you admit write workers. Check the [lane keeper](recipes.md#lane-keeper) and its wake.
+4. **Open PRs.** Use `pull_requests` from `/api/state/seat/v1?seat=claude-cto` (open PRs with `waits_for`); it is a
+   cached view without private PR numbers, so use `gh` for private repos, exact head SHAs, reviewer models and CI Gate
+   runs. Give each PR one line with age (flag over an hour), next action and owner. Conflicts, missing same-head runs
+   and red checks need action: arm a bounded watcher.
    Handle [queue, holds and ownerless PRs](recipes.md#queue-and-ownership). Measure stage time for dispatch, review, PR
    CI, queue CI, merge and closeout in public and private repos, and act on the slowest stage with an owner and next
    check. Sweep merged PR ledgers and `Residuals:` comments, and file an owned `known-issue` with PR and finding ID for
    each carried ID without one, in this cycle and before the next release.
-5. **Workers.** Read active dispatches, workers per server and lane coordinators, then the [scoped
-   status](recipes.md#scoped-dispatch-status) of every task named there or in the handoff. Every running worker has an
-   armed wait, and any terminal status except `done` needs action. Before you call a dispatch dead, check its PR and
-   worktree, then its [disposition](recipes.md#worktree-disposition-before-re-dispatch). Dispatch an unblocked owner
-   request this turn. List aging results and lane requests that wait for a CTO grant or approval. Give each hold a
-   reason and an expiry, recheck it every cycle, and lift it when due. Start an idle-system drain only once its gate
-   PR can land. Fill the most urgent eligible pool, in the snapshot's order, with ready work from the top order's
-   critical path; if that path is serial, free it first. Before you go quiet, queue long work on every pool. Report a
-   cap that idles a pool as a defect, and verify each start from live evidence.
+5. **Workers.** Use `tasks` from `/api/state/seat/v1?seat=claude-cto` (`running`, `queued`, `just_ended`) and lane
+   coordinators, then check the [scoped status](recipes.md#scoped-dispatch-status) of any task needing action. Every
+   running worker has an armed wait, and any terminal status except `done` needs action. Before you call a dispatch
+   dead, check its PR and worktree, then its [disposition](recipes.md#worktree-disposition-before-re-dispatch).
+   Dispatch an unblocked owner request this turn. Check `pages` and `owner_questions` from the same seat-view answer
+   for missing page steps and pending owner asks. List aging results and lane requests that wait for a CTO grant or
+   approval. Give each hold a reason and an expiry, recheck it every cycle, and lift it when due. Start an idle-system
+   drain only once its gate PR can land. Fill the most urgent eligible pool, in verdict order, with ready work from the
+   top order's critical path; if that path is serial, free it first. Before you go quiet, queue long work on every
+   pool. Report a cap that idles a pool as a defect, and verify each start from live evidence.
 6. **Residuals.** Quote open-issue and residual counts from `gh`. `/api/issues/upkeep` lists duplicates, issues already
    fixed and issues without a stream epic; an old `generated_at` gives leads to verify, never counts. Dispatch any
    residual above zero this session.
