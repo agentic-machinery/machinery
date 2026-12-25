@@ -43,7 +43,7 @@ _BREAKING_SIGNAL_RE = re.compile(
 )
 
 InstalledProbe = Callable[[str], str | None]
-_CONTEXT_LIMIT = 360  # Reserve room for the verdict, three paths and two complete source lines.
+_CONTEXT_LIMIT = 360  # not-a-parameter: reserves news summary budget for verdict, paths, and two quotes
 
 
 @dataclass(frozen=True)
@@ -88,14 +88,25 @@ def _release(notes: str, *, context: str, **fields: Any) -> ReleaseItem:
 
 # Only identifiers, flags and interface names can select matches. Neither a
 # release nor a model supplies a file operand, path, regular expression or command.
-_FEATURE = re.compile(
-    r"(?<![\w-])(?:--[a-z][a-z0-9-]+|[a-z][a-z0-9]+(?:[_-][a-z0-9]+)+|mcp|sandbox|compaction|resume)(?![\w-])",
-    re.IGNORECASE,
-)
+_FEATURE_WORDS = frozenset({"mcp", "sandbox", "compaction", "resume"})
+_FEATURE_TOKEN = re.compile(r"(?<![\w-])(?:--)?[a-z][a-z0-9_-]*(?![\w-])", re.IGNORECASE)
+
+
+def _feature_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for raw in _FEATURE_TOKEN.findall(text):
+        token = raw.lower()
+        if token in _FEATURE_WORDS or (token.startswith("--") and len(token) >= 4 and "_" not in token):
+            tokens.add(token)
+        elif ("_" in token or "-" in token) and not token.startswith("-"):
+            parts = token.replace("-", "_").split("_")
+            if len(parts) >= 2 and len(parts[0]) >= 2 and all(parts):
+                tokens.add(token)
+    return tokens
 
 
 def _code_matches(cli: str, quotes: Sequence[str]) -> str:
-    features = {token.lower() for line in quotes for token in _FEATURE.findall(line)}
+    features = {token for line in quotes for token in _feature_tokens(line)}
     if features:
         root = machinery_root()
         found: list[str] = []
@@ -108,7 +119,7 @@ def _code_matches(cli: str, quotes: Sequence[str]) -> str:
                 code = path.read_text(encoding="utf-8").lower()
                 if (cli not in code and cli not in path.stem) or not any(token in code for token in features):
                     continue
-                if features.intersection(_FEATURE.findall(code)):
+                if features.intersection(_feature_tokens(code)):
                     name = f"lu_machinery/{path.relative_to(root).as_posix()}"
                     if len(name) > 120 or not re.fullmatch(r"[\w./-]+", name):
                         continue
@@ -125,7 +136,7 @@ def _code_matches(cli: str, quotes: Sequence[str]) -> str:
 def release_report(item: ReleaseItem, verdict: TriageVerdict | None) -> str:
     requested = verdict.quotes if isinstance(verdict, ReleaseVerdict) else ()
     if not requested:
-        requested = tuple(sorted(item.lines, key=lambda line: not _FEATURE.search(line)))
+        requested = tuple(sorted(item.lines, key=lambda line: not _feature_tokens(line)))
     verified = tuple(dict.fromkeys(q for q in requested if q in item.lines))[:2]
     evidence = " ".join(f'“{line}”' for line in verified) or "No verified quotation."
     status = "Notes truncated." if item.truncated or len(verified) < len(item.lines) else ""
@@ -191,8 +202,8 @@ def watch_from_pin(row: Mapping[str, Any]) -> Watch | None:
     cli = health.get("cli", row.get("name"))
     if not isinstance(cli, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,48}", cli):
         raise ValueError("invalid CLI")
-    size = config.get("page_size", 10)
-    if type(size) is not int or size not in (1, 2, 5, 10):
+    size = config.get("page_size", 10)  # not-a-parameter: exact divisor of fixed 10-release window
+    if type(size) is not int or size not in (1, 2, 5, 10):  # not-a-parameter: divisors of 10-release window
         raise ValueError("invalid release page size")
     repo = config.get("github", "")
     manifest = ""
@@ -343,7 +354,7 @@ def _collect_github_cli(
             )
             if len(payload) < page_size:
                 break
-        if page_size < 10 and not releases:
+        if page_size < 10 and not releases:  # not-a-parameter: fallback when paginated 10-item window has no stable release
             latest = read_json(f"https://api.github.com/repos/{repo_slug}/releases/latest")
             if not isinstance(latest, Mapping) or not latest.get("tag_name") or latest.get("draft") or latest.get("prerelease"):
                 raise UnsafeFetchError("invalid_releases_schema")
