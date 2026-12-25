@@ -44,9 +44,10 @@
   </section>
   <section class="wide stacked" id="outside">
     <h2>Outside our servers <span class="age" id="outside-age">Loading…</span></h2>
+    <p id="own-computers-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="own-computers-content">Loading computer reports…</div>
     <p id="outside-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="outside-content">Loading…</div>
-    <p class="muted">Not covered: sessions that a person starts by hand, in the cloud or on a notebook. They do not report here.</p>
     <p class="muted">Cloud test sessions are listed only when they were started on the Monitor's server.</p>
   </section>
   <section class="wide stacked" id="decisions">
@@ -546,6 +547,63 @@ function renderOutside(payload) {
   return renderCoordinators(payload) + renderCloudSessions(payload?.cloud_sessions);
 }
 
+function ownCount(value) {
+  return text(Number.isSafeInteger(value) ? value.toLocaleString("en-US") : "Unknown", "num");
+}
+
+function ownSessionState(row, observedAt, age, now) {
+  if (row.state === "ended") return text(`Ended ${utc(row.end)}`);
+  const expires = now + Date.parse(row.open_until) - observedAt - age * 1000;
+  const noNews = `No news since ${utc(row.received)}`;
+  if (row.state !== "open" || !Number.isFinite(expires) || expires <= now) return text(noNews, "muted");
+  return td(`<span class="ok" data-own-expires="${expires}" data-own-silence="${escapeHtml(noNews)}">Open</span>`);
+}
+
+function expireOwnSessionStates(_panel, _latest, _chips, now) {
+  for (const el of document.querySelectorAll("[data-own-expires]")) {
+    if (Number(el.dataset.ownExpires) <= now) {
+      el.textContent = el.dataset.ownSilence;
+      el.className = "muted";
+      el.removeAttribute("data-own-expires");
+    }
+  }
+}
+
+function renderOwnComputers(report, reading, now) {
+  const heading = "<h3>Owner’s computers</h3>";
+  if (reading?.state === "stale" || !Array.isArray(report?.computers)) {
+    return heading + '<p class="muted">Computer reports unavailable.</p>';
+  }
+  const observedAt = Date.parse(report.observed_at);
+  const age = panelAgeSeconds(reading, now) ?? Math.max(0, (now - observedAt) / 1000);
+  return heading + '<p class="muted">Self-reported session totals from reports received in the last 7 days.</p>'
+    + report.computers.map(computer => {
+      const name = {"own-mac": "Mac", "own-windows": "Windows"}[computer.computer];
+      const title = `<h4>${escapeHtml(name ?? computer.computer)}</h4>`;
+      if (computer.availability === "missing") return title + '<p class="muted">No report file yet.</p>';
+      if (!["available", "partial"].includes(computer.availability)) return title + '<p class="warn">Reports unavailable.</p>';
+      const sessionRows = computer.sessions.map(row => [
+        text(row.project), text(row.tool), text(row.model), text(row.account),
+        ownSessionState(row, observedAt, age, now), text(utc(row.start)),
+      ]);
+      const usageRows = computer.usage.map(row => [
+        text(row.project), text(row.tool), text(row.model), text(row.account), ownCount(row.sessions),
+        ownCount(row.input), ownCount(row.output), ownCount(row.cache_read), ownCount(row.cache_write),
+        ownCount(row.tool_calls), ownCount(row.errors),
+      ]);
+      if (!sessionRows.length) return title + (computer.availability === "partial"
+        ? '<p class="warn">No usable reports in the last 7 days. Some report data could not be read.</p>'
+        : '<p class="muted">No reports in the last 7 days.</p>');
+      const note = computer.availability === "partial" ? '<p class="warn">Some report data could not be read. Totals are partial.</p>' : "";
+      return title + note + "<h5>Sessions</h5>"
+        + table(["Project", "Tool", "Model", "Account", "State", "Started"], sessionRows, true)
+        + (computer.sessions_truncated ? '<p class="muted">More sessions are recorded. Open sessions are shown first.</p>' : "")
+        + "<h5>Usage in the last 7 days</h5>"
+        + table(["Project", "Tool", "Model", "Account", "Sessions", "Input", "Output", "Cache read", "Cache write", "Tool calls", "Errors"], usageRows, true)
+        + (computer.usage_truncated ? '<p class="muted">Additional usage rows omitted.</p>' : "");
+    }).join("");
+}
+
 function renderCloudSessions(cloud) {
   if (cloud?.availability !== "available" || !Array.isArray(cloud.sessions)) {
     return notice("Cloud session list unavailable", "outside", "Outside our servers");
@@ -646,6 +704,9 @@ const PANELS = [
     onError: () => { latestPrsReading = null; latestWorkerInputs = null; }},
   {id: "recent", label: "Recently finished", urls: ["/api/delegate/recent"], render: renderRecent},
   {id: "outside", label: "Outside our servers", urls: [SEATS_URL], render: renderOutside},
+  {id: "own-computers", label: "Owner’s computers", urls: [`${SEATS_URL}?view=own-computers`], withReadings: true,
+    render: (payload, [reading], now) => renderOwnComputers(payload?.own_computers, reading, now),
+    onTick: expireOwnSessionStates},
   {id: "decisions", label: "Keep/close decisions", urls: ["/api/delegate/recent"], render: renderDecisions},
   {id: "comms", label: "Fleet Comms", urls: ["/api/comms/v1/metrics"], render: renderComms},
   {id: "seats", label: "Seats", urls: [SEATS_URL], render: renderSeats},

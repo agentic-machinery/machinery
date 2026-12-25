@@ -69,7 +69,7 @@ from lu_machinery.orchestration.launcher_aliases import load_launcher_bindings
 from lu_machinery.session_streams.inventory import load_stream_epic_inventory, stream_anchor_id
 from lu_machinery.session_streams.model import STREAM_ID_RE, parse_timestamp
 
-from . import fleet_workers_collect, panel_values
+from . import fleet_workers_collect, own_computers, panel_values
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .runtime_router import (
     _AcpBodyEncodingError,
@@ -637,8 +637,8 @@ def resolve_safe_comms_actor(
     return "other"
 
 
-def _fleet_panel(payload: dict[str, Any], *, unavailable: bool) -> JSONResponse:
-    headers = panel_values.snapshot_headers(None if unavailable else 0.0, PANEL_FRESHNESS_BOUND_S)
+def _fleet_panel(payload: dict[str, Any], *, unavailable: bool, age_s: float = 0.0) -> JSONResponse:
+    headers = panel_values.snapshot_headers(None if unavailable else age_s, PANEL_FRESHNESS_BOUND_S)
     return JSONResponse(payload, headers=headers)
 
 
@@ -664,8 +664,17 @@ def _cloud_sessions(now: datetime) -> dict[str, Any]:
 
 
 @router.get("/seats")
-def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
-    """Project exact recipient backlog and live lease signals for the configured seats, and our cloud sessions."""
+def fleet_seats(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) -> JSONResponse:
+    """Project seat activity and cloud tests, or read the owner-computer reports live."""
+    if view == "own-computers":
+        try:
+            report_root = _plane_root(ctx)
+        except PlaneRootAnchorError:
+            report_root = None
+        started = monotonic()
+        reports = own_computers.read_own_computers(report_root, now=datetime.now(UTC))
+        return _fleet_panel({"own_computers": reports}, unavailable=False, age_s=monotonic() - started)
+
     seats, driver_roster, external_roster = _fleet_seat_roster()
     roster_available = driver_roster == external_roster == "available"
     seat_recipients = {seat.seat: seat.recipients for seat in seats}
