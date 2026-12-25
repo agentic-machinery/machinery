@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import io
 import json
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 import yaml
@@ -395,3 +396,118 @@ def test_machinery_workflow_and_keep_file_contract() -> None:
     assert "main" in keep_lines
     for entry in keep_lines:
         assert m.branch_name(entry) == entry
+
+
+def test_merge_queue_branches_skipped_before_read_and_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: gh-readonly-queue/ branches are read via per-branch API calls or disrupt cleanup when they vanish."""
+    api = StubAPI()
+    _wire_source_env(monkeypatch)
+    queue_branch = f"gh-readonly-queue/main/pr-3529-{HEAD}"
+    branch_list_reads = 0
+
+    def on_get(endpoint: str):
+        nonlocal branch_list_reads
+        if endpoint.startswith("branches/gh-readonly-queue"):
+            raise AssertionError(f"merge queue branch must not be read: {endpoint}")
+        if endpoint.startswith("branches?"):
+            branch_list_reads += 1
+            if branch_list_reads == 1:
+                return [
+                    _branch("main", HEAD, True),
+                    _branch(queue_branch, HEAD, True),
+                    _branch("stale", OLD, False),
+                ], ""
+            # Queue branch disappears before the pre-delete evidence reread.
+            return [_branch("main", HEAD, True), _branch("stale", OLD, False)], ""
+        return None
+
+    api.on_get = on_get
+    deleted: list[m.Candidate] = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+
+    report = m.cleanup(api, NOW)
+    assert report["failures"] == []
+    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
+    retained = {item["name"]: item["reason"] for item in report["retained"]}
+    assert retained[queue_branch] == "merge queue branch"
+    assert not any(call.startswith("branches/gh-readonly-queue") for call in api.calls)
+
+    evidence, _ = m.read_evidence(api)
+    assert not m.eligible(m.Candidate(queue_branch, OLD, NOW - timedelta(days=5), False), evidence, REPO, NOW)
+
+
+def test_vanished_branch_404_ignored_while_other_errors_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: branch deleted (HTTP 404) between listing and read aborts cleanup, or non-404/commit errors fail open."""
+    _wire_source_env(monkeypatch)
+    client = m.GitHub(REPO, "fixture")
+    objects: dict[str, dict] = {
+        "": {"id": REPO_ID, "full_name": REPO, "private": False, "default_branch": "main"},
+        "branches/main": _branch("main", HEAD, True),
+        f"contents/{m.KEEP_PATH}?ref={HEAD}": _keep(),
+        "branches/vanished-reread": _branch("vanished-reread", OLD, False),
+        "branches/stale": _branch("stale", OLD, False),
+        "branches/missing-commit": _branch("missing-commit", MOVED, False),
+        f"git/commits/{OLD}": {"sha": OLD, "committer": {"date": "2026-12-20T12:00:00Z"}},
+        f"git/commits/{HEAD}": {"sha": HEAD, "committer": {"date": "2026-12-25T12:00:00Z"}},
+    }
+    branch_listing: list[dict] = [
+        _branch("main", HEAD, True),
+        _branch("vanished-first", OLD, False),
+        _branch("vanished-reread", OLD, False),
+        _branch("stale", OLD, False),
+    ]
+    reread_count = 0
+    error_status: dict[str, int] = {"branches/vanished-first": 404}
+
+    def open_request(request, timeout):
+        nonlocal reread_count
+        root = f"{m.API}/repos/{REPO}"
+        endpoint = "" if request.full_url == root else request.full_url.removeprefix(f"{root}/")
+        parsed = urlsplit(endpoint)
+        query = parse_qs(parsed.query)
+        status = 200
+        if endpoint == "branches/vanished-reread":
+            reread_count += 1
+            if reread_count == 2:
+                status = 404
+        elif endpoint in error_status:
+            status = error_status[endpoint]
+        if status != 200:
+            payload = {"message": "Not Found" if status == 404 else "Server Error"}
+        elif "page" in query:
+            payload = branch_listing if parsed.path == "branches" else []
+        else:
+            payload = objects[endpoint]
+        response = io.BytesIO(json.dumps(payload).encode())
+        response.status = status
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr(client.opener, "open", open_request)
+    deleted: list[m.Candidate] = []
+    monkeypatch.setattr(m, "delete", deleted.append)
+
+    report = m.cleanup(client, NOW)
+    assert report["failures"] == []
+    assert report["deleted"] == [{"name": "stale", "sha": OLD}]
+    retained = {item["name"]: item["reason"] for item in report["retained"]}
+    assert retained["vanished-first"] == "gone before read"
+    assert retained["vanished-reread"] == "gone before read"
+
+    # A non-404 error on a branch read must still stop the run.
+    deleted.clear()
+    branch_listing[:] = [_branch("main", HEAD, True), _branch("broken", OLD, False), _branch("stale", OLD, False)]
+    error_status.clear()
+    error_status["branches/broken"] = 500
+    err_report = m.cleanup(client, NOW)
+    assert err_report["deleted"] == []
+    assert err_report["failures"] == [{"name": "broken", "reason": "API unavailable or malformed"}]
+
+    # A 404 on a commit object (not a vanished branch) must still stop the run.
+    deleted.clear()
+    branch_listing[:] = [_branch("main", HEAD, True), _branch("missing-commit", MOVED, False), _branch("stale", OLD, False)]
+    error_status.clear()
+    error_status[f"git/commits/{MOVED}"] = 404
+    commit_404_report = m.cleanup(client, NOW)
+    assert commit_404_report["deleted"] == []
+    assert commit_404_report["failures"] == [{"name": "missing-commit", "reason": "API unavailable or malformed"}]

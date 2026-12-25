@@ -34,6 +34,10 @@ at least 48 hours old against the run's explicit UTC clock. The helper always
 retains `main`, the default branch, protected branches, keep entries,
 `salvage/` branches, `claude/cto-opus56-seat*` branches, and all open PR heads
 (and bases) belonging to this repository, including draft and reopened PRs.
+GitHub merge-queue branches under `gh-readonly-queue/` are skipped before any
+per-branch read and recorded as `merge queue branch`; any other listed branch
+that returns HTTP 404 when read is recorded as `gone before read` without
+failing the run, while all other API errors still fail closed.
 With `--require-closed-pr`, a branch also qualifies only when at least one
 closed pull request in the same repository has `head.ref` equal to the branch
 name and `head.sha` equal to the branch's current HEAD SHA, so branches without

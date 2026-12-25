@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPException
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -37,10 +37,19 @@ KEEP_PATH = ".github/branch-cleanup-keep.txt"
 API = "https://api.github.com"
 MIN_AGE = timedelta(hours=48)
 PROTECTED_PREFIXES = ("salvage/", "claude/cto-opus56-seat")
+MERGE_QUEUE_PREFIX = "gh-readonly-queue/"
 
 
 class Unknown(ValueError):
     """Evidence is unavailable or invalid; deletion is forbidden."""
+
+
+class NotFound(Unknown):
+    """GitHub returned HTTP 404 for the requested endpoint."""
+
+
+class BranchNotFound(NotFound):
+    """A listed candidate branch returned HTTP 404 when read."""
 
 
 def git(*args: str) -> str:
@@ -118,6 +127,10 @@ class GitHub:
                 if response.status != 200:
                     raise Unknown("API status unknown")
                 return json_depth.load(response, max_depth=512), response.headers.get("link", "")
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise NotFound("API unavailable or malformed") from exc
+            raise Unknown("API unavailable or malformed") from exc
         except (URLError, OSError, ValueError, HTTPException, github_client.GitHubRateLimited) as exc:
             raise Unknown("API unavailable or malformed") from exc
 
@@ -318,12 +331,22 @@ def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence
         raise Unknown("inconsistent branch inventory")
     prs = _read_open_prs(api)
     return Evidence(
-        default, revision, blob, keep, frozenset(b[0] for b in branches if b[2]), prs, private
+        default,
+        revision,
+        blob,
+        keep,
+        frozenset(b[0] for b in branches if b[2] and not b[0].startswith(MERGE_QUEUE_PREFIX)),
+        prs,
+        private,
     ), [b[0] for b in branches]
 
 
 def read_candidate(api: GitHub, name: str) -> Candidate:
-    actual, head, protected = branch_record(api.object(f"branches/{quote(name, safe='')}"))
+    try:
+        data = api.object(f"branches/{quote(name, safe='')}")
+    except NotFound as exc:
+        raise BranchNotFound("branch gone") from exc
+    actual, head, protected = branch_record(data)
     if actual != name:
         raise Unknown("candidate name mismatch")
     commit = api.object(f"git/commits/{head}")
@@ -376,6 +399,7 @@ def eligible(candidate: Candidate, evidence: Evidence, repo: str, now: datetime)
     excluded |= {base for _, _, _, _, base in evidence.prs}
     return (
         candidate.name not in excluded
+        and not candidate.name.startswith(MERGE_QUEUE_PREFIX)
         and not candidate.name.startswith(PROTECTED_PREFIXES)
         and not candidate.protected
         and timedelta(0) <= now - candidate.committed
@@ -438,24 +462,41 @@ def cleanup(
         report["source_sha"] = initial.revision
         for name in names:
             try:
-                candidate = read_candidate(api, name)
                 reason: str | None = None
-                if not eligible(candidate, initial, api.repo, now):
-                    reason = "ineligible"
-                elif require_closed_pr and not has_matching_closed_pr(api, candidate):
-                    reason = "no matching closed PR"
+                candidate: Candidate | None = None
+                if name.startswith(MERGE_QUEUE_PREFIX):
+                    reason = "merge queue branch"
+                else:
+                    try:
+                        candidate = read_candidate(api, name)
+                    except BranchNotFound:
+                        reason = "gone before read"
+                    else:
+                        if not eligible(candidate, initial, api.repo, now):
+                            reason = "ineligible"
+                        elif require_closed_pr and not has_matching_closed_pr(api, candidate):
+                            reason = "no matching closed PR"
                 if reason is not None:
                     report["retained"].append({"name": name, "reason": reason})
                     continue
                 fresh, _ = read_evidence(api, allow_private=allow_private)
-                current = read_candidate(api, name)
+                try:
+                    current: Candidate | None = read_candidate(api, name)
+                except BranchNotFound:
+                    current = None
                 if (
-                    fresh != initial
+                    current is None
+                    or fresh != initial
                     or current != candidate
                     or not eligible(current, fresh, api.repo, now)
                     or (require_closed_pr and not has_matching_closed_pr(api, current))
                 ):
-                    report["retained"].append({"name": name, "reason": "eligibility evidence changed"})
+                    report["retained"].append(
+                        {
+                            "name": name,
+                            "reason": "gone before read" if current is None else "eligibility evidence changed",
+                        }
+                    )
                     continue
                 delete(current)
                 report["deleted"].append({"name": name, "sha": current.sha})
