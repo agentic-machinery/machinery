@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -1058,3 +1059,532 @@ def test_journal_default_list_hides_compact_recall_and_legacy_notes_while_preser
             )
         if sock_dir is not None:
             shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+class _OrderFakeCursor:
+    def __init__(self, row=None, rows=None, rowcount=1):
+        self._row = row
+        self._rows = list(rows or ([] if row is None else [row]))
+        self.rowcount = rowcount
+
+    def fetchone(self):
+        return self._row
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _OrderFakeConn:
+    """In-memory fake Postgres connection covering item/link/evidence/event/journal operations."""
+
+    def __init__(self, *, now: datetime | None = None):
+        self.now = now or datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+        self.items: dict[str, dict] = {}
+        self.links: list[dict] = []
+        self.evidence: list[dict] = []
+        self.events: list[dict] = []
+        self.journal: list[dict] = []
+        self.seq = 0
+        self.isolation_level = None
+        self.read_only = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def execute(self, query, params=None):
+        q = " ".join(query.split())
+        params = tuple(params or ())
+        if q.startswith("SELECT set_config") or q.startswith("SELECT pg_advisory_xact_lock"):
+            return _OrderFakeCursor()
+        if q == "SELECT now() AS now":
+            return _OrderFakeCursor({"now": self.now})
+        if q == "SELECT now() AS as_of":
+            return _OrderFakeCursor({"as_of": self.now})
+        if "FROM driver_state.item WHERE id = %s OR alias = %s" in q or "FROM driver_state.item WHERE id=%s OR alias=%s" in q:
+            ident = params[0]
+            matches = [row for row in self.items.values() if row["id"] == ident or row["alias"] == ident]
+            return _OrderFakeCursor(matches[0] if matches else None, rows=matches)
+        if q.startswith("INSERT INTO driver_state.item"):
+            self.seq += 1
+            ident = f"C-{self.seq:04d}"
+            cols = [c.strip() for c in q.split("(", 1)[1].split(")", 1)[0].split(",")]
+            row = dict(zip(cols, params, strict=True))
+            row.setdefault("status", "open")
+            row["id"] = ident
+            row["created_utc"] = self.now
+            row["updated_utc"] = self.now
+            self.items[ident] = row
+            return _OrderFakeCursor({"id": ident})
+        if q.startswith("INSERT INTO driver_state.link"):
+            item_id, ref = params[0], params[1]
+            kind = "issue" if "'issue'" in q else ("task" if "'task'" in q else params[1])
+            if "'issue'" not in q and "'task'" not in q:
+                item_id, kind, ref = params[0], params[1], params[2]
+            entry = {"item_id": item_id, "kind": kind, "ref": ref, "added_utc": self.now}
+            if not any(l["item_id"] == item_id and l["kind"] == kind and l["ref"] == ref for l in self.links):
+                self.links.append(entry)
+                return _OrderFakeCursor({"item_id": item_id})
+            return _OrderFakeCursor(None)
+        if q.startswith("INSERT INTO driver_state.evidence"):
+            item_id, claim, command, excerpt, sha = params
+            self.evidence.append({
+                "item_id": item_id, "claim": claim, "command": command,
+                "excerpt": excerpt, "excerpt_sha256": sha, "utc": self.now,
+            })
+            return _OrderFakeCursor()
+        if q.startswith("INSERT INTO driver_state.event"):
+            item_id, what, to_value, reason = params
+            self.events.append({
+                "item_id": item_id, "what": what, "to_value": to_value, "reason": reason, "utc": self.now,
+            })
+            return _OrderFakeCursor()
+        if q.startswith("SELECT kind, statement, done_when FROM driver_state.item WHERE id=%s"):
+            row = self.items.get(params[0])
+            return _OrderFakeCursor(row)
+        if q.startswith("SELECT kind, status FROM driver_state.item WHERE id=%s FOR UPDATE"):
+            row = self.items.get(params[0])
+            return _OrderFakeCursor(row)
+        if q.startswith("SELECT claim, command, excerpt, excerpt_sha256, utc FROM driver_state.evidence WHERE item_id=%s"):
+            rows = sorted([e for e in self.evidence if e["item_id"] == params[0]], key=lambda r: r["utc"], reverse=True)
+            return _OrderFakeCursor(rows[0] if rows else None, rows=rows)
+        if q.startswith("SELECT to_value, utc FROM driver_state.event WHERE item_id=%s AND what=%s"):
+            rows = sorted(
+                [e for e in self.events if e["item_id"] == params[0] and e["what"] == params[1]],
+                key=lambda r: r["utc"], reverse=True,
+            )
+            return _OrderFakeCursor(rows[0] if rows else None, rows=rows[:1])
+        if q.startswith("UPDATE driver_state.item SET status=%s WHERE id=%s"):
+            status, ident = params
+            if ident in self.items:
+                self.items[ident]["status"] = status
+                return _OrderFakeCursor(rowcount=1)
+            return _OrderFakeCursor(rowcount=0)
+        if "SELECT id, lane, kind, created_utc, statement, done_when FROM driver_state.item WHERE created_utc >= %s" in q:
+            cutoff = params[0]
+            rows = [
+                row for row in self.items.values()
+                if row["created_utc"] >= cutoff
+                and row["kind"] in {"operator_order", "decision", "standing_order", "goal", "owner_wait"}
+            ]
+            return _OrderFakeCursor(rows=rows)
+        if "FROM driver_state.item WHERE status NOT IN ('done', 'dropped') AND kind IN ('operator_order', 'decision', 'standing_order')" in q:
+            rows = sorted(
+                [
+                    row for row in self.items.values()
+                    if row["status"] not in {"done", "dropped"}
+                    and row["kind"] in {"operator_order", "decision", "standing_order"}
+                ],
+                key=lambda r: (r["created_utc"], r["id"]),
+            )
+            return _OrderFakeCursor(rows=rows)
+        if "FROM driver_state.link WHERE item_id = ANY(%s)" in q:
+            ids = set(params[0])
+            return _OrderFakeCursor(rows=[l for l in self.links if l["item_id"] in ids])
+        if "FROM driver_state.evidence WHERE item_id = ANY(%s)" in q:
+            ids = set(params[0])
+            rows = sorted([e for e in self.evidence if e["item_id"] in ids], key=lambda r: r["utc"], reverse=True)
+            return _OrderFakeCursor(rows=rows)
+        if "FROM driver_state.event WHERE item_id = ANY(%s)" in q:
+            ids = set(params[0])
+            whats = {params[1], params[2]}
+            rows = sorted(
+                [e for e in self.events if e["item_id"] in ids and e["what"] in whats],
+                key=lambda r: r["utc"],
+            )
+            return _OrderFakeCursor(rows=rows)
+        if "INSERT INTO driver_state.journal_entries" in q:
+            source_key = params[7]
+            for existing in self.journal:
+                if source_key is not None and existing["source_key"] == source_key:
+                    return _OrderFakeCursor(None)
+            entry_id = len(self.journal) + 1
+            self.journal.append({
+                "id": entry_id, "project": params[1], "type": params[2],
+                "headline": params[3], "body": params[4], "author_seat": params[6], "source_key": source_key,
+            })
+            return _OrderFakeCursor({"id": entry_id})
+        if "SELECT id FROM driver_state.journal_entries WHERE source_key = %s" in q:
+            for existing in self.journal:
+                if existing["source_key"] == params[0]:
+                    return _OrderFakeCursor({"id": existing["id"]})
+            return _OrderFakeCursor(None)
+        raise AssertionError(f"Unexpected query in _OrderFakeConn: {q}")
+
+
+def test_operator_order_and_actionable_decision_require_issue_unless_standing(monkeypatch, capsys):
+    """Defect class: unfiled operator_order or actionable decision accepted without a linked repo#N issue (#3024 AC-01)."""
+    conn = _OrderFakeConn()
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery", "learn-ukrainian"}, {"agentic-machinery/machinery": "machinery"}))
+
+    # 1. operator_order without --issue is refused.
+    assert tracker.main([
+        "add", "--lane", "cto", "--kind", "operator_order", "--owner", "claude-cto",
+        "--statement", "Ship the new order watch endpoint", "--done-when", "Endpoint merged and live",
+    ]) == 2
+    assert tracker.ORDER_ISSUE_REQUIRED_ERROR in capsys.readouterr().err
+
+    # 2. Actionable decision without --issue is also refused.
+    assert tracker.main([
+        "add", "--lane", "cto", "--kind", "decision", "--owner", "claude-cto",
+        "--statement", "Run teacher review on changed pages", "--done-when", "Workflow PR merged and first run logged",
+    ]) == 2
+    assert tracker.ORDER_ISSUE_REQUIRED_ERROR in capsys.readouterr().err
+
+    # 3. Passive decision (routing card or recorded-only) does NOT require --issue.
+    assert tracker.main([
+        "add", "--lane", "bio", "--kind", "decision", "--owner", "bio",
+        "--statement", "ROUTING_CARD_V1 for sample task", "--done-when", "Recorded",
+    ]) == 0
+    assert capsys.readouterr().out.strip() == "C-0001"
+
+    # 4. operator_order with --issue machinery#3024 succeeds and links the issue in the same transaction.
+    assert tracker.main([
+        "add", "--lane", "cto", "--kind", "operator_order", "--owner", "claude-cto",
+        "--statement", "Ship order watch", "--done-when", "Endpoint merged",
+        "--issue", "machinery#3024",
+    ]) == 0
+    assert capsys.readouterr().out.strip() == "C-0002"
+    assert any(l["item_id"] == "C-0002" and l["kind"] == "issue" and l["ref"] == "machinery#3024" for l in conn.links)
+
+    # 5. standing_order, standing_rule alias, and --standing-check are exempt from --issue.
+    assert tracker.main([
+        "add", "--lane", "cto", "--kind", "standing_rule", "--owner", "claude-cto",
+        "--statement", "Never close orders without proof", "--done-when", "standing",
+    ]) == 0
+    assert capsys.readouterr().out.strip() == "C-0003"
+    assert conn.items["C-0003"]["kind"] == "standing_order"
+
+    assert tracker.main([
+        "add", "--lane", "cto", "--kind", "decision", "--owner", "claude-cto",
+        "--statement", "Teacher review runs after every content deploy",
+        "--done-when", "Latest deploy pages reviewed",
+        "--standing-check", "check teacher review receipts", "--period-hours", "24",
+    ]) == 0
+    assert capsys.readouterr().out.strip() == "C-0004"
+    assert any(e["item_id"] == "C-0004" and e["what"] == tracker.STANDING_CHECK_EVENT for e in conn.events)
+
+
+def test_order_close_requires_qualifying_proof_and_fresh_standing_proof(monkeypatch, capsys):
+    """Defect class: closing an operator_order, actionable decision, or stale standing step without qualifying proof (#3024 AC-01)."""
+    now = datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+    conn = _OrderFakeConn(now=now)
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+
+    # Create an order and an actionable decision with linked issues.
+    assert tracker.main([
+        "add", "--lane", "cto", "--kind", "operator_order", "--owner", "claude-cto",
+        "--statement", "Add owner orders route", "--done-when", "Merged", "--issue", "machinery#3024",
+    ]) == 0
+    capsys.readouterr()
+
+    # Closing with zero evidence is refused.
+    assert tracker.main(["status", "C-0001", "done", "--reason", "Done"]) == 2
+    assert tracker.ORDER_PROOF_REQUIRED_ERROR in capsys.readouterr().err
+
+    # Closing with placeholder 'manual' evidence is refused.
+    assert tracker.main(["evidence", "C-0001", "--claim", "Done", "--command", "manual", "--excerpt", "checked"]) == 0
+    capsys.readouterr()
+    assert tracker.main(["status", "C-0001", "done", "--reason", "Manual check"]) == 2
+    assert tracker.ORDER_PROOF_REQUIRED_ERROR in capsys.readouterr().err
+
+    # Closing with merged PR SHA alone (in any common command spelling) is REFUSED: only observed working proof counts.
+    merge_only_cases = (
+        ("PR merged on main", "gh pr view 3550 --json state,mergeCommit", "MERGED 19654b62215b04d08fd867806abdf9f28c81d5cd"),
+        ("PR 3550 merged at abc1234", "gh -R agentic-machinery/machinery pr view 3550", "MERGED abc1234"),
+        ("PR merged", "gh api repos/agentic-machinery/machinery/pulls/3550 --jq .merged", "true"),
+        ("PR merged", "gh pr list --state merged", "#3550 merged"),
+        ("PR merged", "git -C /repo log -1", "19654b62215b04d08fd867806abdf9f28c81d5cd"),
+        ("PR merged", "cd /repo && GH_TOKEN=x /usr/bin/gh pr view 3550", "MERGED"),
+    )
+    for claim, cmd, excerpt in merge_only_cases:
+        assert tracker.main([
+            "evidence", "C-0001", "--claim", claim, "--command", cmd, "--excerpt", excerpt,
+        ]) == 0
+        capsys.readouterr()
+        assert tracker.main(["status", "C-0001", "done", "--reason", "PR merged"]) == 2
+        assert tracker.ORDER_PROOF_REQUIRED_ERROR in capsys.readouterr().err
+
+    # Closing with observed working proof (live check command + output excerpt + SHA-256 digest) succeeds.
+    assert tracker.main([
+        "evidence", "C-0001",
+        "--claim", "Live endpoint returns HTTP 200 with owner_orders.v1",
+        "--command", "curl -fsS http://127.0.0.1:8765/api/state/owner-orders/v1",
+        "--excerpt", '{"response_schema_version":"owner_orders.v1","availability":"available"}',
+    ]) == 0
+    capsys.readouterr()
+    assert tracker.main(["status", "C-0001", "done", "--reason", "Seen working live"]) == 0
+    assert conn.items["C-0001"]["status"] == "done"
+
+    # Standing step with proof older than its period refuses close until fresh proof is recorded.
+    assert tracker.main([
+        "add", "--lane", "cto", "--kind", "decision", "--owner", "claude-cto",
+        "--statement", "Teacher reads every changed page", "--done-when", "Checked after each deploy",
+        "--standing-check", "verify teacher review receipts", "--period-hours", "24",
+    ]) == 0
+    capsys.readouterr()
+    conn.now = now - timedelta(hours=48)
+    assert tracker.main([
+        "evidence", "C-0002",
+        "--claim", "Checked once two days ago",
+        "--command", "verify teacher review receipts",
+        "--excerpt", "2 pages verified",
+    ]) == 0
+    capsys.readouterr()
+    conn.now = now
+    assert tracker.main(["status", "C-0002", "done", "--reason", "Done once"]) == 2
+    assert tracker.STANDING_PROOF_STALE_ERROR in capsys.readouterr().err
+
+    # Recording fresh proof allows close.
+    assert tracker.main([
+        "evidence", "C-0002",
+        "--claim", "Checked today",
+        "--command", "verify teacher review receipts",
+        "--excerpt", "all live pages verified",
+    ]) == 0
+    capsys.readouterr()
+    assert tracker.main(["status", "C-0002", "done", "--reason", "Verified within period"]) == 0
+    assert conn.items["C-0002"]["status"] == "done"
+
+
+def test_owner_orders_list_counts_reduces_joins_and_turns_stale_standing_step_red(monkeypatch):
+    """Defect class: standing step done once stays green past period, duplicates/children flood top 10, or owner quotes leak."""
+    now = datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+    conn = _OrderFakeConn(now=now)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+
+    def seed(ident, *, kind, age_days, statement, done_when, parent_id=None, target_utc=None, status="open", alias=None):
+        conn.items[ident] = {
+            "id": ident, "alias": alias, "lane": "cto", "kind": kind, "parent_id": parent_id,
+            "statement": statement, "source_ref": None, "owner": "claude-cto",
+            "target_utc": target_utc, "done_when": done_when, "status": status,
+            "created_utc": now - timedelta(days=age_days), "updated_utc": now - timedelta(days=age_days),
+        }
+
+    # 1. Standing step done once 48h ago with 24h period -> RED and ranked #1.
+    seed("C-0001", kind="decision", age_days=4, statement="Teacher reads every changed live page", done_when="After each deploy")
+    conn.events.append({
+        "item_id": "C-0001", "what": tracker.STANDING_CHECK_EVENT,
+        "to_value": json.dumps({"check": "verify-teacher-reads", "period_hours": 24}),
+        "reason": "registered", "utc": now - timedelta(days=4),
+    })
+    conn.evidence.append({
+        "item_id": "C-0001", "claim": "Done once", "command": "verify-teacher-reads",
+        "excerpt": "ok", "excerpt_sha256": hashlib.sha256(b"ok").hexdigest(),
+        "utc": now - timedelta(hours=48),
+    })
+
+    # 2. Standing step with fresh proof (6h ago, 24h period) -> GREEN (counted in proven_standing_steps, not red).
+    seed("C-0002", kind="standing_order", age_days=10, statement="Daily audit runs every morning", done_when="Checked daily")
+    conn.events.append({
+        "item_id": "C-0002", "what": tracker.STANDING_CHECK_EVENT,
+        "to_value": json.dumps({"check": "daily-audit", "period_hours": 24}),
+        "reason": "registered", "utc": now - timedelta(days=10),
+    })
+    conn.evidence.append({
+        "item_id": "C-0002", "claim": "Fresh check", "command": "daily-audit",
+        "excerpt": "all green", "excerpt_sha256": hashlib.sha256(b"all green").hexdigest(),
+        "utc": now - timedelta(hours=6),
+    })
+
+    # 3. Passive standing rule -> standing_rules_apart.
+    seed("C-0003", kind="standing_order", age_days=20, statement="Keep names list untouched", done_when="never reopened")
+    # 4. Non-actionable routing card decision -> non_actionable_decisions.
+    seed("C-0004", kind="decision", age_days=5, statement="ROUTING_CARD_V1 task-a", done_when="Recorded")
+    # 5. Recent order <3d -> recent_under_3d.
+    seed("C-0005", kind="operator_order", age_days=1, statement="New work started yesterday", done_when="PR merged")
+    # 6. Proven open order (observed working check) -> proven_pending_close.
+    seed("C-0006", kind="operator_order", age_days=8, statement="Verified work pending close", done_when="Seen working")
+    conn.evidence.append({
+        "item_id": "C-0006", "claim": "Observed live page working",
+        "command": "curl -fsS http://127.0.0.1:8765/api/health",
+        "excerpt": '{"status":"ok"}', "excerpt_sha256": hashlib.sha256(b'{"status":"ok"}').hexdigest(),
+        "utc": now - timedelta(days=1),
+    })
+
+    # 7. Parent + child unproven orders + duplicate on same issue + quoted owner words + overflow (>10).
+    seed("C-0010", kind="operator_order", age_days=15, statement='OWNER: "never quote my words" fix /home/ops/secret', done_when="Fixed", alias="secret-order")
+    conn.links.append({"item_id": "C-0010", "kind": "issue", "ref": "machinery#3024", "added_utc": now})
+    seed("C-0011", kind="operator_order", age_days=14, statement="Child of C-0010", done_when="Fixed", parent_id="C-0010")
+    seed("C-0012", kind="operator_order", age_days=12, statement="Duplicate on machinery#3024", done_when="Fixed")
+    conn.links.append({"item_id": "C-0012", "kind": "issue", "ref": "machinery#3024", "added_utc": now})
+    for idx in range(13, 25):
+        seed(f"C-{idx:04d}", kind="operator_order", age_days=4 + idx, statement=f"Unproven backlog item {idx}", done_when="Merged")
+
+    report = tracker.owner_orders_list(conn, scan_owner_messages=False)
+    counts = report["counts"]
+    disp = counts["dispositions"]
+    assert counts["total_active"] == len(conn.items)
+    assert disp["red_standing_steps"] == 1
+    assert disp["proven_standing_steps"] == 1
+    assert disp["standing_rules_apart"] == 1
+    assert disp["non_actionable_decisions"] == 1
+    assert disp["recent_under_3d"] == 1
+    assert disp["proven_pending_close"] == 1
+    assert disp["joined_duplicates_and_children"] == 2
+    assert len(report["items"]) == 10
+    assert counts["overflow"] == counts["groups_total"] - 10
+    assert counts["overflow"] > 0
+
+    # Stale standing step is ranked #1 and carries standing_proof_stale.
+    first = report["items"][0]
+    assert first["id"] == "C-0001"
+    assert "standing_proof_stale" in first["red_flags"]
+    assert first["standing_check"]["stale"] is True
+    assert first["standing_check"]["check"] == "verify-teacher-reads"
+
+    # C-0010 joined C-0011 and C-0012, and withheld owner quotes + host path.
+    c10 = next(item for item in report["items"] if item["id"] == "C-0010")
+    assert c10["joined_ids"] == ["C-0011", "C-0012"]
+    assert c10["summary_withheld"] is True
+    assert "never quote my words" not in c10["summary"]
+    assert "/home/ops/secret" not in c10["summary"]
+
+
+def test_owner_orders_digest_formats_max_10_lines_and_publishes_idempotently(monkeypatch):
+    """Defect class: digest exceeds 10 item lines, omits red flags, or fails to emit Fleet + journal records."""
+    now = datetime(2026, 12, 25, 6, 30, tzinfo=UTC)
+    conn = _OrderFakeConn(now=now)
+    monkeypatch.setattr(tracker, "connect", lambda: conn)
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+
+    for idx in range(1, 15):
+        conn.items[f"C-{idx:04d}"] = {
+            "id": f"C-{idx:04d}", "alias": None, "lane": "cto", "kind": "operator_order", "parent_id": None,
+            "statement": f"Track follow-through work item {idx}", "source_ref": None, "owner": "claude-cto",
+            "target_utc": None, "done_when": "Verified live", "status": "open",
+            "created_utc": now - timedelta(days=5 + idx), "updated_utc": now - timedelta(days=5 + idx),
+        }
+
+    published: list[tuple[list[str], str]] = []
+    seen_keys: dict[str, str] = {}
+
+    def fake_run(cmd, *, input=b"", **_kwargs):
+        body_text = input.decode("utf-8")
+        key = cmd[cmd.index("--idempotency-key") + 1]
+        if key in seen_keys and seen_keys[key] != body_text:
+            return MagicMock(returncode=3, stdout=b"", stderr=b"idempotency_key_reused_with_different_payload")
+        seen_keys[key] = body_text
+        published.append((list(cmd), body_text))
+        return MagicMock(returncode=0, stdout=b'{"message_id":"msg-1"}', stderr=b"")
+
+    monkeypatch.setattr(tracker.subprocess, "run", fake_run)
+    monkeypatch.setenv(tracker.OWNER_MESSAGES_DIR_ENV, "/nonexistent-owner-messages-dir")
+    res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
+    assert res["published"] is True
+    assert res["journal_id"] == 1
+    assert len(published) == 1
+    cmd, body = published[0]
+    assert "--recipient" in cmd and "claude-cto" in cmd
+    assert "--idempotency-key" in cmd and "owner-orders-digest-2026-12-25-morning" in cmd
+    lines = body.splitlines()
+    # 1 header line + at most 10 numbered item lines.
+    assert len(lines) == 11
+    assert sum(1 for line in lines[1:] if line[0].isdigit()) == 10
+    assert "overflow 4" in lines[0]
+    assert conn.journal[0]["type"] == "escalation"
+    assert conn.journal[0]["source_key"] == "owner-orders-digest:2026-12-25:morning"
+
+    # Retrying in the same slot 60s later (different as_of) must succeed idempotently without duplicating journal/Fleet.
+    conn.now = now + timedelta(seconds=60)
+    retry_res = tracker.owner_orders_digest(conn, publish=True, sender="devops", slot="morning")
+    assert retry_res["published"] is True
+    assert retry_res["already_published"] is True
+    assert retry_res["journal_id"] == 1
+    assert len(conn.journal) == 1
+    assert len(published) == 1
+
+
+def test_owner_orders_replay_dec21_to_dec25_turns_teacher_reading_red_by_dec22_evening(tmp_path, monkeypatch):
+    """Defect class: standing step done once on Dec 21 fails to turn red by Dec 22 evening, unrelated routing card hides unentered message, or UTC midnight split drops a match."""
+    conn = _OrderFakeConn(now=datetime(2026, 12, 21, 8, 36, tzinfo=UTC))
+    monkeypatch.setattr(tracker, "_fleet_repo_maps", lambda: ({"machinery"}, {"agentic-machinery/machinery": "machinery"}))
+
+    # Synthetic private owner-messages/2026-12-21.md (never real messages, never committed to git).
+    msg_dir = tmp_path / "owner-messages"
+    msg_dir.mkdir()
+    secret_phrase = "PRIVATE_OWNER_WORDS_MUST_NEVER_LEAK"
+    (msg_dir / "2026-12-21.md").write_text(
+        "08:36Z Teacher reading is now a fixed workflow step after each content deploy on every changed live page.\n\n"
+        f"10:15Z Make sure we always run the audio smoke check on every lesson before shipping ({secret_phrase}).\n\n"
+        "23:50Z Always verify the mobile layout before shipping the new home page banner.\n",
+        encoding="utf-8",
+    )
+
+    # C-12563 entered at 08:36Z (matches 08:36Z message); 10:15Z message was NEVER entered in tracker.
+    conn.items["C-12563"] = {
+        "id": "C-12563", "alias": None, "lane": "cto", "kind": "decision", "parent_id": None,
+        "statement": "independent reader review is now a fixed workflow step: after each content deploy on each changed live page",
+        "source_ref": None, "owner": "claude-cto", "target_utc": None,
+        "done_when": "first run after next deploy", "status": "open",
+        "created_utc": datetime(2026, 12, 21, 8, 36, tzinfo=UTC),
+        "updated_utc": datetime(2026, 12, 21, 8, 36, tzinfo=UTC),
+    }
+    # Unrelated bio ROUTING_CARD_V1 created 30 min after 10:15Z must NOT hide the unentered 10:15Z message!
+    conn.items["C-12570"] = {
+        "id": "C-12570", "alias": None, "lane": "bio", "kind": "decision", "parent_id": None,
+        "statement": "ROUTING_CARD_V1 for unrelated bio worker",
+        "source_ref": None, "owner": "bio", "target_utc": None,
+        "done_when": "Recorded", "status": "open",
+        "created_utc": datetime(2026, 12, 21, 10, 45, tzinfo=UTC),
+        "updated_utc": datetime(2026, 12, 21, 10, 45, tzinfo=UTC),
+    }
+    # Cross-midnight cto order entered at 2026-12-22 00:02Z matches the 2026-12-21 23:50Z message!
+    conn.items["C-12599"] = {
+        "id": "C-12599", "alias": None, "lane": "cto", "kind": "operator_order", "parent_id": None,
+        "statement": "Verify mobile layout before shipping home page banner",
+        "source_ref": None, "owner": "claude-cto", "target_utc": None,
+        "done_when": "Screenshot verified at 390px", "status": "open",
+        "created_utc": datetime(2026, 12, 22, 0, 2, tzinfo=UTC),
+        "updated_utc": datetime(2026, 12, 22, 0, 2, tzinfo=UTC),
+    }
+    # Done ONCE at 2026-12-21 14:00Z.
+    conn.evidence.append({
+        "item_id": "C-12563", "claim": "Teacher read Stepaniv live page",
+        "command": "run-teacher-review --page /biographies/stepaniv",
+        "excerpt": "teacher review completed with 0 blocking issues",
+        "excerpt_sha256": hashlib.sha256(b"teacher review completed with 0 blocking issues").hexdigest(),
+        "utc": datetime(2026, 12, 21, 14, 0, tzinfo=UTC),
+    })
+
+    # Replay every morning (06:30Z) and evening (18:30Z) from 21 to 25 December.
+    slots = [
+        datetime(2026, 12, 21, 6, 30, tzinfo=UTC),
+        datetime(2026, 12, 21, 18, 30, tzinfo=UTC),
+        datetime(2026, 12, 22, 6, 30, tzinfo=UTC),
+        datetime(2026, 12, 22, 18, 30, tzinfo=UTC),
+        datetime(2026, 12, 23, 6, 30, tzinfo=UTC),
+        datetime(2026, 12, 23, 18, 30, tzinfo=UTC),
+        datetime(2026, 12, 24, 6, 30, tzinfo=UTC),
+        datetime(2026, 12, 24, 18, 30, tzinfo=UTC),
+        datetime(2026, 12, 25, 6, 30, tzinfo=UTC),
+        datetime(2026, 12, 25, 18, 30, tzinfo=UTC),
+    ]
+    results = {
+        slot: tracker.owner_orders_list(conn, as_of=slot, owner_messages_dir=msg_dir)
+        for slot in slots
+    }
+
+    # Before 24h elapses after the 14:00Z Dec 21 run, C-12563 is proven (not in red list).
+    assert "C-12563" not in [i["id"] for i in results[datetime(2026, 12, 21, 18, 30, tzinfo=UTC)]["items"]]
+    assert "C-12563" not in [i["id"] for i in results[datetime(2026, 12, 22, 6, 30, tzinfo=UTC)]["items"]]
+
+    # By evening of 22 December (18:30Z = 28.5h after 14:00Z Dec 21) and every slot through Dec 25,
+    # C-12563 MUST be red, MSG-20261221-1015 MUST be visible as not_entered (despite bio routing card),
+    # and MSG-20261221-2350 MUST be matched across UTC midnight by C-12599!
+    for slot in slots[3:]:
+        rep = results[slot]
+        by_id = {item["id"]: item for item in rep["items"]}
+        assert "C-12563" in by_id, f"C-12563 missing at {slot}"
+        assert "standing_proof_stale" in by_id["C-12563"]["red_flags"]
+        assert "MSG-20261221-1015" in by_id, f"unentered message missing at {slot}"
+        assert by_id["MSG-20261221-1015"]["category"] == "not_entered"
+        assert "not_entered" in by_id["MSG-20261221-1015"]["red_flags"]
+        assert "MSG-20261221-2350" not in by_id, f"cross-midnight message falsely unentered at {slot}"
+        assert secret_phrase not in json.dumps(rep)
+
+

@@ -649,10 +649,10 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "exact",
         "http",
         "Daily Monitor brief for the home page and agents: needs your answer, every running, starting and queued task "
-        "below the task that started it, what finished and failed in the past hours with the recorded code of a failure, the last sign on GitHub of each recorded cloud agent, blocked work, server-ranked limits running "
+        "below the task that started it, what finished and failed in the past hours with the recorded code of a failure, the last sign on GitHub of each recorded cloud agent, unproven owner orders and overdue standing steps, blocked work, server-ranked limits running "
         "out, 24h delivered work (merged PRs plus journal decisions/applied changes), machinery trouble (alerts, work "
         "failures, disk and untrusted readings), and zero-decision lead selection.",
-        "Stored Monitor readings only: owner waits, the workers snapshot of the dispatch task store with the stored title "
+        "Stored Monitor readings only: owner waits, owner orders, the workers snapshot of the dispatch task store with the stored title "
         "of each task's open issue, coordinators, pull requests, planning blockers, subscription/credit "
         "limits, milestones history, cached journal, alerts, telemetry work-health log, and cached disk census.",
         "Local-only (shared body-read guard), Cache-Control: no-store, registered before the static catch-all. Reads "
@@ -792,6 +792,28 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         locality="cluster_authoritative",
         mutates=False,
         response_schema_version="owner_waits.v1",
+    ),
+    RouteContract(
+        "/api/state/owner-orders/v1",
+        "exact",
+        "http",
+        "Loopback-only feed of unproven owner orders, actionable decisions, and overdue standing steps: counts by kind "
+        "and age, transparent reduction buckets, reconciled stored issue state (open, closed_without_evidence, missing, "
+        "unverified), red flags, and top-10 ranked items.",
+        "Read-only subprocess seam to the driver-state CLI configured by LU_DRIVER_STATE_CLI "
+        "(`owner-orders list --json`) plus stored planning issues for issue-state reconciliation; never imports "
+        "control_plane_pg or calls GitHub live.",
+        "Bounded 15 s cache of available responses (keyed by CLI metadata stamp with single-flight coalescing, "
+        "Cache-Control: no-store, age in X-Snapshot-Age-S). Unavailable CLI, DB, or invalid payload is never cached "
+        "and returns typed availability with items [] and total_unproven null.",
+        ("index.html", "operators", "agents"),
+        "Shows the same count and at-most-10 list on the Monitor home page as the twice-daily Fleet Comms digest.",
+        "low; uses the shared local body-read guard, read-only, no-store, strips quoted owner speech and OPSEC scanner "
+        "findings, and projects private repository refs as counts only.",
+        "keep as the owner-orders read contract",
+        locality="cluster_authoritative",
+        mutates=False,
+        response_schema_version="owner_orders.v1",
     ),
     RouteContract(
         "/api/fleet/model-stats",

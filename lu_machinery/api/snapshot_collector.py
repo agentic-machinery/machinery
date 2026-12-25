@@ -59,6 +59,7 @@ from lu_machinery.api import (
     milestones_router,
     model_stats_router,
     ops_router,
+    owner_orders_router,
     planning,
     pool_burn_attribution,
     runtime_router,
@@ -742,6 +743,7 @@ class SnapshotCollector:
             jobs.extend([
                 ("prep:alerts", lambda: ops_router.warm_alerts(self.ctx), 20.0),
                 ("prep:owner-waits", lambda: journal_router.warm_owner_waits(self.ctx), 20.0),
+                ("prep:owner-orders", lambda: owner_orders_router.warm_owner_orders(self.ctx), 20.0),
                 (
                     "prep:comms-metrics",
                     lambda: cache_get_or_compute(

@@ -73,6 +73,8 @@ snapshots:
   runtime:agents: {interval_s: 90, stale_after_s: 300, timeout_s: 20}
   owner-waits:default: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
   owner-waits:monitor: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  owner-orders:default: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
+  owner-orders:monitor: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
   cto:retros: {interval_s: 120, stale_after_s: 360, timeout_s: 20}
   journal:monitor:24h:100: {interval_s: 45, stale_after_s: 150, timeout_s: 20}
   journal:monitor: {interval_s: 45, stale_after_s: 150, timeout_s: 20}

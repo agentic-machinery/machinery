@@ -47,6 +47,11 @@
     <p id="brief-ended-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="brief-ended-content">Loading…</div>
   </section>
+  <section class="brief-section wide" id="brief-owner-orders" aria-labelledby="brief-owner-orders-title">
+    <h2 id="brief-owner-orders-title">Your orders not yet proven <span class="age" id="brief-owner-orders-age"></span></h2>
+    <p id="brief-owner-orders-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="brief-owner-orders-content">Loading…</div>
+  </section>
   <section class="brief-section" id="brief-blocked" aria-labelledby="brief-blocked-title">
     <h2 id="brief-blocked-title">Blocked <span class="age" id="brief-blocked-age"></span> <a class="more" href="/projects">Projects →</a></h2>
     <p id="brief-blocked-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -375,6 +380,58 @@ function renderBriefEnded(section, reading = null, now = Date.now()) {
   const elsewhere = section.other_servers.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
   return stale + partial + count + list(section.items.filter(item => item.result === "failed"), "ended-failures") + list(section.items.filter(item => item.result !== "failed"), "ended-items")
     + elsewhere + sectionMetaFooter(section, st);
+}
+
+function renderBriefOwnerOrders(section, reading = null, now = Date.now()) {
+  const st = briefSectionState(section, reading, now);
+  if (st.state === "unknown") return `<p class="muted">Could not check your orders: ${escapeHtml(plainReason(st.reason) || "unavailable")}.</p>` + sectionMetaFooter(section, st);
+  const items = Array.isArray(section?.items) ? section.items.slice(0, 10) : [];
+  const total = typeof section?.total_unproven === "number" ? section.total_unproven : null;
+  const groups = typeof section?.groups_total === "number" ? section.groups_total : items.length;
+  const overflow = typeof section?.overflow === "number" ? section.overflow : Math.max(0, groups - items.length);
+  const redSteps = typeof section?.counts?.dispositions?.red_standing_steps === "number"
+    ? section.counts.dispositions.red_standing_steps : 0;
+  const notEntered = typeof section?.counts?.dispositions?.not_entered_owner_messages === "number"
+    ? section.counts.dispositions.not_entered_owner_messages : 0;
+  const staleNote = st.state === "stale" ? '<p class="warn">Old reading — order checks may have changed.</p>' : "";
+  if (total === null) return staleNote + '<p class="muted">Could not check your orders: count missing.</p>' + sectionMetaFooter(section, st);
+  if (total === 0 && !items.length) {
+    return staleNote + '<p class="ok">Every tracked order and repeating check is proven.</p>' + sectionMetaFooter(section, st);
+  }
+  const bits = [];
+  if (redSteps > 0) bits.push(`<strong class="bad">${redSteps}</strong> overdue repeating check${redSteps === 1 ? "" : "s"}`);
+  if (notEntered > 0) bits.push(`<strong class="bad">${notEntered}</strong> not entered in tracker`);
+  const detail = bits.length ? ` (${bits.join(" · ")})` : "";
+  const head = `<p class="run-count"><strong class="bad">${total}</strong> order${total === 1 ? "" : "s"} not proven${detail}`
+    + ` — showing ${items.length} of ${groups} group${groups === 1 ? "" : "s"}`
+    + (overflow > 0 ? ` (${overflow} more)` : "") + "</p>";
+  const rows = items.map(item => {
+    const badge = item.category === "standing_step" ? '<span class="brief-tag bad">Overdue check</span>'
+      : item.category === "not_entered" ? '<span class="brief-tag bad">Not entered</span>'
+      : item.issue_state === "closed_without_evidence" ? '<span class="brief-tag bad">Closed, not proven</span>'
+      : item.overdue ? '<span class="brief-tag bad">Past due</span>'
+      : '<span class="brief-tag warn">Not proven</span>';
+    const refs = Array.isArray(item.issues?.public) ? item.issues.public : [];
+    const issueHtml = refs.length
+      ? refs.map(r => {
+          const href = safeHref(r.url);
+          const lbl = escapeHtml(`${r.repo}#${r.number}`);
+          return href ? `<a href="${escapeHtml(href)}">${lbl}</a>` : lbl;
+        }).join(", ")
+      : (item.issues?.private_count ? `${item.issues.private_count} private`
+        : (item.category === "not_entered" ? "" : '<span class="bad">no issue</span>'));
+    const joined = Array.isArray(item.joined_ids) && item.joined_ids.length
+      ? `, +${item.joined_ids.length} grouped` : "";
+    const ageTxt = typeof item.age_days === "number"
+      ? `${item.age_days} day${item.age_days === 1 ? "" : "s"} old` : "age unknown";
+    const issueSep = issueHtml ? ` · ${issueHtml}` : "";
+    return `<li class="brief-row">${badge} <strong>${escapeHtml(item.id || "")}</strong>`
+      + ` <span class="brief-who">(${escapeHtml(ageTxt)} · ${escapeHtml(item.owner || "unassigned")}${escapeHtml(joined)})</span>`
+      + ` ${escapeHtml(item.summary || "")}${issueSep}`
+      + ` — <span class="muted">missing: ${escapeHtml(item.missing || "proof that it works")}</span></li>`;
+  }).join("");
+  const more = overflow > 0 ? `<span class="brief-meta">and ${overflow} more unproven groups</span>` : "";
+  return staleNote + head + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
 }
 
 function renderBriefBlocked(section, reading = null, now = Date.now()) {
@@ -1171,6 +1228,14 @@ function renderChips(brief, reading = null, now = Date.now(), journalState = nul
   if (typeof run === "number" && (runSt === "fresh" || runSt === "partial")) {
     out.push(chip("#brief-running", run, runSt === "partial" ? "working, or more" : "working", ""));
   }
+  const oo = brief.owner_orders?.total_unproven;
+  const ooSt = reading ? briefSectionState(brief.owner_orders, reading, now).state : (brief.owner_orders?.state || "unknown");
+  if (typeof oo === "number" && oo > 0 && ooSt !== "unknown") {
+    const stale = ooSt === "stale";
+    const red = !stale && ((brief.owner_orders?.counts?.dispositions?.red_standing_steps || 0) > 0
+      || (brief.owner_orders?.counts?.dispositions?.not_entered_owner_messages || 0) > 0);
+    out.push(chip("#brief-owner-orders", oo, stale ? "orders unproven (stale)" : "orders unproven", red ? "bad" : "warn"));
+  }
   const blk = brief.blocked?.total;
   const blkSt = reading ? briefSectionState(brief.blocked, reading, now).state : (brief.blocked?.state || "fresh");
   if (typeof blk === "number" && blkSt !== "unknown") {
@@ -1382,7 +1447,7 @@ function feedOwnerWaits(brief, reading) {
 }
 
 const BRIEF_CONTENT_IDS = [
-  "brief-running-content", "brief-cloud-content", "brief-ended-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
+  "brief-running-content", "brief-cloud-content", "brief-ended-content", "brief-owner-orders-content", "brief-blocked-content", "brief-limits-content", "brief-pace-content", "brief-delivered-content",
   "brief-machinery-content", "repo-status-content",
 ];
 
@@ -1409,6 +1474,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     ["brief-running", brief.running, renderBriefRunning, null],
     ["brief-cloud", brief.cloud, renderBriefCloud, null],
     ["brief-ended", brief.ended, renderBriefEnded, null],
+    ["brief-owner-orders", brief.owner_orders, renderBriefOwnerOrders, null],
     ["brief-blocked", brief.blocked, renderBriefBlocked, null],
     ["brief-limits", brief.running_out, renderBriefLimits, null],
     ["brief-pace", brief.pace, renderBriefPace, null],
@@ -1517,7 +1583,7 @@ async function refreshBrief() {
     }
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
-    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-owner-orders-status", "Owner orders"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, `${lbl} loaded.`);
     }
     if (retryBtn) retryBtn.hidden = true;
@@ -1546,7 +1612,7 @@ async function refreshBrief() {
       : `<p class="error">${escapeHtml(failureSentence(error))}</p><details><summary>Technical detail</summary><pre class="muted">${escapeHtml(error.message || String(error))}</pre></details>`;
     pendingErrorHtml = msg;
     for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, msg);
-    for (const ageId of ["brief-running-age", "brief-cloud-age", "brief-ended-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
+    for (const ageId of ["brief-running-age", "brief-cloud-age", "brief-ended-age", "brief-owner-orders-age", "brief-blocked-age", "brief-limits-age", "brief-pace-age", "brief-delivered-age", "repo-status-age"]) {
       const ageEl = document.getElementById(ageId);
       if (ageEl) {
         ageEl.textContent = refused ? "Unavailable" : "Unknown";
@@ -1555,7 +1621,7 @@ async function refreshBrief() {
     }
     const chipsEl = document.getElementById("chips");
     if (chipsEl) chipsEl.innerHTML = "";
-    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
+    for (const [id, lbl] of [["brief-running-status", "Working now"], ["brief-cloud-status", "In the cloud"], ["brief-ended-status", "Finished and failed"], ["brief-owner-orders-status", "Owner orders"], ["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-pace-status", "Weekly subscription pace"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, refused ? `${lbl} isn't available in this view.` : `${lbl} couldn't load.`);
     }
     const statusEl = document.getElementById("last-refresh");
