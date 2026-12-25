@@ -760,6 +760,7 @@ tests/dispatcher/test_placed_coordinator_relay.py
 tests/dispatcher/test_placed_github_read.py
 tests/dispatcher/test_path_grants.py
 tests/dispatcher/test_placed_relay.py
+tests/dispatcher/test_placed_review_ledger.py
 tests/dispatcher/test_placed_sources.py
 tests/dispatcher/test_placement_dispatch.py
 tests/dispatcher/test_placement_review_dispatch.py
