@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -96,6 +98,18 @@ SPECS = (
     _Spec("first_pass_approval_rate", "First-pass review approval", "rate", "higher", MODEL_STATS, True,
           "PRs whose first published review of record falls in the week, approved on that first verdict "
           "(lu_machinery.review.first_pass_report). Detail: by task family and risk tier."),
+    _Spec("later_round_findings", "Merged PRs with later-round findings", "rate", "lower", MODEL_STATS, False,
+          "PRs merged in the week with findings on a subsequent reviewed head. Unknown when published "
+          "reviews or later finding counts are missing. Detail includes the number of findings."),
+    _Spec("confirmed_real_share", "Findings confirmed real", "rate", "higher", MODEL_STATS, False,
+          "Of findings on the week's merged PRs with uncontested real or refuted labels, the fraction fixed. "
+          "Other findings are unknown. PRs missing counts are reported separately."),
+    _Spec("rework_after_merge", "PRs repaired within 14 days", "rate", "lower", MODEL_STATS, False,
+          "Deliveries whose 14 days end this week named by a later fix in local mainline history, directly "
+          "or via a qualified finding. Incomplete history without a hit is unknown."),
+    _Spec("revert_after_merge", "PRs reverted within 14 days", "rate", "lower", MODEL_STATS, False,
+          "Same 14-day cohort as repairs. A revert names the PR or merge commit. Incomplete history without "
+          "a hit is unknown."),
     _Spec("ci_failure_rate", "PR CI failure rate", "rate", "lower", TELEMETRY, True,
           "Exactly bound PR CI attempts (ci.result) in the week that failed, over those that passed or failed. "
           "Unknown: unbound, pending or unreadable attempts. Failure causes use the attempt's staged JUnit and "
@@ -105,8 +119,6 @@ SPECS = (
           True, "PRs merged in the week (pr.landed) with more than one merge-queue stay: they left the queue and "
           "were enqueued again (an ejection, or a deliberate dequeue such as CI recovery; the timeline records no "
           "removal cause). Unknown: the PR's queue timeline was not recorded. Detail: failed merge-group attempts."),
-    _Spec("rework_after_merge", "Rework after merge", "rate", "lower", TELEMETRY, False,
-          "Gap: no event or ledger links a merged PR to later corrective work, so there is no denominator."),
     _Spec("stage_data_complete_share", "Tasks with complete stage data", "rate", "higher", TELEMETRY, False,
           "Delivered tasks settled in the week whose queue/review/CI/authoring split is complete "
           "(telemetry.query stage-aggregate). Unknown: runs settled before delivery was recorded."),
@@ -115,7 +127,8 @@ SPECS = (
           "Detail: done, no_deliverable, failed, timeout and the other terminal statuses; never-started tasks are "
           "counted apart. Unknown: a status label outside the terminal set."),
 )
-GAPS = {"rework_after_merge": "no_recorded_source"}
+GAPS: dict[str, str] = {}
+_QUALITY = ("later_round_findings", "confirmed_real_share", "rework_after_merge", "revert_after_merge")
 REMOVED_METRICS = {
     "merge_queue_ejections": (
         "covered by merge_queue_reentry_rate (complete pr.landed queue-timeline denominator with "
@@ -375,6 +388,174 @@ def _daily_outcomes(read: query._Read, end: datetime) -> list[dict[str, Any]]:
             if (whole_from is not None and row["day"] >= whole_from) or row["write_runs"] or row["refused_starts"]]
 
 
+# --- quality beside first-pass approval (#1966) --------------------------------------------------------------------
+
+_Pr = tuple[str, int]
+_FOLLOW_UP = 2 * WEEK
+_REPAIR = re.compile(r"\b(?:fix(?:es|ed)?|repair(?:s|ed)?|address(?:es|ed)?|regression (?:from|in|introduced by))"
+                     r"\s+(?:PR\s+)?$", re.I)
+_REVERT = re.compile(r"\brevert(?:s|ed)?\s+(?:PR\s+)?$", re.I)
+_FINDING = re.compile(r"\bfinding\s+([A-Za-z0-9._-]+):([A-Za-z0-9][A-Za-z0-9._:-]{0,63})", re.I)
+
+
+@dataclass
+class _FollowUp:
+    observed: set[_Pr] = field(default_factory=set)
+    repairs: dict[_Pr, datetime] = field(default_factory=dict)
+    reverts: dict[_Pr, datetime] = field(default_factory=dict)
+
+
+def _merged(read: query._Read, window: _Window) -> dict[_Pr, datetime]:
+    return {(event["repo"], event["pr"]): merged
+            for event in _landings(read.events, window)
+            if (merged := _ts(event.get("merged_at"))) is not None}
+
+
+def _history(repo: str, since: datetime) -> tuple[frozenset[str], list[tuple[str, datetime, str]]]:
+    """One local first-parent walk per delivering repository, newest first. Never fetch."""
+    from lu_machinery.common.git_context import sanitized_git_env  # lazy-ok: trusted callers only
+    from lu_machinery.common.repo_root import primary_root  # lazy-ok: trusted callers only
+    from lu_machinery.orchestration.fleet_repos import resolve_fleet_repo  # lazy-ok: trusted only
+
+    try:
+        record, checkout = resolve_fleet_repo(repo, primary_root=primary_root())
+        result = subprocess.run(
+            ["git", "-C", str(checkout), "log", "--first-parent", "-z", "--format=%H%x00%cI%x00%B",
+             f"--since={since.isoformat()}", "refs/remotes/origin/main"],
+            env={**sanitized_git_env(strip_config_injection=True), "GIT_OPTIONAL_LOCKS": "0",
+                 "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"},
+            capture_output=True, encoding="utf-8", errors="replace",
+            timeout=5,  # not-a-parameter: per-repo local git log safety bound inside the process-report refresh
+            check=True,
+        )
+        fields = result.stdout.split("\0")
+        if fields.pop():
+            return frozenset(), []
+        parts = iter(fields)
+        return (frozenset(s.lower() for s in record.slugs),
+                [(sha, datetime.fromisoformat(at).astimezone(UTC), message)
+                 for sha, at, message in zip(parts, parts, parts, strict=True)])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return frozenset(), []
+
+
+def _links(title: str, body: str, slugs: frozenset[str], earlier: Mapping[str, int],
+           findings: Mapping[tuple[str, str], int]) -> set[tuple[int, bool]]:
+    """Named PRs and whether each was reverted. Prose in a fix body needs an explicit relation."""
+    from lu_machinery.api import model_stats_router as stats  # lazy-ok: shared GitHub reference grammar
+
+    links: set[tuple[int, bool]] = set()
+    for pos, line in enumerate(stats._unfenced_lines(f"{title}\n{body}")):
+        if line.lstrip().startswith(">"):
+            continue
+        if (revert := stats._REVERT_SHA.fullmatch(line)) and revert[1] in earlier:
+            links.add((earlier[revert[1]], True))
+        subject = pos == 0 and stats._REWORK_TITLE.match(title)
+        for ref in stats._PR_REFERENCE.finditer(line):
+            url_slug, url_pr, named_slug, named_pr = ref.groups()
+            slug = url_slug or named_slug
+            if slug and slug.lower() not in slugs:
+                continue
+            prefix = line[:ref.start()]
+            reverting = bool((subject and title.lower().startswith("revert")) or _REVERT.search(prefix))
+            if reverting or subject or _REPAIR.search(prefix):
+                links.add((int(url_pr or named_pr), reverting))
+        for finding in _FINDING.finditer(line):
+            target = findings.get((finding[1], finding[2].rstrip(".:")))
+            if target is not None and (subject or _REPAIR.search(line[:finding.start()])):
+                links.add((target, False))
+    return links
+
+
+def _follow_up(merged: Mapping[_Pr, datetime], inputs: FirstPassInputs, end: datetime) -> _FollowUp:
+    """Count each named delivery once per kind, even if several commits repair the same finding."""
+    from lu_machinery.api import model_stats_router as stats  # lazy-ok: reuse GitHub reference grammar
+    from lu_machinery.api import model_stats_rows as msr  # lazy-ok: trusted callers only
+
+    result = _FollowUp()
+    deliveries = {(row.get("repo") or "public", landing["merge_sha"]): landing["pr"]
+                  for row in inputs.rows[0] if (landing := row.get("landing"))}
+    margin = timedelta(days=1)  # not-a-parameter: clock-skew margin before earliest merge for git --since
+    for repo in {key[0] for key in merged}:
+        slugs, commits = _history(repo, min(merged.values()) - margin)
+        if not commits:
+            continue
+        identities = {msr.repository_identity(slug) for slug in slugs}
+        # Requirements precede publication and survive failed posts. A bare F1 is not a PR identity.
+        findings: dict[tuple[str, str], int] = {}
+        for (task, identity, pr_number, head, start), ids in inputs.outcome_requirements.items():
+            when = merged.get((repo, pr_number))
+            if identity not in identities or when is None:
+                continue
+            if any(pub["pr"] == pr_number and pub["head"] == head and pub["repository"].lower() in slugs
+                   and pub["verdict"] != "APPROVED" and (at := _ts(pub["published_at"])) is not None
+                   and start.replace(microsecond=0) <= at <= when for pub in inputs.publications.get(task, ())):
+                for fid in ids:
+                    key = (task, fid)
+                    findings[key] = pr_number if findings.get(key, pr_number) == pr_number else 0
+        earlier: dict[str, int] = {}
+        for sha, at, message in reversed(commits):
+            if at >= end:
+                continue
+            title, _, body = message.partition("\n")
+            number = deliveries.get((repo, sha))
+            if squash := stats._SQUASH_SUBJECT.fullmatch(title):
+                title, subject = squash.groups()
+                number = number or int(subject)
+            elif merge := stats._MERGE_SUBJECT.fullmatch(title):
+                title, _, body = body.lstrip("\n").partition("\n")
+                number = number or int(merge[1])
+            for target, reverting in _links(title, body, slugs, earlier, findings):
+                pr = (repo, target)
+                if target != number and pr in merged and timedelta(0) <= at - merged[pr] <= _FOLLOW_UP:
+                    (result.reverts if reverting else result.repairs).setdefault(pr, at)
+            if number is not None:
+                earlier[sha] = number
+                pr = (repo, number)
+                if pr in merged and merged[pr] + _FOLLOW_UP <= commits[0][1]:
+                    result.observed.add(pr)
+    return result
+
+
+def _quality(read: query._Read, inputs: FirstPassInputs | None, end: datetime,
+             reason: str | None, kept_from: datetime) -> dict[str, dict[str, dict[str, Any]]]:
+    """Each week's deliveries, plus the cohort whose full 14 days end in that week."""
+    results: dict[str, dict[str, dict[str, Any]]] = {name: {} for name in _QUALITY}
+    if reason or inputs is None:
+        return {name: {week: _withheld(reason or "ledger_inputs_not_supplied") for week in WEEKS} for name in results}
+    from lu_machinery.review.first_pass_report import delivered_findings  # lazy-ok: trusted callers only
+
+    follow = _follow_up(_merged(read, (end - 4 * WEEK, end)), inputs, end)
+    for week, stop in zip(WEEKS, (end, end - WEEK), strict=True):
+        window = (stop - WEEK, stop)
+        recent = _merged(read, window)
+        mature_window = (stop - WEEK - _FOLLOW_UP, stop - _FOLLOW_UP)
+        mature = _merged(read, mature_window)
+        for name, found in (("rework_after_merge", follow.repairs), ("revert_after_merge", follow.reverts)):
+            n = sum(1 for pr in mature if pr in found)
+            known = len((follow.observed | found.keys()).intersection(mature))
+            hits = sum(1 for pr in recent if (when := found.get(pr)) is not None and when < stop)
+            results[name][week] = _block(
+                _rate(n, known), len(mature), known, retained_share=_retained_share(mature_window, kept_from),
+                detail={"numerator": n, "merged_since": _iso(mature_window[0]), "merged_until": _iso(mature_window[1]),
+                        "recent": _block(None, len(recent), hits, detail={"numerator": hits})})
+        share = _retained_share(window, kept_from)
+        if inputs.publication_counts.get("missing"):
+            results["later_round_findings"][week] = _block(
+                None, len(recent), 0, retained_share=share, reason="model_stats_publications_missing")
+            results["confirmed_real_share"][week] = _withheld("model_stats_publications_missing")
+            continue
+        counts = delivered_findings(inputs, recent, stop)
+        results["later_round_findings"][week] = _block(
+            _rate(counts["later_prs"], counts["known_prs"]), len(recent), counts["known_prs"], retained_share=share,
+            detail={"numerator": counts["later_prs"], "findings": counts["later_findings"]})
+        known = counts["fixed"] + counts["refuted"]
+        results["confirmed_real_share"][week] = _block(
+            _rate(counts["fixed"], known), counts["findings"], known, retained_share=share,
+            detail={"numerator": counts["fixed"], "prs_without_counts": counts["prs_without_counts"]})
+    return results
+
+
 # --- model-stats metrics -------------------------------------------------------------------------------------------
 
 
@@ -601,10 +782,18 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "worker_done_rate": lambda window, _share: (_worker_outcomes(row_list, row_counts, window) if trusted
                                                     else _withheld(withheld_reason)),
     }
+    quality = _quality(read, inputs, end, withheld_reason if not trusted else
+                       ("telemetry_log_missing" if log_missing else None), kept_from)
     metrics = []
     for spec in SPECS:
-        if spec.id in GAPS or (spec.source == TELEMETRY and log_missing):
-            reason = GAPS.get(spec.id, "telemetry_log_missing")  # no log is unknown, never an empty week
+        if spec.id in quality:
+            blocks = quality[spec.id]
+            change = _change(spec, blocks, "full_weeks", settings)
+            if any(block.get("retained_share", 1) < 1 for block in blocks.values()):
+                change = _change(spec, None, "full_weeks", settings)
+                change["reason"] = "incomplete_delivery_window"
+        elif spec.source == TELEMETRY and log_missing:
+            reason = "telemetry_log_missing"  # no log is unknown, never an empty week
             blocks = {week: _withheld(reason) for week in WEEKS}
             change = _change(spec, blocks, "full_weeks", settings)
         else:
@@ -677,6 +866,15 @@ def _counts(block: Mapping[str, Any]) -> str:
         return reason if unclassified is None else f"{reason}: {unclassified} unclassified runs"
     share = "n/a" if block["unknown_share"] is None else f"{block['unknown_share'] * 100:.0f}%"
     coverage = "" if block.get("retained_share") in (None, 1.0) else f", log holds {block['retained_share'] * 100:.0f}%"
+    detail = block["detail"]
+    if "numerator" in detail:
+        coverage += f", count={detail['numerator']}"
+        for key in ("findings", "prs_without_counts"):
+            if key in detail:
+                coverage += f", {key}={detail[key]}"
+        if recent := detail.get("recent"):
+            coverage += (f", recent merges so far {recent['detail']['numerator']}/{recent['denominator']}"
+                         f" ({recent['unknown']} unknown)")
     return f"n={block['denominator']} known={block['known']} unknown={share}{coverage}"
 
 

@@ -567,7 +567,6 @@ def _delegate_task_rows(
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
-    active_matches: list[_TaskMatch] | None = None,
     raw_matches: list[tuple[_TaskMatch, str | None]] | None = None,
     _catalog: Callable[[], dict[str, FleetRepo]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
@@ -593,7 +592,7 @@ def _delegate_task_rows(
     with _TASK_SCAN_LOCK:
         return _delegate_task_rows_locked(
             statuses, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
-            row_limit=row_limit, active_matches=active_matches, raw_matches=raw_matches, _catalog=_catalog,
+            row_limit=row_limit, raw_matches=raw_matches, _catalog=_catalog,
         )
 
 
@@ -995,7 +994,6 @@ def _delegate_task_rows_locked(
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
-    active_matches: list[_TaskMatch] | None = None,
     raw_matches: list[tuple[_TaskMatch, str | None]] | None = None,
     _catalog: Callable[[], dict[str, FleetRepo]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
@@ -1214,8 +1212,6 @@ def _delegate_task_rows_locked(
             raw_matches.append((match, claimed_repo))
         else:
             rows.append(match)
-        if active_matches is not None and derived_status in ACTIVE_TASK_STATUSES and path.parent == tasks_dir:
-            active_matches.append(match)
 
     if task_generation is not None and gen_newest_mtime_ns is not None:
         task_generation.append(_format_inventory_token(gen_stamps, gen_newest_mtime_ns))
@@ -1259,26 +1255,6 @@ def list_delegate_tasks(
     statuses = None if status == "all" else {status}
     total, rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx, row_limit=task_limit)
     return {"total": total, "tasks": rows}
-
-
-def work_delegate_inventory(
-    *, repository: str, limit: int, ctx: MonitorContext,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return repository-scoped active and history pages from the same scan.
-
-    The active inventory only includes hot records and is independent of the
-    history page limit. Both views apply repository attribution before counting.
-    """
-    if _normalize_repository_predicate(repository) is None:
-        raise ValueError("Work delegate inventory requires a repository")
-    active_matches: list[_TaskMatch] = []
-    total, rows = _delegate_task_rows(
-        repository=repository, ctx=ctx, row_limit=min(max(1, limit), DELEGATE_PAGE_LIMIT), active_matches=active_matches,
-    )
-    return (
-        {"total": len(active_matches), "tasks": _newest_public_rows(active_matches, None)},
-        {"total": total, "tasks": rows},
-    )
 
 
 def _public_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
@@ -1465,24 +1441,6 @@ def active_delegate_tasks(
         ACTIVE_TASK_STATUSES, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
     )
     return {"total": total, "tasks": active}
-
-
-def seat_delegate_tasks(
-    *,
-    repository: str | None = None,
-    ctx: MonitorContext | None = None,
-) -> dict[str, Any]:
-    """Return running, spawning, and derived-dead task summaries.
-
-    The active listing omits derived zombie rows; this includes them for
-    diagnostics. Fleet board uses this collector for source health only, since
-    task rows have no approved seat identity binding. Returned rows keep the
-    legacy summary shape and never include repository attribution.
-    """
-    statuses = set(ACTIVE_TASK_STATUSES)
-    statuses.add("zombie")
-    total, rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx)
-    return {"total": total, "tasks": rows}
 
 
 def _dir_token(path: Path) -> str:

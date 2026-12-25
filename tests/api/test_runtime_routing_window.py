@@ -381,3 +381,117 @@ def test_routing_work_description_uses_safe_words_confirmed_projects_or_unavaila
     assert rows["private-task"]["project_name"] is None
     assert rows["private-task"]["work_description"] == "Work description unavailable"
     assert rows["bare-task"]["work_description"] == "Work description unavailable"
+
+
+def test_pre_limits_hit_writer_keeps_unreadable_load_verdict(tmp_path):
+    """Defect class: pre-#3218 writer records without limits_hit drop the recorded unreadable CPU load verdict.
+
+    Before #3218, AdmissionDecision.to_record() wrote proc_available and nullable
+    load_per_cpu without limits_hit. Because unreadable CPU load never blocks a
+    writer, an explicit null load_per_cpu with a boolean proc_available proves
+    the unreadable-load verdict for deferred, forced and admitted writers on both
+    live and snapshot-projected records, while rounded numeric loads, missing
+    probes, missing load_per_cpu keys and non-writer records stay conservative.
+    """
+    from lu_machinery.api import snapshot_collector
+
+    tasks = tmp_path / "batch_state" / "tasks"
+    started = _NOW - timedelta(minutes=5)
+    unreadable_msg = "host CPU load could not be read, which does not stop a writer"
+
+    def pre_3218(**admission_fields) -> dict:
+        return {"admitted": False, "forced": False, "failures": ["live write workers 2/2"], **admission_fields}
+
+    records = {
+        "def-no-proc": _write_task(
+            "def-no-proc", started=started, status="failed", requested_task_id="def-no-proc-req",
+            never_started_reason="admission_capacity",
+            admission=pre_3218(proc_available=False, load_per_cpu=None, load_defer=None),
+        ),
+        "def-proc-null-load": _write_task(
+            "def-proc-null-load", started=started, status="failed", requested_task_id="def-proc-null-load-req",
+            never_started_reason="admission_capacity",
+            admission=pre_3218(proc_available=True, load_per_cpu=None, load_defer=None, meter="codex:a", meter_defer="cap"),
+        ),
+        "forced-unreadable": _write_task(
+            "forced-unreadable", started=started,
+            admission=pre_3218(forced=True, proc_available=False, load_per_cpu=None, load_defer=None),
+        ),
+        "admitted-unreadable": _write_task(
+            "admitted-unreadable", started=started,
+            admission=pre_3218(admitted=True, failures=[], proc_available=False, load_per_cpu=None, load_defer=None),
+        ),
+        "def-numeric-load": _write_task(
+            "def-numeric-load", started=started, status="failed", requested_task_id="def-numeric-load-req",
+            never_started_reason="admission_capacity",
+            admission=pre_3218(proc_available=True, load_per_cpu=1.5, load_defer=None),
+        ),
+        "def-no-probe": _write_task(
+            "def-no-probe", started=started, status="failed", requested_task_id="def-no-probe-req",
+            never_started_reason="admission_capacity",
+            admission=pre_3218(proc_available=None, load_per_cpu=None, load_defer=None),
+        ),
+        "def-missing-load-key": _write_task(
+            "def-missing-load-key", started=started, status="failed", requested_task_id="def-missing-load-key-req",
+            never_started_reason="admission_capacity",
+            admission=pre_3218(proc_available=True, load_defer=None),
+        ),
+        "ro-null-no-defer": _write_task(
+            "ro-null-no-defer", started=started, mode="read-only",
+            admission=pre_3218(admitted=True, failures=[], proc_available=False, load_per_cpu=None, load_defer=None),
+        ),
+        "ro-load-defer": _write_task(
+            "ro-load-defer", started=started, mode="read-only", status="failed", requested_task_id="ro-load-defer-req",
+            never_started_reason="admission_capacity",
+            admission=pre_3218(proc_available=False, load_per_cpu=None, load_defer="unavailable"),
+        ),
+    }
+
+    for name, rec in records.items():
+        _write_record(tasks, name, rec)
+
+    live_rows = {row["task_id"]: row for row in runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))["decisions"]}
+
+    # Snapshot projection must keep the exact same admission verdicts.
+    projected_tasks = tmp_path / "projected_state" / "tasks"
+    for name, rec in records.items():
+        _write_record(projected_tasks, name, snapshot_collector._project_task(rec))
+    projected_rows = {
+        row["task_id"]: row for row in runtime_router.routing_decisions(_ctx(tmp_path / "projected_state"))["decisions"]
+    }
+    assert live_rows == projected_rows
+
+    assert live_rows["def-no-proc-req"]["admission"] == {
+        "state": "deferred",
+        "reason": f"admission deferred it: another admission check ({unreadable_msg})",
+    }
+    assert live_rows["def-proc-null-load-req"]["admission"] == {
+        "state": "deferred",
+        "reason": f"admission deferred it: Codex a: the pool's write-worker cap was reached ({unreadable_msg})",
+    }
+    assert live_rows["forced-unreadable"]["admission"] == {
+        "state": "forced",
+        "reason": f"started by an admission override: another admission check ({unreadable_msg})",
+    }
+    assert live_rows["admitted-unreadable"]["admission"] == {
+        "state": "admitted",
+        "reason": unreadable_msg,
+    }
+    # Controls: rounded numeric load without limits_hit, unprobed host, omitted load_per_cpu key, and read-only.
+    assert live_rows["def-numeric-load-req"]["admission"] == {
+        "state": "deferred",
+        "reason": "admission deferred it: another admission check",
+    }
+    assert live_rows["def-no-probe-req"]["admission"] == {
+        "state": "deferred",
+        "reason": "admission deferred it: another admission check",
+    }
+    assert live_rows["def-missing-load-key-req"]["admission"] == {
+        "state": "deferred",
+        "reason": "admission deferred it: another admission check",
+    }
+    assert live_rows["ro-null-no-defer"]["admission"] == {"state": "admitted", "reason": None}
+    assert live_rows["ro-load-defer-req"]["admission"] == {
+        "state": "deferred",
+        "reason": "admission deferred it: host CPU load could not be read",
+    }

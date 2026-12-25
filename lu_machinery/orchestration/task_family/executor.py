@@ -1178,10 +1178,6 @@ class CleanupExecutor:
         _record(payload, "completed", "mode", self.plan.mode)
         return "completed"
 
-    def restore_archive(self) -> dict[str, Any]:
-        """Reject mutation requests: the native task skill owns archive and restore."""
-        raise ExecutorError("executor observes Codex DB state only; invoke the native task skill to restore")
-
 
 def _update_state(path: Path, payload: dict[str, Any], *, next_state: str) -> dict[str, Any]:
     payload["state"] = next_state

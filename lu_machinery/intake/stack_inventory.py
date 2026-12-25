@@ -15,6 +15,7 @@ import yaml
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path, machinery_root
 from lu_machinery.config_layer.loader import read_runtime_yaml
+from lu_machinery.intake.cli_watch import watch_from_pin
 from lu_machinery.intake.http_safe import resolve_safe_executable, run_checked_command
 from lu_machinery.intake.models import COVERAGE_SCHEMA_VERSION, ComponentRecord
 
@@ -60,17 +61,17 @@ KNOWN_WORKFLOW_TOOLS: dict[str, tuple[str, str]] = {
     "uv": ("runtime", "github-releases:astral-sh/uv"),
 }
 
-# Explicit feed mapping for stack_pins.yaml components.
-# Intentionally exact: adding a brand-new unmapped pin in stack_pins.yaml fails coverage tests.
+# Legacy pin files and workflow tools have no release_watch declaration.
+# A watch declared on the pin takes precedence, including invalid watches.
 STACK_PIN_FEEDS: dict[str, str] = {
     "claude-code": "cli-watch:claude",
     "codex": "cli-watch:codex",
+    "agy": "cli-watch:agy",
+    "t3code": "cli-watch:t3code",
     "codexbar": "cli-health:github:steipete/CodexBar",
     "grok": "cli-health:grok",
     "cursor-agent": "cli-health:cursor-agent",
-    "agy": "cli-watch:agy",
     "opencode": "cli-health:npm:opencode-ai",
-    "t3code": "cli-watch:t3code",
     "gh": "github-releases:cli/cli",
     "uv": "github-releases:astral-sh/uv",
     "python": "ubuntu-usn+secnews:python",
@@ -221,7 +222,12 @@ def extract_stack_pins(
         if not name:
             continue
         pinned = str(entry.get("pinned") or "unknown").strip()
-        out.append(_record(name, rel, pinned, "stack-pin"))
+        try:
+            watch = watch_from_pin(entry)
+            feed = f"cli-watch:{watch.cli}" if watch else None
+        except ValueError:
+            feed = ""
+        out.append(_record(name, rel, pinned, "stack-pin", feed_override=feed))
     return out
 
 

@@ -33,7 +33,6 @@ _LOG = logging.getLogger(__name__)
 # The endpoint is chosen explicitly with ``--provider`` and recorded on the task record; nothing
 # switches it. Both run V4.1 Flash only (core P2). The OpenRouter route is pinned to the V4.1 Flash
 # line and to the US provider allow-list in model-assignment.md, with no provider fallback.
-DEFAULT_ENDPOINT = "deepseek"
 MODELS = {
     "deepseek": "deepseek/deepseek-flash",
     "openrouter": "openrouter/deepseek/deepseek-v4.1-flash",

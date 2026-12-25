@@ -2360,11 +2360,6 @@ def _running_module_base(module: str) -> tuple[list[str | Path], Path | None]:
     return [python, "-P", "-s", "-m", module], package_root
 
 
-def _running_publisher_base() -> tuple[list[str | Path], Path | None]:
-    """Command prefix and optional PYTHONPATH for ``lu_machinery.publish`` from the running package."""
-    return _running_module_base("lu_machinery.publish")
-
-
 def canary_plan(
     source: str, *, accounts_path: Path | None, env: Mapping[str, str],
 ) -> dict[str, tuple[str, dict[str, str]]] | None:
@@ -2649,8 +2644,14 @@ class Cut:
         return env
 
     def scratch_env(self, **extra: str) -> dict[str, str]:
-        """Package tools and candidate code get a scratch home and no ambient credentials."""
-        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.work / "home"),
+        """Package tools and candidate code get a scratch home, shim-free PATH and no ambient credentials."""
+        from lu_machinery.dispatcher.site_deps import _is_shim_dir
+
+        raw_path = os.environ.get("PATH", "/usr/bin:/bin")
+        clean_path = os.pathsep.join(
+            entry for entry in raw_path.split(os.pathsep) if entry and not _is_shim_dir(entry)
+        ) or "/usr/bin:/bin"
+        env = {"PATH": clean_path, "HOME": str(self.work / "home"),
                "TMPDIR": str(self.work / "tmp"), "LANG": "C.UTF-8"}
         # Network configuration only: the npm install still needs the host's proxy.
         env.update({key: value for key, value in os.environ.items() if key.lower() in _PROXY_VARIABLES})

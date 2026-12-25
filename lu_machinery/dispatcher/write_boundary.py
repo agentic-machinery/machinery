@@ -597,7 +597,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         # The binding names every account's key file, so it stays out of the view too.
         argv += ["--gemini-api-key-file", str(opencode.gemini_api_key_file(spec.provider)),
                  "--gemini-api-accounts-file", str(opencode.gemini_api_accounts_file())]
-    elif not savant and not placed_agy:
+    elif not savant and not placed_agy and spec.agent != "claude":
         for path in credential_files(spec.agent, invocation.env):
             argv += ["--credential", str(path)]
     if spec.agent == "claude":
@@ -2894,7 +2894,7 @@ class _Boundary:
         The directory holds copies of the state its launch guard binds (#10619) and the CLI reads at start: the
         user settings, legacy global config and policy caches whole, the global config only as its ``env`` map
         and account and organisation ids. The CLI may rewrite them there; the directory goes with the run's
-        scratch. The selected credential is bound over it (``--credential``). An API-key login's key helper
+        scratch. A subscription receives only its short-lived access record. An API-key login's key helper
         (C-2643) must be ``cat <absolute file>``: that file is its selected credential, restored read-only; any
         other form is refused, since what it reads cannot be named. A profile store the CLI would prefer to the
         login is refused too. Nothing else of the login directory, and nothing of another login, is visible.
@@ -2902,6 +2902,7 @@ class _Boundary:
         from lu_machinery.agent_runtime.env_sanitize import (
             CLAUDE_POLICY_CACHE_NAMES,
             CLAUDE_PROFILE_STORE_ENTRIES,
+            claude_access_record,
             claude_profile_store_dirs,
         )
 
@@ -2949,6 +2950,17 @@ class _Boundary:
             if key is None or not key.is_absolute() or key.is_symlink() or not key.is_file():
                 raise Refused("the selected Claude key helper is not 'cat <absolute file>'")
             reads.append(Path(os.path.realpath(key)))
+        elif os.path.lexists(login / ".credentials.json"):
+            from lu_machinery.agent_runtime.attempt_boundary import _claude_oauth_record
+            from lu_machinery.review.isolation import ReviewIsolationError
+
+            try:
+                selected = _claude_oauth_record(login / ".credentials.json")
+            except ReviewIsolationError as exc:
+                raise Refused(str(exc)) from None
+            if selected is None:
+                raise Refused("claude_account_credentials_missing")
+            copies[login / ".credentials.json"] = json.dumps({"claudeAiOauth": claude_access_record(selected[1])}).encode()
         projection = self.base / "claude-login"
         projection.mkdir(mode=0o700)
         for path, content in copies.items():

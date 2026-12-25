@@ -62,9 +62,6 @@ _READ_ONLY_CHECKOUT_SNAPSHOT_SUFFIX = ".snapshots"
 _READ_ONLY_SNAPSHOT_DIGEST_NAME = "digest.json"
 _READ_ONLY_SNAPSHOT_RETENTION_DIGEST = "digest"
 _SNAPSHOT_SUFFIX = _READ_ONLY_CHECKOUT_SNAPSHOT_SUFFIX
-# Only these directory globs may be rewritten. Everything else under batch_state
-# is measured and left alone.
-_ALLOWLISTED_SNAPSHOT_PARENTS = ("", ARCHIVE_DIR_NAME)
 _PHASES = ("pre", "post")
 # ``path_safety`` does not open by directory fd. Every name below the
 # batch_state fd is a single path component; ``..`` and symlinks never become

@@ -54,9 +54,32 @@ enforces this guard automatically in CI on `machinery`.
 | --- | --- | --- | --- |
 | `secnews` | The Hacker News RSS, Ubuntu USN RSS (stack-filtered) | `security` | `secnews:thn:<CVE\|sha>` / `usn:<USN-ID>` |
 | `advisories` | `lu_machinery.security.advisory_match` (OSV + CISA KEV + lockfiles/inventory) | `security` | `<CVE\|GHSA\|USN>` |
-| `cli` | `agy` manifest (`stack_pins.yaml`), GitHub releases for `claude`, `codex`, `t3code` | `ai` | `cli:<cli>:<ver>` or `cli-baseline:<cli>:<ver>` |
+| `cli` | AGY manifest, GitHub releases for Claude, Codex, OpenCode and T3 Code, and existing CLI health metrics | `ai` | `cli:<cli>:<ver>`, `cli-baseline:<cli>:<ver>` or `cli-drift:<cli>:<digest>` |
 | `kubedojo` | GitHub releases and commits, official announcements and Kubestronaut requirements | `kubedojo` (project `kube-dojo`) | `kubedojo:<slug>:<version, commit or digest>` |
 | `drift` | Loopback Monitor `/api/orient?lean=true` (`git`, `health`, `runtime`), `/api/ops/v1/alerts`, `lu-driver-state journal list` (`incident`/`escalation`), `gh` PR/milestone checks (honors A1 held PRs `#13700/#13688/#13693/#13696`) | `servers` | `drift:<YYYYMMDD>:<kind>` |
+
+### CLI releases and installed versions
+
+Add `release_watch: {github: owner/repository}` to a pin in
+`lu_machinery/config/stack_pins.yaml`. The watch uses `cli_health.cli` when
+present and otherwise uses the pin name. For large asset lists, set
+`page_size: 2` inside the watch to split ten candidates over five pages.
+The AGY watch reads its manifest URL from `cli_health.latest`.
+New watches use the rules by default. Only releases from watches with
+`classify: true` can use the existing model call. Comparing versions costs
+no model calls.
+
+The collector reads the local Prometheus instant vector for
+`lu_cli_health_info` and `lu_cli_health_last_run_timestamp_seconds`.
+Use the same opaque `server` label on both metrics. The original unlabelled
+source occupies the first slot. Readings older than 7,200 seconds, missing
+or conflicting readings, and a failed query yield `unknown`. Only differing
+known versions produce a separate item. Intake never probes a peer.
+
+Release reports quote up to two complete, verified lines. The report flags
+omitted text and distinguishes missing evidence from a source search failure.
+Matching files contain a quoted flag or interface term and refer to the CLI.
+Inspect the linked release before acting on a pin recommendation.
 
 ### Feed coverage and failure handling
 
@@ -79,7 +102,9 @@ enforces this guard automatically in CI on `machinery`.
   or [Golden Kubestronaut requirements](https://training.linuxfoundation.org/certification/golden-kubestronaut-bundle/).
   Intake checks both pages for dated requirement paragraphs. Each distinct notice
   gets a digest of its whitespace-normalized text, independent of curriculum commits.
-  Exam and eligibility updates are urgent and score HIGH in deterministic triage.
+  Exam and eligibility updates score HIGH in deterministic triage. A LOW or
+  MEDIUM verdict overrides a collector keyword. A known exploited match or
+  confirmed exposure remains urgent.
   Check `matched_by_slug` and collector errors separately. A failed source leaves
   successful sources available.
 
@@ -119,6 +144,9 @@ enforces this guard automatically in CI on `machinery`.
 - Existing `event_key`s are read completely before triage (exact Postgres `ANY(%s)` query
   or full paginated scan on CLI/HTTP backends) and fail closed on lookup error, so old items
   past row 100 never re-alert and lookup failures never treat all items as unseen.
+  A known daily or weekly item can still become urgent on a later confirmed
+  exposure. Key-only legacy listings permit an idempotent update without a
+  second alert.
 - Sends **one** concise Fleet Comms message to `claude-cto` per run **only** when
   unalerted `HIGH`-impact, KEV/active-exposure, or urgent-drift items exist; silent otherwise.
 - Pending HIGH alert payloads are durably written to `<state-dir>/alerted_keys.json` before

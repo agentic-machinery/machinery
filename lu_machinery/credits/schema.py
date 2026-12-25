@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -31,7 +31,6 @@ SUMMARY_SCHEMA = "page_credits_summary.v1"
 SURFACES_SCHEMA = "credits_surfaces.v1"
 
 ROLES = frozenset({"writer", "reviser", "reviewer", "verifier"})
-CHECK_ROLES = frozenset({"reviewer", "verifier"})
 AUTHOR_ROLES = frozenset({"writer", "reviser"})
 
 UNKNOWN_REASONS = frozenset({
@@ -904,9 +903,3 @@ def load_surface_map(raw_or_path: Path | str | Mapping[str, Any]) -> SurfaceMap:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def iter_canonical_lines(text: str) -> Iterable[str]:
-    for line in text.splitlines():
-        if line:
-            yield line

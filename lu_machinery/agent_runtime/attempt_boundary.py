@@ -73,7 +73,8 @@ CODEX_ACCOUNT_KEY = "codex_account"
 AGY_ACCOUNT_KEY = "agy_account"
 DEFAULT_CLAUDE_ACCOUNT = "a"
 # Subscription logins: the host's own (``a``) and a second consumer login.
-CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS = ("a", "b")
+SECOND_CLAUDE_ACCOUNT = "b"
+CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS = (DEFAULT_CLAUDE_ACCOUNT, SECOND_CLAUDE_ACCOUNT)
 # Anthropic API keys (C-2643): the bound directory's ``settings.json`` names
 # only an ``apiKeyHelper``, the run's one credential, billed to that key.
 CLAUDE_API_KEY_ACCOUNT_LABELS = ("kk", "szb")
@@ -112,16 +113,10 @@ _CLAUDE_AMBIENT_AUTH_ENV = (
     "CLAUDE_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
 )
-# A renewable login is renewed by Claude Code itself with one fixed one-token
-# request: no customization, MCP server, tool or saved session.
-CLAUDE_RENEWAL_INTERVAL_S = 600.0
+# Only the timer starts a renewal, in a fresh private home with no project settings.
 _CLAUDE_RENEWAL_TIMEOUT_S = 60.0
-_CLAUDE_RENEWAL_REQUEST = ("-p", "Reply with OK.", "--model", "claude-haiku-5-5")
-_CLAUDE_RENEWAL_ISOLATION = ("--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence")
 _CLAUDE_RENEWAL_ENV_NAMES = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 _CLAUDE_RENEWAL_HOME_ENV = ("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
-_claude_renewals: dict[str, float] = {}  # config directory -> monotonic time of its last renewal attempt
-_claude_renewal_lock = threading.Lock()
 # Claude Code (2.1.300) takes a Linux host for WSL when either variable is set
 # or the kernel string names it, and then also reads the Windows machine policy
 # chain (registry included), which no check here can enumerate (#10619).
@@ -132,7 +127,7 @@ _CLAUDE_BINDING_KEYS = frozenset({"config_dir", "account_uuid"})
 _CLAUDE_API_KEY_BUDGET_KEY = "max_budget_usd"
 _CLAUDE_API_KEY_SETTINGS_KEYS = frozenset({"apiKeyHelper"})
 _CLAUDE_ACCOUNT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_CLAUDE_BINDING_MAX_BYTES = 65536
+_CLAUDE_PRIVATE_RECORD_MAX_BYTES = 65536
 _CLAUDE_GLOBAL_CONFIG_MAX_BYTES = 16 * 1024 * 1024
 _CLAUDE_SETTINGS_MAX_BYTES = 1024 * 1024
 # What a labelled account's login directory may carry (#10619): an allowlist,
@@ -216,6 +211,11 @@ CLAUDE_ACCOUNT_REFUSAL_CODES = frozenset(
         "claude_account_platform_unsupported",
         "claude_account_credentials_missing",
         "claude_account_credentials_expired",
+        "claude_account_login_rejected",
+        "claude_account_renewal_failed",
+        "claude_account_renewal_unknown",
+        "claude_account_renewal_refused",
+        "claude_account_renewal_late",
         "claude_account_identity_unavailable",
         "claude_account_settings_credential_source",
         "claude_account_config_credential_source",
@@ -525,7 +525,7 @@ def load_claude_account_binding(label: str, *, environ: Mapping[str, str] | None
     data = (
         None
         if path is None
-        else _read_private_json(path, limit=_CLAUDE_BINDING_MAX_BYTES, code="claude_account_binding")
+        else _read_private_json(path, limit=_CLAUDE_PRIVATE_RECORD_MAX_BYTES, code="claude_account_binding")
     )
     if data is None:
         raise ClaudeAccountRefused("claude_account_binding_missing")
@@ -825,7 +825,7 @@ def _open_claude_directory(path: Path) -> Iterator[int]:
             os.close(fd)
 
 
-def _claude_selected_identity(token: str) -> tuple[str, object]:
+def _claude_selected_identity(token: str, *, distinguish_rejection: bool = False) -> tuple[str, object]:
     """Ask the provider about the exact material selected for use, with no redirects.
 
     Returns the account it belongs to and the organisation the provider
@@ -845,6 +845,8 @@ def _claude_selected_identity(token: str) -> tuple[str, object]:
         )
         response = connection.getresponse()
         raw = response.read(65537)
+        if distinguish_rejection and response.status in (401, 403):
+            raise ClaudeAccountRefused("claude_account_login_rejected")
         if response.status != 200 or len(raw) > 65536:
             raise ClaudeAccountRefused("claude_account_identity_unavailable")
         profile = json_depth.loads(raw, object_pairs_hook=_unique_json_keys, max_depth=512)
@@ -852,6 +854,8 @@ def _claude_selected_identity(token: str) -> tuple[str, object]:
         if not isinstance(identity, str) or not _CLAUDE_ACCOUNT_UUID_RE.fullmatch(identity):
             raise ClaudeAccountRefused("claude_account_identity_unavailable")
         return identity, profile.get("organization")
+    except ClaudeAccountRefused:
+        raise
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         raise ClaudeAccountRefused("claude_account_identity_unavailable") from None
     finally:
@@ -864,9 +868,10 @@ def _validated_claude_selection(
     label: str, *, environ: Mapping[str, str] | None = None
 ) -> tuple[ClaudeAccountBinding, str]:
     """Validate and select once, reading both files through the same checked directory."""
+    from lu_machinery.agent_runtime.env_sanitize import without_parent_claude_login
     from lu_machinery.review.isolation import ReviewIsolationError
 
-    env = os.environ if environ is None else environ
+    env = without_parent_claude_login(os.environ if environ is None else environ)
     if any(env.get(key) for key in _CLAUDE_AMBIENT_AUTH_ENV):
         raise ClaudeAccountRefused("claude_account_ambient_conflict")
     try:
@@ -893,7 +898,6 @@ def _validated_claude_selection(
             if _claude_config_account_uuid(home / ".claude.json") == binding.account_uuid:
                 raise ClaudeAccountRefused("claude_account_binding_is_default")
             account = _refuse_claude_launch(directory, binding.account_uuid, env)
-            renew_claude_login(binding.config_dir, directory, binding.account_uuid)
             try:
                 selected = _claude_oauth_record(Path(".credentials.json"), dir_fd=directory)
             except ReviewIsolationError as exc:
@@ -934,7 +938,7 @@ def _claude_oauth_record(path: Path, *, dir_fd: int | None = None) -> tuple[str,
     """A fresh access token and its whole ``claudeAiOauth`` record; ``None`` when absent.
 
     A renewable record is still expired here: its access token is refused, so
-    only ``renew_claude_login`` acts on it, never a provider or a sandbox.
+    only the sign-in timer acts on it, never a provider or a sandbox.
     """
     from lu_machinery.review.isolation import ReviewIsolationError
 
@@ -966,8 +970,8 @@ def _claude_oauth_state(path: Path, *, dir_fd: int | None = None) -> tuple[str, 
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
             raise ReviewIsolationError("attempt_claude_auth_not_private")
-        raw = os.read(fd, 65537)
-        if len(raw) > 65536:
+        raw = os.read(fd, _CLAUDE_PRIVATE_RECORD_MAX_BYTES + 1)
+        if len(raw) > _CLAUDE_PRIVATE_RECORD_MAX_BYTES:
             raise ReviewIsolationError("attempt_claude_auth_oversized")
         oauth = json_depth.loads(raw, object_pairs_hook=_unique_json_keys, max_depth=512)["claudeAiOauth"]
         token, expires = oauth["accessToken"], oauth["expiresAt"]
@@ -993,86 +997,34 @@ def _claude_oauth_state(path: Path, *, dir_fd: int | None = None) -> tuple[str, 
         os.close(fd)
 
 
-def renew_claude_login(config_dir: Path, directory: int, account_uuid: str) -> None:
-    """Let Claude Code renew a renewable login in place, at most once per directory per interval.
+def _run_claude_renewal(claude: str, home: Path, key: str, scopes: str, lock: int) -> bool:
+    """Claude Code's noninteractive login exchange. No model request, user settings or output.
 
-    ``directory`` is the held descriptor of ``config_dir``, whose login must
-    belong to ``account_uuid``. Only the CLI uses the refresh credential; this
-    process reads none of it and no sandbox receives it. The CLI is started
-    only after every launch gate passes (``_refuse_claude_launch``), so the
-    refresh exchange never runs where a normal launch would be refused.
-    Callers then read and prove the credentials as usual, so a refused,
-    skipped, failed or unfinished renewal still refuses them as expired.
+    The caller journals the private directory first. Inherit the lock so a killed
+    supervisor cannot race a child still saving its answer.
     """
-    from lu_machinery.review.isolation import ReviewIsolationError
-
+    env = {name: os.environ[name] for name in _CLAUDE_RENEWAL_ENV_NAMES if os.environ.get(name)}
+    env.update(dict.fromkeys(_CLAUDE_RENEWAL_HOME_ENV, str(home)))
+    env.update(CLAUDE_CONFIG_DIR=str(home), CLAUDE_CODE_OAUTH_REFRESH_TOKEN=key, CLAUDE_CODE_OAUTH_SCOPES=scopes)
+    # Resolve before changing cwd. A relative PATH entry must never select a binary in the recovery folder.
+    if not os.path.isabs(claude):
+        return False
     try:
-        selected = _claude_oauth_state(Path(".credentials.json"), dir_fd=directory)
-    except ReviewIsolationError:
-        return
-    if selected is None or selected[0] != "renewable":
-        return
-    try:
-        _refuse_claude_launch(directory, account_uuid, os.environ)
-    except (OSError, ValueError):  # ClaudeAccountRefused included
-        return
-    now = time.monotonic()
-    with _claude_renewal_lock:
-        last = _claude_renewals.get(str(config_dir))
-        if last is not None and now - last < CLAUDE_RENEWAL_INTERVAL_S:
-            return
-        _claude_renewals[str(config_dir)] = now
-    _run_claude_renewal(config_dir)
-
-
-def _run_claude_renewal(config_dir: Path) -> None:
-    """One fixed one-token request with only ``config_dir``'s login, bounded and silent.
-
-    The child has a private home, no ambient credential, no customization, MCP
-    server or tool, and no saved session; its output is discarded and its whole
-    process group is killed on every path. Like a labelled run, it loads no
-    user-scope settings, so no key helper or settings env from ``config_dir``.
-    """
-    from lu_machinery.agent_runtime.adapters.claude import LABELLED_ACCOUNT_SETTING_SOURCES, _default_claude_bin
-    from lu_machinery.common.scratch import ensure_scratch_root
-
-    claude = _default_claude_bin()
-    if claude is None:
-        return
-    with tempfile.TemporaryDirectory(prefix="lu-claude-renewal-", dir=ensure_scratch_root()) as home:
-        env = {name: os.environ[name] for name in _CLAUDE_RENEWAL_ENV_NAMES if os.environ.get(name)}
-        env.update(dict.fromkeys(_CLAUDE_RENEWAL_HOME_ENV, home))
-        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+        proc = subprocess.Popen(
+            ["claude", "--setting-sources", "project,local", "auth", "login"], executable=claude,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=env, cwd=home, pass_fds=(lock,), start_new_session=True,
+        )
+    except OSError:
+        return False  # only a proven spawn failure releases the reservation
+    with proc:
         try:
-            proc = subprocess.Popen(
-                [
-                    claude,
-                    *_CLAUDE_RENEWAL_REQUEST,
-                    *_CLAUDE_RENEWAL_ISOLATION,
-                    "--setting-sources",
-                    LABELLED_ACCOUNT_SETTING_SOURCES,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=env,
-                cwd=home,
-                close_fds=True,
-                start_new_session=True,
-            )
-        except OSError:
-            return
-        deadline = time.monotonic() + _CLAUDE_RENEWAL_TIMEOUT_S
-        try:
-            # Wait without reaping, so the group id stays reserved for the kill below.
-            while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.05)
-        finally:
+            proc.wait(timeout=_CLAUDE_RENEWAL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
+    return True
 
 
 def _agy_attempt_login(label: object) -> bytes:
@@ -1135,8 +1087,8 @@ def linux_claude_auth(account: str | None = None) -> dict[str, str]:
     The existing auth staging supports keychain selection on Darwin. Linux
     needs equivalent selection from its credential file, never a home grant,
     refresh token, login mutation or copied credential store. A renewable
-    default credential refuses as expired before any sandbox is built; a bound
-    label's preflight renews it first.
+    default credential refuses as expired before any sandbox is built; only the
+    sign-in timer renews it.
 
     ``account`` is the run's label. The default label (or none) keeps the
     legacy selection: an ambient credential, else the default credential file.
@@ -1156,8 +1108,11 @@ def linux_claude_auth(account: str | None = None) -> dict[str, str]:
             return {"CLAUDE_CODE_OAUTH_TOKEN": token}
     except ClaudeAccountRefused as exc:
         raise ReviewIsolationError(exc.code) from None
+    from lu_machinery.agent_runtime.env_sanitize import without_parent_claude_login
+
+    env = without_parent_claude_login(os.environ)
     for key in _CLAUDE_AMBIENT_AUTH_ENV:
-        if value := os.environ.get(key):
+        if value := env.get(key):
             return {key: value}
     if platform.system() != "Linux":
         return {}

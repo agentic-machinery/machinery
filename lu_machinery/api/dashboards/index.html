@@ -514,6 +514,7 @@ function renderBriefLimits(section, reading = null, now = Date.now()) {
 }
 
 const PACE_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const PACE_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const PACE_STATUS_META = {
   on_pace: {cls: "on-pace", symbol: "●", label: "On pace"},
   runs_dry: {cls: "runs-dry", symbol: "▲", label: "Runs dry"},
@@ -532,6 +533,50 @@ function formatPaceWeekdayUtc(iso) {
   const hh = String(d.getUTCHours()).padStart(2, "0");
   const mm = String(d.getUTCMinutes()).padStart(2, "0");
   return `${day} ${hh}:${mm} UTC`;
+}
+
+function formatPaceResetDate(iso) {
+  const d = toDate(iso);
+  if (!d) return "";
+  const day = PACE_WEEKDAYS[d.getUTCDay()];
+  const month = PACE_MONTHS[d.getUTCMonth()];
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${day} ${d.getUTCDate()} ${month}, ${hh}:${mm} UTC`;
+}
+
+function formatPaceTimeLeft(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const totalMin = Math.max(1, Math.round(seconds / 60));
+  if (totalMin >= 1440) {
+    const totalHours = Math.round(seconds / 3600);
+    const d = Math.floor(totalHours / 24);
+    const h = totalHours % 24;
+    return h ? `in ${d} ${d === 1 ? "day" : "days"} ${h} h` : `in ${d} ${d === 1 ? "day" : "days"}`;
+  }
+  if (totalMin >= 60) {
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    return m ? `in ${h} h ${m} min` : `in ${h} h`;
+  }
+  return `in ${totalMin} min`;
+}
+
+function formatWeeklyResetParts(iso, now = Date.now()) {
+  const d = toDate(iso);
+  if (!d || d.getTime() <= now) return null;
+  const dateText = `resets ${formatPaceResetDate(iso)}`;
+  const leftText = formatPaceTimeLeft((d.getTime() - now) / 1000);
+  return {dateText, leftText, text: leftText ? `${dateText} · ${leftText}` : dateText};
+}
+
+function renderPaceReset(iso, now = Date.now()) {
+  const parts = formatWeeklyResetParts(iso, now);
+  if (!parts) return "";
+  return '<span class="pace-reset">'
+    + `<span class="pace-reset-date">${escapeHtml(parts.dateText)}</span>`
+    + (parts.leftText ? ` · <span class="pace-reset-in">${escapeHtml(parts.leftText)}</span>` : "")
+    + "</span>";
 }
 
 function formatPaceLeadTime(seconds) {
@@ -639,27 +684,14 @@ function renderPaceSignInFlag(signIn) {
   return "";
 }
 
-function renderPaceFiveHour(fh, withheld = false) {
-  if (withheld) {
-    return '<span class="pace-five-hour"><span class="pace-5h-label">5h</span><span class="pace-5h-text">unknown</span></span>';
-  }
-  if (!fh || typeof fh !== "object" || fh.status === "unknown") {
-    return '<span class="pace-five-hour"><span class="pace-5h-label">5h</span><span class="pace-5h-text">unknown</span></span>';
-  }
-  if (fh.status === "none") {
-    return '<span class="pace-five-hour"><span class="pace-5h-label">5h</span><span class="pace-5h-text">none</span></span>';
-  }
-  if (fh.status === "ok" && validPct(fh.used_pct)) {
-    const pctNum = clampPct(fh.used_pct);
-    const resetTxt = fh.resets_at && !fh.reset_passed ? ` · resets ${relative(fh.resets_at)}` : "";
-    const hotCls = pctNum >= 85 ? " is-hot" : "";
-    return '<span class="pace-five-hour">'
-      + '<span class="pace-5h-label">5h</span>'
-      + `<span class="pace-5h-track" aria-hidden="true"><span class="pace-5h-fill${hotCls}" style="width:${pctNum}%"></span></span>`
-      + `<span class="pace-5h-text">${Math.round(pctNum)}%${escapeHtml(resetTxt)}</span>`
-      + "</span>";
-  }
-  return '<span class="pace-five-hour"><span class="pace-5h-label">5h</span><span class="pace-5h-text">unknown</span></span>';
+function renderPaceFiveHour(fh, withheld = false, now = Date.now()) {
+  if (withheld || !fh || typeof fh !== "object" || fh.status !== "ok") return "";
+  if (!validPct(fh.used_pct) || fh.used_pct < 99 || fh.reset_passed === true) return "";
+  const resetDt = toDate(fh.resets_at);
+  if (resetDt && resetDt.getTime() <= now) return "";
+  const leftText = resetDt ? formatPaceTimeLeft((resetDt.getTime() - now) / 1000) : "";
+  const msg = leftText ? `5-hour limit reached, free again ${leftText}` : "5-hour limit reached";
+  return `<div class="pace-5h-blocked" role="status">${escapeHtml(msg)}</div>`;
 }
 
 function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
@@ -709,11 +741,9 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
   const headroom = formatPaceHeadroom(effective);
   const creditsLeft = formatPaceCreditsLeft(effective?.credits_left, rowStale);
   const ratesText = formatPaceRates(effective);
-  const resetDt = rowStale ? null : toDate(effective?.resets_at);
-  const resetText = resetDt && resetDt.getTime() > now ? ` · resets ${formatPaceWeekdayUtc(effective.resets_at)}` : "";
-  const usedSummary = (hasUsed
+  const usedSummary = hasUsed
     ? `${Math.round(usedW)}% used${hasTarget ? ` · even ${Math.round(effective.target_used_pct)}%` : ""}`
-    : "used unknown") + resetText;
+    : "used unknown";
   const ariaParts = [
     `${label}: ${badgeLabel}`,
     hasUsed ? `${Math.round(usedW)}% used` : "usage unknown",
@@ -733,6 +763,7 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
   return `<li class="pace-row is-${meta.cls}" data-pace-status="${escapeHtml(status)}" data-pace-pool="${escapeHtml(effective?.pool || "")}">`
     + `<div class="pace-row-head">`
     + `<span class="pace-account">${escapeHtml(label)}</span>`
+    + renderPaceReset(rowStale ? null : effective?.resets_at, now)
     + `<span class="pace-badge is-${meta.cls}"><span aria-hidden="true">${meta.symbol}</span> ${escapeHtml(badgeLabel)}</span>`
     + renderPaceSignInFlag(effective?.sign_in)
     + `<span class="pace-used-summary">${escapeHtml(usedSummary)}</span>`
@@ -748,9 +779,10 @@ function renderPaceRow(acct, now, elapsedS, sectionBoundS, sectionStale) {
     + "</span>"
     + `<span class="pace-meta-right">`
     + `<span class="pace-rates">${escapeHtml(ratesText)}</span>`
-    + renderPaceFiveHour(effective?.five_hour, rowStale)
     + "</span>"
-    + "</div></li>";
+    + "</div>"
+    + renderPaceFiveHour(effective?.five_hour, rowStale, now)
+    + "</li>";
 }
 
 function renderBriefPace(section, reading = null, now = Date.now()) {
@@ -771,7 +803,6 @@ function renderBriefPace(section, reading = null, now = Date.now()) {
     + '<span class="pace-key"><span class="pace-swatch is-used" aria-hidden="true"></span>Used now</span>'
     + '<span class="pace-key"><span class="pace-swatch is-target" aria-hidden="true"></span>Even pace now</span>'
     + '<span class="pace-key"><span class="pace-swatch is-proj" aria-hidden="true"></span>Projected to reset</span>'
-    + '<span class="pace-key"><span class="pace-swatch is-5h" aria-hidden="true"></span>5-hour window</span>'
     + "</p>";
   const rows = accounts.map(acct => renderPaceRow(acct, now, elapsedS, st.boundS, sectionStale)).join("");
   const summary = `<span class="brief-meta">${accounts.length} active account${accounts.length === 1 ? "" : "s"}</span>`;
