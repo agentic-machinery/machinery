@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPException
+from itertools import batched
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
@@ -42,6 +43,10 @@ MERGE_QUEUE_PREFIX = "gh-readonly-queue/"
 
 class Unknown(ValueError):
     """Evidence is unavailable or invalid; deletion is forbidden."""
+
+
+class BudgetReached(Unknown):
+    """No more reads fit before the shared client's reserve."""
 
 
 class NotFound(Unknown):
@@ -111,21 +116,39 @@ class GitHub:
         self.repository_id: int | None = None
         self.token = token
         self.opener = build_opener(NoRedirect())
+        # Bound the entire run even without rate headers. Never spend the landing reserve.
+        self.remaining = 500
 
-    def get(self, endpoint: str) -> tuple[object, str]:
+    def get(self, endpoint: str = "", *, graphql: dict | None = None) -> tuple[object, str]:
+        """Read a repository endpoint or send a query to the fixed GraphQL endpoint."""
+        url = f"{API}/repos/{self.repo}" + (f"/{endpoint}" if endpoint else "")
+        if graphql is not None:
+            url = f"{API}/graphql"
+        if self.remaining <= 0:
+            raise BudgetReached("budget exhausted during discovery")
+        self.remaining -= 1
         request = Request(
-            f"{API}/repos/{self.repo}" + (f"/{endpoint}" if endpoint else ""),
+            url,
+            data=json.dumps(graphql).encode() if graphql is not None else None,
             headers={
                 "Authorization": f"Bearer {self.token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
                 "Cache-Control": "no-cache",
+                **({"Content-Type": "application/json"} if graphql is not None else {}),
             },
         )
         try:
             with github_client.http_open(request, opener=self.opener.open, timeout=30) as response:
                 if response.status != 200:
                     raise Unknown("API status unknown")
+                if graphql is not None:
+                    return github_client.parse_graphql_envelope(response.read()), ""
+                remaining = response.headers.get("x-ratelimit-remaining")
+                if remaining is not None:
+                    if not re.fullmatch(r"[0-9]+", remaining):
+                        raise Unknown("invalid remaining budget")
+                    self.remaining = min(self.remaining, int(remaining) - github_client.LANDING_RESERVE)
                 return json_depth.load(response, max_depth=512), response.headers.get("link", "")
         except HTTPError as exc:
             if exc.code == 404:
@@ -133,6 +156,47 @@ class GitHub:
             raise Unknown("API unavailable or malformed") from exc
         except (URLError, OSError, ValueError, HTTPException, github_client.GitHubRateLimited) as exc:
             raise Unknown("API unavailable or malformed") from exc
+
+    def batch(self, names: tuple[str, ...], cursors: dict[str, str] | None) -> dict:
+        """Read exact refs and optionally one page of closed PRs per name."""
+        owner, repo = self.repo.split("/")
+        variables = {"owner": owner, "repo": repo}
+        definitions = ["$owner:String!", "$repo:String!"]
+        fields = []
+        aliases = {"databaseId", "nameWithOwner"}
+        for i, name in enumerate(names):
+            variables[f"ref{i}"] = f"refs/heads/{name}"
+            definitions.append(f"$ref{i}:String!")
+            aliases.add(f"r{i}")
+            fields.append(
+                f"r{i}:ref(qualifiedName:$ref{i}) {{name prefix target {{oid ... on Commit {{committedDate}}}}}}"
+            )
+            if cursors is not None:
+                definitions.extend([f"$head{i}:String!", f"$after{i}:String"])
+                variables[f"head{i}"] = name
+                if name in cursors:
+                    variables[f"after{i}"] = cursors[name]
+                aliases.add(f"p{i}")
+                fields.append(
+                    f"p{i}:pullRequests(headRefName:$head{i},states:[CLOSED,MERGED],first:100,after:$after{i})"
+                    " {totalCount pageInfo {hasNextPage endCursor} nodes {number state headRefName headRefOid"
+                    " headRepository {nameWithOwner}}}"
+                )
+        query = (
+            f"query({','.join(definitions)})"
+            " {repository(owner:$owner,name:$repo) {databaseId nameWithOwner " + " ".join(fields) + "}}"
+        )
+        result, _ = self.get(graphql={"query": query, "variables": variables})
+        data = result["data"].get("repository") if isinstance(result, dict) else None
+        if (
+            not isinstance(data, dict)
+            or set(data) != aliases
+            or type(data["databaseId"]) is not int
+            or data["databaseId"] != self.repository_id
+            or repository(data["nameWithOwner"]).lower() != self.repo.lower()
+        ):
+            raise Unknown("incomplete or inconsistent branch batch")
+        return data
 
     def iter_pages(self, endpoint: str) -> Iterator[list[dict]]:
         """Yield each validated page; a full final page also requires an empty sentinel page."""
@@ -299,7 +363,7 @@ def _read_open_prs(api: GitHub) -> frozenset[tuple[int, str, str, str, str]]:
     raise Unknown("open PR pagination shifted")
 
 
-def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence, list[str]]:
+def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence, dict[str, str]]:
     repo = api.object("")
     private = repo.get("private")
     if repository(repo.get("full_name")).lower() != api.repo.lower() or type(private) is not bool:
@@ -338,7 +402,7 @@ def read_evidence(api: GitHub, *, allow_private: bool = False) -> tuple[Evidence
         frozenset(b[0] for b in branches if b[2] and not b[0].startswith(MERGE_QUEUE_PREFIX)),
         prs,
         private,
-    ), [b[0] for b in branches]
+    ), {name: head for name, head, _ in branches}
 
 
 def read_candidate(api: GitHub, name: str) -> Candidate:
@@ -390,21 +454,89 @@ def has_matching_closed_pr(api: GitHub, candidate: Candidate) -> bool:
     return False
 
 
-def eligible(candidate: Candidate, evidence: Evidence, repo: str, now: datetime) -> bool:
-    if now.tzinfo != UTC:
-        raise Unknown("clock must be UTC")
+def _excluded(evidence: Evidence, repo: str) -> frozenset[str]:
     normalized_repo = repository(repo).lower()
     excluded = {"main", evidence.default} | evidence.keep | evidence.protected
     excluded |= {ref for _, owner, ref, _, _ in evidence.prs if owner == normalized_repo}
     excluded |= {base for _, _, _, _, base in evidence.prs}
+    return frozenset(excluded)
+
+
+def eligible(candidate: Candidate, evidence: Evidence, repo: str, now: datetime) -> bool:
+    if now.tzinfo != UTC:
+        raise Unknown("clock must be UTC")
     return (
-        candidate.name not in excluded
+        candidate.name not in _excluded(evidence, repo)
         and not candidate.name.startswith(MERGE_QUEUE_PREFIX)
         and not candidate.name.startswith(PROTECTED_PREFIXES)
         and not candidate.protected
         and timedelta(0) <= now - candidate.committed
         and now - candidate.committed >= MIN_AGE
     )
+
+
+def _batch_candidate(ref: object, name: str, head: str) -> Candidate | None:
+    if ref is None:  # Explicit null from repository.ref, never an omitted alias or a GraphQL error.
+        return None
+    target = ref.get("target") if isinstance(ref, dict) else None
+    if (
+        not isinstance(ref, dict)
+        or ref.get("prefix") != "refs/heads/"
+        or ref.get("name") != name
+        or not isinstance(target, dict)
+        or sha(target.get("oid")) != head
+    ):
+        raise Unknown("inconsistent branch batch")
+    return Candidate(name, head, utc_timestamp(target.get("committedDate")), False)
+
+
+def _closed_match(api: GitHub, page: dict, name: str, head: str, ref: object, numbers: set[int]) -> bool:
+    """Check all pages, including fork collisions and reused branch names."""
+    total = page.get("totalCount") if isinstance(page, dict) else None
+    count = 0
+    cursors: set[str] = set()
+    match = False
+    while True:
+        if not isinstance(page, dict) or type(page.get("totalCount")) is not int or page["totalCount"] != total:
+            raise Unknown("inconsistent closed PR count")
+        nodes, info = page.get("nodes"), page.get("pageInfo")
+        if not isinstance(nodes, list) or len(nodes) > 100 or not isinstance(info, dict):
+            raise Unknown("malformed closed PR page")
+        for pr in nodes:
+            if (
+                not isinstance(pr, dict)
+                or type(pr.get("number")) is not int
+                or pr["number"] <= 0
+                or pr["number"] in numbers
+                or pr.get("state") not in ("CLOSED", "MERGED")
+                or pr.get("headRefName") != name
+                or "headRepository" not in pr
+            ):
+                raise Unknown("malformed closed PR")
+            numbers.add(pr["number"])
+            count += 1
+            owner = pr["headRepository"]
+            oid = sha(pr.get("headRefOid"))
+            if owner is None:
+                continue
+            if not isinstance(owner, dict):
+                raise Unknown("unknown PR repository")
+            if repository(owner.get("nameWithOwner")).lower() == api.repo.lower() and oid == head:
+                match = True
+        if "endCursor" not in info:
+            raise Unknown("missing closed PR cursor")
+        cursor = info["endCursor"]
+        if nodes and (not isinstance(cursor, str) or not cursor or cursor in cursors):
+            raise Unknown("invalid closed PR cursor")
+        if count == total and info.get("hasNextPage") is False:
+            return match
+        if count >= total or not nodes or info.get("hasNextPage") is not True:
+            raise Unknown("incomplete closed PR page")
+        cursors.add(cursor)
+        more = api.batch((name,), {name: cursor})
+        if more["r0"] != ref:
+            raise Unknown("branch changed during closed PR pagination")
+        page = more["p0"]
 
 
 def delete(candidate: Candidate) -> None:
@@ -448,7 +580,7 @@ def cleanup(
     allow_private: bool = False,
     require_closed_pr: bool = False,
 ) -> dict:
-    report = {
+    report: dict = {
         "deleted": [],
         "retained": [],
         "failures": [],
@@ -457,35 +589,62 @@ def cleanup(
         "clock_utc": now.isoformat(),
     }
     try:
-        initial, names = read_evidence(api, allow_private=allow_private)
+        initial, heads = read_evidence(api, allow_private=allow_private)
         validate_source(api, initial)
         report["source_sha"] = initial.revision
-        for name in names:
-            try:
-                reason: str | None = None
-                candidate: Candidate | None = None
-                if name.startswith(MERGE_QUEUE_PREFIX):
-                    reason = "merge queue branch"
-                else:
-                    try:
-                        candidate = read_candidate(api, name)
-                    except BranchNotFound:
+        excluded = _excluded(initial, api.repo)
+        pending = []
+        for name in heads:
+            if name.startswith(MERGE_QUEUE_PREFIX):
+                report["retained"].append({"name": name, "reason": "merge queue branch"})
+            elif name in excluded or name.startswith(PROTECTED_PREFIXES):
+                report["retained"].append({"name": name, "reason": "ineligible"})
+            else:
+                pending.append(name)
+
+        # Validate the entire discovery pass before attempting even the first deletion.
+        candidates = []
+        numbers: set[int] = set()
+        for names in batched(pending, 50, strict=False):
+            data = api.batch(names, {} if require_closed_pr else None)
+            for i, name in enumerate(names):
+                try:
+                    ref = data[f"r{i}"]
+                    candidate = _batch_candidate(ref, name, heads[name])
+                    matched = not require_closed_pr or _closed_match(
+                        api, data[f"p{i}"], name, heads[name], ref, numbers
+                    )
+                    if candidate is None:
                         reason = "gone before read"
+                    elif not eligible(candidate, initial, api.repo, now):
+                        reason = "ineligible"
+                    elif not matched:
+                        reason = "no matching closed PR"
                     else:
-                        if not eligible(candidate, initial, api.repo, now):
-                            reason = "ineligible"
-                        elif require_closed_pr and not has_matching_closed_pr(api, candidate):
-                            reason = "no matching closed PR"
-                if reason is not None:
+                        candidates.append(candidate)
+                        continue
                     report["retained"].append({"name": name, "reason": reason})
-                    continue
-                fresh, _ = read_evidence(api, allow_private=allow_private)
+                except Unknown as exc:
+                    report["failures"].append({"name": name, "reason": str(exc)})
+                    return report
+
+        # Completed deletions leave the inventory. Newly aged heads wait behind older work.
+        candidates.sort(key=lambda item: item.committed)
+        report["deferred"] = 0
+        for index, candidate in enumerate(candidates):
+            name = candidate.name
+            try:
+                # At least five evidence reads, two candidate reads and optionally the closed PR.
+                if api.remaining < 7 + int(require_closed_pr):
+                    raise BudgetReached
+                fresh, inventory = read_evidence(api, allow_private=allow_private)
                 try:
                     current: Candidate | None = read_candidate(api, name)
                 except BranchNotFound:
                     current = None
                 if (
                     current is None
+                    or inventory.get(name) != candidate.sha
                     or fresh != initial
                     or current != candidate
                     or not eligible(current, fresh, api.repo, now)
@@ -500,6 +659,11 @@ def cleanup(
                     continue
                 delete(current)
                 report["deleted"].append({"name": name, "sha": current.sha})
+            except BudgetReached:
+                # The cap is checked before each read, including retries and pagination.
+                # No push can start with partial evidence.
+                report["deferred"] = len(candidates) - index
+                break
             except Unknown as exc:
                 report["failures"].append({"name": name, "reason": str(exc)})
                 # Stop on unknown evidence or ambiguous operation; never infer success from absence.
@@ -516,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"Example: python -m {_mod('hygiene', 'remote_branch_cleanup')} --repo owner/name\n"
         "Outputs: JSON stdout and GITHUB_STEP_SUMMARY; conditional remote branch deletes.\n"
-        "Exit codes: 0 completed (possibly no eligible branches); 1 unknown evidence or deletion failure.\n"
+        "Exit codes: 0 completed (possibly deferred by budget); 1 unknown evidence or deletion failure.\n"
         "Related: docs/runbooks/remote-branch-cleanup.md, #10945.\n"
         "Requires GH_TOKEN and GitHub Actions event/ref/SHA environment; no local apply mode.",
     )

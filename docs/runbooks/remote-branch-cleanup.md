@@ -51,8 +51,45 @@ duplicate branch or PR records fail closed immediately; cross-page duplicates
 caused by a concurrent PR open or branch push during multi-page listing trigger
 a bounded retry and still fail closed if the listing does not stabilize.
 
+## Discovery and request budget
+
+The initial REST inventory supplies head SHAs, protection and exclusions.
+Kept names consume no individual requests or batch slots. The default head
+still has one shared read to authenticate the keep file. For up to 50
+remaining names per GraphQL request, the helper reads each exact ref, its
+head SHA and committer date. With `--require-closed-pr` it also requests
+closed and merged PRs by head name, checks the head repository and SHA,
+and follows additional pages for reused names. A null ref means the branch
+is gone. Missing aliases, GraphQL errors, conflicting heads, duplicate PRs
+or a page count inconsistent with the reported total stop discovery before
+any deletion.
+
+With one open-PR page, stable listings, only the default branch excluded
+and at most 100 closed PRs per name, the first pass costs the following.
+
+| Branches | Repository, default, keep | Branch pages | Open PRs | GraphQL batches | Total requests |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 149 | 3 | 2 | 1 | 3 | 9 |
+| 300 | 3 | 4 | 1 | 6 | 14 |
+
+The fourth branch request at 300 confirms the end after a full page.
+Each additional PR page or listing retry also counts. The helper limits a
+run to 500 requests and reduces the available budget when REST rate headers
+show less room above the shared client's reserve. It processes the oldest
+eligible heads first. If another final check cannot fit, even during
+pagination, the helper discards partial evidence and reports the number
+of unchecked candidates in `deferred` in JSON and the Actions summary.
+This is a successful pause. The next daily run inventories the remaining
+refs again. Deleted refs have left that list, and no eligibility decision
+is carried forward. A failed request or incomplete discovery still fails
+the job.
+
+## Final checks
+
 Immediately before each deletion the helper rereads open PR heads, the trusted
-keep file, default/protection state and the candidate's head commit. Any
+keep file, default/protection state and the candidate's head commit through
+REST. It checks the 48-hour age again and, when required, independently
+confirms a closed PR with the exact repository, name and head SHA. Any
 observed change retains the candidate; unknown evidence stops the run. Git
 receives an argument array with an explicit expected-SHA condition:
 
