@@ -1218,6 +1218,11 @@ assert.doesNotMatch(coordVisible, /Core|Devops|Old/);
 assert.match(coordHidden, /2 not running: last work/);
 assert.match(coordHidden, /Core[\s\S]*Ended[\s\S]*2h 0m ago[\s\S]*Old &lt;work&gt;[\s\S]*Devops[\s\S]*No run recorded/);
 assert.doesNotMatch(coordHidden, /Old blocker|Missing/);
+// The turn ended but another source could not be read: the row stays in the list, and its old work is not told as current.
+const endedUnread = renderCoordinators({registry_available: true, reporting_policy_available: true, coordinators: [
+  {name: 'Core', state: 'finished', roster_state: 'unreadable', attention: false, task: 'Old work', blocker: 'Old blocker'}]});
+assert.match(endedUnread, /None\. Last work: Old work/);
+assert.doesNotMatch(endedUnread, /Old blocker/);
 """)
 
 

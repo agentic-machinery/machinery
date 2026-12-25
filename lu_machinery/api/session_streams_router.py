@@ -228,7 +228,13 @@ def _turn_for_lease(ctx: MonitorContext, stream: str, lease: dict[str, Any]) -> 
     if not isinstance(task_id, str) or not isinstance(nonce, str):
         return None
     try:
-        turn = _stored_task_lookup(ctx, task_id, nonce) or task_store.read(task_id, nonce, tasks_root=ctx.roots.resolved_tasks_dir)
+        turn = _stored_task_lookup(ctx, task_id, nonce)
+        if turn is None or (turn.get("status") in tuple(_ACTIVE_STATES) and not _live_lease(lease, datetime.now(UTC))):
+            try:  # a turn writes its end before it gives its lease back, so the stored reading can be the older one
+                turn = task_store.read(task_id, nonce, tasks_root=ctx.roots.resolved_tasks_dir) or turn
+            except (OSError, ValueError):
+                if turn is None:
+                    raise
         return turn if (turn and turn.get("task_id") == task_id and turn.get("run_nonce") == nonce
                         and isinstance(turn.get("status"), str) and orchestrator_stream(turn) == stream) else None
     except (OSError, ValueError):
@@ -485,8 +491,8 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
                 state = "missing" if obs == "dead" else "unknown" if obs == "unknown" else "running"
         elif registered and leases is not None and not live and (
             lease.get("state") in {None, "released", "expired"}
-            or panel_values.parse_iso_datetime(lease.get("expires_at")) is not None
-        ):
+            or (panel_values.parse_iso_datetime(lease.get("expires_at")) is not None and (turn is not None or not is_turn))
+        ):  # a lease that a turn still holds, without a record of that turn, stays unknown
             state = "missing"
         if not registered and state != "running":
             continue
@@ -509,7 +515,7 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
         # A seat that ended or rests is over, not missing. Missing is the CTO, who always runs, and a turn whose record
         # still says that it runs while its lease is gone.
         lost = state == "missing" and (cto or status in _ACTIVE_STATES)
-        attention_reason = "supervisor_dead" if obs == "dead" else (("missing" if lost else "report_overdue" if overdue else None) if expected else None)
+        attention_reason = "supervisor_dead" if obs == "dead" else "missing" if lost else "report_overdue" if overdue else None
         coord_id, cur_key = ("cto" if anchor is None else anchor), ((turn["task_id"], turn["run_nonce"]) if turn else None)
         has_succ = bool(turn and stream and any((t.get("task_id"), t.get("run_nonce")) != cur_key and (panel_values.parse_iso_datetime(t.get("started_at")) or epoch_min) > (panel_values.parse_iso_datetime(turn.get("started_at")) or epoch_min) for t in turns_by_stream.get(stream, ()))) or lease.get("session_state") == "rolling"
         roster_state = "unreadable" if leases is None or tasks is None or state == "unknown" else "assigned" if state in {"running", "waiting"} else "succeeded_by" if has_succ else "ended" if (state == "finished" or turn is not None or lease.get("state") in {"released", "expired"}) else "resting"
