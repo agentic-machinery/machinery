@@ -969,9 +969,10 @@ def test_cloud_agents_are_told_by_their_last_sign_and_never_as_running(work_stor
     assert (work["items"][1]["title"], work["items"][1]["claude_account"], work["items"][1]["model"]) == ("Work of quiet", "a", "claude-opus-5-6")
     assert (work["items"][-1]["title"], work["items"][-1]["title_withheld"]) == (None, True)
     assert work["branches_age_s"] == 60.0 + 15 * 60
-    index.rows = {}
-    for index.ready, index.complete in ((True, False), (False, True)):  # not all read, so nobody knows whether one was merged
-        assert {row["state"] for row in workers_collect.cloud_work(work_store.ctx)["items"]} == {"unread"}
+    for index.ready, index.complete, index.failure in ((True, False, None), (False, True, None), (True, True, "pr_refresh_failed:x")):
+        unread = workers_collect.cloud_work(work_store.ctx)["items"]  # not all read, so nobody knows which one is open or merged
+        assert ({row["state"] for row in unread}, {row["pr"] for row in unread}, len(unread)) == ({"unread"}, {None}, 7)
+    index.ready, index.complete, index.failure = True, True, None
     reports.clear()  # nor were the branches, right after a start
     assert {row["state"] for row in workers_collect.cloud_work(work_store.ctx)["items"]} == {"unread"}
 

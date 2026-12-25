@@ -1023,7 +1023,7 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
 
 
 def _pull_request_of(slug: object, branch: str, started: datetime) -> tuple[bool, dict[str, Any] | None]:
-    """Whether the pull requests of a repository were read, and the newest of one branch, open ones first.
+    """Whether the pull requests of a repository were read in full, and the newest of one branch, open ones first.
 
     One that was closed before the agent started belongs to earlier work on a branch of that name. They come from the index that the branch report keeps, which also knows a branch that a merge deleted.
     """
@@ -1032,11 +1032,13 @@ def _pull_request_of(slug: object, branch: str, started: datetime) -> tuple[bool
     if index is None:
         return False, None
     with index.state:
-        ready, rows = index.ready and index.complete, [
+        if not (index.ready and index.complete) or index.failure is not None:
+            return False, None  # a part of the list, or an old one, tells neither that a branch has one nor that it has none
+        rows = [
             row for row in index.rows.values() if row["head_ref"] == branch
             and (row["state"] == "open" or datetime.fromisoformat(row["updated_at"]) >= started)
         ]
-    return ready, max(rows, key=lambda row: (row["state"] == "open", row["number"]), default=None)
+    return True, max(rows, key=lambda row: (row["state"] == "open", row["number"]), default=None)
 
 
 def cloud_work(ctx: MonitorContext) -> dict[str, Any]:
