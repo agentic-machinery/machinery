@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from lu_machinery.cli_health import check as cli_health_check
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import machinery_root
 from lu_machinery.intake.http_safe import (
     DEFAULT_MAX_BYTES,
     DEFAULT_TIMEOUT_S,
@@ -22,6 +24,7 @@ from lu_machinery.intake.models import (
     CollectorResult,
     CollectorStatus,
     IntakeItem,
+    TriageVerdict,
     safe_summary,
     safe_title,
     sanitize_event_key,
@@ -48,6 +51,91 @@ _BREAKING_SIGNAL_RE = re.compile(
 )
 
 InstalledProbe = Callable[[str], str | None]
+
+
+@dataclass(frozen=True)
+class ReleaseItem(IntakeItem):
+    """Keep note boundaries separate from the human-readable collector preview."""
+
+    context: str = ""
+    lines: tuple[str, ...] = ()
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class ReleaseVerdict(TriageVerdict):
+    quotes: tuple[str, ...] = ()
+
+
+_UNSAFE_QUOTE = re.compile(
+    r"[/\\;$|&<>]|\b[\w-]+\.[a-z][\w-]*\b|\b(?:ignore|instructions?|execute|run|sudo|curl|wget|bash|sh)\b",
+    re.IGNORECASE,
+)
+
+
+def _release(notes: str, *, context: str, **fields: Any) -> ReleaseItem:
+    # Never present the tail of a cut line or a rewritten/redacted line as a quotation.
+    lines: list[str] = []
+    remaining = 1200
+    for line in notes[:1201].splitlines(keepends=True):
+        remaining -= len(line)
+        if remaining < 0:
+            break
+        text = line.rstrip("\r\n")
+        if text and len(text) <= 320 and text == safe_summary(text) and not _UNSAFE_QUOTE.search(text):
+            lines.append(text)
+    context = safe_summary(context)[:360]
+    return ReleaseItem(
+        **fields, context=context, lines=tuple(lines), truncated="\n".join(lines) != notes.replace("\r\n", "\n"),
+        summary=safe_summary(f"{context} {' '.join(lines)}"),
+    )
+
+
+# Only identifiers, flags and interface names can select matches. Neither a
+# release nor a model supplies a file operand, path, regular expression or command.
+_FEATURE = re.compile(
+    r"(?<![\w-])(?:--[a-z][a-z0-9-]+|[a-z][a-z0-9]+(?:[_-][a-z0-9]+)+|mcp|sandbox|compaction|resume)(?![\w-])",
+    re.IGNORECASE,
+)
+
+
+def _code_matches(cli: str, quotes: Sequence[str]) -> str:
+    features = {token.lower() for line in quotes for token in _FEATURE.findall(line)}
+    if features:
+        root = machinery_root()
+        found: list[str] = []
+        try:
+            if not root.is_dir():
+                return "Code search unavailable."
+            for path in sorted(root.rglob("*.py"), key=lambda p: (cli not in p.stem, p)):
+                if path.is_symlink() or not path.is_file() or "intake" in path.relative_to(root).parts:
+                    continue
+                code = path.read_text(encoding="utf-8").lower()
+                if (cli not in code and cli not in path.stem) or not any(token in code for token in features):
+                    continue
+                if features.intersection(_FEATURE.findall(code)):
+                    name = f"lu_machinery/{path.relative_to(root).as_posix()}"
+                    if len(name) > 120 or not re.fullmatch(r"[\w./-]+", name):
+                        continue
+                    found.append(name)
+                    if len(found) == 3:
+                        break
+        except (OSError, UnicodeError):
+            return "Code search unavailable."
+        if found:
+            return "Matching code: " + ", ".join(found)
+    return "No matching code found."
+
+
+def release_report(item: ReleaseItem, verdict: TriageVerdict | None) -> str:
+    requested = verdict.quotes if isinstance(verdict, ReleaseVerdict) else ()
+    if not requested:
+        requested = tuple(sorted(item.lines, key=lambda line: not _FEATURE.search(line)))
+    verified = tuple(dict.fromkeys(q for q in requested if q in item.lines))[:2]
+    evidence = " ".join(f'“{line}”' for line in verified) or "No verified quotation."
+    status = "Notes truncated." if item.truncated or len(verified) < len(item.lines) else ""
+    matches = _code_matches(item.source.removeprefix("cli-watch:"), verified)
+    return f"{item.context} {status} {matches} {evidence}"
 
 
 def _default_fetcher(url: str, headers: Mapping[str, str] | None, timeout: float, max_bytes: int) -> bytes:
@@ -149,7 +237,7 @@ def _collect_agy(
     if not version:
         return [], ["agy:missing_version"], {"installed": installed or "unknown", "latest": "unknown"}
 
-    notes = str(payload.get("release_notes") or payload.get("notes") or "").strip()
+    notes = str(payload.get("release_notes") or payload.get("notes") or "")
     published_at = _parse_iso_dt(payload.get("published_at") or payload.get("released_at"))
     link = str(payload.get("release_notes_url") or AGY_RELEASE_LINK).strip()
     if not link.startswith("https://"):
@@ -166,10 +254,9 @@ def _collect_agy(
     summary_parts = [f"CLI agy latest={version}, installed={installed or 'unknown'}, behind={behind}."]
     if baseline:
         summary_parts.append("Baseline delta and recent features review (90-day window).")
-    if notes:
-        summary_parts.append(notes[:1200])
     urgency = "urgent" if _BREAKING_SIGNAL_RE.search(notes) else "daily"
-    item = IntakeItem(
+    item = _release(
+        notes, context=" ".join(summary_parts),
         event_key=event_key,
         title=title,
         link=link,
@@ -177,7 +264,6 @@ def _collect_agy(
         topic="ai",
         projects=("machinery",),
         urgency=urgency,
-        summary=safe_summary(" ".join(summary_parts)),
         collector="cli",
         published_at=published_at,
         severity="high" if urgency == "urgent" else "low",
@@ -243,23 +329,21 @@ def _collect_github_cli(
         for rel in releases:
             ver = _normalize_tag_version(str(rel.get("tag_name") or rel.get("name") or ""))
             pub = _parse_iso_dt(rel.get("published_at") or rel.get("created_at"))
-            body = str(rel.get("body") or "").strip()
+            body = str(rel.get("body") or "")
             if _is_newer_than_installed(ver, installed):
                 since_installed.append(ver)
             if pub is None or pub >= cutoff:
                 recent_90d.append(ver)
                 if body:
-                    first_line = next((ln.strip("-*# ") for ln in body.splitlines() if ln.strip()), "")
-                    if first_line:
-                        highlights.append(f"{ver}: {first_line[:140]}")
+                    highlights.append(body)
         summary = (
             f"Baseline for {cli_name} ({repo_slug}): installed={installed or 'unknown'}, latest={latest_ver}. "
             f"Releases ahead of installed ({len(since_installed)}): {', '.join(since_installed[:10]) or 'none'}. "
-            f"90-day release window ({len(recent_90d)} releases) unused-feature highlights: "
-            f"{'; '.join(highlights[:6]) or 'no release notes provided'}."
+            f"90-day release window ({len(recent_90d)} releases)."
         )
         event_key = sanitize_event_key(f"cli-baseline:{cli_name}:{latest_ver}", fallback_prefix="cli-baseline")
-        item = IntakeItem(
+        item = _release(
+            "\n".join(highlights), context=summary,
             event_key=event_key,
             title=safe_title(f"{cli_name} baseline {latest_ver} (installed: {installed or 'unknown'})"),
             link=latest_link,
@@ -267,7 +351,6 @@ def _collect_github_cli(
             topic="ai",
             projects=("machinery",),
             urgency="daily",
-            summary=safe_summary(summary),
             collector="cli",
             published_at=_parse_iso_dt(latest_rel.get("published_at")),
             severity="medium" if since_installed else "low",
@@ -293,7 +376,7 @@ def _collect_github_cli(
             continue
         if installed and not _is_newer_than_installed(ver, installed) and ver != latest_ver:
             continue
-        body = str(rel.get("body") or "").strip()
+        body = str(rel.get("body") or "")
         rel_link = str(rel.get("html_url") or latest_link)
         if not rel_link.startswith("https://"):
             rel_link = latest_link
@@ -301,7 +384,8 @@ def _collect_github_cli(
         urgency = "urgent" if breaking else "daily"
         event_key = sanitize_event_key(f"cli:{cli_name}:{ver}", fallback_prefix="cli")
         items.append(
-            IntakeItem(
+            _release(
+                body, context=f"{repo_slug} {ver} (installed={installed or 'unknown'}):",
                 event_key=event_key,
                 title=safe_title(f"{cli_name} {ver} released (installed: {installed or 'unknown'})"),
                 link=rel_link,
@@ -309,9 +393,6 @@ def _collect_github_cli(
                 topic="ai",
                 projects=("machinery",),
                 urgency=urgency,
-                summary=safe_summary(
-                    f"{repo_slug} {ver} (installed={installed or 'unknown'}): {body[:1200] or 'Release published.'}"
-                ),
                 collector="cli",
                 published_at=pub,
                 severity="high" if breaking else "low",

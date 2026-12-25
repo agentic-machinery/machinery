@@ -19,6 +19,7 @@ from urllib.parse import urlencode, urlsplit
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.control_plane import news_store
+from lu_machinery.intake.cli_watch import ReleaseItem, release_report
 from lu_machinery.intake.http_safe import resolve_safe_executable, run_checked_command
 from lu_machinery.intake.models import IntakeItem, TriageVerdict, safe_summary, scrub_opsec_text
 
@@ -95,14 +96,15 @@ def _urgency_from_verdict(item: IntakeItem, verdict: TriageVerdict | None) -> st
 
 
 def _summary_with_verdict(item: IntakeItem, verdict: TriageVerdict | None) -> str:
+    summary = release_report(item, verdict) if isinstance(item, ReleaseItem) else item.summary
     if verdict is None:
-        return safe_summary(item.summary)
+        return safe_summary(summary)
     combined = (
         f"[{verdict.impact} | affects_us={verdict.affects_us} | via {verdict.model}] "
         f"{verdict.one_line_summary} | Next: {verdict.suggested_action}"
     )
-    if item.summary:
-        combined = f"{combined}\n{item.summary}"
+    if summary:
+        combined = f"{combined}\n{summary}"
     return safe_summary(combined)
 
 
