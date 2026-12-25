@@ -197,7 +197,8 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"schema_version", "subscription_pools", "credit_pools"}),
-        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing"}),
+        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom", "account_watch", "pacing",
+                           "closed_pools"}),
     )
     if root["schema_version"] != "pool-pace.v1":
         _fail(file_path, "schema_version", f"must be 'pool-pace.v1', got {root['schema_version']!r}")
@@ -220,6 +221,8 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
                             exclusive_min=0, max_val=24 * 31)
             _require_number(thresholds["final_day_leftover_pct"], file_path, f"{prefix}.final_day_leftover_pct",
                             exclusive_min=0, max_val=100)
+    for index, pool in enumerate(_require_list(root.get("closed_pools", []), file_path, "closed_pools")):
+        _require_str(pool, file_path, f"closed_pools[{index}]")
     if "account_watch" in root:
         prefix = "account_watch"
         watch = _require_dict(root[prefix], file_path, prefix)

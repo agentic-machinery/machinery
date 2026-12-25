@@ -159,6 +159,9 @@ const loginRows = subscriptionRows({providers: [
 assert.match(loginRows, /Gemini account a \(Gemini\)(?:(?!<\/tr>).)*signed in/);
 assert.match(loginRows, /Gemini account a \(Claude\/GPT\)(?:(?!<\/tr>).)*signed in/);
 assert.match(loginRows, /Grok\+Cursor(?:(?!<\/tr>).)*Grok · SIGNED OUT/);
+// The closed Grok account is no sign-in anybody has to repair; another account's lost sign-in still counts.
+assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [
+  {account: 'Grok', logged_in: false}, {account: 'Codex a', logged_in: false}]}).signedOut, 1);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
 assert.doesNotMatch(subscriptionRows({providers: [{accounts: [configured]}]}, null, null).groups, /2099-02-03/);
@@ -533,8 +536,8 @@ const limitsHtml = renderBriefLimits({
   items: [
     {category: 'runs_out', account: 'Pool Exhausted', kind_label: '5-hour', exhausted: true, comes_back_at: '2030-01-10T03:00:00Z'},
     {category: 'runs_out', account: 'Pool RunsOut', kind_label: 'Weekly', exhausted: false, runs_out_at: '2030-01-10T12:00:00Z', comes_back_at: '2030-01-12T00:00:00Z', routing: {state: 'held'}},
-    {category: 'unspent', account: 'Pool Red', kind_label: 'Weekly', severity: 'red', projected_left_pct: 40, comes_back_at: '2030-01-12T00:00:00Z'},
-    {category: 'unspent', account: 'Pool Amber', kind_label: 'Weekly', severity: 'amber', projected_left_pct: 15, comes_back_at: '2030-01-12T00:00:00Z'},
+    {category: 'unspent', account: 'Pool Red', kind_label: 'Weekly', severity: 'red', projected_left_pct: 40, forecast: 'at this speed 40 % is left over', comes_back_at: '2030-01-12T00:00:00Z'},
+    {category: 'unspent', account: 'Pool Amber', kind_label: 'Weekly', severity: 'amber', projected_left_pct: 15, forecast: 'at this speed 15 % is left over', comes_back_at: '2030-01-12T00:00:00Z'},
     {category: 'unknown', account: 'Pool Unknown', kind_label: 'Weekly', reason: 'no_reading'},
     {category: 'unspent', account: 'Pool Sixth', kind_label: 'Weekly', severity: 'amber', projected_left_pct: 12},
   ],
@@ -542,8 +545,8 @@ const limitsHtml = renderBriefLimits({
 assert.equal(/deficit/i.test(limitsHtml), false, 'overview must not use deficit wording');
 assert.match(limitsHtml, /Pool Exhausted \(5-hour\): <strong class="bad">used up now<\/strong>/);
 assert.match(limitsHtml, /Pool RunsOut \(Weekly\): <strong class="warn">runs out/);
-assert.match(limitsHtml, /Pool Red \(Weekly\): <strong class="bad">40% unspent<\/strong>/);
-assert.match(limitsHtml, /Pool Amber \(Weekly\): <strong class="warn">15% unspent<\/strong>/);
+assert.match(limitsHtml, /Pool Red \(Weekly\): <strong class="bad">at this speed 40 % is left over<\/strong>/);
+assert.match(limitsHtml, /Pool Amber \(Weekly\): <strong class="warn">at this speed 15 % is left over<\/strong>/);
 assert.match(limitsHtml, /Pool Unknown \(Weekly\): <span class="brief-who">unknown \(no reading yet\)<\/span>/);
 assert.doesNotMatch(limitsHtml, /Pool Sixth/);
 assert.match(limitsHtml, /and 1 more · 1 unknown/);
@@ -1698,7 +1701,7 @@ assert.match(plain, /Gemini account a \(Claude\/GPT\)/);
 assert.match(plain, /Gemini account b \(Claude\/GPT\)/);
 assert.match(plain, /Gemini \/usage/);
 assert.match(plain, /target 40% used/);
-assert.match(plain, /drain plan stale: bound to 2030-01-04T00:00:00Z, meter resets 2030-01-05T00:00:00Z/);
+assert.match(plain, /plan is for the week that resets 2030-01-04T00:00:00Z, but this week resets 2030-01-05T00:00:00Z/);
 assert.match(plain, /1 running task\(s\) recorded no subscription account/);
 
 // Stale routing-budget snapshot withholds target, in-flight, and reset inventory expiry.
@@ -1734,7 +1737,7 @@ const mixedBudget = {
     // F2: fresh Codex b with active bound drain plan yielding behind_target despite weekly run-out projection.
     'codex:b': {
       status: 'cool', stale: false, pace_reason: 'behind_target', used_pct: 36, target_used_pct: 31.4, in_flight: 2,
-      unspent_headroom: {status: 'runs_out'},
+      unspent_headroom: {status: 'runs_out', text: 'at this speed used up on 3 Jan 12:00 UTC'},
       burn_pct_per_hour: 0.3, required_burn_pct_per_hour: 0.6,
       target_reason: 'plan',
       reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-09T00:00:00Z']},
@@ -1758,7 +1761,7 @@ assert.doesNotMatch(staleCodexA, /target 40% used/);
 const freshCodexB = rowByAccount(mixedHtml, 'Codex b');
 assert.ok(freshCodexB, 'expected Codex b row');
 assert.match(freshCodexB, /target 31% used/);
-assert.match(freshCodexB, /runs out 2030-01-03 12:00Z/);
+assert.match(freshCodexB, /at this speed used up on 3 Jan 12:00 UTC/);
 assert.match(freshCodexB, /behind target/);
 assert.match(freshCodexB, /current 0\.30 pp\/h · required 0\.60 pp\/h/);
 assert.match(freshCodexB, /2030-01-09T00:00:00Z/);
@@ -1822,13 +1825,14 @@ const aiAccounts = {
         routing: {state: 'held', reason: 'weekly_used_up', source: 'pool_status'}},
       {id: 'codex:a:weekly', account: 'Codex a', window: 'weekly', kind_label: 'Weekly',
         category: 'runs_out', exhausted: false, runs_out_at: '2030-01-01T11:00:00Z', runs_out_in_s: 7200,
+        forecast: 'at this speed used up on 1 Jan 11:00 UTC, 4 hours too early',
         shortfall_s: 14400, comes_back_at: '2030-01-01T15:00:00Z', comes_back_kind: 'reset',
         reading_age_s: 60, reading_source: 'provider',
         routing: {state: 'admitting', reason: null, source: 'pool_status'}},
     ],
     unspent: [
       {id: 'agy:gemini:b:weekly', account: 'AGY b Gemini', window: 'weekly', kind_label: 'Weekly',
-        category: 'unspent', severity: 'red', projected_left_pct: 27,
+        category: 'unspent', severity: 'red', projected_left_pct: 27, forecast: 'at this speed 27 % is left over',
         comes_back_at: '2030-01-02T09:00:00Z', comes_back_kind: 'reset',
         reading_age_s: 120, reading_source: 'provider',
         routing: {state: 'admitting', reason: null, source: 'pool_status'}},
@@ -1853,9 +1857,9 @@ assert.doesNotMatch(html, /weekly_used_up|burn_rate_not_measured/);
 assert.ok(html.indexOf('Gemini account b (Claude/GPT)') < html.indexOf('Codex a'));
 assert.match(html, /Used up now/);
 assert.match(html, /Routing: held \(weekly window used up\)/);
-assert.match(html, /Runs out 2030-01-01 11:00Z.*4h 0m before reset/);
+assert.match(html, /at this speed used up on 1 Jan 11:00 UTC, 4 hours too early/);
 assert.match(html, /Routing: admitting work now/);
-assert.match(html, /27% unspent at reset/);
+assert.match(html, /at this speed 27 % is left over/);
 assert.match(html, /Fine \(1\):<\/strong> Gemini account a \(Gemini\) \(5-hour\)\./);
 assert.match(html, /Unknown: burn rate not measured · \$94\.43 USD left · expires 2030-02-01 00:00Z/);
 assert.match(html, /Shared fleet allowances \(global across all projects\)/);
