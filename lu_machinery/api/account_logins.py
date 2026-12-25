@@ -77,6 +77,7 @@ from lu_machinery.agent_runtime.codex_accounts import (
     CodexAccountRefused,
     alert_broken_logins,
     codex_login_end,
+    codex_login_expiry,
 )
 from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.scratch import ensure_scratch_root
@@ -249,7 +250,10 @@ def _codex_row(label: str) -> dict[str, Any]:
     try:
         end = codex_login_end(label)
     except CodexAccountRefused as exc:
-        return {**row, "logged_in": False if exc.code in SIGNED_OUT_CODES else None, "error": exc.code}
+        row.update(logged_in=False if exc.code in SIGNED_OUT_CODES else None, error=exc.code)
+        with contextlib.suppress(CodexAccountRefused):  # what the login names stays true while nobody can check it
+            row["expires_at"] = codex_login_expiry(label).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return row
     return {**row, "logged_in": True, "expires_at": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "expiry_reported": True}
 
 

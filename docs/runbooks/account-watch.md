@@ -131,7 +131,8 @@ So a stop must wait for it: set `KillSignal=SIGCONT`, which ends nothing, and a 
   reason: at once for an ended, rejected or missing login and for an unknown outcome, after 30 minutes when the check
   gets no answer, and when a renewal is a day late, which leaves six days. A login that breaks again is a new alert. A
   missing login has no file to tell one loss from the next, so a restart of the Monitor repeats its alert. A server that
-  gives no answer for 30 minutes is an alert of its own.
+  gives no answer for 30 minutes is an alert of its own. The Monitor's collector starts this check in snapshot mode,
+  the production default. In legacy mode, which is for tests, it starts only when `/api/runtime/logins` is read.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
