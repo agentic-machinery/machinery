@@ -1,0 +1,56 @@
+name: Stale branch cleanup
+
+on:
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: stale-branch-cleanup
+  cancel-in-progress: false
+
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
+jobs:
+  cleanup:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/actions/uv-python
+            .github/branch-cleanup-keep.txt
+            .python-version
+            lu_machinery
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+        with:
+          uv-version: '0.13.9'
+          uv-sha256: 'a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5'
+      - name: Remove eligible remote branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # Git reads credentials through gh only for this step; nothing is persisted.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: credential.https://github.com.helper
+          GIT_CONFIG_VALUE_0: '!gh auth git-credential'
+          LU_GITHUB_CACHE_DIR: ${{ runner.temp }}/github-client-cache
+          LU_PRODUCT_ROOT: ${{ github.workspace }}
+          LEARN_UKRAINIAN_PRIMARY_REPO_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          git remote set-url origin "https://github.com/$REPO.git"
+          git remote set-url --push origin "https://github.com/$REPO.git"
+          python -m lu_machinery.hygiene.remote_branch_cleanup --repo "$REPO" --require-closed-pr

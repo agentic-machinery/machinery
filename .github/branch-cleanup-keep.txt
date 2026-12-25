@@ -1,0 +1,10 @@
+# Exact branch names, one per line. No patterns or inline comments.
+# main, the default branch, protected branches, open PR heads/bases, salvage/*,
+# claude/cto-opus56-seat* and branches without a matching closed PR are always retained.
+main
+# Open issue #2506
+claude/cto-opus56-m2506c-guard
+claude/cto-opus56-m2506d
+# Open issue #3253
+claude/cto-opus56-issueaudit
+codex/cto-sol-3175b
