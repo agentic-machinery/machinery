@@ -3590,6 +3590,8 @@ class Cut:
                 )
                 self.say(fallback_note)
                 self._append_cut_log(fallback_note)
+                with suppress(CutError, OSError, subprocess.SubprocessError):
+                    self.alert_cto(fallback_note, f"release-cut-{self.head or 'nohead'}-github-fallback")
             else:
                 summary = proof.summary()
                 self.say(f"product tests the release changes: {summary}")

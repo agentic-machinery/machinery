@@ -386,6 +386,12 @@ jobs:
             --wheelhouse "$bundle/wheelhouse" \
             --consumer-lock "$bundle/consumer.lock" \
             --work "$work/adopt-snapshot"
+          snapshot_sha256=""
+          snapshot_out="$("$product/.venv/bin/python" -I -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8")); print(d.get("tool", {}).get("lu-machinery", {}).get("adoption-snapshot", {}).get("output", ""))' 2>/dev/null || true)"
+          if [ -n "$snapshot_out" ] && [ -f "$product/$snapshot_out" ]; then
+            snapshot_sha256="$(sha256sum "$product/$snapshot_out" | cut -d' ' -f1)"
+          fi
+          printf '%s\n' "$snapshot_sha256" > "$work/snapshot.sha256"
 
       - name: Run shard product tests and record receipt
         env:
@@ -428,6 +434,7 @@ jobs:
           rc=$?
           set -e
           elapsed="$(( $(date +%s) - started ))"
+          snapshot_sha256="$(tr -d '[:space:]' < "$work/snapshot.sha256" 2>/dev/null || true)"
           "$candidate" -I -m lu_machinery.release_proofs shard-receipt \
             --plan "$plan" \
             --shard "$SHARD" \
@@ -435,6 +442,7 @@ jobs:
             --exit-code "$rc" \
             --elapsed-s "$elapsed" \
             --wheel-sha256 "$WHEEL_SHA256" \
+            --snapshot-sha256 "$snapshot_sha256" \
             --out "$receipt"
 
       - name: Upload shard proof receipt
@@ -475,6 +483,9 @@ jobs:
         env:
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_HEAD_SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.ref }}
           PREPARE_ELAPSED: ${{ needs.prepare.outputs.prepare-elapsed-s }}
           PRODUCT_TESTS_RESULT: ${{ needs.product-tests.result }}
           HAS_TESTS: ${{ needs.prepare.outputs.has-tests }}
@@ -489,6 +500,9 @@ jobs:
             --receipts-dir "$work/artifacts" \
             --repository "$REPOSITORY" \
             --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --run-head-sha "$RUN_HEAD_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
             --prepare-elapsed-s "$PREPARE_ELAPSED" \
             --out "$receipt_out"
           verify_rc=$?

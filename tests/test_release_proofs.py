@@ -274,6 +274,17 @@ def test_slow_github_queue_falls_back_within_60s_and_cancels_run(tmp_path: Path)
         if cmd[:3] == ["gh", "run", "cancel"]:
             cancelled.append(int(cmd[3]))
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "status": "completed",
+                    "conclusion": "cancelled",
+                    "jobs": [{"name": "Prepare candidate wheel and shard plan", "status": "queued"}],
+                }),
+                "",
+            )
         raise AssertionError(f"unexpected gh call: {cmd}")
 
     with pytest.raises(release_proofs.GitHubProofFallback) as exc_info:
@@ -378,8 +389,134 @@ def test_github_proof_success_measures_runner_minutes_and_returns_result(tmp_pat
     assert res.shards == 2
     # prepare (40s -> 1m) + shard 1 (75s -> 2m) + shard 2 (70s -> 2m) + verify (13s -> 1m) = 6 runner-min
     assert res.runner_minutes == 6
-    assert "GitHub run 888" in res.summary()
+    assert "GitHub run 888 attempt 1" in res.summary()
     assert "6 free runner-min" in res.summary()
+
+
+def test_rerun_attempt_and_started_shard_refuse_acceptance_and_fallback(tmp_path: Path) -> None:
+    """Defect class (Opus points 1 & 4): rerun attempt >= 2 clears a failure, or started shard falls back on timeout."""
+    files = ["tests/test_a.py", "tests/test_b.py"]
+    plan = _make_plan(tmp_path, files, shards=2)
+    receipts = _passing_shard_receipts(tmp_path, plan)
+
+    # Planted fault: attempt 2 must be rejected in aggregate and host verification.
+    rec_attempt2, ok_attempt2 = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=receipts, repository=REPO, run_id=9100, run_attempt=2,
+    )
+    assert ok_attempt2 is False
+    assert "run_attempt must be 1" in str(rec_attempt2["failure_reason"])
+
+    rec_ok, ok = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=receipts, repository=REPO, run_id=9101, run_attempt=1, run_head_sha=COMMIT_SHA,
+    )
+    assert ok is True
+    with pytest.raises(release_proofs.GitHubProofFailure) as exc_att:
+        release_proofs.validate_proof_receipt(
+            rec_ok,
+            repository=REPO,
+            run_id=9101,
+            run_event="workflow_dispatch",
+            run_conclusion="success",
+            expected_commit=COMMIT_SHA,
+            expected_baseline=BASELINE,
+            expected_product_commit=PRODUCT_SHA,
+            expected_wheel_sha256=WHEEL_SHA,
+            expected_nonce=NONCE,
+            expected_files=files,
+            run_attempt=2,
+        )
+    assert exc_att.value.reason == "wrong_attempt"
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as exc_wf:
+        release_proofs.validate_proof_receipt(
+            rec_ok,
+            repository=REPO,
+            run_id=9101,
+            run_event="workflow_dispatch",
+            run_conclusion="success",
+            expected_commit=COMMIT_SHA,
+            expected_baseline=BASELINE,
+            expected_product_commit=PRODUCT_SHA,
+            expected_wheel_sha256=WHEEL_SHA,
+            expected_nonce=NONCE,
+            expected_files=files,
+            run_workflow_path=".github/workflows/other.yml",
+        )
+    assert exc_wf.value.reason == "wrong_workflow"
+
+    # Planted fault: inconsistent snapshot SHA-256 across shards must fail aggregate verification.
+    snap_a = dict(receipts[0], snapshot_sha256="1" * 64)
+    snap_b = dict(receipts[1], snapshot_sha256="2" * 64)
+    rec_snap, ok_snap = release_proofs.aggregate_and_verify_receipts(
+        plan=plan, shard_receipts=[snap_a, snap_b], repository=REPO, run_id=9102,
+    )
+    assert ok_snap is False
+    assert "inconsistent adoption snapshot SHA-256" in str(rec_snap["failure_reason"])
+
+    # Planted fault: once a product-test shard has started, cancellation/timeout MUST fail closed (never fall back).
+    clock = [0.0]
+
+    def fake_gh_started_then_cancelled(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"]:
+            clock[0] += 5.0
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "workflow_runs": [{
+                        "id": 9103,
+                        "event": "workflow_dispatch",
+                        "head_branch": "main",
+                        "head_sha": COMMIT_SHA,
+                        "path": release_proofs.PROOF_WORKFLOW_PATH,
+                        "run_attempt": 1,
+                        "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+                        "status": "in_progress",
+                        "conclusion": "",
+                        "created_at": "2026-12-25T18:00:00Z",
+                    }]
+                }),
+                "",
+            )
+        if cmd[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "status": "completed",
+                    "conclusion": "cancelled",
+                    "event": "workflow_dispatch",
+                    "attempt": 1,
+                    "headSha": COMMIT_SHA,
+                    "jobs": [
+                        {"name": "Product tests (shard 1)", "status": "completed", "startedAt": "2026-12-25T18:00:20Z"},
+                    ],
+                }),
+                "",
+            )
+        if cmd[:3] == ["gh", "run", "download"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "no artifact")
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    with pytest.raises(release_proofs.GitHubProofFailure) as exc_after:
+        release_proofs.run_github_product_tests(
+            repository=REPO,
+            commit_sha=COMMIT_SHA,
+            baseline_tag=BASELINE,
+            product_commit=PRODUCT_SHA,
+            wheel_sha256=WHEEL_SHA,
+            expected_files=files,
+            work_dir=tmp_path,
+            run_gh=fake_gh_started_then_cancelled,
+            monotonic=lambda: clock[0],
+            sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+            utc_now=lambda: dt.datetime(2026, 12, 25, 18, 0, 5, tzinfo=dt.UTC),
+            nonce_factory=lambda: NONCE,
+        )
+    assert exc_after.value.reason == "github_cancelled_after_start"
 
 
 def test_cut_affected_product_tests_uses_github_and_never_falls_back_on_test_failure(

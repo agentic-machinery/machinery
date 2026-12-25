@@ -99,12 +99,16 @@ class GitHubProofResult:
     product_commit: str
     baseline_tag: str
     proof_nonce: str
+    run_attempt: int = 1
+    run_head_sha: str = ""
+    snapshot_sha256: str = ""
+    skipped_nodes: tuple[str, ...] = ()
 
     def summary(self) -> str:
         return (
             f"{len(self.selected_files)} file(s), {self.passed_cases} case(s) passed with the candidate "
-            f"(GitHub run {self.run_id}, {self.shards} shard(s), {self.wall_seconds:.0f}s wall, "
-            f"{self.runner_minutes} free runner-min)"
+            f"(GitHub run {self.run_id} attempt {self.run_attempt}, {self.shards} shard(s), "
+            f"{self.wall_seconds:.0f}s wall, {self.runner_minutes} free runner-min)"
         )
 
 
@@ -277,10 +281,13 @@ def build_shard_receipt(
     exit_code: int,
     elapsed_s: float,
     observed_wheel_sha256: str,
+    snapshot_sha256: str = "",
 ) -> dict[str, Any]:
     """Build one shard's proof receipt from its JUnit XML and verified wheel digest."""
     expected_wheel = _require_pattern(plan.get("wheel_sha256"), _HEX64, "plan.wheel_sha256")
     observed_wheel = _require_pattern(observed_wheel_sha256, _HEX64, "observed_wheel_sha256")
+    if snapshot_sha256:
+        _require_pattern(snapshot_sha256, _HEX64, "snapshot_sha256")
     shards_map = plan.get("shards")
     if not isinstance(shards_map, Mapping) or str(shard) not in shards_map:
         raise ValueError(f"shard {shard} is not defined in shard plan")
@@ -297,7 +304,8 @@ def build_shard_receipt(
         parse_error = f"missing JUnit report: {junit_path.name}"
 
     passed = sum(1 for case in cases if case.outcome == "passed")
-    skipped = sum(1 for case in cases if case.outcome == "skipped")
+    skipped_nodes = sorted(case.node_id for case in cases if case.outcome == "skipped")
+    skipped = len(skipped_nodes)
     failed_nodes = [case.node_id for case in cases if case.outcome == "failed"]
     error_nodes = [case.node_id for case in cases if case.outcome == "error"]
     all_bad = failed_nodes + error_nodes
@@ -321,12 +329,14 @@ def build_shard_receipt(
         "baseline_tag": plan["baseline_tag"],
         "product_commit": plan["product_commit"],
         "wheel_sha256": observed_wheel,
+        "snapshot_sha256": snapshot_sha256,
         "proof_nonce": plan["proof_nonce"],
         "files": assigned_files,
         "exit_code": int(exit_code),
         "elapsed_s": round(max(0.0, float(elapsed_s)), 3),
         "passed": passed,
         "skipped": skipped,
+        "skipped_nodes": skipped_nodes,
         "failed": len(failed_nodes),
         "errors": len(error_nodes),
         "failed_nodes": all_bad[:junit_results.SUMMARY_ROW_CAP],
@@ -342,6 +352,9 @@ def aggregate_and_verify_receipts(
     shard_receipts: Sequence[Mapping[str, object]],
     repository: str,
     run_id: int,
+    run_attempt: int = 1,
+    run_head_sha: str = "",
+    workflow_ref: str = "refs/heads/main",
     workflow: str = PROOF_WORKFLOW_PATH,
     prepare_elapsed_s: float = 0.0,
 ) -> tuple[dict[str, Any], bool]:
@@ -353,6 +366,10 @@ def aggregate_and_verify_receipts(
     _require_pattern(repository, _REPO, "repository")
     if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id < 1:
         raise ValueError("run_id must be a positive integer")
+    if not isinstance(run_attempt, int) or isinstance(run_attempt, bool) or run_attempt < 1:
+        raise ValueError("run_attempt must be a positive integer")
+    if run_head_sha:
+        _require_pattern(run_head_sha, _HEX40, "run_head_sha")
 
     expected_commit = _require_pattern(plan.get("commit_sha"), _HEX40, "plan.commit_sha")
     expected_baseline = _require_pattern(plan.get("baseline_tag"), _TAG, "plan.baseline_tag")
@@ -368,7 +385,13 @@ def aggregate_and_verify_receipts(
         raise ValueError("plan.shard_count must be a non-negative integer")
 
     errors: list[str] = []
+    if run_attempt != 1:
+        errors.append(f"run_attempt must be 1 (reruns cannot clear a release failure), got {run_attempt}")
+    if workflow_ref != "refs/heads/main":
+        errors.append(f"workflow_ref must be 'refs/heads/main', got {workflow_ref!r}")
     failed_nodes: list[str] = []
+    skipped_nodes: list[str] = []
+    snapshot_digests: set[str] = set()
     seen_shards: set[int] = set()
     covered_files: list[str] = []
     total_passed = 0
@@ -400,6 +423,12 @@ def aggregate_and_verify_receipts(
             if item.get(field_name) != expected_val:
                 errors.append(f"shard {shard_num} {field_name} mismatch: {item.get(field_name)!r} != {expected_val!r}")
 
+        snap = item.get("snapshot_sha256", "")
+        if not isinstance(snap, str) or (snap and _HEX64.fullmatch(snap) is None):
+            errors.append(f"shard {shard_num} snapshot_sha256 is invalid")
+        else:
+            snapshot_digests.add(snap)
+
         files = item.get("files")
         if not isinstance(files, list) or not all(isinstance(p, str) for p in files):
             errors.append(f"shard {shard_num} files list is invalid")
@@ -427,6 +456,10 @@ def aggregate_and_verify_receipts(
         if isinstance(elapsed_raw, (int, float)) and not isinstance(elapsed_raw, bool) and elapsed_raw >= 0:
             runner_minutes += max(1, math.ceil(float(elapsed_raw) / 60.0)) if elapsed_raw > 0 else 1
 
+        raw_skipped = item.get("skipped_nodes")
+        if isinstance(raw_skipped, list):
+            skipped_nodes.extend(n for n in raw_skipped if isinstance(n, str) and n)
+
         nodes = item.get("failed_nodes")
         if isinstance(nodes, list):
             for node in nodes:
@@ -436,6 +469,10 @@ def aggregate_and_verify_receipts(
         if exit_rc != 0 or item.get("ok") is not True or failed_n > 0 or error_n > 0:
             reason = item.get("failure_reason") or f"exit {exit_rc}"
             errors.append(f"shard {shard_num} failed: {reason}")
+
+    if len(snapshot_digests) > 1:
+        errors.append(f"shards produced inconsistent adoption snapshot SHA-256 values: {sorted(snapshot_digests)}")
+    snapshot_sha256 = next(iter(snapshot_digests), "")
 
     expected_shards = set(range(1, shard_count + 1))
     missing_shards = sorted(expected_shards - seen_shards)
@@ -458,17 +495,22 @@ def aggregate_and_verify_receipts(
         "schema": RECEIPT_SCHEMA,
         "repository": repository,
         "workflow": workflow,
+        "workflow_ref": workflow_ref,
         "run_id": run_id,
+        "run_attempt": run_attempt,
+        "run_head_sha": run_head_sha,
         "commit_sha": expected_commit,
         "baseline_tag": expected_baseline,
         "product_commit": expected_product,
         "wheel_sha256": expected_wheel,
+        "snapshot_sha256": snapshot_sha256,
         "proof_nonce": expected_nonce,
         "shard_count": shard_count,
         "shards_verified": sorted(seen_shards),
         "selected_files": selected_files,
         "passed": total_passed,
         "skipped": total_skipped,
+        "skipped_nodes": sorted(set(skipped_nodes)),
         "failed": total_failed,
         "errors": total_errors,
         "failed_nodes": failed_nodes,
@@ -492,6 +534,9 @@ def validate_proof_receipt(
     expected_wheel_sha256: str,
     expected_nonce: str,
     expected_files: Sequence[str],
+    run_attempt: int = 1,
+    run_workflow_path: str = PROOF_WORKFLOW_PATH,
+    run_head_sha: str = "",
     workflow: str = PROOF_WORKFLOW_PATH,
 ) -> tuple[int, int, int]:
     """Independently verify a downloaded GitHub proof receipt against host-side cut facts.
@@ -504,22 +549,39 @@ def validate_proof_receipt(
             reason="wrong_event",
             run_id=run_id,
         )
+    if run_attempt != 1:
+        raise GitHubProofFailure(
+            f"release proof run {run_id} was attempt {run_attempt}, expected attempt 1 (reruns are not accepted)",
+            reason="wrong_attempt",
+            run_id=run_id,
+        )
+    if run_workflow_path != workflow:
+        raise GitHubProofFailure(
+            f"release proof run {run_id} workflow path was {run_workflow_path!r}, expected {workflow!r}",
+            reason="wrong_workflow",
+            run_id=run_id,
+        )
     if receipt.get("schema") != RECEIPT_SCHEMA:
         raise GitHubProofFailure(
             f"release proof receipt schema {receipt.get('schema')!r} != {RECEIPT_SCHEMA!r}",
             reason="invalid_schema",
             run_id=run_id,
         )
-    for key, expected in (
+    expected_fields: list[tuple[str, object]] = [
         ("repository", repository),
         ("workflow", workflow),
+        ("workflow_ref", "refs/heads/main"),
         ("run_id", run_id),
+        ("run_attempt", 1),
         ("commit_sha", expected_commit),
         ("baseline_tag", expected_baseline),
         ("product_commit", expected_product_commit),
         ("wheel_sha256", expected_wheel_sha256),
         ("proof_nonce", expected_nonce),
-    ):
+    ]
+    if run_head_sha:
+        expected_fields.append(("run_head_sha", run_head_sha))
+    for key, expected in expected_fields:
         if receipt.get(key) != expected:
             raise GitHubProofFailure(
                 f"release proof receipt {key} mismatch: got {receipt.get(key)!r}, expected {expected!r}",
@@ -606,6 +668,52 @@ def _default_run_gh(argv: Sequence[str], timeout: float) -> subprocess.Completed
 
 def _default_sleep(seconds: float) -> None:
     time.sleep(seconds)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+
+
+def _any_test_shard_started(jobs: Sequence[Mapping[str, object]]) -> bool:
+    """Whether any product-tests shard job has started running (disallowing local fallback)."""
+    for job in jobs:
+        name = str(job.get("name") or "")
+        if not name.startswith("Product tests"):
+            continue
+        status = str(job.get("status") or "")
+        started = job.get("startedAt") or job.get("started_at")
+        if status in ("in_progress", "completed") or (isinstance(started, str) and bool(started)):
+            return True
+    return False
+
+
+def _cancel_and_confirm_no_shard_started(
+    *,
+    repository: str,
+    run_id: int,
+    run_gh: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]],
+) -> tuple[bool, bool]:
+    """Cancel ``run_id`` and read back its jobs. Returns ``(cancelled_confirmed, any_shard_started)``."""
+    with suppress(subprocess.SubprocessError, OSError):
+        run_gh(["gh", "run", "cancel", str(run_id), "-R", repository], _GH_COMMAND_TIMEOUT_S)
+    try:
+        viewed = run_gh(
+            ["gh", "run", "view", str(run_id), "-R", repository, "--json", "status,conclusion,jobs"],
+            _GH_COMMAND_TIMEOUT_S,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return False, False
+    if viewed.returncode != 0:
+        return False, False
+    try:
+        data = json_depth.loads(viewed.stdout, max_depth=_JSON_DEPTH)
+    except ValueError:
+        return False, False
+    if not isinstance(data, dict):
+        return False, False
+    raw_jobs = data.get("jobs")
+    jobs = [j for j in raw_jobs if isinstance(j, Mapping)] if isinstance(raw_jobs, list) else []
+    shard_started = _any_test_shard_started(jobs)
+    status = str(data.get("status") or "")
+    conclusion = str(data.get("conclusion") or "")
+    cancelled_confirmed = conclusion == "cancelled" or status in ("completed", *_QUEUED_STATUSES)
+    return cancelled_confirmed, shard_started
 
 
 def _find_matching_run(
@@ -736,6 +844,9 @@ def run_github_product_tests(
     run_event = "workflow_dispatch"
     run_status = "queued"
     run_conclusion = ""
+    run_attempt = 1
+    run_head_sha = ""
+    run_workflow_path = PROOF_WORKFLOW_PATH
 
     while True:
         try:
@@ -745,13 +856,22 @@ def run_github_product_tests(
             )
         except (subprocess.SubprocessError, OSError) as exc:
             if monotonic() >= start_deadline:
+                waited_s = round(max(0.0, monotonic() - started_wall), 1)
                 if run_id is not None:
-                    _cancel_best_effort(run_id)
+                    confirmed, shard_started = _cancel_and_confirm_no_shard_started(
+                        repository=repository, run_id=run_id, run_gh=run_gh,
+                    )
+                    if shard_started or not confirmed:
+                        raise GitHubProofFailure(
+                            f"GitHub run {run_id} could not be safely cancelled before test shards started",
+                            reason="cancel_unconfirmed",
+                            run_id=run_id,
+                        ) from exc
                 raise GitHubProofFallback(
                     f"GitHub Actions API unreachable during startup window ({type(exc).__name__})",
                     reason="api_unreachable",
                     run_id=run_id,
-                    waited_s=round(max(0.0, monotonic() - started_wall), 1),
+                    waited_s=waited_s,
                 ) from exc
             sleep(min(poll_interval_s, max(0.0, start_deadline - monotonic())))
             continue
@@ -771,6 +891,15 @@ def run_github_product_tests(
                     run_event = str(match.get("event") or "")
                     run_status = str(match.get("status") or "")
                     run_conclusion = str(match.get("conclusion") or "")
+                    raw_attempt = match.get("run_attempt")
+                    if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt >= 1:
+                        run_attempt = raw_attempt
+                    raw_head = match.get("head_sha")
+                    if isinstance(raw_head, str):
+                        run_head_sha = raw_head
+                    raw_path = match.get("path")
+                    if isinstance(raw_path, str) and raw_path:
+                        run_workflow_path = raw_path
                     if run_status not in _QUEUED_STATUSES:
                         log(f"product tests on GitHub: run {run_id} started ({run_status}) in {monotonic() - started_wall:.1f}s")
                         break
@@ -779,7 +908,21 @@ def run_github_product_tests(
         if now_m >= start_deadline:
             waited_s = round(max(0.0, now_m - started_wall), 1)
             if run_id is not None:
-                _cancel_best_effort(run_id)
+                confirmed, shard_started = _cancel_and_confirm_no_shard_started(
+                    repository=repository, run_id=run_id, run_gh=run_gh,
+                )
+                if shard_started:
+                    raise GitHubProofFailure(
+                        f"GitHub run {run_id} already started a product-test shard before fallback cancellation",
+                        reason="shard_already_started",
+                        run_id=run_id,
+                    )
+                if not confirmed:
+                    raise GitHubProofFailure(
+                        f"GitHub run {run_id} could not be confirmed cancelled at {startup_timeout_s:g}s",
+                        reason="cancel_unconfirmed",
+                        run_id=run_id,
+                    )
                 raise GitHubProofFallback(
                     f"GitHub run {run_id} stayed {run_status!r} past the {startup_timeout_s:g}s startup budget",
                     reason="startup_slow",
@@ -799,20 +942,24 @@ def run_github_product_tests(
             reason="run_not_created",
         )
 
-    # Phase 2: wait for completion up to run_timeout_s.
+    # Phase 2: wait for completion up to run_timeout_s. Once any test shard starts, never fall back.
     run_deadline = started_wall + float(run_timeout_s)
     jobs: list[Mapping[str, object]] = []
+    any_shard_started = False
     while True:
         try:
             viewed = run_gh(
-                ["gh", "run", "view", str(run_id), "-R", repository, "--json", "status,conclusion,url,event,jobs"],
+                [
+                    "gh", "run", "view", str(run_id), "-R", repository,
+                    "--json", "status,conclusion,url,event,jobs,attempt,headSha",
+                ],
                 _GH_COMMAND_TIMEOUT_S,
             )
         except (subprocess.SubprocessError, OSError) as exc:
             if monotonic() >= run_deadline:
                 _cancel_best_effort(run_id)
-                raise GitHubProofFallback(
-                    f"GitHub Actions API unreachable while waiting on run {run_id} ({type(exc).__name__})",
+                raise GitHubProofFailure(
+                    f"GitHub Actions API unreachable while waiting on started run {run_id} ({type(exc).__name__})",
                     reason="poll_unreachable",
                     run_id=run_id,
                 ) from exc
@@ -829,17 +976,25 @@ def run_github_product_tests(
                 run_conclusion = str(view_data.get("conclusion") or "")
                 run_url = str(view_data.get("url") or run_url)
                 run_event = str(view_data.get("event") or run_event)
+                raw_attempt = view_data.get("attempt") or view_data.get("run_attempt")
+                if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt >= 1:
+                    run_attempt = raw_attempt
+                raw_head = view_data.get("headSha") or view_data.get("head_sha")
+                if isinstance(raw_head, str) and raw_head:
+                    run_head_sha = raw_head
                 raw_jobs = view_data.get("jobs")
                 if isinstance(raw_jobs, list):
                     jobs = [j for j in raw_jobs if isinstance(j, Mapping)]
+                    if _any_test_shard_started(jobs):
+                        any_shard_started = True
                 if run_status == "completed":
                     break
 
         now_m = monotonic()
         if now_m >= run_deadline:
             _cancel_best_effort(run_id)
-            raise GitHubProofFallback(
-                f"GitHub run {run_id} did not finish within {run_timeout_s:g}s",
+            raise GitHubProofFailure(
+                f"GitHub run {run_id} did not finish within {run_timeout_s:g}s (never falls back after start)",
                 reason="run_timeout",
                 run_id=run_id,
             )
@@ -849,8 +1004,14 @@ def run_github_product_tests(
     receipt = _try_download_receipt(repository=repository, run_id=run_id, work_dir=work_dir, run_gh=run_gh)
 
     if run_conclusion in _INFRA_CONCLUSIONS:
+        if any_shard_started:
+            raise GitHubProofFailure(
+                f"GitHub run {run_id} ended with {run_conclusion!r} after product-test shards had started "
+                "(no fallback once tests start)",
+                reason=f"github_{run_conclusion}_after_start",
+                run_id=run_id,
+            )
         if receipt is not None and (receipt.get("failed", 0) or receipt.get("errors", 0)):
-            # Real test failures were already recorded before cancellation: never fall back.
             validate_proof_receipt(
                 receipt,
                 repository=repository,
@@ -863,11 +1024,15 @@ def run_github_product_tests(
                 expected_wheel_sha256=wheel_sha256,
                 expected_nonce=proof_nonce,
                 expected_files=expected_files,
+                run_attempt=run_attempt,
+                run_workflow_path=run_workflow_path,
+                run_head_sha=run_head_sha,
             )
         raise GitHubProofFallback(
-            f"GitHub run {run_id} ended with infrastructure status {run_conclusion!r}",
+            f"GitHub run {run_id} ended with infrastructure status {run_conclusion!r} before any test shard started",
             reason=f"github_{run_conclusion}",
             run_id=run_id,
+            waited_s=round(max(0.0, monotonic() - started_wall), 1),
         )
 
     if receipt is None:
@@ -901,10 +1066,19 @@ def run_github_product_tests(
         expected_wheel_sha256=wheel_sha256,
         expected_nonce=proof_nonce,
         expected_files=expected_files,
+        run_attempt=run_attempt,
+        run_workflow_path=run_workflow_path,
+        run_head_sha=run_head_sha,
     )
     job_minutes = compute_job_runner_minutes(jobs)
     runner_minutes = job_minutes if job_minutes > 0 else receipt_minutes
     wall_seconds = round(max(0.0, monotonic() - started_wall), 2)
+    raw_skipped_nodes = receipt.get("skipped_nodes")
+    skipped_nodes_tuple = (
+        tuple(n for n in raw_skipped_nodes if isinstance(n, str))
+        if isinstance(raw_skipped_nodes, list)
+        else ()
+    )
     return GitHubProofResult(
         run_id=run_id,
         run_url=run_url,
@@ -919,6 +1093,10 @@ def run_github_product_tests(
         product_commit=product_commit,
         baseline_tag=baseline_tag,
         proof_nonce=proof_nonce,
+        run_attempt=run_attempt,
+        run_head_sha=run_head_sha,
+        snapshot_sha256=str(receipt.get("snapshot_sha256") or ""),
+        skipped_nodes=skipped_nodes_tuple,
     )
 
 
@@ -954,6 +1132,7 @@ def _cmd_shard_receipt(args: argparse.Namespace) -> int:
         exit_code=args.exit_code,
         elapsed_s=args.elapsed_s,
         observed_wheel_sha256=observed,
+        snapshot_sha256=args.snapshot_sha256,
     )
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if not receipt["ok"]:
@@ -976,6 +1155,9 @@ def _cmd_verify_receipts(args: argparse.Namespace) -> int:
         shard_receipts=receipts,
         repository=args.repository,
         run_id=args.run_id,
+        run_attempt=args.run_attempt,
+        run_head_sha=args.run_head_sha,
+        workflow_ref=args.workflow_ref,
         prepare_elapsed_s=args.prepare_elapsed_s,
     )
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1018,6 +1200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     wheel_group = p_shard.add_mutually_exclusive_group(required=True)
     wheel_group.add_argument("--wheel", type=Path)
     wheel_group.add_argument("--wheel-sha256")
+    p_shard.add_argument("--snapshot-sha256", default="")
     p_shard.add_argument("--out", type=Path, required=True)
 
     p_verify = sub.add_parser("verify-receipts", help="Aggregate and verify all shard proof receipts")
@@ -1025,6 +1208,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_verify.add_argument("--receipts-dir", type=Path, required=True)
     p_verify.add_argument("--repository", required=True)
     p_verify.add_argument("--run-id", type=int, required=True)
+    p_verify.add_argument("--run-attempt", type=int, default=1)
+    p_verify.add_argument("--run-head-sha", default="")
+    p_verify.add_argument("--workflow-ref", default="refs/heads/main")
     p_verify.add_argument("--prepare-elapsed-s", type=float, default=0.0)
     p_verify.add_argument("--out", type=Path, required=True)
 

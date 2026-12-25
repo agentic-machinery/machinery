@@ -481,21 +481,28 @@ does these steps in order:
    The selected files run by default (`--product-tests auto`) in parallel shards
    on GitHub's free standard `ubuntu-26.04` runners via
    `.github/workflows/release-proof.yml` (`lu_machinery/release_proofs.py`),
-   with automatic fallback to the local sandboxed run below when GitHub cannot
-   start the run within 60 seconds (`--product-tests local` forces local;
-   `--product-tests github` disables fallback). Nothing is tagged or published
-   before the proof passes: the workflow rebuilds the wheel deterministically
-   from public `$SHA` using `SOURCE_DATE_EPOCH` and fails closed unless its
-   SHA-256 equals the local candidate wheel's SHA-256, shares it only inside
-   the run via a 1-day authenticated Actions artifact (`permissions: {}`,
-   job-level `contents: read` only, zero secrets), verifies the wheel digest on
-   every shard, and aggregates every shard's JUnit outcome into
+   with automatic fallback to the local sandboxed run below only when GitHub
+   cannot start any test shard within 60 seconds and the cancelled run is
+   confirmed to have started zero shards (`--product-tests local` forces local;
+   `--product-tests github` disables fallback). Each fallback writes one plain
+   sentence to `cut.log` and the release Acceptance notes and alerts `claude-cto`.
+   Nothing is tagged or published before the proof passes: the workflow runs
+   only from `refs/heads/main`, checks out protected `main` without passing
+   inputs into `actions/checkout`, verifies both `commit_sha` and
+   `product_commit` belong to first-parent `main` history, rebuilds the wheel
+   deterministically from `git archive "$COMMIT_SHA"` using `SOURCE_DATE_EPOCH`,
+   fails closed unless its SHA-256 equals the local candidate wheel's SHA-256,
+   shares it only inside the run via a 1-day authenticated Actions artifact
+   (`permissions: {}`, job-level `contents: read` only, zero secrets, no
+   default-branch cache save), verifies the wheel digest and adoption snapshot
+   SHA-256 on every shard, and aggregates every shard's JUnit outcome into
    `release-proof-receipt.json`. `release_cut` verifies the receipt's run ID,
-   `workflow_dispatch` event, commit SHA, baseline tag, product commit, wheel
-   SHA-256, random proof nonce, exact selected file set, and zero failures, and
-   records the run ID and free runner-minutes in the Acceptance notes. A real
-   test failure, wheel mismatch, missing shard, or receipt mismatch stops the
-   cut immediately and never falls back.
+   `run_attempt == 1` (reruns never clear a failure), workflow path,
+   `workflow_dispatch` event, `run_head_sha`, commit SHA, baseline tag, product
+   commit, wheel SHA-256, consistent snapshot SHA-256, random proof nonce, exact
+   selected file set, and zero failures, and records the run ID and free
+   runner-minutes in the Acceptance notes. Once any test shard starts, any
+   outcome except attempt-1 success stops the cut without falling back.
 
    When falling back locally (or with `--product-tests local`), the selected
    files run as product CI runs them. The checkout is a primary
