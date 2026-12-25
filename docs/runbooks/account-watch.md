@@ -56,9 +56,21 @@ The watch reserves each attempt before invoking dispatch. A writer reserves its 
 companions. Another writer in the same repository must avoid those paths, their parents and their
 descendants. Dispatch also checks other live writers at admission.
 
-Use `status --json` to inspect the last attempt per pool. A `launching` or `timeout_uncertain`
-entry still holds the job, pool and paths across restarts and resets. A later tick checks the
-dispatcher record by task ID and run nonce when known. Only a provider start counts. The
+## Recover an interrupted start
+
+Use `status --json` to inspect `dispatches`. Each tick checks the dispatcher record by task ID
+and run nonce when known, even after a restart or allowance reset. A `launching` entry reserves
+the account for the two-minute dispatch timeout. If the next check still cannot confirm or rule
+out a start after that limit, the watch sends one notice to `claude-cto` and the job's coordinator.
+It retries any missed recipient while the attempt remains unresolved. For older readers without
+a saved owner it uses the matching original queue entry if available.
+
+An overdue request appears under its task ID with the original account in `pool`. The account
+can take unrelated work. The original item ID and overlapping writer paths stay reserved across
+all accounts, even if the entry expires or is removed. A separate `timeout_uncertain` receipt
+from an explicit dispatcher timeout still holds the pool as well.
+
+Check the task ID in the notice against the dispatcher record. Only a provider start counts. The
 `dispatched` receipt includes the server, measured load per CPU and its limit. A pending queue
 removal is replayed against the exact entry without counting it again. A proven refusal releases
 the reservation and keeps the entry. If evidence is missing, reconcile the exact task with the
@@ -80,8 +92,8 @@ Removing a queued job does not cancel a running task or release an uncertain res
   In the last 2h only a job of at most 20 minutes may start, while more than 3% would be left. Nothing starts in
   the last 20 minutes. A job is passed over unless its own estimated use (1.5 points per hour, Codex 2) leaves
   more than that 5% or 3%. A reserve larger than 1% raises both limits by the difference.
-- Each pool has at most one automatic job at a time. A confirmed start holds the pool for the
-  job's maximum duration plus 20 minutes.
+- A confirmed start holds the pool for the job's maximum duration plus 20 minutes. If proof
+  arrives late, the hold runs from the provider's recorded start, alongside any newer reservation.
 - Stops on `owner_reserve_pct`, `cto_reserve_pct`, `conserve: true`, stale/unknown/corrupt state,
   5h session >=85%, and the 1% floor. Paid credits stay refused unless `credit_auto_drain` sets
   `enabled: true`, `daily_usd_cap > 0`, and `owner_approval_ref`.
