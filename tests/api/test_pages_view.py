@@ -1,0 +1,242 @@
+"""The Monitor page "How each page was made": what a reader sees for each answer of the two page-life calls (#2805)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from lu_machinery.api.main import app
+from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.orchestration.fleet_repos import resolve_active_fleet_repo
+from tests.api.test_milestones_router import _MONITOR_DOM
+
+_DASHBOARDS = machinery_path("api/dashboards")
+
+_PAGES = r"""
+const assert = require('node:assert/strict');
+const step = (id, status, extra = {}) => ({id, title: `Plan text of ${id}`, status, needs: [], who: [], ...extra});
+const act = (extra = {}) => ({id: 'run:x', step_id: 'sound', in_progress: false, needs_decision: false, starts_by_itself: true, ...extra});
+const site = (state, isPublic, merged = false) => ({plan: {state: 'planned'}, repository: {state: 'merged_published'},
+  public_site: {state, public: isPublic}, merged_not_public: merged});
+const page = (slug, extra = {}) => ({kind: 'a1', kind_title: 'A1 lessons', slug, title: slug, plan_status: 'planned',
+  places: site('public', true), steps: [step('write', 'done'), step('sound', 'missing', {reason: 'proof_file_missing'})],
+  attention_steps: ['sound'], next_action: act(), url: `/a1/${slug}/`, ...extra});
+const visible = html => html.replace(/<details[\s\S]*?<\/details>/g, '').replace(/<[^>]+>/g, ' ');
+const none = {kind: '', state: '', text: ''};
+"""
+
+
+def _run(tmp_path: Path, script: str) -> None:
+    html = (_DASHBOARDS / "pages.html").read_text(encoding="utf-8")
+    inline = html.split('<script src="/machinery.js"></script>', 1)[1].split("<script>", 1)[1].split("</script>", 1)[0]
+    program = tmp_path / "page.cjs"
+    program.write_text(
+        f"const Machinery = require({json.dumps(str(_DASHBOARDS / 'machinery.js'))});\n{inline}\n{_PAGES}\n"
+        f"(async () => {{{script}}})().catch(error => {{ console.error(error); process.exit(1); }});\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(["node", str(program)], capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_list_puts_waiting_pages_first_and_names_the_three_kinds_of_gap(tmp_path: Path) -> None:
+    """Defect class: a page that waits sinks below complete ones, or a gap between plan, files and site is not visible."""
+    _run(tmp_path, r"""
+const pages = [
+  page('complete', {steps: [step('write', 'done')], attention_steps: [], next_action: null}),
+  page('no-files', {plan_status: 'planned_without_files', places: site('not_public', false), steps: [step('plan', 'next')],
+    attention_steps: [], next_action: act({step_id: 'plan'})}),
+  page('merged', {places: site('not_public', false, true)}),
+  page('open'),
+  page('unplanned', {plan_status: 'unplanned_public', next_action: act({step_id: null, needs_decision: true, starts_by_itself: false,
+    decision_reason: 'unplanned_public_page'})}),
+];
+const html = renderList({pages}, none);
+const row = slug => visible(html.split(`page:a1/${slug}"`)[1].split('</li>')[0]);
+const order = [...html.matchAll(/page:a1\/([a-z-]+)"/g)].map(match => match[1]);
+assert.deepEqual(order, ['unplanned', 'open', 'merged', 'no-files', 'complete']);
+assert.match(row('unplanned'), /Not in the plan[\s\S]*add the page to the plan, or take it offline/);
+assert.match(row('open'), /Sound\. There is no record that this was done\. It starts by itself/);
+assert.match(row('merged'), /Merged, but not public/);
+assert.match(row('no-files'), /No files yet[\s\S]*First: Plan/);
+for (const [state, slug] of [['unplanned', 'unplanned'], ['hidden', 'merged'], ['planned', 'no-files'], ['decision', 'unplanned']]) {
+  assert.deepEqual(pages.filter(item => matches(item, {...none, state})).map(item => item.slug), [slug], state);
+}
+assert.equal(pages.filter(item => matches(item, {...none, kind: 'bio'})).length, 0);
+""")
+
+
+def test_a_page_counts_as_public_only_after_a_recorded_look_at_the_site(tmp_path: Path) -> None:
+    """Defect class: the "published" mark in our files is shown as a public page, or an unconfirmed page as not public."""
+    _run(tmp_path, r"""
+const marked = page('marked', {plan_status: 'unplanned_public', published: true, places: site('not_confirmed', false, true)});
+const line = visible(renderRow(marked));
+assert.match(line, /nobody has recorded that it is public/);
+assert.match(line, /Our files say that the page is public, but nobody has recorded a look at it/);
+assert.doesNotMatch(line, /The page is public|but not public/);
+assert.equal(matches(marked, {...none, state: 'open'}), false);
+assert.equal(isPublic({...marked, places: undefined}), false);
+// "stale" also means a look at the wrong time, so no newer version may be claimed.
+const stale = {...marked, places: site('stale', true, true)};
+for (const html of [renderRow(stale), renderPage({page: stale})]) {
+  assert.match(visible(html), /not confirmed for the version in our files/);
+  assert.doesNotMatch(visible(html), /newer version/i);
+}
+assert.match(visible(renderRow({...marked, places: site('public', true)})), /The page is public, but the plan does not name it/);
+""")
+
+
+def test_work_in_progress_does_not_hide_the_decision_that_a_page_waits_for(tmp_path: Path) -> None:
+    """Defect class: while an agent works on a page, the decision it waits for and the reason disappear."""
+    _run(tmp_path, r"""
+const both = {needs_decision: true, in_progress: true, starts_by_itself: false};
+const read = page('read', {next_action: act({...both, decision_reason: 'owner_approval'})});
+for (const html of [renderRow(read), renderPage({page: read})]) {
+  assert.match(visible(html), /It needs a decision\. The owner has to read it and say yes\. Somebody is working on this page now/);
+}
+const extra = page('extra', {plan_status: 'unplanned_public', next_action: act({...both, step_id: null, decision_reason: 'unplanned_public_page'})});
+assert.match(visible(renderRow(extra)), /Work is going on now[\s\S]*add the page to the plan, or take it offline/);
+""")
+
+
+def test_a_step_without_its_plan_version_and_an_accepted_step_are_not_plainly_done(tmp_path: Path) -> None:
+    """Defect class: proof without a plan version reads as "no difference", or an accepted exception counts as done."""
+    _run(tmp_path, r"""
+const version = status => visible(differenceText(step('write', 'done', {plan_version: status && {status}})));
+assert.match(version('current'), /^None\./);
+for (const unknown of ['not_recorded', null]) assert.match(version(unknown), /not known whether the plan has changed/);
+const steps = [step('write', 'done'), step('sound', 'accepted_without_step')];
+const waits = {steps: [...steps, step('publish', 'next')], next_action: act({step_id: 'publish'})};
+assert.doesNotMatch(visible(renderRow(page('lesson-01', waits))), /every step/i);
+const row = renderRow(page('lesson-01', {steps, next_action: null}));
+assert.match(row, /aria-label="1 of 2 steps are done, 1 accepted without being done"/);
+assert.match(visible(row), /Every step is done or was accepted without being done\./);
+""")
+
+
+def test_a_reason_with_several_causes_does_not_name_one_of_them(tmp_path: Path) -> None:
+    """Defect class: a reason code that the collector uses for several causes is told as one certain cause."""
+    _run(tmp_path, r"""
+const says = reason => differenceText(step('live_check', 'outdated', {reason}));
+assert.doesNotMatch(says('outdated'), /changed after/);
+assert.match(says('outdated'), /does not fit today's page or the order of the steps/);
+assert.doesNotMatch(says('invalid_proof_path'), /record/);
+assert.match(says('invalid_time'), /There is a record, but it has a mistake/);
+""")
+
+
+def test_focus_goes_to_the_heading_when_a_refresh_takes_the_focused_button_away(tmp_path: Path) -> None:
+    """Defect class: a group shrinks, its "Show all" button goes, and the keyboard place falls back to the document."""
+    _run(tmp_path, _MONITOR_DOM + r"""
+const doc = globalThis.document = makeDom(), box = doc.getElementById('projects-live');
+box.parentElement.innerHTML = '<h2 id="top">All pages</h2><div id="rows"></div>';
+const rows = doc.getElementById('rows');
+const paint = n => replaceHtmlPreservingFocus(rows, renderList({pages: Array.from({length: n}, (_, i) => page(`p${i}`))}, none));
+paint(9);
+doc.getElementById('group-public').focus();
+paint(8);
+assert.equal(doc.activeElement.tagName.toLowerCase(), 'h3');
+paint(9);
+assert.equal(doc.activeElement.tagName.toLowerCase(), 'button');
+paint(0);
+assert.equal(doc.activeElement.id, 'top');
+""")
+
+
+def test_a_step_shows_exceptions_older_plans_and_the_reason_of_an_unknown_value(tmp_path: Path) -> None:
+    """Defect class: an exception, an outdated plan or an unknown value reads like a normal finished step."""
+    _run(tmp_path, r"""
+useRepository('org/org.github.io');
+const commit = 'a'.repeat(40);
+const steps = [
+  step('write', 'done', {when: '2026-12-25T02:15:51Z', who: ['claude-opus-5-6'], plan_version: {status: 'older_plan_valid'},
+    proof: {path: 'site/a b.ts', commit, pr_number: 14527}}),
+  step('edit', 'done under an older plan', {reason: 'older_plan', when: '2026-12-24', proof: {url: 'javascript:alert(1)'}}),
+  step('sound', 'accepted_without_step', {planned: {exception: {name: 'Olha', reason: 'No <b>recording</b> exists', date: '2026-12-20'}}}),
+  step('sources', 'unknown', {reason: 'a1_unit_unknown',
+    next_action: act({step_id: 'sources', needs_decision: true, starts_by_itself: false, decision_reason: 'unknown_step'})}),
+  step('brand_new', 'unknown', {reason: 'never_seen', explanation: 'A new kind of reason.'}),
+  step('publish', 'not yet', {needs: ['write', 'sound', 'sources']}),
+];
+const html = renderPage({page: page('lesson-01', {steps, next_action: null})});
+const part = id => html.split(`step:${id}"`)[1].split('data-detail-key="step:')[0];
+const says = id => visible(part(id));
+assert.match(says('write'), /25 Dec 2026, 02:15 UTC\. By Claude Opus 5\.6/);
+assert.match(says('write'), /Done under an older plan[\s\S]*still counts/);
+assert.ok(part('write').includes(`"https://github.com/org/org.github.io/blob/${commit}/site/a%20b.ts"`));
+assert.ok(part('write').includes('"https://github.com/org/org.github.io/pull/14527"'));
+assert.match(html, /href="https:\/\/org\.github\.io\/a1\/lesson-01\/"/);
+assert.match(says('edit'), /has to be done again/);
+assert.doesNotMatch(html, /javascript:/);
+assert.match(says('sound'), /by Olha on 20 Dec 2026\. Reason: No &lt;b&gt;recording/);
+assert.match(says('sources'), /not known[\s\S]*does not say which unit/);
+assert.match(says('sources'), /Next\s+It needs a decision\. This step cannot be checked/);
+assert.match(says('brand_new'), /A new kind of reason/);
+assert.match(says('publish'), /It waits for: sources\./);
+assert.match(visible(html), /What happens next\s+Not known/);
+assert.doesNotMatch(visible(html), /a1_unit_unknown|never_seen|claude-opus/);
+""")
+
+
+def test_a_failed_refresh_keeps_the_last_answer_and_a_first_failure_says_why(tmp_path: Path) -> None:
+    """Defect class: a failed, collecting or missing answer empties the page, or shows an old answer as a new one."""
+    _run(tmp_path, r"""
+const elements = new Map(), timers = [];
+const element = id => {
+  if (!elements.has(id)) elements.set(id, {id, innerHTML: '', textContent: '', className: '', value: '', dataset: {}, on: {},
+    addEventListener(kind, run) { this.on[kind] = run; }});
+  return elements.get(id);
+};
+globalThis.document = {getElementById: element, addEventListener() {}, activeElement: null, title: ''};
+globalThis.setInterval = (run, every) => { timers.push([run, every]); };
+globalThis.setTimeout = () => {};
+const good = {availability: 'ok', stale: false, git_available: true, page: page('lesson-01', {title: 'Hello!'})};
+let answer;
+Machinery.fetchJson = async url => {
+  assert.equal(url, '/api/state/page/v1/a1/lesson-01');
+  if (answer instanceof Error) throw answer;
+  return {data: answer, ageHeader: '300', boundHeader: '420', state: 'fresh', receivedAt: Date.now(), url};
+};
+const show = async next => {
+  answer = next;
+  timers.length ? timers.find(([, every]) => every === Machinery.REFRESH_MS)[0]() : boot();
+  await new Promise(resolve => setImmediate(resolve));
+  return element('pages-content').innerHTML;
+};
+globalThis.location = {search: '?page=a1/lesson-01', pathname: '/pages'};
+assert.match(await show(new Error('x: HTTP 404')), /no record of this page[\s\S]*href="\/pages"/);
+assert.match(await show(new Error('x: HTTP 503')), /being collected/);
+assert.match(await show(good), /Hello!/);
+assert.match(document.title, /^Hello!/);
+for (const failure of [new Error('x: HTTP 500'), new Error('x: HTTP 404'), {availability: 'warming', reason: 'snapshot_not_ready', stale: true}]) {
+  const html = await show(failure);
+  assert.match(html, /class="warn"[\s\S]*You see the last answer/);
+  assert.match(html, /Hello!/);
+}
+// A filter or a group button paints the kept answer again: the reason why it is old must stay.
+assert.match(await show(new Error('x: HTTP 500')), /error 500/);
+element('pages-content').on.click({target: {closest: () => ({dataset: {group: 'public'}})}});
+assert.match(element('pages-content').innerHTML, /error 500[\s\S]*You see the last answer/);
+assert.match(await show({...good, stale: true}), /These records are old/);
+assert.doesNotMatch(await show(good), /class="warn"/);
+""")
+
+
+def test_an_address_opens_the_same_view_again(tmp_path: Path) -> None:
+    """Defect class: an address sent to somebody opens another page or loses the chosen filters."""
+    _run(tmp_path, r"""
+const filter = {kind: 'bio', state: 'hidden', text: 'Довбуш & син'};
+const again = parseAddress(new URL(filterAddress(filter), 'http://monitor').search);
+assert.deepEqual([again.view, again.filter], ['all', filter]);
+const link = pageAddress({kind: 'bio', slug: 'oleksa-dovbush'});
+assert.equal(sourceUrl(parseAddress(new URL(link, 'http://monitor').search)), '/api/state/page/v1/bio/oleksa-dovbush');
+""")
+
+
+def test_the_served_page_names_the_content_repository_of_the_registry() -> None:
+    """Defect class: the placeholder reaches the reader, so every proof loses its link."""
+    served = TestClient(app).get("/pages").text
+    assert f'data-repository="{resolve_active_fleet_repo("public").active_github}"' in served

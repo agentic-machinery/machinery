@@ -8,7 +8,9 @@ stale `batch_state/` directories. The report never deletes anything.
 
 Removal of system-temp scratch is recoverable (#9887): the sweep moves an
 entry into a quarantine, records it in an append-only ledger first, and
-deletes it only after 7 days, when the same checks still pass. Until then
+deletes it only after 7 days, when the same checks still pass. The recorded
+scratch of a settled task does not wait: the next hourly run deletes it (see
+[Dispatched task scratch](#dispatched-task-scratch)). Until then
 `tmp_sweep restore <ledger-id>` puts it back. See
 [Deletion ledger and quarantine](#deletion-ledger-and-quarantine). Inactive
 pytest scratch is deleted directly, without quarantine.
@@ -27,7 +29,8 @@ with up to 10 minutes of random delay. Missed runs catch up. It starts
    names.
 3. `lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --apply --summary`:
    quarantines and purges only settled-task scratch in `/var/tmp` and skips
-   the pytest pass (see Dispatched task scratch below). A second run with
+   the pytest pass (see Dispatched task scratch below). `collected_files` in
+   its summary names each task whose folder waits for a decision. A second run with
    `--unattributed-scratch --scratch-age-hours 168 --scratch-quiet-hours 168`
    and no `--apply` only counts what no task owns and was quiet for seven days.
    Nothing proves that such output was published, so a person removes it.
@@ -81,7 +84,7 @@ rules use filesystem ages and their own exclusions.
 
 | Entry class | Cleanup owner |
 | --- | --- |
-| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge; a FIFO or a socket no process has bound does not either. Registered worktrees, mounts, foreign owners, live processes, task references and bound sockets still preserve it. |
+| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window; a recorded `task_scratch` is purged by the next run instead. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge; a FIFO or a socket no process has bound does not either. Registered worktrees, mounts, foreign owners, live processes, task references and bound sockets still preserve it. |
 | Registered Git worktree | Worktree closeout and scheduled worktree cleanup. |
 | Unregistered Git tree or tree with hard-linked content (outside a recorded `task_scratch`) | The producer owns cleanup. Check Git registrations before assigning a `git_metadata` entry. If the producer is unknown, the entry has no task-aware cleanup job. |
 | Tree containing sockets or FIFOs (outside a recorded `task_scratch`) | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
@@ -276,7 +279,31 @@ and task references still keep it. A socket is dead when the kernel refuses a
 datagram `connect` to it, which it does only when no process in any network
 namespace has it bound; every other answer keeps the tree. Unrecorded or
 inode-mismatched directories keep the full `.git`, hard-link and special-file
-guards. The pass leaves existing unattributed quarantine in place and skips
+guards.
+
+Rule of 2026-12-25 (operator decision, #3169): scratch, sockets, unpacked copies
+and worktrees of a settled task go at its end, in the same step. What cannot go
+then is named with its reason and tried again every hour. For the recorded
+scratch this means:
+
+- Settlement deletes it. A reason that can end (`retained`, `in_use`, `failed`)
+  is recorded and asked again every hour.
+- The sweep takes what settlement left once nothing in it changed for 12 hours:
+  settlement may still be at work, or could not prove the provider or one of its
+  services gone. The 7-day window does not apply. One run moves the folder into
+  quarantine, the next run repeats every check and deletes it. An entry that an
+  older sweep, or a manual run with a shorter `--min-age-hours`, put into
+  quarantine keeps its 7 days.
+- Audio, PDFs and e-books of 1 KiB or more, outside `site-packages` and
+  `node_modules`, keep the whole folder in both steps. Somebody collected them,
+  and nothing proves a second copy. Settlement records how many there are; the
+  sweep keeps the folder as `collected_files` (`purge_collected_files` in
+  quarantine) and names the task in its summary. Move the files to their store.
+  Settlement then deletes the rest in its next hourly run. Where settlement does
+  not ask again (`kept`, `refused`), the sweep does: 12 quiet hours after the
+  move, then the two runs above.
+
+The pass leaves existing unattributed quarantine in place and skips
 pytest retention. The common sweep protects the managed `lu` scratch
 directory. Pytest retention checks Git worktree registrations against the
 configured Git checkout root rather than a non-Git state root.
@@ -306,7 +333,7 @@ The task record shows the result next to the worktree disposition:
 before removal, in allocated bytes of the directories and of the files whose
 every name lies in the scratch (none when that pass did not measure). The
 dispositions are `removed`, `absent`, `retained` (the provider is not proven
-gone, or a service is not proven stopped), `in_use`, `failed`, `kept` and
+gone, a service is not proven stopped, or collected files stay), `in_use`, `failed`, `kept` and
 `refused`. The hourly settlement sweep retries `retained`, `in_use` and
 `failed`, and a scratch a dead supervisor never settled; only the walk before
 removal can refuse for good. Only the seven terminal statuses read as
@@ -523,6 +550,7 @@ before the rename. It holds:
 | `original_path`, `quarantine_path` | Where it was and where it now is |
 | `owner_uid`, `identity` | Owner, and device and inode (a rename keeps them) |
 | `kind`, `reason`, `task` | File or directory, why it was proven removable, owning task if any |
+| `recorded_task_scratch`, `purge_next_run` | Present for a settled task's recorded scratch; the second one, that the next run deletes it |
 | `allocated_bytes`, `total_bytes`, `file_count` | Disk use, sum of file sizes, number of regular files |
 | `newest_mtime`, `newest_ctime` | Latest write and change anywhere inside (UTC) |
 | `digest_limit_bytes`, `digest_skipped_files`, `manifest` | Per node: relative path (`.` is the entry), type, mode, mtime (ns); files add size and SHA-256, `digest_skipped_size` above the limit (default 64 MiB, `--digest-limit-mib`), or `digest_skipped_unreadable` for owner-owned regular files without read permission inside recorded task scratch (both counted in `digest_skipped_files` and reported as `unverified_digest_skipped` on restore); symlinks add their target |
@@ -561,7 +589,9 @@ before anything is written into it.
 A dry run changes nothing and lists such entries as `ledger_unreconciled`.
 
 **Purge.** Before scanning for new candidates, each apply run looks at
-retained entries older than `--quarantine-days` (default 7). Each one is
+retained entries older than `--quarantine-days` (default 7), and at every entry
+whose ledger record says `purge_next_run` (a settled task's recorded scratch).
+Each one is
 re-checked under the same predicates as the boundary, against its quarantine
 location: a complete task inventory naming neither path, a complete process
 scan with no holder, the tree safety facts, and every node still there
@@ -578,7 +608,8 @@ a `purge` record written, the common reaper deletes it, and a `purged`
 record follows. Anything else keeps it with a typed reason
 (`purge_live_process`, `purge_liveness_unknown`, `purge_task_reference`,
 `purge_task_inventory_unknown`, `purge_recent_write`,
-`purge_manifest_changed`, `purge_<tree reason>`, `purge_refused`). A dry
+`purge_manifest_changed`, `purge_collected_files`, `purge_<tree reason>`,
+`purge_refused`). A dry
 run reports what would go as `would_purge`. Files above the digest limit
 pass the manifest check on size and mtime; together with the change-time
 check that is the purge's evidence for them.

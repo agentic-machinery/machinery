@@ -30,7 +30,7 @@
     if (typeof label !== "string" || !label) return label ?? null;
     return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
   }
-  // Shared top navigation bar definition: rendered identically across all 14 Monitor pages.
+  // Shared top navigation bar definition: rendered identically across all Monitor pages.
   // Server-rendered __MACHINERY_NAV__ remains as no-JS fallback inside #machinery-nav.
   const TOPBAR_GROUPS = Object.freeze([
     Object.freeze({
@@ -49,6 +49,7 @@
       pages: Object.freeze([
         Object.freeze({url: "/projects", label: "Projects", file: "projects.html"}),
         Object.freeze({url: "/pull-requests", label: "Pull requests", file: "pull-requests.html"}),
+        Object.freeze({url: "/pages", label: "Page history", file: "pages.html"}),
       ]),
     }),
     Object.freeze({
@@ -1490,8 +1491,8 @@
       }
     }
     if (key) restoreFocus(container, key);
-    // A removed link (or one now hidden in a closed disclosure) needs a local Tab restart.
-    if (hasFocus && active.tagName?.toLowerCase() === "a" && document.activeElement === document.body) {
+    // A removed control (or one now hidden in a closed disclosure) needs a local Tab restart.
+    if (hasFocus && document.activeElement === document.body) {
       const heading = container.closest?.("section, header")?.querySelector("h1, h2");
       if (heading) {
         heading.setAttribute("tabindex", "-1");
