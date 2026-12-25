@@ -7681,7 +7681,13 @@ def test_scratch_env_strips_agent_shims_so_product_git_push_succeeds_from_agent_
     bare = tmp_path / "throwaway.git"
     clone = tmp_path / "throwaway-clone"
     _bare_checkout(seed, bare, clone)
-    _git(clone, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "--allow-empty", "-m", "probe")
+    _git(
+        clone,
+        "-c", "user.name=Release Cut",
+        "-c", "user.email=release-cut@example.invalid",
+        "-c", "core.hooksPath=/dev/null",
+        "commit", "--quiet", "--allow-empty", "-m", "probe",
+    )
     expected_head = _git(clone, "rev-parse", "HEAD")
 
     real_git_dir = str(Path(git_module.GIT_BINARY).resolve().parent)
