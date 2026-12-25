@@ -4356,7 +4356,10 @@ def compute_account_pace(
                 reset_dt is not None and not reset_passed and target_dt is not None and target_dt < reset_dt
             )
             target_at = subscriptions._iso(target_dt) if target_earlier and target_dt is not None else None
-            plan_deadline = target_earlier and verdict.get("target_source") == "plan"
+            # A bound deadline can coincide with the model target and still end the forecast.
+            plan_deadline = target_earlier and (
+                verdict.get("target_source") == "plan" or target_dt == subscriptions._moment(verdict.get("drain_deadline_at"))
+            )
             deadline_dt = target_dt if plan_deadline else reset_dt
             deadline_at = subscriptions._iso(deadline_dt) if deadline_dt is not None else None
             deadline_in_s = int((deadline_dt - now).total_seconds()) if deadline_dt is not None else None
@@ -4366,13 +4369,12 @@ def compute_account_pace(
                 affordable_pp_per_h = max(0.0, 100.0 - used_exact) * 3600.0 / (deadline_dt - now).total_seconds()
             else:
                 affordable_pp_per_h = verdict_required
-            if target_earlier and not plan_deadline and verdict.get("window_start_source") != "early_reset":
-                weekly_expected = panel_values.number(pace.get("expected_used_pct"))
-                target_used_pct = (
-                    weekly_expected
-                    if weekly_expected is not None
-                    else panel_values.number(verdict.get("target_used_pct"))
-                )
+            if target_earlier and not plan_deadline:
+                # A model target is for routing only. The meter misses an early reset under a fixed anchor.
+                if verdict.get("window_start_source") == "early_reset":
+                    target_used_pct = panel_values.number(verdict.get("weekly_expected_used_pct"))
+                else:
+                    target_used_pct = panel_values.number(pace.get("expected_used_pct"))
             else:
                 target_used_pct = panel_values.number(verdict.get("target_used_pct"))
 

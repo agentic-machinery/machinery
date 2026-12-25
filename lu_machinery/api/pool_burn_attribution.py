@@ -47,11 +47,7 @@ from lu_machinery.telemetry.coordinator_shift_report import normalize_usage
 WINDOWS = {"15m": 900.0, "1h": 3600.0}
 ROLES = ("coordinator", "worker", "reviewer", "reader")
 READING_STATES = quota_history.STATUSES
-USAGE_STATES = ("final", "incremental", "unavailable")
 BURN_REASONS = frozenset({"reading_stale", "reading_unknown", "no_baseline", "reset_in_window"})
-USAGE_REASONS = frozenset({
-    "reported_only_at_settlement", "session_log_unavailable", "session_log_backlog", "no_usage_yet", "usage_missing",
-})
 TOKEN_FIELDS = ("input_tokens", "uncached_input_tokens", "output_tokens", "reasoning_tokens")
 TOP_CONSUMERS = 5
 PRIVATE_TASK = "private task"

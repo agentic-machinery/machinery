@@ -2,18 +2,21 @@
 
 Workflow definitions live in the content repository under ``plans/workflow/*.json``
 (schema ``page-workflow.v1``). This module hardcodes no page kinds and no workflow
-steps: any curriculum that drops a workflow file in ``plans/workflow/`` appears
+steps. Each workflow appears
 automatically once the collector refreshes the stored snapshot.
 
 Every ``done`` step names explicit proof (file + git commit, structured check
-record, task, or recorded review verdict). Each step resolves to one of five
+record, task, or recorded review verdict). Each step resolves to one of these
 states: ``done``, ``missing``, ``does not count`` (with a plain-English
-explanation), ``next``, or ``not yet`` — never guessed from a task name.
+explanation), ``outdated``, ``unknown``, ``next``, or ``not yet`` — never guessed from a task name.
 """
 
 from __future__ import annotations
 
+import base64
+import csv
 import hashlib
+import io
 import os
 import re
 import stat
@@ -72,17 +75,18 @@ _DEFAULT_MIN_CHECKERS = 2  # not-a-parameter: workflow schema default when min_c
 _MAX_TITLE_REGEX_LEN = 256  # not-a-parameter: structural safety cap on workflow title_regex length
 _MAX_TITLE_SCAN_BYTES = 16 * 1024  # not-a-parameter: structural prefix cap for title_regex scan
 
-_PROOF_KINDS = frozenset({
-    "file",
-    "json_field",
-    "source_check",
-    "language_check",
-    "teacher_read",
-    "a1_receipt",
-    "github_verdict",
-})
+_RECEIPT_KINDS = {"owner_read", "live_check", "a1_sound"}
+_OWNER_IDENTITIES = {"owner", "site-owner", "operator"}
+_AGENT_LISTENER = re.compile(
+    r"(?:^|[^a-z0-9])(?:claude|codex|gemini|agy|cursor|opencode|deepseek|grok|opus|sonnet|haiku|"
+    r"sol|astra|luna|neon|hydrogen|gpt|openai|kimi|fable|cto|council|eggbot|bot|github-actions|"
+    r"dependabot|reviewer|worker|agent|llm|model|ai)(?:[^a-z0-9]|$)", re.IGNORECASE,
+)
 
 _ALLOWED_PROOF_KEYS: dict[str, frozenset[str]] = {
+    "owner_read": frozenset({"kind", "path", "reject_agents", "allowed_identities"}),
+    "live_check": frozenset({"kind", "path", "required_fields"}),
+    "a1_sound": frozenset({"kind", "path", "section", "required_fields"}),
     "file": frozenset({"kind", "path", "paths", "extract_points"}),
     "json_field": frozenset({"kind", "path", "field", "equals"}),
     "source_check": frozenset({
@@ -214,6 +218,10 @@ def _read_json_file(path: Path, *, max_bytes: int = _MAX_JSON_BYTES) -> Any | No
     raw = _read_regular_bytes(path, max_bytes=max_bytes)
     if raw is None or len(raw) > max_bytes:
         return None
+    return _decode_json(raw)
+
+
+def _decode_json(raw: bytes) -> Any | None:
     try:
         return json_depth.loads(raw.decode("utf-8"), max_depth=_MAX_JSON_DEPTH)
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -257,10 +265,54 @@ def _expand_input_template(template: str, *, kind: str, slug: str) -> tuple[str,
     return (rel + "/" if is_dir else rel, is_dir, False)
 
 
+def _a1_units(root: Path) -> dict[str, str | None]:
+    """Map canonical lesson slugs to two-digit units. Ambiguous rows prove nothing."""
+    path = _resolve_under(root, "plans/a1-course/lessons.tsv")
+    raw = _read_regular_bytes(path, max_bytes=_MAX_WORKFLOW_BYTES) if path else None
+    if not raw:
+        return {}
+    units: dict[str, str | None] = {}
+    try:
+        rows = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t", strict=True)
+        if not rows.fieldnames or any(rows.fieldnames.count(key) != 1 for key in ("lesson", "unit")):
+            return {}
+        for row in rows:
+            lesson, unit = row["lesson"] or "", row["unit"] or ""
+            if not re.fullmatch(r"[0-9]{1,4}", lesson) or not int(lesson):
+                continue
+            slug = f"lesson-{int(lesson):02d}"
+            valid = slug not in units and re.fullmatch(r"[0-9]{1,2}", unit) and int(unit)
+            units[slug] = f"{int(unit):02d}" if valid else None
+    except (UnicodeDecodeError, csv.Error):
+        return {}
+    return units
+
+
+def _unit_paths(proof: dict[str, Any], inputs: list[Any], unit: str) -> tuple[dict[str, Any], list[Any]]:
+    """Bind only path slots, leaving the shared workflow and other proof fields untouched."""
+    def bind(value: Any) -> Any:
+        return value.replace("{unit}", unit) if isinstance(value, str) else value
+
+    result = dict(proof)
+    for key in ("path", "waiting_list"):
+        if key in proof:
+            result[key] = bind(proof[key])
+    if isinstance(proof.get("paths"), list):
+        result["paths"] = [bind(value) for value in proof["paths"]]
+    return result, [bind(value) for value in inputs]
+
+
 def _validate_proof_spec(sid: str, proof: Mapping[str, Any], *, kind: str) -> str | None:
     pkind = proof.get("kind")
-    if not isinstance(pkind, str) or pkind not in _PROOF_KINDS:
+    if not isinstance(pkind, str) or not pkind.strip():
         return f"step_{sid}_invalid_proof"
+    if pkind not in _ALLOWED_PROOF_KEYS:
+        return None  # The loader discards opaque options before path discovery.
+    for key in ("allowed_identities", "required_fields"):
+        if key in proof:
+            items = proof[key]
+            if not isinstance(items, list) or not items or not all(isinstance(s, str) and s.strip() for s in items):
+                return f"step_{sid}_invalid_{key}"
     unknown_keys = set(proof) - _ALLOWED_PROOF_KEYS[pkind]
     if unknown_keys:
         return f"step_{sid}_unknown_proof_keys:{','.join(sorted(str(k) for k in unknown_keys))}"
@@ -288,7 +340,7 @@ def _validate_proof_spec(sid: str, proof: Mapping[str, Any], *, kind: str) -> st
     for str_key in ("field", "one_checker_until", "section", "required_section", "profile", "actor"):
         if str_key in proof and (not isinstance(proof[str_key], str) or not proof[str_key].strip()):
             return f"step_{sid}_invalid_{str_key}"
-    for bool_key in ("extract_points", "require_settled", "require_exact_fingerprint"):
+    for bool_key in ("extract_points", "require_settled", "require_exact_fingerprint", "reject_agents"):
         if bool_key in proof and not isinstance(proof[bool_key], bool):
             return f"step_{sid}_invalid_{bool_key}"
     for ver_key in ("check_version", "min_version"):
@@ -339,7 +391,10 @@ def _parse_utc_ts(value: object) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:
+        return None
 
 
 def _page_changed_after_proof(
@@ -499,20 +554,26 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
         if not stitle:
             return None, f"step_{sid}_missing_title"
         proof = raw_step.get("proof")
-        if not isinstance(proof, dict):
-            return None, f"step_{sid}_invalid_proof"
-        proof_err = _validate_proof_spec(sid, proof, kind=kind)
-        if proof_err is not None:
-            return None, proof_err
+        inputs_raw = raw_step.get("inputs", [])
         needs_raw = raw_step.get("needs", [])
         if not isinstance(needs_raw, list) or not all(isinstance(n, str) for n in needs_raw):
             return None, f"step_{sid}_invalid_needs"
-        inputs_raw = raw_step.get("inputs", [])
+        if not isinstance(proof, dict):
+            proof = {}
+        # Validate a sample expansion before allowing paths into git or task discovery.
+        inputs = inputs_raw if isinstance(inputs_raw, list) else []
+        sample = _unit_paths(proof, inputs, "01") if kind == "a1" else (proof, inputs)
+        uses_unit = sample != (proof, inputs)
+        step_error = _validate_proof_spec(sid, sample[0], kind=kind)
         if not isinstance(inputs_raw, list) or not all(
             isinstance(i, str) and _expand_input_template(i, kind=kind, slug="sample-slug") is not None
-            for i in inputs_raw
+            for i in sample[1]
         ):
-            return None, f"step_{sid}_invalid_inputs"
+            step_error = step_error or f"step_{sid}_invalid_inputs"
+        if step_error or proof["kind"] not in _ALLOWED_PROOF_KEYS:
+            proof = {"kind": proof.get("kind") if isinstance(proof.get("kind"), str) else ""}
+            inputs = []
+            uses_unit = False
         prompt_raw = raw_step.get("prompt")
         if prompt_raw is not None and not isinstance(prompt_raw, dict):
             return None, f"step_{sid}_invalid_prompt"
@@ -530,7 +591,10 @@ def _load_workflow_file(path: Path, repo_root: Path, *, rel_override: str | None
             "required_for_publish": bool(raw_step.get("required_for_publish", True)),
             "required_since": _parse_iso_day(raw_step.get("required_since")),
             "needs": list(needs_raw),
-            "inputs": list(inputs_raw),
+            "applies_to": raw_step.get("applies_to"),
+            "inputs": inputs,
+            "uses_unit": uses_unit,
+            "step_error": step_error,
             "prompt": dict(prompt_raw) if isinstance(prompt_raw, dict) else None,
             "redo": dict(redo_raw) if isinstance(redo_raw, dict) else None,
             "proof": dict(proof),
@@ -602,6 +666,9 @@ def load_workflows(
             errors.append({"file": candidate.name, "error": f"duplicate_kind:{wf['kind']}"})
             continue
         seen_kinds.add(wf["kind"])
+        for step in wf["steps"]:
+            if step["step_error"]:
+                errors.append({"file": candidate.name, "error": step["step_error"]})
         workflows.append(wf)
     if not workflows:
         return [], errors, "no_valid_workflows"
@@ -689,7 +756,7 @@ def _workflow_git_prefixes(workflows: Sequence[Mapping[str, Any]]) -> list[str]:
     def _add_template(tmpl: object, kind: str) -> None:
         if not isinstance(tmpl, str) or not tmpl.strip():
             return
-        resolved = tmpl.replace("{kind}", kind)
+        resolved = tmpl.replace("{kind}", kind).replace("{unit}", "{slug}")
         before_slug = resolved.split("{slug}", 1)[0].rstrip("/")
         if not before_slug:
             return
@@ -1383,6 +1450,22 @@ def _evaluate_language_check(
     }
 
 
+def _fingerprint(value: object) -> str | None:
+    """Compare teacher_read.py's learner-text digest, including its legacy hex representation."""
+    if isinstance(value, str):
+        if _SHA256_HEX_RE.fullmatch(value):
+            return "sha256-b64:" + base64.urlsafe_b64encode(bytes.fromhex(value)).decode().rstrip("=")
+        if re.fullmatch(r"sha256-b64:[A-Za-z0-9_-]{43}", value):
+            return value
+    return None
+
+
+def _receipt_time(value: object) -> datetime | None:
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|\+00:00)", value):
+        return _parse_utc_ts(value)
+    return None
+
+
 def _evaluate_teacher_read(
     repo_root: Path,
     proof_cfg: Mapping[str, Any],
@@ -1409,7 +1492,7 @@ def _evaluate_teacher_read(
     raw_bytes = _read_regular_bytes(path)
     if raw_bytes is None:
         return {"proved": False, "reason": "proof_file_unreadable", "expected_path": rel}
-    data = _read_json_file(path)
+    data = _decode_json(raw_bytes)
     if not isinstance(data, dict):
         return {"proved": False, "reason": "invalid_teacher_read_json", "expected_path": rel}
 
@@ -1460,10 +1543,10 @@ def _evaluate_teacher_read(
         # (never the raw page source file bytes). Validate digest shape and page binding here, then rely
         # on git commit ordering (failing closed as `fingerprint_unverifiable` when git history is absent).
         recorded_page = data.get("page")
-        if not _SHA256_HEX_RE.fullmatch(fp.strip().lower()):
+        if _fingerprint(fp) is None:
             fp_err = "Teacher-read record has a malformed page fingerprint."
-        elif isinstance(recorded_page, str) and recorded_page.strip() and recorded_page.strip() != page_key:
-            fp_err = f"Teacher-read record is for {recorded_page.strip()!r}, not {page_key!r}."
+        elif recorded_page != page_key:
+            fp_err = f"Teacher-read record is for {recorded_page!r}, not {page_key!r}."
 
     if older_err is not None:
         proved = False
@@ -1489,6 +1572,12 @@ def _evaluate_teacher_read(
         "explanation": explanation,
         "who": [model],
         "when": date_val,
+        "recorded_at": data.get("recorded_at"),
+        "step_timestamps": data.get("step_timestamps", {}),
+        "page_fingerprint": _fingerprint(fp) if data.get("page") == page_key else None,
+        "owner_question": data.get("owner_question") is True or (
+            isinstance(data.get("about_plan"), list) and any(isinstance(v, str) and v.strip() for v in data["about_plan"])
+        ),
         "tutor_sha256": tutor_sha,
         "proof": {
             "kind": "teacher_read",
@@ -1512,6 +1601,19 @@ def _evaluate_teacher_read(
     }
 
 
+def _valid_sound(fact: object, required: Sequence[str]) -> bool:
+    if not isinstance(fact, dict) or not all(k in fact for k in required):
+        return False
+    listener = " ".join(str(fact.get(k) or "") for k in ("listened_by", "listener", "listener_mode"))
+    return (
+        all(isinstance(fact.get(k), str) and fact[k].strip() for k in ("word", "said"))
+        and isinstance(fact.get("instead"), str)
+        and all(type(fact.get(k)) in (int, float) for k in ("by", "away"))
+        and all(isinstance(fact.get(k), list) for k in ("vowels", "stress"))
+        and "transcript" not in listener.lower() and not _AGENT_LISTENER.search(listener)
+    )
+
+
 def _evaluate_a1_receipt(
     repo_root: Path,
     proof_cfg: Mapping[str, Any],
@@ -1529,7 +1631,7 @@ def _evaluate_a1_receipt(
     raw_bytes = _read_regular_bytes(path)
     if raw_bytes is None:
         return {"proved": False, "reason": "proof_file_unreadable", "expected_path": rel}
-    data = _read_json_file(path)
+    data = _decode_json(raw_bytes)
     if not isinstance(data, dict):
         return {"proved": False, "reason": "invalid_a1_receipt_json", "expected_path": rel}
 
@@ -1561,15 +1663,23 @@ def _evaluate_a1_receipt(
     ]
     commit = file_commits.get(rel)
     older_err = _check_required_section(data, proof_cfg) or _check_version_too_old(data, proof_cfg)
+    is_sound = proof_cfg["kind"] == "a1_sound" or proof_cfg.get("section") == "sound"
+    when = data.get("recorded_at")
+    if is_sound:
+        when = data.get("sound_recorded_at", when)
+        if older_err is None and (not isinstance(sound, dict) or not sound or not all(
+            _valid_sound(fact, proof_cfg.get("required_fields", ())) for fact in sound.values()
+        )):
+            older_err = "Every recording needs a complete sound check, including vowels and stress."
     if older_err is not None:
         proved = False
         reason = "checked_with_older_check"
         explanation: str | None = older_err
-    elif russianisms:
+    elif not is_sound and russianisms:
         proved = False
         reason = f"russianisms:{len(russianisms)}"
         explanation = f"Dictionary receipt reports {len(russianisms)} unresolved Russianism(s)."
-    elif not uk_sha and proof_cfg.get("section") != "sound":
+    elif not is_sound and not uk_sha:
         proved = False
         reason = "missing_ukrainian_sha256"
         explanation = "Receipt is missing the Ukrainian text digest."
@@ -1584,8 +1694,9 @@ def _evaluate_a1_receipt(
         "explanation": explanation,
         "who": [],
         "when": commit["date"] if commit else None,
+        "recorded_at": when,
         "proof": {
-            "kind": "a1_receipt",
+            "kind": proof_cfg["kind"],
             "path": rel,
             "sha256": _sha256_bytes(raw_bytes),
             "ukrainian_sha256": uk_sha,
@@ -1602,6 +1713,55 @@ def _evaluate_a1_receipt(
             "open": len(points),
         },
         "recordings": recordings,
+    }
+
+
+def _evaluate_page_receipt(
+    root: Path, cfg: Mapping[str, Any], *, kind: str, slug: str, file_commits: Mapping[str, dict[str, Any]],
+) -> dict[str, Any]:
+    rel = _expand_template(cfg.get("path", ""), kind=kind, slug=slug)
+    path = _resolve_under(root, rel) if rel else None
+    if path is None or not path.is_file():
+        return {"proved": False, "expected_path": rel, "reason": "proof_file_missing"}
+    raw = _read_regular_bytes(path)
+    data = _decode_json(raw) if raw is not None else None
+    invalid = {"proved": False, "has_record": True, "expected_path": rel, "reason": "invalid_receipt"}
+    if raw is None or not isinstance(data, dict) or data.get("page") != f"{kind}/{slug}":
+        return invalid
+    owner = cfg["kind"] == "owner_read"
+    actor = data.get("approved_by" if owner else "checked_by")
+    when = data.get("recorded_at" if owner else "checked_at")
+    fingerprint = _fingerprint(data.get("fingerprint"))
+    if fingerprint is None or _receipt_time(when) is None or not isinstance(data.get("note", ""), str):
+        return invalid
+    common = {"page", "fingerprint", "note"}
+    if owner:
+        source = data.get("source")
+        allowed = {s.strip().lower() for s in cfg.get("allowed_identities", _OWNER_IDENTITIES)}
+        if (
+            data.keys() - common - {"approved_by", "recorded_at", "source"}
+            or not isinstance(actor, str) or actor.strip().lower() not in allowed & _OWNER_IDENTITIES
+            or not isinstance(source, str) or not re.search(r"https://\S+|#\d+", source)
+        ):
+            return invalid
+    else:
+        url = data.get("url")
+        if (
+            data.keys() - common - {"checked_by", "checked_at", "url"}
+            or not all(k in data for k in cfg.get("required_fields", ()))
+            or not isinstance(url, str) or not re.fullmatch(r"https://[^/\s]+(?:/\S*)?", url)
+            or ("checked_by" in data and (not isinstance(actor, str) or not actor.strip()))
+        ):
+            return invalid
+    commit = file_commits.get(rel) if rel else None
+    return {
+        "proved": True, "has_record": True, "require_exact_fingerprint": True,
+        "when": when, "who": [_safe_text(actor)] if actor else [], "page_fingerprint": fingerprint,
+        "proof": {
+            "kind": cfg["kind"], "path": rel, "sha256": _sha256_bytes(raw),
+            "page_fingerprint": fingerprint, "commit": commit["sha"] if commit else None,
+            "commit_date": commit["date"] if commit else None, "pr_number": commit["pr_number"] if commit else None,
+        },
     }
 
 
@@ -2139,6 +2299,88 @@ def _resolve_step_prompt(
     }
 
 
+def _bind_receipts(
+    steps: list[dict[str, Any]], evaluations: list[dict[str, Any]], *, slug: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Bind the read receipts to the teacher's learner-text digest and order the actual events.
+
+    A commit can contain several earlier activities. Its time bounds publication
+    for the live check, but cannot date the activities relative to one another.
+    """
+    teachers = [
+        ev for step, ev in zip(steps, evaluations, strict=True)
+        if step["proof"]["kind"] == "teacher_read" and ev.get("proved")
+    ]
+    fingerprints = {ev.get("page_fingerprint") for ev in teachers}
+    timestamps = {
+        key: value for ev in teachers if isinstance(ev.get("step_timestamps"), dict)
+        for key, value in ev["step_timestamps"].items()
+    }
+    has_question = any(ev.get("owner_question") for ev in evaluations)
+    skipped: dict[str, list[str]] = {}
+    applicable = []
+    results = []
+    times: dict[str, datetime | None] = {}
+    publication = {n for s in steps if s["proof"]["kind"] == "live_check" for n in s["needs"]}
+    sounds = {
+        s["id"] for s in steps if s["proof"]["kind"] == "a1_sound"
+        or (s["proof"]["kind"] == "a1_receipt" and s["proof"].get("section") == "sound")
+    }
+    for step, ev in zip(steps, evaluations, strict=True):
+        sid = step["id"]
+        pkind = step["proof"]["kind"]
+        applies = step.get("applies_to")
+        if pkind == "owner_read" and isinstance(applies, dict) and isinstance(applies.get("lessons"), list):
+            match = re.fullmatch(r"lesson-(\d+)", slug)
+            question_requires_owner = applies.get("when_open_question") is True and has_question
+            if match and int(match[1]) not in applies["lessons"] and not question_requires_owner:
+                skipped[sid] = step["needs"]
+                continue
+        needs = [dep for name in step["needs"] for dep in skipped.get(name, [name])]
+        applicable.append({**step, "needs": needs})
+        results.append(ev)
+        if not ev.get("proved"):
+            continue
+        if pkind in {"owner_read", "live_check"} and fingerprints != {ev["page_fingerprint"]}:
+            ev.update(proved=False, reason="outdated", explanation="The fingerprint does not match a current teacher reading.")
+            continue
+        if pkind == "teacher_read" and ev.get("page_fingerprint") is None:
+            ev.update(proved=False, outdated=True, reason="invalid_fingerprint",
+                      explanation="The teacher reading has no valid fingerprint for this page.")
+            continue
+        # Only the current sound receipt can date a replacement recording.
+        if pkind in {"owner_read", "live_check", "github_verdict"}:
+            moment = _parse_utc_ts(ev.get("when"))
+        else:
+            when = ev.get("recorded_at")
+            if sid not in sounds and sid in timestamps:
+                when = timestamps[sid]
+            moment = _receipt_time(when)
+            if moment is not None:
+                ev["when"] = when
+            elif when is not None or (sid not in sounds and sid in timestamps):
+                ev.update(proved=False, has_record=True, outdated=True, reason="invalid_time",
+                          explanation="The activity time is not a UTC timestamp.")
+                continue
+        if sid in publication:
+            committed = _parse_utc_ts(ev["proof"].get("commit_date"))
+            if committed is not None and (moment is None or committed > moment):
+                moment = committed
+                ev["when"] = ev["proof"]["commit_date"]
+        times[sid] = moment
+        needs_time = pkind in {"owner_read", "live_check"} or bool(sounds.intersection(needs))
+        if needs_time and (moment is None or not needs or any(times.get(n) is None for n in needs)):
+            ev.update(proved=False, has_record=True, outdated=True, reason="unverifiable_time",
+                      explanation="The recorded times cannot establish the order of the required steps.")
+        elif moment is not None and any(
+            (prior := times.get(n)) is not None and (moment < prior or (moment == prior and pkind == "live_check"))
+            for n in needs
+        ):
+            ev.update(proved=False, has_record=True, outdated=True, reason="outdated",
+                      explanation="The check did not follow its required earlier step.")
+    return applicable, results
+
+
 def collect_page_life_snapshot(
     ctx: MonitorContext,
     *,
@@ -2212,6 +2454,11 @@ def collect_page_life_snapshot(
     for wf in workflows:
         kind = wf["kind"]
         slugs = discover_pages(root, wf)
+        units = _a1_units(root) if any(s["uses_unit"] for s in wf["steps"]) else {}
+        teacher_paths = {
+            s["proof"]["path"] for s in wf["steps"]
+            if s["proof"]["kind"] == "teacher_read" and "path" in s["proof"]
+        }
         missing_by_step: dict[str, int] = {s["id"]: 0 for s in wf["steps"]}
         published_count = 0
         missing_pages_count = 0
@@ -2230,7 +2477,20 @@ def collect_page_life_snapshot(
             if published_day is None and page_commit is not None:
                 published_day = _parse_iso_day(page_commit.get("date"))
 
-            page_exact_paths, page_dir_prefixes = _collect_page_paths_and_dirs(wf, kind=kind, slug=slug)
+            steps = []
+            for template in wf["steps"]:
+                step = template
+                if step["uses_unit"]:
+                    unit = units.get(slug)
+                    if unit is None:
+                        step = {**step, "step_error": "a1_unit_unknown"}
+                    else:
+                        proof, inputs = _unit_paths(step["proof"], step["inputs"], unit)
+                        step = {**step, "proof": proof, "inputs": inputs}
+                steps.append(step)
+            page_exact_paths, page_dir_prefixes = _collect_page_paths_and_dirs(
+                {**wf, "steps": steps}, kind=kind, slug=slug,
+            )
             page_pr_set: set[int] = set()
             page_commits_by_pr: dict[int, list[dict[str, Any]]] = {}
             for rel_p in page_exact_paths:
@@ -2295,10 +2555,16 @@ def collect_page_life_snapshot(
             # First pass: evaluate raw proof for every step.
             raw_evals: list[dict[str, Any]] = []
             recordings: list[dict[str, Any]] = []
-            for step in wf["steps"]:
+            for step in steps:
                 proof_cfg = step["proof"]
                 pkind = proof_cfg["kind"]
-                if pkind == "file":
+                ev: dict[str, Any]
+                if step["step_error"]:
+                    ev = {"proved": False, "unknown": True, "reason": step["step_error"]}
+                elif pkind == "file" and not step["required_for_publish"] and proof_cfg.get("path") in teacher_paths:
+                    # The older workflow pointed at a teacher reading, which proves nothing about the live page.
+                    ev = {"proved": False, "reason": "missing_live_receipt", "explanation": "No post-publication receipt."}
+                elif pkind == "file":
                     ev = _evaluate_file_proof(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
                 elif pkind == "json_field":
                     ev = _evaluate_json_field_proof(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
@@ -2321,7 +2587,9 @@ def collect_page_life_snapshot(
                         file_commits=file_commits,
                         page_rel=page_rel,
                     )
-                elif pkind == "a1_receipt":
+                elif pkind in {"owner_read", "live_check"}:
+                    ev = _evaluate_page_receipt(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
+                elif pkind in {"a1_receipt", "a1_sound"}:
                     ev = _evaluate_a1_receipt(root, proof_cfg, kind=kind, slug=slug, file_commits=file_commits)
                     if ev.get("recordings"):
                         recordings = ev["recordings"]
@@ -2340,21 +2608,21 @@ def collect_page_life_snapshot(
                         file_commits=file_commits,
                     )
                 else:
-                    ev = {"proved": False, "reason": f"unsupported_proof_kind:{pkind}"}
+                    ev = {"proved": False, "unknown": True, "reason": f"unsupported_proof_kind:{_safe_text(pkind)}"}
 
                 # Finding 7, F1 & F8: check steps count only when the page file's change history is known and not newer.
-                if ev.get("proved") and pkind in {"source_check", "language_check", "teacher_read", "a1_receipt"}:
+                if ev.get("proved") and pkind in {"source_check", "language_check", "teacher_read", "a1_receipt", *_RECEIPT_KINDS}:
                     proof_obj_tmp = ev.get("proof")
                     proof_rel_tmp = proof_obj_tmp.get("path") if isinstance(proof_obj_tmp, Mapping) else None
                     proof_commit = file_commits.get(proof_rel_tmp) if isinstance(proof_rel_tmp, str) else None
-                    if ev.get("require_exact_fingerprint"):
-                        if not git_ok or page_commit is None or proof_commit is None:
+                    if ev.get("require_exact_fingerprint") or pkind == "a1_sound":
+                        if not git_ok or not page_file_exists or page_commit is None or proof_commit is None:
                             ev = {
                                 **ev,
                                 "proved": False,
                                 "has_record": True,
                                 "reason": "fingerprint_unverifiable",
-                                "explanation": "Cannot confirm whether the recorded teacher-read fingerprint matches the current page text because commit history is unavailable.",
+                                "explanation": "Cannot confirm this check against the current page and its commit history.",
                             }
                         elif _page_changed_after_proof(page_commit, proof_commit):
                             ev = {
@@ -2362,7 +2630,7 @@ def collect_page_life_snapshot(
                                 "proved": False,
                                 "has_record": True,
                                 "reason": "outdated",
-                                "explanation": "Outdated: the page file changed after this teacher-read fingerprint was recorded.",
+                                "explanation": "The page file changed after this check was recorded.",
                             }
                     elif not git_ok:
                         ev = {
@@ -2382,7 +2650,9 @@ def collect_page_life_snapshot(
                         }
                 raw_evals.append(ev)
 
-            title_by_id = {step["id"]: step["title"] for step in wf["steps"]}
+            if any(s["proof"]["kind"] in _RECEIPT_KINDS for s in steps):
+                steps, raw_evals = _bind_receipts(steps, raw_evals, slug=slug)
+            title_by_id = {step["id"]: step["title"] for step in steps}
             # Highest index of any step with an actual valid proof (used to detect skipped earlier steps;
             # rejected verdicts from an earlier PR do not make downstream steps "missing").
             last_activity_idx = max(
@@ -2401,7 +2671,7 @@ def collect_page_life_snapshot(
             step_dates: list[str] = []
             status_by_id: dict[str, str] = {}
 
-            for idx, (step, ev) in enumerate(zip(wf["steps"], raw_evals, strict=True)):
+            for idx, (step, ev) in enumerate(zip(steps, raw_evals, strict=True)):
                 sid = step["id"]
                 proved = bool(ev.get("proved"))
                 has_record = bool(ev.get("has_record", False))
@@ -2412,7 +2682,14 @@ def collect_page_life_snapshot(
                 in_waiting = bool(ev.get("in_waiting_list", False))
 
                 explanation: str | None = ev.get("explanation") if isinstance(ev.get("explanation"), str) else None
-                if proved:
+                pkind = step["proof"]["kind"]
+                if ev.get("unknown"):
+                    status = "unknown"
+                    reason = ev["reason"]
+                    explanation = f"The reader cannot verify this step ({reason})."
+                    invalid_steps.append(sid)
+                    missing_by_step[sid] += 1
+                elif proved:
                     if needs_done:
                         status = "done"
                         reason = None
@@ -2427,14 +2704,16 @@ def collect_page_life_snapshot(
                         missing_by_step[sid] += 1
                 elif has_record:
                     # A record/verdict exists but failed validity (outdated, older check, open faults, wrong PR).
-                    status = "does not count"
+                    status = "outdated" if pkind in _RECEIPT_KINDS or ev.get("outdated") else "does not count"
                     reason = ev.get("reason") or "invalid_record"
                     if not explanation:
                         explanation = f"Recorded proof does not count ({reason})."
                     invalid_steps.append(sid)
                     missing_by_step[sid] += 1
                 else:
-                    bypassed = in_waiting or (published is True and step["required_for_publish"]) or (
+                    bypassed = in_waiting or ev.get("reason") == "missing_live_receipt" or (
+                        published is True and (step["required_for_publish"] or pkind in _RECEIPT_KINDS)
+                    ) or (
                         later_active and step["required_for_publish"]
                     )
                     if bypassed:
@@ -2465,8 +2744,7 @@ def collect_page_life_snapshot(
                 proof_obj = ev.get("proof") if isinstance(ev.get("proof"), dict) else None
                 step_path = proof_obj.get("path") if proof_obj else ev.get("expected_path")
                 step_pr = (proof_obj.get("pr_number") or proof_obj.get("pr")) if proof_obj else None
-                pkind = step["proof"]["kind"]
-                is_writer_step = pkind in {"file", "json_field", "language_check", "a1_receipt"}
+                is_writer_step = pkind in {"file", "json_field", "language_check", "a1_receipt", "a1_sound"}
                 step_tasks = [
                     t for t in public_tasks
                     if (
@@ -2478,12 +2756,12 @@ def collect_page_life_snapshot(
 
                 # Finding 5: read-only tasks NEVER made a file; if writer is unknown, leave who=[] and say so.
                 who = list(ev.get("who") or [])
-                if not who and pkind != "github_verdict":
+                if not who and pkind not in {"github_verdict", "owner_read", "live_check"}:
                     for t in step_tasks:
                         m = t.get("model")
                         if isinstance(m, str) and m and m not in who:
                             who.append(m)
-                who_unknown = (status in {"done", "does not count"}) and len(who) == 0
+                who_unknown = (status in {"done", "does not count", "outdated"}) and len(who) == 0
 
                 when = ev.get("when")
                 if not when and step_tasks:
@@ -2556,7 +2834,7 @@ def collect_page_life_snapshot(
                 missing_pages_count += 1
 
             waiting_for = next(
-                (s["title"] for s in evaluated_steps if s["status"] in {"missing", "does not count", "next"}),
+                (s["title"] for s in evaluated_steps if s["status"] in {"missing", "does not count", "next", "unknown", "outdated"}),
                 None,
             )
 

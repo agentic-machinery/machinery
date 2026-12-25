@@ -34,10 +34,6 @@ EVIDENCED_OUTCOME_LABELS = frozenset(FINDING_OUTCOME_LABELS) - {"fixed"}
 # Labels the finding-outcome writer in release 0.1.84 admits. A label outside this set is invisible to that
 # writer's conflict check. Do not add a new label here: the writer stores a separate occupying line for it.
 PRIOR_RELEASE_OUTCOME_LABELS = frozenset({"fixed", "wrong", "invented", "out_of_scope", "duplicate"})
-# Canonical per-finding disposition values: confirmed (real defect fixed), refuted (false positive / approved
-# without changing the cited file), dismissed (out_of_scope or duplicate), contested (later reviewer contested
-# the author's label), or pending (no label or later-approval resolution recorded yet).
-FINDING_DISPOSITIONS = frozenset({"confirmed", "refuted", "dismissed", "contested", "pending"})
 RESOLUTION_OUTCOMES = frozenset({"confirmed", "refuted"})
 REAL_OUTCOME_LABELS = frozenset({"fixed"})
 REFUTED_OUTCOME_LABELS = frozenset({"wrong", "invented", "no_live_trigger"})

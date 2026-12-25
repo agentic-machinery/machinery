@@ -1517,20 +1517,22 @@ def _refused(step: str, reason: str, proc: subprocess.CompletedProcess[str]) -> 
     return AdvanceStopError(step, reason)
 
 
-def _retry_record(exc: AdvanceRetryError, pending: object, now: dt.datetime) -> dict[str, str] | None:
-    """What to keep in the state while the next run tries again, or ``None`` once the limit is used up.
+def _retry_record(exc: AdvanceRetryError, pending: object, now: dt.datetime) -> tuple[dict[str, str], bool]:
+    """Return the record for this refusal and whether another attempt is allowed.
 
     An unreadable checkout gets one more run. A deferred admission gets ``admission.release_wait_s`` of
     ``admission_limits.json`` from its first deferral.
     """
     from lu_machinery.orchestration.dispatch_admission import limits_section
 
-    if not isinstance(pending, dict) or (pending.get("step"), pending.get("cause")) != (exc.step, exc.cause):
-        return {"step": exc.step, "cause": exc.cause, "since": now.isoformat()}
-    waited = now - dt.datetime.fromisoformat(pending["since"])
-    if exc.cause == "admission" and waited.total_seconds() < limits_section(None)["release_wait_s"]:
-        return pending
-    return None
+    if isinstance(pending, dict) and (pending.get("step"), pending.get("cause")) == (exc.step, exc.cause):
+        record, first = pending, False
+    else:
+        record, first = {"step": exc.step, "cause": exc.cause, "since": now.isoformat()}, True
+    if exc.cause != "admission":
+        return record, first
+    waited = now - dt.datetime.fromisoformat(record["since"])
+    return record, waited.total_seconds() < limits_section(None)["release_wait_s"]
 
 
 def _red_ci_repaired(ports: AdvancePorts, rel_state: Mapping[str, Any], step: str, version: str) -> bool:
@@ -2232,14 +2234,14 @@ def advance_release(
         except AdvanceStopError as exc:
             reason = exc.reason
             if isinstance(exc, AdvanceRetryError):
-                retry = _retry_record(exc, pending_retry, effective_now)
-                if retry is not None:
+                retry, should_retry = _retry_record(exc, pending_retry, effective_now)
+                if should_retry:
                     rel_state["retry"] = retry
                     _save_state(resolved_state_dir, state)
                     return AdvanceReport(
                         status="waiting", step=exc.step, detail=f"trying again on the next run: {reason}", version=version,
                     )
-                reason = f"still refused since {pending_retry['since']}: {reason}"
+                reason = f"still refused since {retry['since']}: {reason}"
             return _halt_and_notify(
                 ports,
                 resolved_state_dir,

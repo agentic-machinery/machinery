@@ -404,14 +404,6 @@ class CallerBudget:
             self._prune_locked(now)
             return len(self._charged)
 
-    def remaining_calls(self, now: float | None = None) -> int | None:
-        if self.max_core_calls is None:
-            return None
-        now = time.time() if now is None else now
-        with self._lock:
-            self._prune_locked(now)
-            return max(0, self.max_core_calls - len(self._charged) - self._in_flight)
-
     def peek_refusal(self, now: float, *, observed_core: tuple[int, int] | None = None) -> tuple[str, int] | None:
         with self._lock:
             self._prune_locked(now)
@@ -476,7 +468,6 @@ _CALLER_BUDGET: contextvars.ContextVar[CallerBudget | None] = contextvars.Contex
     "github_caller_budget", default=None
 )
 _PROCESS_CALLER_BUDGET_LOCK = threading.Lock()
-_PROCESS_CALLER_BUDGET: CallerBudget | None = None
 _PROCESS_CALLER_BUDGET_SCOPES: list[tuple[int, CallerBudget | None]] = []
 _PROCESS_CALLER_BUDGET_SEQ = itertools.count(1)
 
@@ -491,16 +482,7 @@ def active_caller_budget(explicit: CallerBudget | None = None) -> CallerBudget |
     with _PROCESS_CALLER_BUDGET_LOCK:
         if _PROCESS_CALLER_BUDGET_SCOPES:
             return _PROCESS_CALLER_BUDGET_SCOPES[-1][1]
-        return _PROCESS_CALLER_BUDGET
-
-
-def set_process_caller_budget(budget: CallerBudget | None) -> CallerBudget | None:
-    """Install a process-wide :class:`CallerBudget` inherited by worker threads; returns the previous one."""
-    global _PROCESS_CALLER_BUDGET
-    with _PROCESS_CALLER_BUDGET_LOCK:
-        previous = _PROCESS_CALLER_BUDGET
-        _PROCESS_CALLER_BUDGET = budget
-        return previous
+        return None
 
 
 @contextmanager

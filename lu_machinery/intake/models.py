@@ -13,7 +13,6 @@ from lu_machinery.control_plane import news_store
 
 INTAKE_SCHEMA_VERSION = "daily-intake.v1"
 COVERAGE_SCHEMA_VERSION = "intake-coverage.v1"
-TRIAGE_SCHEMA_VERSION = "intake-triage.v1"
 
 COLLECTOR_NAMES: tuple[str, ...] = ("secnews", "advisories", "cli", "kubedojo", "drift")
 
