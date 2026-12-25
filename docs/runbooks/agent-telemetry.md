@@ -213,6 +213,14 @@ symlinked scope directory; the route answers `503 telemetry_unavailable`). Argum
 read, so malformed query arguments return 422 or exit 2. Requests that arrive during two active scans wait
 for a scan slot. The scan pool is separate from the Monitor request worker pool.
 
+## Memory in admission snapshots
+
+The task record's `admission.worker_mem_reserve_basis` describes the incoming worker.
+`test_slot_mem_gib` and `test_slot_mem_basis` describe one test slot. A measured basis gives the percentile,
+sample count and window, even if the price equals the configured fallback. With lock accounting,
+`test_slot_mem_charge_bytes` gives the effective charge, which can stay higher while earlier locks survive.
+Missing or null fields provide no evidence of a charge. Older snapshots remain readable.
+
 ## Test runs in task spans
 
 `lu.tools.tests.runs` counts commands with evidence of a test call, once per command. A zero exit from
