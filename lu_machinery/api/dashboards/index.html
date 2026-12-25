@@ -324,16 +324,15 @@ function renderBriefEnded(section, reading = null, now = Date.now()) {
   }
   const stale = st.state === "stale" ? '<p class="warn">Old reading: newer results are not known.</p>' : "";
   const partial = st.state === "partial" ? '<p class="warn">Not complete: some task records could not be read.</p>' : "";
-  const list = (rows, total) => {
+  const list = rows => {
     const [first, rest] = [rows.slice(0, MAX_BRIEF_ITEMS), rows.slice(MAX_BRIEF_ITEMS)];
-    const left = total - rows.length;
     return (first.length ? `<ul class="run-list">${first.map(endedRow).join("")}</ul>` : "")
-      + (rest.length ? `<details><summary>${rest.length} more</summary><ul class="run-list">${rest.map(endedRow).join("")}</ul>${left > 0 ? `<p class="brief-meta">${left} older not shown</p>` : ""}</details>` : "");
+      + (rest.length ? `<details><summary>${rest.length} more</summary><ul class="run-list">${rest.map(endedRow).join("")}</ul></details>` : "");
   };
   const count = `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${st.state === "partial" ? "at least " : ""}<strong>${section.total}</strong> finished or stopped · `
     + `<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed</p>`;
   const elsewhere = section.other_servers.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
-  return stale + partial + count + list(section.failures, section.failures.length) + list(section.items, section.total)
+  return stale + partial + count + list(section.failures) + list(section.items)
     + elsewhere + sectionMetaFooter(section, st);
 }
 

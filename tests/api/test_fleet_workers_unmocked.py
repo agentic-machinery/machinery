@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -586,7 +588,7 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
 @pytest.mark.parametrize("collector", [False, True])
 def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(work_store, collector: bool) -> None:
     """Defect class: the same failure fills the list once per task, a cause is guessed or left out (a full provider told
-    as a spent account, a word in a program's output taken for a code), two accounts, or two that no record names, share one failure, an old, running or private task is told as a fresh result, or a stop on request counts as a failure."""
+    or a plan without Codex told as a spent account, a word in a program's output taken for a code), two causes that the dispatcher tells apart, two accounts, or two that no record names, share one failure, an old, running or private task is told as a fresh result, or a stop on request counts as a failure."""
     from lu_machinery.api import snapshot_collector
     from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
 
@@ -614,6 +616,16 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
     end("poor-1", 7.5, "failed", **unnamed)
     end("poor-2", 7.6, "failed", **unnamed)
     end("empty", 8, "no_deliverable")
+    end("empty-too", 8.1, "no_deliverable")
+    end("dirty", 8.2, "no_deliverable", error="worktree_dirty_or_unknown", no_deliverable_reason="worktree_dirty_or_unknown")
+    end("outside-1", 8.3, "no_deliverable", no_deliverable_reason="outside_owned_paths: docs/a.md")
+    end("outside-2", 8.4, "no_deliverable", no_deliverable_reason="outside_owned_paths: docs/b.md")
+    end("newer", 8.5, "no_deliverable", no_deliverable_reason="a_newer_cause: words of a program")
+    refused_plan = "This organization cannot be used for Codex usage because it is enrolled in the monthly API Credits benefit"
+    end("no-plan", 8.6, "rate_limited", error=f"codex: {refused_plan}", **full)
+    end("no-plan-raw", 8.7, "rate_limited", error='codex: {"type":"error","error":{"message":"' + refused_plan, **full)
+    end("no-plus", 8.8, "rate_limited", error="codex: To use Codex with your ChatGPT plan, upgrade to Plus: (a page).", **full)
+    end("handed-over", 8.9, "no_deliverable", "# Lead the work\n", no_deliverable_reason="orchestrator_handoff: turn handed off (handoff_ref=1)")
     end("money", 9, "failed", error="claude: terminal error", provider_terminal_error_code="billing_error")
     end("good", 1, "done", "# Repair the queue\n")
     end("halted", 1.5, "cancelled", "# Sort the shelves\n")
@@ -628,9 +640,9 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
             work = workers_collect.ended_work(work_store.ctx)
     else:
         work = workers_collect.ended_work(work_store.ctx)
-    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 3, 16, ["host-peer"])
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 4, 24, ["host-peer"])
     assert [(row["title"], row["private"], row["stopped"]) for row in work["items"]] == [
-        ("Repair the queue", False, False), ("Sort the shelves", False, True), (None, True, False),
+        ("Repair the queue", False, False), ("Sort the shelves", False, True), (None, True, False), ("Lead the work", False, False),
     ]
     assert [(row["task_id"], row["count"], row["reason"]) for row in work["failures"]] == [
         ("auth-new", 2, "The account is not signed in"),
@@ -647,6 +659,11 @@ def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(wo
         ("poor-1", 1, "Did not start: the paid account has too little money left"),
         ("poor-2", 1, "Did not start: the paid account has too little money left"),
         ("empty", 1, "It ended without delivering its work"),
+        ("empty-too", 1, "It ended without delivering its work"),
+        ("dirty", 1, "It left work that was not committed, or its files could not be read"),
+        ("outside-1", 2, "It changed files that were not part of its task"),
+        ("newer", 1, "It ended without delivering its work (a newer cause)"),
+        ("no-plan", 3, "This account may not be used for Codex"),
         ("money", 1, "The account cannot pay for the work"),
     ]
     assert work["failures"][0]["title"] == "Second try"
@@ -712,6 +729,88 @@ def test_ended_work_keeps_a_result_that_was_archived_a_moment_ago_and_counts_it_
     with batch.use() if collector else contextlib.nullcontext():
         work = workers_collect.ended_work(work_store.ctx)
     assert (work["complete"], work["failed"], sorted(row["title"] for row in work["failures"])) == (True, 2, ["Work of moved", "Work of moving"])
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_an_archive_move_neither_hides_a_failure_nor_waits_for_the_page(work_store, monkeypatch, collector: bool) -> None:
+    """Defect class: a reading in the middle of the move, when the record has only the archiver's private name, or one
+    whose listing it left before it was read, tells hours without a failure and calls itself new; the reading waits
+    for the archiver, or keeps it waiting while it reads the records."""
+    from lu_machinery.api import delegate_router, snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+    from lu_machinery.orchestration import stale_task_records
+
+    index = CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task)
+    snapshot = fleet_workers_router.workers_snapshot(work_store.ctx)
+
+    def reading() -> dict | None:
+        with CollectorTaskBatch(index).use() if collector else contextlib.nullcontext():
+            snapshot.refresh()
+        stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.ENDED_WORK)
+        return None if stored is None else stored[0]
+
+    def archive() -> None:
+        assert stale_task_records.archive_terminal(work_store.tasks, min_age_days=0, apply=True)["actions"] == {"archived": 1}
+
+    def fail(name: str) -> None:
+        work_store.add(name, 1, status="failed", finished_at=datetime.now(UTC).isoformat(), claude_account=name)
+
+    during: list[dict | None] = []
+    place = stale_task_records._place
+
+    def place_while_read(*args: object) -> Path:
+        during.append(reading())
+        return place(*args)
+
+    fail("first")
+    with monkeypatch.context() as patch:
+        patch.setattr(stale_task_records, "_place", place_while_read)
+        archive()
+        before = reading()
+        fail("second")
+        archive()
+    after = reading()
+    assert before is not None and after is not None
+    assert (during, before["failed"], after["failed"]) == ([None, before], 1, 2)
+
+    # The archiver takes a record that was listed and not yet read. It gets its lock at once.
+    fail("third")
+    owner, name = (CollectorTaskIndex, "_read_version") if collector else (delegate_router, "_read_task_state")
+    read, since = getattr(owner, name), delegate_router.records_since
+    listing_for_ended = collector
+
+    def records_since(*args: object, **kwargs: object) -> object:
+        nonlocal listing_for_ended
+        listing_for_ended = True
+        return since(*args, **kwargs)
+
+    def read_after_move(*args: object, **kwargs: object) -> object:
+        if listing_for_ended and (work_store.tasks / "third.json").exists():
+            anchor = os.open(work_store.tasks, os.O_RDONLY)
+            try:
+                fcntl.flock(anchor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise AssertionError("the reading holds the archive lock while it reads records") from None
+            finally:
+                os.close(anchor)
+            contextvars.Context().run(archive)  # another process: it does not see this reading's inventory
+        return read(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delegate_router, "records_since", records_since)
+        patch.setattr(owner, name, read_after_move)
+        assert reading() == after
+    latest = reading()
+    assert latest is not None and (latest["complete"], latest["failed"]) == (True, 3)
+
+
+def test_ended_work_lists_every_finished_task_that_it_counts(work_store) -> None:
+    """Defect class: a busy day has more finished tasks than the list holds, and the rest cannot be looked up."""
+    count = workers_collect.delegate_router.RECENT_FINISHED_LIMIT + 5
+    for number in range(count):
+        work_store.add(f"done-{number}", 1, status="done", finished_at=datetime.now(UTC).isoformat())
+    work = workers_collect.ended_work(work_store.ctx)
+    assert (work["total"], len(work["items"])) == (count, count)
 
 
 def test_a_reused_task_id_does_not_lend_its_new_title_to_the_old_run(work_store) -> None:

@@ -2017,7 +2017,7 @@ const row = extra => ({task_id: 'job', agent: 'claude', model: 'claude-opus-5-6'
   title: 'Repair the <queue>', private: false, ended_at: new Date(now - 3600e3).toISOString(), ...extra});
 const section = extra => ({source: 'task_store', state: 'fresh', age_s: 5, bound_s: 90, reason: null, window_hours: 12, other_servers: ['host-peer'],
   total: 30, failed: 4, failures: [row({reason: 'The account is not signed in', count: 3}), row({reason: 'It ran out of time', count: 1, private: true, title: null})],
-  items: [row({}), row({stopped: true, title: null, project: null, claude_account: null}), ...Array.from({length: 18}, () => row({}))], ...extra});
+  items: [row({}), row({stopped: true, title: null, project: null, claude_account: null}), ...Array.from({length: 28}, () => row({}))], ...extra});
 const html = renderBriefEnded(section({}));
 const rows = html.split('<li ').slice(1);
 assert.match(html, /Past 12 hours: <strong>30<\/strong> finished or stopped · <strong class="bad">4<\/strong> failed/);
@@ -2025,7 +2025,7 @@ assert.match(rows[0], /Failed 3×[\s\S]*The account is not signed in<\/strong>: 
 assert.match(rows[1], />Failed<[\s\S]*It ran out of time<\/strong>: Private work/);
 assert.match(rows[2], /Finished[\s\S]*Repair the/);
 assert.match(rows[3], /Stopped[\s\S]*No title recorded[\s\S]*job[\s\S]*project unknown[\s\S]*account unknown/);
-assert.match(html, /<summary>15 more<\/summary>[\s\S]*10 older not shown/);
+assert.match(html, /<summary>25 more<\/summary>/);
 assert.match(html, /Without the tasks that host-peer started itself/);
 
 const unread = renderBriefEnded({source: 'task_store', state: 'unknown', reason: 'task_store_unreadable', age_s: null, bound_s: 90, total: null, failed: null, failures: [], items: []});
