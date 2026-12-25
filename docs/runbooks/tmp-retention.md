@@ -288,11 +288,11 @@ scratch this means:
 
 - Settlement deletes it. A reason that can end (`retained`, `in_use`, `failed`)
   is recorded and asked again every hour.
-- The sweep takes what settlement left. It applies neither the 12-hour age floor
-  nor the 7-day window: one run moves the folder into quarantine, the next run
-  repeats every check and deletes it. A scratch that settlement `retained`,
-  because the provider or a service it started may still run, keeps the 12-hour
-  floor. An entry that an older sweep put into quarantine keeps its 7 days.
+- The sweep takes what settlement left once nothing in it changed for 12 hours:
+  settlement may still be at work, or could not prove the provider or one of its
+  services gone. The 7-day window does not apply. One run moves the folder into
+  quarantine, the next run repeats every check and deletes it. An entry that an
+  older sweep put into quarantine keeps its 7 days.
 - Audio, PDFs and e-books of 1 KiB or more, outside `site-packages` and
   `node_modules`, keep the whole folder in both steps. Somebody collected them,
   and nothing proves a second copy. Settlement records how many there are; the
@@ -330,7 +330,7 @@ The task record shows the result next to the worktree disposition:
 before removal, in allocated bytes of the directories and of the files whose
 every name lies in the scratch (none when that pass did not measure). The
 dispositions are `removed`, `absent`, `retained` (the provider is not proven
-gone, or a service is not proven stopped), `in_use`, `failed`, `kept` and
+gone, a service is not proven stopped, or collected files stay), `in_use`, `failed`, `kept` and
 `refused`. The hourly settlement sweep retries `retained`, `in_use` and
 `failed`, and a scratch a dead supervisor never settled; only the walk before
 removal can refuse for good. Only the seven terminal statuses read as

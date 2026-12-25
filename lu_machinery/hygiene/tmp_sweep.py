@@ -17,10 +17,9 @@ instead of deleting it. Each step is recorded in the append-only ledger of
 leaves its path. ``restore <ledger-id>`` puts an entry back; the purge pass
 at the start of a later run deletes it only once the window (7 days by
 default) has passed and the same checks still hold. The recorded scratch of a
-settled task has no waiting time (#3169, operator decision 2026-12-25): it is
-quarantined whatever its age, unless settlement retained it because its
-provider or a service may still run, and purged by the next run. One that holds
-collected files (``collected_files``) stays where it is, named with its task.
+settled task has no such window (#3169, operator decision 2026-12-25): the next
+run purges it. One that holds collected files (``collected_files``) stays where
+it is, named with its task.
 
 Privileged holder probe (TMPSWEEP-PRIVILEGE-1116): an unprivileged process
 scan cannot read root's or non-dumpable processes, so it is never complete on
@@ -132,7 +131,7 @@ COLLECTED_SUFFIXES = frozenset(
     {".mp3", ".wav", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".aac", ".pdf", ".epub", ".djvu", ".fb2", ".mobi"}
 )
 # A smaller one is a test's stand-in: the smallest real one of 447 on the host had 3,566 bytes, the largest stand-in 919.
-COLLECTED_MIN_BYTES = 1024
+COLLECTED_MIN_BYTES = 1024  # not-a-parameter: tells a real file from a test stand-in
 _PACKAGE_DIRS = frozenset({"site-packages", "node_modules"})
 SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
 # The sweep's own per-run holding directories. The leading dot already keeps
@@ -591,7 +590,6 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool)
     recorded_scratch = _parse_task_scratch(data.get("task_scratch"))
     if recorded_scratch is not None:
         entry_record["task_scratch"] = recorded_scratch
-        entry_record["scratch_retained"] = data.get("task_scratch_disposition") == "retained"
     build.records[stem] = entry_record
     if data.get("status") not in REAPABLE_STATES:
         record_refs = set(_absolute_paths(data))
@@ -1218,8 +1216,7 @@ def classify_path(
         reason = "task_not_settled"
     elif recorded_scratch and collected_files(path):
         reason = "collected_files"
-    # Settlement itself still asks every hour about a scratch it retained: a provider or service may run.
-    elif (not recorded_scratch or records[matches[0]].get("scratch_retained")) and now - newest < min_age_s:
+    elif now - newest < min_age_s:
         reason = "too_young"
     else:
         try:
