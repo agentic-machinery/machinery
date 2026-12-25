@@ -306,12 +306,10 @@ function renderBriefRunning(section, reading = null, now = Date.now()) {
 }
 
 function endedRow(item) {
-  const many = item.count > 1;
-  const state = item.reason ? {cls: "bad", label: many ? `Failed ${item.count}×` : "Failed"}
-    : item.stopped ? {cls: "", label: "Stopped"} : {cls: "ok", label: "Finished"};
+  const state = {failed: {cls: "bad", label: "Failed"}, stopped: {cls: "", label: "Stopped"}, finished: {cls: "ok", label: "Finished"}}[item.result];
   const facts = [known(item.project, "project"), known(item.observed_model || item.model, "model"), known(workAccount(item), "account")];
   return `<li class="run-row" data-depth="0"><span class="run-state ${state.cls}">${escapeHtml(state.label)}</span>`
-    + `<span class="run-title">${item.reason ? `<strong>${escapeHtml(item.reason)}</strong>: ${many ? "last " : ""}` : ""}${workName(item)}</span>`
+    + `<span class="run-title">${item.code ? `<strong>${escapeHtml(item.code.replaceAll("_", " "))}</strong>: ` : ""}${workName(item)}</span>`
     + `<span class="run-facts">${facts.map(fact => `<span>${fact}</span>`).join("")}</span>`
     + `<span class="run-age">${escapeHtml(relative(item.ended_at))}</span></li>`;
 }
@@ -333,7 +331,7 @@ function renderBriefEnded(section, reading = null, now = Date.now()) {
   const count = `<p class="run-count">Past ${escapeHtml(section.window_hours)} hours: ${short ? "at least " : ""}<strong>${section.total}</strong> finished or stopped · `
     + `${short ? "at least " : ""}<strong class="${section.failed ? "bad" : ""}">${section.failed}</strong> failed</p>`;
   const elsewhere = section.other_servers.length ? `<p class="brief-meta">Without the tasks that ${escapeHtml(section.other_servers.join(" and "))} started itself.</p>` : "";
-  return stale + partial + count + list(section.failures, "ended-failures") + list(section.items, "ended-items")
+  return stale + partial + count + list(section.items.filter(item => item.result === "failed"), "ended-failures") + list(section.items.filter(item => item.result !== "failed"), "ended-items")
     + elsewhere + sectionMetaFooter(section, st);
 }
 
@@ -1337,6 +1335,15 @@ const BRIEF_CONTENT_IDS = [
   "brief-machinery-content", "repo-status-content",
 ];
 
+// False when the page holds the write back, for example while its text is selected: the next paint then tries again.
+function paintSection(id, stateKey, html) {
+  setHtmlStable(`${id}-content`, html);
+  const painted = lastRenderedHtml.get(`${id}-content`) === html;
+  if (painted) lastSectionStates.set(id, stateKey);
+  else lastSectionStates.delete(id);
+  return painted;
+}
+
 function paintBrief(now = Date.now(), forceRender = false) {
   if (!briefReading?.data) {
     if (pendingErrorHtml !== null) {
@@ -1378,8 +1385,10 @@ function paintBrief(now = Date.now(), forceRender = false) {
       : st.state;
     if (forceRender || prevState !== stateKey || !lastRenderedHtml.has(`${id}-content`)) {
       const html = extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now);
-      setHtmlStable(`${id}-content`, html);
-      if (lastRenderedHtml.get(`${id}-content`) === html) lastSectionStates.set(id, stateKey);  // else try again at the next paint
+      if (!paintSection(id, stateKey, html) && ageEl) {
+        ageEl.textContent = "older reading shown while you select here";
+        ageEl.className = "age warn";
+      }
     } else {
       const spanEl = document.querySelector?.(`#${id}-content [data-brief-age]`);
       if (spanEl) {
@@ -1401,8 +1410,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     briefRefreshError ? briefRefreshError.at : "",
   ].join("|");
   if (forceRender || lastSectionStates.get("brief-machinery") !== machSig || !lastRenderedHtml.has("brief-machinery-content")) {
-    lastSectionStates.set("brief-machinery", machSig);
-    setHtmlStable("brief-machinery-content", renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError, jState));
+    paintSection("brief-machinery", machSig, renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError, jState));
   }
   const chipsEl = document.getElementById("chips");
   if (chipsEl) {
@@ -1418,8 +1426,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     repoAgeEl.className = rb.cls;
   }
   if (forceRender || lastSectionStates.get("repo-status") !== repoState.state || !lastRenderedHtml.has("repo-status-content")) {
-    lastSectionStates.set("repo-status", repoState.state);
-    setHtmlStable("repo-status-content", renderRepoStatus(brief.repo_status, briefReading, now));
+    paintSection("repo-status", repoState.state, renderRepoStatus(brief.repo_status, briefReading, now));
   }
   const statusEl = document.getElementById("last-refresh");
   if (statusEl && briefRefreshError) {
