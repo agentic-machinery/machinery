@@ -1179,7 +1179,7 @@ const section = {
       projected_at_reset_pct: 60.0, projected_unused_pct: 40.0,
       runs_out_at: null, runs_out_before_reset_s: null,
       resets_at: "2026-12-22T08:00:00Z", resets_in_s: 302400,
-      five_hour: {status: "ok", used_pct: 12.0, resets_at: "2026-12-18T23:00:00Z", reset_passed: false},
+      five_hour: {status: "ok", used_pct: 100.0, resets_at: "2026-12-18T20:40:00Z", reset_passed: false},
       sign_in: {status: "signed_in", logged_in: true, expires_at: null, problem: false, reason: null},
       reading: {status: "fresh", read_at: "2026-12-18T19:59:00Z", age_s: 60, reason: null},
       plan_problem: "deadline_passed",
@@ -1238,13 +1238,19 @@ assert.match(out, /On pace/);
 assert.match(out, /Unknown/);
 assert.match(out, /Gemini account a \(Gemini\)/);
 assert.match(out, /Gemini account a \(Claude\/GPT\)/);
-// Weekly bar segments, even-pace marker, run-dry cap, and 5-hour mini bar
+// Weekly bar segments, even-pace marker, run-dry cap, weekly reset next to name, and blocking-only 5-hour line
 assert.match(out, /pace-bar-used is-runs-dry" style="width:68%"/);
 assert.match(out, /pace-bar-projected is-runs-dry" style="left:68%;width:32%"/);
 assert.match(out, /pace-bar-rundry-cap/);
 assert.match(out, /pace-bar-target" style="left:42\.5%"/);
 assert.match(out, /pace-bar-projected is-leaves-unused" style="left:36%;width:36%"/);
-assert.match(out, /pace-5h-fill" style="width:34%"/);
+assert.match(out, /Codex a<\/span><span class="pace-reset"><span class="pace-reset-date">resets Mon 21 Dec, 06:33 UTC<\/span> · <span class="pace-reset-in">in 2 days 11 h<\/span><\/span>/);
+// Legend and non-blocking rows omit the 5-hour window completely (including from screen readers)
+assert.doesNotMatch(out, /5-hour window/);
+assert.doesNotMatch(out, /pace-five-hour|pace-5h-fill/);
+assert.doesNotMatch(out, /aria-label="[^"]*5-hour|aria-label="[^"]*5h/i);
+// Only the row blocked by its 5-hour window now shows one short blocking line
+assert.equal(out.match(/5-hour limit reached, free again in 40 min/g)?.length, 1);
 // Sign-in problem flags
 assert.match(out, /Signed out/);
 assert.match(out, /Sign-in ends/);
@@ -1262,12 +1268,12 @@ const badRunsDryWorkers = api.formatPaceHeadroom({
 });
 assert.deepEqual(badRunsDryWorkers, {text: "headroom unknown", cls: "is-unknown"});
 
-// Stale aging hides all live usage/burn/headroom/worker numbers
+// Stale aging hides all live usage/burn/headroom/worker numbers, weekly resets, and 5-hour blocking notice
 const staleOut = api.renderBriefPace(section, {receivedAt: nowMs}, nowMs + 1000 * 1000);
 assert.match(staleOut, /Stale reading/);
 assert.doesNotMatch(staleOut, /0\.95 pp\/h|68% used|28 % is left over|used up on 19 Dec|-0\.52 pp\/h|\+0\.33 pp\/h|drop 2 workers|\+2 workers|0 running/);
 assert.match(staleOut, /pace-headroom is-unknown">headroom unknown<\/span>/);
-assert.doesNotMatch(staleOut, /pace-5h-fill/);
+assert.doesNotMatch(staleOut, /5-hour limit reached|resets Mon 21 Dec/);
 // A plan that cannot be used is no meter figure: it stays named while the reading is old.
 assert.match(staleOut, /plan not used: the plan&#39;s deadline has passed/);
 """
@@ -1847,3 +1853,162 @@ def test_a_closed_account_is_shown_nowhere(monkeypatch):
     assert [row["provider"] for row in runtime_router._public_subscriptions(snapshot)["providers"]] == ["claude"]
     pace = state_router.build_pace_snapshot(now=_NOW, snapshot=snapshot, config=subscriptions.read_pace_config(), logins={})
     assert [row["pool"] for row in pace["accounts"]] == ["claude:a"]
+
+
+def test_rolling_early_reset_even_pace_matches_across_apis_and_pages(tmp_path, monkeypatch):
+    """Defect class (#3573): rolling pools (Gemini a and b on 25 Dec) ignore an early reset when computing even pace,
+    or Overview, Subscriptions page, routing-budget, and pace/v1 disagree on the even-pace percentage or reset wording."""
+    from lu_machinery.fleet import quota_history
+
+    now = datetime(2026, 12, 25, 16, 51, 0, tzinfo=UTC)
+    rst_a = datetime(2026, 12, 26, 21, 51, 22, tzinfo=UTC)
+    rst_b = datetime(2026, 12, 31, 13, 44, 32, tzinfo=UTC)
+    path = tmp_path / "history" / "samples.jsonl"
+    monkeypatch.setenv(quota_history.FILE_ENV, str(path))
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: True)
+    quota_history.append(path, [
+        _stored("antigravity", datetime(2026, 12, 24, 22, 53, 45, tzinfo=UTC), 92.13, rst_a),
+        _stored("antigravity", datetime(2026, 12, 25, 0, 54, 49, tzinfo=UTC), 2.54, rst_a),
+        _stored("antigravity", datetime(2026, 12, 25, 15, 52, 30, tzinfo=UTC), 34.0, rst_a),
+        _stored("agy:gemini:b", datetime(2026, 12, 24, 12, 55, 53, tzinfo=UTC), 98.81, datetime(2026, 12, 24, 13, 44, 32, tzinfo=UTC)),
+        _stored("agy:gemini:b", datetime(2026, 12, 24, 13, 58, 41, tzinfo=UTC), 0.0, rst_b),
+        _stored("agy:gemini:b", datetime(2026, 12, 24, 22, 53, 45, tzinfo=UTC), 14.81, rst_b),
+        _stored("agy:gemini:b", datetime(2026, 12, 24, 23, 54, 19, tzinfo=UTC), 0.18, rst_b),
+        _stored("agy:gemini:b", datetime(2026, 12, 25, 15, 52, 30, tzinfo=UTC), 8.98, rst_b),
+    ])
+
+    row_a = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 37.4, "resets_at": _iso(rst_a), "window_minutes": 10080},
+            "five_hour": {"used_pct": 18.2, "resets_at": _iso(now + timedelta(hours=1, minutes=41)), "window_minutes": 300},
+        },
+    }, now, provider="agy")
+    row_b = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 9.1, "resets_at": _iso(rst_b), "window_minutes": 10080},
+            "five_hour": {"used_pct": 5.7, "resets_at": _iso(now + timedelta(minutes=57)), "window_minutes": 300},
+        },
+    }, now, provider="agy")
+    snap = {
+        "generated_at": _iso(now), "stale_after_s": 900,
+        "sources": {"usage_cache": {"status": "ok"}, "plan_facts": {"status": "ok", "reason": None}},
+        "providers": [{"provider": "agy", "label": "AGY", "accounts": [
+            {"account": "AGY Gemini", "plan": {"status": "ok"}, **row_a},
+            {"account": "AGY b Gemini", "plan": {"status": "ok"}, **row_b},
+        ]}],
+    }
+    config = subscriptions.read_pace_config()
+
+    # With early-reset history: both routing-budget pools and pace/v1 report 37.1% (37%) and 10.9% (11%).
+    states = subscriptions.pool_statuses(
+        snap, plans={}, config=config, now=now, readings=subscriptions.PaceReadings(subscriptions._quota_history),
+    )
+    budget = state_router._public_routing_budget({"diagnostics": {"stale": False}, "pools": states})
+    pace = state_router.build_pace_snapshot(now=now, snapshot=snap, config=config, pool_states=states, logins={})
+    pace_by_pool = {a["pool"]: a for a in pace["accounts"]}
+    assert states["agy:gemini"]["window_start_source"] == "early_reset"
+    assert states["agy:gemini:b"]["window_start_source"] == "early_reset"
+    assert budget["pools"]["agy:gemini"]["target_used_pct"] == pace_by_pool["agy:gemini"]["target_used_pct"] == 37.1
+    assert budget["pools"]["agy:gemini:b"]["target_used_pct"] == pace_by_pool["agy:gemini:b"]["target_used_pct"] == 10.9
+
+    # AC-04: without early-reset history, both fall back to the week before the reset date (82.7% and 16.1%).
+    plain_states = subscriptions.pool_statuses(
+        snap, plans={}, config=config, now=now, readings=subscriptions.PaceReadings(lambda _pool: []),
+    )
+    plain_pace = state_router.build_pace_snapshot(now=now, snapshot=snap, config=config, pool_states=plain_states, logins={})
+    plain_by_pool = {a["pool"]: a for a in plain_pace["accounts"]}
+    assert plain_states["agy:gemini"]["window_start_source"] == "meter"
+    assert plain_states["agy:gemini:b"]["window_start_source"] == "meter"
+    assert plain_states["agy:gemini"]["target_used_pct"] == plain_by_pool["agy:gemini"]["target_used_pct"] == 82.7
+    assert plain_states["agy:gemini:b"]["target_used_pct"] == plain_by_pool["agy:gemini:b"]["target_used_pct"] == 16.1
+
+    # Both pages render the exact same reset wording and even-pace numbers, and Overview omits the non-blocking 5h window.
+    dashboards = machinery_path("api/dashboards")
+    node_code = r"""
+const assert = require("node:assert/strict"), fs = require("node:fs");
+const Machinery = require(process.argv[1]);
+const idxHtml = fs.readFileSync(process.argv[2], "utf8");
+const subsHtml = fs.readFileSync(process.argv[3], "utf8");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const nowMs = Date.parse(input.now);
+Date.now = () => nowMs;
+const stripTags = s => String(s).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+
+const idxAfter = idxHtml.slice(idxHtml.indexOf('<script src="/machinery.js"></script>'));
+const idxInline = idxAfter.slice(idxAfter.indexOf("<script>") + 8);
+const {renderBriefPace, renderPaceFiveHour, formatPaceTimeLeft} = new Function("Machinery", idxInline.slice(0, idxInline.indexOf("\nconst FOLD_PANELS = {")) + "\nreturn {renderBriefPace, renderPaceFiveHour, formatPaceTimeLeft};")(Machinery);
+
+const subsAfter = subsHtml.slice(subsHtml.indexOf('<script src="/machinery.js"></script>'));
+const subsInline = subsAfter.slice(subsAfter.indexOf("<script>") + 8);
+const {renderUsage} = new Function("Machinery", subsInline.slice(0, subsInline.indexOf("\nconst PANELS = [")) + "\nreturn {renderUsage};")(Machinery);
+
+const overviewOut = renderBriefPace(input.pace, {receivedAt: nowMs}, nowMs);
+const overviewText = stripTags(overviewOut);
+const subsOut = renderUsage(input.subs, input.budget, null);
+const subsText = stripTags(subsOut);
+
+const expectedResetA = "resets Sat 26 Dec, 21:51 UTC · in 1 day 5 h";
+const expectedResetB = "resets Thu 31 Dec, 13:44 UTC · in 5 days 21 h";
+assert.ok(overviewText.includes(expectedResetA), overviewText);
+assert.ok(subsText.includes(expectedResetA), subsText);
+assert.ok(overviewText.includes(expectedResetB), overviewText);
+assert.ok(subsText.includes(expectedResetB), subsText);
+assert.ok(overviewText.includes("37% used · even 37%"), overviewText);
+assert.ok(subsText.includes("target 37% used"), subsText);
+assert.ok(overviewText.includes("9% used · even 11%"), overviewText);
+assert.ok(subsText.includes("target 11% used"), subsText);
+assert.doesNotMatch(overviewOut, /5-hour|5h/i);
+// Blocking-only 5-hour edge cases and duration rounding boundaries
+assert.equal(renderPaceFiveHour({status: "ok", used_pct: 98.9, resets_at: "2026-12-25T17:31:00Z", reset_passed: false}, false, nowMs), "");
+assert.equal(renderPaceFiveHour({status: "ok", used_pct: 100.0, resets_at: "2026-12-25T17:31:00Z", reset_passed: true}, false, nowMs), "");
+assert.equal(renderPaceFiveHour({status: "ok", used_pct: 100.0, resets_at: "2026-12-25T16:50:00Z", reset_passed: false}, false, nowMs), "");
+assert.match(renderPaceFiveHour({status: "ok", used_pct: 99.0, resets_at: "2026-12-25T17:31:00Z", reset_passed: false}, false, nowMs), /5-hour limit reached, free again in 40 min/);
+assert.match(renderPaceFiveHour({status: "ok", used_pct: 100.0, resets_at: null, reset_passed: false}, false, nowMs), />5-hour limit reached</);
+assert.equal(formatPaceTimeLeft(30), "in 1 min");
+assert.equal(formatPaceTimeLeft(2400), "in 40 min");
+assert.equal(formatPaceTimeLeft(3600), "in 1 h");
+assert.equal(formatPaceTimeLeft(6060), "in 1 h 41 min");
+assert.equal(formatPaceTimeLeft(86400), "in 1 day");
+assert.equal(formatPaceTimeLeft(104400), "in 1 day 5 h");
+assert.equal(formatPaceTimeLeft(172800), "in 2 days");
+"""
+    res = subprocess.run(
+        ["node", "-e", node_code, str(dashboards / "machinery.js"), str(dashboards / "index.html"), str(dashboards / "subscriptions.html")],
+        input=json.dumps({"now": _iso(now), "pace": pace, "subs": snap, "budget": budget}),
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_early_reset_with_moved_reset_date_or_five_hour_block_keeps_even_pace(monkeypatch):
+    """Defect class (#3573): even pace drops back to the full week when the reset date shifts partially on an early
+    reset, or disappears when the 5-hour window is currently blocking work."""
+    now = datetime(2026, 12, 25, 16, 0, tzinfo=UTC)
+    old_reset = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    moved_reset = datetime(2026, 12, 28, 20, 0, tzinfo=UTC)  # shifted by 2 days (< 7d), not a full rollover
+    reset_at = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+    readings = subscriptions.PaceReadings(lambda _pool: [
+        (85.0, old_reset, datetime(2026, 12, 24, 23, 0, tzinfo=UTC)),
+        (1.0, moved_reset, reset_at),
+        (15.0, moved_reset, datetime(2026, 12, 25, 14, 0, tzinfo=UTC)),
+    ])
+    row = subscriptions._monitor_account({
+        "freshness": "fresh", "fetched_at": _iso(now),
+        "windows": {
+            "weekly": {"used_pct": 18.0, "resets_at": _iso(moved_reset), "window_minutes": 10080},
+            "five_hour": {"used_pct": 100.0, "resets_at": _iso(now + timedelta(minutes=40)), "window_minutes": 300},
+        },
+    }, now, provider="agy")
+    snap = {"generated_at": _iso(now), "providers": [{"provider": "agy", "accounts": [{"account": "AGY Gemini", **row}]}]}
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: True)
+    config = subscriptions.read_pace_config()
+    states = subscriptions.pool_statuses(snap, plans={}, config=config, now=now, readings=readings)
+    pace = state_router.build_pace_snapshot(now=now, snapshot=snap, config=config, pool_states=states, logins={})
+    pace_row = next(a for a in pace["accounts"] if a["pool"] == "agy:gemini")
+    # 16h elapsed out of 92h remaining from reset_at (with 1.0% baseline) => 1 + 99 * 16/92 = 18.2%
+    expected = round(1.0 + 99.0 * 16.0 / 92.0, 1)
+    assert states["agy:gemini"]["status"] == "near_cap" and states["agy:gemini"]["pace_reason"] == "session_used_up"
+    assert states["agy:gemini"]["window_start_source"] == "early_reset"
+    assert states["agy:gemini"]["target_used_pct"] == pace_row["target_used_pct"] == expected

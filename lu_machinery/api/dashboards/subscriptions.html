@@ -77,11 +77,64 @@ function routingSummary(routing) {
   return {text: `Routing: unknown${why ? ` (${why})` : ""}`, cls: "muted"};
 }
 
-function comesBack(item, withRelative = true) {
+const SUBS_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const SUBS_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatResetDate(iso) {
+  const d = toDate(iso);
+  if (!d) return "";
+  const day = SUBS_WEEKDAYS[d.getUTCDay()];
+  const month = SUBS_MONTHS[d.getUTCMonth()];
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${day} ${d.getUTCDate()} ${month}, ${hh}:${mm} UTC`;
+}
+
+function formatResetTimeLeft(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const totalMin = Math.max(1, Math.round(seconds / 60));
+  if (totalMin >= 1440) {
+    const totalHours = Math.round(seconds / 3600);
+    const d = Math.floor(totalHours / 24);
+    const h = totalHours % 24;
+    return h ? `in ${d} ${d === 1 ? "day" : "days"} ${h} h` : `in ${d} ${d === 1 ? "day" : "days"}`;
+  }
+  if (totalMin >= 60) {
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    return m ? `in ${h} h ${m} min` : `in ${h} h`;
+  }
+  return `in ${totalMin} min`;
+}
+
+function formatWeeklyResetParts(iso, now = Date.now()) {
+  const d = reportedReset(iso);
+  if (!d || d.getTime() <= now) return null;
+  const dateText = `resets ${formatResetDate(iso)}`;
+  const leftText = formatResetTimeLeft((d.getTime() - now) / 1000);
+  return {dateText, leftText, text: leftText ? `${dateText} · ${leftText}` : dateText};
+}
+
+function renderWeeklyResetHtml(iso, now = Date.now()) {
+  const parts = formatWeeklyResetParts(iso, now);
+  if (!parts) return "";
+  return `<span class="reset-date">${escapeHtml(parts.dateText)}</span>`
+    + (parts.leftText ? ` · <span class="reset-in">${escapeHtml(parts.leftText)}</span>` : "");
+}
+
+function comesBackHtml(item, withRelative = true) {
   if (!item.comes_back_at) return null;
+  if (item.comes_back_kind !== "expiry" && item.comes_back_kind !== "renewal" && item.window === "weekly") {
+    const parts = formatWeeklyResetParts(item.comes_back_at);
+    if (parts) {
+      return withRelative && parts.leftText
+        ? `<span class="reset-date">${escapeHtml(parts.dateText)}</span> · <span class="reset-in">${escapeHtml(parts.leftText)}</span>`
+        : `<span class="reset-date">${escapeHtml(parts.dateText)}</span>`;
+    }
+  }
   const verb = item.comes_back_kind === "expiry" ? "expires" : item.comes_back_kind === "renewal" ? "renews" : "resets";
   const rel = withRelative ? relative(item.comes_back_at) : "";
-  return `${verb} ${utc(item.comes_back_at)}${rel ? ` (${rel})` : ""}`;
+  return escapeHtml(`${verb} ${utc(item.comes_back_at)}${rel ? ` (${rel})` : ""}`);
 }
 
 function renderLimitRow(item, receivedAt) {
@@ -96,15 +149,15 @@ function renderLimitRow(item, receivedAt) {
     if (item.exhausted) {
       parts.push('<strong class="bad">Used up now</strong>');
       if (item.shortfall_s > 0) parts.push(escapeHtml(`${span(item.shortfall_s)} until ${noun}`));
-      const back = comesBack(item, false);
-      if (back) parts.push(escapeHtml(back));
+      const back = comesBackHtml(item, false);
+      if (back) parts.push(back);
     } else {
       const past = item.runs_out_at && toDate(item.runs_out_at) <= Date.now();
       parts.push(past
         ? `<strong class="bad">Projected to have run out at ${escapeHtml(utc(item.runs_out_at))}; awaiting next reading</strong>`
         : `<strong class="warn">${escapeHtml(item.forecast || `Runs out before ${noun}`)}</strong>`);
-      const back = comesBack(item);
-      if (back) parts.push(escapeHtml(back));
+      const back = comesBackHtml(item);
+      if (back) parts.push(back);
     }
     forecastHtml = parts.join(" · ");
   } else if (item.category === "unspent") {
@@ -112,14 +165,14 @@ function renderLimitRow(item, receivedAt) {
     rowCls = red ? "is-unspent-red" : "is-unspent-amber";
     forecastCls = "";
     const amt = item.forecast || "unspent allowance projected";
-    const back = comesBack(item);
-    forecastHtml = `<span class="${red ? "bad" : "warn"}"><span class="headroom-pill">${red ? "RED" : "AMBER"}</span>${escapeHtml(amt)}</span>${back ? ` · ${escapeHtml(back)}` : ""}`;
+    const back = comesBackHtml(item);
+    forecastHtml = `<span class="${red ? "bad" : "warn"}"><span class="headroom-pill">${red ? "RED" : "AMBER"}</span>${escapeHtml(amt)}</span>${back ? ` · ${back}` : ""}`;
   } else {
-    const parts = [item.forecast || `Unknown: ${plainReason(item.reason) || "cannot be judged"}`];
-    if (item.window === "credit" && typeof item.balance === "number") parts.push(`${formatAmount(item.balance, item.unit)} left`);
-    const back = comesBack(item);
+    const parts = [escapeHtml(item.forecast || `Unknown: ${plainReason(item.reason) || "cannot be judged"}`)];
+    if (item.window === "credit" && typeof item.balance === "number") parts.push(escapeHtml(`${formatAmount(item.balance, item.unit)} left`));
+    const back = comesBackHtml(item);
     if (back) parts.push(back);
-    forecastHtml = escapeHtml(parts.join(" · "));
+    forecastHtml = parts.join(" · ");
   }
   const src = item.reading_source === "provider" ? "Provider · " : item.reading_source === "estimate" ? "Estimate · " : "";
   const ageS = typeof item.reading_age_s === "number" && Number.isFinite(item.reading_age_s) ? item.reading_age_s : null;
@@ -191,7 +244,7 @@ function weeklyResetCell(window) {
   if (!window || window.status !== "ok") return text("unknown", "muted");
   if (!reportedReset(window.resets_at)) return text("reset not reported", "muted");
   if (window.reset_passed || toDate(window.resets_at) <= Date.now()) return text(`passed; awaiting a new reading (${utc(window.resets_at)})`, "warn");
-  return td(`<strong>${escapeHtml(relative(window.resets_at))}</strong> <br><span class="muted">${escapeHtml(utc(window.resets_at))}</span>`);
+  return td(renderWeeklyResetHtml(window.resets_at));
 }
 
 function sessionCell(window) {
@@ -498,8 +551,11 @@ function poolPaceCell(pool) {
 
 function poolResetCell(pool) {
   if (!reportedReset(pool.resets_at)) return text("reset not reported", "muted");
-  const which = pool.pace_reason === "session_used_up" ? "5-hour " : "";
-  return text(`${which}${utc(pool.resets_at)} (${relative(pool.resets_at)})`);
+  if (pool.pace_reason === "session_used_up") {
+    return text(`5-hour ${utc(pool.resets_at)} (${relative(pool.resets_at)})`);
+  }
+  const resetHtml = renderWeeklyResetHtml(pool.resets_at);
+  return resetHtml ? td(resetHtml) : text(`passed; awaiting a new reading (${utc(pool.resets_at)})`, "warn");
 }
 
 function poolSessionCell(session) {

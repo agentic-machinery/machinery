@@ -2341,7 +2341,7 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
     row = _home_row(rendered, 'Codex a')
     assert '70%' in row and 'deficit' not in row.lower()
     assert 'class="warn">used 30 %, at this speed used up on 2 Jan 01:59 UTC, 22 hours too early' in row
-    assert '<strong>in 1d 12h</strong>' in row and '2030-01-03 00:00Z' in row
+    assert 'resets Thu 3 Jan, 00:00 UTC' in row and 'in 1 day 12 h' in row
     assert 'fresh, &lt; 1 min old' in row
     pools = {
         'codex:a': {'status': 'cool', 'reset_credits': {'status': 'ok', 'available_count': 2, 'expires_at': [
@@ -2409,7 +2409,7 @@ def test_home_usage_missing_stale_and_unavailable_are_explicit():
 @pytest.mark.parametrize('timestamp', [1893628800, 1893628800000], ids=['seconds', 'milliseconds'])
 def test_home_usage_epoch_reset_matches_iso(timestamp):
     row = _home_row(_render_home_usage(_home_subs(weekly=_weekly(resets_at=timestamp))), 'Codex a')
-    assert '2030-01-03 00:00Z' in row and '1970' not in row
+    assert 'resets Thu 3 Jan, 00:00 UTC' in row and 'in 1 day 12 h' in row and '1970' not in row
 
 
 def test_home_usage_unsafe_labels_are_escaped():
