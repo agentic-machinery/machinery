@@ -1029,6 +1029,27 @@ def test_settled_task_scratch_skips_the_quarantine_window_and_collected_files_st
     assert (audio / "clips/One.MP3").stat().st_size == 8192 and unsettled.is_dir() and not unrecorded.exists()
 
 
+def test_scratch_taken_by_a_shorter_manual_age_keeps_the_quarantine_window(inventory, monkeypatch):
+    """Defect class (#3169): a manual run with a shorter age deletes scratch that was not quiet for 12 hours."""
+    path = inventory.root / "task-recent"
+    path.mkdir()
+    (path / "task-services.txt").write_text("unit.service\n")
+    info = path.lstat()
+    (inventory.tasks / "task-recent.json").write_text(json.dumps({
+        "task_id": "task-recent", "status": "done", "finished_at": "2020-01-01T00:00:00Z",
+        "task_scratch": {"path": str(path), "dev": info.st_dev, "ino": info.st_ino},
+    }))
+    for entry in (path / "task-services.txt", path):
+        os.utime(entry, (time.time() - 2 * 3600,) * 2)
+    [row] = inventory.run(settled_task_only=True, apply=True, min_age_s=3600)["rows"]
+    assert row["decision"] == "quarantined"
+
+    real_time = time.time
+    for days, purged in ((1, 0), (8, 1)):
+        monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda days=days: real_time() + days * 86400))
+        assert inventory.run(settled_task_only=True, apply=True)["purged_entries"] == purged
+
+
 def test_entry_quarantined_before_the_rule_keeps_its_window_and_its_collected_files(inventory, monkeypatch):
     """Defect class (#3169): new retention code deletes, unseen, what an older sweep promised to hold for days."""
     path = inventory.root / "task-old"

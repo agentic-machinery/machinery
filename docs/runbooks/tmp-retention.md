@@ -292,13 +292,16 @@ scratch this means:
   settlement may still be at work, or could not prove the provider or one of its
   services gone. The 7-day window does not apply. One run moves the folder into
   quarantine, the next run repeats every check and deletes it. An entry that an
-  older sweep put into quarantine keeps its 7 days.
+  older sweep, or a manual run with a shorter `--min-age-hours`, put into
+  quarantine keeps its 7 days.
 - Audio, PDFs and e-books of 1 KiB or more, outside `site-packages` and
   `node_modules`, keep the whole folder in both steps. Somebody collected them,
   and nothing proves a second copy. Settlement records how many there are; the
   sweep keeps the folder as `collected_files` (`purge_collected_files` in
-  quarantine) and names the task in its summary. Move the files to their store,
-  and the next hourly run deletes the rest.
+  quarantine) and names the task in its summary. Move the files to their store.
+  Settlement then deletes the rest in its next hourly run. Where settlement does
+  not ask again (`kept`, `refused`), the sweep does: 12 quiet hours after the
+  move, then the two runs above.
 
 The pass leaves existing unattributed quarantine in place and skips
 pytest retention. The common sweep protects the managed `lu` scratch
@@ -547,7 +550,7 @@ before the rename. It holds:
 | `original_path`, `quarantine_path` | Where it was and where it now is |
 | `owner_uid`, `identity` | Owner, and device and inode (a rename keeps them) |
 | `kind`, `reason`, `task` | File or directory, why it was proven removable, owning task if any |
-| `recorded_task_scratch`, `purge_next_run` | Present for a settled task's recorded scratch; the second one means no waiting time |
+| `recorded_task_scratch`, `purge_next_run` | Present for a settled task's recorded scratch; the second one, that the next run deletes it |
 | `allocated_bytes`, `total_bytes`, `file_count` | Disk use, sum of file sizes, number of regular files |
 | `newest_mtime`, `newest_ctime` | Latest write and change anywhere inside (UTC) |
 | `digest_limit_bytes`, `digest_skipped_files`, `manifest` | Per node: relative path (`.` is the entry), type, mode, mtime (ns); files add size and SHA-256, `digest_skipped_size` above the limit (default 64 MiB, `--digest-limit-mib`), or `digest_skipped_unreadable` for owner-owned regular files without read permission inside recorded task scratch (both counted in `digest_skipped_files` and reported as `unverified_digest_skipped` on restore); symlinks add their target |

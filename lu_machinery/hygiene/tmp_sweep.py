@@ -17,8 +17,8 @@ instead of deleting it. Each step is recorded in the append-only ledger of
 leaves its path. ``restore <ledger-id>`` puts an entry back; the purge pass
 at the start of a later run deletes it only once the window (7 days by
 default) has passed and the same checks still hold. The recorded scratch of a
-settled task has no such window (#3169, operator decision 2026-12-25): the next
-run purges it. One that holds collected files (``collected_files``) stays where
+settled task that was quiet for 12 hours has no such window (#3169, operator
+decision 2026-12-25): the next run purges it. One that holds collected files (``collected_files``) stays where
 it is, named with its task.
 
 Privileged holder probe (TMPSWEEP-PRIVILEGE-1116): an unprivileged process
@@ -133,6 +133,7 @@ COLLECTED_SUFFIXES = frozenset(
 # A smaller one is a test's stand-in: the smallest real one of 447 on the host had 3,566 bytes, the largest stand-in 919.
 COLLECTED_MIN_BYTES = 1024  # not-a-parameter: tells a real file from a test stand-in
 _PACKAGE_DIRS = frozenset({"site-packages", "node_modules"})
+QUIET_S = 12 * 3600  # not-a-parameter: the sweep's default age floor, and what the next run's purge needs
 SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
 # The sweep's own per-run holding directories. The leading dot already keeps
 # them out of candidacy; recovery, not the main scan, reports their entries.
@@ -1703,8 +1704,11 @@ def quarantine_entry(
             "reason": row["reason"],
             "task": row["task"],
             **({"expiry": row["expiry"], "task_record": row["task_record"]} if row.get("expiry") else {}),
-            # Purged by the next run. An entry recorded before that rule has no such key and keeps the window.
-            **({"recorded_task_scratch": True, "purge_next_run": True} if row.get("recorded_task_scratch") else {}),
+            **({"recorded_task_scratch": True} if row.get("recorded_task_scratch") else {}),
+            # Purged by the next run. A scratch taken earlier, by a manual run with a shorter age, keeps the
+            # window, and so does an entry recorded before that rule.
+            **({"purge_next_run": True}
+               if row.get("recorded_task_scratch") and time.time() - row["newest_mtime"] >= QUIET_S else {}),
             "allocated_bytes": row["bytes"],
             **facts,
         }
@@ -1949,7 +1953,7 @@ def sweep(
     temp_root: Path = Path("/tmp"),
     task_root: Path | None = None,
     repo_root: Path | None = None,
-    min_age_s: float = 12 * 3600,
+    min_age_s: float = QUIET_S,
     scratch: ScratchPolicy | None = None,
     apply: bool = False,
     state_dir: Path | None = None,
