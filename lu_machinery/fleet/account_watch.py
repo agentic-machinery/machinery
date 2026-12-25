@@ -60,6 +60,8 @@ OVERSPEND_RATIO, OVERSPEND_MIN_PP_PER_H = 1.5, 2.0
 # Waste: an idle pool that now needs at least this burn, sustained, to use its allowance before the refill.
 # An even weekly pace is 0.6 pp/h, so a pool that merely has not started yet stays quiet.
 WASTE_REQUIRED_PP_PER_H = 1.0
+# A pool that is only watched (subscriptions.WATCH_ONLY_POOLS) is reported when it ends more than this before its reset.
+EARLY_END_S = 86400.0
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
@@ -461,6 +463,15 @@ def burn_alert(row: object, fc: Mapping[str, Any], *, now: dt.datetime) -> tuple
     return None
 
 
+def early_end(row: Mapping[str, Any]) -> str | None:
+    """The page's forecast sentence when the allowance ends more than a day before its reset, else None."""
+    forecast = subscriptions.public_forecast(row.get("unspent_headroom"))
+    if forecast["status"] != "runs_out":
+        return None
+    early_s = _number(forecast.get("resets_in_s" if forecast["reason"] == "weekly_used_up" else "short_s"))
+    return forecast["text"] if early_s is not None and early_s > EARLY_END_S else None
+
+
 def top_consumers_text(row: object) -> str:
     """The pool's heaviest tasks of the last hour in one line, built from named fields of the public projection."""
     consumers = row.get("consumers") if isinstance(row, Mapping) else None
@@ -814,6 +825,7 @@ def tick(
                 note(state, f"ledger:{now:%Y-%m-%d}", "ledger_fault", "snapshot", ["claude-cto"],
                      "Account watch: pacing ledger unavailable. Check admission before launching more work.")
 
+        cto = ["claude-cto"]
         sub_cfg, last_forecasts = (config or {}).get("subscription_pools") or {}, {}
         eligible: dict[str, float] = {}
         today = f"{now:%Y-%m-%d}"
@@ -825,6 +837,14 @@ def tick(
             fc = forecast_pool(pool, row, sub_cfg.get(pool), samples, now=now)
             if fc["projected_left_pct"] is not None:
                 last_forecasts[pool] = fc["projected_left_pct"]
+            if pool in subscriptions.WATCH_ONLY_POOLS:
+                if (ends := early_end(row)) is not None:
+                    name = next(name for name, pool_id in subscriptions.POOL_IDS.items() if pool_id == pool)
+                    key = _canonical_window_key(state, pool, row.get("weekly_resets_at"))
+                    note(state, f"early_end:{pool}:{key}", "early_end", pool, cto,
+                         f"Account watch: {name}: {ends}. The reset is at {key}.")
+                report["pools"][pool] = {**fc, "action": "watch_only", "reason": "no_work_runs_here"}
+                continue
             if fc["guard_reason"] == "stale_or_unknown":
                 note(state, f"stale:{pool}:{now:%Y-%m-%d}", "stale_reading", pool, ["claude-cto"],
                      f"Account watch: {pool} reading is stale or unknown; automatic starts paused for this pool.")
@@ -837,7 +857,7 @@ def tick(
             consumers = top_consumers_text(burn_row)
             if alert is not None and alert[0] == "overspend":
                 # At most one a day per pool while it lasts; Fleet Comms refuses a second message under the same key.
-                note(state, f"overspend:{pool}:{today}", "overspend", pool, ["claude-cto"],
+                note(state, f"overspend:{pool}:{today}", "overspend", pool, cto,
                      f"Account watch: {pool} {alert[1]} {consumers}")
             if fc["guard_reason"] is not None:
                 report["pools"][pool] = {**fc, "action": "blocked_guard", "reason": fc["guard_reason"]}

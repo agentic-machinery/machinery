@@ -570,7 +570,7 @@ def test_subscriptions_view_is_cache_only_and_marks_missing_stale_unknown(usage_
     rows = _accounts(snapshot)
     assert usage_files.probes == []
     assert [p["provider"] for p in snapshot["providers"]] == ["claude", "codex", "agy", "grok"]
-    assert set(rows) == {"Claude a", "Claude b", "Codex a", "Codex b", "AGY Gemini", "AGY Claude/GPT", "Grok+Cursor"}
+    assert set(rows) == {"Claude a", "Claude b", "Codex a", "Codex b", "AGY Gemini", "AGY Claude/GPT", "Grok bot"}
 
     claude = rows["Claude a"]
     assert (claude["reading"]["status"], claude["reading"]["age_s"]) == ("fresh", 60)
@@ -595,7 +595,7 @@ def test_subscriptions_view_is_cache_only_and_marks_missing_stale_unknown(usage_
         80.0, 97.0, "2030-01-01T15:00:00Z")
     assert (gemini["pace"]["source"], gemini["pace"]["state"], gemini["pace"]["lasts_to_reset"]) == ("computed", "deficit", False)
     assert gemini["extra_windows"] == [] and gemini["weekly"]["reset_description"] is None
-    assert [row["label"] for row in rows["Grok+Cursor"]["breakdown"]] == ["Cursor"]
+    assert [row["label"] for row in rows["Grok bot"]["breakdown"]] == ["Cursor"]
 
     for name, reason in (("Codex a", "no_reading"), ("Codex b", "no_reading")):
         row = rows[name]
@@ -603,7 +603,7 @@ def test_subscriptions_view_is_cache_only_and_marks_missing_stale_unknown(usage_
         for section in ("weekly", "pace", "session", "credits"):
             assert row[section] == {"status": "unknown", "reason": reason}, (name, section)
     assert rows["Codex a"]["reading"]["last_refresh_error"] == {"at": _NOW, "kind": "TimeoutExpired"}
-    assert rows["Grok+Cursor"]["plan"] == {"status": "unknown", "reason": "not_in_plan_facts", "name": None,
+    assert rows["Grok bot"]["plan"] == {"status": "unknown", "reason": "not_in_plan_facts", "name": None,
                                            "name_source": None}
     assert "example.invalid" not in json.dumps(snapshot)
 
@@ -620,7 +620,7 @@ def test_subscriptions_view_is_cache_only_and_marks_missing_stale_unknown(usage_
 
     # Heading cases. An ended unknown account is not a reading the panel shows.
     fresh = _heading_provider("codex", "Codex a", "fresh", 60)
-    also_fresh = _heading_provider("grok", "Grok+Cursor", "fresh", 45)
+    also_fresh = _heading_provider("claude", "Claude a", "fresh", 45)
     ended_unknown = _heading_provider("agy", "AGY Gemini", "unknown", None, reason="provider_error", ended=True)
     headers, _body = _subscription_heading(monkeypatch, [fresh, also_fresh, ended_unknown])
     assert (headers["X-Snapshot-State"], headers["X-Snapshot-Age-S"]) == ("fresh", "60.000")
@@ -994,7 +994,7 @@ def test_subscriptions_cli_prints_every_account_without_the_api(usage_files):
            "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "no_proxy": ""}
     text = subprocess.run([sys.executable, "-m", "lu_machinery.api.subscriptions"], env=env, capture_output=True,
                           text=True, timeout=60, check=True).stdout
-    for account in ("Claude a", "Claude b", "Codex a", "Codex b", "AGY Gemini", "AGY Claude/GPT", "Grok+Cursor"):
+    for account in ("Claude a", "Claude b", "Codex a", "Codex b", "AGY Gemini", "AGY Claude/GPT", "Grok bot"):
         assert f"\n{account}  [" in text, account
     assert "The Claude readings live only in the Monitor API process" in text
     assert "Muse" not in text

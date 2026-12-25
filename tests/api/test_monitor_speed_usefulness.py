@@ -160,26 +160,26 @@ const noReader = renderUsage({stale_after_s: 900, providers: [{provider: 'agy', 
 assert.match(noReader, /no sign-in reader/);
 const loginRows = subscriptionRows({providers: [
   {label: 'AGY', accounts: [{...row, account: 'AGY Gemini'}, {...row, account: 'AGY Claude/GPT'}]},
-  {label: 'Grok', accounts: [{...row, account: 'Grok+Cursor'}]},
+  {label: 'Grok', accounts: [{...row, account: 'Grok bot'}]},
 ]}, null, {state: 'ok', accounts: [{account: 'AGY', logged_in: true}, {account: 'Grok', logged_in: false}]}).groups;
 assert.match(loginRows, /Gemini account a \(Gemini\)(?:(?!<\/tr>).)*signed in/);
 assert.match(loginRows, /Gemini account a \(Claude\/GPT\)(?:(?!<\/tr>).)*signed in/);
-assert.match(loginRows, /Grok\+Cursor(?:(?!<\/tr>).)*Grok · SIGNED OUT/);
-// The closed Grok account is no sign-in anybody has to repair; another account's lost sign-in still counts.
+assert.match(loginRows, /Grok bot(?:(?!<\/tr>).)*SIGNED OUT/);
+// No work runs on the Grok account, so its sign-in stops nothing; another account's lost sign-in still counts.
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [
   {account: 'Grok', logged_in: false}, {account: 'Codex a', logged_in: false}]}).signedOut, 1);
 // A check without an answer does not hide when the login ends.
 const unchecked = {account: 'Grok', logged_in: null, reason_code: 'login_unverified', expires_at: '2099-02-03T00:00:00Z'};
-const uncheckedCell = login => subscriptionRows({providers: [{label: 'Grok', accounts: [{...row, account: 'Grok+Cursor'}]}]},
+const uncheckedCell = login => subscriptionRows({providers: [{label: 'Grok', accounts: [{...row, account: 'Grok bot'}]}]},
   null, {state: 'ok', accounts: [login]}).groups;
-assert.match(uncheckedCell(unchecked), /Grok · UNKNOWN \(login unverified\) · ends /);
+assert.match(uncheckedCell(unchecked), /UNKNOWN \(login unverified\) · ends /);
 assert.doesNotMatch(uncheckedCell({...unchecked, expires_at: null}), / · ends /);
 // A login that ended after the snapshot was taken is not shown as signed in.
 const endedLogin = {account: 'Grok', logged_in: true, expires_at: new Date(Date.now() - 60000).toISOString()};
-assert.match(uncheckedCell(endedLogin), /Grok · SIGNED OUT · ended /);
-assert.match(uncheckedCell({...endedLogin, expires_at: '2099-02-03T00:00:00Z'}), /Grok · signed in · ends /);
+assert.match(uncheckedCell(endedLogin), /SIGNED OUT · ended /);
+assert.match(uncheckedCell({...endedLogin, expires_at: '2099-02-03T00:00:00Z'}), /signed in · ends /);
 // The next snapshot, which calls it signed out, still says when it ended. A refused login has an end that means nothing.
-assert.match(uncheckedCell({...endedLogin, logged_in: false}), /Grok · SIGNED OUT · ended /);
+assert.match(uncheckedCell({...endedLogin, logged_in: false}), /SIGNED OUT · ended /);
 assert.doesNotMatch(uncheckedCell({...endedLogin, logged_in: false, expires_at: '2099-02-03T00:00:00Z'}), /SIGNED OUT · /);
 assert.equal(Machinery.summarizeSubscriptions({providers: []}, {accounts: [{...endedLogin, account: 'Codex a'},
   {account: 'Codex b', logged_in: true, expires_at: null}]}).signedOut, 1);
@@ -226,7 +226,7 @@ const named = renderAlerts({status: 'ok', heartbeat: true, alerts: [
   {alertname: 'CliHealthCheckFailed', severity: 'unknown', subject: 'Claude', starts_at: '2026-11-07T00:00:00Z'},
   {alertname: 'SubscriptionPoolRunsOutBeforeReset', severity: 'warning', subject: 'Claude b', starts_at: '2026-11-08T00:00:00Z'},
   {alertname: 'SomeFutureAlert', severity: 'critical', starts_at: '2026-11-03T00:00:00Z', title: null},
-  {alertname: 'UsagePoolRestored', severity: 'info', subject: 'Grok+Cursor', starts_at: '2026-11-04T00:00:00Z',
+  {alertname: 'UsagePoolRestored', severity: 'info', subject: 'Grok bot', starts_at: '2026-11-04T00:00:00Z',
    title: 'Pool allowance is back', meaning: 'Recovered.', next_step: 'No action needed.'}]});
 const [problems, information] = named.split('<h3>Recent information</h3>');
 assert.match(problems, /Unknown alert \(name not listed\)/);
@@ -248,7 +248,7 @@ assert.match(problems, /2026-11-11 00:00Z \(/);
 assert.match(problems, /What happens next/);
 // Good news is shown apart, never as a problem.
 assert.ok(information, 'information block');
-assert.match(information, /Pool allowance is back: Grok\+Cursor/);
+assert.match(information, /Pool allowance is back: Grok bot/);
 assert.doesNotMatch(problems, /Pool allowance is back/);
 assert.match(renderAlerts({status: 'ok', heartbeat: true, alerts: []}), /Nothing firing\./);
 assert.match(problems, /<details class="brief-subfold" data-subfold-key="alerts-more" data-rendered-state="0"><summary>and 3 more<\/summary>/);

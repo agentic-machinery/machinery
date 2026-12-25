@@ -330,6 +330,7 @@ tests/api/test_slow_request_logging.py
 tests/api/test_snapshot_collector.py
 tests/api/test_snapshot_store.py
 tests/api/test_state_roots.py
+tests/api/test_subscriptions.py
 tests/api/test_telemetry_query_api.py
 tests/api/test_test_slots_route.py
 tests/api/test_transcript_tokens_usage.py

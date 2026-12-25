@@ -536,11 +536,11 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
     for provider, label, accounts in subscriptions.PROVIDERS:
         rows = []
         for account, *_ in accounts:
-            age_s = {"Grok+Cursor": 1628.5, "Codex a": 895.0, "Codex b": 10.0}.get(account, 30.0)
+            age_s = {"Grok bot": 1628.5, "Codex a": 895.0, "Codex b": 10.0}.get(account, 30.0)
             rows.append({
                 "account": account,
                 "reading": {
-                    "status": "stale" if account == "Grok+Cursor" else "fresh",
+                    "status": "stale" if account == "Grok bot" else "fresh",
                     "age_s": age_s,
                     "read_at": (now - timedelta(seconds=age_s)).isoformat(),
                 },
@@ -918,7 +918,7 @@ def test_hot_pool_with_headroom_is_never_refused_spend(monkeypatch, tmp_path) ->
     from lu_machinery.review import capacity, reviewer_resolver
 
     now = datetime(2026, 12, 2, 13, 21, tzinfo=UTC)
-    rows = [{"account": "Grok+Cursor", **_deficit_row(now, 50.0)}, {"account": "AGY Gemini", **_deficit_row(now, 50.0)}]
+    rows = [{"account": "Grok bot", **_deficit_row(now, 50.0)}, {"account": "AGY Gemini", **_deficit_row(now, 50.0)}]
     monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings(
         lambda _pool: [(40.0, now + timedelta(hours=72), now - timedelta(hours=4.8))]))
     snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "x", "accounts": rows}]}

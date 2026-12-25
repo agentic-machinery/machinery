@@ -423,7 +423,7 @@ def test_unavailable_reset_source_does_not_read_as_empty(monkeypatch, tmp_path):
     monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda **_kwargs: {
         "providers": [{"accounts": [
             {"account": name, "reading": {"status": "fresh", "age_s": 0}, "weekly": {}, "session": {}}
-            for name in ("Claude a", "Claude b", "AGY Gemini", "AGY Claude/GPT", "Grok+Cursor")
+            for name in ("Claude a", "Claude b", "AGY Gemini", "AGY Claude/GPT", "Grok bot")
         ]}], "sources": {"usage_cache": {"status": "ok"}}, "stale_after_s": 900,
     })
     app = FastAPI()

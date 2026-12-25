@@ -313,7 +313,7 @@ function subscriptionRows(subs, budget, logins) {
           weeklyResetCell(weekly),
           weeklyLeftCell(weekly, pool, snapshotStale, subFresh),
           formatHeadroomCell(!subFresh || poolStale ? null : pool ? pool.unspent_headroom : row.unspent_headroom),
-          dispatchPaceCell(pool, poolStale),
+          row.watch_only ? text("no work runs here", "muted") : dispatchPaceCell(pool, poolStale),
           sessionCell(usage.session),
           inFlightCell(pool, poolStale),
           resetCreditsCell(pool?.reset_credits, poolStale),
@@ -446,6 +446,7 @@ const POOL_IDS_BY_LABEL = {
   "AGY b Gemini": "agy:gemini:b",
   "AGY Claude/GPT": "agy:claude_gpt",
   "AGY b Claude/GPT": "agy:claude_gpt:b",
+  "Grok bot": "grok",
 };
 const POOL_VERDICTS = {
   weekly_used_up: "EXHAUSTED · weekly window used up",

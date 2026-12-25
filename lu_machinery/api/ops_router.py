@@ -595,7 +595,7 @@ def alert_copy(alertname: str) -> dict[str, str | None] | None:
 _POOL_LABELS = {
     **{pool_id: name for name, pool_id in POOL_IDS.items()},
     "claude-a": "Claude a", "claude-b": "Claude b", "codex-a": "Codex a", "codex-b": "Codex b",
-    "grok-cursor": "Grok+Cursor", "agy": "AGY", "codex": "Codex",
+    "grok-cursor": "Grok bot", "agy": "AGY", "codex": "Codex",
 }
 _CLI_LABELS = {
     "agy": "AGY", "claude": "Claude", "codex": "Codex", "codexbar": "CodexBar",

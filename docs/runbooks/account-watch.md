@@ -99,6 +99,10 @@ role, model and share.
 | Overspend | The last hour burned at least 2 pp/h and at least 1.5 times what the pool can sustain to its refill | Once per pool per UTC day while it lasts |
 | Waste | The last hour burned nothing, no task is running on the pool, no limit above holds it, and using the rest before the refill needs at least 1 pp/h | Once per pool per refill; the 48h warning replaces it when both apply |
 
+The Grok bot account is the owner's own and is only watched (`subscriptions.WATCH_ONLY_POOLS`): no work runs on it, so
+it gets none of the notices above. `claude-cto` gets one message per weekly window when the forecast on the pages says
+that its allowance ends more than a day before the reset. An unreadable reading sends nothing.
+
 pp/h is percentage points of the weekly allowance per hour. The thresholds are constants in
 `lu_machinery/fleet/account_watch.py`.
 

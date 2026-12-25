@@ -2430,9 +2430,9 @@ def test_home_usage_ended_subscription_disappears_and_cancelled_is_marked():
     ended = {'status': 'ok', 'name': 'Plan', 'cancelled': True, 'ends_on': '2029-12-31', 'days_to_end': -1, 'ended': True}
     open_end = {'status': 'ok', 'name': 'Plan', 'cancelled': True, 'ends_on': None, 'ended': False}
     rendered = _render_home_usage(_home_subs(
-        {'provider': 'grok', 'label': 'Grok', 'accounts': [_home_account('Grok+Cursor', plan=ended)]},
+        {'provider': 'grok', 'label': 'Grok', 'accounts': [_home_account('Grok bot', plan=ended)]},
         {'provider': 'codex', 'label': 'Codex', 'accounts': [_home_account('Codex b', plan=open_end)]}))
-    assert '<td>Grok+Cursor</td>' not in rendered and 'Hidden, subscription ended: Grok+Cursor (ended 2029-12-31)' in rendered
+    assert '<td>Grok bot</td>' not in rendered and 'Hidden, subscription ended: Grok bot (ended 2029-12-31)' in rendered
     assert 'cancelled, end date not configured' in _home_row(rendered, 'Codex b')
     # Both Gemini rows belong to one subscription and render plain Gemini display labels.
     agy = [_home_account('AGY Gemini', plan=ended), _home_account('AGY Claude/GPT', plan=ended)]
@@ -2714,7 +2714,7 @@ def _assert_grok_subscription_row_recovers(monkeypatch, module, healthy):
     }
     assert failed["weekly"]["status"] == "unknown" and failed["weekly"].get("used_pct") is None
     assert secret not in json.dumps(payload)
-    assert "NO READING (grok usage http 503)" in _home_row(_render_home_usage(payload), "Grok+Cursor")
+    assert "NO READING (grok usage http 503)" in _home_row(_render_home_usage(payload), "Grok bot")
 
     cache_entry = {"usage": healthy["record"]}
     pools["Grok+Cursor"] = cache_entry
@@ -2731,7 +2731,7 @@ def _assert_grok_subscription_row_recovers(monkeypatch, module, healthy):
     recovered, payload = row()
     assert recovered["source"] == "monitor" and recovered["reading"]["status"] == "fresh"
     assert recovered["reading"]["reason_code"] is None and recovered["weekly"]["used_pct"] == 37.5
-    assert "63%</td>" in _home_row(_render_home_usage(payload), "Grok+Cursor")
+    assert "63%</td>" in _home_row(_render_home_usage(payload), "Grok bot")
 
 
 def test_path_loaded_private_module_normalizes_data(private_binding, capsys):
