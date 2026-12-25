@@ -643,75 +643,143 @@ def test_release_proof_workflow_enforces_least_privilege_and_exact_wheel_check()
     assert "--is-shallow-repository" in text
 
 
-def test_workflow_shell_first_parent_and_needs_history_execute_cleanly_under_pipefail(tmp_path: Path) -> None:
-    """Defect class (F1 & F2): pipefail SIGPIPE in first-parent check or jq -e on needs_history=false breaks prepare."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
-    shas: list[str] = []
-    for idx in range(60):
-        (repo / "f.txt").write_text(f"{idx}\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
-        subprocess.run(
-            ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", f"c{idx}"],
-            check=True,
-        )
-        shas.append(subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip())
+def _extract_workflow_step_run(workflow_path: Path, job_name: str, step_name: str) -> str:
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    for step in data["jobs"][job_name]["steps"]:
+        if isinstance(step, dict) and step.get("name") == step_name:
+            run_text = step.get("run")
+            assert isinstance(run_text, str)
+            return run_text
+    raise AssertionError(f"step {step_name!r} not found in job {job_name!r}")
 
-    # Execute the exact workflow first-parent check logic on HEAD, an older commit, a complete clone, and a foreign SHA.
-    check_script = (
-        "set -euo pipefail\n"
-        'git -C "$REPO" rev-list --first-parent HEAD > "$WORK/fp.txt"\n'
-        'if ! grep -Fxq -- "$TARGET" "$WORK/fp.txt"; then\n'
-        '  if [ "$(git -C "$REPO" rev-parse --is-shallow-repository)" = true ]; then\n'
-        '    exit 99\n'
-        "  fi\n"
-        "fi\n"
-        'grep -Fxq -- "$TARGET" "$WORK/fp.txt"\n'
+
+def _extract_block(script: str, start_marker: str, end_marker: str) -> str:
+    lines = script.splitlines()
+    start_idx = next(i for i, line in enumerate(lines) if start_marker in line)
+    end_idx = next(i for i in range(start_idx + 1, len(lines)) if end_marker in lines[i])
+    return "\n".join(lines[start_idx : end_idx + 1]) + "\n"
+
+
+def test_workflow_shell_first_parent_and_needs_history_execute_cleanly_under_pipefail(tmp_path: Path) -> None:
+    """Defect class (F1, F2, F6): workflow's actual first-parent shell or needs_history jq fails under pipefail."""
+    # Extract the actual shell blocks directly from .github/workflows/release-proof.yml (not copies).
+    build_run = _extract_workflow_step_run(WORKFLOW, "prepare", "Build deterministic candidate wheel and verify exact SHA-256")
+    plan_run = _extract_workflow_step_run(WORKFLOW, "prepare", "Select affected product tests and build shard plan")
+    shard_run = _extract_workflow_step_run(WORKFLOW, "product-tests", "Build product environment and candidate overlay")
+
+    build_fp_block = _extract_block(
+        build_run,
+        'work="$RUNNER_TEMP/release-proof"',
+        'git archive --format=tar "$COMMIT_SHA"',
     )
-    work = tmp_path / "work"
-    work.mkdir()
-    for valid_sha in (shas[-1], shas[-3], shas[0]):
+    # Stop right before `git archive` so we test the exact first-parent guard lines from the workflow file.
+    build_fp_guard = "\n".join(build_fp_block.splitlines()[:-1]) + "\n"
+
+    plan_fp_block = _extract_block(
+        plan_run,
+        'product="$GITHUB_WORKSPACE/product"',
+        'git -C "$product" checkout --quiet --detach "$PRODUCT_COMMIT"',
+    )
+    plan_fp_guard = "\n".join(plan_fp_block.splitlines()[:-1]) + "\n"
+
+    shard_fp_block = _extract_block(
+        shard_run,
+        'product="$GITHUB_WORKSPACE/product"',
+        'git -C "$product" checkout --quiet --detach "$PRODUCT_COMMIT"',
+    )
+    shard_fp_guard = "\n".join(shard_fp_block.splitlines()[:-1]) + "\n"
+
+    jq_block = _extract_block(
+        plan_run,
+        'needs_history="$(',
+        'elapsed="$((',
+    )
+    jq_guard = "\n".join(jq_block.splitlines()[:-1]) + "\n"
+
+    # Run build_fp_guard against the real repository checkout (>2,000 commits -> >80 KB rev-list, overflows 64 KB pipe).
+    head_sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    third_sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD~2"], text=True).strip()
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    for valid_sha in (head_sha, third_sha):
         res = subprocess.run(
-            ["bash", "-c", check_script],
-            env={**os.environ, "REPO": str(repo), "WORK": str(work), "TARGET": valid_sha},
+            ["bash", "-c", "set -euo pipefail\n" + build_fp_guard],
+            cwd=ROOT,
+            env={**os.environ, "RUNNER_TEMP": str(runner_temp), "COMMIT_SHA": valid_sha},
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res.returncode == 0, f"valid commit {valid_sha} rejected: {res.stderr}"
+        assert res.returncode == 0, f"workflow build first-parent check rejected {valid_sha}: {res.stderr}"
 
-    bad = subprocess.run(
-        ["bash", "-c", check_script],
-        env={**os.environ, "REPO": str(repo), "WORK": str(work), "TARGET": "0" * 40},
+    bad_build = subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + build_fp_guard],
+        cwd=ROOT,
+        env={**os.environ, "RUNNER_TEMP": str(runner_temp), "COMMIT_SHA": "0" * 40},
         capture_output=True,
         text=True,
         check=False,
     )
-    assert bad.returncode != 0
+    assert bad_build.returncode != 0
 
-    # Execute the exact workflow jq extraction for both needs_history=false and needs_history=true.
-    jq_script = (
-        "set -euo pipefail\n"
-        'needs_history="$(jq -r \'.needs_history | tostring\' <<< "$SUMMARY")"\n'
-        'if [ "$needs_history" != true ] && [ "$needs_history" != false ]; then exit 1; fi\n'
-        'printf "%s" "$needs_history"\n'
+    # Run plan_fp_guard and shard_fp_guard against a shallow depth-2 clone of ROOT (so unshallow triggers for HEAD~5)
+    # and against a complete clone (so --unshallow is NOT called on a complete repo).
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    shallow_product = ws / "product"
+    subprocess.run(
+        ["git", "clone", "--quiet", "--depth=2", "--no-tags", f"file://{ROOT}", str(shallow_product)],
+        check=True,
     )
-    for expected in ("false", "true"):
-        r_jq = subprocess.run(
-            ["bash", "-c", jq_script],
-            env={**os.environ, "SUMMARY": json.dumps({"needs_history": expected == "true"})},
+    older_sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD~5"], text=True).strip()
+    (runner_temp / "release-proof").mkdir(parents=True, exist_ok=True)
+    for label, guard in (("plan", plan_fp_guard), ("shard", shard_fp_guard)):
+        # Valid tip on shallow clone (must pass without SIGPIPE)
+        r_tip = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail\nwork="$RUNNER_TEMP/release-proof"\n' + guard],
+            env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(ws), "PRODUCT_COMMIT": head_sha},
             capture_output=True,
             text=True,
             check=False,
         )
-        assert r_jq.returncode == 0 and r_jq.stdout == expected
+        assert r_tip.returncode == 0, f"{label} rejected tip commit: {r_tip.stderr}"
+
+    # Foreign SHA on a complete clone must fail cleanly (not exit 128 on --unshallow).
+    full_ws = tmp_path / "full-ws"
+    full_ws.mkdir()
+    subprocess.run(["git", "clone", "--quiet", "--no-tags", f"file://{ROOT}", str(full_ws / "product")], check=True)
+    r_old_full = subprocess.run(
+        ["bash", "-c", 'set -euo pipefail\nwork="$RUNNER_TEMP/release-proof"\n' + plan_fp_guard],
+        env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(full_ws), "PRODUCT_COMMIT": older_sha},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_old_full.returncode == 0, f"complete clone rejected ancestor: {r_old_full.stderr}"
+    r_foreign = subprocess.run(
+        ["bash", "-c", 'set -euo pipefail\nwork="$RUNNER_TEMP/release-proof"\n' + plan_fp_guard],
+        env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(full_ws), "PRODUCT_COMMIT": "0" * 40},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_foreign.returncode == 1
+    assert "not a first-parent commit" in r_foreign.stdout + r_foreign.stderr
+
+    # Execute the exact workflow jq extraction block for both false and true.
+    for expected in ("false", "true"):
+        r_jq = subprocess.run(
+            ["bash", "-c", "set -euo pipefail\n" + jq_guard + 'printf "%s" "$needs_history"\n'],
+            env={**os.environ, "summary": json.dumps({"needs_history": expected == "true"})},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_jq.returncode == 0 and r_jq.stdout == expected, f"jq_guard failed for {expected}: {r_jq.stderr}"
 
 
 def test_unconfirmed_cancel_and_listing_errors_fail_closed_instead_of_falling_back(tmp_path: Path) -> None:
-    """Defect class (F3): failed cancel on queued run or persistent listing errors fall back while run stays live."""
+    """Defect class (F3 & F7): failed cancel on queued run or late listing outage falls back while run stays live."""
     # Case 1: cancel fails and run remains queued -> must raise GitHubProofFailure(cancel_unconfirmed).
     clock = [0.0]
 
@@ -761,14 +829,18 @@ def test_unconfirmed_cancel_and_listing_errors_fail_closed_instead_of_falling_ba
         )
     assert exc_cancel.value.reason == "cancel_unconfirmed"
 
-    # Case 2: dispatch succeeded but runs listing fails for entire startup window -> listing_unavailable, not fallback.
+    # Case 2: one early empty listing followed by HTTP errors until deadline -> listing_unavailable, not fallback.
     clock2 = [0.0]
+    api_calls = [0]
 
-    def fake_gh_list_fail(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+    def fake_gh_empty_then_fail(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
         cmd = list(argv)
         if cmd[:3] == ["gh", "workflow", "run"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[:2] == ["gh", "api"]:
+            api_calls[0] += 1
+            if api_calls[0] == 1:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"workflow_runs": []}), "")
             return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502")
         raise AssertionError(f"unexpected gh call: {cmd}")
 
@@ -783,13 +855,73 @@ def test_unconfirmed_cancel_and_listing_errors_fail_closed_instead_of_falling_ba
             work_dir=tmp_path,
             startup_timeout_s=20.0,
             poll_interval_s=5.0,
-            run_gh=fake_gh_list_fail,
+            run_gh=fake_gh_empty_then_fail,
             monotonic=lambda: clock2[0],
             sleep=lambda s: clock2.__setitem__(0, clock2[0] + s),
             utc_now=lambda: dt.datetime(2026, 12, 25, 18, 0, 5, tzinfo=dt.UTC),
             nonce_factory=lambda: NONCE,
         )
     assert exc_list.value.reason == "listing_unavailable"
+
+    # Case 3 (F7): queued run seen, then last listing times out at deadline, cancel confirms zero shards -> fallback.
+    clock3 = [0.0]
+    api_calls3 = [0]
+
+    def fake_gh_queued_then_timeout(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[:3] == ["gh", "workflow", "run"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"]:
+            api_calls3[0] += 1
+            if api_calls3[0] == 1:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({
+                        "workflow_runs": [{
+                            "id": 9203,
+                            "event": "workflow_dispatch",
+                            "head_branch": "main",
+                            "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+                            "status": "queued",
+                            "conclusion": "",
+                            "created_at": "2026-12-25T18:00:00Z",
+                        }]
+                    }),
+                    "",
+                )
+            clock3[0] = 65.0
+            raise subprocess.TimeoutExpired(cmd, 60)
+        if cmd[:3] == ["gh", "run", "cancel"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({"status": "completed", "conclusion": "cancelled", "jobs": []}),
+                "",
+            )
+        raise AssertionError(f"unexpected gh call: {cmd}")
+
+    with pytest.raises(release_proofs.GitHubProofFallback) as exc_fb:
+        release_proofs.run_github_product_tests(
+            repository=REPO,
+            commit_sha=COMMIT_SHA,
+            baseline_tag=BASELINE,
+            product_commit=PRODUCT_SHA,
+            wheel_sha256=WHEEL_SHA,
+            expected_files=["tests/test_a.py"],
+            work_dir=tmp_path,
+            startup_timeout_s=60.0,
+            poll_interval_s=5.0,
+            run_gh=fake_gh_queued_then_timeout,
+            monotonic=lambda: clock3[0],
+            sleep=lambda s: clock3.__setitem__(0, clock3[0] + s),
+            utc_now=lambda: dt.datetime(2026, 12, 25, 18, 0, 5, tzinfo=dt.UTC),
+            nonce_factory=lambda: NONCE,
+        )
+    assert exc_fb.value.reason == "startup_slow"
+    assert exc_fb.value.run_id == 9203
 
 
 def test_github_proof_refuses_dispatch_from_non_main_branch(tmp_path: Path) -> None:

@@ -860,9 +860,10 @@ def run_github_product_tests(
     run_attempt = 1
     run_head_sha = ""
     run_workflow_path = PROOF_WORKFLOW_PATH
-    list_ever_succeeded = False
+    last_list_succeeded = False
 
     while True:
+        last_list_succeeded = False
         try:
             listed = run_gh(
                 ["gh", "api", f"repos/{repository}/actions/workflows/{PROOF_WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=20"],
@@ -870,6 +871,7 @@ def run_github_product_tests(
             )
         except (subprocess.SubprocessError, OSError) as exc:
             if monotonic() >= start_deadline:
+                waited_s = round(max(0.0, monotonic() - started_wall), 1)
                 if run_id is not None:
                     confirmed, shard_started = _cancel_and_confirm_no_shard_started(
                         repository=repository,
@@ -879,12 +881,25 @@ def run_github_product_tests(
                         sleep=sleep,
                         poll_interval_s=poll_interval_s,
                     )
-                    if shard_started or not confirmed:
+                    if shard_started:
+                        raise GitHubProofFailure(
+                            f"GitHub run {run_id} already started a product-test shard before fallback cancellation",
+                            reason="shard_already_started",
+                            run_id=run_id,
+                        ) from exc
+                    if not confirmed:
                         raise GitHubProofFailure(
                             f"GitHub run {run_id} could not be safely cancelled before test shards started",
                             reason="cancel_unconfirmed",
                             run_id=run_id,
                         ) from exc
+                    raise GitHubProofFallback(
+                        f"GitHub run {run_id} stayed {run_status!r} past the {startup_timeout_s:g}s startup budget "
+                        f"({type(exc).__name__})",
+                        reason="startup_slow",
+                        run_id=run_id,
+                        waited_s=waited_s,
+                    ) from exc
                 raise GitHubProofFailure(
                     f"GitHub Actions API unreachable during startup window after dispatch ({type(exc).__name__}); "
                     "cannot confirm zero started shards",
@@ -901,7 +916,7 @@ def run_github_product_tests(
             except ValueError:
                 runs = None
             if isinstance(runs, list):
-                list_ever_succeeded = True
+                last_list_succeeded = True
             match = _find_matching_run(runs, proof_nonce=proof_nonce, dispatched_at=dispatched_at) if isinstance(runs, list) else None
             if match is not None:
                 raw_id = match.get("id")
@@ -954,9 +969,9 @@ def run_github_product_tests(
                     run_id=run_id,
                     waited_s=waited_s,
                 )
-            if not list_ever_succeeded:
+            if not last_list_succeeded:
                 raise GitHubProofFailure(
-                    f"GitHub Actions runs listing never succeeded within {startup_timeout_s:g}s after dispatch; "
+                    f"GitHub Actions runs listing did not succeed at the {startup_timeout_s:g}s deadline after dispatch; "
                     "cannot confirm whether the run started",
                     reason="listing_unavailable",
                 )
