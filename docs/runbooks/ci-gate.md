@@ -106,7 +106,7 @@ skips. The marker expression requires `repo_wide` and retains the supported
 tier's `atlas_release`, `slow` and `site_toolchain` exclusions. It does not
 broaden execution to unmarked tests or move nightly or release tests into PR CI.
 An empty selection, failed execution, stale report or missing JUnit fails CI.
-Both invocations use two pytest workers with work stealing. Invariants have
+Both invocations use one pytest worker per processor (four on a hosted runner) with work stealing. Invariants have
 a 1,500-second subprocess timeout; the combined job has a 40-minute timeout.
 The budget uses the hosted measurements on [PR #11922](https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/11922):
 twice the initial superset's observed marker wall time, rounded up to five minutes, plus the

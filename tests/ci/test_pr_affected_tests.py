@@ -139,3 +139,38 @@ def test_shard_refusal_names_the_changes_whose_move_makes_the_rest_fit(
     assert ("even on its own" in message) is any(count > 6 for count, _ in tools.values())
     if moved:
         assert plan(base, commit({path: files[path] for path in moved}), required_tests=())["run_files"]
+
+
+@pytest.mark.parametrize("flags", [[], ["--repo-wide"]])
+def test_the_run_uses_and_records_every_processor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]) -> None:
+    """Defect class: a fixed worker count leaves processors idle, or the proof names another count than the run used."""
+    from lu_machinery.ci import pr_affected_tests as module
+
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"head": {"sha": "h"}, "base": {"sha": "b"}}}), encoding="utf-8")
+    for name, value in {"GITHUB_EVENT_PATH": str(event), "EVENT_NAME": "pull_request", "GITHUB_SHA": "m",
+                        "GITHUB_REF": "refs/pull/1/merge"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr("sys.argv", ["pr_affected_tests", *flags])
+    monkeypatch.setattr(module, "product_root", lambda: tmp_path)
+    monkeypatch.setattr(module, "event_tier", lambda *_args: "admission")
+    monkeypatch.setattr(module, "git", lambda *args: b"m\n" if args[0] == "rev-parse" else b"b h\n")
+    monkeypatch.setattr(module, "plan", lambda *_args, **_kwargs: {
+        "run_files": ["tests/test_a.py"], "timeout_seconds": 480, "guards_exceed_safe_budget": False, "deferred_files": [],
+        "reason": None, "estimate_seconds": 1, "unknown_duration_files": [], "deleted_test_files": []})
+    monkeypatch.setattr(module.os, "process_cpu_count", lambda: 7)
+    started: list[str] = []
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if "pytest" in argv:
+            started.append(argv[argv.index("-n") + 1])
+            junit = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--junitxml="))
+            Path(junit).write_text('<testsuites><testsuite><testcase name="a"/></testsuite></testsuites>', encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    assert module.main() == 0
+    record = json.loads(next((tmp_path / "ci-artifacts").glob("*.json")).read_text(encoding="utf-8"))
+    assert (started, record["workers"]) == (["7"], 7)

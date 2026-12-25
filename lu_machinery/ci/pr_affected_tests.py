@@ -1184,7 +1184,9 @@ def main() -> int:
         # pytest excludes build/ by default; it contains registered invariants.
         collection = ["--override-ini=norecursedirs=.* node_modules"] if args.repo_wide else []
         timeout = 1500 if args.repo_wide else record["timeout_seconds"]
-        record.update(selection=marker, requested_paths=paths, workers=2, timeout_seconds=timeout,
+        # The time budgets were measured with two workers, so more only leave more room.
+        workers = os.process_cpu_count() or 2
+        record.update(selection=marker, requested_paths=paths, workers=workers, timeout_seconds=timeout,
                       logical_cpus=os.cpu_count(), load_average=os.getloadavg())
         stage, reason = "fresh_report", "stale_or_unwritable_report"
         output = Path("ci-artifacts")
@@ -1213,7 +1215,7 @@ def main() -> int:
                 *paths,
                 *collection,
                 "-n",
-                "2",
+                str(workers),
                 "--dist=worksteal",
                 "--max-worker-restart=0",
                 "--timeout=120",
@@ -1247,7 +1249,7 @@ def main() -> int:
             f"Candidate: {actual}\nMarker selection: {marker}\nRequested paths ({len(paths)}): "
             + ", ".join(paths)
             + "\n"
-            + f"Wall seconds: {record['wall_seconds']}; workers: 2; subprocess timeout: {timeout}s.\n"
+            + f"Wall seconds: {record['wall_seconds']}; workers: {workers}; subprocess timeout: {timeout}s.\n"
             + f"Reported cases: {len(cases)}; skipped: {record['skipped_cases']}; failed: {record['failed_cases']}; exit: {result.returncode}.\n"
             + f"Deferred changed files ({len(record['deferred_files'])}): "
             + (", ".join(record["deferred_files"]) or "none")
