@@ -672,7 +672,7 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx), view: str | None = None)
         except PlaneRootAnchorError:
             report_root = None
         started = monotonic()
-        reports = own_computers.read_own_computers(report_root, now=datetime.now(UTC))
+        reports = own_computers.read_own_computers(report_root, now=datetime.now(UTC), max_rows=MAX_DETAIL_ROWS)
         return _fleet_panel({"own_computers": reports}, unavailable=False, age_s=monotonic() - started)
 
     seats, driver_roster, external_roster = _fleet_seat_roster()

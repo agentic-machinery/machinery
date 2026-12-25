@@ -119,7 +119,7 @@ def test_report_caps_keep_the_newest_tail_and_aggregate_beyond_display_rows(
     prefix_size = mac.stat().st_size
     _write(mac, _report("first", now - timedelta(seconds=1), project="infra"), _report("last", now))
     monkeypatch.setattr(own_computers, "_MAX_FILE_BYTES", mac.stat().st_size - prefix_size + 1)
-    monkeypatch.setattr(own_computers, "_MAX_ROWS", 1)
+    monkeypatch.setattr(fleet_router, "MAX_DETAIL_ROWS", 1)
 
     snapshot = _snapshot(client)
     computer = snapshot["computers"][0]

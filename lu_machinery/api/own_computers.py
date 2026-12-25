@@ -20,14 +20,13 @@ _ACCOUNT = re.compile(r"[A-Za-z]|unknown")
 _SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write")
 _COUNTER_FIELDS = (*_TOKEN_FIELDS, "tool_calls", "errors")
-_MAX_LINE_BYTES = 4096
+_MAX_LINE_BYTES = 4096  # not-a-parameter: hard parser bound for one flat own-report.v1 record
 # The writer rotates after crossing 16 MiB. Allow the last append in that file.
 _MAX_FILE_BYTES = 16 * 1024 * 1024 + _MAX_LINE_BYTES
-_MAX_FILE_ROWS = 100_000
-_MAX_ROWS = 100
-_MAX_SAFE_INT = (1 << 53) - 1
-_WINDOW = timedelta(days=7)
-_OPEN_FOR = timedelta(hours=1)
+_MAX_FILE_ROWS = 100_000  # not-a-parameter: parser allocation ceiling for a file full of short broken lines
+_MAX_SAFE_INT = (1 << 53) - 1  # not-a-parameter: largest integer the browser can represent exactly
+_WINDOW = timedelta(days=7)  # not-a-parameter: the Fleet and Subscriptions views show a seven-day window
+_OPEN_FOR = timedelta(hours=1)  # not-a-parameter: the session-state contract defines an hour of silence
 
 
 @dataclass(frozen=True)
@@ -137,7 +136,7 @@ def _session_row(row: _Report, now: datetime) -> dict[str, Any]:
     }
 
 
-def read_own_computers(plane_root: Path | None, *, now: datetime) -> dict[str, Any]:
+def read_own_computers(plane_root: Path | None, *, now: datetime, max_rows: int) -> dict[str, Any]:
     """Project the last report per computer, tool and session within the server-time window."""
     computers = []
     accounts: dict[str, Counter[str]] = {}
@@ -157,11 +156,11 @@ def read_own_computers(plane_root: Path | None, *, now: datetime) -> dict[str, A
         reports.sort(key=lambda row: (row.state == "open" and now - row.received < _OPEN_FOR, row.received), reverse=True)
         usage = [
             {"tool": tool, "model": model, "account": account, "project": project, **totals}
-            for (tool, model, account, project), totals in sorted(groups.items())[:_MAX_ROWS]
+            for (tool, model, account, project), totals in sorted(groups.items())[:max_rows]
         ]
         computers.append({
             "computer": computer, "availability": availability, "usage": usage,
-            "sessions": [_session_row(row, now) for row in reports[:_MAX_ROWS]],
-            "usage_truncated": len(groups) > _MAX_ROWS, "sessions_truncated": len(reports) > _MAX_ROWS,
+            "sessions": [_session_row(row, now) for row in reports[:max_rows]],
+            "usage_truncated": len(groups) > max_rows, "sessions_truncated": len(reports) > max_rows,
         })
     return {"observed_at": now.isoformat(), "computers": computers, "accounts": accounts}

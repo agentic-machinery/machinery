@@ -581,7 +581,7 @@ function renderOwnComputers(report, reading, now) {
       const name = {"own-mac": "Mac", "own-windows": "Windows"}[computer.computer];
       const title = `<h4>${escapeHtml(name ?? computer.computer)}</h4>`;
       if (computer.availability === "missing") return title + '<p class="muted">No report file yet.</p>';
-      if (!["available", "partial"].includes(computer.availability)) return title + '<p class="warn">Reports unavailable.</p>';
+      if (!["available", "partial"].includes(computer.availability)) return title + '<p class="muted">Reports unavailable.</p>';
       const sessionRows = computer.sessions.map(row => [
         text(row.project), text(row.tool), text(row.model), text(row.account),
         ownSessionState(row, observedAt, age, now), text(utc(row.start)),
@@ -592,9 +592,9 @@ function renderOwnComputers(report, reading, now) {
         ownCount(row.tool_calls), ownCount(row.errors),
       ]);
       if (!sessionRows.length) return title + (computer.availability === "partial"
-        ? '<p class="warn">No usable reports in the last 7 days. Some report data could not be read.</p>'
+        ? '<p class="muted">No usable reports in the last 7 days. Some report data could not be read.</p>'
         : '<p class="muted">No reports in the last 7 days.</p>');
-      const note = computer.availability === "partial" ? '<p class="warn">Some report data could not be read. Totals are partial.</p>' : "";
+      const note = computer.availability === "partial" ? '<p class="muted">Some report data could not be read. Totals are partial.</p>' : "";
       return title + note + "<h5>Sessions</h5>"
         + table(["Project", "Tool", "Model", "Account", "State", "Started"], sessionRows, true)
         + (computer.sessions_truncated ? '<p class="muted">More sessions are recorded. Open sessions are shown first.</p>' : "")
