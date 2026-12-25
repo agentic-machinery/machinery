@@ -1097,30 +1097,31 @@ def test_pre_cut_github_proof_reused_without_dispatch_and_attaches_in_progress(t
     assert reused.passed_cases == 2
     assert "pre-cut reused" in reused.summary()
 
-    # In-progress pre-cut run: attach and wait without dispatching a duplicate.
+    # In-progress pre-cut run: attach when explicitly hinted (matching product_commit) without dispatching a duplicate.
     receipt2, ok2 = release_proofs.aggregate_and_verify_receipts(
         plan=plan, shard_receipts=_passing_shard_receipts(tmp_path, plan),
         repository=REPO, run_id=9502, run_attempt=1, run_head_sha=COMMIT_SHA,
     )
     assert ok2 is True
     view_calls = [0]
+    in_progress_row = {
+        "id": 9502, "event": "workflow_dispatch", "head_branch": "main",
+        "path": release_proofs.PROOF_WORKFLOW_PATH, "head_sha": COMMIT_SHA,
+        "run_attempt": 1, "status": "in_progress", "conclusion": "",
+        "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+        "html_url": "https://github.com/agentic-machinery/machinery/actions/runs/9502",
+        "created_at": "2026-12-25T20:58:00Z",
+    }
 
     def fake_gh_in_progress(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
         cmd = list(argv)
         if cmd[:3] == ["gh", "workflow", "run"]:
             dispatches.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["gh", "api"] and "/actions/runs/9502" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(in_progress_row), "")
         if cmd[:2] == ["gh", "api"]:
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({
-                "workflow_runs": [{
-                    "id": 9502, "event": "workflow_dispatch", "head_branch": "main",
-                    "path": release_proofs.PROOF_WORKFLOW_PATH, "head_sha": COMMIT_SHA,
-                    "run_attempt": 1, "status": "in_progress", "conclusion": "",
-                    "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
-                    "html_url": "https://github.com/agentic-machinery/machinery/actions/runs/9502",
-                    "created_at": "2026-12-25T20:58:00Z",
-                }]
-            }), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"workflow_runs": [in_progress_row]}), "")
         if cmd[:3] == ["gh", "run", "view"]:
             view_calls[0] += 1
             return subprocess.CompletedProcess(cmd, 0, json.dumps({
@@ -1136,12 +1137,20 @@ def test_pre_cut_github_proof_reused_without_dispatch_and_attaches_in_progress(t
     attached = release_proofs.run_github_product_tests(
         repository=REPO, commit_sha=COMMIT_SHA, baseline_tag=BASELINE, product_commit=PRODUCT_SHA,
         wheel_sha256=WHEEL_SHA, expected_files=files, work_dir=tmp_path / "attach",
-        reuse_existing=True, run_gh=fake_gh_in_progress, utc_now=lambda: now,
+        reuse_existing=True, preferred_run_id=9502, run_gh=fake_gh_in_progress, utc_now=lambda: now,
     )
     assert dispatches == []
     assert view_calls[0] == 1
     assert attached.run_id == 9502
     assert attached.reused is True
+
+    # F2: an unhinted in-progress run (whose product_commit is unknown) must NOT be attached to;
+    # discovery returns (None, None) so the cut dispatches a fresh proof for its own product checkout.
+    assert release_proofs.find_or_verify_existing_github_proof(
+        repository=REPO, commit_sha=COMMIT_SHA, baseline_tag=BASELINE, product_commit="e" * 40,
+        wheel_sha256=WHEEL_SHA, expected_files=files, work_dir=tmp_path / "unhinted-in-flight",
+        run_gh=fake_gh_in_progress, utc_now=lambda: now,
+    ) == (None, None)
 
 
 def test_planted_fault_missing_red_late_and_foreign_pre_cut_proofs_stop_or_fallback(tmp_path: Path) -> None:
@@ -1476,3 +1485,132 @@ def test_verify_pre_cut_canary_rejects_tampered_and_stale_receipts(
     monkeypatch.setattr(cut, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "ok\n", ""))
     task_times["canary-codex"] = "2026-12-25T10:00:00Z"
     assert cut.verify_pre_cut_canary(fake_py, now=now) is None
+
+
+def test_red_pre_cut_hint_does_not_revert_fixed_product_main_and_hold_overlap_defers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class (F1 & F3): red pre-cut hint reverts fixed product main back to broken commit, or live/pre-cut canary hold overlap fails hard."""
+    import fcntl
+
+    remote = tmp_path / "product-remote"
+    remote.mkdir()
+    subprocess.run(["git", "init", "--quiet", "-b", "main", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(remote), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(remote), "config", "user.email", "test@example.invalid"], check=True)
+    (remote / "pyproject.toml").write_text('[project]\nname = "p"\n', encoding="utf-8")
+    (remote / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (remote / "tests").mkdir()
+    (remote / "tests/test_one.py").write_text("from lu_machinery.common import test_slots\ndef test_ok(): pass\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(remote), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(remote), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "broken-A"], check=True)
+    commit_a = subprocess.check_output(["git", "-C", str(remote), "rev-parse", "HEAD"], text=True).strip()
+    (remote / "tests/test_one.py").write_text("from lu_machinery.common import test_slots\ndef test_ok(): assert True\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(remote), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(remote), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "fixed-B"], check=True)
+    commit_b = subprocess.check_output(["git", "-C", str(remote), "rev-parse", "HEAD"], text=True).strip()
+
+    work = tmp_path / "work"
+    work.mkdir()
+    product = work / "product"
+    subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", "main", remote.as_uri(), str(product)], check=True)
+    wheel = work / "lu_machinery-0.1.153-py3-none-any.whl"
+    wheel.write_bytes(b"candidate-wheel")
+    wheel_sha = hashlib.sha256(b"candidate-wheel").hexdigest()
+    state = tmp_path / "state"
+    release_proofs.write_pre_cut_record(
+        release_proofs.pre_cut_record_path(COMMIT_SHA, state_root=state),
+        {
+            "schema": release_proofs.PRE_CUT_PROOF_SCHEMA, "commit_sha": COMMIT_SHA,
+            "baseline_tag": "v0.1.152", "product_commit": commit_a, "wheel_sha256": wheel_sha,
+            "github_run_id": 77, "github_status": "dispatched",
+            "updated_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    )
+
+    # Planted fault (F1): run 77 on GitHub ended red (conclusion=failure); cut MUST keep fixed commit B.
+    gh_probed: list[list[str]] = []
+
+    def fake_probe_red(argv: Sequence[str], _t: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        gh_probed.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+            "id": 77, "event": "workflow_dispatch", "head_branch": "main",
+            "path": release_proofs.PROOF_WORKFLOW_PATH, "run_attempt": 1,
+            "status": "completed", "conclusion": "failure",
+            "display_title": f"Release proof {COMMIT_SHA} ({NONCE})",
+            "created_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }), "")
+
+    monkeypatch.setattr(release_proofs, "_default_run_gh", fake_probe_red)
+    assert release_proofs.is_hinted_run_reusable(repository=REPO, run_id=77, commit_sha=COMMIT_SHA) is False
+    assert len(gh_probed) == 1 and "/actions/runs/77" in gh_probed[0][2]
+
+    seen_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(release_cut.Cut, "release_targets", lambda *_: ({"lu_machinery/common/test_slots.py"}, {"lu_machinery/common/test_slots.py": b""}))
+
+    def fake_run_gh_proof(**kwargs):
+        seen_calls.append(kwargs)
+        return release_proofs.GitHubProofResult(
+            run_id=88, run_url="https://github.com/agentic-machinery/machinery/actions/runs/88",
+            shards=1, selected_files=("tests/test_one.py",), passed_cases=1, skipped_cases=0,
+            wall_seconds=10.0, runner_minutes=1, wheel_sha256=wheel_sha, commit_sha=COMMIT_SHA,
+            product_commit=kwargs["product_commit"], baseline_tag="v0.1.152", proof_nonce=NONCE,
+        )
+
+    monkeypatch.setattr(release_proofs, "run_github_product_tests", fake_run_gh_proof)
+    cut = release_cut.Cut(
+        work=work, dry_run=True, machinery_remote="https://github.com/agentic-machinery/machinery.git",
+        product_remote="https://github.com/learn-ukrainian/learn-ukrainian.github.io.git",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="agy/test",
+        head=COMMIT_SHA, baseline="0.1.152", pre_cut_state_root=state,
+    )
+    cut.affected_product_tests(Path("/usr/bin/python3"), product, wheel)
+    assert len(gh_probed) == 2
+    assert subprocess.check_output(["git", "-C", str(product), "rev-parse", "HEAD"], text=True).strip() == commit_b
+    assert seen_calls[0]["product_commit"] == commit_b
+    assert seen_calls[0]["preferred_run_id"] is None
+
+    # F3a: execute_pre_cut skips live canary if release-cut.lock becomes held before canary starts.
+    lock_file = tmp_path / "release-cut.lock"
+    with lock_file.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cut_pre = release_cut.Cut(
+            work=work, dry_run=False, machinery_remote="https://github.com/agentic-machinery/machinery.git",
+            product_remote="https://github.com/learn-ukrainian/learn-ukrainian.github.io.git",
+            machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+            host_python=Path("/usr/bin/python3"), primary=tmp_path, alert=False, x_agent="",
+            head=COMMIT_SHA, baseline="0.1.152", pre_cut_state_root=state, cut_lock_path=lock_file,
+        )
+        monkeypatch.setattr(cut_pre, "preflight", lambda: (release_cut.Decision("cut", "ok", "0.1.153"), ["feat: a (#1)"], "0.1.153"))
+        monkeypatch.setattr(cut_pre, "build", lambda *_: {"wheel": wheel})
+        monkeypatch.setattr(cut_pre, "_pre_cut_canary_ready", lambda: False)
+        monkeypatch.setattr(cut_pre, "contract_canary", lambda: pytest.fail("pre-cut must skip live canary when release-cut.lock is held"))
+        assert release_cut.execute_pre_cut(cut_pre, skip_github=True) == 0
+
+    # F3b: execute defers cleanly (CutNotAdmittedError) when contract_canary hits release_hold_active.
+    work_f3 = tmp_path / "f3-work"
+    for name in ("dist", "wheelhouse", "product"):
+        (work_f3 / name).mkdir(parents=True)
+    sums, lock = work_f3 / "dist/SHA256SUMS", work_f3 / "wheelhouse/consumer.lock"
+    sums.write_text("sums\n", encoding="utf-8")
+    lock.write_text("lock\n", encoding="utf-8")
+    cut_f3 = release_cut.Cut(
+        work=work_f3, dry_run=False, machinery_remote="", product_remote="",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian.github.io",
+        host_python=tmp_path / "python", primary=tmp_path, alert=False, x_agent="agy/test", head=COMMIT_SHA,
+    )
+    monkeypatch.setattr(cut_f3, "preflight", lambda: (release_cut.Decision("cut", "ok", "0.1.153"), ["feat: x (#1)"], "0.1.153"))
+    monkeypatch.setattr(cut_f3, "report_release_milestones", lambda **_k: None)
+    monkeypatch.setattr(cut_f3, "build", lambda *_: {"sums": sums, "wheel": wheel})
+    monkeypatch.setattr(cut_f3, "wheelhouse", lambda *_: lock)
+    monkeypatch.setattr(cut_f3, "install", lambda *_: work_f3 / "accept/bin/python")
+    monkeypatch.setattr(cut_f3, "verify_pre_cut_canary", lambda *_: None)
+    monkeypatch.setattr(cut_f3, "affected_product_tests", lambda *_: "1 file(s)")
+    monkeypatch.setattr(cut_f3, "node_provision", lambda *_: {"prefix": str(work_f3 / "accept/node"), "node": "node", "npm": "npm", "node_version": "22", "npm_version": "10"})
+    for step in ("node_refusals", "node_isolation", "resources"):
+        monkeypatch.setattr(cut_f3, step, lambda *_a, **_k: None)
+    monkeypatch.setattr(cut_f3, "contract_canary", lambda: subprocess.CompletedProcess([], 2, "", "needs-contract-canary: release_hold_active\n"))
+    with pytest.raises(release_cut.CutNotAdmittedError, match="release hold is active"):
+        release_cut.execute(cut_f3)

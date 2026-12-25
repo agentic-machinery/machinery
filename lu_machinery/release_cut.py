@@ -2549,6 +2549,7 @@ class Cut:
     proof_max_age_s: float = release_proofs.DEFAULT_PROOF_MAX_AGE_S
     reuse_pre_cut: bool = True
     skip_canary_preflight: bool = False
+    cut_lock_path: Path | None = None
     deferred_result: SlotDeferredResult | None = field(default=None, init=False)
     _consumer_lock: Path | None = field(default=None, init=False)
     _log_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -3611,17 +3612,25 @@ class Cut:
                     if state_dir is not None and _SHA40.fullmatch(self.head)
                     else None
                 )
+                raw_run_id = hint.get("github_run_id") if hint is not None else None
+                hint_run_id = raw_run_id if isinstance(raw_run_id, int) and not isinstance(raw_run_id, bool) and raw_run_id > 0 else None
                 if (
                     hint is not None
                     and hint.get("wheel_sha256") == wheel_sha
                     and hint.get("baseline_tag") == f"v{self.baseline}"
+                    and hint.get("github_status") in ("verified", "dispatched")
+                    and hint_run_id is not None
+                    and release_proofs.is_hinted_run_reusable(
+                        repository=self.machinery_repo,
+                        run_id=hint_run_id,
+                        commit_sha=self.head,
+                        max_age_s=self.proof_max_age_s,
+                    )
                     and self._align_product_to_pre_cut(product, hint)
                 ):
                     product_head = self.git(product, "rev-parse", "HEAD")
                     selected, imports, reads = _runnable_product_tests(product, targets, shipped)
-                    raw_run_id = hint.get("github_run_id")
-                    if isinstance(raw_run_id, int) and not isinstance(raw_run_id, bool) and raw_run_id > 0:
-                        preferred_run_id = raw_run_id
+                    preferred_run_id = hint_run_id
             try:
                 proof = release_proofs.run_github_product_tests(
                     repository=self.machinery_repo,
@@ -5435,6 +5444,11 @@ def execute(cut: Cut) -> int:
             raise CutError(f"contract canary did not run: {outcome}")
         table = [line for line in outcome.stdout.splitlines() if re.match(r"^[a-z]+: (PASS|FAIL)", line)]
         if outcome.returncode:
+            combined = f"{outcome.stdout}\n{outcome.stderr}"
+            if "release_hold_active" in combined and not cut.tag_pushed:
+                raise CutNotAdmittedError(
+                    "contract canary deferred: release hold is active (another canary is running; nothing tagged or published)"
+                )
             raise CutError("contract canary failed: " + "; ".join(table or outcome.stderr.strip().splitlines()[-5:]))
         cut.say("contract canary: " + ("; ".join(table) if table else "dry-run plan printed, no live proof"))
     # Before the tag, in the equivalent local adoption tree (candidate snapshot + adopted manifest) with a fresh
@@ -5516,6 +5530,22 @@ def execute(cut: Cut) -> int:
     return 0
 
 
+def _release_cut_lock_is_held(lock_path: Path | None) -> bool:
+    """Non-blocking probe: True when a live release cut currently holds ``release-cut.lock``."""
+    if lock_path is None:
+        return False
+    try:
+        with lock_path.open("a") as cut_lock:
+            try:
+                fcntl.flock(cut_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(cut_lock, fcntl.LOCK_UN)
+    except OSError:
+        return False
+    return False
+
+
 def execute_pre_cut(
     cut: Cut,
     *,
@@ -5578,18 +5608,39 @@ def execute_pre_cut(
 
     from concurrent.futures import ThreadPoolExecutor
 
+    preferred_run_id = cut.proof_run_id
+    if cut.reuse_pre_cut and preferred_run_id is None and state_root is not None and _SHA40.fullmatch(cut.head):
+        existing_hint = release_proofs.read_pre_cut_record(cut.head, state_root=state_root, max_age_s=cut.proof_max_age_s)
+        raw_rid = existing_hint.get("github_run_id") if existing_hint is not None else None
+        if (
+            existing_hint is not None
+            and existing_hint.get("wheel_sha256") == wheel_sha
+            and existing_hint.get("baseline_tag") == f"v{cut.baseline}"
+            and existing_hint.get("product_commit") == product_head
+            and isinstance(raw_rid, int) and not isinstance(raw_rid, bool) and raw_rid > 0
+            and release_proofs.is_hinted_run_reusable(
+                repository=cut.machinery_repo, run_id=raw_rid, commit_sha=cut.head, max_age_s=cut.proof_max_age_s,
+            )
+        ):
+            preferred_run_id = raw_rid
+
+    started_run: list[tuple[int, str]] = []
+
     def run_github() -> release_proofs.GitHubProofResult | None:
         if skip_github or cut.dry_run or not selected:
             return None
+
+        def _record_started(rid: int, nonce: str) -> None:
+            started_run.append((rid, nonce))
+            _save_hint(github_run_id=rid, github_proof_nonce=nonce, github_status="dispatched", canary_verified=False)
+
         return release_proofs.run_github_product_tests(
             repository=cut.machinery_repo, commit_sha=cut.head, baseline_tag=f"v{cut.baseline}",
             product_commit=product_head, wheel_sha256=wheel_sha, expected_files=selected,
             work_dir=cut.work, workflow_ref=cut.github_workflow_ref, shards=cut.github_proof_shards,
             startup_timeout_s=cut.github_startup_timeout_s, reuse_existing=cut.reuse_pre_cut,
-            preferred_run_id=cut.proof_run_id, max_age_s=cut.proof_max_age_s,
-            on_run_started=lambda rid, nonce: _save_hint(
-                github_run_id=rid, github_proof_nonce=nonce, github_status="dispatched", canary_verified=False,
-            ),
+            preferred_run_id=preferred_run_id, max_age_s=cut.proof_max_age_s,
+            on_run_started=_record_started,
             say=cut.say,
         )
 
@@ -5598,6 +5649,9 @@ def execute_pre_cut(
             return None
         if not cut.dry_run and cut.reuse_pre_cut and cut._pre_cut_canary_ready():
             return "reused"
+        if not cut.dry_run and _release_cut_lock_is_held(cut.cut_lock_path):
+            cut.say("pre-cut contract canary skipped: a live release cut holds release-cut.lock")
+            return "skipped_live_cut"
         return cut.contract_canary()
 
     with ThreadPoolExecutor(max_workers=2) as pool:  # not-a-parameter: fixed 2-task parallel join (GitHub proof + canary)
@@ -5606,6 +5660,10 @@ def execute_pre_cut(
         try:
             gh_outcome = gh_fut.result()
         except (release_proofs.GitHubProofFailure, release_proofs.GitHubProofFallback, CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            if started_run:
+                rid, nonce = started_run[-1]
+                with suppress(OSError, ValueError):
+                    _save_hint(github_run_id=rid, github_proof_nonce=nonce, github_status="failed", canary_verified=False)
             raise CutError(f"pre-cut GitHub proof failed: {exc}") from exc
         try:
             canary_outcome = canary_fut.result()
@@ -5616,6 +5674,8 @@ def execute_pre_cut(
     if canary_outcome == "reused":
         canary_ok = True
         cut.say(f"pre-cut contract canary: reused verified receipts for {cut.head[:12]}")
+    elif canary_outcome == "skipped_live_cut":
+        canary_ok = False
     elif isinstance(canary_outcome, subprocess.CompletedProcess):
         table = [line for line in canary_outcome.stdout.splitlines() if re.match(r"^[a-z]+: (PASS|FAIL)", line)]
         if canary_outcome.returncode:
@@ -5664,13 +5724,10 @@ def _locked_run(args: argparse.Namespace) -> int:
         if is_pre_cut:
             # Never contend with an active live cut; exit cleanly when release-cut.lock is held.
             cut_lock_path = Path(common) / "release-cut.lock"
-            with cut_lock_path.open("a") as cut_lock:
-                try:
-                    fcntl.flock(cut_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    print("pre-cut skipped: a live release cut holds release-cut.lock", file=sys.stderr)
-                    return 0
-                fcntl.flock(cut_lock, fcntl.LOCK_UN)
+            if _release_cut_lock_is_held(cut_lock_path):
+                print("pre-cut skipped: a live release cut holds release-cut.lock", file=sys.stderr)
+                return 0
+            args.cut_lock_path = cut_lock_path
         return _run(args)
 
 
@@ -6295,7 +6352,8 @@ def _run(args: argparse.Namespace) -> int:
                   github_proof_shards=getattr(args, "github_shards", release_proofs.DEFAULT_SHARDS),
                   proof_run_id=getattr(args, "proof_run_id", None),
                   reuse_pre_cut=not bool(getattr(args, "no_reuse_pre_cut", False)),
-                  skip_canary_preflight=bool(args.command == "pre-cut" and skip_canary))
+                  skip_canary_preflight=bool(args.command == "pre-cut" and skip_canary),
+                  cut_lock_path=getattr(args, "cut_lock_path", None))
         cut.say(f"work directory {work}")
         name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
         if name and email:

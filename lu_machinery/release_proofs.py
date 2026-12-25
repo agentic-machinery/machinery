@@ -890,6 +890,49 @@ def _build_verified_result(
     )
 
 
+def _gh_json_call(
+    run_gh: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]], argv: Sequence[str],
+) -> object:
+    try:
+        proc = run_gh(argv, _GH_COMMAND_TIMEOUT_S)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return json_depth.loads(proc.stdout, max_depth=_JSON_DEPTH)
+    except ValueError:
+        return None
+
+
+def is_hinted_run_reusable(
+    *, repository: str, run_id: int, commit_sha: str, max_age_s: float = DEFAULT_PROOF_MAX_AGE_S,
+    run_gh: Callable[[Sequence[str], float], subprocess.CompletedProcess[str]] | None = None,
+    utc_now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+) -> bool:
+    """True only if ``run_id`` is a fresh attempt-1 main workflow_dispatch run that succeeded or is still running."""
+    run_obj = _gh_json_call(run_gh or _default_run_gh, ["gh", "api", f"repos/{repository}/actions/runs/{run_id}"])
+    if not isinstance(run_obj, dict) or _run_int_id(run_obj) != run_id:
+        return False
+    title = str(run_obj.get("display_title") or run_obj.get("displayTitle") or "")
+    if (
+        str(run_obj.get("event") or "") != "workflow_dispatch"
+        or (run_obj.get("head_branch") or run_obj.get("headBranch")) != "main"
+        or str(run_obj.get("path") or PROOF_WORKFLOW_PATH) != PROOF_WORKFLOW_PATH
+        or parse_proof_title(title, expected_commit=commit_sha) is None
+        or _run_attempt(run_obj) != 1
+    ):
+        return False
+    created_at = _parse_iso_utc(run_obj.get("created_at") or run_obj.get("createdAt"))
+    if created_at is None:
+        return False
+    age_s = (utc_now().astimezone(dt.UTC) - created_at).total_seconds()
+    if age_s > max_age_s or age_s < -_DISPATCH_CLOCK_SKEW_S:
+        return False
+    status = str(run_obj.get("status") or "")
+    return status != "completed" or str(run_obj.get("conclusion") or "") == "success"
+
+
 def find_or_verify_existing_github_proof(
     *,
     repository: str,
@@ -931,20 +974,8 @@ def find_or_verify_existing_github_proof(
     candidates: list[tuple[Mapping[str, object], bool]] = []
     seen_ids: set[int] = set()
 
-    def _gh_json(argv: Sequence[str]) -> object:
-        try:
-            proc = run_gh(argv, _GH_COMMAND_TIMEOUT_S)
-        except (subprocess.SubprocessError, OSError):
-            return None
-        if proc.returncode != 0:
-            return None
-        try:
-            return json_depth.loads(proc.stdout, max_depth=_JSON_DEPTH)
-        except ValueError:
-            return None
-
     if preferred_run_id is not None:
-        run_obj = _gh_json(["gh", "api", f"repos/{repository}/actions/runs/{preferred_run_id}"])
+        run_obj = _gh_json_call(run_gh, ["gh", "api", f"repos/{repository}/actions/runs/{preferred_run_id}"])
         if isinstance(run_obj, dict) and (rid := _run_int_id(run_obj)) is not None:
             candidates.append((run_obj, True))
             seen_ids.add(rid)
@@ -955,8 +986,9 @@ def find_or_verify_existing_github_proof(
             )
 
     if not (preferred_run_id is not None and require_existing):
-        payload = _gh_json(
-            ["gh", "api", f"repos/{repository}/actions/workflows/{PROOF_WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=20"]
+        payload = _gh_json_call(
+            run_gh,
+            ["gh", "api", f"repos/{repository}/actions/workflows/{PROOF_WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=20"],
         )
         raw_runs = payload.get("workflow_runs", []) if isinstance(payload, dict) else []
         if isinstance(raw_runs, list):
@@ -1014,6 +1046,10 @@ def find_or_verify_existing_github_proof(
                     f"pre-cut GitHub proof run {run_id} is not completed yet (status={run_status!r})",
                     reason="proof_incomplete", run_id=run_id,
                 )
+            if not explicit:
+                # An unhinted in-flight run's product_commit is unknown until it finishes; dispatch for this checkout.
+                log(f"product tests on GitHub: skipping unhinted in-progress run {run_id} ({run_status})")
+                continue
             log(f"product tests on GitHub: attaching to in-progress pre-cut run {run_id} ({run_status})")
             return None, run_obj
 
@@ -1072,7 +1108,7 @@ def find_or_verify_existing_github_proof(
             log(f"product tests on GitHub: skipping run {run_id} for different product/baseline")
             continue
 
-        view_data = _gh_json(["gh", "run", "view", str(run_id), "-R", repository, "--json", "jobs,url"])
+        view_data = _gh_json_call(run_gh, ["gh", "run", "view", str(run_id), "-R", repository, "--json", "jobs,url"])
         jobs: list[Mapping[str, object]] = []
         if isinstance(view_data, dict):
             run_url = str(view_data.get("url") or run_url)
