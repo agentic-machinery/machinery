@@ -13,9 +13,12 @@ from datetime import UTC, date, datetime
 from functools import cached_property, lru_cache
 from pathlib import Path, PurePosixPath
 
+from markdown_it import MarkdownIt
+
 from lu_machinery.api import page_life
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.docs import catalogue
+from lu_machinery.review.security_paths import is_security_sensitive_change
 
 SETTINGS = "docs/knowledge/docs-as-code.yaml"
 REGISTER = "docs/decisions/decisions.yaml"
@@ -105,7 +108,7 @@ def strings(values: object, source: str) -> list[str]:
 def settings(tree: Tree) -> dict:
     data = tree.yaml(SETTINGS)
     require(type(data.get("version")) is int and data["version"] == 1
-            and not data.keys() - {"version", "mappings", "tables", "exclusions", "code_roots", "deferrable", "deferrals"},
+            and not data.keys() - {"version", "mappings", "tables", "exclusions", "code_roots", "protected", "deferrable", "deferrals"},
             f"Use version 1 and supported fields in {SETTINGS}.")
     for section in ("mappings", "tables"):
         rows = data.setdefault(section, {})
@@ -118,11 +121,15 @@ def settings(tree: Tree) -> dict:
             require(strings(docs, SETTINGS), f"Name the document for {key} in {SETTINGS}.")
             for doc in docs:
                 path_name(doc)
-    for field in ("exclusions", "code_roots", "deferrable"):
+    for field in ("exclusions", "code_roots", "protected", "deferrable"):
         for path in strings(data.setdefault(field, []), SETTINGS):
             path_name(path, directory=field != "deferrable")
             if field == "code_roots":
                 require(path.endswith("/"), f"End code root {path} with a slash in {SETTINGS}.")
+    for path in data["deferrable"]:
+        require(not is_security_sensitive_change([path]) and not path.startswith(WORKFLOWS + "/")
+                and not any(matches(path, p) for p in data["protected"]),
+                f"Remove protected path {path} from deferrable in {SETTINGS}.")
     require(isinstance(data.setdefault("deferrals", {}), dict), f"Supply a deferrals mapping in {SETTINGS}.")
     return data
 
@@ -178,6 +185,8 @@ def obligations(config: dict, flows: dict) -> dict[str, object]:
         items[f"exclusion:{path}"] = True
     for path in config["code_roots"]:
         items[f"root:{path}"] = True
+    for path in config["protected"]:
+        items[f"protected:{path}"] = True
     for kind, flow in flows.items():
         items[f"workflow:{kind}"] = (flow["pages"], flow["url_template"], [s["id"] for s in flow["steps"]])
         for step in flow["steps"]:
@@ -213,6 +222,10 @@ def matches(path: str, target: str) -> bool:
     return path.startswith(target) if target.endswith("/") else path == target
 
 
+def present(tree: Tree, key: str) -> bool:
+    return any(p.startswith(key) for p in tree.files) if key.endswith("/") else key in tree.files
+
+
 def lookup(tree: Tree, path: str) -> dict:
     path_name(path)
     config = settings(tree)
@@ -246,23 +259,40 @@ def check_table(text: str, doc: str, flow: dict) -> None:
     first, last = expected.splitlines()[0], expected.splitlines()[-1]
     require(text.count(first) == text.count(last) == 1 and f"\n{expected}\n" in f"\n{text}\n",
             f"Regenerate the step table in {doc} from {flow['workflow_file']}.")
-    negative = False
-    for line in text.splitlines():
-        heading = re.match(r"^ {0,3}#{1,6}\s+(.+)", line)
-        if heading:
-            negative = bool(re.search(r"not part of (?:the )?work|optional|skipped|out of scope", line, re.I))
+    section = 0
+    negative_list = False
+    tokens = MarkdownIt().parse(text)
+    for index, token in enumerate(tokens):
+        if token.type != "inline":
+            continue
+        line = " ".join(token.content.replace("*", "").replace("_", " ").replace("`", "").split()).lower()
+        negative = re.search(r"\b(?:not part of (?:the )?work|optional|skipped|out of scope)\b", line)
+        previous = tokens[index - 1]
+        if previous.type == "heading_open":
+            level = int(previous.tag[1])
+            if not section or level <= section:
+                section = level if negative else 0
+        if token.level <= 2:
+            negative_list = bool(negative and line.endswith(":"))
+        conflict = re.search(r"\b(?:(?:is|are) (?:optional|not required)|not part of (?:the )?work|can be skipped|"
+                             r"(?:^|may |can )skip)\b", line)
+        if not (section or negative_list or conflict):
+            continue
         for step in flow["steps"]:
-            terms = (step["id"], step["id"].replace("_", " "), step["title"])
+            terms = (step["id"].replace("_", " "), step["title"].replace("_", " "))
             if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", line, re.I) for term in terms):
-                require(not negative and not re.search(r"not part of (?:the )?work|is optional|can be skipped", line, re.I),
-                        f"Remove the contradiction about required step {step['id']} in {doc}.")
+                raise ValueError(f"Remove the contradiction about required step {step['id']} in {doc}.")
 
 
 def content(text: str) -> str:
     # Ignore calendar dates, date metadata and whitespace, including a newly added verification line.
-    text = re.sub(r"(?im)^[ \t]*(?:date|last[_ -](?:verified|updated|reviewed)|review_by|updated)\s*:.*$", "", text)
-    text = re.sub(r"(?m)^---[ \t]*$", "", text)
-    return " ".join(re.sub(r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b", "", text).split())
+    month = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?"
+    text = re.sub(rf"(?i)\b(?:\d{{1,2}} {month}|{month} \d{{1,2}}),? \d{{4}}\b", "", text)
+    text = re.sub(r"\b(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})"
+                  r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[-+]\d{2}:?\d{2})?)?\b", "", text)
+    lines = (line.strip(" -:.*_`") for line in text.splitlines())
+    metadata = r"(?:date|(?:last[_ -])?(?:verified|updated|reviewed)|review_by)(?: on| \(UTC\))?"
+    return " ".join(" ".join(line for line in lines if not re.fullmatch(metadata, line, re.I)).split())
 
 
 def part(path: str, roots: set[str]) -> str:
@@ -323,16 +353,20 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
 
     mappings = after["mappings"]
     for key, docs in mappings.items():
-        require(any(matches(p, key) for p in head.files), f"Restore {key} or move its mapping in {SETTINGS}.")
+        require(present(head, key), f"Restore {key} or move its mapping in {SETTINGS}.")
         for doc in docs:
             require(doc in head.files and doc != key and doc not in (SETTINGS, REGISTER),
                     f"Restore {doc} as a separate document for {key} in {SETTINGS}.")
 
-    changed = {p for p, oid in head.files.items() if base.files.get(p) != oid}
-    reason = git(head.repo, "log", "-1", "--no-merges", "--format=%(trailers:key=Doc-Impact,valueonly)",
+    changed = {p for p in head.files.keys() | base.files.keys() if base.files.get(p) != head.files.get(p)}
+    reason = git(head.repo, "log", "--no-merges", "--format=%(trailers:key=Doc-Impact,valueonly)",
                  f"{base.sha}..{head.sha}").decode().strip()
     waived = bool(re.fullmatch(r"none \([^\r\n()]*\w[^\r\n()]*\)", reason))
     allowed = deferred(before, after, today, warnings)
+    for path in before["deferrals"].keys() - after["deferrals"].keys():
+        docs = [doc for k, paths in mappings.items() if matches(path, k) for doc in paths]
+        require(docs and all(updated(doc) for doc in mappings.get(path, docs)),
+                f"Update the document for {path} before clearing its deferral in {SETTINGS}.")
     if waived:
         warnings.append(f"Reviewer must confirm Doc-Impact: {reason}.")
     additions: dict[str, set[str]] = {}
@@ -348,7 +382,7 @@ def impact(base: Tree, head: Tree, before: dict, after: dict, flows: dict,
             added = additions.setdefault(unit, set())
             added.update(doc for doc in direct or nearby if doc not in base.files)
             require(len(added) <= 1, f"Keep one new document for {unit} in {SETTINGS}.")
-            if path in prior and not direct and not waived and not any(updated(doc) for doc in nearby):
+            if unit in old and not direct and not waived and path not in allowed and not any(updated(doc) for doc in nearby):
                 errors.append(f"Update the document for {unit} and map it in {SETTINGS}.")
         if not direct and nearby:
             warnings.append(f"Check {', '.join(nearby)} because only its directory matches {path}.")
@@ -404,8 +438,8 @@ def check(base: Tree, head: Tree) -> tuple[list[str], list[str], dict]:
     for key, value in prior.items():
         if key.startswith("mappings:") and key not in candidate:
             _, previous, doc = key.split(":")
-            if previous in base.files and previous not in head.files and any(
-                path in head.files and path not in base.files and doc in docs
+            if present(base, previous) and not present(head, previous) and any(
+                present(head, path) and not present(base, path) and doc in docs
                 for path, docs in after["mappings"].items()
             ):
                 continue

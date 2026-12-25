@@ -60,7 +60,9 @@ parts, update the document for just the affected part, adding at most one
 new document per part, and map it in the settings.
 
 Only ordinary code listed under `deferrable` in the trusted base is eligible
-for an urgent deferral. Never list safety or publication code. Eligibility
+for an urgent deferral. List repository-specific safety and publication paths
+under `protected`. They cannot be deferred, and the same holds for workflow
+definitions and the security review inventory. Eligibility
 needs a linked decision naming `deferrable:<path>`. Under `deferrals`, map
 the eligible path to `owner`, `reason` and `due` (an ISO date within seven
 days). Remove the entry when the document lands.
