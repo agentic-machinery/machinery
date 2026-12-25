@@ -942,7 +942,7 @@ def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision
     })
     monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: JSONResponse(
         {"registry_available": True, "reporting_policy_available": True, "coordinators": [
-            {"name": "Monitor", "state": "running", "attention": False, "blocker": "Owner decision text"},
+            {"name": "Monitor", "state": "running", "roster_state": "assigned", "attention": False, "blocker": "Owner decision text"},
         ]},
         headers={"X-Snapshot-Age-S": "5", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh"},
     ))
@@ -1033,7 +1033,8 @@ def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision
 
 def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(tmp_path, monkeypatch, clean_caches):
     """Defect class: routine dependency PRs or late-report coordinators outrank real blockers, blocker prose cuts
-    mid-sentence, or brief invents a work-failure count when Telemetry work_health is absent."""
+    mid-sentence, a coordinator that ended still blocks with its old words, or brief invents a work-failure count when
+    Telemetry work_health is absent."""
     from fastapi.responses import JSONResponse
 
     from lu_machinery.api import config as api_config
@@ -1067,7 +1068,9 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
     monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: JSONResponse(
         {"registry_available": True, "reporting_policy_available": True, "coordinators": [
             {"name": "A1 lessons", "state": "running", "attention": True, "report_state": "overdue", "blocker": None},
-            {"name": "Machinery", "state": "missing", "attention": True, "report_state": "ok",
+            {"name": "Ended", "state": "missing", "roster_state": "ended", "attention": False, "blocker": "An old blocker"},
+            {"name": "CTO", "state": "missing", "roster_state": "ended", "attention": True, "blocker": "Another old blocker"},
+            {"name": "Machinery", "state": "running", "roster_state": "assigned", "attention": False, "report_state": "ok",
              "blocker": "Step-four #2796 AC-02 asks for a configured 4,000-character default. The current prepare validator reads a constant."},
         ]},
         headers={"X-Snapshot-Age-S": "5", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh"},
@@ -1098,6 +1101,7 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
     brief = orient_steering.build_brief(ctx, now=_NOW)
     items = brief["blocked"]["items"]
     assert [i["title"] for i in items] == [
+        "CTO",
         "Machinery",
         "Major blocker",
         "Minor blocker",
@@ -1107,10 +1111,11 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
         "2 automated dependency updates",
     ]
     # Sentence-boundary cut: ends cleanly at "default." without "The…".
-    assert items[0]["detail"] == "not running · Step-four #2796 AC-02 asks for a configured 4,000-character default."
-    assert items[5]["detail"] == "late report (overdue)"
-    assert items[6]["count"] == 2
-    assert brief["blocked"]["total"] == 8  # 6 individual + 2 collapsed dep PRs
+    assert items[0]["detail"] == "not running"
+    assert items[1]["detail"] == "Step-four #2796 AC-02 asks for a configured 4,000-character default."
+    assert items[6]["detail"] == "late report (overdue)"
+    assert items[7]["count"] == 2
+    assert brief["blocked"]["total"] == 9  # 7 individual + 2 collapsed dep PRs
     # Telemetry without work_health must stay unknown rather than inventing a second count.
     assert brief["machinery"]["failures"]["state"] == "unknown"
     assert brief["machinery"]["failures"]["failed_work"] is None

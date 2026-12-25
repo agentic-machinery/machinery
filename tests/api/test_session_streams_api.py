@@ -86,11 +86,11 @@ def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_ov
     assert response.headers["x-snapshot-state"] == "fresh"
     assert "private-nonce" not in response.text and "new-worker" not in response.text
     rows = response.json()["coordinators"]
-    assert [row["name"] for row in rows] == ["CTO", "Expected", "Present", "Complete", "Unassigned"]
+    assert [row["name"] for row in rows] == ["CTO", "Present", "Complete", "Expected", "Unassigned"]
     assert [(row["state"], row["attention"]) for row in rows] == [
-        ("missing", True), ("missing", True), ("waiting", True), ("finished", False), ("missing", False),
+        ("missing", True), ("waiting", True), ("finished", False), ("missing", False), ("missing", False),
     ]
-    present = rows[2]
+    present = rows[1]
     assert present["model"] == "gpt-6.2-sol"
     assert present["task"] == "Waiting on CI."
     assert present["report_state"] == "overdue"
@@ -123,15 +123,15 @@ def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_ov
 
 @pytest.mark.parametrize(("status", "lease_state", "fresh", "report_at", "state", "attention"), [
     ("done", "released", True, None, "finished", False),
-    ("done", "released", False, None, "finished", True),
-    ("done", "released", False, "unknown", "finished", True),
-    ("failed", "released", True, None, "missing", True),
-    ("timeout", "active", True, None, "missing", True),
-    ("crashed", "released", True, None, "missing", True),
-    ("cancelled", "released", True, None, "missing", True),
-    ("rate_limited", "released", True, None, "missing", True),
-    ("no_deliverable", "released", True, None, "missing", True),
-    ("dry_run", "released", True, None, "missing", True),
+    ("done", "released", False, None, "finished", False),
+    ("done", "released", False, "unknown", "finished", False),
+    ("failed", "released", True, None, "missing", False),
+    ("timeout", "active", True, None, "missing", False),
+    ("crashed", "released", True, None, "missing", False),
+    ("cancelled", "released", True, None, "missing", False),
+    ("rate_limited", "released", True, None, "missing", False),
+    ("no_deliverable", "released", True, None, "missing", False),
+    ("dry_run", "released", True, None, "missing", False),
     ("running", "released", True, None, "missing", True),
     ("running", "expired", False, None, "missing", True),
     ("running", "active", True, None, "running", True),
@@ -139,10 +139,11 @@ def test_coordinator_status_joins_only_the_current_run_and_orders_missing_and_ov
     ("running", "active", False, None, "missing", True),
     (None, "active", True, None, "unknown", False),
 ])
-def test_expected_coordinator_surfaces_unsuccessful_released_and_silent_turns(
+def test_expected_coordinator_needs_attention_only_while_its_turn_should_run(
     monkeypatch, tmp_path, status, lease_state, fresh, report_at, state, attention,
 ):
-    """Defect class: terminal, expired, or silent expected turns disappear among healthy rows."""
+    """Defect class: a turn that ended is called missing or late, or a silent turn, or one whose lease is gone while its
+    record says that it runs, disappears among healthy rows."""
     now = datetime.now(UTC)
     current_time = now + (timedelta(minutes=20) if fresh else -timedelta(hours=2))
     turn = {"task_id": "turn", "run_nonce": "nonce", "status": status,
