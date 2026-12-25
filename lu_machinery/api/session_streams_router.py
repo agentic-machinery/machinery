@@ -224,6 +224,7 @@ def _pr_matches_task(task: Mapping[str, Any], dk: tuple[str, int], hb: object) -
 
 
 def _turn_for_lease(ctx: MonitorContext, stream: str, lease: dict[str, Any]) -> dict[str, Any] | None:
+    """The turn that holds or held ``lease``, None without one. Raises when its record cannot be read and none is stored."""
     task_id, nonce = lease.get("holder_task_id"), lease.get("holder_instance_id")
     if not isinstance(task_id, str) or not isinstance(nonce, str):
         return None
@@ -237,7 +238,9 @@ def _turn_for_lease(ctx: MonitorContext, stream: str, lease: dict[str, Any]) -> 
                     raise
         return turn if (turn and turn.get("task_id") == task_id and turn.get("run_nonce") == nonce
                         and isinstance(turn.get("status"), str) and orchestrator_stream(turn) == stream) else None
-    except (OSError, ValueError):
+    except task_store.TaskRecordError:
+        raise
+    except ValueError:
         return None
 
 
@@ -472,7 +475,11 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
         ))
         live = _live_lease(lease, now)
         is_turn = lease.get("holder_harness") == TURN_HOLDER_HARNESS
-        turn = _turn_for_lease(ctx, stream, lease) if stream and is_turn and not cto else None
+        turn, unread = None, False
+        try:
+            turn = _turn_for_lease(ctx, stream, lease) if stream and is_turn and not cto else None
+        except (OSError, task_store.TaskRecordError):
+            unread = True
         status = turn.get("status") if turn and isinstance(turn.get("status"), str) else None
         expected = cto or "silence_minutes" in spec
         registered = cto or anchor in (roster or {})
@@ -489,10 +496,10 @@ def _build_coordinators(ctx: MonitorContext, *, owner_view: bool) -> tuple[dict[
             if active_turn.get("run_nonce") == turn["run_nonce"]:
                 obs = active_turn.get("liveness")
                 state = "missing" if obs == "dead" else "unknown" if obs == "unknown" else "running"
-        elif registered and leases is not None and not live and (
+        elif registered and leases is not None and not live and not unread and (
             lease.get("state") in {None, "released", "expired"}
             or (panel_values.parse_iso_datetime(lease.get("expires_at")) is not None and (turn is not None or not is_turn))
-        ):  # a lease that a turn still holds, without a record of that turn, stays unknown
+        ):  # a turn whose record cannot be read, or that still holds a lease without having one, stays unknown
             state = "missing"
         if not registered and state != "running":
             continue
