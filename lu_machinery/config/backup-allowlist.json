@@ -220,6 +220,13 @@
       "reason": "Task records and archive only; lock files and snapshot directories are excluded."
     },
     {
+      "path": "batch_state/page-history",
+      "kind": "tree",
+      "required": false,
+      "action": "keep",
+      "reason": "The permanent history of each page; telemetry and messages behind it are deleted after 30 days."
+    },
+    {
       "path": "batch_state/open-model-data",
       "kind": "tree",
       "required": false,
