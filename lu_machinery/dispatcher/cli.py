@@ -320,6 +320,16 @@ def build_parser() -> argparse.ArgumentParser:
              "apply (default: ordinary new work waits until the line has caught up)",
     )
     dispatch.add_argument(
+        "--priority", choices=("owner",), default=argparse.SUPPRESS,
+        help="Queue priority above reviews for an order of the owner; requires --priority-reason, only the CTO seat "
+             "may give it, at most 4 live or queued at once, passes the even-line pace hold (hard limits stay), "
+             "and is inherited by children it dispatches (default: ordinary, or review for a read-only review)",
+    )
+    dispatch.add_argument(
+        "--priority-reason", metavar="REASON", default=argparse.SUPPRESS,
+        help="Non-empty reason for --priority owner, recorded on the task (required with --priority owner; default: none)",
+    )
+    dispatch.add_argument(
         "--task-card", metavar="CARD",
         help="Task card, e.g. '#583', owner/name#583 or a card file. Each '## Dependencies' line must "
         "be #N or owner/repo#N alone, or 'none'. An explicit card refuses an open, unreadable or unparseable "
@@ -722,6 +732,61 @@ def _dispatched_here(task_id: str, nonce: str | None, parent: str) -> bool:
     except (OSError, ValueError, RecursionError):
         return False  # main's typed answer stands, as for any task this server does not hold
     return record is not None and bool(parent) and record.get("parent_task_id") == parent
+
+
+def _inherited_owner_priority(
+    task_id: str,
+    queued_by: str | None = None,
+    ticket: dict | None = None,
+) -> tuple[str | None, str | None]:
+    """Inherit ``owner`` priority from a live owner-priority parent (or a queued child ticket)."""
+    from lu_machinery.dispatcher import ownership, queue, store
+
+    if ticket is not None and ticket.get("priority") == queue.OWNER_PRIORITY and ticket.get("priority_inherited"):
+        return queue.OWNER_PRIORITY, ticket.get("priority_reason")
+    parent = os.environ.get(ownership.TASK_ID_ENV)
+    if not parent or parent == task_id:
+        return None, None
+    try:
+        store.record_path(parent)
+        record = ownership.placed_parent(parent) or store.read(parent, missing_ok=True)
+    except (OSError, ValueError, RecursionError):
+        return None, None
+    if not isinstance(record, dict) or record.get("priority") != queue.OWNER_PRIORITY:
+        return None, None
+    status = record.get("status")
+    running = isinstance(status, str) and status in store.ACTIVE and not record.get("settling_at")
+    if not running and (queued_by is None or queued_by != record.get("run_nonce")):
+        return None, None
+    return queue.OWNER_PRIORITY, record.get("priority_reason")
+
+
+def _resolve_priority(
+    args: argparse.Namespace,
+    task_id: str,
+    submission: Submission | None,
+) -> tuple[str | None, str | None, bool]:
+    """Validate explicit ``--priority owner`` or inherit it from an active owner-priority parent."""
+    from lu_machinery.dispatcher import queue
+
+    requested = getattr(args, "priority", None)
+    raw_reason = getattr(args, "priority_reason", None)
+    if raw_reason is not None and requested is None:
+        raise ValueError("--priority-reason requires --priority owner")
+    if requested == queue.OWNER_PRIORITY:
+        if raw_reason is None or not raw_reason.strip():
+            raise ValueError("--priority owner requires a non-empty --priority-reason")
+        if not queue.owner_priority_allowed(os.environ, args.initiator):
+            raise ValueError("priority_refused: only the CTO seat may set --priority owner")
+        return queue.OWNER_PRIORITY, raw_reason.strip(), False
+    inherited, reason = _inherited_owner_priority(
+        task_id,
+        submission.turn if submission is not None else None,
+        submission.ticket if submission is not None else None,
+    )
+    if inherited == queue.OWNER_PRIORITY:
+        return queue.OWNER_PRIORITY, reason, True
+    return None, None, False
 
 
 def _parent_linkage(task_id: str, queued_by: str | None = None) -> dict:
@@ -1288,12 +1353,28 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
     if args.print_advisory_binding and (not args.task_id or source == "-"):
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
     repo, info = target or git.resolve_repo(args.repo)
+    with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+        priority, priority_reason, priority_inherited = _resolve_priority(args, task_id, submission)
+    priority_fields: dict[str, object] = {}
+    if priority == queue.OWNER_PRIORITY:
+        priority_fields = {"priority": priority, "priority_reason": priority_reason}
+        if priority_inherited:
+            priority_fields["priority_inherited"] = True
     # Never waiting: an orchestrator turn (its launcher retries) and a start with --expected-head (the release-pause
     # resume, which reads the started task's record at once and would cancel a queued one as unproven).
     if (submission is not None and orchestrator is None and expected_head is None
             and not (args.dry_run or args.print_advisory_binding)):
         pin = account_choice["chosen"] if account_choice and account_choice["source"] == "explicit" else None
-        submission.bind(args, agent, info["key"], task_id, brief.encode(), pin)
+        submission.bind(
+            args, agent, info["key"], task_id, brief.encode(), pin,
+            priority=priority, priority_reason=priority_reason, priority_inherited=priority_inherited,
+        )
+    if priority == queue.OWNER_PRIORITY and not priority_inherited and not args.print_advisory_binding:
+        with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+            queue.check_owner_cap(
+                exclude_task_id=task_id,
+                exclude_file=submission.request["file"] if submission is not None and submission.request is not None else None,
+            )
     raw_owned_paths = list(args.owned_path or ())
     if info.get("external") and args.mode == "workspace-write" and not raw_owned_paths:
         raise ValueError("external repository writes require --owned-path")
@@ -1401,7 +1482,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         raise ValueError("--pace-override requires a non-empty reason")
     helper = linkage.get("parent_run_nonce") is not None and linkage.get("parent_stream") is None
     keeps_line = {} if (orchestrator is not None or read_only_review or helper or intake
-                        or pace_override is not None) else {"keeps_line": True}
+                        or pace_override is not None or priority == queue.OWNER_PRIORITY) else {"keeps_line": True}
     with record_refusal(
         args,
         agent,
@@ -1545,6 +1626,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
         gate_fields["page"] = page_label
     if pace_override is not None:
         gate_fields["pace_override"] = pace_override
+    if priority_fields:
+        gate_fields.update(priority_fields)
     if (model_reason := selectors.get("model_reason")) is not None:
         gate_fields["model_reason"] = model_reason
     if selectors.get("provider") != SAVANT_PROVIDER:
@@ -2079,7 +2162,8 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                                 refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
         # A queued start (never a turn) keeps the run nonce its submitter was given.
-        gate = (queue.unclaimed(task_id) if submission is None or submission.request is None
+        owner_cap = priority == queue.OWNER_PRIORITY and not priority_inherited
+        gate = (queue.unclaimed(task_id, owner_cap=owner_cap) if submission is None or submission.request is None
                 else submission.publishing(str(gate_fields["server"]),  # a reader here takes no turn on its subscription
                                            None if decision is None or decision.meter is None
                                            or (args.mode == "read-only" and not placed) else decision.meter.meter,
@@ -2104,7 +2188,7 @@ def _dispatch(args, submission: Submission | None = None, *, worklist: dict | No
                 placement_decision=placement_decision, peer_room=peer_room,
                 write_scope=(info["key"], args.owned_path, args.refuse_on_overlap or worklist is not None)
                 if args.mode == "workspace-write" and args.owned_path else None,
-                review=read_only_review, observation=observation,
+                review=read_only_review, observation=observation, priority_fields=priority_fields or None,
                 # The hold is this run's task record. The caller's shell may not outlast the slow steps that follow.
                 on_published=lambda published: _announce(task_id, published["run_nonce"]),
             ))
@@ -2507,6 +2591,8 @@ _MODEL_PAUSE_CODES = frozenset({
 _EXACT_VALUE_ERROR_CODES = frozenset({
     "REVIEW_BUDGET_EXHAUSTED",
     "UKRAINIAN_REVIEW_SEAT_REFUSED",
+    "priority_cap_reached",
+    "priority_refused",
     "start_already_queued",
     "task_id_queued",
     "task_id_relaunch_refused",

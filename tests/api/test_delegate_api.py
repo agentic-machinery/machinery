@@ -440,6 +440,95 @@ def test_starts_waiting_for_capacity_are_listed_for_local_reads_only(tmp_path, m
     assert public.status_code == 200 and "queued" not in public.json() and "private" not in public.text
 
 
+def test_owner_priority_is_exposed_on_delegate_active_without_free_text_reason(tmp_path, monkeypatch):
+    """Defect class (machinery#3622): owner priority is invisible on /api/delegate/active or leaks free-text reason."""
+    import os
+
+    from lu_machinery.api import git_hygiene_router
+    from lu_machinery.dispatcher import worker
+    from lu_machinery.orchestration import dead_worker_state
+
+    tasks = tmp_path / "tasks"
+    ctx = _pin_tasks_dir(monkeypatch, tasks)
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+    (tasks / "admission-queue").mkdir()
+    now = datetime.now(UTC)
+    base_ticket = {
+        "run_nonce": "n", "agent": "codex", "model": "gpt-6.2-sol", "mode": "workspace-write",
+        "repo": "public", "server": None, "servers": ["main"], "submitter": "claude-cto",
+        "brief_sha256": "0" * 64, "tries": 1, "write": True, "cancelling": False,
+        "holds_back": True, "waits_for": ["load"], "limits": ["load"],
+        "pid": os.getpid(), "process_start": worker._identity(os.getpid()),
+        "line": None,
+    }
+    # Legacy ticket without a priority field (ordinary), a review ticket, and a newer owner-priority ticket.
+    (tasks / "admission-queue" / "a.json").write_text(json.dumps({
+        **base_ticket, "file": "a.json", "task_id": "ord-old", "review": False,
+        "queued_at": (now - timedelta(seconds=600)).isoformat(),
+    }), encoding="utf-8")
+    (tasks / "admission-queue" / "b.json").write_text(json.dumps({
+        **base_ticket, "file": "b.json", "task_id": "rev-mid", "mode": "read-only", "write": False, "review": True,
+        "queued_at": (now - timedelta(seconds=300)).isoformat(),
+    }), encoding="utf-8")
+    (tasks / "admission-queue" / "c.json").write_text(json.dumps({
+        **base_ticket, "file": "c.json", "task_id": "owner-new", "review": False,
+        "priority": "owner", "priority_reason": "secret /private/path reason",
+        "queued_at": (now - timedelta(seconds=10)).isoformat(),
+    }), encoding="utf-8")
+    # Running owner task and running task with invalid priority string.
+    (tasks / "live-owner.json").write_text(json.dumps({
+        "task_id": "live-owner", "run_nonce": "r1", "status": "running", "pid": os.getpid(),
+        "agent": "codex", "model": "gpt-6.2-sol", "started_at": now.isoformat(),
+        "priority": "owner", "priority_reason": "secret /private/live reason",
+    }), encoding="utf-8")
+    (tasks / "live-bad.json").write_text(json.dumps({
+        "task_id": "live-bad", "run_nonce": "r2", "status": "running", "pid": os.getpid(),
+        "agent": "codex", "model": "gpt-6.2-sol", "started_at": now.isoformat(),
+        "priority": "/private/dirty",
+    }), encoding="utf-8")
+
+    target = FastAPI()
+    target.state.ctx = ctx
+    target.state.snapshot_mode = "legacy"
+    target.include_router(delegate_router.router, prefix="/api/delegate")
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _: frozenset({("public", "example/public")}))
+    delegate_router.active_snapshot(ctx).refresh()
+    payload = _loopback_client(target).get("/api/delegate/active").json()
+
+    queued = payload["queued"]
+    assert [(row["task_id"], row["priority"], row["position"]) for row in queued] == [
+        ("owner-new", "owner", 1),
+        ("rev-mid", "review", 2),
+        ("ord-old", "ordinary", 3),
+    ]
+    by_id = {row["task_id"]: row for row in payload["tasks"]}
+    assert by_id["live-owner"]["priority"] == "owner"
+    assert "priority" not in by_id["live-bad"]
+    assert "/private/" not in json.dumps(payload) and "priority_reason" not in json.dumps(payload)
+
+    # Verify fleet.html highlights owner priority on both queued and running tasks.
+    import subprocess
+
+    from lu_machinery.common.repo_root import machinery_path
+
+    rendered = subprocess.run(
+        ["node", "-e", """
+const fs = require("fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync("fleet.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nconst runner =")[0];
+const api = new Function("Machinery", script + "\\nreturn {renderWorkers};")(machinery);
+const active = JSON.parse(process.argv[1]);
+const fleet = {hosts: [{host_id: "main", worker_freshness: "fresh", workers_status: "reported",
+  workers: [{id: "live-owner", agent: "codex", source: "delegate", state: "live", age_s: 30}]}]};
+process.stdout.write(api.renderWorkers(fleet, active, "fresh"));
+""", json.dumps(payload)],
+        cwd=machinery_path("api/dashboards"), check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+    assert '<td data-label="Priority" class="warn">owner</td>' in rendered
+    assert "Owner priority · Running task" in rendered
+
+
 def test_task_detail_truncates_large_result(tmp_path, monkeypatch):
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()

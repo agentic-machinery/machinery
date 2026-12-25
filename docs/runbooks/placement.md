@@ -463,11 +463,21 @@ dispatcher: queued at position 2 (limit hit: load); <task-id> starts by itself w
   repository, PR, branch, pinned head, pinned account, server, owned paths, time limits and the rest. A second submission
   joins the queued one and prints the same task id and nonce. Task id, initiator, the reasons for a pin, `--no-queue`
   and `--force-admission` do not count.
-- **Order:** reviews first, then the oldest, among starts that wait for the same capacity on the same server. Load,
-  memory and a peer's room are shared by readers and writers; the write cap and test slots concern writers only. A new
-  start that would pass an earlier one waits too (`limit hit: queue_order`). Starts that
-  wait only for their turn go in the same order on each subscription and hold back no other subscription. A start that
-  another limit stops at a later try keeps its place and leaves its turn to the next.
+- **Order:** owner-priority starts (`--priority owner --priority-reason "<reason>"`) first, then reviews, then the oldest,
+  among starts that wait for the same capacity on the same server. Load, memory and a peer's room are shared by readers
+  and writers; the write cap and test slots concern writers only. A new start that would pass an earlier one waits too
+  (`limit hit: queue_order`). Starts that wait only for their turn go in the same order on each subscription and hold
+  back no other subscription. A start that another limit stops at a later try keeps its place and leaves its turn to the
+  next.
+- **Owner priority:** only the CTO seat (never a dispatched worker; extra seats such as a future family seat are
+  registered in one constant in `lu_machinery/dispatcher/queue.py`) may pass `--priority owner` with a non-empty
+  `--priority-reason`; at most four top-level owner-priority starts may be live or queued at once
+  (`priority_cap_reached`). Owner priority is inherited automatically by reviews and helpers dispatched by a running
+  owner-priority task, without consuming an extra slot of that four-task cap. It also passes an account's even-line
+  pace hold while keeping hard limits (allowance used up, memory, disk). `dispatch status`, `/api/delegate/active` and
+  the Monitor's Fleet page show `priority: "owner"` (and `dispatch status` also records `priority_reason`). Submitting
+  the same job at `--priority owner` while an ordinary or review copy waits is refused (`start_already_queued`); cancel
+  the waiting copy first.
 - **Where it runs:** placement runs again on every try, so a queued start goes to any server that has room by then. It
   passes over a peer that an earlier start waits for.
 - **Following it:** `dispatch status`, `wait` and `cancel` accept the task id while it is queued. The Monitor's Fleet
@@ -493,6 +503,7 @@ unpinned task goes to an account that is not ahead of its line, if the seat has 
 | --- | --- |
 | A review | A landing needs it. |
 | A helper: a task that a running task dispatches | The running task needs it. |
+| An owner-priority start (`--priority owner`) or its child | An order of the owner goes first. |
 | An orchestrator turn | A turn cannot queue; it would be refused. |
 | `--pace-override "<reason>"` | The reason is in the task record as `pace_override`. Every other limit still applies. |
 | An account in its last 24 hours with more than 5 % left | What is left is lost at the reset. |

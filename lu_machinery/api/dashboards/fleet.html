@@ -159,7 +159,8 @@ function doing(task) {
     ? `${task.commits_ahead} ${task.commits_ahead === 1 ? "commit" : "commits"} ahead` : null;
   const push = task.push_state === "pushed" ? "pushed" : task.push_state === "unpushed" ? "unpushed" : null;
   const touched = task.updated_at ? `updated ${relative(task.updated_at)}` : null;
-  return [role, commits, push, touched].filter(Boolean).join(" · ");
+  const priority = task.priority === "owner" ? "Owner priority" : null;
+  return [priority, role, commits, push, touched].filter(Boolean).join(" · ");
 }
 
 function workerSnapshotState(reading, now = Date.now()) {
@@ -190,7 +191,8 @@ function renderQueued(queued) {
   if (!Array.isArray(queued) || !queued.length) return "";
   return "<h3>Waiting for capacity</h3>" + table(["Task", "Agent", "Model", "Priority", "Position", "Waiting", "Limit hit"],
     queued.map(row => [
-      text(row.task_id), text(displayAgent(row.agent)), text(row.model), text(row.priority), text(row.position, "num"),
+      text(row.task_id), text(displayAgent(row.agent)), text(row.model),
+      text(row.priority, row.priority === "owner" ? "warn" : ""), text(row.position, "num"),
       text(span(row.age_s), "num"),
       text(row.waiter_alive ? row.limits.join(", ").replaceAll("_", " ") + lineText(row.line) : "Waiting process gone", row.waiter_alive ? "" : "bad"),
     ]), true);

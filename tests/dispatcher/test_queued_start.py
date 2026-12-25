@@ -207,3 +207,352 @@ def create_worktree(*args, **kwargs):
     second = host.cli(*args, stdin="first").stdout.splitlines()
     assert second[0] == task and second[1] != nonce
     assert host.settle(second)["status"] == "done"
+
+
+def _isolated_queue(tmp_path, monkeypatch):
+    """Real queue over a private task store without spawning external processes."""
+    import io
+    from types import SimpleNamespace
+
+    from lu_machinery.orchestration import dead_worker_state, dispatch_isolation
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    monkeypatch.setattr(queue, "enabled", lambda: True)
+    monkeypatch.setattr(dead_worker_state, "INITIAL_PID_NAMESPACE", dead_worker_state._pid_namespace())
+    spawned = []
+
+    class _Pipe(io.BytesIO):
+        def close(self) -> None:
+            self.sent = self.getvalue()
+            super().close()
+
+    def spawn(_cmd, **_kwargs):
+        proc = SimpleNamespace(pid=os.getpid(), stdin=_Pipe())
+        spawned.append(proc)
+        return proc, None
+
+    monkeypatch.setattr(dispatch_isolation, "spawn_detached_worker", spawn)
+    return SimpleNamespace(tasks=tasks, spawned=spawned)
+
+
+def _queue_submit(task_id, *flags, brief=b"work", mode="workspace-write", refusal=None,
+                  priority=None, priority_reason=None, priority_inherited=False,
+                  meter=None, keeps_line=True, decision=None):
+    from lu_machinery.dispatcher import admission, cli, store
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration import dispatch_admission as adm
+
+    argv = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", mode,
+            "--task-id", task_id, "--prompt", brief.decode(), *flags]
+    args = cli.build_parser().parse_args(argv)
+    resolved_priority = priority if priority is not None else getattr(args, "priority", None)
+    resolved_reason = priority_reason if priority_reason is not None else getattr(args, "priority_reason", None)
+    submission = queue.Submission(argv)
+    try:
+        submission.bind(
+            args, "codex", "public", task_id, brief,
+            priority=resolved_priority, priority_reason=resolved_reason, priority_inherited=priority_inherited,
+        )
+        with admission.record_refusal(args, "codex", StartRefusal.CAPACITY, submission=submission,
+                                      refusal_reason=store.RefusalReason.HOST_CAPACITY):
+            submission.arrive(args, "codex", decision)
+            submission.confirmed(decision, "a", keeps_line=keeps_line)
+            if refusal is not None:
+                raise refusal
+            with submission.publishing("main" if decision is None else decision.server, meter):
+                owner = adm.new_admission_hold(submission.run_nonce or "own")
+                hold = {
+                    "schema_version": 2, "task_id": task_id, "status": "spawning", "agent": "codex",
+                    "run_nonce": submission.run_nonce or "own", "pid": None, "mode": mode,
+                    "started_at": owner["admitted_at"], "finished_at": None, "admission_hold": owner,
+                }
+                if resolved_priority == queue.OWNER_PRIORITY:
+                    hold["priority"] = queue.OWNER_PRIORITY
+                    hold["priority_reason"] = resolved_reason
+                    if priority_inherited:
+                        hold["priority_inherited"] = True
+                store._write(store.record_path(task_id), hold, exclusive=True)
+    except queue.Queued as queued:
+        return queued
+    return submission
+
+
+def _capacity_refusal(*limits, reason=None, **extra):
+    from lu_machinery.dispatcher import host_admission, store
+
+    return host_admission.Refused(
+        "❌ refused", 3, refusal_reason=reason or store.RefusalReason.HOST_CAPACITY,
+        admission_record={"limits_hit": list(limits or ["load"]), **extra},
+    )
+
+
+def test_owner_priority_goes_first_ahead_of_fourteen_waiting_starts(tmp_path, monkeypatch, capsys):
+    """Defect class (machinery#3622 AC-01): an owner-priority order lands behind ordinary starts and reviews."""
+    from lu_machinery.dispatcher import cli, placement, store
+
+    _isolated_queue(tmp_path, monkeypatch)
+    peer = placement.Decision("main", "full", {"main": 0.0}, {"peer": "load_above_aim"})
+    for idx in range(12):
+        _queue_submit(f"ord-{idx}", brief=f"ordinary-{idx}".encode(), refusal=_capacity_refusal("load"), decision=peer)
+    for idx in range(2):
+        _queue_submit(f"rev-{idx}", "--review-profile", "code", brief=f"review-{idx}".encode(),
+                      mode="read-only", refusal=_capacity_refusal("load"), decision=peer)
+    assert len(queue.tickets()) == 14
+
+    owner = _queue_submit(
+        "owner-1", "--priority", "owner", "--priority-reason", "owner waiting at screen",
+        brief=b"owner-order-1", refusal=_capacity_refusal("load"), decision=peer, keeps_line=False,
+    )
+    assert isinstance(owner, queue.Queued)
+    assert queue.view(owner.ticket)["position"] == 1
+    assert queue.view(owner.ticket)["priority"] == "owner"
+    assert queue.view(owner.ticket)["priority_reason"] == "owner waiting at screen"
+    assert queue.tickets()[0]["task_id"] == "owner-1"
+    assert owner.report() == 0
+    assert "queued at position 1 (limit hit: load, priority: owner)" in capsys.readouterr().err
+
+    # Every one of the 14 earlier starts is now behind owner-1; a second owner order is position 2, still ahead of reviews.
+    assert queue.view(next(t for t in queue.tickets() if t["task_id"] == "rev-0"))["position"] == 2
+    owner2 = _queue_submit(
+        "owner-2", "--priority", "owner", "--priority-reason", "second order",
+        brief=b"owner-order-2", refusal=_capacity_refusal("load"), decision=peer, keeps_line=False,
+    )
+    assert queue.view(owner2.ticket)["position"] == 2
+    assert [t["task_id"] for t in queue.tickets()[:4]] == ["owner-1", "owner-2", "rev-0", "rev-1"]
+
+    # When capacity frees, rev-0 cannot pass owner-1, while owner-1 starts immediately on either server.
+    rev0 = next(t for t in queue.tickets() if t["task_id"] == "rev-0")
+    monkeypatch.setenv(queue.TICKET_ENV, f"{rev0['file']}:{rev0['run_nonce']}")
+    assert _queue_submit("rev-0", "--review-profile", "code", brief=b"review-0", mode="read-only").again
+    monkeypatch.setenv(queue.TICKET_ENV, f"{owner.ticket['file']}:{owner.ticket['run_nonce']}")
+    started = _queue_submit("owner-1", "--priority", "owner", "--priority-reason", "owner waiting at screen",
+                            brief=b"owner-order-1", priority="owner", priority_reason="owner waiting at screen",
+                            keeps_line=False)
+    assert isinstance(started, queue.Submission)
+    assert store.read("owner-1")["priority"] == "owner"
+
+    # Submitting the same job at --priority owner while an ordinary copy is waiting refuses instead of duplicating.
+    with pytest.raises(queue.Conflict, match="cancel ord-0 before starting the same job with --priority owner"):
+        _queue_submit("ord-0-urgent", "--priority", "owner", "--priority-reason", "escalated",
+                      brief=b"ordinary-0", priority="owner", priority_reason="escalated")
+
+    # On a metered subscription, owner priority also goes ahead of waiting ordinary and review starts.
+    queue.cancel("owner-2")
+    pace_refusal = _capacity_refusal("subscription", reason=store.RefusalReason.SUBSCRIPTION_CAPACITY,
+                                     meter="codex:b", meter_defer="cadence")
+    _queue_submit("sub-ord", brief=b"sub-ord", refusal=pace_refusal)
+    _queue_submit("sub-rev", "--review-profile", "code", brief=b"sub-rev", mode="read-only", refusal=pace_refusal)
+    sub_owner = _queue_submit("sub-owner", "--priority", "owner", "--priority-reason", "fast lane",
+                              brief=b"sub-owner", refusal=pace_refusal, priority="owner", priority_reason="fast lane",
+                              keeps_line=False)
+    assert queue.view(sub_owner.ticket)["position"] == 1
+    assert queue._ahead_on_meter(sub_owner.ticket, "codex:b") == []
+    assert cli._classify_dispatch_exception(queue.Conflict("priority_cap_reached: full")).code == "priority_cap_reached"
+
+
+def test_owner_priority_is_inherited_by_reviews_and_helpers_without_consuming_cap(tmp_path, monkeypatch):
+    """Defect class (machinery#3622 AC-02): a review or helper started by an owner task loses priority or hits the cap."""
+    from lu_machinery.dispatcher import cli, ownership, store
+
+    _isolated_queue(tmp_path, monkeypatch)
+    # Four top-level owner tasks are already live/queued (at the cap of 4).
+    running_parent = {
+        "schema_version": 2, "task_id": "owner-parent", "run_nonce": "a" * 32, "status": "running",
+        "agent": "codex", "mode": "workspace-write", "pid": os.getpid(),
+        "process_start": worker._identity(os.getpid()), "started_at": store.now(),
+        "priority": "owner", "priority_reason": "owner waiting at screen",
+    }
+    store._write(store.record_path("owner-parent"), running_parent, exclusive=True)
+    for idx in range(2, 5):
+        _queue_submit(f"owner-{idx}", "--priority", "owner", "--priority-reason", f"order {idx}",
+                      brief=f"top-{idx}".encode(), refusal=_capacity_refusal("load"),
+                      priority="owner", priority_reason=f"order {idx}")
+    assert len(queue.active_owner_tasks()) == 4
+
+    # An ordinary review waits behind the top-level queue.
+    _queue_submit("ord-rev", "--review-profile", "code", brief=b"ord-rev", mode="read-only",
+                  refusal=_capacity_refusal("load"))
+
+    # Inside owner-parent, dispatching a review or helper inherits owner priority without --priority owner.
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "owner-parent")
+    monkeypatch.setattr(ownership, "placed_parent", lambda _task: None)
+    review_args = cli.build_parser().parse_args([
+        "dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only",
+        "--review-profile", "code", "--task-id", "owner-rev", "--prompt", "review it",
+    ])
+    prio, reason, inherited = cli._resolve_priority(review_args, "owner-rev", None)
+    assert (prio, reason, inherited) == ("owner", "owner waiting at screen", True)
+
+    child_rev = _queue_submit(
+        "owner-rev", "--review-profile", "code", brief=b"owner-rev", mode="read-only",
+        refusal=_capacity_refusal("load"), priority=prio, priority_reason=reason, priority_inherited=inherited,
+        keeps_line=False,
+    )
+    assert isinstance(child_rev, queue.Queued)
+    shown = queue.view(child_rev.ticket)
+    assert (shown["priority"], shown["priority_reason"], shown["priority_inherited"]) == (
+        "owner", "owner waiting at screen", True)
+    # Ahead of ord-rev, and does NOT add a 5th slot to active_owner_tasks.
+    ids = [t["task_id"] for t in queue.tickets()]
+    assert ids.index("owner-rev") < ids.index("ord-rev")
+    assert len(queue.active_owner_tasks()) == 4
+
+    # A settled owner parent no longer grants owner priority to later children.
+    store._write(store.record_path("owner-parent"), {**running_parent, "status": "done", "finished_at": store.now()})
+    assert cli._resolve_priority(review_args, "late-child", None) == (None, None, False)
+
+
+def test_unauthorized_caller_and_fifth_owner_start_are_refused(tmp_path, monkeypatch):
+    """Defect class (machinery#3622 AC-03): an unauthorized worker grants owner priority, or a fifth one slips past the cap."""
+    from lu_machinery.dispatcher import cli, ownership, store
+
+    _isolated_queue(tmp_path, monkeypatch)
+    for var in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "SESSION_SEAT", "SESSION_EPIC"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Authorization matrix: only the CTO seat by default; dispatched workers and other seats refused.
+    assert queue.owner_priority_allowed({"SESSION_SEAT": "cto"})
+    assert queue.owner_priority_allowed({"SESSION_EPIC": "epics"})
+    assert queue.owner_priority_allowed({}, "claude-cto")
+    assert not queue.owner_priority_allowed({"SESSION_SEAT": "family"})
+    assert not queue.owner_priority_allowed({}, "family")
+    assert not queue.owner_priority_allowed({}, "codex-monitor")
+    assert not queue.owner_priority_allowed({}, None)
+    assert not queue.owner_priority_allowed({ownership.TASK_ID_ENV: "worker-1", "SESSION_SEAT": "cto"}, "claude-cto")
+    assert not queue.owner_priority_allowed({"LU_WRITE_BOUNDARY_BROKER": "/tmp/b", "SESSION_SEAT": "cto"}, "claude-cto")
+
+    # Adding a second seat in the single constant enables that non-worker seat while still refusing workers.
+    monkeypatch.setattr(queue, "_EXTRA_OWNER_PRIORITY_SEATS", frozenset({"family"}))
+    assert queue.owner_priority_allowed({"SESSION_SEAT": "family"})
+    assert queue.owner_priority_allowed({}, "family")
+    assert not queue.owner_priority_allowed({ownership.TASK_ID_ENV: "worker-1", "SESSION_SEAT": "family"}, "family")
+    monkeypatch.setattr(queue, "_EXTRA_OWNER_PRIORITY_SEATS", frozenset())
+
+    # _resolve_priority enforces authorization and reason requirements with clear sentences.
+    parser = cli.build_parser()
+    base = ["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--prompt", "x"]
+    with pytest.raises(ValueError, match="--priority-reason requires --priority owner"):
+        cli._resolve_priority(parser.parse_args([*base, "--priority-reason", "why"]), "t1", None)
+    with pytest.raises(ValueError, match="--priority owner requires a non-empty --priority-reason"):
+        cli._resolve_priority(parser.parse_args([*base, "--priority", "owner", "--priority-reason", "   "]), "t1", None)
+
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "worker-1")
+    with pytest.raises(ValueError, match="priority_refused: only the CTO seat may set --priority owner"):
+        cli._resolve_priority(
+            parser.parse_args([*base, "--initiator", "claude-cto", "--priority", "owner", "--priority-reason", "rush"]),
+            "t1", None,
+        )
+    monkeypatch.delenv(ownership.TASK_ID_ENV)
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    assert cli._resolve_priority(
+        parser.parse_args([*base, "--priority", "owner", "--priority-reason", "person waiting"]), "t1", None,
+    ) == ("owner", "person waiting", False)
+
+    # Cap of 4: 2 running + 2 queued top-level owner tasks block a 5th everywhere (early, enqueue, publishing, unclaimed).
+    for idx in (1, 2):
+        store._write(store.record_path(f"live-{idx}"), {
+            "schema_version": 2, "task_id": f"live-{idx}", "run_nonce": f"{idx}" * 32, "status": "running",
+            "agent": "codex", "mode": "workspace-write", "pid": os.getpid(),
+            "process_start": worker._identity(os.getpid()), "started_at": store.now(),
+            "priority": "owner", "priority_reason": "live order",
+        }, exclusive=True)
+    q3 = _queue_submit("q-3", "--priority", "owner", "--priority-reason", "queued 3", brief=b"q-3",
+                       refusal=_capacity_refusal("load"), priority="owner", priority_reason="queued 3")
+    _queue_submit("q-4", "--priority", "owner", "--priority-reason", "queued 4", brief=b"q-4",
+                  refusal=_capacity_refusal("load"), priority="owner", priority_reason="queued 4")
+
+    with pytest.raises(queue.Conflict, match="priority_cap_reached: at most 4 --priority owner tasks"):
+        queue.check_owner_cap()
+    with pytest.raises(queue.Conflict, match="priority_cap_reached"):
+        _queue_submit("fifth-q", "--priority", "owner", "--priority-reason", "fifth", brief=b"fifth-q",
+                      refusal=_capacity_refusal("load"), priority="owner", priority_reason="fifth")
+    with pytest.raises(queue.Conflict, match="priority_cap_reached"):
+        _queue_submit("fifth-now", "--priority", "owner", "--priority-reason", "fifth", brief=b"fifth-now",
+                      priority="owner", priority_reason="fifth")
+    with pytest.raises(queue.Conflict, match="priority_cap_reached"), queue.unclaimed("fifth-direct", owner_cap=True):
+        pytest.fail("published fifth owner start")
+
+    # A repeat of an already-queued owner job joins it; a retry of q-3 excludes itself and succeeds.
+    repeat = _queue_submit("q-3-dup", "--priority", "owner", "--priority-reason", "same", brief=b"q-3",
+                           refusal=_capacity_refusal("load"), priority="owner", priority_reason="same")
+    assert isinstance(repeat, queue.Queued) and repeat.joined and repeat.ticket["task_id"] == "q-3"
+    monkeypatch.setenv(queue.TICKET_ENV, f"{q3.ticket['file']}:{q3.ticket['run_nonce']}")
+    assert isinstance(_queue_submit("q-3", "--priority", "owner", "--priority-reason", "queued 3", brief=b"q-3",
+                                    priority="owner", priority_reason="queued 3"), queue.Submission)
+
+    # Cancelling one frees a slot for a new 4th.
+    monkeypatch.delenv(queue.TICKET_ENV, raising=False)
+    queue.cancel("q-4")
+    assert isinstance(_queue_submit("new-4", "--priority", "owner", "--priority-reason", "fourth", brief=b"new-4",
+                                    priority="owner", priority_reason="fourth"), queue.Submission)
+
+
+def test_owner_priority_passes_the_even_line_while_hard_limits_still_refuse(tmp_path, monkeypatch, configured_roots):
+    """Defect class (machinery#3622): an owner order waits behind the account's even-line pace hold, or bypasses hard limits."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.dispatcher import cli, git, host_admission, ownership, providers, store
+    from lu_machinery.orchestration import dispatch_admission as adm
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    for var in (ownership.TASK_ID_ENV, "LU_WRITE_BOUNDARY_BROKER", "SESSION_SEAT", "SESSION_EPIC",
+                "LU_FLEET_COMMS_RELAY", "LU_PLACED_WORKTREE", "LU_PLACED_LAUNCH"):
+        monkeypatch.delenv(var, raising=False)
+
+    start = datetime.now(UTC) - timedelta(hours=42)
+    ahead_budget = {
+        "generated_at": store.now(),
+        "pools": {"codex:b": {
+            "status": "cool", "used_pct": 40.0, "window_started_at": start.isoformat(),
+            "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "target_reason": "reset",
+        }},
+    }
+    conserve_budget = {
+        "generated_at": store.now(),
+        "pools": {"codex:b": {
+            "status": "conserve", "conserve": True, "used_pct": 98.0, "window_started_at": start.isoformat(),
+            "weekly_resets_at": (start + timedelta(hours=168)).isoformat(), "target_reason": "reset",
+        }},
+    }
+
+    # Verify the dispatcher's own keeps_line flag: ordinary work keeps the line, --priority owner passes it.
+    seen_keeps_line: list[bool] = []
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setattr(cli, "_parent_linkage", lambda *_a: {})
+    monkeypatch.setattr(host_admission, "check_turn_child_cap", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "precheck", lambda *_a, **_k: None)
+    monkeypatch.setattr(providers, "read_only_refusal", lambda *_a, **_k: None)
+    monkeypatch.setattr(git, "worktree_plan", lambda *_a, **_k: (tmp_path / "wt", "b", "0" * 40))
+
+    def capture_check(_mode, *, keeps_line=False, **_kwargs):
+        seen_keeps_line.append(keeps_line)
+        raise host_admission.Refused("stop", 3)
+
+    monkeypatch.setattr(host_admission, "check", capture_check)
+    monkeypatch.setattr(cli, "choose_account", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_admission, "plan_placement", lambda *_a, **_k: (None, (0, frozenset())))
+
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--repo", "public",
+                     "--task-id", "ord-line", "--prompt", "x", "--no-queue"]) == 3
+    assert cli.main(["dispatch", "--agent", "codex", "--model", "gpt-6.2-sol", "--mode", "read-only", "--repo", "public",
+                     "--task-id", "own-line", "--prompt", "x", "--no-queue",
+                     "--priority", "owner", "--priority-reason", "owner waiting"]) == 3
+    assert seen_keeps_line == [True, False]
+
+    # With keeps_line=True ordinary work hits ahead_of_line; with keeps_line=False owner work is admitted.
+    ordinary_decision = adm.evaluate("workspace-write", tasks, placed=True, meter="codex:b",
+                                     keeps_line=True, meter_budget=ahead_budget)
+    assert not ordinary_decision.admitted and ordinary_decision.meter.defer == adm.MeterDefer.AHEAD_OF_LINE
+    owner_decision = adm.evaluate("workspace-write", tasks, placed=True, meter="codex:b",
+                                  keeps_line=False, meter_budget=ahead_budget)
+    assert owner_decision.admitted
+
+    # Hard limits (subscription allowance used up / conserve) still refuse owner-priority work.
+    hard_limit = adm.evaluate("workspace-write", tasks, placed=True, meter="codex:b",
+                              keeps_line=False, meter_budget=conserve_budget)
+    assert not hard_limit.admitted and hard_limit.meter_refused
