@@ -1536,7 +1536,7 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     item = {"task_id": "job", "title": "Repair /home/someone/queue", "started_at": _z(_NOW - timedelta(minutes=5)),
             "state": "working", "server": "main", "depth": 0, "private": False, "repository": "pub", "title_withheld": False}
     work = {"readable": True, "complete": True, "queue_readable": True, "unseen_servers": [], "other_servers": [], "total": 1, "waiting": 0, "items": [item]}
-    monkeypatch.setattr(fleet_workers_router, "stored_running_work", lambda _ctx: (work, 4.0))
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, _which: (work, 4.0))
     unconfirmed = orient_steering.build_brief(ctx, now=_NOW)["running"]["items"][0]
     assert (unconfirmed["title"], unconfirmed["title_withheld"], unconfirmed["repository"]) == (None, True, None)
 
@@ -1556,3 +1556,30 @@ def test_monitor_brief_running_agents_say_unknown_when_records_cannot_be_read(tm
     work["readable"] = False
     unread = orient_steering.build_brief(ctx, now=_NOW)["running"]
     assert (unread["state"], unread["reason"], unread["total"]) == ("unknown", "task_store_unreadable", None)
+
+
+def test_monitor_brief_ended_tasks_say_unknown_and_withhold_an_unconfirmed_title(tmp_path, monkeypatch, clean_caches):
+    """Defect class: an unread or partly read task store reads as hours without a failure, or a title of a repository
+    that GitHub does not confirm as public is shown."""
+    from lu_machinery.api import fleet_workers_router
+
+    ctx = fixture_context(tmp_path)
+    empty = orient_steering.build_brief(ctx, now=_NOW)["ended"]
+    assert (empty["state"], empty["total"], empty["failed"]) == ("unknown", None, None)
+
+    row = {"task_id": "job", "title": "Repair the queue", "repository": "pub", "private": False, "title_withheld": False}
+    work = {"readable": True, "complete": True, "window_hours": 12, "other_servers": [], "total": 1, "failed": 1,
+            "failures": [{**row, "reason": "It ran out of time", "count": 1}], "items": [row]}
+    monkeypatch.setattr(fleet_workers_router, "stored_work", lambda _ctx, which: (work, 4.0) if which == fleet_workers_router.ENDED_WORK else None)
+    held = orient_steering.build_brief(ctx, now=_NOW)["ended"]
+    assert [(held[name][0]["title"], held[name][0]["title_withheld"]) for name in ("failures", "items")] == [(None, True)] * 2
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({("pub", "own/pub")}))
+    ended = orient_steering.build_brief(ctx, now=_NOW)["ended"]
+    assert (ended["state"], ended["total"], ended["failed"]) == ("fresh", 1, 1)
+    assert [ended[name][0]["title"] for name in ("failures", "items")] == ["Repair the queue"] * 2
+
+    work["complete"] = False
+    assert orient_steering.build_brief(ctx, now=_NOW)["ended"]["state"] == "partial"
+    work["readable"] = False
+    unread = orient_steering.build_brief(ctx, now=_NOW)["ended"]
+    assert (unread["state"], unread["reason"], unread["failed"]) == ("unknown", "task_store_unreadable", None)

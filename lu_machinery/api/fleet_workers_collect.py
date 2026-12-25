@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from contextvars import Context
 from dataclasses import dataclass, field
@@ -52,6 +52,7 @@ from lu_machinery.control_plane import storage
 from lu_machinery.dispatcher import placement, queue
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, OPENAI_ENDPOINTS
+from lu_machinery.dispatcher.types import ClaudeProviderRefusal, StartRefusal
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
@@ -60,7 +61,14 @@ from lu_machinery.orchestration.dispatch_admission import (
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
-from lu_machinery.telemetry.emit import PUBLIC, UNKNOWN_HOST_ID, record_server, record_visibility, run_host_id
+from lu_machinery.telemetry.emit import (
+    PUBLIC,
+    UNKNOWN_HOST_ID,
+    record_server,
+    record_visibility,
+    refusal_diagnostic,
+    run_host_id,
+)
 
 WORKERS_SCHEMA = "monitor-fleet-workers.v1"
 PLACEMENT_SETTINGS_UNREADABLE = "placement_settings_unreadable"
@@ -861,6 +869,39 @@ def _peer_work(ctx: MonitorContext, now: datetime) -> tuple[list[dict[str, Any]]
     return rows, unseen
 
 
+def _other_servers() -> list[str]:
+    return [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()]
+
+
+def _work_rows(ctx: MonitorContext) -> Callable[[Mapping[str, Any], str | None], dict[str, Any]]:
+    """What a page may show of one task record: valid identifiers, its accounts, and its title when that is public."""
+    catalog = cache(delegate_router._fleet_catalog)
+    projects = config.monitor_projects()
+    confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
+
+    def row(record: Mapping[str, Any], title: str | None) -> dict[str, Any]:
+        claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
+        if claimed in catalog():  # a queue ticket holds the registry key alone
+            claimed = catalog()[claimed].local_name
+        shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
+        private = record_visibility(record, repos=catalog()) != PUBLIC
+        repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"]), None)
+        # The registry calls the repository public; its title waits until GitHub's last reading does too.
+        withheld = title is not None and not private and repository not in confirmed
+        return {
+            **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
+                                             "claude_account", "agy_account")},
+            # The panel names the default account where the record names none.
+            "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
+            "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
+            "repository": repository, "title": None if private or withheld else title, "title_withheld": withheld,
+            "private": private,
+            "started_at": panel_values.timestamp(record.get("started_at")),
+        }
+
+    return row
+
+
 def running_work(ctx: MonitorContext) -> dict[str, Any]:
     """What every running, starting and queued task does, each one below the task that started it.
 
@@ -884,29 +925,10 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
         scan = Context().run(delegate_router._active_snapshot_tasks, ctx)
     active: list[tuple[Path, dict[str, Any]]] | None = scan["active_records"]
     peers, unseen = _peer_work(ctx, datetime.now(UTC))
-    catalog = cache(delegate_router._fleet_catalog)
-    projects = config.monitor_projects()
-    confirmed = {key for key, _slug in git_hygiene_router.confirmed_public_by_key(ctx)}
+    shown = _work_rows(ctx)
 
     def row(record: Mapping[str, Any], *, title: str | None, state: str) -> dict[str, Any]:
-        claimed = delegate_router._authoritative_task_repository(dict(record)) or record.get("repo")
-        if claimed in catalog():  # a queue ticket holds the registry key alone
-            claimed = catalog()[claimed].local_name
-        shown = delegate_router._panel_task({**record, "repo": claimed}, catalog, projects)
-        private = record_visibility(record, repos=catalog()) != PUBLIC
-        repository = next((key for key, repo in catalog().items() if repo.local_name == shown["repo"]), None)
-        # The registry calls the repository public; its title waits until GitHub's last reading does too.
-        withheld = title is not None and not private and repository not in confirmed
-        return {
-            **{name: shown[name] for name in ("task_id", "agent", "model", "observed_model", "project",
-                                             "claude_account", "agy_account")},
-            # The panel names the default account where the record names none.
-            "codex_account": shown["codex_account"] if record.get("codex_account") is not None else None,
-            "endpoint": panel_values.choice(record.get("provider"), {*OPENAI_ENDPOINTS, *GEMINI_ENDPOINTS}),
-            "repository": repository, "title": None if private or withheld else title, "title_withheld": withheld,
-            "private": private, "state": state, "limits": [], "depth": 0,
-            "server": _work_server(record), "started_at": panel_values.timestamp(record.get("started_at")),
-        }
+        return {**shown(record, title), "state": state, "limits": [], "depth": 0, "server": _work_server(record)}
 
     items: dict[str, tuple[Any, dict[str, Any]]] = {}
     states = {
@@ -948,8 +970,108 @@ def running_work(ctx: MonitorContext) -> dict[str, Any]:
     return {
         "readable": active is not None, "complete": complete,
         "queue_readable": queue_readable, "unseen_servers": unseen, "total": total,
-        "other_servers": [name if _publishable_placement_id(name) else "another server" for name in _placement_servers() or ()],
+        "other_servers": _other_servers(),
         "waiting": waiting, "items": _below_their_starter(items),
+    }
+
+
+_ENDED_WINDOW = timedelta(hours=12)  # not-a-parameter: what the page calls the past hours
+_NOT_STARTED = {
+    StartRefusal.ACCOUNT: "its account could not be used", StartRefusal.BOUNDARY: "its safety boundary was not in place",
+    StartRefusal.CAPACITY: "no capacity was free", StartRefusal.ELIGIBILITY: "this model may not do this work",
+    StartRefusal.HEADROOM: "its account had too little left", StartRefusal.PLACEMENT: "no server could take it",
+    StartRefusal.SETUP: "its setup failed", StartRefusal.REVIEW_SETUP: "the review could not be set up",
+    StartRefusal.MODEL_UNAVAILABLE: "the model was not available",
+}
+# The first match names the cause. The texts are the ones the dispatcher and its providers settle a record with.
+_FAILED_BECAUSE = tuple((re.compile(pattern), words) for pattern, words in (
+    (r"\[stderr_cause=auth\]|placement_agy_login_unavailable", "The account is not signed in"),
+    (r"\[stderr_cause=rate_limit\]", "The account reached its limit"),
+    (r"\[stderr_cause=network\]", "The network failed"),
+    (r"\[stderr_cause=permission\]|tool permission rejected", "It was not allowed to do something it needed"),
+    (r"\[stderr_cause=process_terminated\]", "Its process was killed"),
+    (r"opencode_endpoint_balance_unknown", "The balance of the paid account could not be read"),
+    (r"opencode_endpoint_(?:balance_below_floor|no_access)", "The paid account has too little money or no access"),
+    (r"provider_policy_refusal", "The provider refused the request under its policy"),
+    (r"scope RuntimeMaxSec exceeded|process deadline exceeded", "It ran out of time"),
+    (r"review_structured_reply_invalid", "The reviewer's answer was not in the required form"),
+    (r"placement_landing_refused", "Its result could not be brought back: the branch had moved or was refused"),
+    (r"placement_import_refused", "Its result could not be brought back from its server"),
+    (r"placement_\w+", "Its server could not run it"),
+    (r"supervisor|worker_spawn_failed|worker_memory_cap_unverified", "Its process never started or was lost"),
+    (r"NOT_FOUND \(HTTP 404\)", "The provider did not find the model or the session"),
+))
+_FAILED_WITH_STATUS = {
+    "timeout": "It ran out of time", "rate_limited": "The account reached its limit", "crashed": "Its process died",
+    "no_deliverable": "It ended without delivering its work", "needs_finalize": "It ended, but its result was never settled",
+    "blocked": "It reported that it was blocked",
+}
+_PROVIDER_CODES: dict[str, str] = {
+    ClaudeProviderRefusal.BILLING: "The account cannot pay for the work",
+    ClaudeProviderRefusal.RATE_LIMIT: "The account reached its limit",
+    ClaudeProviderRefusal.OVERLOADED: "The provider was overloaded",
+}
+
+
+def _failure_reason(record: Mapping[str, Any]) -> str:
+    """Why a task failed, in words. A cause that its record does not name is called unknown, never guessed."""
+    error = str(record.get("error") or "")
+    named = _PROVIDER_CODES.get(record.get("provider_terminal_error_code") or "") or next(
+        (words for pattern, words in _FAILED_BECAUSE if pattern.search(error)), None)
+    refused = record.get("never_started_reason")
+    if refused is not None:
+        code = refusal_diagnostic(record)
+        detail = f" ({code.value.replace('_', ' ')})" if code is not None else ""
+        words = named[0].lower() + named[1:] if named else _NOT_STARTED.get(refused, "the reason is not known")
+        return f"Did not start: {words}{detail}"
+    if named:
+        return named
+    return _FAILED_WITH_STATUS.get(record["status"], "It stopped with an error; the cause is not known")
+
+
+def ended_work(ctx: MonitorContext) -> dict[str, Any]:
+    """What ended in the past hours: the finished tasks, and the failures, those with one cause as one entry.
+
+    Like :func:`running_work` this is for the local-only brief. ``count`` says how many failures an entry stands for;
+    it names the latest of them. ``total`` and ``failed`` count tasks. A stop on request is no failure.
+    """
+    tasks_dir = delegate_router._tasks_dir(ctx)
+    since = (datetime.now(UTC) - _ENDED_WINDOW).timestamp()
+    readable = os.access(tasks_dir, os.R_OK | os.X_OK)
+    records, complete = delegate_router.hot_records(tasks_dir, since) if readable else ([], False)
+    finished: list[dict[str, Any]] = []
+    causes: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    shown = _work_rows(ctx)
+    for path, record, changed in records:
+        status = record["status"]
+        if status in {*delegate_router.ACTIVE_TASK_STATUSES, "dry_run"}:
+            continue
+        at = panel_values.parse_iso_datetime(record.get("finished_at"))
+        ended = at.timestamp() if at is not None else changed
+        if ended < since:
+            continue
+        try:
+            row = {**shown(record, _work_title(path, record)), "ended_at": datetime.fromtimestamp(ended, UTC).isoformat()}
+            if status in {"done", "cancelled"}:
+                finished.append({**row, "stopped": status == "cancelled"})
+            elif status in {"failed", *_FAILED_WITH_STATUS}:
+                accounts = (str(record.get(name) or "") for name in ("claude_account", "codex_account", "agy_account", "provider"))
+                reason = _failure_reason(record)
+                causes.setdefault((reason, str(record.get("agent") or ""), *accounts), []).append({**row, "reason": reason})
+            else:
+                complete = False
+        except (TypeError, ValueError, AttributeError):  # a field of the wrong type costs this task, not the others
+            complete = False
+
+    def newest(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(rows, key=lambda row: (row["ended_at"], row["task_id"] or ""), reverse=True)
+
+    return {
+        "readable": readable, "complete": complete, "window_hours": round(_ENDED_WINDOW.total_seconds() / 3600),
+        "other_servers": _other_servers(),
+        "total": len(finished), "failed": sum(len(rows) for rows in causes.values()),
+        "failures": newest({**newest(rows)[0], "count": len(rows)} for rows in causes.values()),
+        "items": newest(finished)[:delegate_router.RECENT_FINISHED_LIMIT],
     }
 
 

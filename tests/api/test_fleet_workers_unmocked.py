@@ -550,7 +550,7 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
                  (workers_collect._short_id(long_id), 60))
 
     with _snapshot_client(work_store.ctx) as running:
-        stored = fleet_workers_router.stored_running_work(work_store.ctx)
+        stored = fleet_workers_router.stored_work(work_store.ctx, fleet_workers_router.RUNNING_WORK)
         public_text = running.get("/api/fleet/workers/v1").text
     assert stored is not None
     work = stored[0]
@@ -577,6 +577,76 @@ def test_running_work_names_every_active_record_below_its_starter(work_store) ->
     assert (rows["second"]["codex_account"], rows["secret"]["endpoint"]) == (None, "openai-b")
     for title in ("Repair the queue", "Rotate the vault", "Lost work"):
         assert title not in public_text
+
+
+@pytest.mark.parametrize("collector", [False, True])
+def test_ended_work_puts_failures_with_one_cause_together_and_names_the_cause(work_store, collector: bool) -> None:
+    """Defect class: the same failure fills the list once per task, a cause is guessed or left out, two accounts share
+    one failure, an old, running or private task is told as a fresh result, or a stop on request counts as a failure."""
+    from lu_machinery.api import snapshot_collector
+    from lu_machinery.common.task_store_paths import CollectorTaskBatch, CollectorTaskIndex
+
+    now = datetime.now(UTC)
+
+    def end(task_id: str, hours: float, status: str, brief: str | None = None, **fields: object) -> None:
+        work_store.add(task_id, 1, brief, status=status, finished_at=(now - timedelta(hours=hours)).isoformat(), **fields)
+
+    signed_out = "codex: exited with status 1: [stderr excerpt withheld] [stderr_cause=auth]"
+    end("auth-old", 3, "failed", "# First try\n", error=signed_out, claude_account=None, codex_account="b-sub", agent="codex")
+    end("auth-new", 2, "failed", "# Second try\n", error=signed_out, claude_account=None, codex_account="b-sub", agent="codex")
+    end("auth-other", 4, "failed", error=signed_out, claude_account=None, codex_account="sub", agent="codex")
+    end("refused", 5, "failed", never_started_reason="admission_capacity", refusal_reason="disk_pressure")
+    end("no-balance", 5.5, "failed", never_started_reason="route_eligibility",
+        error="route_eligibility: opencode_endpoint_balance_unknown: the estimate could not be read")
+    end("odd", 6, "failed", error="claude: exited with status 1")
+    end("late", 7, "timeout", error="process deadline exceeded")
+    end("empty", 8, "no_deliverable")
+    end("money", 9, "failed", error="claude: terminal error", provider_terminal_error_code="billing_error")
+    end("good", 1, "done", "# Repair the queue\n")
+    end("halted", 1.5, "cancelled", "# Sort the shelves\n")
+    end("secret", 1.7, "done", "# Rotate the vault\n", repo=work_store.hidden)
+    end("yesterday", 30, "failed", error="old news")
+    work_store.add("busy", 1, "# Still at work\n")
+    receipt = {"schema": "a-receipt.v1", "task_id": "good", "status": "ran", "finished_at": now.isoformat()}
+    (work_store.tasks / "good.sandbox.json").write_text(json.dumps(receipt), encoding="utf-8")  # no task
+
+    if collector:
+        with CollectorTaskBatch(CollectorTaskIndex(work_store.tasks, snapshot_collector._project_task)).use():
+            work = workers_collect.ended_work(work_store.ctx)
+    else:
+        work = workers_collect.ended_work(work_store.ctx)
+    assert (work["readable"], work["complete"], work["total"], work["failed"], work["other_servers"]) == (True, True, 3, 9, ["host-peer"])
+    assert [(row["title"], row["private"], row["stopped"]) for row in work["items"]] == [
+        ("Repair the queue", False, False), ("Sort the shelves", False, True), (None, True, False),
+    ]
+    assert [(row["task_id"], row["count"], row["reason"]) for row in work["failures"]] == [
+        ("auth-new", 2, "The account is not signed in"),
+        ("auth-other", 1, "The account is not signed in"),
+        ("refused", 1, "Did not start: no capacity was free (disk pressure)"),
+        ("no-balance", 1, "Did not start: the balance of the paid account could not be read"),
+        ("odd", 1, "It stopped with an error; the cause is not known"),
+        ("late", 1, "It ran out of time"),
+        ("empty", 1, "It ended without delivering its work"),
+        ("money", 1, "The account cannot pay for the work"),
+    ]
+    assert work["failures"][0]["title"] == "Second try"
+
+
+def test_ended_work_says_what_it_could_not_read(work_store) -> None:
+    """Defect class: a damaged or foreign record, or an unreadable store, passes for hours without a failure."""
+    assert workers_collect.ended_work(work_store.ctx)["complete"] is True
+    work_store.add("later", 1, status="a_status_of_a_newer_release")
+    assert workers_collect.ended_work(work_store.ctx)["complete"] is False
+    (work_store.tasks / "later.json").write_text('{"status": "fai', encoding="utf-8")
+    assert workers_collect.ended_work(work_store.ctx)["complete"] is False
+    (work_store.tasks / "later.json").unlink()
+    work_store.add("failed", 1, status="failed")
+    for wrong in ({"repo": ["not", "text"]}, {"never_started_reason": ["not", "text"]}):  # beside a healthy one
+        work_store.add("strange", 1, status="failed", **wrong)
+        work = workers_collect.ended_work(work_store.ctx)
+        assert (work["complete"], [row["task_id"] for row in work["failures"]]) == (False, ["failed"])
+    missing = work_store.ctx.with_roots(batch_state_dir=work_store.tasks / "missing")
+    assert workers_collect.ended_work(missing)["readable"] is False
 
 
 @pytest.mark.parametrize("ticket_gone", [True, False])

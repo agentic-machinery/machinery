@@ -784,6 +784,32 @@ def _collect_coordinator_inventory(ctx: MonitorContext | None, *, _catalog: Call
     return {"records": records if available else None, "incomplete": (not available) or incomplete or bool(errs), "unreadable": len(errs)}
 
 
+def hot_records(tasks_dir: Path, since: float) -> tuple[list[tuple[Path, dict[str, Any], float]], bool]:
+    """The task records that changed after ``since``, and whether all of them could be read.
+
+    The collector's inventory is used where there is one. The archive takes no record of the last weeks.
+    """
+    found: list[tuple[Path, Any, float]] = []
+    failures: list[Path] = []
+    if (batch := collector_task_batch(tasks_dir)) is not None:
+        listing = batch.directories()[tasks_dir]
+        failures.extend(listing.failures)
+        found.extend((path, version.data, version.info.st_mtime) for path, version in listing.files.items())
+    else:
+        for path, listed in iter_task_record_stats(tasks_dir, include_archive=False, on_error=lambda path, _e: failures.append(path)):
+            try:
+                changed = (listed or path.stat()).st_mtime
+                if changed >= since:
+                    found.append((path, _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True, retain=False), changed))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                failures.append(path)
+    recent = [(path, data, changed) for path, data, changed in found if changed >= since and data is not None]
+    records = [(path, data, changed) for path, data, changed in recent if isinstance(data, dict) and isinstance(data.get("status"), str)]
+    return records, not failures and len(records) == len(recent)
+
+
 def _active_snapshot_tasks(ctx: MonitorContext, *, allowed: set[str] | None = None) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)

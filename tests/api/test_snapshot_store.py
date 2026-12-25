@@ -1046,6 +1046,7 @@ def test_a_stored_brief_serves_a_task_title_only_while_its_repository_is_confirm
     item = {"task_id": "job", "title": "Repair the queue", "title_withheld": False, "repository": "machinery"}
     brief = {
         "running": {"total": 1, "items": [item, {"task_id": "untitled", "title": None, "title_withheld": False, "repository": None}]},
+        "ended": {"items": [item], "failures": [item]},
     }
     writer.write_snapshot(
         key="monitor:brief:v1", status_code=200, content_type="application/json", body=json.dumps(brief).encode(),
@@ -1056,7 +1057,9 @@ def test_a_stored_brief_serves_a_task_title_only_while_its_repository_is_confirm
         response = client.get("/api/monitor/brief/v1")
     assert response.status_code == 200 and response.json()["running"]["total"] == 1
     first, second = response.json()["running"]["items"]
-    assert (first["title"], first["title_withheld"]) == (("Repair the queue", False) if shown else (None, True))
+    ended = response.json()["ended"]
+    for row in (first, *ended["items"], *ended["failures"]):
+        assert (row["title"], row["title_withheld"]) == (("Repair the queue", False) if shown else (None, True))
     assert second["title_withheld"] is False
 
 

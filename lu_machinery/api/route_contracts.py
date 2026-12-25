@@ -649,7 +649,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "exact",
         "http",
         "Daily Monitor brief for the home page and agents: needs your answer, every running, starting and queued task "
-        "below the task that started it, blocked work, server-ranked limits running "
+        "below the task that started it, what finished and failed in the past hours with a plain reason, blocked work, server-ranked limits running "
         "out, 24h delivered work (merged PRs plus journal decisions/applied changes), machinery trouble (alerts, work "
         "failures, disk and untrusted readings), and zero-decision lead selection.",
         "Stored Monitor readings only: owner waits, the workers snapshot of the dispatch task store with the first heading "
@@ -658,7 +658,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Local-only (shared body-read guard), Cache-Control: no-store, registered before the static catch-all. Reads "
         "stored observations only without starting collections, calling HTTP routes or calling providers. Every section "
         "carries source, observation time, age, bound, state and reason; private repositories appear as counts only, and "
-        "a running task of theirs without its title.",
+        "a task of theirs without its title.",
         ("index.html", "operators", "agents"),
         "Public-safe daily brief sharing stored readers with /api/orient?view=steering without changing orient or steering.",
         "low; missing, stale or refused sources stay typed unknown and never hide healthy sections",
