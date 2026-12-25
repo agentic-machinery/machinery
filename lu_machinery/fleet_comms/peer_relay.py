@@ -12,6 +12,7 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
   (``message`` or ``question``; ``status`` from a coordinator turn), ``conversation_id``, ``in_reply_to``,
   ``correlation_id``; the body comes on stdin. Beyond ``claude-cto`` and the task's dispatcher, a writer
   needs its run nonce and a live or queued worker recipient. Both releases must support worker mail.
+  A retry after the recipient ends is refused even if the original send was already stored.
 - ``receive``: nothing more;
 - ``ack``: ``delivery_id`` and ``fence_token``, for a delivery addressed to the task;
 - ``scope``: nothing more; the reply is the task's owned paths, grants, pinned worktree commits and its own
@@ -2354,7 +2355,9 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
 
     legacy_mail = False
     try:
-        if request["verb"] == "publish" and placed_review() and not placed_coordinator():
+        # Status already carries a coordinator nonce and uses the authority's turn check.
+        if (request["verb"] == "publish" and request.get("kind") != "status"
+                and placed_review() and not placed_coordinator()):
             task = os.environ.get(TASK_ID_ENV, "")
             if not task or request["task"] != task:
                 return _refusal("relay_sender_mismatch")
